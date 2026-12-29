@@ -17,6 +17,7 @@ import {
   ScreenSpaceReflection,
   Skylight,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { createKernelRenderer } from '../createKernelRenderer';
@@ -110,6 +111,7 @@ describe('createKernelRenderer zero-boilerplate ECS + AssetRegistry + SRP cutove
         width: 96,
         height: 96,
         shadowMapSize: 256,
+        renderPlugins: [standard3dBrowserPlugin()],
       })
     ).unwrap();
     const world = new World({ assets: renderer.assets });

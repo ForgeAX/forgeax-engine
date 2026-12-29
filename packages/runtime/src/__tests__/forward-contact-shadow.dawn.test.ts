@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -9,6 +10,7 @@ it('preserves directional Forward contact shadow receiver and lighting isolation
   timeout: 180_000,
 }, async () => {
   const created = await createKernelCompatRenderer(null, {
+    renderPlugins: [standard3dBrowserPlugin()],
     width: CONTACT_SHADOW_SIZE,
     height: CONTACT_SHADOW_SIZE,
     bundler: {

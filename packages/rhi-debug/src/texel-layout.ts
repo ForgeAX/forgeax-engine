@@ -69,7 +69,7 @@ export interface FormatInfo {
 
 // Supported CPU color decoders. Depth/stencil and
 // block-compressed formats are absent (return undefined -> caller falls back).
-const FORMAT_INFO: Partial<Record<GPUTextureFormat, FormatInfo>> = {
+const FORMAT_INFO: Partial<Record<GPUTextureFormat | 'r16unorm', FormatInfo>> = {
   // 8-bit channels
   r8unorm: { channels: 1, channelType: 'unorm' },
   r8snorm: { channels: 1, channelType: 'snorm' },
@@ -87,6 +87,7 @@ const FORMAT_INFO: Partial<Record<GPUTextureFormat, FormatInfo>> = {
   bgra8unorm: { channels: 4, channelType: 'unorm', bgra: true },
   'bgra8unorm-srgb': { channels: 4, channelType: 'unorm', bgra: true },
   // 16-bit channels
+  r16unorm: { channels: 1, channelType: 'unorm' },
   r16uint: { channels: 1, channelType: 'uint' },
   r16sint: { channels: 1, channelType: 'sint' },
   r16float: { channels: 1, channelType: 'float' },
@@ -193,6 +194,7 @@ export function computeTextureLayout(
   height: number,
   layerCount: number,
   mipLevelCount: number,
+  dimension: GPUTextureDimension = '2d',
 ): TextureLayout | undefined {
   const block = textureBlockLayout(format);
   if (block === undefined) return undefined;
@@ -203,6 +205,8 @@ export function computeTextureLayout(
   let offset = 0;
   for (let layer = 0; layer < layers; layer++) {
     for (let mip = 0; mip < mips; mip++) {
+      // Array layers persist. Volume Z slices shrink, so higher mips cannot own this slice.
+      if (dimension === '3d' && layer >= mipDimension(layers, mip)) break;
       const mw = mipDimension(width, mip);
       const mh = mipDimension(height, mip);
       const blockCountX = Math.ceil(mw / block.blockWidth);

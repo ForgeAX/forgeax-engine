@@ -9,9 +9,10 @@
   let refl_fallback = kernel_sanitize_hdr(select(apply_view_fog(refl_raw, world_pos, true), refl_raw, skip_inline_fog));
   let sss_diff_out = select(vec3<f32>(0.0), kernel_sanitize_hdr(total_diff_irr), sss_active);
   let scatter_row = select(0u, sss_profile & 255u, is_compact && sss_active && packed_normal.x != 0u);
+  let eff_ssr_rough = mix(roughness, clearcoat_rough, clearcoat_factor);
   return DeferredLightingReflSssOut(
     vec4<f32>(lit_diffuse_direct, 0.0),
     vec4<f32>(refl_fallback, 1.0),
-    vec4<f32>(spec_env_response, roughness),
+    vec4<f32>(spec_env_response, eff_ssr_rough),
     vec4<f32>(sss_diff_out, f32(scatter_row)),
   );

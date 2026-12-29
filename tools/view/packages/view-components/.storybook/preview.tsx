@@ -31,7 +31,7 @@ const withForgeaxTheme: Decorator = (Story) => {
 const preview: Preview = {
   globalTypes: {
     theme: {
-      description: 'ForgeaX interface theme',
+      description: 'ForgeAX interface theme',
       defaultValue: 'light',
     },
   },

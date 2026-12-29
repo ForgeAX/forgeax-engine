@@ -1,5 +1,57 @@
 // Generated from the modeling kernel Rust C ABI. Run pnpm build:wasm to update.
-export type ModelingKernelWasmTier = 'poly' | 'partial' | 'full';
+export type ModelingKernelWasmTier = 'core' | 'poly' | 'partial' | 'full';
+
+export interface ModelingKernelCoreWasmExports {
+  readonly memory: WebAssembly.Memory;
+  mk_last_error_code(): number;
+  mk_last_error_field_len(): number;
+  mk_last_error_field_ptr(): number;
+  mk_last_error_reason_len(): number;
+  mk_last_error_reason_ptr(): number;
+  mk_last_error_site_ptr(): number;
+  mk_mesh_built_channel_meta(handle: bigint, index: number, outMetaPtr: number): number;
+  mk_mesh_built_layout_entry(handle: bigint, index: number, outMetaPtr: number): number;
+  mk_mesh_built_layout_len(handle: bigint): number;
+  mk_mesh_built_meta(handle: bigint, outMetaPtr: number): number;
+  mk_mesh_built_slot_name(handle: bigint, slot: number, outMetaPtr: number): number;
+  mk_mesh_built_submesh_meta(handle: bigint, index: number, outMetaPtr: number): number;
+  mk_scratch_ensure(minLen: number): number;
+  mk_solid_almost_touch(aH: bigint, bH: bigint, gapMin: number, gapMax: number, outF64Ptr: number): number;
+  mk_solid_assign_material(h: bigint, dirMask: number, angleDeg: number, slotNamePtr: number, slotNameLen: number, flags: number): bigint;
+  mk_solid_bevel(h: bigint, dirMask: number, angleDeg: number, dihedralDeg: number, width: number, segments: number, flags: number, tolerance: number): bigint;
+  mk_solid_box(sx: number, sy: number, sz: number, segX: number, segY: number, segZ: number, cx: number, cy: number, cz: number): bigint;
+  mk_solid_capsule(radius: number, cylLength: number, capSegs: number, radialSegs: number, cx: number, cy: number, cz: number): bigint;
+  mk_solid_clearance(aH: bigint, bH: bigint, outF64Ptr: number): number;
+  mk_solid_clone(h: bigint): bigint;
+  mk_solid_compute_normals(h: bigint, normalMode: number, sharpAngleDeg: number, flags: number): bigint;
+  mk_solid_cone(radius: number, height: number, radialSegs: number, openEnded: number, cx: number, cy: number, cz: number): bigint;
+  mk_solid_csg(targetH: bigint, csgOp: number, toolsPtr: number, toolCount: number, flags: number, tolerance: number): bigint;
+  mk_solid_cylinder(rTop: number, rBot: number, height: number, radialSegs: number, heightSegs: number, openEnded: number, cx: number, cy: number, cz: number): bigint;
+  mk_solid_drop(h: bigint): number;
+  mk_solid_export_render(h: bigint, outputMode: number, normalMode: number, sharpAngleDeg: number): number;
+  mk_solid_extrude(h: bigint, dirMask: number, angleDeg: number, distance: number, regionMode: number, flags: number): bigint;
+  mk_solid_extrude2d(ptsPtr: number, ptCount: number, loopsPtr: number, loopCount: number, depth: number, steps: number): bigint;
+  mk_solid_grounded(h: bigint, targetY: number, tol: number, outF64Ptr: number): number;
+  mk_solid_inset(h: bigint, dirMask: number, angleDeg: number, thickness: number, depth: number, regionMode: number, flags: number): bigint;
+  mk_solid_inspect(h: bigint, outF64Ptr: number, outU32Ptr: number): number;
+  mk_solid_live_count(): number;
+  mk_solid_loft(ptsPtr: number, ptCount: number, ringLensPtr: number, ringCount: number, flags: number): bigint;
+  mk_solid_merge(handlesPtr: number, count: number, flags: number): bigint;
+  mk_solid_mirror(h: bigint, axis: number, weldDist: number, flags: number): bigint;
+  mk_solid_remesh(h: bigint, targetEdge: number, iterations: number, constraintBits: number, flags: number): bigint;
+  mk_solid_revolve2d(ptsPtr: number, ptCount: number, angleDeg: number, segs: number, axis: number): bigint;
+  mk_solid_scatter(targetH: bigint, srcH: bigint, xformsPtr: number, count: number, transformMode: number, scatterOp: number, flags: number, tolerance: number): bigint;
+  mk_solid_scope_pop(token: number, keepPtr: number, keepCount: number): number;
+  mk_solid_scope_push(): number;
+  mk_solid_shell(h: bigint, openDirMask: number, angleDeg: number, thickness: number, shellDir: number, clamp: number, flags: number, tolerance: number): bigint;
+  mk_solid_simplify(h: bigint, targetTris: number, maxError: number, constraintBits: number, flags: number): bigint;
+  mk_solid_smooth_add(handlesPtr: number, count: number, voxelSize: number, radius: number, band: number, flags: number): bigint;
+  mk_solid_sphere(radius: number, segW: number, segH: number, cx: number, cy: number, cz: number): bigint;
+  mk_solid_sweep(pathPtr: number, pathCount: number, profilePtr: number, profileCount: number, flags: number, sharpAngleDeg: number, scaleStart: number, scaleEnd: number, twistDeg: number): bigint;
+  mk_solid_torus(majorR: number, minorR: number, radialSegs: number, tubularSegs: number, cx: number, cy: number, cz: number): bigint;
+  mk_solid_transform(h: bigint, mat4Ptr: number, flags: number): bigint;
+  mk_solid_unwrap_uvs(h: bigint, uvMode: number, seamAngleDeg: number, resolution: number, paddingPx: number, flags: number): bigint;
+}
 
 export interface ModelingKernelPolyWasmExports {
   readonly memory: WebAssembly.Memory;

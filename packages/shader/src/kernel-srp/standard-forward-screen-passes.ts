@@ -26,14 +26,9 @@ import {
   ATMOSPHERE_BACKGROUND_PRE_OPAQUE_EXTRA_KEY,
   hasPreOpaqueAtmosphereBackground,
   readGraphAtmosphereBundle,
-} from './features/atmosphere-sky-feature.js';
+} from './feature-keys.js';
 import type { CapsuleShadowRouteBProducer } from './features/capsule-shadow-feature.js';
-import {
-  addKernelPreOpaqueScreenSsaoPass,
-  addKernelScreenGtaoPasses,
-  type KernelHdrpAoShaders,
-  writeForwardScreenAoUniform,
-} from './features/gtao-feature.js';
+import type { KernelHdrpAoShaders } from './features/gtao-feature.js';
 import type { ProjectedDecalKernelFeatureHandle } from './features/projected-decal-feature.js';
 import {
   addForwardScreenData,
@@ -301,7 +296,8 @@ function packRouteAViewUniform(
   splitPlanes: Float32Array,
 ): void {
   viewOut.fill(0);
-  viewOut.set(frame.camera.viewProj.subarray(0, 16), 0);
+  const cvp = frame.camera.viewProj;
+  for (let i = 0; i < 16; i++) viewOut[i] = cvp[i] as number;
   if (!kernelMat4Invert(frame.camera.viewProj, invVpScratch)) {
     invVpScratch.set(ROUTE_A_IDENTITY_MAT4);
   }
@@ -851,7 +847,7 @@ function addForwardScreenVisibility(
   const { topology, targets, deps } = input;
   const aoRes =
     topology.forwardGtao === true
-      ? addKernelScreenGtaoPasses(builder, {
+      ? (shaders.addScreenGtaoPasses?.(builder, {
           mainDepth: input.depthSource,
           sceneTemporal: targets.extras.sceneTemporal,
           destination: aoDestRes.value,
@@ -869,8 +865,8 @@ function addForwardScreenVisibility(
           shaders,
           targets,
           onHistoryAdvance: deps?.onGtaoHistoryAdvance,
-        })
-      : addKernelPreOpaqueScreenSsaoPass(builder, {
+        }) ?? ok(undefined))
+      : (shaders.addPreOpaqueScreenSsaoPass?.(builder, {
           mainDepth: input.depthSource,
           hzb,
           destination: aoDestRes.value,
@@ -880,7 +876,7 @@ function addForwardScreenVisibility(
           levels: topology.forwardAoLevels,
           resolutionScale: topology.forwardSsaoScale,
           targets,
-        });
+        }) ?? ok(undefined));
   if (!aoRes.ok) return aoRes;
   return aoDestRes;
 }
@@ -1017,6 +1013,7 @@ interface RouteAPrepareState {
 interface RouteAPrepareConfig {
   readonly admission: Extract<ForwardShadowAdmission, { mode: 'screen' }>;
   readonly routeAShaders: ForwardDirectionalShadowRouteAShaders;
+  readonly hdrpAoShaders: KernelHdrpAoShaders | undefined;
   readonly wantAo: boolean;
   readonly aoSource: 0 | 1 | 2;
   readonly hzbMipCount: number;
@@ -1262,7 +1259,7 @@ function prepareRouteAViewUniforms(
     cascadeBlend,
     state.splitPlanesScratch,
   );
-  writeForwardScreenAoUniform(
+  config.hdrpAoShaders?.writeForwardScreenAoUniform?.(
     state.ssaoF32,
     state.invProjScratch,
     frame,
@@ -1383,6 +1380,7 @@ export function addForwardScreenSurfacePhase(
   const config: RouteAPrepareConfig = {
     admission,
     routeAShaders,
+    hdrpAoShaders: deps.hdrpAoShaders,
     wantAo,
     aoSource: resolvedAo !== undefined ? 2 : hzbTex !== undefined ? 1 : 0,
     hzbMipCount,
@@ -1500,7 +1498,7 @@ export function tryAddForwardHdrpScreenSsaoPass(
   const hzbEncoding = shouldUseInlineSsrRawDepthHzb(topology) ? 'device' : 'view';
   const aoRes =
     topology.forwardGtao === true
-      ? addKernelScreenGtaoPasses(builder, {
+      ? (deps.hdrpAoShaders.addScreenGtaoPasses?.(builder, {
           mainDepth: screenDepth,
           sceneTemporal: targets.extras.sceneTemporal,
           destination,
@@ -1518,8 +1516,8 @@ export function tryAddForwardHdrpScreenSsaoPass(
           shaders: deps.hdrpAoShaders,
           targets,
           onHistoryAdvance: deps.onGtaoHistoryAdvance,
-        })
-      : addKernelPreOpaqueScreenSsaoPass(builder, {
+        }) ?? ok(undefined))
+      : (deps.hdrpAoShaders.addPreOpaqueScreenSsaoPass?.(builder, {
           mainDepth: screenDepth,
           hzb: hzbRes.value,
           destination,
@@ -1530,6 +1528,6 @@ export function tryAddForwardHdrpScreenSsaoPass(
           height: scaled.height,
           shaders: deps.hdrpAoShaders,
           targets,
-        });
+        }) ?? ok(undefined));
   return aoRes.ok ? ok(true) : aoRes;
 }

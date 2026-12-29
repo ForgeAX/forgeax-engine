@@ -1,9 +1,9 @@
+import { STANDARD_MATERIAL_LOBES_WGSL_ASSETS } from '../../kernel/wgsl-slices/standard-material-lobes.js';
 // Single-source Compact GBuffer compute shading generator (@compute @workgroup_size(64)).
 // Shares the exact Standard surface evaluation and encodeCompactStandardGBuffer logic with
 // fs_gbuffer_compact, emitted into a single @group(0) layout compatible with dispatchIndirect.
 
 import {
-  PHYSICAL_IRIDESCENCE_WGSL,
   STANDARD_GBUFFER_OUTPUT_WGSL,
   STANDARD_GBUFFER_WGSL,
   TBN_FULL_WGSL,
@@ -13,8 +13,8 @@ import {
   analyzeSurfaceV1Module,
   buildFragmentMaterialSamplingWgsl,
   buildSharedCompactGbufferAssignWgsl,
-  PIPELINE_WGSL_ASSETS,
-} from '../../kernel/index.js';
+} from '../../kernel/standard-material-lobes-wgsl.js';
+import { getPhysicalMaterialWgsl } from '../../physical-material-registry.js';
 import {
   KERNEL_SCENE_OBJECT,
   KERNEL_STANDARD_VIEW_UNIFORM,
@@ -146,7 +146,7 @@ function buildComputeMaterialUniformWgsl(
     Math.trunc(extraParamVec4Count),
   );
   const extraField = extraVec4Count > 0 ? `\n  extra: array<vec4<f32>, ${extraVec4Count}>,` : '';
-  return PIPELINE_WGSL_ASSETS['material/standard/lobes/uniform'].replaceAll(
+  return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/uniform'].replaceAll(
     '__FX_TPL_0__',
     String(extraField),
   );
@@ -336,12 +336,11 @@ function buildCoreGroup0Bindings(
 
 function buildComputeUvHelperChunkWgsl(plan: ResolvedMaterialGroup1Plan): string {
   if (plan.tierIndex === 0) {
-    return PIPELINE_WGSL_ASSETS['material/standard/lobes/plan'];
+    return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/plan'];
   }
-  return PIPELINE_WGSL_ASSETS['material/standard/lobes/triplanar-eval-tier1-slot-uv'].replaceAll(
-    '__FX_TPL_0__',
-    '',
-  );
+  return STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+    'material/standard/lobes/triplanar-eval-tier1-slot-uv'
+  ].replaceAll('__FX_TPL_0__', '');
 }
 
 const COMPACT_SHADE_STRUCTURAL_KEY_COVERED_FIELDS = {
@@ -658,10 +657,11 @@ export function buildVisibilityCompactShadeProgram(
     includeTriplanarHelpers: hasTriplanar,
   });
   const uvHelperWgsl = buildComputeUvHelperChunkWgsl(plan);
-  const hasIridescence = (key.layerBits & 16) !== 0;
-  const iridescenceChunk = hasIridescence ? PHYSICAL_IRIDESCENCE_WGSL : '';
+  const hasIridescence =
+    (key.layerBits & 16) !== 0 && Boolean(getPhysicalMaterialWgsl().iridescence);
+  const iridescenceChunk = hasIridescence ? (getPhysicalMaterialWgsl().iridescence ?? '') : '';
   const iridescenceEval = hasIridescence
-    ? '\n  if (irid_strength > 0.0) { f0_dielectric = evaluateIridescenceFresnel(f0_dielectric, irid_strength, irid_ior, irid_thickness_nm); }'
+    ? '\n  if (irid_strength > 0.0) { f0_dielectric = evaluateIridescenceIblF0(f0_dielectric, saturate(specular_intensity), irid_strength, irid_ior, irid_thickness_nm, max(dot(n, v_dir_early), 0.001)); }'
     : '';
   const surfaceModuleChunk = surface.hasModule
     ? `var<private> p_vis_duv_dx: array<vec2<f32>, 8>;\nvar<private> p_vis_duv_dy: array<vec2<f32>, 8>;\nvar<private> p_vis_surface_mip_bias: f32;\n${surface.preambleWgsl}\n${surface.cleanedWgsl}`

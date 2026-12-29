@@ -3,8 +3,11 @@ import type {
   KernelStandardFrameInput,
   KernelStandardLightInput,
 } from '@forgeax/engine-shader/kernel-srp';
-import { kernelMat4Invert, kernelMat4Multiply } from '@forgeax/engine-shader/kernel-srp';
-import { invertProjectionMat4 } from './features/gtao-feature.js';
+import {
+  invertKernelProjectionMat4,
+  kernelMat4Invert,
+  kernelMat4Multiply,
+} from '@forgeax/engine-shader/kernel-srp';
 
 export interface ForwardShadowUniformPackScratch {
   readonly out: Float32Array;
@@ -34,11 +37,12 @@ function packForwardShadowMatrices(
   }
   out.set(invViewProjScratch, 0);
   if (input.camera.view !== undefined && input.camera.view.length >= 16) {
-    out.set(input.camera.view.subarray(0, 16), 16);
+    const v = input.camera.view;
+    for (let i = 0; i < 16; i++) out[16 + i] = v[i] as number;
   } else {
     writeIdentityMat4(out, 16);
   }
-  invertProjectionMat4(input.camera.proj, invProjScratch);
+  invertKernelProjectionMat4(input.camera.proj, invProjScratch);
   out.set(invProjScratch, 32);
   for (let s = 0; s < 4; s++) {
     const vol = spotVols[s];

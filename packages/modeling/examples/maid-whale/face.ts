@@ -1,4 +1,5 @@
-import { type FaceSelector, type Model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { decalBoxes } from './head-plan.ts';
 
 /**

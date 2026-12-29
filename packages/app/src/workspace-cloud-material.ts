@@ -4,8 +4,8 @@ import {
   type CloudParameterValue,
   cloudMaterialInstanceKind,
   cloudMaterialKind,
-  type MediumSample,
   resolveCloudParameters,
+  type VolumeMaterialSettings,
 } from '@forgeax/engine-render/authoring';
 import type { EngineWorkspaceAssetBinding } from './workspace';
 
@@ -13,11 +13,9 @@ export interface WorkspaceCloudMaterialInspection {
   readonly publication?: EngineWorkspaceAssetBinding['publication'];
   readonly meta: {
     readonly kind: 'cloud-material' | 'cloud-material-instance';
-    readonly model: 'uniform' | 'program';
+    readonly settings: VolumeMaterialSettings;
     readonly material?: { readonly guid: string; readonly kind: 'cloud-material' };
-    readonly sample?: MediumSample;
     readonly cookIdentity: string;
-    readonly densityKernelIdentity?: string;
     readonly variants: readonly {
       readonly programIdentity: string;
       readonly programDigest: string;
@@ -25,7 +23,6 @@ export interface WorkspaceCloudMaterialInspection {
       readonly staticValues: Readonly<Record<string, boolean>>;
       /** The Registry-resolved static choice, not a rendered-frame observation. */
       readonly selected: boolean;
-      readonly renderer?: { readonly programDigest: string };
     }[];
     readonly declaredDependencies: readonly {
       readonly guid: string;
@@ -104,13 +101,9 @@ export async function inspectWorkspaceCloudMaterial(
         ...(source?.publication ? { publication: structuredClone(source.publication) } : {}),
         meta: {
           kind,
-          model: material.model,
+          settings: structuredClone(material.settings),
           ...(instance ? { material: { guid: instance.material, kind: 'cloud-material' } } : {}),
-          ...(material.sample ? { sample: structuredClone(material.sample) } : {}),
           cookIdentity: material.cookIdentity,
-          ...(material.densityKernelIdentity === undefined
-            ? {}
-            : { densityKernelIdentity: material.densityKernelIdentity }),
           variants: material.variants.map((variant) => ({
             programIdentity: variant.programIdentity,
             programDigest: variant.programDigest,
@@ -119,9 +112,6 @@ export async function inspectWorkspaceCloudMaterial(
             selected: Object.entries(variant.staticValues).every(
               ([name, value]) => values[name] === value,
             ),
-            ...(variant.renderer === undefined
-              ? {}
-              : { renderer: { programDigest: variant.renderer.programDigest } }),
           })),
           declaredDependencies: declaredDependencies.slice(0, 512),
           dependenciesTruncated: declaredDependencies.length > 512,

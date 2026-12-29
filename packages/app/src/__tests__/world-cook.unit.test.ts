@@ -4,10 +4,15 @@ import {
   createPlaneGeometry,
 } from '@forgeax/engine-geometry';
 import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
-import { ColliderShapeValue } from '@forgeax/engine-physics';
+import {
+  Collider,
+  ColliderShapeValue,
+  installPhysicsDomainHooks,
+  RigidBody,
+} from '@forgeax/engine-physics';
 import { validateWorldAsset } from '@forgeax/engine-scene';
 import type { Asset, MeshAsset, SceneAsset, SceneEntity } from '@forgeax/engine-types';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { LEVEL_STREAMING_SOURCE_COMPONENTS } from '../levels/source-preflight';
 import { cookWorld, type WorldCookInput } from '../streaming/cook/world-cook';
 
@@ -60,6 +65,9 @@ const scene = (output: { outputs: Readonly<Record<string, Asset>> }, key: string
   output.outputs[key] as SceneAsset;
 
 describe('cookWorld', () => {
+  beforeAll(() => {
+    installPhysicsDomainHooks();
+  });
   it('puts each root and what hangs under it into the cell under its bounds centre', () => {
     const cooked = cook({
       a: prop(5, 5),
@@ -172,7 +180,11 @@ describe('cookWorld', () => {
     expect(far).toMatchObject({ id: '0_5_0', objects: guid('world/objects/0_5_0'), entities: 1 });
     expect(scene(cooked, 'world/cell/0_5_0').entities).toEqual({});
     // What the static Scenes hold is what the static Level contract admits.
-    const admitted = new Set(LEVEL_STREAMING_SOURCE_COMPONENTS.map((component) => component.name));
+    const admitted = new Set(
+      [...LEVEL_STREAMING_SOURCE_COMPONENTS, Collider, RigidBody].map(
+        (component) => component.name,
+      ),
+    );
     for (const cell of cooked.world.cells)
       for (const entity of Object.values(scene(cooked, `world/cell/${cell.id}`).entities))
         for (const name of Object.keys(entity.components)) expect(admitted.has(name)).toBe(true);

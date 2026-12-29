@@ -1,5 +1,6 @@
 import { type BrowserFrameCompleted, FORGEAX_FRAME_COMPLETED_EVENT } from '@forgeax/engine-app';
 import { createApp } from '@forgeax/engine-app/browser';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { expect, it } from 'vitest';
 import {
   OCCLUSION_TIERS_HIDDEN,
@@ -31,7 +32,15 @@ async function cullsHiddenBoxes(tier: Tier): Promise<void> {
   const local =
     tier === 'local'
       ? (
-          await createApp(canvas, { plugins: [occlusionTiersPlugin], configuration }, bundler)
+          await createApp(
+            canvas,
+            {
+              plugins: [occlusionTiersPlugin],
+              configuration,
+              renderPlugins: [standard3dBrowserPlugin()],
+            },
+            bundler,
+          )
         ).unwrap()
       : undefined;
   const remote =
@@ -41,6 +50,7 @@ async function cullsHiddenBoxes(tier: Tier): Promise<void> {
             canvas,
             {
               configuration,
+              renderPlugins: [standard3dBrowserPlugin()],
               execution: {
                 workers: { engine: true, render: tier === 'split Worker', kernels: false },
                 bootstrap: new URL('./occlusion-tiers-bootstrap.ts', import.meta.url),

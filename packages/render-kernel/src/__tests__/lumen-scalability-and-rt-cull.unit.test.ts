@@ -30,6 +30,7 @@ import {
   encodeRtCullConfigPairs,
   freezeRenderProfile,
   type KernelRtCullConfig,
+  KernelSrpHostBase,
   RT_CULL_TAG_EXTRA_VIEW_BASE,
   RT_CULL_TAG_FAR_FIELD_MAX_DISTANCE,
   RT_CULL_TAG_FLAGS,
@@ -165,6 +166,8 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       maxReflectionBounces: 1,
       hitLightingAllowed: false,
       lightingMode: 'surface-cache',
+      waterReflectionsAllowed: false,
+      frontLayerReflectionsAllowed: false,
       secondaryReflectionsAllowed: false,
       rtSkinningEnabled: false,
       maxDynamicBlasUpdatesPerFrame: 1000,
@@ -183,8 +186,14 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       shortRangeAoDownsampleFactor: 1,
       shortRangeAoSliceCount: 1,
       shortRangeAoBentNormal: false,
-      tvGridPixelSize: 64,
+      shortRangeAoHardwareRayTracing: false,
+      tvGridPixelSize: 128,
       tvSpatialFilter: false,
+      tvTraceFromVolume: false,
+      tvRcGridRes: 12,
+      tvRcProbeResolution: 8,
+      tvRcTraceBudget: 30,
+      tvTracingOctRes: 3,
       reflMaxRoughnessForFoliage: 0.2,
       reflFrontLayerEnable: false,
       tlasBuildMode: 'fast-build',
@@ -205,7 +214,9 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       maxReflectionBounces: 1,
       hitLightingAllowed: false,
       lightingMode: 'surface-cache',
-      secondaryReflectionsAllowed: false,
+      waterReflectionsAllowed: true,
+      frontLayerReflectionsAllowed: false,
+      secondaryReflectionsAllowed: true,
       rtSkinningEnabled: true,
       maxDynamicBlasUpdatesPerFrame: 0,
       reflectionsDownsampleFactor: 2,
@@ -223,8 +234,14 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       shortRangeAoDownsampleFactor: 2,
       shortRangeAoSliceCount: 2,
       shortRangeAoBentNormal: false,
+      shortRangeAoHardwareRayTracing: false,
       tvGridPixelSize: 64,
       tvSpatialFilter: true,
+      tvTraceFromVolume: false,
+      tvRcGridRes: 24,
+      tvRcProbeResolution: 8,
+      tvRcTraceBudget: 70,
+      tvTracingOctRes: 3,
       reflMaxRoughnessForFoliage: 0.2,
       reflFrontLayerEnable: false,
       tlasBuildMode: 'fast-build',
@@ -245,6 +262,8 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       maxReflectionBounces: 2,
       hitLightingAllowed: true,
       lightingMode: 'surface-cache',
+      waterReflectionsAllowed: true,
+      frontLayerReflectionsAllowed: true,
       secondaryReflectionsAllowed: true,
       rtSkinningEnabled: true,
       maxDynamicBlasUpdatesPerFrame: 0,
@@ -263,8 +282,14 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       shortRangeAoDownsampleFactor: 1,
       shortRangeAoSliceCount: 2,
       shortRangeAoBentNormal: true,
+      shortRangeAoHardwareRayTracing: false,
       tvGridPixelSize: 32,
       tvSpatialFilter: true,
+      tvTraceFromVolume: true,
+      tvRcGridRes: 24,
+      tvRcProbeResolution: 8,
+      tvRcTraceBudget: 100,
+      tvTracingOctRes: 3,
       reflMaxRoughnessForFoliage: 0.4,
       reflFrontLayerEnable: false,
       tlasBuildMode: 'fast-trace',
@@ -287,6 +312,8 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       maxReflectionBounces: 2,
       hitLightingAllowed: true,
       lightingMode: 'hit-lighting-for-reflections',
+      waterReflectionsAllowed: true,
+      frontLayerReflectionsAllowed: true,
       secondaryReflectionsAllowed: true,
       rtSkinningEnabled: true,
       maxDynamicBlasUpdatesPerFrame: 0,
@@ -305,8 +332,14 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       shortRangeAoDownsampleFactor: 1,
       shortRangeAoSliceCount: 2,
       shortRangeAoBentNormal: true,
+      shortRangeAoHardwareRayTracing: false,
       tvGridPixelSize: 32,
       tvSpatialFilter: true,
+      tvTraceFromVolume: true,
+      tvRcGridRes: 24,
+      tvRcProbeResolution: 16,
+      tvRcTraceBudget: 350,
+      tvTracingOctRes: 4,
       reflMaxRoughnessForFoliage: 0.4,
       reflFrontLayerEnable: true,
       tlasBuildMode: 'fast-trace',
@@ -603,6 +636,29 @@ describe('P0-9 Per-View FLumenViewState Isolation & P0-10 RC/TV Scalability Help
       expect(high.reflFrontLayerEnable).toBe(false);
       expect(high.tlasBuildMode).toBe('fast-build');
       expect(high.skeletalMeshCards).toBe(true);
+      expect(high.secondaryReflectionsAllowed).toBe(true);
+    }
+    // P0-08: High tier allows SLW water reflections while blocking authored reflFrontLayerEnable=true
+    // (UE BaseScalability.ini FrontLayer.Allow=0 at High, Allow=1 at Epic).
+    const highWithFrontLayer = resolveGiQuality(
+      { mode: 'lumen-hwrt', reflFrontLayerEnable: true },
+      'high',
+      'high',
+    );
+    expect(highWithFrontLayer.mode).toBe('lumen-hwrt');
+    if (highWithFrontLayer.mode === 'lumen-hwrt') {
+      expect(highWithFrontLayer.secondaryReflectionsAllowed).toBe(true);
+      expect(highWithFrontLayer.reflFrontLayerEnable).toBe(false);
+    }
+    const epicWithFrontLayer = resolveGiQuality(
+      { mode: 'lumen-hwrt', reflFrontLayerEnable: true },
+      'epic',
+      'epic',
+    );
+    expect(epicWithFrontLayer.mode).toBe('lumen-hwrt');
+    if (epicWithFrontLayer.mode === 'lumen-hwrt') {
+      expect(epicWithFrontLayer.secondaryReflectionsAllowed).toBe(true);
+      expect(epicWithFrontLayer.reflFrontLayerEnable).toBe(true);
     }
     const ultra = resolveGiQuality({ mode: 'lumen-hwrt' }, 'ultra', 'ultra');
     expect(ultra.mode).toBe('lumen-hwrt');
@@ -618,5 +674,243 @@ describe('P0-9 Per-View FLumenViewState Isolation & P0-10 RC/TV Scalability Help
       expect(ultra.reflFrontLayerEnable).toBe(true);
       expect(ultra.tlasBuildMode).toBe('fast-trace');
     }
+  });
+
+  it('P0-02: hot-switches active Lumen parameters, RT cull config, and graph invalidation in setQualityBudgets', () => {
+    const setParamsCalls: Record<string, unknown>[] = [];
+    const invalidateGraph = vi.fn();
+    let rtCullConfig: KernelRtCullConfig | undefined;
+    const setRtCullConfig = vi.fn((cfg: KernelRtCullConfig | undefined) => {
+      rtCullConfig = cfg;
+    });
+
+    class TestHost extends KernelSrpHostBase {
+      constructor(renderer: unknown, kernel: unknown, assets: unknown, fakeLumen: unknown) {
+        super(
+          renderer as never,
+          kernel as never,
+          assets as never,
+          'rgba16float',
+          'bgra8unorm',
+          'lumen-hwrt',
+        );
+        this.srp.lumen = fakeLumen as never;
+      }
+    }
+
+    let latestSnap = {
+      maxDistance: 200,
+      farFieldMaxDistance: 1000,
+      rtSkinningEnabled: true,
+      maxDynamicBlasUpdatesPerFrame: 0,
+      tlasBuildMode: 'fast-build' as const,
+      skeletalMeshCards: true,
+      cardTexelDensityScale: 100,
+      cardMinResolution: 4 as const,
+      cardMaxResolution: 512 as const,
+      cardClipSphereRadius: 0,
+    };
+    let latestParams: Record<string, unknown> = {
+      mode: 'screen-probe',
+      giEnabled: true,
+      reflectionsEnabled: true,
+      spDownsampleFactor: 16,
+    };
+    const setFeatureEnabled = vi.fn(() => true);
+    const fakeLumen = {
+      feature: { name: 'lumen-hwrt' },
+      setParams: (p: Record<string, unknown>) => {
+        setParamsCalls.push(p);
+        latestParams = { ...latestParams, ...p };
+        latestSnap = {
+          ...latestSnap,
+          ...(p.rtSkinningEnabled !== undefined
+            ? { rtSkinningEnabled: p.rtSkinningEnabled as boolean }
+            : {}),
+          ...(p.maxDynamicBlasUpdatesPerFrame !== undefined
+            ? { maxDynamicBlasUpdatesPerFrame: p.maxDynamicBlasUpdatesPerFrame as number }
+            : {}),
+          ...(p.tlasBuildMode !== undefined
+            ? { tlasBuildMode: p.tlasBuildMode as 'fast-build' | 'fast-trace' }
+            : {}),
+          ...(p.skeletalMeshCards !== undefined
+            ? { skeletalMeshCards: p.skeletalMeshCards as boolean }
+            : {}),
+          ...(p.cardTexelDensityScale !== undefined
+            ? { cardTexelDensityScale: p.cardTexelDensityScale as number }
+            : {}),
+          ...(p.cardMinResolution !== undefined
+            ? { cardMinResolution: p.cardMinResolution as 2 | 4 }
+            : {}),
+          ...(p.cardMaxResolution !== undefined
+            ? { cardMaxResolution: p.cardMaxResolution as 256 | 512 }
+            : {}),
+          ...(p.cardClipSphereRadius !== undefined
+            ? { cardClipSphereRadius: p.cardClipSphereRadius as number }
+            : {}),
+        };
+      },
+      getParams: () => latestParams,
+      getRtCullParams: () => latestSnap,
+    };
+    const fakeRenderer = {
+      invalidateFeatureGraph: invalidateGraph,
+      setDefaultShadowMapSize: vi.fn(),
+      setFeatureEnabled,
+      getExecutedPassNames: () => [] as string[],
+      setMotionBlurVelocityViewProvider: vi.fn(),
+    };
+    const fakeKernel = {
+      getRtCullConfig: () => rtCullConfig,
+      setRtCullConfig,
+    };
+    const host = new TestHost(fakeRenderer, fakeKernel, {}, fakeLumen);
+
+    const tierGroups = (tier: 'low' | 'medium' | 'high' | 'epic' | 'cinematic') => ({
+      resolution: tier,
+      shadows: tier,
+      ambientOcclusion: tier,
+      reflections: tier,
+      globalIllumination: tier,
+      volumetrics: tier,
+      textures: tier,
+      shading: tier,
+    });
+
+    // 1. Before any camera RT cull config exists, setQualityBudgets must NOT invent a fake cameraPos.
+    host.setQualityBudgets(resolveRenderQualityBudgets(tierGroups('high')));
+    expect(setParamsCalls).toHaveLength(1);
+    expect(setParamsCalls[0]).toMatchObject({
+      mode: 'screen-probe',
+      rcTraceBudget: 100,
+      spDownsampleFactor: 32,
+      tlasBuildMode: 'fast-build',
+      secondaryReflectionsAllowed: true,
+      frontLayerReflectionsAllowed: false,
+    });
+    expect(setRtCullConfig).not.toHaveBeenCalled();
+    expect(invalidateGraph).toHaveBeenCalledTimes(1);
+
+    // 2. Once RT cull config is active, hot-switching High -> Epic refreshes RT cull + TLAS BuildMode live
+    //    AND invalidates the graph because reflectionsDownsampleFactor changed (2 -> 1).
+    rtCullConfig = { cameraPos: [12, 3, -8], maxDistance: 200 };
+    host.setQualityBudgets(resolveRenderQualityBudgets(tierGroups('epic')));
+    expect(setParamsCalls).toHaveLength(2);
+    expect(setParamsCalls[1]).toMatchObject({
+      mode: 'screen-probe',
+      rcTraceBudget: 150,
+      spDownsampleFactor: 16,
+      tlasBuildMode: 'fast-trace',
+      reflectionsDownsampleFactor: 1,
+      frontLayerReflectionsAllowed: true,
+    });
+    expect(setRtCullConfig).toHaveBeenCalledTimes(1);
+    expect(rtCullConfig).toMatchObject({
+      cameraPos: [12, 3, -8],
+      tlasBuildMode: 'fast-trace',
+      cardMinResolution: 2,
+    });
+    expect(invalidateGraph).toHaveBeenCalledTimes(2);
+
+    // 2b. Epic -> Cinematic keeps gather, reflectionsEnabled, and reflectionsDownsampleFactor identical
+    //     -> zero unnecessary graph invalidation.
+    host.setQualityBudgets(resolveRenderQualityBudgets(tierGroups('cinematic')));
+    expect(invalidateGraph).toHaveBeenCalledTimes(2);
+
+    // 3. Hot-switching Cinematic -> Medium changes gather & reflectionsEnabled -> invalidates graph & updates RT cull.
+    host.setQualityBudgets(resolveRenderQualityBudgets(tierGroups('medium')));
+    expect(setParamsCalls[3]).toMatchObject({
+      mode: 'irradiance-field',
+      rcTraceBudget: 64,
+      reflectionsEnabled: false,
+      rtSkinningEnabled: false,
+      cardClipSphereRadius: 25,
+    });
+    expect(rtCullConfig).toMatchObject({
+      cameraPos: [12, 3, -8],
+      rtSkinningEnabled: false,
+      maxDynamicBlasUpdatesPerFrame: 1000,
+      cardClipSphereRadius: 25,
+      skeletalMeshCards: false,
+    });
+    expect(invalidateGraph).toHaveBeenCalledTimes(3);
+
+    // 4. H06: Hot-switching Medium -> Low disables Lumen, syncs lumenActive=false, calls setFeatureEnabled(false),
+    //    clears RT cull config, and reports inactive GI diagnostics.
+    host.setQualityBudgets(resolveRenderQualityBudgets(tierGroups('low')));
+    expect(setParamsCalls[4]).toMatchObject({ mode: 'off', reflectionsEnabled: false });
+    expect((host as unknown as { srp: { lumenActive: boolean } }).srp.lumenActive).toBe(false);
+    expect(setFeatureEnabled).toHaveBeenLastCalledWith('lumen-hwrt', false);
+    expect(rtCullConfig).toBeUndefined();
+    expect(host.getGiDiagnostics().active).toBe(false);
+    expect(invalidateGraph).toHaveBeenCalledTimes(4);
+
+    // 5. H06: Partial enableLumenHwrt({ giIntensity }) while mode === 'off' must NOT falsely flip lumenActive=true.
+    host.enableLumenHwrt({ giIntensity: 1.5 });
+    expect((host as unknown as { srp: { lumenActive: boolean } }).srp.lumenActive).toBe(false);
+
+    // 6. H06: Re-enabling via High tier turns lumenActive back on, and direct setParams({ mode: 'off' }) syncs immediately.
+    host.setQualityBudgets(resolveRenderQualityBudgets(tierGroups('high')));
+    expect((host as unknown as { srp: { lumenActive: boolean } }).srp.lumenActive).toBe(true);
+    expect(setFeatureEnabled).toHaveBeenLastCalledWith('lumen-hwrt', true);
+    fakeLumen.setParams({ mode: 'off' });
+    expect((host as unknown as { srp: { lumenActive: boolean } }).srp.lumenActive).toBe(false);
+    expect(host.getGiDiagnostics().active).toBe(false);
+
+    // 7. H07: Lumen active enables shouldRecordSceneVelocity and 3D depth velocity (rg32uint) without TSR.
+    fakeLumen.setParams({ mode: 'screen-probe', giEnabled: true });
+    const srp = host as unknown as {
+      srp: {
+        lumenActive: boolean;
+        tsrFeatureActive: boolean;
+        sceneVelocity: unknown;
+        syncVelocityDraws: (active: boolean, drs: boolean, getDraws: () => unknown[]) => void;
+      };
+      shouldRecordSceneVelocity: (
+        isComp: boolean,
+        visActive: boolean,
+        cam: Record<string, unknown>,
+      ) => boolean;
+    };
+    expect(srp.srp.lumenActive).toBe(true);
+    expect(srp.srp.tsrFeatureActive).toBe(false);
+    expect(srp.shouldRecordSceneVelocity(false, false, { sampleCount: 1 })).toBe(true);
+    const setEmitDepthVelocity = vi.fn(() => true);
+    srp.srp.sceneVelocity = {
+      feature: { name: 'kernel.scene-velocity' },
+      setActive: () => false,
+      setEmitCoverage: () => false,
+      setEmitDepthVelocity,
+      setEmitMaterialClassification: () => false,
+      hasReactiveDraws: () => false,
+      setDraws: () => {},
+      isActive: () => true,
+      getVelocityViewBytes: () => undefined,
+    };
+    srp.srp.syncVelocityDraws(true, false, () => []);
+    expect(setEmitDepthVelocity).toHaveBeenCalledWith(true);
+
+    // 8. H06: Authored StandardGiProfile overrides survive setQualityBudgets switches while Low still disables Lumen.
+    (host as unknown as { authoredGiProfile: unknown }).authoredGiProfile = {
+      mode: 'lumen-hwrt',
+      giIntensity: 1.75,
+      maxDistance: 260,
+      reflectionsEnabled: false,
+    };
+    host.setQualityBudgets(resolveRenderQualityBudgets(tierGroups('epic')));
+    expect(setParamsCalls[setParamsCalls.length - 1]).toMatchObject({
+      mode: 'screen-probe',
+      giIntensity: 1.75,
+      maxDistance: 260,
+      reflectionsEnabled: false,
+      rcTraceBudget: 150,
+    });
+    host.setQualityBudgets(resolveRenderQualityBudgets(tierGroups('low')));
+    expect(setParamsCalls[setParamsCalls.length - 1]).toMatchObject({
+      mode: 'off',
+      giEnabled: false,
+      reflectionsEnabled: false,
+    });
+    expect(srp.srp.lumenActive).toBe(false);
   });
 });

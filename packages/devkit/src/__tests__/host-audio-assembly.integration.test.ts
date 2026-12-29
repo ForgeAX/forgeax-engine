@@ -39,6 +39,10 @@ it('projects the current Host audio consumer and resolves the native factory on 
   let createAudio: (() => Consumer) | undefined;
   let host: { readonly audio?: Consumer['engine'] } | undefined;
   try {
+    const namespace = '019fb7ce-4200-7000-8000-000000000100';
+    const parsed = PackageId.parse(namespace);
+    if (!parsed.ok) throw parsed.error;
+    const build = AssetGuid.format(AssetGuid.derive(parsed.value, 'plugin/build'));
     await mkdir(resolve(root, 'assets'));
     await writeFile(resolve(root, 'package.json'), '{"name":"host-audio","type":"module"}');
     await writeFile(
@@ -47,8 +51,41 @@ it('projects the current Host audio consumer and resolves the native factory on 
         id: 'host-audio',
         name: 'Host audio',
         schemaVersion: '3.0.0',
-        roots: {},
+        roots: { build },
       }),
+    );
+    await writeFile(
+      resolve(root, 'assets/build.pack.json'),
+      JSON.stringify({
+        schemaVersion: '3.0.0',
+        packageId: namespace,
+        assets: {
+          'plugin/build': {
+            kind: 'plugin',
+            payload: {
+              module: { specifier: './build.ts' },
+              config: {
+                configuration: {
+                  deviceProfile: 'HostAudioDevice',
+                  deviceProfiles: [
+                    {
+                      id: 'HostAudioDevice',
+                      extends: 'Default',
+                      settings: { audio: { host: { maxCachedBytes: 1024 } } },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      }),
+    );
+    await writeFile(
+      resolve(root, 'assets/build.ts'),
+      `export default {
+      provide: ['devkitAppOptions'], apply(ctx, config) { ctx.provide('devkitAppOptions', config); }
+    };`,
     );
     const facts = await readProjectFacts(root);
     if (!facts.ok) throw facts.error;
@@ -297,7 +334,9 @@ it('projects the main-realm audio engine used by the native backend into GameHos
       WebAudioEngine,
       webAudioPlugin,
       audioPlugin: () => ({ name: 'test-audio-systems', apply() {} }),
+      audioDecoderPlugin: () => ({ name: 'test-audio-decoder', apply() {} }),
       skinningPlugin: () => ({ name: 'test-skinning', apply() {} }),
+      installAudioHostHooks: () => {},
       createApp: async (
         _canvas: unknown,
         options: import('@forgeax/engine-app').CreateAppOptions,

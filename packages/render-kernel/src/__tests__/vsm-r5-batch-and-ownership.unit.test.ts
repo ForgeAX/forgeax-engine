@@ -1,13 +1,19 @@
 import {
   ClusterLodController,
-  normalizeVirtualShadowMapDynamicBudgetOptions,
+  isVirtualShadowMapPlanCurrent,
   resolveClusterLodConfig,
-  VirtualShadowMapController,
-  VsmDynamicBudgetFeedbackController,
 } from '@forgeax/engine-shader/kernel-srp';
-import { describe, expect, it } from 'vitest';
+import {
+  normalizeVirtualShadowMapDynamicBudgetOptions,
+  type PrepareVirtualShadowMapFrameInput,
+  VirtualShadowMapController,
+  VsmDeferredBufferRetirementQueue,
+  VsmDynamicBudgetFeedbackController,
+} from '@forgeax/engine-shader/srp-vsm';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 import type { FrameRecorder } from '../command-stream.js';
 import type { KernelAssetApi } from '../contract.js';
+import { ok } from '../errors.js';
 import type { BufferId, SamplerId, TextureId } from '../handles.js';
 import { WasmWgpuFrameReadbackPool } from '../wasm-wgpu-frame-readback-pool.js';
 
@@ -345,22 +351,43 @@ describe('VSM R5-01 & R5-02 batch boundaries and per-controller readback ownersh
     expect(h.pool.stats().mapAsyncCalls).toBe(2);
   });
 
-  it('R5-01: VirtualShadowMapController preserves intra-batch view state, rolls back projections & dirty boxes on batch abort, and preserves single-frame discardPreparedFrame', () => {
+  function createBatchFixture(onSubmittedWorkDone?: () => Promise<void>) {
+    const live = new Set<BufferId>();
+    const destroyed: BufferId[] = [];
+    const writes = new Map<BufferId, Uint8Array>();
     let nextBufId = 1;
     let nextTexId = 1;
     let nextShaderId = 1;
     let nextSamplerId = 1;
     const h = createSharedPoolAssets();
+    const unexpectedFrameCall = (): never => {
+      throw new Error('Unexpected frame call in the VSM ownership fixture');
+    };
     const fakeKernel = {
+      backendKind: 'rust-wasm-rhi' as const,
+      beginFrame: unexpectedFrameCall,
+      cull: unexpectedFrameCall,
+      submitFrame: unexpectedFrameCall,
       isDisposed: () => false,
       deviceLimits: () => ({ maxStorageBuffersPerShaderStage: 8 }),
-      waitSubmittedWorkDone: () => Promise.resolve(),
+      ...(onSubmittedWorkDone ? { onSubmittedWorkDone } : {}),
     };
     const fullAssets = {
       ...h.assets,
-      createBuffer: () => ({ ok: true as const, value: nextBufId++ as BufferId }),
-      writeBuffer: () => ({ ok: true as const, value: undefined }),
-      destroyBuffer: () => {},
+      createBuffer() {
+        const value = nextBufId++ as BufferId;
+        live.add(value);
+        return { ok: true as const, value };
+      },
+      writeBuffer(id: BufferId, offset: number, bytes: Uint8Array) {
+        if (offset === 0) writes.set(id, bytes.slice());
+        return { ok: true as const, value: undefined };
+      },
+      destroyBuffer(id: BufferId) {
+        live.delete(id);
+        destroyed.push(id);
+        return ok(undefined);
+      },
       createTexture: () => ({ ok: true as const, value: nextTexId++ }),
       destroyTexture: () => {},
       createSampler: () => ({ ok: true as const, value: nextSamplerId++ }),
@@ -369,8 +396,8 @@ describe('VSM R5-01 & R5-02 batch boundaries and per-controller readback ownersh
       destroyShaderProgram: () => {},
     } as unknown as KernelAssetApi;
 
-    const clusterController = new ClusterLodController(fakeKernel as never, fullAssets, () => true);
-    const vsm = new VirtualShadowMapController(fakeKernel as never, fullAssets);
+    const clusterController = new ClusterLodController(fakeKernel, fullAssets, () => true);
+    const vsm = new VirtualShadowMapController(fakeKernel, fullAssets);
     const makeInput = (camX: number) => ({
       supportsCompute: true,
       deferredPath: true,
@@ -380,6 +407,7 @@ describe('VSM R5-01 & R5-02 batch boundaries and per-controller readback ownersh
       hdrFormat: 'rgba16float' as GPUTextureFormat,
       camera: {
         position: [camX, 2.5, 0] as const,
+        viewProj: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -camX, -2.5, 0, 1]),
         viewMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -camX, -2.5, 0, 1]),
         projectionMatrix: new Float32Array(16),
       },
@@ -416,6 +444,764 @@ describe('VSM R5-01 & R5-02 batch boundaries and per-controller readback ownersh
       },
     });
 
+    return {
+      h,
+      vsm,
+      clusterController,
+      makeInput,
+      writes,
+      live,
+      destroyed,
+      fullAssets,
+      kernel: fakeKernel,
+    };
+  }
+
+  it.each([
+    'resolve',
+    'reject',
+    'throw',
+    'throw-after-flush',
+    'recover',
+  ] as const)('settles external retirement once during synchronous %s reentry', async (mode) => {
+    const queue = new VsmDeferredBufferRetirementQueue();
+    const error = new Error('completion registration failed');
+    const events: string[] = [];
+    const {
+      kernel,
+      vsm,
+      clusterController,
+      fullAssets: assets,
+      destroyed,
+    } = createBatchFixture(() => {
+      if (mode === 'throw') throw error;
+      if (mode === 'recover') queue.dropOnDeviceRecovery();
+      else queue.flushImmediate(assets, () => events.push('flush'));
+      if (mode === 'throw-after-flush') throw error;
+      return mode === 'reject' ? Promise.reject(error) : Promise.resolve();
+    });
+    try {
+      const buffer = assets.createBuffer({ size: 64, usage: 128 });
+      if (!buffer.ok) throw buffer.error;
+      const register = () =>
+        queue.retireBuffers({
+          kernel,
+          assets,
+          deviceEpoch: 1,
+          buffers: [buffer.value],
+          bytes: 64,
+          usedInSubmittedFrame: true,
+          countAsPoolRetirement: true,
+          onRetired: () => events.push('async'),
+        });
+      if (mode === 'throw' || mode === 'throw-after-flush') expect(register).toThrow(error);
+      else register();
+      const released = mode !== 'recover' && mode !== 'throw';
+      expect(events).toEqual(released ? ['flush'] : []);
+      expect(queue.pendingCount).toBe(0);
+      expect(queue.retiringBytes).toBe(0);
+      await Promise.resolve();
+      queue.flushImmediate(assets, () => events.push('late'));
+      expect(events).toEqual(released ? ['flush'] : []);
+      expect(destroyed).toEqual(released ? [buffer.value] : []);
+      if (mode === 'throw') assets.destroyBuffer(buffer.value);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it('keeps external queue subclasses and proxies independent of controller hooks', () => {
+    class GameQueue extends VsmDeferredBufferRetirementQueue {
+      generation = 7;
+      deviceGeneration = 23;
+      destroyBuffers(): never {
+        throw new Error('unrelated operation');
+      }
+    }
+    const queue = new Proxy(new GameQueue(), {
+      get(target, key, receiver) {
+        if (typeof key === 'symbol') throw new Error('unexpected public operation');
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const { kernel, vsm, clusterController, fullAssets: assets, destroyed } = createBatchFixture();
+    try {
+      const buffer = assets.createBuffer({ size: 64, usage: 128 });
+      if (!buffer.ok) throw buffer.error;
+      let calls = 0;
+      queue.retireBuffers({
+        kernel,
+        assets,
+        deviceEpoch: 1,
+        buffers: [buffer.value],
+        bytes: 64,
+        usedInSubmittedFrame: false,
+        countAsPoolRetirement: true,
+        onRetired: () => {
+          calls++;
+        },
+      });
+      queue.flushImmediate(assets, () => {
+        calls++;
+      });
+      queue.dropOnDeviceRecovery();
+      expect([calls, queue.generation, queue.deviceGeneration]).toEqual([1, 7, 23]);
+      expect(destroyed).toEqual([buffer.value]);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it('keeps ownership hooks off the public retirement queue contract', () => {
+    type Request = Parameters<VsmDeferredBufferRetirementQueue['retireBuffers']>[0];
+    expectTypeOf<Request>().toExtend<Record<string, unknown>>();
+    expectTypeOf<keyof VsmDeferredBufferRetirementQueue>().toEqualTypeOf<
+      'pendingCount' | 'retiringBytes' | 'retireBuffers' | 'dropOnDeviceRecovery' | 'flushImmediate'
+    >();
+  });
+
+  it.each([
+    'empty',
+    'immediate',
+    'fulfilled',
+    'rejected',
+    'metadata',
+    'closed',
+  ] as const)('preserves the public retirement callback receiver for %s requests', async (mode) => {
+    const queue = new VsmDeferredBufferRetirementQueue();
+    const deferred = mode === 'fulfilled' || mode === 'rejected';
+    const {
+      kernel,
+      vsm,
+      clusterController,
+      fullAssets: assets,
+      destroyed,
+    } = createBatchFixture(() =>
+      mode === 'rejected' ? Promise.reject(new Error('device lost')) : Promise.resolve(),
+    );
+    try {
+      const buffers: BufferId[] = [];
+      if (mode !== 'empty') {
+        const buffer = assets.createBuffer({ size: 64, usage: 128 });
+        if (!buffer.ok) throw buffer.error;
+        buffers.push(buffer.value);
+      }
+      const receivers: unknown[] = [];
+      const request = {
+        kernel,
+        assets,
+        deviceEpoch: 1,
+        buffers,
+        bytes: buffers.length * 64,
+        usedInSubmittedFrame: deferred,
+        countAsPoolRetirement: true,
+        onRetired(pool: boolean) {
+          expect(pool).toBe(true);
+          receivers.push(this);
+        },
+      };
+      // User metadata on a structural request does not control the queue.
+      if (mode === 'metadata') Object.assign(request, { isCurrent: false });
+      const input =
+        mode === 'closed'
+          ? new Proxy(request, {
+              get(target, key, receiver) {
+                if (!Object.hasOwn(target, key)) throw new Error('Undeclared retirement field');
+                return Reflect.get(target, key, receiver);
+              },
+            })
+          : request;
+      queue.retireBuffers(input);
+      expect(queue.pendingCount).toBe(deferred ? 1 : 0);
+      if (deferred) expect(receivers).toHaveLength(0);
+      await Promise.resolve();
+      expect(receivers).toHaveLength(1);
+      expect(receivers[0]).toBe(input);
+      expect(destroyed).toEqual(buffers);
+      expect(queue.pendingCount).toBe(0);
+      expect(queue.retiringBytes).toBe(0);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it.each([
+    'prepare',
+    'dispose',
+  ] as const)('supports a transparent controller proxy on %s', (step) => {
+    const { vsm, makeInput, clusterController, live } = createBatchFixture();
+    const proxy = new Proxy(vsm, {});
+    try {
+      must((step === 'prepare' ? proxy : vsm).prepareFrame(makeInput(0)));
+      expect(live.size).toBeGreaterThan(0);
+      proxy.dispose();
+      expect(live.size).toBe(0);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it('expires borrowed VSM buffers across replacement or discard without affecting other owners', () => {
+    const a = createBatchFixture();
+    const b = createBatchFixture();
+    try {
+      const plan = must(a.vsm.prepareFrame(a.makeInput(0)));
+      const copy = { ...plan, shaders: { ...plan.shaders } };
+      const other = must(b.vsm.prepareFrame(b.makeInput(0)));
+      a.vsm.commitPreparedFrame();
+      expect(isVirtualShadowMapPlanCurrent(copy)).toBe(true);
+      const next = must(a.vsm.prepareFrame(a.makeInput(1)));
+      expect(isVirtualShadowMapPlanCurrent(plan)).toBe(false);
+      expect(isVirtualShadowMapPlanCurrent(copy)).toBe(false);
+      expect(isVirtualShadowMapPlanCurrent(next)).toBe(true);
+      a.vsm.discardPreparedFrame();
+      expect(isVirtualShadowMapPlanCurrent(next)).toBe(false);
+      expect(isVirtualShadowMapPlanCurrent(other)).toBe(true);
+      b.vsm.recover();
+      expect(isVirtualShadowMapPlanCurrent(other)).toBe(false);
+    } finally {
+      a.vsm.dispose();
+      b.vsm.dispose();
+      a.clusterController.dispose();
+      b.clusterController.dispose();
+    }
+  });
+
+  it('keeps application lifecycle names available to controller subclasses', () => {
+    class GameController extends VirtualShadowMapController {
+      readonly preparing = 'scene';
+      readonly disposing = 'scene';
+      readonly disposeResources = 'scene';
+      readonly prepareCurrentFrame = 'scene';
+      readonly flushUpload = 'game';
+      readonly checkPreparation = 'game';
+      readonly writeFrameInput = 'game';
+    }
+    const { vsm, makeInput, fullAssets, kernel, clusterController, live } = createBatchFixture();
+    const custom = new GameController(kernel, fullAssets);
+    try {
+      must(custom.prepareFrame(makeInput(0)));
+      expect(custom.preparing).toBe('scene');
+      custom.dispose();
+      expect(custom.disposing).toBe('scene');
+      expect(live.size).toBe(0);
+    } finally {
+      custom.dispose();
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it('stops rolling back a replacement after its device is lost', () => {
+    const error = new Error('registration failed');
+    const { vsm, makeInput, clusterController, destroyed, fullAssets } = createBatchFixture(() => {
+      throw error;
+    });
+    const input = makeInput(0);
+    const prepare = (pages: number) =>
+      vsm.prepareFrame({
+        ...input,
+        options: { ...input.options, maxPhysicalPages: pages, dynamicBudget: false },
+      });
+    const destroy = fullAssets.destroyBuffer.bind(fullAssets);
+    try {
+      must(prepare(256));
+      vsm.commitPreparedFrame();
+      const before = destroyed.length;
+      fullAssets.destroyBuffer = (id) => {
+        const result = destroy(id);
+        if (destroyed.length === before + 1) vsm.recover();
+        return result;
+      };
+      expect(() => prepare(128)).toThrow(error);
+      expect(destroyed).toHaveLength(before + 1);
+      expect(vsm.currentPlan).toBeUndefined();
+      fullAssets.destroyBuffer = destroy;
+      must(prepare(128));
+      vsm.commitPreparedFrame();
+      expect(must(vsm.diagnostics).committedSubmissionSerial).toBe(2);
+    } finally {
+      fullAssets.destroyBuffer = destroy;
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it('withdraws the superseded plan before entering a completion hook', async () => {
+    let registrations = 0;
+    const { vsm, makeInput, clusterController } = createBatchFixture(() => {
+      registrations += 1;
+      vsm.commitPreparedFrame();
+      return Promise.resolve();
+    });
+    const input = makeInput(0);
+    const prepare = (pages: number) =>
+      vsm.prepareFrame({
+        ...input,
+        options: { ...input.options, maxPhysicalPages: pages, dynamicBudget: false },
+      });
+    try {
+      must(prepare(256));
+      vsm.commitPreparedFrame();
+      must(prepare(256));
+      const next = must(prepare(128));
+      expect(registrations).toBeGreaterThan(0);
+      expect(vsm.currentPlan).toBe(next);
+      expect(must(vsm.diagnostics).committedSubmissionSerial).toBe(1);
+      vsm.commitPreparedFrame();
+      await Promise.resolve();
+      expect(must(vsm.diagnostics).committedSubmissionSerial).toBe(2);
+      expect(must(vsm.diagnostics).lifecycle.pendingRetirements).toBe(0);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it.each([
+    'pool',
+    'projection',
+  ] as const)('withdraws a transferred %s when a later completion hook ends the batch', async (first) => {
+    const pending: (() => void)[] = [];
+    const { vsm, makeInput, clusterController, live } = createBatchFixture(() => {
+      if (pending.length === 1) vsm.endFrameBatch();
+      return new Promise<void>((resolve) => pending.push(resolve));
+    });
+    const input = makeInput(0);
+    const prepare = (grow: boolean) =>
+      vsm.prepareFrame({
+        ...input,
+        viewWidth: grow && first === 'projection' ? 512 : 256,
+        options: {
+          ...input.options,
+          captureProjectedShadow: true,
+          maxPhysicalPages: grow && first === 'pool' ? 128 : 256,
+          maxWindowClusterIndices: grow ? 65536 : 12,
+          maxRasterWindows: 16,
+          dynamicBudget: false,
+        },
+      });
+    try {
+      must(prepare(false));
+      vsm.commitPreparedFrame();
+      vsm.beginFrameBatch();
+      const prev = must(prepare(false));
+      vsm.commitPreparedFrame();
+      expect(prepare(true)).toBeUndefined();
+      expect(pending).toHaveLength(2);
+      expect(vsm.currentPlan).toBeUndefined();
+      if (first === 'pool') expect(must(vsm.diagnostics).buffers).toBeUndefined();
+      expect(must(vsm.diagnostics).activeBufferBytes).toBeGreaterThan(0);
+      expect(vsm.diagnostics?.lifecycle.pendingRetirements).toBe(1);
+      const old = first === 'pool' ? prev.depthPoolBuffer : prev.projectedShadowReadbackBuffer;
+      expect(live.has(old)).toBe(true);
+      for (const resolve of pending) resolve();
+      await Promise.resolve();
+      expect(live.has(old)).toBe(false);
+      expect(await vsm.readGpuAttribution()).toBeUndefined();
+      const retry = must(prepare(false));
+      expect(live.has(retry.depthPoolBuffer)).toBe(true);
+      expect(live.has(retry.projectedShadowReadbackBuffer)).toBe(true);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it.each([
+    'dispose',
+    'discardPreparedFrame',
+  ] as const)('hands off the old pool before immediate destruction triggers %s', (cancel) => {
+    const { vsm, makeInput, clusterController, live, destroyed, fullAssets } = createBatchFixture();
+    const input = makeInput(0);
+    const prepare = (pages: number) =>
+      vsm.prepareFrame({
+        ...input,
+        options: { ...input.options, maxPhysicalPages: pages, dynamicBudget: false },
+      });
+    try {
+      must(prepare(256));
+      vsm.commitPreparedFrame();
+      const destroy = fullAssets.destroyBuffer.bind(fullAssets);
+      let first = true;
+      fullAssets.destroyBuffer = (id) => {
+        const result = destroy(id);
+        if (first) {
+          first = false;
+          vsm[cancel]();
+        }
+        return result;
+      };
+      expect(prepare(128)).toBeUndefined();
+      expect(first).toBe(false);
+      expect(vsm.currentPlan).toBeUndefined();
+      if (cancel === 'discardPreparedFrame') {
+        const retry = must(prepare(256));
+        expect(live.has(retry.depthPoolBuffer)).toBe(true);
+      }
+      vsm.dispose();
+      expect(live.size).toBe(0);
+      expect(new Set(destroyed).size).toBe(destroyed.length);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it('publishes the successful retirement when a later group fails to register', async () => {
+    const pending: (() => void)[] = [];
+    const fault = new Error('Work completion unavailable');
+    const { vsm, makeInput, clusterController, live } = createBatchFixture(() => {
+      if (pending.length === 1) throw fault;
+      return new Promise<void>((resolve) => pending.push(resolve));
+    });
+    try {
+      const input = makeInput(0);
+      const first = must(vsm.prepareFrame(input));
+      vsm.commitPreparedFrame();
+      expect(() => vsm.prepareFrame({ ...input, options: { enabled: false } })).toThrow(fault);
+      expect(vsm.diagnostics?.lifecycle.pendingRetirements).toBe(1);
+      expect(vsm.diagnostics?.retiringBufferBytes).toBeGreaterThan(0);
+      expect(live.has(first.depthPoolBuffer)).toBe(true);
+      pending[0]?.();
+      await Promise.resolve();
+      expect(vsm.diagnostics?.lifecycle.pendingRetirements).toBe(0);
+      expect(live.has(first.depthPoolBuffer)).toBe(false);
+      expect(live.has(first.regularCastersBuffer)).toBe(true);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it('charges the optional projection buffer until its last reader completes', async () => {
+    const pending: (() => void)[] = [];
+    const { vsm, makeInput, clusterController, live } = createBatchFixture(
+      () => new Promise<void>((done) => pending.push(done)),
+    );
+    const input = makeInput(0);
+    const prepare = (captureProjectedShadow: boolean) => {
+      const plan = must(
+        vsm.prepareFrame({
+          ...input,
+          options: { ...input.options, captureProjectedShadow, dynamicBudget: false },
+        }),
+      );
+      vsm.commitPreparedFrame();
+      return plan;
+    };
+    try {
+      const base = prepare(false).diagnostics.activeBufferBytes;
+      const captured = prepare(true);
+      const size = input.viewWidth * input.viewHeight * 4;
+      expect(captured.diagnostics.activeBufferBytes).toBe(base + size);
+      const next = prepare(false);
+      expect(next.diagnostics.activeBufferBytes).toBe(base);
+      expect(next.diagnostics.retiringBufferBytes).toBe(size);
+      expect(live.has(captured.projectedShadowReadbackBuffer)).toBe(true);
+      expect(pending).toHaveLength(1);
+      pending[0]?.();
+      await Promise.resolve();
+      expect(vsm.diagnostics?.retiringBufferBytes).toBe(0);
+      expect(live.has(captured.projectedShadowReadbackBuffer)).toBe(false);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it.each([
+    'abort',
+    'discard',
+    'end',
+  ] as const)('does not release the pool used by a retry when a completion hook triggers %s', async (action) => {
+    let interrupt = false;
+    const pending: (() => void)[] = [];
+    let cancel: () => void;
+    const { vsm, makeInput, clusterController, live, destroyed } = createBatchFixture(() => {
+      if (interrupt) cancel();
+      return new Promise<void>((done) => pending.push(done));
+    });
+    const input = makeInput(0);
+    const prepare = (maxPhysicalPages: number) =>
+      vsm.prepareFrame({
+        ...input,
+        options: { ...input.options, maxPhysicalPages, dynamicBudget: false },
+      });
+    cancel = () => {
+      if (action === 'abort') vsm.abortFrameBatch();
+      else if (action === 'discard') vsm.discardPreparedFrame();
+      else vsm.endFrameBatch();
+    };
+    try {
+      const previous = must(prepare(64));
+      vsm.commitPreparedFrame();
+      const pool = must(prepare(256));
+      vsm.commitPreparedFrame();
+      expect(pending).toHaveLength(1);
+      if (action !== 'discard') {
+        vsm.beginFrameBatch();
+        must(prepare(256));
+        vsm.commitPreparedFrame();
+      }
+      interrupt = true;
+      expect(prepare(128)).toBeUndefined();
+      interrupt = false;
+      const retry = must(prepare(256));
+      expect(retry.depthPoolBuffer).toBe(pool.depthPoolBuffer);
+      vsm.commitPreparedFrame();
+      expect(pending).toHaveLength(2);
+      for (const done of pending.reverse()) {
+        done();
+        await Promise.resolve();
+        expect(live.has(retry.depthPoolBuffer)).toBe(true);
+      }
+      expect(live.has(previous.depthPoolBuffer)).toBe(false);
+      vsm.dispose();
+      expect(destroyed.length).toBe(new Set(destroyed).size);
+      expect(live.size).toBe(0);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it('keeps submitted work slices alive after replacing and discarding a sibling', async () => {
+    const pending: (() => void)[] = [];
+    const { vsm, makeInput, clusterController, live, destroyed } = createBatchFixture(
+      () => new Promise<void>((resolve) => pending.push(resolve)),
+    );
+    const input = makeInput(0);
+    const prepare = (maxWindowClusterIndices: number) =>
+      must(
+        vsm.prepareFrame({
+          ...input,
+          options: {
+            ...input.options,
+            maxWindowClusterIndices,
+            maxRasterWindows: 16,
+            dynamicBudget: false,
+          },
+        }),
+      );
+    try {
+      const first = prepare(12);
+      vsm.commitPreparedFrame();
+      const second = prepare(65536);
+      expect(second.clusterWindowIndicesBuffer).not.toBe(first.clusterWindowIndicesBuffer);
+      expect(second.regularCastersBuffer).toBe(first.regularCastersBuffer);
+      expect(second.rasterDrawsBuffer).toBe(first.rasterDrawsBuffer);
+      vsm.discardPreparedFrame();
+      vsm.prepareFrame({ ...input, options: { enabled: false } });
+      for (const buffer of [
+        first.regularCastersBuffer,
+        first.rasterDrawsBuffer,
+        first.clusterWindowIndicesBuffer,
+      ]) {
+        expect(live.has(buffer)).toBe(true);
+      }
+      for (const done of pending) done();
+      await Promise.resolve();
+      expect(live.size).toBe(0);
+      expect(destroyed.length).toBe(new Set(destroyed).size);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  for (const transition of ['dispose', 'recover'] as const) {
+    it.each([
+      'disable',
+      'replace',
+      'work',
+      'projection',
+    ] as const)(`keeps a single buffer owner when the completion hook calls ${transition} during %s`, async (change) => {
+      for (const throws of [true, false]) {
+        const failure = new Error('Registration failed after transition');
+        let count = 0;
+        const { vsm, makeInput, clusterController, live, destroyed } = createBatchFixture(
+          (): Promise<void> => {
+            count++;
+            if (transition === 'dispose') {
+              vsm.dispose();
+            } else {
+              vsm.recover();
+              // The replacement device can immediately reuse every numeric buffer ID.
+              destroyed.length = 0;
+            }
+            if (throws) throw failure;
+            return Promise.resolve();
+          },
+        );
+        const input = makeInput(0);
+        const prepare = (next: boolean) =>
+          vsm.prepareFrame({
+            ...input,
+            viewWidth: next && change === 'projection' ? 512 : 256,
+            options: {
+              ...input.options,
+              enabled: !next || change !== 'disable',
+              captureProjectedShadow: change === 'projection',
+              maxPhysicalPages: next && change === 'replace' ? 128 : 256,
+              maxWindowClusterIndices: next && change === 'work' ? 65536 : 12,
+              maxRasterWindows: 16,
+              dynamicBudget: false,
+            },
+          });
+        try {
+          must(prepare(false));
+          vsm.commitPreparedFrame();
+          if (throws) {
+            expect(() => prepare(true)).toThrow(failure);
+          } else {
+            expect(prepare(true)).toBeUndefined();
+          }
+          await Promise.resolve();
+          expect(count).toBe(1);
+          vsm.dispose();
+          if (transition === 'dispose') {
+            expect(live.size).toBe(0);
+            expect(destroyed.length).toBe(new Set(destroyed).size);
+          } else {
+            expect(destroyed).toEqual([]);
+          }
+        } finally {
+          vsm.dispose();
+          clusterController.dispose();
+        }
+      }
+    });
+  }
+
+  it.each([
+    'replace',
+    'disable',
+    'work',
+  ] as const)('keeps ownership across repeated synchronous completion failures on %s', async (mode) => {
+    const failure = new Error('Completion unavailable');
+    let blocked = true;
+    const pending: ((error: Error) => void)[] = [];
+    const { vsm, makeInput, clusterController, live, destroyed } = createBatchFixture(() => {
+      if (blocked) throw failure;
+      return new Promise<void>((_, reject) => pending.push(reject));
+    });
+    const input = makeInput(0);
+    const prepare = (change = false) =>
+      vsm.prepareFrame({
+        ...input,
+        options: {
+          ...input.options,
+          enabled: !change || mode !== 'disable',
+          maxPhysicalPages: change && mode === 'replace' ? 128 : 256,
+          maxWindowClusterIndices: change && mode === 'work' ? 65536 : 12,
+          maxRasterWindows: 16,
+          dynamicBudget: false,
+        },
+      });
+    try {
+      vsm.beginFrameBatch();
+      const first = must(prepare());
+      vsm.commitPreparedFrame();
+      vsm.abortFrameBatch();
+      const original = new Set(live);
+      for (let i = 0; i < 3; i++) {
+        try {
+          prepare(true);
+          throw new Error('Missing completion error');
+        } catch (error) {
+          expect(error).toBe(failure);
+        }
+        expect(live).toEqual(original);
+      }
+      const retry = must(prepare());
+      expect(retry.depthPoolBuffer).toBe(first.depthPoolBuffer);
+      expect(retry.uncachedFullReset).toBe(true);
+      expect(retry.diagnostics.retiringBufferBytes).toBe(0);
+      expect(retry.diagnostics.lifecycle.pendingRetirements).toBe(0);
+      vsm.commitPreparedFrame();
+      blocked = false;
+      const next = prepare(true);
+      expect(!!next).toBe(mode !== 'disable');
+      const retired = mode === 'work' ? first.clusterWindowIndicesBuffer : first.depthPoolBuffer;
+      expect(live.has(retired)).toBe(true);
+      expect(pending.length).toBeGreaterThan(0);
+      for (const reject of pending) reject(new Error('Device lost'));
+      await Promise.resolve();
+      expect(live.has(retired)).toBe(false);
+      if (next) expect(live.has(next.depthPoolBuffer)).toBe(true);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+    expect(live.size).toBe(0);
+    expect(new Set(destroyed).size).toBe(destroyed.length);
+  });
+
+  it('rebuilds the same pool after a submitted pan, including a discarded retry', () => {
+    const { vsm, clusterController, makeInput, writes } = createBatchFixture();
+    const prepare = (x: number) => {
+      const input = makeInput(x);
+      const view = must(
+        vsm.prepareFrame({ ...input, options: { ...input.options, dynamicBudget: false } }),
+      );
+      const bytes = must(writes.get(view.frameUniformBuffer));
+      const u = new Int32Array(bytes.buffer, bytes.byteOffset, 36);
+      return {
+        pool: view.depthPoolBuffer,
+        reset: view.uncachedFullReset,
+        generation: u[31],
+        delta: [u[32], u[33]],
+        uniformReset: u[34],
+        reason: u[35],
+      };
+    };
+    try {
+      const warm = prepare(0);
+      vsm.commitPreparedFrame();
+      vsm.beginFrameBatch();
+      const shifted = prepare(1);
+      expect(shifted.pool).toBe(warm.pool);
+      expect(shifted.delta).not.toEqual([0, 0]);
+      expect(shifted.reset).toBe(false);
+      vsm.commitPreparedFrame();
+      vsm.abortFrameBatch();
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        vsm.beginFrameBatch();
+        expect(prepare(0)).toMatchObject({ pool: warm.pool, reset: true, uniformReset: 1 });
+        vsm.commitPreparedFrame();
+        vsm.abortFrameBatch();
+        expect(vsm.diagnostics?.committedSubmissionSerial).toBe(1);
+      }
+      const retry = prepare(0);
+      expect(retry.pool).toBe(warm.pool);
+      expect(retry.reset).toBe(true);
+      expect(retry.uniformReset).toBe(1);
+      expect(retry.reason).not.toBe(0);
+      expect(retry.generation).not.toBe(warm.generation);
+      expect(retry.delta).toEqual([0, 0]);
+      vsm.discardPreparedFrame();
+      expect(prepare(0)).toEqual(retry);
+      vsm.commitPreparedFrame();
+      expect(prepare(0)).toMatchObject({
+        reset: false,
+        uniformReset: 0,
+        generation: retry.generation,
+      });
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it('R5-01: VirtualShadowMapController preserves intra-batch view state, rolls back projections & dirty boxes on batch abort, and preserves single-frame discardPreparedFrame', () => {
+    const { h, vsm, makeInput } = createBatchFixture();
+
     // Establish initial committed Frame 1 outside batch
     const f1 = vsm.prepareFrame(makeInput(0));
     expect(f1).toBeDefined();
@@ -430,7 +1216,15 @@ describe('VSM R5-01 & R5-02 batch boundaries and per-controller readback ownersh
     // Queue a dirty caster AABB edit, then run a 2-view batch where View 1 succeeds and View 2 aborts the batch!
     vsm.recordInvalidatedWorldBounds(-2, 0, -6, 2, 4, -2);
     vsm.beginFrameBatch();
+    // A preparation alone leaves the old mapping and dirty box available for retry.
+    const staged = must(vsm.prepareFrame(makeInput(0)));
+    expect(staged.diagnostics.invalidRectCount).toBeGreaterThan(0);
+    vsm.discardPreparedFrame();
+    h.pool.onBatchAborted();
+    vsm.abortFrameBatch();
+    vsm.beginFrameBatch();
     const v1 = vsm.prepareFrame(makeInput(0));
+    expect(must(v1).uncachedFullReset).toBe(false);
     expect(v1).toBeDefined();
     expect(must(v1).diagnostics.invalidRectCount).toBeGreaterThan(0);
     h.pool.recordStagedCopies(h.recorder);
@@ -451,15 +1245,14 @@ describe('VSM R5-01 & R5-02 batch boundaries and per-controller readback ownersh
     expect(must(vsm.diagnostics).committedProjectionGeneration).toBe(committedGenAfterF1);
     expect(must(vsm.diagnostics).dynamicBudget?.feedbackReadbacksIssued).toBe(1);
 
-    // Retry frame MUST still see the restored dirty box from before the aborted batch!
-    const retry = vsm.prepareFrame(makeInput(0));
-    expect(retry).toBeDefined();
-    expect(must(retry).diagnostics.invalidRectCount).toBeGreaterThan(0);
-    // Also verify single-frame discardPreparedFrame outside batch still preserves dirty box
+    // A full rebuild covers all pending boxes, even after a discarded retry.
+    const retry = must(vsm.prepareFrame(makeInput(0)));
+    expect(retry.uncachedFullReset).toBe(true);
+    expect(retry.diagnostics.invalidRectCount).toBe(0);
     vsm.discardPreparedFrame();
     expect(must(vsm.diagnostics).submissionState).toBe('discarded');
     const retry2 = vsm.prepareFrame(makeInput(0));
-    expect(must(retry2).diagnostics.invalidRectCount).toBeGreaterThan(0);
+    expect(must(retry2).uncachedFullReset).toBe(true);
     h.pool.recordStagedCopies(h.recorder);
     h.pool.onFrameSubmitted(false);
     vsm.commitPreparedFrame();
@@ -671,7 +1464,7 @@ describe('VSM R5-01 & R5-02 batch boundaries and per-controller readback ownersh
         () => true,
       );
       const vsm = new VirtualShadowMapController(fakeKernel as never, fullAssets);
-      const makeInput = (options: unknown) => ({
+      const makeInput = (options: PrepareVirtualShadowMapFrameInput['options']) => ({
         supportsCompute: true,
         deferredPath: true,
         isMsaa: false,
@@ -680,6 +1473,7 @@ describe('VSM R5-01 & R5-02 batch boundaries and per-controller readback ownersh
         hdrFormat: 'rgba16float' as GPUTextureFormat,
         camera: {
           position: [0, 2.5, 0] as const,
+          viewProj: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -2.5, 0, 1]),
           viewMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -2.5, 0, 1]),
           projectionMatrix: new Float32Array(16),
         },
@@ -972,6 +1766,7 @@ describe('VSM R5-01 & R5-02 batch boundaries and per-controller readback ownersh
       hdrFormat: 'rgba16float' as GPUTextureFormat,
       camera: {
         position: [0, 2.5, 0] as const,
+        viewProj: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -2.5, 0, 1]),
         viewMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -2.5, 0, 1]),
         projectionMatrix: new Float32Array(16),
       },
@@ -1045,13 +1840,14 @@ describe('VSM R5-01 & R5-02 batch boundaries and per-controller readback ownersh
     expect(must(vsm.diagnostics).submissionState).toBe('prepared');
     expect(must(vsm.diagnostics).lastCompletedGpuTelemetry?.frameIndex).toBe(1);
 
-    // Abort outer batch -> committed identity stays Frame 1 and readbacks work cleanly for Frame 1
+    // Frame 1 remains published, but the submitted view may have overwritten its pool.
     vsm.abortFrameBatch();
     expect(must(vsm.diagnostics).committedSubmissionSerial).toBe(1);
     expect(must(vsm.diagnostics).lastCompletedGpuTelemetry?.frameIndex).toBe(1);
-    const afterAbortOwn = await vsm.readGpuOwnership();
-    expect(afterAbortOwn?.committedSubmissionSerial).toBe(1);
-    expect(afterAbortOwn?.frameIndex).toBe(1);
+    expect(await vsm.readGpuOwnership()).toBeUndefined();
+    expect(await vsm.readGpuAttribution()).toBeUndefined();
+    expect(await vsm.readGpuTelemetry()).toBe(warmTel);
+    expect(readBufferCalls).toBe(callsBeforeMidBatchReads);
 
     // Now run a committing batch -> AFTER outer endFrameBatch, readbacks expose committed Frame 2
     vsm.beginFrameBatch();

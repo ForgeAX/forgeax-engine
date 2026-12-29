@@ -1,7 +1,7 @@
 // Zero-allocation FXQR binary query decoders and NarrowPhase adapter for Fxp1World.
 
 import type { Fxp1StreamEncoder, FxqrResponseReader } from '../fxp1-binary.js';
-import type { Fxp1Collider, Fxp1RigidBody } from './entities.js';
+import type { Fxp1CharacterController, Fxp1Collider, Fxp1RigidBody } from './entities.js';
 import type { Fxp1AnyShape, Fxp1Quat, Fxp1Vec3 } from './shapes-and-descs.js';
 import {
   encodeQueryBodyContactPairs,
@@ -139,7 +139,7 @@ export class Fxp1NarrowPhase {
   invalidateCache(epoch: number): void {
     if (this.cachedStepEpoch !== epoch) {
       this.cachedStepEpoch = epoch;
-      this.cachedBodyContacts.clear();
+      if (this.cachedBodyContacts.size > 0) this.cachedBodyContacts.clear();
     }
   }
 
@@ -352,6 +352,111 @@ export class Fxp1NarrowPhase {
   }
 }
 
+export function runCastRayRaw(
+  ctx: QueryWorldContext,
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  maxToi: number,
+  solid: boolean,
+  filterFlags: number | undefined,
+  filterGroups: number | undefined,
+  excludedBodies: readonly number[] | undefined,
+  singleExcludedBody = -1,
+): number | undefined {
+  const dirLen = Math.hypot(dx, dy, dz);
+  if (!(dirLen > 1e-12)) return undefined;
+  const invDir = 1 / dirLen;
+  const enc = ctx.queryEncoder;
+  enc.reset(0);
+  encodeQueryRaycast(
+    enc,
+    false,
+    ox,
+    oy,
+    oz,
+    dx * invDir,
+    dy * invDir,
+    dz * invDir,
+    maxToi * dirLen,
+    solid,
+    filterFlags,
+    filterGroups,
+    excludedBodies,
+    singleExcludedBody,
+  );
+  const reader = ctx.execQueryStream(enc.finish());
+  const v = reader.view;
+  const p = FXQR_FIRST_PAYLOAD_OFFSET;
+  if (v.getUint32(p, true) === 0) return undefined;
+  const col = ctx.getCollider(v.getUint32(p + 8, true));
+  if (!col) return undefined;
+  const parent = col.parent();
+  return parent ? (parent.userData as number) : 0;
+}
+
+export function runCastRayWithExcluded(
+  ctx: QueryWorldContext,
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  maxToi: number,
+  solid: boolean,
+  withNormal: boolean,
+  filterFlags: number | undefined,
+  filterGroups: number | undefined,
+  excludedBodies: readonly number[],
+): {
+  collider: Fxp1Collider;
+  timeOfImpact: number;
+  toi: number;
+  normal: Fxp1Vec3;
+} | null {
+  const dirLen = Math.hypot(dx, dy, dz);
+  if (!(dirLen > 1e-12)) return null;
+  const invDir = 1 / dirLen;
+  const enc = ctx.queryEncoder;
+  enc.reset(0);
+  encodeQueryRaycast(
+    enc,
+    false,
+    ox,
+    oy,
+    oz,
+    dx * invDir,
+    dy * invDir,
+    dz * invDir,
+    maxToi * dirLen,
+    solid,
+    filterFlags,
+    filterGroups,
+    excludedBodies,
+  );
+  const reader = ctx.execQueryStream(enc.finish());
+  const v = reader.view;
+  const p = FXQR_FIRST_PAYLOAD_OFFSET;
+  if (v.getUint32(p, true) === 0) return null;
+  const ckey = v.getUint32(p + 8, true);
+  const col = ctx.getCollider(ckey);
+  if (!col) return null;
+  const dist = v.getFloat32(p + 12, true);
+  const toi = dist * invDir;
+  const normal = withNormal
+    ? {
+        x: v.getFloat32(p + 28, true),
+        y: v.getFloat32(p + 32, true),
+        z: v.getFloat32(p + 36, true),
+      }
+    : { x: 0, y: 0, z: 0 };
+  return { collider: col, timeOfImpact: toi, toi, normal };
+}
+
 export function runCastRay(
   ctx: QueryWorldContext,
   origin: Fxp1Vec3,
@@ -405,43 +510,21 @@ export function runCastRay(
     );
     return best;
   }
-  const dirLen = Math.hypot(dir.x, dir.y, dir.z);
-  if (!(dirLen > 1e-12)) return null;
-  const invDir = 1 / dirLen;
-  const enc = ctx.queryEncoder;
-  enc.reset(0);
-  encodeQueryRaycast(
-    enc,
-    false,
+  return runCastRayWithExcluded(
+    ctx,
     origin.x,
     origin.y,
     origin.z,
-    dir.x * invDir,
-    dir.y * invDir,
-    dir.z * invDir,
-    maxToi * dirLen,
+    dir.x,
+    dir.y,
+    dir.z,
+    maxToi,
     solid,
+    withNormal,
     filterFlags,
     filterGroups,
     excludedBodies,
   );
-  const reader = ctx.execQueryStream(enc.finish());
-  const v = reader.view;
-  const p = FXQR_FIRST_PAYLOAD_OFFSET;
-  if (v.getUint32(p, true) === 0) return null;
-  const ckey = v.getUint32(p + 8, true);
-  const col = ctx.getCollider(ckey);
-  if (!col) return null;
-  const dist = v.getFloat32(p + 12, true);
-  const toi = dist * invDir;
-  const normal = withNormal
-    ? {
-        x: v.getFloat32(p + 28, true),
-        y: v.getFloat32(p + 32, true),
-        z: v.getFloat32(p + 36, true),
-      }
-    : { x: 0, y: 0, z: 0 };
-  return { collider: col, timeOfImpact: toi, toi, normal };
 }
 
 export function runIntersectionsWithRay(
@@ -754,11 +837,76 @@ export function runProjectPoint(
   return { collider: col, point, isInside, distance };
 }
 
-export function runKccMoveQuery(
+function drainPushedBodyVelocities(ctx: QueryWorldContext, v: DataView, p: number): void {
+  if (p + 4 > v.byteLength || !ctx.applyPushedBodyVelocity) return;
+  const pushedCount = v.getUint32(p, true);
+  let cursor = p + 4;
+  for (let i = 0; i < pushedCount; i++) {
+    ctx.applyPushedBodyVelocity(
+      v.getUint32(cursor, true),
+      v.getFloat32(cursor + 4, true),
+      v.getFloat32(cursor + 8, true),
+      v.getFloat32(cursor + 12, true),
+      v.getFloat32(cursor + 16, true),
+      v.getFloat32(cursor + 20, true),
+      v.getFloat32(cursor + 24, true),
+    );
+    cursor += 28;
+  }
+}
+
+export function runKccMoveQueryScalars(
   ctx: QueryWorldContext,
   entityBodyHandle: number,
   dt: number,
-  desired: Fxp1Vec3,
+  dx: number,
+  dy: number,
+  dz: number,
+  applyImpulses: boolean,
+  filterFlags: number | undefined,
+  filterGroups: number | undefined,
+  excludedBodies: readonly number[] | undefined,
+  singleExcludedBody: number,
+  explicitColliderHandle: number,
+  target: Pick<Fxp1CharacterController, '_applyMoveScalars'>,
+): void {
+  const enc = ctx.queryEncoder;
+  enc.reset(0);
+  encodeQueryKccMove(
+    enc,
+    entityBodyHandle,
+    dt,
+    dx,
+    dy,
+    dz,
+    false,
+    applyImpulses,
+    filterFlags,
+    filterGroups,
+    excludedBodies,
+    explicitColliderHandle,
+    singleExcludedBody,
+  );
+  const reader = ctx.execQueryStream(enc.finish());
+  const v = reader.view;
+  const p = FXQR_FIRST_PAYLOAD_OFFSET;
+  target._applyMoveScalars(
+    v.getFloat32(p, true),
+    v.getFloat32(p + 4, true),
+    v.getFloat32(p + 8, true),
+    v.getUint32(p + 12, true) !== 0,
+  );
+  const evCount = v.getUint32(p + 36, true);
+  drainPushedBodyVelocities(ctx, v, p + 40 + evCount * 44);
+}
+
+export function runKccMoveQueryXYZ(
+  ctx: QueryWorldContext,
+  entityBodyHandle: number,
+  dt: number,
+  dx: number,
+  dy: number,
+  dz: number,
   applyImpulses: boolean,
   filterFlags?: number,
   filterGroups?: number,
@@ -771,9 +919,9 @@ export function runKccMoveQuery(
     enc,
     entityBodyHandle,
     dt,
-    desired.x,
-    desired.y,
-    desired.z,
+    dx,
+    dy,
+    dz,
     false, // autoCommit = false (caller updates body + ECS Transform)
     applyImpulses,
     filterFlags,
@@ -813,9 +961,9 @@ export function runKccMoveQuery(
       characterPos: { x: 0, y: 0, z: 0 },
       translationApplied: { ...movement },
       translationRemaining: {
-        x: desired.x - movement.x,
-        y: desired.y - movement.y,
-        z: desired.z - movement.z,
+        x: dx - movement.x,
+        y: dy - movement.y,
+        z: dz - movement.z,
       },
       toi,
       witness1: w1,
@@ -824,24 +972,34 @@ export function runKccMoveQuery(
       normal2: { x: -n1.x, y: -n1.y, z: -n1.z },
     });
   }
-  if (p + 4 <= v.byteLength && ctx.applyPushedBodyVelocity) {
-    const pushedCount = v.getUint32(p, true);
-    p += 4;
-    for (let i = 0; i < pushedCount; i++) {
-      const bk = v.getUint32(p, true);
-      ctx.applyPushedBodyVelocity(
-        bk,
-        v.getFloat32(p + 4, true),
-        v.getFloat32(p + 8, true),
-        v.getFloat32(p + 12, true),
-        v.getFloat32(p + 16, true),
-        v.getFloat32(p + 20, true),
-        v.getFloat32(p + 24, true),
-      );
-      p += 28;
-    }
-  }
+  drainPushedBodyVelocities(ctx, v, p);
   return { movement, grounded, isSlidingDownSlope, collisions };
+}
+
+export function runKccMoveQuery(
+  ctx: QueryWorldContext,
+  entityBodyHandle: number,
+  dt: number,
+  desired: Fxp1Vec3,
+  applyImpulses: boolean,
+  filterFlags?: number,
+  filterGroups?: number,
+  excludedBodies?: readonly number[],
+  explicitColliderHandle?: number,
+): KccMoveResult {
+  return runKccMoveQueryXYZ(
+    ctx,
+    entityBodyHandle,
+    dt,
+    desired.x,
+    desired.y,
+    desired.z,
+    applyImpulses,
+    filterFlags,
+    filterGroups,
+    excludedBodies,
+    explicitColliderHandle,
+  );
 }
 
 export function runDebugRenderQuery(

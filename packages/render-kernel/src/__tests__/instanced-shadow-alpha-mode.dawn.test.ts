@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
@@ -6,6 +7,7 @@ import {
   kernelMat4Perspective,
   packKernelMeshVertices,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 function makeHalfAlphaRgba(width: number, height: number): Uint8Array {
@@ -140,6 +142,7 @@ describe('Wave E instanced shadowAlphaMode:texture CSM shadows', { timeout: 120_
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       try {
         const size = 128;
         const camPos: [number, number, number] = [0, 16, 0];

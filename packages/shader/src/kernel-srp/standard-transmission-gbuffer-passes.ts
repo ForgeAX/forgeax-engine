@@ -18,6 +18,8 @@ import type {
 } from './kernel-interfaces.js';
 import type { BindingSetId, KernelError, Result, ShaderProgramId } from './kernel-primitives.js';
 import { PASS_TAG_FORWARD_OPAQUE } from './kernel-primitives.js';
+import { resolveRenderScaledExtent } from './math.js';
+import { hasPassShaderDescriptor, resolveShaderForPass } from './pass-shader-resolution.js';
 import {
   addTransparentScenePass,
   applyPassViewportScissor,
@@ -28,15 +30,23 @@ import {
   type StandardGraphTargets,
   type TransparentLumenExtras,
 } from './standard-graph-passes.js';
-import type { KernelStandardPipelineFrame } from './types.js';
+import { type KernelStandardPipelineFrame, shouldRenderStandardTransparentPass } from './types.js';
 
 function buildTransmissionLumenExtras(
+  topology: KernelStandardGraphTopology,
   allocated: StandardGraphTargets,
   fallbackBackdrop: KernelGraphTextureHandle | undefined,
 ): TransparentLumenExtras | undefined {
-  const lumenHzb =
-    allocated.targets.extras.lumenFrontLayerDepth ?? allocated.targets.extras.lumenHzbRaw;
+  const rawHzb = allocated.targets.extras.lumenHzbRaw;
+  const lumenHzb = allocated.targets.extras.lumenFrontLayerDepth ?? rawHzb;
   const lumenFrontRefl = allocated.targets.extras.lumenFrontLayerRefl;
+  const isLumenReflActive = allocated.targets.extraMeta?.lumenReflectionsActive as
+    | (() => boolean)
+    | undefined;
+  const isFrontLayerActive = (allocated.targets.extraMeta?.lumenFrontLayerReflectionsActive ??
+    isLumenReflActive) as (() => boolean) | undefined;
+  const useInlineSsrFallback = () =>
+    topology.forwardInlineSsr === true && isLumenReflActive?.() !== true;
   const lumenGi =
     allocated.targets.extras.lumenTranslucencyRcAtlas ??
     allocated.targets.extras.lumenTranslucencyGi;
@@ -52,8 +62,49 @@ function buildTransmissionLumenExtras(
   return {
     hzb: lumenHzb,
     ssrBackdrop: lumenFrontRefl ?? fallbackBackdrop,
+    ...(lumenFrontRefl !== undefined && isFrontLayerActive !== undefined
+      ? {
+          fallbackHzb: rawHzb,
+          fallbackSsrBackdrop: fallbackBackdrop,
+          isFrontLayerActive,
+          useInlineSsrFallback,
+        }
+      : {}),
     translucencyGi: lumenGi,
     volumetricFog3d: volFog3d,
+  };
+}
+
+function resolveInternalSceneSizeDesc(topology: KernelStandardGraphTopology): {
+  readonly width?: number;
+  readonly height?: number;
+  readonly scale?: number;
+} {
+  const scaledDirect =
+    topology.directTargetOutput === true &&
+    !topology.hasExternalOutputTarget &&
+    topology.renderScale !== undefined &&
+    topology.renderScale < 0.999;
+  if (
+    (topology.directTargetOutput === true && !scaledDirect) ||
+    topology.renderScale === undefined ||
+    topology.renderScale >= 0.999
+  ) {
+    return {};
+  }
+  if (topology.surfaceWidth !== undefined && topology.surfaceHeight !== undefined) {
+    const extent = resolveRenderScaledExtent(
+      topology.surfaceWidth,
+      topology.surfaceHeight,
+      topology.renderScale,
+      topology.fixedSceneScale,
+    );
+    return { width: extent.width, height: extent.height };
+  }
+  return {
+    scale: topology.fixedSceneScale
+      ? topology.renderScale
+      : Math.max(0.5, Math.min(1, topology.renderScale)),
   };
 }
 
@@ -80,16 +131,18 @@ export function addTransmissionScenePasses(
       colorDomain: COLOR_DOMAIN_LINEAR_HDR,
       mipLevelCount: 0,
       fullMipChain: true,
+      ...resolveInternalSceneSizeDesc(topology),
     });
     if (!backdropRes.ok) return backdropRes;
     backdropTex = backdropRes.value;
   }
 
   const preLumenExtras = buildTransmissionLumenExtras(
+    topology,
     allocated,
     preResolvedBackdrop ?? allocated.opaqueColorSnapshot,
   );
-  const postBackdropLumenExtras = buildTransmissionLumenExtras(allocated, backdropTex);
+  const postBackdropLumenExtras = buildTransmissionLumenExtras(topology, allocated, backdropTex);
 
   const pre = addTransparentScenePass(
     builder,
@@ -128,11 +181,7 @@ export function addTransmissionScenePasses(
   });
   if (!copy1.ok) return copy1;
 
-  const mipgen1 = builder.addMipGenPass(
-    'standard-transmission-mipgen-1',
-    backdropTex,
-    (frame) => frame.camera.hasRoughTransmission !== false,
-  );
+  const mipgen1 = builder.addMipGenPass('standard-transmission-mipgen-1', backdropTex);
   if (!mipgen1.ok) return mipgen1;
 
   const back = addTransparentScenePass(
@@ -172,9 +221,7 @@ export function addTransmissionScenePasses(
   const mipgen2 = builder.addMipGenPass(
     'standard-transmission-mipgen-2',
     backdropTex,
-    (frame) =>
-      (frame.camera.transmissionBackEnd ?? 0) > (frame.camera.transmissionPreEnd ?? 0) &&
-      frame.camera.hasRoughTransmission !== false,
+    (frame) => (frame.camera.transmissionBackEnd ?? 0) > (frame.camera.transmissionPreEnd ?? 0),
   );
   if (!mipgen2.ok) return mipgen2;
 
@@ -198,7 +245,9 @@ export function addTransmissionScenePasses(
       frame.camera.transparentQueueCount === undefined
         ? undefined
         : [frame.camera.transmissionBackEnd ?? 0, frame.camera.transparentQueueCount],
-    undefined,
+    !isMsaa && topology.hasSingleLayerMedium !== true
+      ? shouldRenderStandardTransparentPass
+      : undefined,
     undefined,
     allocated.opaqueDepthSnapshot,
     allocated.opaqueColorSnapshot,
@@ -209,6 +258,49 @@ export function addTransmissionScenePasses(
     'front',
     postBackdropLumenExtras,
   );
+}
+
+function emitCustomForwardGBufferQueues(
+  pass: Parameters<
+    NonNullable<
+      Parameters<
+        KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['addRasterPass']
+      >[1]['encode']
+    >
+  >[0],
+  frame: KernelStandardPipelineFrame,
+  customQueues: NonNullable<KernelStandardPipelineFrame['customGBufferQueues']>,
+  mask: number,
+  drawFlags: number,
+  attachId: number,
+  gbufShader: ShaderProgramId,
+  skinnedGbufShader: ShaderProgramId | undefined,
+): void {
+  for (let i = 0; i < customQueues.length; i++) {
+    const entry = customQueues[i];
+    if (entry === undefined || (entry.skinned === true && frame.skinnedObjectCount <= 0)) {
+      continue;
+    }
+    const resolved = resolveShaderForPass(frame, {
+      shaderKey: entry.shaderKey,
+      shaderId: entry.shaderId,
+      fallback: () => (entry.skinned === true ? skinnedGbufShader : gbufShader),
+    });
+    if (resolved.shaderId === undefined) continue;
+    pass.drawRenderers({
+      cullId: frame.mainCullId,
+      passTag: PASS_TAG_FORWARD_OPAQUE,
+      sortMode: SORT_MATERIAL_PSO,
+      drawFlags,
+      queueMin: entry.queue,
+      queueMax: entry.queue,
+      layerMask: mask,
+      viewUniformOffset: frame.viewUniformOffset,
+      viewUniformLength: frame.viewUniformLength,
+      overrideShader: resolved.shaderId,
+      passAttachmentId: attachId,
+    });
+  }
 }
 
 export function addGBufferPass(
@@ -252,8 +344,13 @@ export function addGBufferPass(
       if (clusterRows.length === 0 || !frame.customGBufferQueues) return;
       for (const entry of frame.customGBufferQueues) {
         if (entry.skinned) continue;
+        const resolved = resolveShaderForPass(frame, {
+          shaderKey: entry.shaderKey,
+          shaderId: entry.shaderId,
+        });
+        if (resolved.shaderId === undefined) continue;
         clusterWriters ??= new Map();
-        clusterWriters.set(entry.queue, entry.shaderId);
+        clusterWriters.set(entry.queue, resolved.shaderId);
       }
     },
     encode(pass, frame) {
@@ -273,65 +370,58 @@ export function addGBufferPass(
         ? DRAW_FLAG_INSTANCING | DRAW_FLAG_SEEDED_DEPTH
         : DRAW_FLAG_INSTANCING;
       const customQueues = frame.customGBufferQueues ?? [];
+      const hasCustomGbuf = (entry: { readonly queue: number }) => {
+        const full = entry as NonNullable<
+          KernelStandardPipelineFrame['customGBufferQueues']
+        >[number];
+        return hasPassShaderDescriptor(full.shaderKey, full.shaderId);
+      };
       const emitBand = (
         minQ: number,
         maxQ: number,
         overrideShader: ShaderProgramId,
         sortMode: typeof SORT_FRONT_TO_BACK | typeof SORT_MATERIAL_PSO,
       ) => {
-        forEachUnexcludedQueueRange(
-          minQ,
-          maxQ,
-          customQueues,
-          () => true,
-          (qMin, qMax) => {
-            pass.drawRenderers({
-              cullId: frame.mainCullId,
-              passTag: PASS_TAG_FORWARD_OPAQUE,
-              sortMode,
-              drawFlags,
-              queueMin: qMin,
-              queueMax: qMax,
-              layerMask: mask,
-              viewUniformOffset: frame.viewUniformOffset,
-              viewUniformLength: frame.viewUniformLength,
-              overrideShader,
-              extraBindings: decalBindings,
-              passAttachmentId: attachId,
-            });
-          },
-        );
+        forEachUnexcludedQueueRange(minQ, maxQ, customQueues, hasCustomGbuf, (qMin, qMax) => {
+          pass.drawRenderers({
+            cullId: frame.mainCullId,
+            passTag: PASS_TAG_FORWARD_OPAQUE,
+            sortMode,
+            drawFlags,
+            queueMin: qMin,
+            queueMax: qMax,
+            layerMask: mask,
+            viewUniformOffset: frame.viewUniformOffset,
+            viewUniformLength: frame.viewUniformLength,
+            overrideShader,
+            extraBindings: decalBindings,
+            passAttachmentId: attachId,
+          });
+        });
       };
       emitBand(0, 2450, gbufShader, SORT_FRONT_TO_BACK);
       emitBand(2491, 2500, gbufShader, SORT_MATERIAL_PSO);
+      let skinnedGbufShader: ShaderProgramId | undefined;
       if (frame.skinnedObjectCount > 0) {
-        const skinned = decalAtlas
+        skinnedGbufShader = decalAtlas
           ? compact
             ? shaders.gbufferCompactDecalSkinned
             : shaders.gbufferDecalSkinned
           : compact
             ? shaders.gbufferCompactSkinned
             : shaders.gbufferSkinned;
-        emitBand(2451, 2490, skinned, SORT_MATERIAL_PSO);
+        emitBand(2451, 2490, skinnedGbufShader, SORT_MATERIAL_PSO);
       }
-      for (let i = 0; i < customQueues.length; i++) {
-        const entry = customQueues[i];
-        if (entry === undefined || (entry.skinned === true && frame.skinnedObjectCount <= 0))
-          continue;
-        pass.drawRenderers({
-          cullId: frame.mainCullId,
-          passTag: PASS_TAG_FORWARD_OPAQUE,
-          sortMode: SORT_MATERIAL_PSO,
-          drawFlags,
-          queueMin: entry.queue,
-          queueMax: entry.queue,
-          layerMask: mask,
-          viewUniformOffset: frame.viewUniformOffset,
-          viewUniformLength: frame.viewUniformLength,
-          overrideShader: entry.shaderId,
-          passAttachmentId: attachId,
-        });
-      }
+      emitCustomForwardGBufferQueues(
+        pass,
+        frame,
+        customQueues,
+        mask,
+        drawFlags,
+        attachId,
+        gbufShader,
+        skinnedGbufShader,
+      );
       if (clusterRows.length > 0) {
         // Admitted rigid clusters leave the ordinary queues. Replay the opaque cut
         // with the GBuffer writer for the material's original queue.

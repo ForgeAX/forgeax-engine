@@ -18,6 +18,8 @@
     "libraries": "Libraries",
     "readOnlyBadge": "Read-only",
     "noVisibleLibraries": "No visible libraries",
+    "engineContentHidden": "Engine content is hidden",
+    "engineContentHiddenDescription": "Enable Show Engine Content to browse mounted Engine library assets.",
     "libraryMatchesSingle": "Found {{count}} match(es) in library {{library}}",
     "libraryMatchesMultiple": "Found {{count}} match(es) across {{libraries}} libraries",
     "viewLibraryMatches": "View library matches",
@@ -29,6 +31,7 @@
     "runtimeTools": "Runtime asset tools",
     "runtime": {
       "title": "Runtime content",
+      "close": "Close runtime tools",
       "unavailable": "Runtime content unavailable",
       "waitForTarget": "Wait for the project target to be ready.",
       "import": "Import content",

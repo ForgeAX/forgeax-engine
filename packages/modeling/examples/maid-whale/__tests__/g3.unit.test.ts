@@ -1,4 +1,4 @@
-import { sel } from '@forgeax/engine-modeling';
+import { sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { buildDressG3, buildHairG3, buildTailG3, G3_PARTS } from '../forms.ts';
 

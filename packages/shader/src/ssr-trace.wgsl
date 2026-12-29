@@ -165,12 +165,22 @@ fn waterCurrentReflection(hit: SsrRayHit, roughness: f32) -> vec4<f32> {
   return vec4<f32>(color, 1.0) * weight;
 }
 
+fn waterPreviousScreenUv(hit: SsrRayHit) -> vec2f {
+  if (waterParams.hitColorParams.w > 0.5) {
+    return ssrPreviousHitUv(hit, ssrHitPixel(hit.uv, textureDimensions(sceneTemporal, 0)));
+  }
+  let hitWorld = vec4f(reconstructWorldPosition(hit.uv, hit.depth), 1.0);
+  let previous = view.temporalPreviousViewProj * hitWorld;
+  if (!(previous.w > 1e-8)) { return vec2f(-1.0); }
+  return ssrClipUv(previous);
+}
+
 fn waterHistoryReflection(hit: SsrRayHit, roughness: f32) -> vec4<f32> {
   if (waterParams.hitColorParams.x <= 0.5) { return waterCurrentReflection(hit, roughness); }
   if (!hit.found) { return vec4<f32>(0.0); }
   let sourcePixel = ssrHitPixel(hit.uv, textureDimensions(sceneDepth, 0));
   if (textureLoad(sceneDepth, sourcePixel, 0) <= 0.0) { return vec4<f32>(0.0); }
-  let previousScreen = ssrPreviousHitUv(hit, ssrHitPixel(hit.uv, textureDimensions(sceneTemporal, 0)));
+  let previousScreen = waterPreviousScreenUv(hit);
   let weight = waterReflectionWeight(hit.uv, previousScreen, roughness, view.ssrParams.z);
   let color = waterHitHistoryColor(previousScreen);
   if (!all(vec3<bool>(isFinite(color.r), isFinite(color.g), isFinite(color.b))) || !isFinite(weight)) {
@@ -183,17 +193,19 @@ fn ssrPreviousHitUvFromRawDepth(hit: SsrRayHit, pixel: vec2i) -> vec2f {
   let hitWorld = vec4f(reconstructWorldPosition(hit.uv, hit.depth), 1.0);
   let previous = view.temporalPreviousViewProj * hitWorld;
   if (!(previous.w > 1e-8)) { return vec2f(-1.0); }
-  let motion = unpackSceneTemporalV1(textureLoad(sceneTemporal, pixel, 0));
-  if (motion.validDepth && motion.motionValid && isFinite(motion.motionUv.x) && isFinite(motion.motionUv.y)) {
-    let rawDepth = textureLoad(waterOpaqueRawDepth, pixel, 0).r;
-    let distance = linearizeViewDepth(rawDepth, view.temporalProjection);
-    let logDepth = log2(1.0 + distance);
-    let exponent = (bitcast<u32>(logDepth) >> 23u) & 255u;
-    let logSpacing = bitcast<f32>((max(exponent, 113u) - 10u) << 23u);
-    let tolerance = (1.0 + distance) * (exp2(logSpacing) - 1.0) + distance * 1e-6;
-    if (distance < DEPTH_PYRAMID_EMPTY_DEPTH && abs(motion.viewDepth - distance) <= tolerance) {
-      let current = view.temporalCurrentViewProj * hitWorld;
-      if (current.w > 1e-8) { return ssrClipUv(current) - motion.motionUv; }
+  if (waterParams.hitColorParams.w > 0.5) {
+    let motion = unpackSceneTemporalV1(textureLoad(sceneTemporal, pixel, 0));
+    if (motion.validDepth && motion.motionValid && isFinite(motion.motionUv.x) && isFinite(motion.motionUv.y)) {
+      let rawDepth = textureLoad(waterOpaqueRawDepth, pixel, 0).r;
+      let distance = linearizeViewDepth(rawDepth, view.temporalProjection);
+      let logDepth = log2(1.0 + distance);
+      let exponent = (bitcast<u32>(logDepth) >> 23u) & 255u;
+      let logSpacing = bitcast<f32>((max(exponent, 113u) - 10u) << 23u);
+      let tolerance = (1.0 + distance) * (exp2(logSpacing) - 1.0) + distance * 1e-6;
+      if (distance < DEPTH_PYRAMID_EMPTY_DEPTH && abs(motion.viewDepth - distance) <= tolerance) {
+        let current = view.temporalCurrentViewProj * hitWorld;
+        if (current.w > 1e-8) { return ssrClipUv(current) - motion.motionUv; }
+      }
     }
   }
   return ssrClipUv(previous);

@@ -11,6 +11,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./edit": {
+      "types": "./dist/edit/index.d.ts",
+      "import": "./dist/edit/index.mjs"
+    },
     "./bake": {
       "types": "./dist/bake/index.d.ts",
       "import": "./dist/bake/index.mjs"
@@ -56,6 +60,7 @@
     "@forgeax/engine-geometry": "workspace:*",
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
+    "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
     "@forgeax/engine-tool-runtime": "workspace:*",
     "@forgeax/engine-types": "workspace:*",

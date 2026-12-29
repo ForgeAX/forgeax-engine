@@ -13,6 +13,7 @@ export default defineConfig([
     external: [
       '@forgeax/engine-shader',
       '@forgeax/engine-render-wasm',
+      '@forgeax/engine-render-wasm/composer',
       '@forgeax/engine-types',
       '@webgpu/types',
     ],
@@ -27,6 +28,7 @@ export default defineConfig([
       '@forgeax/engine-shader-compiler/naga',
       '@forgeax/engine-shader',
       '@forgeax/engine-render-wasm',
+      '@forgeax/engine-render-wasm/composer',
       '@forgeax/engine-types',
       '@webgpu/types',
     ],

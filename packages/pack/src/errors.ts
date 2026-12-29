@@ -13,7 +13,9 @@ import type { PackAuthoringError, PackAuthoringErrorCode } from './pack-authorin
 export type PackScannerErrorCode =
   | PackErrorCode
   | 'pack-source-revision-conflict'
-  | 'pack-source-mutation-unsupported';
+  | 'pack-source-mutation-unsupported'
+  | 'pack-source-syntax-error'
+  | 'pack-source-load-failed';
 
 export type PackScannerErrorDetail =
   | PackErrorDetail
@@ -26,6 +28,21 @@ export type PackScannerErrorDetail =
       readonly code: 'pack-source-mutation-unsupported';
       readonly sourcePath: string;
       readonly reason: string;
+    }
+  | {
+      readonly code: 'pack-source-syntax-error';
+      readonly filePath: string;
+      readonly sourcePath: string;
+      readonly line?: number;
+      readonly column?: number;
+      readonly diagnostic: string;
+      readonly diagnosticMessage?: string;
+    }
+  | {
+      readonly code: 'pack-source-load-failed';
+      readonly sourcePath: string;
+      readonly reason?: string;
+      readonly diagnostic: string;
     };
 
 export function authoringError(
@@ -61,6 +78,15 @@ function sourceModuleContext(detail: PackScannerErrorDetail): string {
   if (detail.code === 'pack-source-revision-conflict') return `; ${detail.reason} (${detail.path})`;
   if (detail.code === 'pack-source-mutation-unsupported')
     return `; ${detail.reason} (${detail.sourcePath})`;
+  if (detail.code === 'pack-source-syntax-error') {
+    const location =
+      detail.line !== undefined && detail.column !== undefined
+        ? `${detail.filePath}:${detail.line}:${detail.column}`
+        : detail.filePath;
+    return `; ${location}: ${detail.diagnostic}`;
+  }
+  if (detail.code === 'pack-source-load-failed')
+    return `; ${detail.sourcePath}: ${detail.diagnostic}`;
   return '';
 }
 

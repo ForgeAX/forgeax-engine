@@ -1,8 +1,9 @@
-// Pass SC-RAD-2: LumenRadiositySpatialFilterCS (UE 5.9.0 5-tap cross-pattern probe filter).
-// Filters each probe's 4x4 hemisphere ray radiance with its 4 cross neighbors ((0,0), (-1,0),
-// (+1,0), (0,-1), (0,+1)) across 128x128 page boundaries via `s_page_table` + persistent
-// physical-atlas-indexed `s_rad_probe_meta` & `s_rad_trace_rad`, using UE 5.9.0
-// CalculatePlaneWeight (ProbeOcclusion = 0) to eliminate seams and noise without wall leaking.
+// Pass SC-RAD-2: LumenRadiositySpatialFilterCS (UE 5.9.0 dense 5-tap cross-pattern probe filter).
+// Dispatched densely across compacted valid probes x hemisphere rays (`indirectArgsA` offset 16,
+// 64 threads/WG, near-100% occupancy). Filters each valid probe's pre-exposed hemisphere ray
+// radiance with its 4 cross neighbors ((0,0), (-1,0), (+1,0), (0,-1), (0,+1)) across 128x128 page
+// boundaries via `s_page_table` + persistent physical-atlas `s_rad_probe_meta` & `s_rad_trace_rad`,
+// using UE 5.9.0 CalculatePlaneWeight (ProbeOcclusion = 0) to eliminate seams without wall leaking.
 
 __FX_TPL_0__
 
@@ -17,6 +18,7 @@ __FX_TPL_0__
 @group(0) @binding(8) var t_sc_depth: texture_2d<f32>;
 @group(0) @binding(9) var t_sc_normal: texture_2d<f32>;
 @group(0) @binding(10) var<storage, read_write> s_rad_trace_filt: array<u32>;
+@group(0) @binding(11) var<storage, read> s_rad_probes: array<ScRadProbeItem>;
 
 struct RadNeighborSample {
   valid: bool,
@@ -86,10 +88,10 @@ fn rad_resolve_neighbor_probe(
     return zero;
   }
   let nb_state_slot = nb_page.temporal.x;
-  if (nb_state_slot >= arrayLength(&s_page_state)) {
+  if (nb_state_slot >= (arrayLength(&s_page_state) >> 1u)) {
     return zero;
   }
-  let nb_last_rad_frame = s_page_state[nb_state_slot].y;
+  let nb_last_rad_frame = s_page_state[nb_state_slot * 2u].y;
   if (nb_last_rad_frame == 0u) {
     return zero;
   }
@@ -131,38 +133,46 @@ fn cs_main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_index) lidx: u32,
 ) {
-  let tid = wid.x;
-  if (tid >= arrayLength(&s_card_tiles)) {
+  let probe_len = arrayLength(&s_rad_probes);
+  if (probe_len <= 1u) {
     return;
   }
+  let num_probes = min(s_rad_probes[0].tile_idx, probe_len - 1u);
   let probe_spacing = sc_rad_probe_spacing(u_sc_dir);
   let probe_shift = sc_rad_probe_shift(probe_spacing);
   let probes_per_tile_axis = 8u >> probe_shift;
-  let probes_per_tile = probes_per_tile_axis * probes_per_tile_axis;
   let hemi_res = sc_rad_hemi_res(u_sc_dir);
   let rays_per_probe = hemi_res * hemi_res;
-  let total_rays = probes_per_tile * rays_per_probe;
-  if (lidx >= total_rays) {
+
+  let global_ray_idx = wid.x * 64u + lidx;
+  let probe_list_idx = global_ray_idx / rays_per_probe;
+  let ray_idx = global_ray_idx % rays_per_probe;
+  if (probe_list_idx >= num_probes) {
     return;
   }
-
-  let probe_idx = lidx / rays_per_probe;
-  let ray_idx = lidx % rays_per_probe;
-  let trace_slot = tid * 64u + probe_idx * 16u + ray_idx;
+  let trace_slot = probe_list_idx * 16u + ray_idx;
   if (trace_slot >= arrayLength(&s_rad_trace_filt)) {
     return;
   }
 
+  let item = s_rad_probes[1u + probe_list_idx];
+  let tid = item.tile_idx;
+  if (tid >= arrayLength(&s_card_tiles)) {
+    s_rad_trace_filt[trace_slot] = 0u;
+    return;
+  }
   let tile = s_card_tiles[tid];
-  let px = select(probe_idx & 1u, 0u, probe_spacing >= 8u);
-  let py = select(probe_idx >> 1u, 0u, probe_spacing >= 8u);
+  let px = item.packed_coords & 3u;
+  let py = (item.packed_coords >> 2u) & 3u;
+  let chosen_dx = (item.packed_coords >> 4u) & 7u;
+  let chosen_dy = (item.packed_coords >> 7u) & 7u;
   let ptx = tile.phys_tile_xy & 0xffffu;
   let pty = tile.phys_tile_xy >> 16u;
   let ltx = tile.page_tile_xy & 0xffffu;
   let lty = tile.page_tile_xy >> 16u;
 
   let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * probes_per_tile_axis;
-  let probe_atlas_idx = (pty * probes_per_tile_axis + py) * probe_atlas_w + (ptx * probes_per_tile_axis + px);
+  let probe_atlas_idx = item.probe_atlas_idx;
   let center_ray_idx = (probe_atlas_idx << 4u) | ray_idx;
   if (probe_atlas_idx >= arrayLength(&s_rad_probe_meta) || center_ray_idx >= arrayLength(&s_rad_trace_rad)) {
     s_rad_trace_filt[trace_slot] = 0u;
@@ -178,9 +188,8 @@ fn cs_main(
   let page = s_card_pages[tile.page_idx];
   let card = s_cards[page.card_meta.x];
   let depth_dims = textureDimensions(t_sc_depth, 0);
-  let cj = sc_rad_probe_meta_jitter(center_meta);
-  let center_lx = (px << probe_shift) + cj.x;
-  let center_ly = (py << probe_shift) + cj.y;
+  let center_lx = (px << probe_shift) + chosen_dx;
+  let center_ly = (py << probe_shift) + chosen_dy;
   let center_phys = vec2<i32>(i32((ptx << 3u) + center_lx), i32((pty << 3u) + center_ly));
   if (center_phys.x >= i32(depth_dims.x) || center_phys.y >= i32(depth_dims.y)) {
     s_rad_trace_filt[trace_slot] = 0u;

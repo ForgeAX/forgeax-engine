@@ -20,11 +20,8 @@ import { fileURLToPath } from 'node:url';
 import { createDebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import { encodePng } from '@forgeax/engine-image/png';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
-import {
-  drawSmokeFrame,
-  rendererBackend,
-  subscribeSmokeErrors,
-} from '../../../bevy/scripts/renderer-smoke.mjs';
+import { standard3dBrowserPlugin } from '../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs';
+import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { emitSmokeReceipt } from '../../../shared/scripts/smoke-receipt.mjs';
 
 const WIDTH = 256;
@@ -132,15 +129,22 @@ const { mat4, vec3 } = await import('@forgeax/engine-math');
 const { Camera } = await import('@forgeax/engine-render');
 const { propagateTransforms, Transform } = await import('@forgeax/engine-scene');
 
-const created = await createKernelCompatRenderer(canvas);
+const created = await createKernelCompatRenderer(canvas, {
+  renderPlugins: [standard3dBrowserPlugin()],
+});
 if (!created.ok) fail(`createKernelCompatRenderer: ${created.error.code}`);
 const host = created.value;
 const renderer = host.renderer;
-console.log(`[hello-debug-draw] backend=${rendererBackend(renderer)}`);
+console.log(`[hello-debug-draw] backend=${renderer.inspect().capabilities.backendKind}`);
 const errors = [];
-subscribeSmokeErrors(renderer, (error) => errors.push(error.code));
+renderer.subscribe((event) => {
+  if (event.kind === 'error') errors.push(event.error.code);
+});
 
 const world = new World({ assets: host.assets });
+const attached = renderer.attach(world);
+if (!attached.ok) fail(`attach: ${attached.error.code}`);
+const worldLease = attached.value;
 world
   .spawn(
     { component: Transform, data: { pos: [0, 2, 5], quat: [-0.19, 0, 0, 0.98] } },
@@ -151,8 +155,7 @@ propagateTransforms(world);
 
 async function frame() {
   world.update().unwrap();
-  const drawn = await drawSmokeFrame(renderer, world);
-  if (!drawn.ok) fail(`draw: ${drawn.error.code}`);
+  await drawReadyFrame(renderer, { source: worldLease });
 }
 
 // A second frustum for the frustum shape, looking at the origin from the side.
@@ -216,7 +219,9 @@ if (over.red !== one.red || over.green !== 0)
 if (recovered.green < 8 || recovered.red !== 0)
   fail('cap-recovery: the source did not draw in full after truncation');
 
-if (rendererBackend(renderer) !== 'webgpu') fail(`backend=${rendererBackend(renderer)}`);
+if (renderer.inspect().capabilities.backendKind !== 'webgpu') {
+  fail(`backend=${renderer.inspect().capabilities.backendKind}`);
+}
 if (errors.length > 0) fail(`renderer errors: ${errors.join(', ')}`);
 
 const here = dirname(fileURLToPath(import.meta.url));

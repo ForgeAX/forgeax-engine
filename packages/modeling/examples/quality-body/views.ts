@@ -1,6 +1,7 @@
 import { coloredMesh, overlayMesh, projectOverlay } from '@forgeax/engine-modeling/recipes';
 import { curvatureComb, curvatureShading, type SurfaceField, surfaceField, zebraStripes } from '@forgeax/engine-modeling/surface';
-import type { FeatureLine, Model, Tuple3 } from '@forgeax/engine-modeling';
+import type { FeatureLine, Model } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import type { MeshAsset } from '@forgeax/engine-types';
 
 /** A perspective case camera: eye and target. */

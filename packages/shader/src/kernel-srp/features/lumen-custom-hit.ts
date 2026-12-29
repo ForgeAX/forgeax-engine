@@ -32,7 +32,12 @@ import {
   type SamplerId,
   type ShaderProgramId,
 } from '../kernel-primitives.js';
-import type { KernelStandardPipelineFrame, LumenCustomHitMaterialEntry } from '../types.js';
+import { hasPassShaderDescriptor, resolveShaderForPass } from '../pass-shader-resolution.js';
+import type {
+  KernelStandardCloudShadow,
+  KernelStandardPipelineFrame,
+  LumenCustomHitMaterialEntry,
+} from '../types.js';
 
 export const LUMEN_CUSTOM_HIT_MAX_BINS = 64;
 export const LUMEN_CUSTOM_HIT_CTRL_HEADER_WORDS = 128;
@@ -152,17 +157,23 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var traced_rad = rec.accum_rad_maxd.xyz;
   let bounce = (rec.meta0.w >> 16u) & 0xffu;
   let path_rough = clamp(f32((rec.meta0.w >> 24u) & 0xffu) * (1.0 / 255.0), 0.04, 1.0);
-  let max_bounces = clamp(u32(u_lumen.rc_origin1.w + 0.5), 1u, 2u);
+  let max_bounces = clamp(u32(u_lumen.rc_origin1.w + 0.5), 1u, 64u);
   let max_rough = max(u_lumen.refl_params.y, 0.08);
   let lighting_mode = u32(u_lumen.prev_cam_pos.w + 0.5);
   let frame_u = u32(u_lumen.screen_frame.z);
 
   if (ev.normal_flags.z == 0u) {
-    let mc_idx = select(SC_INVALID_MESH_CARDS, rt_instances[rec.meta0.x].tex_slots.w, rec.meta0.x < arrayLength(&rt_instances));
+    let inst_ok = rec.meta0.x < arrayLength(&rt_instances);
+    let mc_idx = select(SC_INVALID_MESH_CARDS, rt_instances[rec.meta0.x].tex_slots.w, inst_ok);
     let shade_n = oct_unpack_snorm2x16(ev.normal_flags.x);
     let geom_n = oct_unpack_snorm2x16(ev.normal_flags.w);
     let cc_val = vec2<f32>(saturate(ev.clearcoat_aniso.x), clamp(ev.clearcoat_aniso.y, 0.04, 1.0));
     let aniso_val = clamp(ev.clearcoat_aniso.z, -1.0, 1.0);
+    let aniso_rot = ev.clearcoat_aniso.w;
+    var world_tan = vec4<f32>(0.0);
+    if (inst_ok && abs(aniso_val) > 0.001) {
+      world_tan = rt_decode_world_tangent(rt_instances[rec.meta0.x], rec.meta0.y, shade_n, aniso_rot, arrayLength(&rt_triangles));
+    }
     let surf = RtHitSurface(
       rt_effective_albedo(ev.albedo_roughness.rgb),
       clamp(ev.albedo_roughness.w, 0.04, 1.0),
@@ -176,10 +187,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       mc_idx,
       geom_n,
       aniso_val,
+      world_tan,
+      rt_extract_lighting_channel_mask(ev.normal_flags.y),
     );
 
     let hit_v = -cur_rd;
-    let hit_rough = select(surf.roughness, cc_val.y, cc_val.x > 0.5);
+    let hit_rough = select(surf.roughness, cc_val.y, cc_val.x > 0.001);
     let next_path_rough = clamp(1.0 - (1.0 - path_rough) * (1.0 - hit_rough), 0.04, 1.0);
     let f0 = mix(vec3<f32>(0.04), surf.albedo, surf.metallic);
     let ndv = clamp(dot(shade_n, hit_v), 0.001, 1.0);
@@ -196,8 +209,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       ((surf.mat_flags & RT_MAT_FLAG_UNLIT) == 0u) &&
       max(next_throughput.x, max(next_throughput.y, next_throughput.z)) >= 0.045;
 
-    let hit_rad = lumen_eval_hit_lighting(
-      hit_pos, hit_v, surf, hit_t, max_dist, stoch, base_seed, true, !can_bounce,
+    let hit_rad = lumen_eval_hit_lighting_cloud(
+      hit_pos, hit_v, surf, hit_t, max_dist, stoch, base_seed, true, !can_bounce, t_cloud_shadow,
     );
     traced_rad += rec.throughput_hitd.xyz * hit_rad;
 
@@ -235,7 +248,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       );
       let b2_hit = rt_trace_primary_masked(b2_origin, next_rd, 0.006, b2_near_tmax, RT_MASK_OPAQUE_REFLECTION);
       if (b2_hit.kind == RAY_QUERY_INTERSECTION_NONE) {
-        let ff = rt_trace_far_field_continuation(
+        let ff = rt_trace_far_field_continuation_cloud(
           b2_origin,
           next_rd,
           b2_near_tmax,
@@ -244,6 +257,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
           b2_seed,
           false,
           stoch,
+          t_cloud_shadow,
         );
         if (ff.w >= 0.0) {
           traced_rad += next_throughput * ff.rgb;
@@ -257,8 +271,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
           let b2_hit_pos = b2_origin + next_rd * b2_hit.t;
           let tri_len = arrayLength(&rt_triangles);
           var b2_done = false;
-          if (lighting_mode != 1u) {
-            let sc_fast = lumen_eval_surface_cache_fast_dist(b2_inst, b2_hit.primitive_index, next_rd, b2_hit_pos, b2_hit.t, tri_len);
+          // Align mode 2 ('hit-lighting-for-reflections') with refl-trace-hwrt.wgsl:
+          // evaluate Hit Lighting on bounce 2 for standard meshes; SC fallback only for custom meshes.
+          let b2_is_custom = (b2_inst.geom.z & RT_MAT_FLAG_CUSTOM_SURFACE) != 0u;
+          if (lighting_mode == 0u || (lighting_mode == 2u && b2_is_custom)) {
+            let sc_fast = lumen_eval_surface_cache_fast_core(b2_inst, b2_hit.primitive_index, next_rd, b2_hit_pos, tri_len, false);
             if (sc_fast.status < -0.5) {
               b2_done = true;
             } else if (sc_fast.status > 0.5) {
@@ -268,11 +285,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
           }
           if (!b2_done) {
             let b2_surf = rt_eval_hit_surface(
-              b2_inst, b2_hit.primitive_index, b2_hit.barycentrics, next_rd, b2_hit.t, b2_cone, tri_len, false,
+              b2_inst, b2_hit.primitive_index, b2_hit.barycentrics, next_rd, b2_hit.t, b2_cone, tri_len, true,
             );
             if (b2_surf.invalid_backface <= 0.5) {
-              let b2_rad = lumen_eval_hit_lighting(
-                b2_hit_pos, -next_rd, b2_surf, b2_hit.t, max_dist, stoch, b2_seed, true, true,
+              let b2_rad = lumen_eval_hit_lighting_cloud(
+                b2_hit_pos, -next_rd, b2_surf, b2_hit.t, max_dist, stoch, b2_seed, true, true, t_cloud_shadow,
               );
               traced_rad += next_throughput * b2_rad;
             }
@@ -322,7 +339,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let max_dist = rec.accum_rad_maxd.w;
   var rad = vec3<f32>(0.0);
   if (ev.normal_flags.z == 0u) {
-    let mc_idx = select(SC_INVALID_MESH_CARDS, rt_instances[rec.meta0.x].tex_slots.w, rec.meta0.x < arrayLength(&rt_instances));
+    let inst_ok = rec.meta0.x < arrayLength(&rt_instances);
+    let mc_idx = select(SC_INVALID_MESH_CARDS, rt_instances[rec.meta0.x].tex_slots.w, inst_ok);
+    let shade_n = oct_unpack_snorm2x16(ev.normal_flags.x);
     let geom_n = oct_unpack_snorm2x16(ev.normal_flags.w);
     let cc_val = vec2<f32>(saturate(ev.clearcoat_aniso.x), clamp(ev.clearcoat_aniso.y, 0.04, 1.0));
     let aniso_val = clamp(ev.clearcoat_aniso.z, -1.0, 1.0);
@@ -331,7 +350,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       clamp(ev.albedo_roughness.w, 0.04, 1.0),
       max(ev.emissive_metallic.rgb, vec3<f32>(0.0)),
       saturate(ev.emissive_metallic.w),
-      oct_unpack_snorm2x16(ev.normal_flags.x),
+      shade_n,
       0.0,
       ev.subsurface,
       ev.normal_flags.y,
@@ -339,9 +358,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       mc_idx,
       geom_n,
       aniso_val,
+      vec4<f32>(0.0),
+      rt_extract_lighting_channel_mask(ev.normal_flags.y),
     );
     let stoch = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
-    rad = lumen_eval_hit_lighting(hit_pos, -rec.rd_cone.xyz, surf, hit_t, max_dist, stoch, ray_seed, false, true);
+    rad = lumen_eval_hit_lighting_cloud(hit_pos, -rec.rd_cone.xyz, surf, hit_t, max_dist, stoch, ray_seed, false, true, t_cloud_shadow);
   }
   let pre_exp = lumen_pre_exposure(u_lumen);
   let scaled_rad = max(rad * pre_exp, vec3<f32>(0.0));
@@ -369,7 +390,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let max_dist = rec.accum_rad_maxd.w;
   var out_val = vec4<f32>(0.0, 0.0, 0.0, -hit_t);
   if (ev.normal_flags.z == 0u) {
-    let mc_idx = select(SC_INVALID_MESH_CARDS, rt_instances[rec.meta0.x].tex_slots.w, rec.meta0.x < arrayLength(&rt_instances));
+    let inst_ok = rec.meta0.x < arrayLength(&rt_instances);
+    let mc_idx = select(SC_INVALID_MESH_CARDS, rt_instances[rec.meta0.x].tex_slots.w, inst_ok);
+    let shade_n = oct_unpack_snorm2x16(ev.normal_flags.x);
     let geom_n = oct_unpack_snorm2x16(ev.normal_flags.w);
     let cc_val = vec2<f32>(saturate(ev.clearcoat_aniso.x), clamp(ev.clearcoat_aniso.y, 0.04, 1.0));
     let aniso_val = clamp(ev.clearcoat_aniso.z, -1.0, 1.0);
@@ -378,7 +401,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       clamp(ev.albedo_roughness.w, 0.04, 1.0),
       max(ev.emissive_metallic.rgb, vec3<f32>(0.0)),
       saturate(ev.emissive_metallic.w),
-      oct_unpack_snorm2x16(ev.normal_flags.x),
+      shade_n,
       0.0,
       ev.subsurface,
       ev.normal_flags.y,
@@ -386,14 +409,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       mc_idx,
       geom_n,
       aniso_val,
+      vec4<f32>(0.0),
+      rt_extract_lighting_channel_mask(ev.normal_flags.y),
     );
     let stoch = rec.throughput_hitd.xyz;
-    let rad = lumen_eval_hit_lighting(hit_pos, -rec.rd_cone.xyz, surf, hit_t, max_dist, stoch, ray_seed, false, true);
+    let rad = lumen_eval_hit_lighting_cloud(hit_pos, -rec.rd_cone.xyz, surf, hit_t, max_dist, stoch, ray_seed, false, true, t_cloud_shadow);
     let use_cached_pre_exp = (u_rc.params4.w & 1u) != 0u;
     let raw_cached_pre_exp = bitcast<f32>(u_rc.params5.w);
     let cached_pre_exp = select(1.0, raw_cached_pre_exp, use_cached_pre_exp && raw_cached_pre_exp > 0.0);
     let one_over_pre_exp = select(1.0, u_lumen.pre_exposure.y, u_lumen.pre_exposure.y > 0.0);
-    let max_rc_ray = select(20.0 * one_over_pre_exp, 20.0, use_cached_pre_exp);
+    let max_rc_ray = min(20.0 * one_over_pre_exp * cached_pre_exp, 65000.0);
     out_val = vec4<f32>(lumen_clamp_ray_intensity(rad * cached_pre_exp, max_rc_ray), hit_t);
   }
   if (downsample) {
@@ -452,6 +477,7 @@ ${vndfWgsl}
 @group(0) @binding(32) var<storage, read> s_light_modifiers: array<SceneLightModifier>;
 @group(0) @binding(33) var s_light_modifier: sampler;
 @group(0) @binding(34) var t_sc_indirect: texture_2d<f32>;
+@group(0) @binding(35) var t_cloud_shadow: texture_2d<f32>;
 
 ${LUMEN_RT_HELPERS_WGSL}
 ${buildCustomHitShadeConsumerTailWgsl(consumer)}
@@ -693,7 +719,7 @@ fn cs_eval_hit_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
   let cone_spread = max(rec.rd_cone.w, 0.015);
   let hit_pos = rec.origin_hit_t.xyz + rd * hit_t;
   let mat_flags = inst.geom.z;
-  let is_double_sided = (mat_flags & RT_MAT_FLAG_DOUBLE_SIDED) != 0u;
+  let is_double_sided = (mat_flags & (RT_MAT_FLAG_DOUBLE_SIDED | RT_MAT_FLAG_TWO_SIDED_FOLIAGE)) != 0u;
   let tri_off = inst.geom.x;
   let tri_cnt = inst.geom.y;
   let tri_len = arrayLength(&rt_triangles);
@@ -1231,7 +1257,10 @@ export function hasCustomHitEvalMaterials(frame: KernelStandardPipelineFrame): b
   const mats = frame.customHitEvalMaterials;
   if (mats === undefined || mats.length === 0) return false;
   for (let i = 0; i < mats.length; i++) {
-    if ((mats[i]?.evalShaderId ?? 0) !== 0) return true;
+    const entry = mats[i];
+    if (entry !== undefined && hasPassShaderDescriptor(entry.evalShaderKey, entry.evalShaderId)) {
+      return true;
+    }
   }
   return false;
 }
@@ -1242,7 +1271,9 @@ export function ensureCustomHitBuffers(
   materials: readonly LumenCustomHitMaterialEntry[],
   desiredMaxHits: number,
 ): boolean {
-  const evalMats = materials.filter((m) => m.evalShaderId !== 0);
+  const evalMats = materials.filter((m) =>
+    hasPassShaderDescriptor(m.evalShaderKey, m.evalShaderId),
+  );
   const activeCount = Math.min(evalMats.length, LUMEN_CUSTOM_HIT_MAX_BINS);
   if (activeCount === 0) return false;
   const maxHits = Math.max(4096, Math.min(LUMEN_CUSTOM_HIT_MAX_CAPACITY, desiredMaxHits));
@@ -1340,11 +1371,19 @@ export interface CustomHitPassContext {
   readonly linearSampler: SamplerId;
   readonly repeatSampler: SamplerId;
   readonly lightFunctionAtlas?: KernelGraphTextureHandle | undefined;
+  readonly cloudShadowMap?: KernelGraphTextureHandle | undefined;
   readonly bindLightMods: (
     frame: KernelStandardPipelineFrame,
     b: import('../kernel-interfaces.js').BindingSetBuilder,
     startSlot: number,
   ) => void;
+  readonly bindCloudShadow?:
+    | ((
+        frame: KernelStandardPipelineFrame,
+        b: import('../kernel-interfaces.js').BindingSetBuilder,
+        texSlot: number,
+      ) => void)
+    | undefined;
   readonly targetTex?: KernelGraphTextureHandle | undefined;
   readonly targetBuf?: KernelGraphBufferHandle | undefined;
   readonly targetBufferId?: (() => BufferId) | undefined;
@@ -1456,8 +1495,17 @@ export function addCustomHitResolvePasses(
       let bin = 0;
       for (let i = 0; i < mats.length && bin < LUMEN_CUSTOM_HIT_MAX_BINS; i++) {
         const entry = mats[i];
-        const shaderId = entry?.evalShaderId ?? (0 as ShaderProgramId);
-        if (entry === undefined || shaderId === 0) continue;
+        if (
+          entry === undefined ||
+          !hasPassShaderDescriptor(entry.evalShaderKey, entry.evalShaderId)
+        )
+          continue;
+        const resolved = resolveShaderForPass(frame, {
+          shaderKey: entry.evalShaderKey,
+          shaderId: entry.evalShaderId,
+        });
+        if (resolved.shaderId === undefined) continue;
+        const shaderId = resolved.shaderId;
         evalUniformScratch[0] = bin;
         evalUniformScratch[1] = ctx.bufs.hitsCapacity;
         evalUniformF32[2] = frame.elapsedSeconds ?? 0;
@@ -1508,6 +1556,7 @@ export function addCustomHitResolvePasses(
       ctx.rcTex.finalIrr,
       ctx.rcTex.occ,
       ...(ctx.lightFunctionAtlas !== undefined ? [ctx.lightFunctionAtlas] : []),
+      ...(ctx.cloudShadowMap !== undefined ? [ctx.cloudShadowMap] : []),
     ],
     ...(ctx.targetTex !== undefined ? { textureWrites: [ctx.targetTex] } : {}),
     bufferReads: [ctx.graphBufs.shadeIndirect, ctx.graphBufs.hits, ctx.graphBufs.evalSurfaces],
@@ -1562,6 +1611,13 @@ export function addCustomHitResolvePasses(
       }
       ctx.bindLightMods(frame, b, 28);
       b.bindSceneScIndirectAtlas(34);
+      if (ctx.bindCloudShadow !== undefined) {
+        ctx.bindCloudShadow(frame, b, 35);
+      } else {
+        const cs = (frame as { readonly cloudShadow?: KernelStandardCloudShadow | undefined })
+          .cloudShadow;
+        b.bindTextureView(35, cs?.texture ?? frame.defaultWhiteTexture, { dimension: '2d' });
+      }
       shadeBg = b.finish();
     },
     encode(pass) {

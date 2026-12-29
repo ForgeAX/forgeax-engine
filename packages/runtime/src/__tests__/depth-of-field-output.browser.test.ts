@@ -5,6 +5,7 @@ import {
   DepthOfField,
   DepthOfFieldSideValue,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { registerPropagateTransforms } from '@forgeax/engine-scene';
 import { expect, it, vi } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -32,6 +33,7 @@ it.each([
     compilation?.mock.calls.filter(([descriptor]) => descriptor.code.includes('fn fs_taa_resolve('))
       .length;
   const host = await createKernelCompatRenderer(canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     renderBackend: backend === 'wgpu-webgl2' ? 'webgl2' : 'webgpu',
     standardProfile: {
       ...DEFAULT_STANDARD_PROFILE,

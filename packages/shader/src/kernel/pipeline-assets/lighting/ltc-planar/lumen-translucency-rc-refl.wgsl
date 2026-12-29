@@ -14,6 +14,19 @@ fn kernel_lumen_refl_max_roughness() -> f32 {
   return 0.4;
 }
 
+// Reads live Lumen Reflections active flag from the combined translucency RC atlas metadata row
+// (`atlas_meta.z > 0.5`) so GI=ON + Reflections=OFF falls back cleanly to translucent inline SSR
+// (UE 5.9.0 ForwardLightingCommon.ush:510) while keeping opaque Screen Probe rough specular active.
+fn kernel_lumen_refl_enabled() -> bool {
+  let dims = vec2<f32>(textureDimensions(t_ssao_mask, 0));
+  let gi_ext = kernel_lumen_translucency_gi_extent(dims);
+  if (gi_ext.z > 0.5) {
+    let meta_y = select(i32(dims.y) - 1, 384, u32(dims.y) == 388u && textureLoad(t_ssao_mask, vec2<i32>(1, i32(dims.y) - 1), 0).z <= 1000.0);
+    return textureLoad(t_ssao_mask, vec2<i32>(0, meta_y), 0).z > 0.5;
+  }
+  return true;
+}
+
 fn kernel_lumen_tr_oct_encode(dir_in: vec3<f32>) -> vec2<f32> {
   let dir = normalize(dir_in);
   let ad = abs(dir);
@@ -39,6 +52,7 @@ fn kernel_lumen_sample_tr_rc_clipmap(
   world_pos: vec3<f32>,
   cam_pos: vec3<f32>,
   refl_dir: vec3<f32>,
+  roughness: f32,
   spacing: f32,
   y_offset: f32,
   inv_dims: vec2<f32>,
@@ -51,9 +65,12 @@ fn kernel_lumen_sample_tr_rc_clipmap(
   }
   let base = vec3<i32>(floor(f));
   let frac = fract(f);
-  // UE 5.9.0 LumenTranslucencyRadianceCache.cpp:40: ReprojectionRadiusScale = 10.
-  let reproj_radius = 10.0 * spacing;
+  // UE 5.9.0 LumenTranslucencyRadianceCache.cpp:40 & LumenRadianceCacheInterpolation.ush:335-360:
+  // Single exact parallax correction against un-parallaxed atlas probes with
+  // ReprojectionRadiusScale = 10.0 * sqrt(3) * spacing and solid-angle CorrectionFactor.
+  let reproj_radius = 10.0 * 1.73205081 * spacing;
   let reproj_r2 = reproj_radius * reproj_radius;
+  let rough_blur = saturate((roughness - 0.12) / 0.88) * 1.25;
   var rad_sum = vec3<f32>(0.0);
   var w_sum = 0.0;
   for (var dz = 0; dz <= 1; dz = dz + 1) {
@@ -72,22 +89,35 @@ fn kernel_lumen_sample_tr_rc_clipmap(
         let b = dot(oc, refl_dir);
         let disc = b * b - (dot(oc, oc) - reproj_r2);
         var sample_dir = refl_dir;
+        var correction_factor = 1.0;
         if (disc > 0.0) {
           let t_exit = max(-b + sqrt(disc), 0.0);
           let v = oc + refl_dir * t_exit;
           let v_len = length(v);
-          if (v_len > 1e-4) {
+          let denom = reproj_radius * dot(v, refl_dir);
+          if (v_len > 1e-4 && denom > 1e-4) {
             sample_dir = v / v_len;
+            correction_factor = clamp((t_exit * t_exit) / denom, 0.25, 2.5);
           }
         }
         let p_idx = u32(lc.z * 64 + lc.y * 8 + lc.x);
         let tile_xy = vec2<f32>(f32(p_idx & 31u), f32(p_idx >> 5u));
+        let tile_origin = vec2<f32>(tile_xy.x * 8.0, y_offset + tile_xy.y * 8.0);
         let oct_uv = kernel_lumen_tr_oct_encode(sample_dir);
-        let px = tile_xy * 8.0 + vec2<f32>(1.0) + oct_uv * 6.0;
-        let tap = textureSampleLevel(t_ssao_mask, s_env_cube, vec2<f32>(px.x, y_offset + px.y) * inv_dims, 0.0);
+        let px = tile_origin + vec2<f32>(1.0) + oct_uv * 6.0;
+        var tap = textureSampleLevel(t_ssao_mask, s_env_cube, px * inv_dims, 0.0);
+        if (rough_blur > 0.05) {
+          let tmin = tile_origin + vec2<f32>(0.5);
+          let tmax = tile_origin + vec2<f32>(7.5);
+          let t0 = textureSampleLevel(t_ssao_mask, s_env_cube, clamp(px + vec2<f32>(rough_blur, rough_blur), tmin, tmax) * inv_dims, 0.0);
+          let t1 = textureSampleLevel(t_ssao_mask, s_env_cube, clamp(px + vec2<f32>(-rough_blur, rough_blur), tmin, tmax) * inv_dims, 0.0);
+          let t2 = textureSampleLevel(t_ssao_mask, s_env_cube, clamp(px + vec2<f32>(rough_blur, -rough_blur), tmin, tmax) * inv_dims, 0.0);
+          let t3 = textureSampleLevel(t_ssao_mask, s_env_cube, clamp(px + vec2<f32>(-rough_blur, -rough_blur), tmin, tmax) * inv_dims, 0.0);
+          tap = (tap + t0 + t1 + t2 + t3) * 0.2;
+        }
         if (tap.a > 0.01) {
           let w = trilin * saturate(tap.a);
-          rad_sum += max(tap.rgb, vec3<f32>(0.0)) * w;
+          rad_sum += max(tap.rgb, vec3<f32>(0.0)) * (correction_factor * w);
           w_sum += w;
         }
       }
@@ -102,13 +132,13 @@ fn kernel_lumen_sample_tr_rc_clipmap(
 }
 
 // UE 5.9.0 LumenTranslucencyRadianceCache.cpp:13-53 & ForwardLightingCommon.ush:469-495:
-// Evaluates parallax-corrected World-Space Radiance Cache glossy reflections for non-front-layer
-// translucency (glass back faces, multi-layer glazing, translucent behind glass) and OIT surfaces.
+// Evaluates single-parallax + CorrectionFactor World-Space Radiance Cache glossy reflections for
+// non-front-layer translucency (glass back faces, multi-layer glazing, translucent behind glass) and OIT surfaces.
 fn kernel_sample_lumen_translucency_rc_refl(
   world_pos: vec3<f32>,
   cam_pos: vec3<f32>,
   refl_dir: vec3<f32>,
-  _roughness: f32,
+  roughness: f32,
 ) -> vec4<f32> {
   let dims = vec2<f32>(textureDimensions(t_ssao_mask, 0));
   let gi_ext = kernel_lumen_translucency_gi_extent(dims);
@@ -117,11 +147,11 @@ fn kernel_sample_lumen_translucency_rc_refl(
   }
   let rc_y0 = gi_ext.w;
   let inv_dims = vec2<f32>(1.0) / dims;
-  let c0 = kernel_lumen_sample_tr_rc_clipmap(world_pos, cam_pos, refl_dir, 2.5, rc_y0, inv_dims);
+  let c0 = kernel_lumen_sample_tr_rc_clipmap(world_pos, cam_pos, refl_dir, roughness, 3.0, rc_y0, inv_dims);
   if (c0.a >= 0.99) {
     return c0;
   }
-  let c1 = kernel_lumen_sample_tr_rc_clipmap(world_pos, cam_pos, refl_dir, 7.5, rc_y0 + 128.0, inv_dims);
+  let c1 = kernel_lumen_sample_tr_rc_clipmap(world_pos, cam_pos, refl_dir, roughness, 12.0, rc_y0 + 128.0, inv_dims);
   if (c0.a <= 1e-4) {
     return c1;
   }

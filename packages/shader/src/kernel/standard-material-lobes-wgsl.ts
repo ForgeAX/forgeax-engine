@@ -3,25 +3,17 @@ import {
   BRDF_SUN_DISC_WGSL,
   buildSurfaceV1PreambleWgsl,
   CLIPPING_WGSL,
-  EYE_SHADING_WGSL,
-  HAIR_SHADING_WGSL,
-  PHYSICAL_ANISOTROPY_WGSL,
-  PHYSICAL_CLEARCOAT_WGSL,
-  PHYSICAL_CLOTH_WGSL,
-  PHYSICAL_IRIDESCENCE_WGSL,
-  PHYSICAL_SHEEN_WGSL,
-  PIPELINE_WGSL_ASSETS,
-  PREINTEGRATED_SKIN_WGSL,
+  getPhysicalMaterialWgsl,
   STANDARD_ENV_BRDF_LUT_WGSL,
   STANDARD_GBUFFER_OUTPUT_WGSL,
-  SUBSURFACE_SHADING_WGSL,
   type SurfaceV1PreambleSwitches,
   TANGENT_FRAME32_WGSL,
   TBN_FULL_WGSL,
   TEXTURE_COORDINATES_WGSL,
-  THIN_TRANSLUCENT_WGSL,
 } from './shader-deps.js';
 import { standardNormalSpread } from './standard-pbr-helpers.js';
+import { CORE_WGSL_ASSETS } from './wgsl-slices/core.js';
+import { STANDARD_MATERIAL_LOBES_WGSL_ASSETS } from './wgsl-slices/standard-material-lobes.js';
 export type KernelShadingModel =
   | 'default-lit'
   | 'clear-coat'
@@ -182,10 +174,9 @@ export function analyzeSurfaceV1Module(
   if (switches.thinTranslucent) extraInit.push('vec4<f32>(1.0)');
   if (switches.subsurface) extraInit.push('vec4<f32>(1.0)');
   const extraFieldsStr = extraInit.length > 0 ? `, ${extraInit.join(', ')}` : '';
-  const defaultHelper = PIPELINE_WGSL_ASSETS['material/standard/lobes/default-helper'].replaceAll(
-    '__FX_TPL_0__',
-    String(extraFieldsStr),
-  );
+  const defaultHelper = STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+    'material/standard/lobes/default-helper'
+  ].replaceAll('__FX_TPL_0__', String(extraFieldsStr));
   const preambleWgsl = `${buildSurfaceV1PreambleWgsl(switches, view)}\n${defaultHelper}`;
   return {
     cleanedWgsl,
@@ -203,7 +194,7 @@ export function buildGroup1DeclarationsWgsl(plan: ResolvedMaterialGroup1Plan): s
   const extraVec4Count = Math.max(0, Math.ceil((plan.totalUboFloats - 80) / 4));
   const extraField = extraVec4Count > 0 ? `\n  extra: array<vec4<f32>, ${extraVec4Count}>,` : '';
   const lines: string[] = [
-    PIPELINE_WGSL_ASSETS['material/standard/lobes/uniform'].replaceAll(
+    STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/uniform'].replaceAll(
       '__FX_TPL_0__',
       String(extraField),
     ),
@@ -225,7 +216,7 @@ export function buildGroup1DeclarationsWgsl(plan: ResolvedMaterialGroup1Plan): s
     const ident = WGSL_SLOT_TEXTURE_IDENT[slot];
     if (binding !== undefined && ident !== undefined) {
       lines.push(
-        PIPELINE_WGSL_ASSETS['material/standard/lobes/ident']
+        STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/ident']
           .replaceAll('__FX_TPL_0__', String(binding))
           .replaceAll('__FX_TPL_1__', String(ident)),
       );
@@ -238,7 +229,9 @@ export function buildGroup1DeclarationsWgsl(plan: ResolvedMaterialGroup1Plan): s
     if (smpBinding !== undefined && smpIdent !== undefined && !seenSamplers.has(smpBinding)) {
       seenSamplers.add(smpBinding);
       lines.push(
-        PIPELINE_WGSL_ASSETS['material/standard/lobes/smp-ident-build-group1-declarations']
+        STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+          'material/standard/lobes/smp-ident-build-group1-declarations'
+        ]
           .replaceAll('__FX_TPL_0__', String(smpBinding))
           .replaceAll('__FX_TPL_1__', String(smpIdent)),
       );
@@ -276,29 +269,48 @@ export function composeAuthoritativeChunkLibraryWgsl(
   return chunks.join('\n');
 }
 
+function appendLayerLobeChunks(
+  chunks: string[],
+  key: StandardMaterialProgramKey,
+  includeIridescence: boolean,
+  phys: ReturnType<typeof getPhysicalMaterialWgsl>,
+): void {
+  const layers = key.layerBits;
+  if ((layers & 1) !== 0 && phys.clearcoat) chunks.push(phys.clearcoat);
+  if ((layers & 4) !== 0 || key.shadingModel === 'cloth') {
+    if (phys.cloth) chunks.push(phys.cloth);
+  } else if ((layers & 2) !== 0 && phys.sheen) {
+    chunks.push(phys.sheen);
+  }
+  if ((layers & 8) !== 0 && phys.anisotropy) chunks.push(phys.anisotropy);
+  if (includeIridescence && (layers & 16) !== 0 && phys.iridescence) {
+    chunks.push(phys.iridescence);
+  }
+}
+
+function appendShadingModelChunks(
+  chunks: string[],
+  model: KernelShadingModel,
+  phys: ReturnType<typeof getPhysicalMaterialWgsl>,
+): void {
+  if (model === 'thin-translucent' && phys.thinTranslucent) chunks.push(phys.thinTranslucent);
+  if (model === 'hair' && phys.hair) chunks.push(phys.hair);
+  if (model === 'eye' && phys.eye) chunks.push(phys.eye);
+  if (model === 'preintegrated-skin') {
+    if (phys.preintegratedSkin) chunks.push(phys.preintegratedSkin);
+  } else if (model === 'subsurface' && phys.subsurface) {
+    chunks.push(phys.subsurface);
+  }
+}
+
 function appendShadingLobeChunks(
   chunks: string[],
   key: StandardMaterialProgramKey,
   includeIridescence: boolean,
 ): void {
-  const layers = key.layerBits;
-  if ((layers & 1) !== 0) chunks.push(PHYSICAL_CLEARCOAT_WGSL);
-  if ((layers & 4) !== 0 || key.shadingModel === 'cloth') {
-    chunks.push(PHYSICAL_CLOTH_WGSL);
-  } else if ((layers & 2) !== 0) {
-    chunks.push(PHYSICAL_SHEEN_WGSL);
-  }
-  if ((layers & 8) !== 0) chunks.push(PHYSICAL_ANISOTROPY_WGSL);
-  if (includeIridescence && (layers & 16) !== 0) chunks.push(PHYSICAL_IRIDESCENCE_WGSL);
-  const model = key.shadingModel;
-  if (model === 'thin-translucent') chunks.push(THIN_TRANSLUCENT_WGSL);
-  if (model === 'hair') chunks.push(HAIR_SHADING_WGSL);
-  if (model === 'eye') chunks.push(EYE_SHADING_WGSL);
-  if (model === 'preintegrated-skin') {
-    chunks.push(PREINTEGRATED_SKIN_WGSL);
-  } else if (model === 'subsurface') {
-    chunks.push(SUBSURFACE_SHADING_WGSL);
-  }
+  const phys = getPhysicalMaterialWgsl();
+  appendLayerLobeChunks(chunks, key, includeIridescence, phys);
+  appendShadingModelChunks(chunks, key.shadingModel, phys);
 }
 
 export function buildTier1UvAndSamplingHelpersWgsl(
@@ -306,16 +318,17 @@ export function buildTier1UvAndSamplingHelpersWgsl(
   plan: ResolvedMaterialGroup1Plan,
 ): string {
   if (plan.tierIndex === 0) {
-    return PIPELINE_WGSL_ASSETS['material/standard/lobes/plan'];
+    return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/plan'];
   }
   const hasTriplanar = ((key.featureBits ?? 0) & 1) !== 0;
   const triplanarWgsl = hasTriplanar
-    ? PIPELINE_WGSL_ASSETS['material/standard/lobes/triplanar-sample-triplanar-biased']
+    ? STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+        'material/standard/lobes/triplanar-sample-triplanar-biased'
+      ]
     : '';
-  return PIPELINE_WGSL_ASSETS['material/standard/lobes/triplanar-eval-tier1-slot-uv'].replaceAll(
-    '__FX_TPL_0__',
-    String(triplanarWgsl),
-  );
+  return STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+    'material/standard/lobes/triplanar-eval-tier1-slot-uv'
+  ].replaceAll('__FX_TPL_0__', String(triplanarWgsl));
 }
 
 export function buildVertexDisplacementBlockWgsl(
@@ -325,7 +338,11 @@ export function buildVertexDisplacementBlockWgsl(
 ): string {
   const lines: string[] = [];
   if (surface.hasDeformVertex) {
-    lines.push(PIPELINE_WGSL_ASSETS['material/standard/lobes/build-vertex-displacement-block']);
+    lines.push(
+      STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+        'material/standard/lobes/build-vertex-displacement-block'
+      ],
+    );
   }
   const hasVertDisp =
     ((key.featureBits ?? 0) & 8) !== 0 &&
@@ -335,7 +352,9 @@ export function buildVertexDisplacementBlockWgsl(
     const smpIdent =
       plan.samplerIdentBySlot.get(StandardMaterialTextureSlot.displacement) ?? 's_mat_0';
     lines.push(
-      PIPELINE_WGSL_ASSETS['material/standard/lobes/smp-ident-build-vertex-displacement-block']
+      STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+        'material/standard/lobes/smp-ident-build-vertex-displacement-block'
+      ]
         .replaceAll('__FX_TPL_0__', String(recIdx))
         .replaceAll('__FX_TPL_1__', String(smpIdent)),
     );
@@ -406,7 +425,7 @@ function buildParallaxMappingBlockWgsl(
   const parallaxTex = WGSL_SLOT_TEXTURE_IDENT[parallaxSlot] ?? 't_displacement';
   const parallaxSmp = plan.samplerIdentBySlot.get(parallaxSlot) ?? 's_mat_0';
   const parallaxRec = plan.uvRecordIndexBySlot.get(parallaxSlot) ?? 0;
-  const base = PIPELINE_WGSL_ASSETS['material/standard/lobes/base-parallax']
+  const base = STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/base-parallax']
     .replaceAll('__FX_TPL_0__', String(parallaxRec))
     .replaceAll('__FX_TPL_1__', String(parallaxRec))
     .replaceAll('__FX_TPL_2__', String(parallaxTex))
@@ -439,7 +458,8 @@ function buildFragmentUvSetupWgsl(
   computeMode = false,
 ): string {
   if (plan.tierIndex === 0) {
-    const base = PIPELINE_WGSL_ASSETS['material/standard/lobes/base-build-fragment-uv-setup'];
+    const base =
+      STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/base-build-fragment-uv-setup'];
     if (!computeMode) return base;
     return `${base}
   let duv_base_dx = eval_tier0_uv_grad(duv_arr_dx[0], false);
@@ -460,9 +480,9 @@ function buildFragmentUvSetupWgsl(
   let tri_dpos_dy = select(dpos_dy, dlocal_pos_dy, tri_obj);`
       : '';
   const triBlock = hasTriplanar
-    ? `${PIPELINE_WGSL_ASSETS['material/standard/lobes/tri-block-world-pos']}${triGradWgsl}`
+    ? `${STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/tri-block-world-pos']}${triGradWgsl}`
     : '';
-  return PIPELINE_WGSL_ASSETS['material/standard/lobes/tri-block-parallax']
+  return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/tri-block-parallax']
     .replaceAll('__FX_TPL_0__', String(triBlock))
     .replaceAll(
       '__FX_TPL_1__',
@@ -519,7 +539,7 @@ export function buildFragmentMaterialSamplingWgsl(
     : normalPerturb === '' && surfaceEval === ''
       ? 'unitNormalSpread(geom_n)'
       : 'max(unitNormalSpread(geom_n), select(0.0, shadingNormalSpread(n), (mat_flags & 16388u) != 0u))';
-  return PIPELINE_WGSL_ASSETS['material/standard/lobes/built']
+  return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/built']
     .replaceAll('__FX_TPL_0__', String(uvSetup))
     .replaceAll('__FX_TPL_1__', String(albedoExpr))
     .replaceAll('__FX_TPL_2__', String(normalExpr))
@@ -553,7 +573,7 @@ function buildBumpPerturbSnippetWgsl(
   if (!plan.textureBindingBySlot.has(StandardMaterialTextureSlot.bump)) return '';
   const smp = plan.samplerIdentBySlot.get(StandardMaterialTextureSlot.bump) ?? 's_mat_0';
   const rec = plan.uvRecordIndexBySlot.get(StandardMaterialTextureSlot.bump) ?? 0;
-  const base = PIPELINE_WGSL_ASSETS['material/standard/lobes/base-world-pos']
+  const base = STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/base-world-pos']
     .replaceAll('__FX_TPL_0__', String(rec))
     .replaceAll('__FX_TPL_1__', String(smp))
     .replaceAll('__FX_TPL_2__', String(smp))
@@ -575,7 +595,7 @@ function buildNormalAndBumpPerturbWgsl(
   const bumpBlock = buildBumpPerturbSnippetWgsl(plan, computeMode);
   if (!plan.textureBindingBySlot.has(StandardMaterialTextureSlot.normal)) return bumpBlock;
   if (isObjectNormal) {
-    return PIPELINE_WGSL_ASSETS['material/standard/lobes/bump-block'].replaceAll(
+    return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/bump-block'].replaceAll(
       '__FX_TPL_0__',
       String(bumpBlock),
     );
@@ -584,10 +604,9 @@ function buildNormalAndBumpPerturbWgsl(
     const nSmp = plan.samplerIdentBySlot.get(StandardMaterialTextureSlot.normal) ?? 's_mat_0';
     return `\n  if ((mat_flags & 4u) != 0u) {\n    n = sample_triplanar_normal_biased(t_normal, ${nSmp}, tri_pos, tri_norm, geom_n, max(u_mat.extra[8].w, 1e-4), u_mat.extra[9].x, surface_mip_bias, u_mat.normal_extra.xy);\n  }${bumpBlock}`;
   }
-  const base = PIPELINE_WGSL_ASSETS['material/standard/lobes/base-tangent'].replaceAll(
-    '__FX_TPL_0__',
-    String(bumpBlock),
-  );
+  const base = STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+    'material/standard/lobes/base-tangent'
+  ].replaceAll('__FX_TPL_0__', String(bumpBlock));
   if (!computeMode) return base;
   return base
     .replace('dpdx(uv_arr[0])', 'duv_arr_dx[0]')
@@ -603,7 +622,7 @@ function buildExtendedVolumeAndModelSamplesWgsl(
   const tier1 = plan.tierIndex === 1;
   const s = (slot: StandardMaterialTextureSlot, fb: string) =>
     slotSampleExpr(plan, key, slot, fb, computeMode);
-  return PIPELINE_WGSL_ASSETS['material/standard/lobes/subsurface-transmission']
+  return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/subsurface-transmission']
     .replaceAll('__FX_TPL_0__', String(s(S.transmission, 'vec4<f32>(1.0)')))
     .replaceAll('__FX_TPL_1__', String(s(S.thickness, 'vec4<f32>(1.0)')))
     .replaceAll('__FX_TPL_2__', String(s(S.diffuseTransmission, 'vec4<f32>(1.0)')))
@@ -650,7 +669,9 @@ function buildClearcoatNormalWgsl(
     clearcoat_n = sample_triplanar_normal_biased(t_clearcoat_normal, ${ccSmp}, tri_pos, tri_norm, geom_n, _cc_tri_scale, u_mat.extra[9].x, surface_mip_bias, ${ccScaleExpr});
   }`;
   } else {
-    ccNormalBlock = PIPELINE_WGSL_ASSETS['material/standard/lobes/cc-normal-block-clearcoat']
+    ccNormalBlock = STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+      'material/standard/lobes/cc-normal-block-clearcoat'
+    ]
       .replaceAll(
         '__FX_TPL_0__',
         String(
@@ -686,7 +707,7 @@ function buildExtendedSlotSamplesWgsl(
   const ccNormalBlock = buildClearcoatNormalWgsl(key, plan, computeMode);
   const shareCoat = ((key.featureBits ?? 0) & SHARED_CLEARCOAT_MAP) !== 0;
   const coat = s(S.clearcoat, 'vec4<f32>(1.0)');
-  return PIPELINE_WGSL_ASSETS['material/standard/lobes/cc-normal-block-sheen']
+  return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/cc-normal-block-sheen']
     .replaceAll('__FX_COAT_LOOKUP__', shareCoat ? `let coat_rg = ${coat};` : '')
     .replaceAll(
       '__FX_TPL_0__',
@@ -704,9 +725,30 @@ function buildExtendedSlotSamplesWgsl(
     .replaceAll('__FX_TPL_6__', String(s(S.iridescence, 'vec4<f32>(1.0)')))
     .replaceAll('__FX_TPL_7__', String(s(S.iridescenceThickness, 'vec4<f32>(0.0, 1.0, 0.0, 1.0)')))
     .replaceAll('__FX_TPL_8__', String(tier1 ? 'u_mat.extra[0].x' : 'u_mat.physical3.w'))
-    .replaceAll('__FX_TPL_9__', String(tier1 ? 'u_mat.extra[0].y' : '1.3'))
-    .replaceAll('__FX_TPL_10__', String(tier1 ? 'u_mat.extra[0].z' : '100.0'))
-    .replaceAll('__FX_TPL_11__', String(tier1 ? 'u_mat.extra[0].w' : '400.0'))
+    .replaceAll(
+      '__FX_TPL_9__',
+      String(
+        tier1
+          ? 'u_mat.extra[0].y'
+          : 'select(1.3, 1.0 + f32(u32(max(u_mat.transmission1.w, 0.0) + 0.5) & 255u) * (2.0 / 255.0), u_mat.transmission1.w > 0.5)',
+      ),
+    )
+    .replaceAll(
+      '__FX_TPL_10__',
+      String(
+        tier1
+          ? 'u_mat.extra[0].z'
+          : 'select(100.0, f32((u32(max(u_mat.transmission1.w, 0.0) + 0.5) >> 16u) & 255u) * 8.0, u_mat.transmission1.w > 0.5)',
+      ),
+    )
+    .replaceAll(
+      '__FX_TPL_11__',
+      String(
+        tier1
+          ? 'u_mat.extra[0].w'
+          : 'select(400.0, f32((u32(max(u_mat.transmission1.w, 0.0) + 0.5) >> 8u) & 255u) * 8.0, u_mat.transmission1.w > 0.5)',
+      ),
+    )
     .replaceAll('__FX_TPL_12__', String(s(S.anisotropy, 'vec4<f32>(1.0, 0.5, 1.0, 1.0)')))
     .replaceAll(
       '__FX_TPL_13__',
@@ -726,7 +768,7 @@ function buildExtendedSlotSamplesWgsl(
 
 function buildSurfaceV1EvalCallWgsl(surface: AnalyzedSurfaceV1Module, computeMode = false): string {
   const sw = surface.switches;
-  let surfInWgsl = PIPELINE_WGSL_ASSETS['material/standard/lobes/surf-in']
+  let surfInWgsl = STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/surf-in']
     .replaceAll('__FX_TPL_0__', String(surface.hasEvaluateSurface ? 'in.v_color_rgba' : 'v_rgba'))
     .replaceAll(
       '__FX_TPL_1__',
@@ -746,7 +788,7 @@ function buildSurfaceV1EvalCallWgsl(surface: AnalyzedSurfaceV1Module, computeMod
     return /* wgsl */ `${surfInWgsl}
   let _surf_data = default_surface_data(_surf_in);`;
   }
-  const baseEval = PIPELINE_WGSL_ASSETS['material/standard/lobes/base-eval']
+  const baseEval = STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/base-eval']
     .replaceAll('__FX_TPL_0__', String(surfInWgsl))
     .replaceAll('__FX_TPL_1__', String(sw.eye ? '\n  eye_iris = _surf_data.iris;' : ''))
     .replaceAll(
@@ -777,7 +819,7 @@ export function buildClippingAndAlphaDiscardWgsl(
   forShadow: boolean,
 ): string {
   const shadowLit = forShadow ? 'true' : 'false';
-  return PIPELINE_WGSL_ASSETS['material/standard/lobes/shadow-lit-alpha-clip']
+  return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/shadow-lit-alpha-clip']
     .replaceAll(
       '__FX_TPL_0__',
       String(key.localClipPlaneCount > 0 ? 'applyViewClipping' : 'applySceneClipping'),
@@ -791,7 +833,11 @@ export function buildClippingAndAlphaDiscardWgsl(
     )
     .replaceAll(
       '__FX_TPL_3__',
-      String(forShadow ? '' : PIPELINE_WGSL_ASSETS['material/standard/lobes/shadow-lit-world-pos']),
+      String(
+        forShadow
+          ? ''
+          : STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/shadow-lit-world-pos'],
+      ),
     )
     .replaceAll(
       '__FX_TPL_4__',
@@ -828,7 +874,7 @@ export function buildNonPbrEarlyReturnWgsl(
   }
   if (m === 'depth') {
     const rgbaMode = plan.tierIndex === 1 ? 'u_mat.extra[8].z > 0.5' : 'false';
-    return PIPELINE_WGSL_ASSETS['material/standard/lobes/rgba-mode'].replaceAll(
+    return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/rgba-mode'].replaceAll(
       '__FX_TPL_0__',
       String(rgbaMode),
     );
@@ -838,7 +884,7 @@ export function buildNonPbrEarlyReturnWgsl(
     const refExpr = plan.tierIndex === 1 ? 'u_mat.extra[7].xyz' : 'u_view.camera_pos_exposure.xyz';
     const nearExpr = plan.tierIndex === 1 ? 'u_mat.extra[8].x' : '0.1';
     const farExpr = plan.tierIndex === 1 ? 'u_mat.extra[8].y' : '100.0';
-    return PIPELINE_WGSL_ASSETS['material/standard/lobes/far-expr']
+    return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/far-expr']
       .replaceAll('__FX_TPL_0__', String(refExpr))
       .replaceAll('__FX_TPL_1__', String(nearExpr))
       .replaceAll('__FX_TPL_2__', String(farExpr))
@@ -855,7 +901,7 @@ export function buildNonPbrEarlyReturnWgsl(
     const sampleExpr = hasMatcapTex
       ? `textureSampleLevel(t_matcap, ${smp}, saturate(${uvExpr}), 0.0).rgb`
       : 'vec3<f32>(mix(0.2, 0.8, _mc_uv.y))';
-    return PIPELINE_WGSL_ASSETS['material/standard/lobes/sample-expr'].replaceAll(
+    return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/sample-expr'].replaceAll(
       '__FX_TPL_0__',
       String(sampleExpr),
     );
@@ -863,21 +909,40 @@ export function buildNonPbrEarlyReturnWgsl(
   return '';
 }
 
-export function buildPerLightDirectEvaluationWgsl(
+function resolveActiveDirectLobes(
   key: StandardMaterialProgramKey,
-  plan: ResolvedMaterialGroup1Plan,
-): string {
+  phys: ReturnType<typeof getPhysicalMaterialWgsl>,
+) {
   const m = key.shadingModel;
-  if (m === 'shadow-catcher') {
-    return '';
-  }
+  const layers = key.layerBits;
+  const wantsCloth = (layers & 4) !== 0 || m === 'cloth';
+  return {
+    hasAniso: (layers & 8) !== 0 && Boolean(phys.anisotropy),
+    hasCloth: wantsCloth && Boolean(phys.cloth),
+    hasSheen: !wantsCloth && (layers & 2) !== 0 && Boolean(phys.sheen),
+    hasClearcoat: (layers & 1) !== 0 && Boolean(phys.clearcoat),
+    hasFoliage: (layers & 64) !== 0 || m === 'two-sided-foliage',
+    hasSubsurface:
+      (m === 'subsurface' && Boolean(phys.subsurface)) ||
+      (m === 'preintegrated-skin' && Boolean(phys.preintegratedSkin)),
+  };
+}
+
+function resolveDirectShadingModelWgsl(
+  m: KernelShadingModel,
+  plan: ResolvedMaterialGroup1Plan,
+  phys: ReturnType<typeof getPhysicalMaterialWgsl>,
+): string | undefined {
+  if (m === 'shadow-catcher') return '';
   if (m === 'lambert') {
     return /* wgsl */ `
         let _nl = max(dot(n, l), 0.0);
         direct_diffuse = direct_diffuse + base * (1.0 / PI) * _nl * radiance;`;
   }
   if (m === 'phong') {
-    return PIPELINE_WGSL_ASSETS['material/standard/lobes/build-per-light-direct-evaluation'];
+    return STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+      'material/standard/lobes/build-per-light-direct-evaluation'
+    ];
   }
   if (m === 'toon') {
     const hasGrad = plan.textureBindingBySlot.has(StandardMaterialTextureSlot.gradientMap);
@@ -890,51 +955,80 @@ export function buildPerLightDirectEvaluationWgsl(
         direct_diffuse = direct_diffuse + base * (1.0 / PI) * _toon_ramp * radiance;`;
   }
   if (m === 'hair') {
-    return /* wgsl */ `
+    return phys.hair
+      ? /* wgsl */ `
         let _hlobes = hairDirectLobes(v, l, radiance);
-        direct_specular = direct_specular + _hlobes.radiance;`;
+        direct_specular = direct_specular + _hlobes.radiance;`
+      : '';
   }
   if (m === 'eye') {
-    return PIPELINE_WGSL_ASSETS['material/standard/lobes/hlobes'];
+    return phys.eye ? STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/hlobes'] : '';
   }
+  return undefined;
+}
 
-  const layers = key.layerBits;
-  const hasAniso = (layers & 8) !== 0;
-  const hasCloth = (layers & 4) !== 0 || m === 'cloth';
-  const hasSheen = !hasCloth && (layers & 2) !== 0;
-  const hasClearcoat = (layers & 1) !== 0;
-  const hasFoliage = (layers & 64) !== 0 || m === 'two-sided-foliage';
-  const hasSubsurface = m === 'subsurface' || m === 'preintegrated-skin';
+export function buildPerLightDirectEvaluationWgsl(
+  key: StandardMaterialProgramKey,
+  plan: ResolvedMaterialGroup1Plan,
+): string {
+  const m = key.shadingModel;
+  const phys = getPhysicalMaterialWgsl();
+  const specialModel = resolveDirectShadingModelWgsl(m, plan, phys);
+  if (specialModel !== undefined) return specialModel;
 
-  return PIPELINE_WGSL_ASSETS[
+  const { hasAniso, hasCloth, hasSheen, hasClearcoat, hasFoliage, hasSubsurface } =
+    resolveActiveDirectLobes(key, phys);
+  const hasIridescence = (key.layerBits & 16) !== 0 && Boolean(phys.iridescence);
+  const iridDirectWgsl = hasIridescence
+    ? `
+        let _f_d_vh = kernel_f_schlick(_vh, f0_dielectric, spec_f90);
+        let _f_m_vh = kernel_f_schlick(_vh, base, 1.0);
+        let _f_d_direct = evaluateIridescenceDirectFresnel(f0_dielectric, _f_d_vh, irid_strength, irid_ior, irid_thickness_nm, _vh);
+        let _f_m_direct = evaluateIridescenceDirectFresnel(base, _f_m_vh, irid_strength, irid_ior, irid_thickness_nm, _vh);
+        var _raw_spec = _dv * mix(_f_d_direct, _f_m_direct, metallic) * ms_comp;
+        let _kd = max(vec3<f32>(1.0) - _f_d_direct, vec3<f32>(0.0)) * (1.0 - metallic);`
+    : `
+        var _raw_spec = _dv * kernel_f_schlick(_vh, f0, spec_f90) * ms_comp;
+        let _kd = max(vec3<f32>(1.0) - kernel_f_schlick(_vh, f0_dielectric, spec_f90), vec3<f32>(0.0)) * (1.0 - metallic);`;
+
+  return STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
     'material/standard/lobes/has-subsurface-build-per-light-direct-evaluation'
   ]
     .replaceAll(
       '__FX_TPL_0__',
       String(
-        hasAniso ? PIPELINE_WGSL_ASSETS['material/standard/lobes/has-subsurface-anisotropy'] : '',
+        hasAniso
+          ? STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/has-subsurface-anisotropy']
+          : '',
       ),
     )
+    .replaceAll('__FX_IRID_DIRECT__', iridDirectWgsl)
     .replaceAll(
       '__FX_TPL_1__',
       String(
         hasCloth
-          ? PIPELINE_WGSL_ASSETS['material/standard/lobes/has-subsurface-sheen']
+          ? STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/has-subsurface-sheen']
           : hasSheen
-            ? PIPELINE_WGSL_ASSETS['material/standard/lobes/sheen']
+            ? STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/sheen']
             : '',
       ),
     )
     .replaceAll(
       '__FX_TPL_2__',
-      String(hasClearcoat ? PIPELINE_WGSL_ASSETS['material/standard/lobes/clearcoat'] : ''),
+      String(
+        hasClearcoat
+          ? STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/clearcoat']
+          : '',
+      ),
     )
     .replaceAll(
       '__FX_TPL_3__',
       String(
         hasFoliage
           ? m === 'two-sided-foliage'
-            ? PIPELINE_WGSL_ASSETS['material/standard/lobes/foliage-diffuse-transmission']
+            ? STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+                'material/standard/lobes/foliage-diffuse-transmission'
+              ]
             : /* wgsl */ `
         if (diff_trans_factor > 0.0) {
           let _fol_t = max(-_signed_nl, 0.0) * (1.0 / PI);
@@ -958,7 +1052,7 @@ export function buildPerLightDirectEvaluationWgsl(
 // (`unpackSceneTemporalV1`). This layout has no previous-frame transform, so motion is zero, as
 // in the built-in G-buffer shaders on the same layout.
 const GBUFFER_TEMPORAL_ASSIGN_WGSL =
-  PIPELINE_WGSL_ASSETS['material/standard/lobes/gbuffer-temporal-assign'];
+  STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/gbuffer-temporal-assign'];
 
 export function buildGbufferPackOutputsWgsl(
   key: StandardMaterialProgramKey,
@@ -971,13 +1065,13 @@ export function buildGbufferPackOutputsWgsl(
   if (compact) {
     const chField = compactChannels ? '\n  @location(5) receiver_channels: u32,' : '';
     const tempField = withTemporal
-      ? PIPELINE_WGSL_ASSETS['core/passes/temp-field'].replaceAll(
+      ? CORE_WGSL_ASSETS['core/passes/temp-field'].replaceAll(
           '__FX_TPL_0__',
           String(compactChannels ? 6 : 5),
         )
       : '';
     return {
-      structWgsl: PIPELINE_WGSL_ASSETS['core/passes/out-struct-deferred-g-buffer-out']
+      structWgsl: CORE_WGSL_ASSETS['core/passes/out-struct-deferred-g-buffer-out']
         .replaceAll('__FX_TPL_0__', String(chField))
         .replaceAll('__FX_TPL_1__', String(tempField)),
       packWgsl: buildCompactGbufferPackBodyWgsl(key, compactChannels, withTemporal),
@@ -985,10 +1079,9 @@ export function buildGbufferPackOutputsWgsl(
   }
   const tempField = withTemporal ? '\n  @location(6) temporal: vec4<f32>,' : '';
   return {
-    structWgsl: PIPELINE_WGSL_ASSETS['material/standard/lobes/pack-rgba8-unorm-u32'].replaceAll(
-      '__FX_TPL_0__',
-      String(tempField),
-    ),
+    structWgsl: STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+      'material/standard/lobes/pack-rgba8-unorm-u32'
+    ].replaceAll('__FX_TPL_0__', String(tempField)),
     packWgsl: buildFullGbufferPackBodyWgsl(key, hasDirectDfg, withTemporal),
   };
 }
@@ -1028,7 +1121,7 @@ export function buildSharedCompactGbufferAssignWgsl(
   } else {
     modelExpr = 'select(COMPACT_DEFAULT_LIT, COMPACT_SUBSURFACE_PROFILE, sss_scatter_weight > 0.1)';
     customDExpr =
-      PIPELINE_WGSL_ASSETS[
+      STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
         'material/standard/lobes/subsurface-build-shared-compact-gbuffer-assign'
       ];
   }
@@ -1078,11 +1171,13 @@ function buildCompactGbufferPackBodyWgsl(
   } else {
     modelExpr = 'select(COMPACT_DEFAULT_LIT, COMPACT_SUBSURFACE_PROFILE, sss_scatter_weight > 0.1)';
     customDExpr =
-      PIPELINE_WGSL_ASSETS[
+      STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
         'material/standard/lobes/subsurface-build-shared-compact-gbuffer-assign'
       ];
   }
-  return PIPELINE_WGSL_ASSETS['material/standard/lobes/compact-standard-material-lobes']
+  return STANDARD_MATERIAL_LOBES_WGSL_ASSETS[
+    'material/standard/lobes/compact-standard-material-lobes'
+  ]
     .replaceAll('__FX_TPL_0__', String(modelExpr))
     .replaceAll('__FX_TPL_1__', String(customDExpr))
     .replaceAll('__FX_TPL_2__', String(chAssign))
@@ -1108,7 +1203,7 @@ function buildFullGbufferPackBodyWgsl(
           : hasClearcoat
             ? 'select(0u, STANDARD_GBUFFER_CLEAR_COAT_BIT, clearcoat_factor > 0.0 && sss_scatter_weight <= 0.1)'
             : '0u';
-  return PIPELINE_WGSL_ASSETS['material/standard/lobes/extra-bits']
+  return STANDARD_MATERIAL_LOBES_WGSL_ASSETS['material/standard/lobes/extra-bits']
     .replaceAll('__FX_TPL_0__', String(isColoredSss ? 'true' : 'false'))
     .replaceAll('__FX_TPL_1__', String(hasDirectDfg ? 'true' : 'false'))
     .replaceAll('__FX_TPL_2__', String(extraBits))

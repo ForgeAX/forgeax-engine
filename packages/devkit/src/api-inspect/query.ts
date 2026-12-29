@@ -808,6 +808,12 @@ interface RankedSearchHit {
   readonly match: SearchMatch;
 }
 
+interface WgslSearchMatch extends SearchMatch {
+  readonly modulePath: string;
+  readonly file: string;
+  readonly signature: string;
+}
+
 function addSymbolSearchHits(
   facadeName: string,
   record: IndexedFacadeRecord,
@@ -824,7 +830,7 @@ function addSymbolSearchHits(
       const key = `${sym.fileId}\0${sym.localName}\0${name}`;
       if (!seenSymbols.has(key)) {
         seenSymbols.add(key);
-        const tier = lower === needle ? 0 : lower.startsWith(needle) ? 1 : 2;
+        const tier = lower === needle ? 0 : lower.startsWith(needle) ? 2 : 4;
         hits.push({
           tier,
           facade: facadeName,
@@ -842,7 +848,7 @@ function addSymbolSearchHits(
       const mKey = `${sym.fileId}\0${sym.localName}\0${member}`;
       if (seenMembers.has(mKey)) continue;
       seenMembers.add(mKey);
-      const tier = mLower === needle || fullLower === needle ? 4 : 6;
+      const tier = mLower === needle || fullLower === needle ? 8 : 12;
       hits.push({
         tier,
         facade: facadeName,
@@ -876,7 +882,7 @@ function addAugmentationSearchHits(
       const key = `${entry.fileId}\0${entry.symbol}\0${member}`;
       if (seenMembers.has(key)) continue;
       seenMembers.add(key);
-      const tier = mLower === needle || fullLower === needle ? 3 : 5;
+      const tier = mLower === needle || fullLower === needle ? 6 : 10;
       hits.push({
         tier,
         facade: facadeName,
@@ -894,11 +900,65 @@ function addAugmentationSearchHits(
   }
 }
 
+function wgslSearchSignature(entry: WgslContractEntry): string {
+  if (entry.kind === 'fn') return entry.declaration;
+  const firstLine = entry.declaration.split('\n')[0]?.trim() ?? `struct ${entry.name}`;
+  return firstLine.endsWith('{') ? `${firstLine} ... }` : firstLine;
+}
+
+function wgslSearchImportPath(entry: WgslContractEntry, signature: string): string {
+  const importRef = entry.modulePath.includes('::')
+    ? `#import ${entry.modulePath}::{${entry.name}}`
+    : entry.modulePath;
+  return `${importRef}  // ${signature}`;
+}
+
+function wgslSearchTier(entry: WgslContractEntry, needle: string): number {
+  const isPublic = entry.modulePath.startsWith('forgeax_material::');
+  const lower = entry.name.toLowerCase();
+  if (lower === needle) return isPublic ? 1 : 7;
+  if (lower.startsWith(needle)) return isPublic ? 3 : 9;
+  if (lower.includes(needle)) return isPublic ? 5 : 11;
+  return isPublic ? 13 : 14;
+}
+
+function addWgslSearchHits(
+  search: string,
+  needle: string,
+  enginePkgPath: string,
+  hits: RankedSearchHit[],
+): void {
+  const contracts = loadWgslContracts(enginePkgPath);
+  const matches = findPartialWgslContracts(search, contracts, contracts.length);
+  const seen = new Set<string>();
+  for (const entry of matches) {
+    const key = `${entry.modulePath}\0${entry.kind}\0${entry.name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const signature = wgslSearchSignature(entry);
+    const match: WgslSearchMatch = {
+      facade: 'wgsl',
+      importPath: wgslSearchImportPath(entry, signature),
+      name: entry.name,
+      kind: `wgsl-${entry.kind}`,
+      modulePath: entry.modulePath,
+      file: entry.file,
+      signature,
+    };
+    hits.push({
+      tier: wgslSearchTier(entry, needle),
+      facade: 'wgsl',
+      match,
+    });
+  }
+}
+
 export function searchIndex(
   search: string,
   facadeEntries: readonly (readonly [string, IndexedFacadeRecord])[],
   store: IndexStore,
   limit: number,
+  enginePkgPath?: string,
 ): CommandResult<unknown> {
   const needle = search.toLowerCase();
   const seenSymbols = new Set<string>();
@@ -908,6 +968,9 @@ export function searchIndex(
   for (const [facadeName, record] of facadeEntries) {
     addSymbolSearchHits(facadeName, record, store, needle, seenSymbols, seenMembers, hits);
     addAugmentationSearchHits(facadeName, record, needle, seenMembers, hits);
+  }
+  if (enginePkgPath !== undefined) {
+    addWgslSearchHits(search, needle, enginePkgPath, hits);
   }
   hits.sort(
     (a, b) =>
@@ -1339,9 +1402,40 @@ function resolveAugmentationFallback(
   return results;
 }
 
+function suggestMemberHits(
+  needle: string,
+  facadeEntries: readonly (readonly [string, IndexedFacadeRecord])[],
+  store: IndexStore,
+  objectLikeOnly: boolean,
+  seen: Set<string>,
+  suggestions: string[],
+): void {
+  for (const [facadeName, record] of facadeEntries) {
+    for (const [ownerName, packed] of Object.entries(record.symbols)) {
+      const sym = unpackSymbol(ownerName, packed);
+      const isObjectLike =
+        sym.kind === 'const' || sym.kind === 'namespace' || sym.nsTargetFileId !== undefined;
+      if (objectLikeOnly !== isObjectLike) continue;
+      const members = store.files[sym.fileId]?.locals?.[sym.localName]?.members;
+      if (!members) continue;
+      for (const [member, span] of Object.entries(members)) {
+        if (span.nonPublic) continue;
+        const fullLower = `${ownerName}.${member}`.toLowerCase();
+        if (!member.toLowerCase().includes(needle) && !fullLower.includes(needle)) continue;
+        const label = `${facadeName}:${ownerName}.${member}`;
+        if (seen.has(label)) continue;
+        seen.add(label);
+        suggestions.push(label);
+        if (suggestions.length >= 12) return;
+      }
+    }
+  }
+}
+
 function suggestSimilarFromIndex(
   rootSymbol: string,
   facadeEntries: readonly (readonly [string, IndexedFacadeRecord])[],
+  store: IndexStore,
 ): readonly string[] {
   const needle = rootSymbol.toLowerCase();
   const suggestions: string[] = [];
@@ -1356,7 +1450,133 @@ function suggestSimilarFromIndex(
       if (suggestions.length >= 12) return suggestions;
     }
   }
+  if (suggestions.length < 12) {
+    suggestMemberHits(needle, facadeEntries, store, true, seen, suggestions);
+  }
+  if (suggestions.length < 12) {
+    suggestMemberHits(needle, facadeEntries, store, false, seen, suggestions);
+  }
   return suggestions;
+}
+
+async function resolveUnqualifiedObjectMemberFallback(
+  rawQuery: string,
+  facadeEntries: readonly (readonly [string, IndexedFacadeRecord])[],
+  explicitFacade: boolean,
+  includeValues: boolean,
+  store: IndexStore,
+  textCache: TextCache,
+  sharedEmitted?: Set<string>,
+  relatedOptions: RelatedTypeOptions = DEFAULT_RELATED_OPTIONS,
+  includeNonPublic = false,
+  recordedOrigins?: Map<number, RelatedTypeOrigin[]>,
+): Promise<readonly ResolvedSymbol[]> {
+  const dedupeMap = new Map<
+    string,
+    {
+      symbol: ResolvedSymbol;
+      extra: string[];
+      runtimePath?: string;
+      ownerName: string;
+      origins: readonly RelatedTypeOrigin[];
+    }
+  >();
+  const scanList = (list: readonly (readonly [string, IndexedFacadeRecord])[]): void => {
+    for (const [facadeName, record] of list) {
+      for (const [ownerName, packed] of Object.entries(record.symbols)) {
+        const sym = unpackSymbol(ownerName, packed);
+        const isObjectLike =
+          sym.kind === 'const' || sym.kind === 'namespace' || sym.nsTargetFileId !== undefined;
+        if (!isObjectLike) continue;
+        const hasMember =
+          sym.nsTargetFileId !== undefined
+            ? resolveExportInFile(sym.nsTargetFileId, rawQuery, store) !== undefined
+            : (() => {
+                const span = store.files[sym.fileId]?.locals?.[sym.localName]?.members?.[rawQuery];
+                return span !== undefined && (!span.nonPublic || includeNonPublic);
+              })();
+        if (!hasMember) continue;
+        const dedupeKey = `${sym.fileId}\0${sym.localName}\0${rawQuery}`;
+        const existing = dedupeMap.get(dedupeKey);
+        if (existing) {
+          if (!existing.extra.includes(record.importPath)) existing.extra.push(record.importPath);
+          continue;
+        }
+        const qualified = `${ownerName}.${rawQuery}`;
+        const outcome =
+          sym.nsTargetFileId !== undefined
+            ? resolveNamespaceFromStore(
+                sym,
+                qualified,
+                ownerName,
+                [rawQuery],
+                store,
+                textCache,
+                includeNonPublic,
+              )
+            : resolveMemberFromStore(
+                sym,
+                qualified,
+                ownerName,
+                [rawQuery],
+                store,
+                textCache,
+                includeNonPublic,
+              );
+        if (!outcome || outcome.kind !== 'found') continue;
+        sharedEmitted?.add(`${outcome.declFileId}\0${sym.localName}`);
+        const detailedRelated = resolveRelatedTypesDetailed(
+          outcome.decl,
+          outcome.declFileId,
+          ownerName,
+          store,
+          textCache,
+          sharedEmitted,
+          relatedOptions,
+        );
+        const relatedTypes = detailedRelated.map((entry) => entry.text);
+        const origins = detailedRelated.map((entry) => entry.origin);
+        dedupeMap.set(dedupeKey, {
+          ...(record.runtimePath !== undefined ? { runtimePath: record.runtimePath } : {}),
+          ownerName,
+          symbol: {
+            name: ownerName,
+            kind: sym.kind,
+            facade: facadeName,
+            importPath: record.importPath,
+            declaration: outcome.decl,
+            member: rawQuery,
+            ...(relatedTypes.length > 0 ? { relatedTypes } : {}),
+          },
+          extra: [],
+          origins,
+        });
+      }
+    }
+  };
+  if (explicitFacade) {
+    scanList(facadeEntries);
+  } else {
+    scanList(facadeEntries.filter(([name]) => !name.includes('/')));
+    if (dedupeMap.size === 0) {
+      scanList(facadeEntries.filter(([name]) => name.includes('/')));
+    }
+  }
+  const results: ResolvedSymbol[] = [];
+  for (const { symbol, extra, runtimePath, ownerName, origins } of dedupeMap.values()) {
+    const runtimeValue = includeValues
+      ? await resolveRuntimeExportValue(runtimePath, ownerName, [rawQuery])
+      : undefined;
+    if (recordedOrigins && origins.length > 0) {
+      recordedOrigins.set(results.length, [...origins]);
+    }
+    results.push({
+      ...symbol,
+      ...(extra.length > 0 ? { alsoExportedFrom: extra } : {}),
+      ...(runtimeValue !== undefined ? { runtimeValue } : {}),
+    });
+  }
+  return results;
 }
 
 interface RecordedMemberMiss {
@@ -1393,6 +1613,97 @@ function buildMemberNotFoundError(
       importPath: miss.importPath,
       suggestions,
     },
+  );
+}
+
+async function resolveExactQueryMiss(
+  rawQuery: string,
+  rootSymbol: string,
+  memberPath: readonly string[],
+  facadeEntries: readonly (readonly [string, IndexedFacadeRecord])[],
+  explicitFacade: boolean,
+  includeValues: boolean,
+  store: IndexStore,
+  textCache: TextCache,
+  getWgslContracts: () => readonly WgslContractEntry[],
+  memberMiss: RecordedMemberMiss | undefined,
+  sharedEmitted?: Set<string>,
+  relatedOptions: RelatedTypeOptions = DEFAULT_RELATED_OPTIONS,
+  includeNonPublic = false,
+  recordedOrigins?: Map<number, RelatedTypeOrigin[]>,
+): Promise<CommandResult<unknown>> {
+  const augMatches = resolveAugmentationFallback(
+    rawQuery,
+    facadeEntries,
+    store,
+    textCache,
+    sharedEmitted,
+    relatedOptions,
+  );
+  if (augMatches.length > 0) {
+    return completeCommand({
+      query: rawQuery,
+      matchCount: augMatches.length,
+      matches: augMatches,
+    });
+  }
+  if (memberPath.length === 0) {
+    const objectMemberMatches = await resolveUnqualifiedObjectMemberFallback(
+      rawQuery,
+      facadeEntries,
+      explicitFacade,
+      includeValues,
+      store,
+      textCache,
+      sharedEmitted,
+      relatedOptions,
+      includeNonPublic,
+      recordedOrigins,
+    );
+    if (objectMemberMatches.length > 0) {
+      return completeCommand({
+        query: rawQuery,
+        matchCount: objectMemberMatches.length,
+        matches: objectMemberMatches,
+      });
+    }
+  }
+  if (memberMiss !== undefined) {
+    return buildMemberNotFoundError(rawQuery, memberMiss);
+  }
+  const suggestions = suggestSimilarFromIndex(rootSymbol, facadeEntries, store);
+  if (!explicitFacade) {
+    const wgslContracts = getWgslContracts();
+    const exactWgsl = findExactWgslContracts(rawQuery, wgslContracts);
+    if (exactWgsl.length > 0) {
+      return completeCommand({
+        query: rawQuery,
+        wgsl: rawQuery,
+        source: 'wgsl',
+        matchCount: exactWgsl.length,
+        matches: exactWgsl,
+      });
+    }
+    const wgslHints = findPartialWgslContracts(rootSymbol, wgslContracts, 4).map(
+      (c) => `wgsl:${c.name}`,
+    );
+    const allSuggestions = [...suggestions, ...wgslHints];
+    return failCommand(
+      'api-symbol-not-found',
+      `public export matching "${rawQuery}" in @forgeax/engine`,
+      allSuggestions.length > 0
+        ? `Closest public symbols: ${allSuggestions.join(', ')}`
+        : 'Use `forgeax api --search <term>`, `forgeax api --wgsl <term>`, or `forgeax api` to list facades.',
+      { query: rawQuery, suggestions: allSuggestions },
+    );
+  }
+  return failCommand(
+    'api-symbol-not-found',
+    `public export matching "${rawQuery}" in @forgeax/engine`,
+    suggestions.length > 0
+      ? `Closest public symbols: ${suggestions.join(', ')}`
+      : 'Use `forgeax api --search <term>` or `forgeax api` to list facades.',
+    { query: rawQuery, suggestions },
   );
 }
 
@@ -1554,62 +1865,21 @@ async function queryExactFromIndex(
   }
 
   if (results.length === 0) {
-    const augMatches = resolveAugmentationFallback(
+    return resolveExactQueryMiss(
       rawQuery,
+      rootSymbol,
+      memberPath,
       facadeEntries,
+      explicitFacade,
+      includeValues,
       store,
       textCache,
+      getWgslContracts,
+      memberMiss,
       sharedEmitted,
       relatedOptions,
-    );
-    if (augMatches.length > 0) {
-      return completeCommand({
-        query: rawQuery,
-        matchCount: augMatches.length,
-        matches: augMatches,
-      });
-    }
-    if (memberMiss !== undefined) {
-      return buildMemberNotFoundError(rawQuery, memberMiss);
-    }
-  }
-
-  if (results.length === 0 && !explicitFacade) {
-    const wgslContracts = getWgslContracts();
-    const exactWgsl = findExactWgslContracts(rawQuery, wgslContracts);
-    if (exactWgsl.length > 0) {
-      return completeCommand({
-        query: rawQuery,
-        wgsl: rawQuery,
-        source: 'wgsl',
-        matchCount: exactWgsl.length,
-        matches: exactWgsl,
-      });
-    }
-    const suggestions = suggestSimilarFromIndex(rootSymbol, facadeEntries);
-    const wgslHints = findPartialWgslContracts(rootSymbol, wgslContracts, 4).map(
-      (c) => `wgsl:${c.name}`,
-    );
-    const allSuggestions = [...suggestions, ...wgslHints];
-    return failCommand(
-      'api-symbol-not-found',
-      `public export matching "${rawQuery}" in @forgeax/engine`,
-      allSuggestions.length > 0
-        ? `Closest public symbols: ${allSuggestions.join(', ')}`
-        : 'Use `forgeax api --search <term>`, `forgeax api --wgsl <term>`, or `forgeax api` to list facades.',
-      { query: rawQuery, suggestions: allSuggestions },
-    );
-  }
-
-  if (results.length === 0) {
-    const suggestions = suggestSimilarFromIndex(rootSymbol, facadeEntries);
-    return failCommand(
-      'api-symbol-not-found',
-      `public export matching "${rawQuery}" in @forgeax/engine`,
-      suggestions.length > 0
-        ? `Closest public symbols: ${suggestions.join(', ')}`
-        : 'Use `forgeax api --search <term>` or `forgeax api` to list facades.',
-      { query: rawQuery, suggestions },
+      includeNonPublic,
+      recordedOrigins,
     );
   }
   return completeCommand({ query: rawQuery, matchCount: results.length, matches: results });

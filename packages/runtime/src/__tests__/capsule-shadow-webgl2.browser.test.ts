@@ -6,6 +6,7 @@ import {
   DirectionalLight,
   ShadowParticipation,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
@@ -42,6 +43,7 @@ it('replaces Forward skinned cascades with posed capsule visibility on WebGL2', 
   const recording = recordKernelDevice(canvas, 'wgpu-webgl2');
   const host = renderValue(
     await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       ...recording.options,
       bundler: { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
     }),

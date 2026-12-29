@@ -9,7 +9,7 @@ import {
   type Rig,
   rig,
   sel,
-} from '@forgeax/engine-modeling';
+} from '@forgeax/engine-modeling/edit';
 import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import {

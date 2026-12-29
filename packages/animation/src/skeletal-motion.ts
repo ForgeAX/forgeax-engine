@@ -25,6 +25,7 @@ import {
   RigidBodyTypeValue,
 } from '@forgeax/engine-physics';
 import type { Plugin } from '@forgeax/engine-plugin';
+import { definePlugin } from '@forgeax/engine-plugin/core';
 import { PropagateTransforms, Transform, TransformFixedSet } from '@forgeax/engine-scene';
 import { type AnimationTargetIdValue, err, ok, type Result } from '@forgeax/engine-types';
 import { AnimationPlayer } from './animation-player';
@@ -759,92 +760,102 @@ export function bindSkeletalMotion(
 
 /** Install once in the same realm as fixed animation, Scene and optional Physics. */
 export function skeletalMotionPlugin(options: { readonly physics?: boolean } = {}): Plugin {
-  return {
-    name: 'skeletal-motion',
-    inject: options.physics ? ['world', 'physics'] : ['world'],
-    apply(ctx) {
-      ctx.effect(() => {
-        const world = ctx.world;
-        if (world.hasResource(SkeletalMotionResource))
-          throw new SkeletalMotionError('animation-motion-conflict', {
-            target: SkeletalMotionResource.name,
-            reason: 'owner already installed',
-          });
-        const owner: MotionOwner = {
-          physics: options.physics === true,
-          bindings: new Map(),
-          poseReader: new SkeletonTransformReader(world),
-        };
-        const run = (operation: 'restore' | 'capture' | 'prepare' | 'compose') => () => {
-          const readsPose = operation === 'restore' || operation === 'capture';
-          if (readsPose) owner.poseReader.refresh();
-          for (const [player, binding] of owner.bindings) {
-            if (!world.get(player, Entity).ok) binding.dispose();
-            binding.run(operation);
-            const retired = binding.status === 'disposed' || binding.status === 'failed';
-            if (retired) {
-              owner.bindings.delete(player);
-              if (readsPose) owner.poseReader.refresh();
-            }
-          }
-        };
-        world.insertResource(SkeletalMotionResource, owner);
-        const restore = defineSystem({
-          name: 'restoreSkeletalMotionBase',
-          sets: [SkeletalMotionRestore],
-          queries: [],
-          before: [AnimationPlayback],
-          fn: run('restore'),
-        });
-        const capture = defineSystem({
-          name: 'captureSkeletalMotionBase',
-          queries: [],
-          sets: [SkeletalMotionCapture],
-          after: [AnimationPlayback],
-          before: [TransformFixedSet],
-          fn: run('capture'),
-        });
-        const prepare = defineSystem({
-          name: 'prepareSkeletalMotionJoints',
-          queries: [],
-          sets: [SkeletalMotionPrepare],
-          after: [PhysicsSync],
-          before: [PhysicsSimulation],
-          fn: run('prepare'),
-        });
-        const compose = defineSystem({
-          name: 'composeSkeletalMotion',
-          queries: [],
-          sets: [SkeletalMotionCompose],
-          after: options.physics ? [PhysicsWritebackPhase] : [capture],
-          fn: run('compose'),
-        });
-        const systems = options.physics
-          ? [restore, capture, prepare, compose]
-          : [restore, capture, compose];
-        const present = defineSystem({
-          name: 'presentSkeletalMotion',
-          queries: [],
-          after: [FixedUpdate],
-          before: [PropagateTransforms],
-          fn: () => {},
-        });
-        try {
-          for (const system of systems) world.addSystem(FixedUpdate, system).unwrap();
-          world.addSystem(Update, present).unwrap();
-        } catch (cause) {
-          for (const system of [...systems].reverse()) world.removeSystem(FixedUpdate, system);
-          world.removeResource(SkeletalMotionResource);
-          throw cause;
-        }
-        return () => {
-          for (const binding of owner.bindings.values()) binding.dispose();
-          owner.bindings.clear();
-          world.removeSystem(Update, present);
-          for (const system of [...systems].reverse()) world.removeSystem(FixedUpdate, system);
-          world.removeResource(SkeletalMotionResource);
-        };
-      }, 'skeletal-motion/runtime');
+  return definePlugin(
+    {
+      id: 'forgeax:skeletal-motion',
+      displayName: 'Skeletal Motion',
+      realm: 'world',
+      dependsOn: options.physics ? ['forgeax:animation', 'forgeax:physics'] : ['forgeax:animation'],
+      origin: 'engine',
+      summary: 'Couples skeletal poses with optional physics bodies and constraints.',
     },
-  };
+    {
+      name: 'skeletal-motion',
+      inject: options.physics ? ['world', 'physics'] : ['world'],
+      apply(ctx) {
+        ctx.effect(() => {
+          const world = ctx.world;
+          if (world.hasResource(SkeletalMotionResource))
+            throw new SkeletalMotionError('animation-motion-conflict', {
+              target: SkeletalMotionResource.name,
+              reason: 'owner already installed',
+            });
+          const owner: MotionOwner = {
+            physics: options.physics === true,
+            bindings: new Map(),
+            poseReader: new SkeletonTransformReader(world),
+          };
+          const run = (operation: 'restore' | 'capture' | 'prepare' | 'compose') => () => {
+            const readsPose = operation === 'restore' || operation === 'capture';
+            if (readsPose) owner.poseReader.refresh();
+            for (const [player, binding] of owner.bindings) {
+              if (!world.get(player, Entity).ok) binding.dispose();
+              binding.run(operation);
+              const retired = binding.status === 'disposed' || binding.status === 'failed';
+              if (retired) {
+                owner.bindings.delete(player);
+                if (readsPose) owner.poseReader.refresh();
+              }
+            }
+          };
+          world.insertResource(SkeletalMotionResource, owner);
+          const restore = defineSystem({
+            name: 'restoreSkeletalMotionBase',
+            sets: [SkeletalMotionRestore],
+            queries: [],
+            before: [AnimationPlayback],
+            fn: run('restore'),
+          });
+          const capture = defineSystem({
+            name: 'captureSkeletalMotionBase',
+            queries: [],
+            sets: [SkeletalMotionCapture],
+            after: [AnimationPlayback],
+            before: [TransformFixedSet],
+            fn: run('capture'),
+          });
+          const prepare = defineSystem({
+            name: 'prepareSkeletalMotionJoints',
+            queries: [],
+            sets: [SkeletalMotionPrepare],
+            after: [PhysicsSync],
+            before: [PhysicsSimulation],
+            fn: run('prepare'),
+          });
+          const compose = defineSystem({
+            name: 'composeSkeletalMotion',
+            queries: [],
+            sets: [SkeletalMotionCompose],
+            after: options.physics ? [PhysicsWritebackPhase] : [capture],
+            fn: run('compose'),
+          });
+          const systems = options.physics
+            ? [restore, capture, prepare, compose]
+            : [restore, capture, compose];
+          const present = defineSystem({
+            name: 'presentSkeletalMotion',
+            queries: [],
+            after: [FixedUpdate],
+            before: [PropagateTransforms],
+            fn: () => {},
+          });
+          try {
+            for (const system of systems) world.addSystem(FixedUpdate, system).unwrap();
+            world.addSystem(Update, present).unwrap();
+          } catch (cause) {
+            for (const system of [...systems].reverse()) world.removeSystem(FixedUpdate, system);
+            world.removeResource(SkeletalMotionResource);
+            throw cause;
+          }
+          return () => {
+            for (const binding of owner.bindings.values()) binding.dispose();
+            owner.bindings.clear();
+            world.removeSystem(Update, present);
+            for (const system of [...systems].reverse()) world.removeSystem(FixedUpdate, system);
+            world.removeResource(SkeletalMotionResource);
+          };
+        }, 'skeletal-motion/runtime');
+      },
+    },
+  );
 }

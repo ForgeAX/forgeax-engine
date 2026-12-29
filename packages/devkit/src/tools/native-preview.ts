@@ -346,6 +346,49 @@ function observedCount(
   return typeof value === 'number' ? value : 0;
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function normalizeRendererErrorEntry(
+  entry: unknown,
+): { readonly code: string; readonly message: string; readonly frame?: number } | undefined {
+  if (isRecord(entry)) {
+    const code = nonEmptyString(entry.code) ?? 'renderer-error';
+    const detail = isRecord(entry.detail) ? entry.detail : undefined;
+    const message =
+      nonEmptyString(entry.message) ??
+      nonEmptyString(entry.hint) ??
+      nonEmptyString(detail?.message) ??
+      JSON.stringify(entry);
+    const frame = finiteNumber(entry.frame) ?? finiteNumber(detail?.frame);
+    return frame === undefined ? { code, message } : { code, message, frame };
+  }
+  if (entry !== undefined && entry !== null) {
+    return { code: 'renderer-error', message: String(entry) };
+  }
+  return undefined;
+}
+
+/** Normalize recorded browser/App renderer errors into structured preview diagnostics. */
+function normalizeRendererErrors(rawErrors: readonly unknown[] | undefined): readonly {
+  readonly code: string;
+  readonly message: string;
+  readonly frame?: number;
+}[] {
+  if (!Array.isArray(rawErrors) || rawErrors.length === 0) return [];
+  const out: { readonly code: string; readonly message: string; readonly frame?: number }[] = [];
+  for (const entry of rawErrors) {
+    const normalized = normalizeRendererErrorEntry(entry);
+    if (normalized !== undefined) out.push(normalized);
+  }
+  return out;
+}
+
 /** Renderer facts the native preview executor reads back from the actual browser run. */
 function previewRendererFacts(
   kind: NativePreviewKind,
@@ -353,11 +396,13 @@ function previewRendererFacts(
   resource: NativePreviewResource,
 ): PreviewRenderRuntime {
   const observation = resource.observation;
+  const rendererErrors = normalizeRendererErrors(browser.appErrors);
   return {
     rendererReady: browser.trace.events.includes('renderer-created'),
     worldReady: browser.trace.events.includes('world-updated'),
     drawCalls: browser.drawCalls,
     nonBlackPixels: browser.nonBlackPixels,
+    ...(rendererErrors.length === 0 ? {} : { rendererErrors }),
     ...(observation === undefined ? {} : { observation }),
     ...(kind === 'vfx' && observation !== undefined
       ? {

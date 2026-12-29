@@ -9,6 +9,9 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setupGpuShim } from '../../triangle/scripts/smoke-helpers.mjs';
 import { openShaderManifestPublication } from '../../../../scripts/lib/shader-manifest.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 export const GPU_FRAME_SAMPLES_SCHEMA = 'forgeax::hello-lod-occlusion::gpu-frame-samples::v5';
 export const WARMUP_SUBMITS = 32;
@@ -752,7 +755,7 @@ async function createBenchmarkFixture(exactBuild, shaderManifestUrl) {
       addEventListener() {},
       removeEventListener() {},
     };
-    const constructed = await createKernelCompatRenderer(canvas, { ...(rendererOptions), bundler: {
+    const constructed = await createKernelCompatRenderer(canvas, { renderPlugins: [standard3dBrowserPlugin()], ...(rendererOptions), bundler: {
     shaderManifestUrl,
     build: exactBuild,
     } });

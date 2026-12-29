@@ -2,7 +2,7 @@ import {
   copyRetainedZstdBytes,
   decompressRetainedZstd,
   decompressZstd,
-} from '@forgeax/engine-codec';
+} from '@forgeax/engine-codec/zstd';
 import { validateArtifactPath } from '@forgeax/engine-pack/artifact-path';
 import {
   artifactDigestHex,

@@ -2375,10 +2375,26 @@ export interface StandardRendererInventoryOwner {
     readonly controller: Parameters<typeof buildSceneGeometryInventory>[0]['clusterLodController'];
     readonly diagnostics: ClusterLodFrameDiagnostics | undefined;
   };
-  readonly visibilityBuffer: {
-    readonly diagnostics: VisibilityBufferFrameDiagnostics;
-    readonly currentPlan: Parameters<typeof buildSceneGeometryInventory>[0]['visibilityBufferPlan'];
-  };
+  readonly visibilityBuffer?:
+    | {
+        readonly diagnostics: VisibilityBufferFrameDiagnostics;
+        readonly currentPlan: Parameters<
+          typeof buildSceneGeometryInventory
+        >[0]['visibilityBufferPlan'];
+      }
+    | undefined;
+  readonly slotSubs?:
+    | {
+        readonly vis?:
+          | {
+              readonly diagnostics: VisibilityBufferFrameDiagnostics;
+              readonly currentPlan: Parameters<
+                typeof buildSceneGeometryInventory
+              >[0]['visibilityBufferPlan'];
+            }
+          | undefined;
+      }
+    | undefined;
 }
 
 export interface SceneGeometryInventoryQuery {
@@ -2417,8 +2433,8 @@ export function buildStandardRendererGeometryInventory(
     clusterLodDiagnostics: owner.clusterLod.diagnostics,
     clusterLodMainPlan: owner.clusterLod.controller.currentMainPlan,
     clusterLodGpuReadback: opts?.clusterLodGpuReadback,
-    visibilityBufferDiagnostics: owner.visibilityBuffer.diagnostics,
-    visibilityBufferPlan: owner.visibilityBuffer.currentPlan,
+    visibilityBufferDiagnostics: (owner.visibilityBuffer ?? owner.slotSubs?.vis)?.diagnostics,
+    visibilityBufferPlan: (owner.visibilityBuffer ?? owner.slotSubs?.vis)?.currentPlan,
     directRowMainDrawsBySceneRow: owner.directRowIndirect?.getLastMainDrawsBySceneRow(),
     transientInFlightPeakBytes: opts?.transientInFlightPeakBytes,
     resolveObjectProvenance: opts?.resolveObjectProvenance,

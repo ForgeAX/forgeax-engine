@@ -1,5 +1,6 @@
 import { World } from '@forgeax/engine-ecs';
 import { Camera, CameraView, type Renderer } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -78,6 +79,7 @@ export async function verifyCpuUiComposition(
   const errors: unknown[] = [];
   const host = value(
     await createKernelCompatRenderer(canvas as never, {
+      renderPlugins: [standard3dBrowserPlugin()],
       ...(renderBackend === undefined ? {} : { renderBackend }),
       ui: {
         kind: 'rgba',
@@ -198,6 +200,7 @@ export async function verifyCpuUiFailure(
   let dirty: Uint8Array | null = uiPixels();
   const host = value(
     await createKernelCompatRenderer(canvas as never, {
+      renderPlugins: [standard3dBrowserPlugin()],
       ui: {
         kind: 'rgba',
         paint() {

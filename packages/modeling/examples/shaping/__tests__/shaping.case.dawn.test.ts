@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { coloredMesh } from '@forgeax/engine-modeling/recipes';
-import type { Model } from '@forgeax/engine-modeling';
+import type { Model } from '@forgeax/engine-modeling/edit';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import { CASE_FOV, createCaseRenderer, frame, frameModel, type View } from '../../case/render';

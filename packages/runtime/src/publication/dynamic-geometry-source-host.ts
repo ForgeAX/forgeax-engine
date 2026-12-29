@@ -10,11 +10,11 @@ import { readComponentMutationEpoch } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
-import { PhysicsWorldResource } from '@forgeax/engine-physics';
 import { MeshFilter, MeshRenderer, type Renderer } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import type { AssetHandle } from '@forgeax/engine-types';
 import { err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
+import { getPhysicsDomainHooks } from '@forgeax/engine-types/internal/domain-hooks';
 import type { AsyncDynamicGeometryHost } from './async-dynamic-geometry';
 import {
   type CandidateSkinGuard,
@@ -336,12 +336,15 @@ function physicsPublicationOf(
   entity: number,
   admitting = false,
 ): PhysicsPublicationLike | undefined {
-  if (!world.hasResource(PhysicsWorldResource)) return undefined;
+  const hooks = getPhysicsDomainHooks();
+  if (hooks === undefined) return undefined;
+  if (!admitting) return hooks.readPhysicsPublication(world, entity);
+  const physics = hooks.getPhysicsWorld(world) as
+    | { getDerivedAdmission?(entity: number): PhysicsPublicationLike | undefined }
+    | undefined;
+  if (physics === undefined) return undefined;
   try {
-    const physics = world.getResource(PhysicsWorldResource);
-    return admitting
-      ? physics.getDerivedAdmission?.(entity)
-      : physics.getDerivedPublication?.(entity);
+    return physics.getDerivedAdmission?.(entity);
   } catch {
     return undefined;
   }

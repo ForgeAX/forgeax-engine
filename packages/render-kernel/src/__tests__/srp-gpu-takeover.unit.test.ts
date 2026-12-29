@@ -1,6 +1,8 @@
 import type { KernelStandardGraphTopology } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { compileKernelRenderPipeline } from '../graph/builder.js';
+import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
+import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
 import {
   adaptKernelFeatureToSrp,
   createCustomFullscreenKernelFeature,
@@ -132,15 +134,19 @@ describe('Cutover #2B: Real Composable SRP GPU Takeover', () => {
   });
 
   it('Deferred SRP pipeline allocates G-Buffer MRTs cleanly and rejects 4x MSAA', () => {
+    const slots = new RenderPluginSlotRegistry();
+    mountRenderPluginsSync(slots, [deferredPipelinePlugin]);
     const rejected = compileKernelRenderPipeline(
-      createDeferredKernelPipeline(baseTopology({ deferredPath: true, sampleCount: 4 })),
+      createDeferredKernelPipeline(baseTopology({ deferredPath: true, sampleCount: 4 }), { slots }),
       [],
       { surfaceSize: { width: 800, height: 600 } },
     );
     expect(rejected.ok).toBe(false);
 
     const okDeferred = compileKernelRenderPipeline(
-      createDeferredKernelPipeline(baseTopology({ deferredPath: true, compactGbuffer: true })),
+      createDeferredKernelPipeline(baseTopology({ deferredPath: true, compactGbuffer: true }), {
+        slots,
+      }),
       [],
       { surfaceSize: { width: 800, height: 600 } },
     );

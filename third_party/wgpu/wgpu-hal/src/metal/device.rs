@@ -16,8 +16,8 @@ use objc2_metal::{
     MTLIndirectAccelerationStructureInstanceDescriptor, MTLLanguageVersion, MTLLibrary,
     MTLMeshRenderPipelineDescriptor, MTLMutability, MTLPackedFloat3, MTLPackedFloat4x3,
     MTLPipelineBufferDescriptorArray, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveTopologyClass,
-    MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor, MTLResource,
-    MTLResourceID, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
+    MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor, MTLResidencySet,
+    MTLResource, MTLResourceID, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
     MTLSamplerMipFilter, MTLSamplerState, MTLSize, MTLStencilDescriptor, MTLStorageMode,
     MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTriangleFillMode, MTLVertexDescriptor,
     MTLVertexStepFunction,
@@ -444,6 +444,7 @@ impl super::Device {
             features,
             counters: Default::default(),
             limits: limits.clone(),
+            as_residency_set: None,
         }
     }
 
@@ -2125,20 +2126,31 @@ impl crate::Device for super::Device {
     ) -> Result<super::AccelerationStructure, crate::DeviceError> {
         // self.counters.acceleration_structures.add(1);
         autoreleasepool(|_| {
-            Ok(super::AccelerationStructure {
-                raw: self
-                    .shared
-                    .device
-                    .newAccelerationStructureWithSize(descriptor.size as usize)
-                    .ok_or(crate::DeviceError::OutOfMemory)?,
-            })
+            let raw = self
+                .shared
+                .device
+                .newAccelerationStructureWithSize(descriptor.size as usize)
+                .ok_or(crate::DeviceError::OutOfMemory)?;
+            if let Some(ref set_lock) = self.as_residency_set {
+                let mut state = set_lock.lock();
+                state.set.addAllocation(ProtocolObject::from_ref(&*raw));
+                state.dirty = true;
+            }
+            Ok(super::AccelerationStructure { raw })
         })
     }
 
     unsafe fn destroy_acceleration_structure(
         &self,
-        _acceleration_structure: super::AccelerationStructure,
+        acceleration_structure: super::AccelerationStructure,
     ) {
+        if let Some(ref set_lock) = self.as_residency_set {
+            let mut state = set_lock.lock();
+            state
+                .set
+                .removeAllocation(ProtocolObject::from_ref(&*acceleration_structure.raw));
+            state.dirty = true;
+        }
         // self.counters.acceleration_structures.sub(1);
     }
 

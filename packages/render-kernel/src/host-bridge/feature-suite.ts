@@ -6,28 +6,7 @@ import {
   applyTsrJitterToCamera,
   type CapsuleShadowKernelFeatureHandle,
   type CapsuleShadowKernelFeatureOptions,
-  createAtmosphereSkyKernelFeature,
-  createAutoExposureKernelFeature,
-  createCapsuleShadowKernelFeature,
-  createDebugDrawKernelFeature,
-  createDepthOfFieldKernelFeature,
-  createDepthPyramidKernelFeature,
-  createFroxelVolumetricFogFeature,
-  createGtaoKernelFeature,
-  createLightShaftBloomKernelFeature,
-  createLightShaftOcclusionKernelFeature,
-  createLumenHwrtKernelFeature,
-  createMorphGeometryKernelFeature,
-  createOcclusionCullKernelFeature,
-  createOitCompositeKernelFeature,
-  createPlanarReflectionKernelFeature,
-  createProjectedDecalKernelFeature,
-  createSceneVelocityKernelFeature,
-  createSsrKernelFeature,
-  createSubsurfaceScatterKernelFeature,
-  createTaaKernelFeature,
   createTsrCameraJitterScratch,
-  createTsrKernelFeature,
   type DebugDrawBatchSource,
   type DebugDrawKernelFeatureHandle,
   type DebugDrawKernelFeatureOptions,
@@ -62,7 +41,6 @@ import {
   type ProjectedDecalDrawInput,
   type ProjectedDecalKernelFeatureHandle,
   type ProjectedDecalKernelFeatureOptions,
-  resolveDofSceneExtent,
   resolveLightShaftBloomFormat,
   resolveLightShaftOcclusionFormat,
   resolveRenderScaledExtent,
@@ -83,14 +61,14 @@ import type {
   KernelOwnedAssetApi,
   RenderKernelExecutionTarget,
 } from '../contract.js';
-import { type KernelError, ok, type Result } from '../errors.js';
+import { type KernelError, kernelErr, ok, type Result } from '../errors.js';
+import type { RenderPluginSlotName } from '../graph/render-plugin-host.js';
 import { TemporalHistoryPool } from '../graph/temporal-history.js';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { TextureId } from '../handles.js';
-import {
-  createSmaaKernelFeature,
-  type SmaaKernelFeatureHandle,
-  type SmaaKernelFeatureOptions,
+import type {
+  SmaaKernelFeatureHandle,
+  SmaaKernelFeatureOptions,
 } from '../pipeline/features/smaa-feature.js';
 import type { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
 import {
@@ -166,7 +144,16 @@ export class KernelSrpFeatureSuite {
   occlusionPyramidName: string | undefined;
   lumen: LumenHwrtKernelFeatureHandle | undefined;
   lastOcclusionStatistics: KernelOcclusionStats | undefined;
-  lumenActive = false;
+  private lumenActiveFlag = false;
+  get lumenActive(): boolean {
+    if (!this.lumenActiveFlag) return false;
+    const live = this.lumen?.getParams?.();
+    if (live !== undefined && (live.mode === 'off' || live.giEnabled === false)) return false;
+    return true;
+  }
+  set lumenActive(value: boolean) {
+    this.lumenActiveFlag = value;
+  }
   lumenFrameObserved = false;
   projectedDecalEnabled = false;
   readonly gbufferFeatureNames = new Set<string>();
@@ -232,6 +219,14 @@ export class KernelSrpFeatureSuite {
     if (gbuf) this.gbufferFeatureNames.add(fname);
     return cr;
   }
+  private missingSlot(slot: RenderPluginSlotName, op: string): Result<never, KernelError> {
+    return kernelErr(
+      'kernel-capability-unsupported',
+      op,
+      `render plugin slot '${slot}' installed on RenderPluginSlotRegistry`,
+      `slot '${slot}' is not registered`,
+    );
+  }
   bindOverlayLineSource(
     src: DebugDrawBatchSource | null,
     opts?: Omit<DebugDrawKernelFeatureOptions, 'source'>,
@@ -241,8 +236,10 @@ export class KernelSrpFeatureSuite {
       return ok(this.debugDraw);
     }
     if (src === null) return ok(undefined);
+    const factory = this.renderer.slots?.get('debug-draw');
+    if (factory === undefined) return ok(undefined);
     const cr = this.registerOwned(
-      createDebugDrawKernelFeature(this.assets, {
+      factory(this.assets, {
         hdrFormat: this.hdrFormat,
         ...opts,
         source: src,
@@ -252,8 +249,10 @@ export class KernelSrpFeatureSuite {
     return cr;
   }
   enableAtmosphereSky(o?: AtmosphereSkyKernelFeatureOptions) {
+    const factory = this.renderer.slots?.get('atmosphere-sky')?.createFeature;
+    if (factory === undefined) return this.missingSlot('atmosphere-sky', 'enableAtmosphereSky');
     const r = this.registerOwned(
-      createAtmosphereSkyKernelFeature(this.assets, {
+      factory(this.assets, {
         hdrFormat: this.hdrFormat,
         supportsCompute: this.renderer.supportsCompute,
         ...o,
@@ -270,8 +269,10 @@ export class KernelSrpFeatureSuite {
     o?: MorphGeometryKernelFeatureOptions,
   ): Result<MorphGeometryKernelFeatureHandle, KernelError> {
     if (this.morphGeometry) return ok(this.morphGeometry);
+    const factory = this.renderer.slots?.get('morph-geometry');
+    if (factory === undefined) return this.missingSlot('morph-geometry', 'enableMorphGeometry');
     const r = this.registerOwned(
-      createMorphGeometryKernelFeature(this.assets, {
+      factory(this.assets, {
         supportsCompute: this.renderer.supportsCompute,
         ...o,
       }),
@@ -292,8 +293,11 @@ export class KernelSrpFeatureSuite {
   enablePlanarReflection(
     o?: PlanarReflectionKernelFeatureOptions,
   ): Result<PlanarReflectionKernelFeatureHandle, KernelError> {
+    const factory = this.renderer.slots?.get('planar-reflection')?.createFeature;
+    if (factory === undefined)
+      return this.missingSlot('planar-reflection', 'enablePlanarReflection');
     return this.registerOwned(
-      createPlanarReflectionKernelFeature(this.assets, {
+      factory(this.assets, {
         hdrFormat: this.hdrFormat,
         supportsMsaaDepth: this.renderer.supportsScene4Bgl,
         inlineBinding: this.hasScenePlanarReflectionBinding(),
@@ -323,6 +327,7 @@ export class KernelSrpFeatureSuite {
       active,
       signature,
       useSh && envBinding.envSkySh === undefined,
+      envBinding.skyCapture,
     );
     if (!active || synced.binding === undefined) return envBinding;
     if (synced.needsEnable && this.atmosphere.iblFeature !== undefined) {
@@ -332,6 +337,7 @@ export class KernelSrpFeatureSuite {
     return {
       ...envBinding,
       envCubeTextureId: synced.binding.textureId,
+      envCubeIntensity: (envBinding.envCubeIntensity ?? 0) * (synced.binding.inverseExposure ?? 1),
       envCubeMipCount: synced.binding.mipCount,
       ...(synced.binding.skySh === undefined ? {} : { envSkySh: synced.binding.skySh }),
       envCubePrefiltered: true,
@@ -351,8 +357,10 @@ export class KernelSrpFeatureSuite {
     const want = cfg !== undefined && cfg.enabled !== false;
     if (want) {
       if (!this.gtao) {
+        const factory = this.renderer.slots?.get('ssao')?.createFeature;
+        if (factory === undefined) return;
         const res = this.registerOwned(
-          createGtaoKernelFeature(this.assets, {
+          factory(this.assets, {
             mode: 'bridge',
             enabled: true,
             radius: cfg.radius,
@@ -370,8 +378,10 @@ export class KernelSrpFeatureSuite {
     }
   }
   enableSsr(o?: SsrKernelFeatureOptions): Result<SsrKernelFeatureHandle, KernelError> {
+    const factory = this.renderer.slots?.get('ssr')?.createFeature;
+    if (factory === undefined) return this.missingSlot('ssr', 'enableSsr');
     const r = this.registerOwned(
-      createSsrKernelFeature(this.assets, {
+      factory(this.assets, {
         hdrFormat: this.hdrFormat,
         historyPool: this.ensureHistoryPool(),
         supportsMsaaDepth: this.renderer.supportsScene4Bgl,
@@ -386,8 +396,10 @@ export class KernelSrpFeatureSuite {
     o?: DepthPyramidKernelFeatureOptions,
   ): Result<DepthPyramidKernelFeatureHandle, KernelError> {
     if (this.depthPyramid !== undefined) return ok(this.depthPyramid);
+    const factory = this.renderer.slots?.get('hzb')?.createFeature;
+    if (factory === undefined) return this.missingSlot('hzb', 'enableDepthPyramid');
     const made = this.registerOwned(
-      createDepthPyramidKernelFeature(this.assets, {
+      factory(this.assets, {
         supportsMsaaDepth: this.renderer.supportsScene4Bgl,
         ...o,
       }),
@@ -401,8 +413,12 @@ export class KernelSrpFeatureSuite {
     OcclusionCullKernelFeatureHandle & { readonly pyramid: DepthPyramidKernelFeatureHandle },
     KernelError
   > {
+    const hzbFactory = this.renderer.slots?.get('hzb')?.createFeature;
+    if (hzbFactory === undefined) return this.missingSlot('hzb', 'enableOcclusionCull');
+    const occFactory = this.renderer.slots?.get('occlusion-cull');
+    if (occFactory === undefined) return this.missingSlot('occlusion-cull', 'enableOcclusionCull');
     const pyr = this.registerOwned(
-      createDepthPyramidKernelFeature(this.assets, {
+      hzbFactory(this.assets, {
         name: 'kernel.occlusion-cull.depth-pyramid',
         stage: 'after-opaque-visible',
         when: (f) => f.occlusionCandidates,
@@ -410,7 +426,7 @@ export class KernelSrpFeatureSuite {
       }),
     );
     if (!pyr.ok) return pyr;
-    const made = this.registerOwned(createOcclusionCullKernelFeature(this.assets, pyr.value, o));
+    const made = this.registerOwned(occFactory(this.assets, pyr.value, o));
     if (!made.ok) {
       this.uninstallOwned(pyr.value.feature.name);
       return made;
@@ -488,14 +504,15 @@ export class KernelSrpFeatureSuite {
     });
   }
   enableSubsurfaceScatter(o?: SubsurfaceScatterKernelFeatureOptions) {
-    return this.registerOwned(
-      createSubsurfaceScatterKernelFeature(this.assets, { hdrFormat: this.hdrFormat, ...o }),
-      true,
-    );
+    const factory = this.renderer.slots?.get('sss');
+    if (factory === undefined) return this.missingSlot('sss', 'enableSubsurfaceScatter');
+    return this.registerOwned(factory(this.assets, { hdrFormat: this.hdrFormat, ...o }), true);
   }
   enableOit(o?: OitCompositeKernelFeatureOptions) {
+    const factory = this.renderer.slots?.get('oit')?.createFeature;
+    if (factory === undefined) return this.missingSlot('oit', 'enableOit');
     return this.registerOwned(
-      createOitCompositeKernelFeature(this.assets, {
+      factory(this.assets, {
         hdrFormat: this.hdrFormat,
         r16floatRenderable: this.getCapabilities().rhiCaps.rg16floatRenderable === true,
         ...o,
@@ -511,8 +528,10 @@ export class KernelSrpFeatureSuite {
   enableLightShaftOcclusion(
     o?: LightShaftOcclusionKernelFeatureOptions,
   ): Result<LightShaftOcclusionKernelFeatureHandle, KernelError> {
+    const factory = this.renderer.slots?.get('light-shafts')?.createOcclusionFeature;
+    if (factory === undefined) return this.missingSlot('light-shafts', 'enableLightShaftOcclusion');
     const r = this.registerOwned(
-      createLightShaftOcclusionKernelFeature(this.assets, {
+      factory(this.assets, {
         supportsMsaaDepth: this.renderer.supportsScene4Bgl,
         r16floatRenderable: this.renderer.r16floatRenderable,
         ...o,
@@ -524,8 +543,10 @@ export class KernelSrpFeatureSuite {
   enableLightShaftBloom(
     o?: LightShaftBloomKernelFeatureOptions,
   ): Result<LightShaftBloomKernelFeatureHandle, KernelError> {
+    const factory = this.renderer.slots?.get('light-shafts')?.createBloomFeature;
+    if (factory === undefined) return this.missingSlot('light-shafts', 'enableLightShaftBloom');
     const r = this.registerOwned(
-      createLightShaftBloomKernelFeature(this.assets, {
+      factory(this.assets, {
         supportsMsaaDepth: this.renderer.supportsScene4Bgl,
         rg11b10ufloatRenderable: this.getCapabilities().rhiCaps.rg11b10ufloatRenderable === true,
         eyeAdaptationSource: () => this.autoExposure?.getCandidateBufferId(),
@@ -588,8 +609,10 @@ export class KernelSrpFeatureSuite {
       if (o?.enabled !== undefined) this.setFeatureEnabled(this.smaa.feature.name, o.enabled);
       return ok(this.smaa);
     }
+    const factory = this.renderer.slots?.get('smaa');
+    if (factory === undefined) return this.missingSlot('smaa', 'enableSmaa');
     const r = this.registerOwned(
-      createSmaaKernelFeature(this.assets, {
+      factory(this.assets, {
         outputFormat: this.outputFormat,
         ...o,
       }),
@@ -598,8 +621,10 @@ export class KernelSrpFeatureSuite {
     return r;
   }
   enableTaa(o?: TaaKernelFeatureOptions): Result<TaaKernelFeatureHandle, KernelError> {
+    const factory = this.renderer.slots?.get('taa');
+    if (factory === undefined) return this.missingSlot('taa', 'enableTaa');
     const r = this.registerOwned(
-      createTaaKernelFeature(this.assets, {
+      factory(this.assets, {
         hdrFormat: this.hdrFormat,
         historyPool: o?.historyPool ?? this.ensureHistoryPool(),
         sceneVelocityProvider: () => this.sceneVelocity,
@@ -627,8 +652,10 @@ export class KernelSrpFeatureSuite {
       this.setFeatureEnabled(this.gtao.feature.name, o?.enabled !== false);
       return ok(this.gtao);
     }
+    const factory = this.renderer.slots?.get('ssao')?.createFeature;
+    if (factory === undefined) return this.missingSlot('ssao', 'enableGtao');
     const r = this.registerOwned(
-      createGtaoKernelFeature(this.assets, {
+      factory(this.assets, {
         hdrFormat: this.hdrFormat,
         historyPool: o?.historyPool ?? this.ensureHistoryPool(),
         normalEncoding: o?.normalEncoding ?? 'world',
@@ -641,27 +668,89 @@ export class KernelSrpFeatureSuite {
     if (r.ok) this.gtao = r.value;
     return r;
   }
+  syncLumenState(fallbackActive?: boolean): boolean {
+    const live = this.lumen?.getParams?.();
+    const active =
+      live !== undefined
+        ? live.mode !== 'off' && live.giEnabled !== false
+        : (fallbackActive ?? this.lumenActiveFlag);
+    const prev = this.lumenActiveFlag;
+    this.lumenActiveFlag = active;
+    if (prev !== active) this.lumenFrameObserved = false;
+    this.giMode = active ? 'lumen-hwrt' : 'off';
+    if (live?.mode !== undefined && live.mode !== 'off') {
+      this.giGather = live.mode;
+    }
+    this.giFallbackReason = active ? null : 'disabled-by-config';
+    const featureName = this.lumen?.feature?.name;
+    if (featureName !== undefined) {
+      this.renderer.setFeatureEnabled?.(featureName, active);
+    }
+    return active;
+  }
+  private resolveLumenActiveFromOptions(
+    live: ReturnType<NonNullable<LumenHwrtKernelFeatureHandle['getParams']>> | undefined,
+    o: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'> | undefined,
+    preserveCurrentWhenUnset: boolean,
+  ): boolean {
+    if (live !== undefined) return live.mode !== 'off' && live.giEnabled !== false;
+    if (preserveCurrentWhenUnset && o?.mode === undefined && o?.giEnabled === undefined) {
+      return this.lumenActiveFlag;
+    }
+    return o?.mode !== 'off' && o?.giEnabled !== false;
+  }
+  private applyLumenEnableState(
+    handle: LumenHwrtKernelFeatureHandle,
+    o: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'> | undefined,
+    isInitial: boolean,
+  ): void {
+    const live = handle.getParams?.();
+    const active = this.resolveLumenActiveFromOptions(live, o, !isInitial);
+    this.lumenActiveFlag = active;
+    this.giMode = active ? 'lumen-hwrt' : 'off';
+    const nextGather = live?.mode ?? o?.mode;
+    if (isInitial) {
+      this.giGather = nextGather === 'irradiance-field' ? 'irradiance-field' : 'screen-probe';
+    } else if (nextGather !== undefined && nextGather !== 'off') {
+      this.giGather = nextGather;
+    }
+    this.giFallbackReason = active ? null : 'disabled-by-config';
+    if (handle.feature?.name !== undefined) {
+      this.renderer.setFeatureEnabled?.(handle.feature.name, active);
+    }
+  }
   enableLumenHwrt(o?: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'>) {
     if (this.lumen) {
-      if (o !== undefined) this.lumen.setParams(o);
+      if (o !== undefined) {
+        this.lumen.setParams(o);
+        this.applyLumenEnableState(this.lumen, o, false);
+      }
       return ok(this.lumen);
     }
+    const factory = this.renderer.slots?.get('lumen-hwrt')?.createFeature;
+    if (factory === undefined) return this.missingSlot('lumen-hwrt', 'enableLumenHwrt');
     const r = this.registerOwned(
-      createLumenHwrtKernelFeature(this.assets, {
+      factory(this.assets, {
         name: this.lumenIdentity,
         hdrFormat: this.hdrFormat,
         historyPool: this.ensureHistoryPool(),
+        prevSceneColorProvider: (frame) => this.tsr?.getPrevSceneColorTexture?.(frame),
         ...o,
       }),
       true,
     );
-    if (r.ok) this.lumen = r.value;
+    if (r.ok) {
+      this.lumen = r.value;
+      this.applyLumenEnableState(r.value, o, true);
+    }
     return r;
   }
   enableDepthOfField(o?: DepthOfFieldKernelFeatureOptions) {
+    const factory = this.renderer.slots?.get('dof');
+    if (factory === undefined) return this.missingSlot('dof', 'enableDepthOfField');
     const c = this.getCapabilities();
     const r = this.registerOwned(
-      createDepthOfFieldKernelFeature(this.assets, {
+      factory(this.assets, {
         hdrFormat: this.hdrFormat,
         supportsCompute: c.supportsCompute,
         supportsStorageTexture: c.rhiCaps.storageTexture,
@@ -689,15 +778,17 @@ export class KernelSrpFeatureSuite {
     return this.dof.inspect(this.dofEnabled);
   }
   enableProjectedDecals(o?: ProjectedDecalKernelFeatureOptions) {
-    const r = this.registerOwned(
-      createProjectedDecalKernelFeature(this.assets, { hdrFormat: this.hdrFormat, ...o }),
-    );
+    const factory = this.renderer.slots?.get('decals');
+    if (factory === undefined) return this.missingSlot('decals', 'enableProjectedDecals');
+    const r = this.registerOwned(factory(this.assets, { hdrFormat: this.hdrFormat, ...o }));
     if (r.ok) this.projectedDecal = r.value;
     return r;
   }
   enableAutoExposure(o?: AutoExposureKernelFeatureOptions) {
+    const factory = this.renderer.slots?.get('auto-exposure')?.createFeature;
+    if (factory === undefined) return this.missingSlot('auto-exposure', 'enableAutoExposure');
     const c = this.getCapabilities();
-    const cr = createAutoExposureKernelFeature(this.assets, {
+    const cr = factory(this.assets, {
       hdrFormat: this.hdrFormat,
       supportsCompute: c.supportsCompute,
       storageBuffersPerShaderStage:
@@ -724,8 +815,10 @@ export class KernelSrpFeatureSuite {
       readonly historyPool?: TemporalHistoryPool;
     },
   ) {
+    const factory = this.renderer.slots?.get('tsr');
+    if (factory === undefined) return this.missingSlot('tsr', 'enableTsr');
     const c = this.getCapabilities();
-    const cr = createTsrKernelFeature(this.assets, {
+    const cr = factory(this.assets, {
       hdrFormat: this.hdrFormat,
       supportsCompute: c.supportsCompute,
       rgba16floatRenderable: c.rhiCaps.rgba16floatRenderable === true,
@@ -754,13 +847,16 @@ export class KernelSrpFeatureSuite {
       return r;
     }
     this.tsr = r.value;
+    this.lumen?.setPrevSceneColorProvider?.((frame) => this.tsr?.getPrevSceneColorTexture?.(frame));
     this.temporalSubmits.trackPool(o?.historyPool, this.historyPool);
     this.temporalSubmits.trackFeature(r.value.feature);
     if (o?.enabled !== false) this.tsrFeatureActive = true;
     return r;
   }
   enableVolumetricFog(o?: FroxelVolumetricFogFeatureOptions) {
-    const cr = createFroxelVolumetricFogFeature(this.assets, {
+    const factory = this.renderer.slots?.get('volumetric-fog');
+    if (factory === undefined) return this.missingSlot('volumetric-fog', 'enableVolumetricFog');
+    const cr = factory(this.assets, {
       hdrFormat: this.hdrFormat,
       supportsCompute: this.renderer.supportsCompute,
       historyPool: o?.historyPool ?? this.ensureHistoryPool(),
@@ -890,7 +986,9 @@ export class KernelSrpFeatureSuite {
       return;
     }
     if (!this.sceneVelocity) {
-      const cr = createSceneVelocityKernelFeature(this.assets, {
+      const factory = this.renderer.slots?.get('scene-velocity');
+      if (factory === undefined) return;
+      const cr = factory(this.assets, {
         supportsCompute: this.renderer.supportsCompute,
       });
       if (!cr.ok) return;
@@ -903,7 +1001,7 @@ export class KernelSrpFeatureSuite {
     const [ch, cov, depthVel, matClass] = [
       this.sceneVelocity.setActive(true),
       this.sceneVelocity.setEmitCoverage(!this.tsrFeatureActive && drs),
-      this.sceneVelocity.setEmitDepthVelocity?.(this.tsrFeatureActive) ?? false,
+      this.sceneVelocity.setEmitDepthVelocity?.(this.tsrFeatureActive || this.lumenActive) ?? false,
       this.sceneVelocity.setEmitMaterialClassification?.(emitMatClass) ?? false,
     ];
     if (!this.sceneVelocityEnabled || ch) {
@@ -924,21 +1022,15 @@ export class KernelSrpFeatureSuite {
     cam: KernelStandardCameraInput,
     width: number,
     height: number,
-    renderScale: number,
     suppress: boolean,
   ): void {
     const dof = suppress ? undefined : cam.depthOfField;
     if (dof && dof.maxRadiusPixels > 0) {
-      const ext = resolveDofSceneExtent(
-        width,
-        height,
-        renderScale < 0.999 ? renderScale : undefined,
-      );
       const dc = {
         blurSide: dof.blurSide,
         isMsaaDepth: cam.sampleCount === 4,
-        outputWidth: ext.width,
-        outputHeight: ext.height,
+        outputWidth: width,
+        outputHeight: height,
       };
       if (!this.dof) {
         if (this.enableDepthOfField(dc).ok) this.dofEnabled = true;
@@ -958,21 +1050,16 @@ export class KernelSrpFeatureSuite {
   private prepareTemporalView(
     cam: KernelStandardCameraInput,
     params: TemporalViewParams,
+    rw: number,
+    rh: number,
   ): KernelStandardCameraInput {
     const taaActive =
       !params.visActive &&
       !params.tsrActive &&
       this.taaFeatureActive &&
+      this.taa !== undefined &&
       this.renderer.listFeatures().find((f) => f.name === 'kernel.taa')?.enabled === true;
     if (params.tsrActive || taaActive) {
-      const { width: rw, height: rh } = resolveRenderScaledExtent(
-        params.width,
-        params.height,
-        params.tsrActive
-          ? normalizeSceneScale(params.renderScale, params.fixedSceneScale)
-          : params.renderScale,
-        params.tsrActive && params.fixedSceneScale,
-      );
       cam = applyTsrJitterToCamera(
         cam,
         params.temporalJitterFrame,
@@ -1023,18 +1110,14 @@ export class KernelSrpFeatureSuite {
         this.renderer.invalidateFeatureGraph();
       }
     }
-    cam = this.prepareTemporalView(cam, params);
-    this.syncDofTopology(
-      cam,
+    const { width: scaledW, height: scaledH } = resolveRenderScaledExtent(
       params.width,
       params.height,
-      params.renderScale,
-      params.isComp || params.visActive,
+      normalizeSceneScale(params.renderScale, params.fixedSceneScale),
+      params.fixedSceneScale,
     );
-    const [scaledW, scaledH] = [
-      Math.max(1, Math.round(params.width * params.renderScale)),
-      Math.max(1, Math.round(params.height * params.renderScale)),
-    ];
+    cam = this.prepareTemporalView(cam, params, scaledW, scaledH);
+    this.syncDofTopology(cam, scaledW, scaledH, params.isComp || params.visActive);
     if (this.volumetricFog?.configureExtent(scaledW, scaledH)) {
       this.setFeatureEnabled(this.volumetricFog.featureName, false);
       this.setFeatureEnabled(this.volumetricFog.featureName, true);
@@ -1059,7 +1142,8 @@ export class KernelSrpFeatureSuite {
     if (r.ok && this.frameBatchDepth === 0 && this.pendingBatchNotifyStatus !== undefined) {
       const st = this.pendingBatchNotifyStatus;
       this.pendingBatchNotifyStatus = undefined;
-      this.temporalSubmits.commitBatch(this.historyPool);
+      if (st === 'ready') this.temporalSubmits.commitBatch(this.historyPool);
+      else this.temporalSubmits.discardBatch(this.historyPool);
       onSubmitted(st as never);
     } else if (!r.ok) {
       this.pendingBatchNotifyStatus = undefined;
@@ -1079,8 +1163,10 @@ export class KernelSrpFeatureSuite {
     this.renderer.abortFrameBatch();
   }
   enableCapsuleShadows(o?: CapsuleShadowKernelFeatureOptions) {
+    const factory = this.renderer.slots?.get('capsule-shadow');
+    if (factory === undefined) return this.missingSlot('capsule-shadow', 'enableCapsuleShadows');
     const r = this.registerOwned(
-      createCapsuleShadowKernelFeature(this.assets, {
+      factory(this.assets, {
         hdrFormat: this.hdrFormat,
         useUniformFallback: !this.renderer.supportsScene4Bgl,
         ...o,
@@ -1178,30 +1264,41 @@ export class KernelSrpFeatureSuite {
         this.pendingBatchNotifyStatus === 'pending-pipelines' ? 'pending-pipelines' : status;
     } else {
       this.batchExecutedPassNames.length = 0;
-      this.temporalSubmits.commitImmediate(this.historyPool, submitEpochs);
+      if (status === 'ready') this.temporalSubmits.commitImmediate(this.historyPool, submitEpochs);
+      else this.temporalSubmits.discardImmediate(this.historyPool, submitEpochs);
       onSubmitted(status as never);
     }
   }
   getGiDiagnostics() {
+    const liveActive = this.lumenActive;
+    const liveMode = this.lumen?.getParams?.()?.mode;
     const executedPasses = this.renderer.getExecutedPassNames();
-    const activePasses = this.lumenActive
+    const activePasses = liveActive
       ? executedPasses.filter((p) => p.startsWith('kernel.lumen-hwrt.'))
       : [];
     const skippedByPipeline =
-      this.lumenActive &&
+      liveActive &&
       this.lumenFrameObserved &&
       executedPasses.length > 0 &&
       activePasses.length === 0;
-    const active = this.lumenActive && !skippedByPipeline;
+    const active = liveActive && !skippedByPipeline;
+    const effectiveRequestedMode = liveMode === 'off' ? 'off' : this.giMode;
     return Object.freeze({
-      requestedMode: this.giMode,
+      requestedMode: effectiveRequestedMode,
       effectiveMode: active ? 'lumen-hwrt' : 'off',
-      gather: this.giMode === 'off' ? null : (this.giGather ?? 'screen-probe'),
+      gather:
+        effectiveRequestedMode === 'off'
+          ? null
+          : liveMode !== undefined && liveMode !== 'off'
+            ? liveMode
+            : (this.giGather ?? 'screen-probe'),
       fallbackReason: active
         ? null
         : skippedByPipeline
           ? 'pipeline-missing-gbuffer'
-          : (this.giFallbackReason ?? 'disabled-by-config'),
+          : liveMode === 'off'
+            ? 'disabled-by-config'
+            : (this.giFallbackReason ?? 'disabled-by-config'),
       active,
       activePasses,
       ...(this.giInitError ? { error: this.giInitError } : {}),
@@ -1353,6 +1450,10 @@ interface CapsuleQueryWorldLike {
   readonly assets?: { read?(h: unknown): { readonly ok: boolean; readonly value?: unknown } };
 }
 
+const EMPTY_CHANGED_IDS: readonly number[] = Object.freeze([]);
+const EMPTY_FALLBACKS: Readonly<Partial<Record<CapsuleShadowFallbackReason, number>>> =
+  Object.freeze({});
+
 export class KernelCapsuleShadowTracker {
   private readonly suppressed = new Set<number>();
   private scratch = new Float32Array(64 * 8);
@@ -1420,16 +1521,9 @@ export class KernelCapsuleShadowTracker {
       with: [params.comps.CapsuleShadow],
       read: [params.comps.MeshFilter, params.comps.MeshRenderer],
     });
-    const fallbacks: Partial<Record<CapsuleShadowFallbackReason, number>> = {};
-    const addFb = (r: CapsuleShadowFallbackReason) => {
-      fallbacks[r] = (fallbacks[r] ?? 0) + 1;
-    };
+    let fallbacks: Partial<Record<CapsuleShadowFallbackReason, number>> | undefined;
     let [requested, admitted, totalCapsules] = [0, 0, 0];
     let nextSuppressed: Set<number> | undefined;
-    const readAsset = (h: unknown) => {
-      const r = w.assets?.read?.(h);
-      return r?.ok ? r.value : undefined;
-    };
     if (q.ok && q.value) {
       q.value.forEach((row) => {
         const ent = row.entity;
@@ -1437,17 +1531,26 @@ export class KernelCapsuleShadowTracker {
         const sp = w.get(ent, params.comps.ShadowParticipation);
         if (sp.ok && (sp.value as { readonly cast?: boolean })?.cast === false) return;
         const mr = row.get(params.comps.MeshRenderer) as { readonly materials: readonly unknown[] };
-        const hasCaster = entityHasCasterMaterial(mr.materials, readAsset, params.ensureMaterial);
+        const hasCaster = entityHasCasterMaterial(
+          mr.materials,
+          (h) => {
+            const r = w.assets?.read?.(h);
+            return r?.ok ? r.value : undefined;
+          },
+          params.ensureMaterial,
+        );
         requested += 1;
         const eNum = Number(ent);
         const reason = this.classifyEntity(params, hasCaster, eNum);
         if (reason) {
-          addFb(reason);
+          fallbacks ??= {};
+          fallbacks[reason] = (fallbacks[reason] ?? 0) + 1;
           return;
         }
         const caps = params.getCapsules(eNum);
         if (!caps || caps.length < 8) {
-          addFb('no-shadow-capsules');
+          fallbacks ??= {};
+          fallbacks['no-shadow-capsules'] = (fallbacks['no-shadow-capsules'] ?? 0) + 1;
           return;
         }
         totalCapsules = this.appendCapsules(caps, totalCapsules);
@@ -1458,7 +1561,7 @@ export class KernelCapsuleShadowTracker {
     }
     if (requested === 0 && this.suppressed.size === 0) {
       if (this.state.requested !== 0 || this.state.admitted !== 0) this.clear();
-      return [];
+      return EMPTY_CHANGED_IDS;
     }
     const changed = this.diffSuppressed(nextSuppressed);
     const hasShadowReceiver = admitted > 0 ? this.hasReceiver(w, params) : true;
@@ -1467,7 +1570,7 @@ export class KernelCapsuleShadowTracker {
       admitted,
       capsules: this.scratch.subarray(0, totalCapsules * 8),
       capsuleCount: totalCapsules,
-      fallbacks,
+      fallbacks: fallbacks ?? EMPTY_FALLBACKS,
       hasShadowReceiver,
     };
     return changed;

@@ -12,6 +12,7 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 import { propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
@@ -35,9 +36,16 @@ it.each([
     document.body.append(canvas);
     const identity = { source: `hidden-preparation-${change}`, epoch: 1 };
     const renderer = (
-      await createRenderer(canvas, mode === 'publication' ? { publicationSource: identity } : {}, {
-        shaderManifestUrl: '/shaders/manifest.json',
-      })
+      await createRenderer(
+        canvas,
+        {
+          renderPlugins: [standard3dBrowserPlugin()],
+          ...(mode === 'publication' ? { publicationSource: identity } : {}),
+        },
+        {
+          shaderManifestUrl: '/shaders/manifest.json',
+        },
+      )
     ).unwrap();
     renderer
       .setProfile({

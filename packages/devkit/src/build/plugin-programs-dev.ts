@@ -35,12 +35,21 @@ function getCapabilityGraphCache(server: ViteDevServer): CapabilityGraphCache {
   return cache;
 }
 
+export function isVitePrebundledDepModuleId(id: string): boolean {
+  const normalized = id.replaceAll('\\', '/').split('?')[0] ?? id;
+  return (
+    normalized.includes('/.forgeax/vite-cache/') ||
+    normalized.includes('/.forgeax/dev/vite/deps/') ||
+    normalized.includes('/.vite/deps/')
+  );
+}
+
 export function isImmutableDevProgramModuleId(id: string): boolean {
   const normalized = id.replaceAll('\\', '/').split('?')[0] ?? id;
   return (
     normalized.includes('/node_modules/') ||
     /\/packages\/[^/]+\/dist\//.test(normalized) ||
-    normalized.includes('/.forgeax/dev/vite/deps/')
+    isVitePrebundledDepModuleId(normalized)
   );
 }
 

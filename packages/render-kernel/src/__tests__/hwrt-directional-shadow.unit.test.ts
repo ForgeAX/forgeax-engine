@@ -1,4 +1,3 @@
-import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 import {
   buildKernelUniformPbrWgsl,
   buildStandardTopologyKey,
@@ -7,12 +6,21 @@ import {
   type KernelStandardGraphTopology,
   packHwrtDirShadowUniform,
   packStandardViewTailUniforms,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
   WGSL_HWRT_DIR_SHADOW_FILTER,
   WGSL_HWRT_DIR_SHADOW_TRACE,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-lumen-hwrt';
 import { describe, expect, it } from 'vitest';
+import { PIPELINE_WGSL_ASSETS } from '../../../shader/src/kernel/pipeline-wgsl-assets.js';
 import { compileKernelRenderPipeline } from '../graph/builder.js';
+import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
 import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
+import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
+import { vsmPlugin } from '../plugins/vsm.js';
+
+const testSlots = new RenderPluginSlotRegistry();
+mountRenderPluginsSync(testSlots, [deferredPipelinePlugin, vsmPlugin]);
 
 const IDENT_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
@@ -238,7 +246,7 @@ describe('HWRT directional light shadow (Track 2)', () => {
         hwrtDirectionalShadow: true,
         prepassMode: deferredPath ? 'none' : 'single-sample',
       });
-      const pipeline = createKernelStandardPipeline(topo, []);
+      const pipeline = createKernelStandardPipeline(topo, { slots: testSlots });
       const compiled = compileKernelRenderPipeline(pipeline, [], {
         surfaceSize: { width: 512, height: 288 },
       });
@@ -260,7 +268,7 @@ describe('HWRT directional light shadow (Track 2)', () => {
       prepassMode: 'single-sample',
     });
     const fbCompiled = compileKernelRenderPipeline(
-      createKernelStandardPipeline(fallbackTopo, []),
+      createKernelStandardPipeline(fallbackTopo, { slots: testSlots }),
       [],
       {
         surfaceSize: { width: 512, height: 288 },
@@ -286,7 +294,10 @@ describe('HWRT directional light shadow (Track 2)', () => {
       [],
     );
     const graph = compileKernelRenderPipeline(
-      createKernelStandardPipeline({ ...base.topology, virtualShadowMap: true }, []),
+      createKernelStandardPipeline(
+        { ...base.topology, virtualShadowMap: true },
+        { slots: testSlots },
+      ),
       [],
       { surfaceSize: { width: 512, height: 288 } },
     )
@@ -360,14 +371,14 @@ describe('HWRT directional light shadow (Track 2)', () => {
 
     // Compile all three graphs and verify exact pass isolation + round-trip back to HWRT-only
     const gHwrt1 = compileKernelRenderPipeline(
-      createKernelStandardPipeline(hwrtOnlyBase.topology, []),
+      createKernelStandardPipeline(hwrtOnlyBase.topology, { slots: testSlots }),
       [],
       { surfaceSize: { width: 512, height: 288 } },
     );
     const gVsmNoContact = compileKernelRenderPipeline(
       createKernelStandardPipeline(
         { ...vsmPlusHwrtNoContactBase.topology, virtualShadowMap: true },
-        [],
+        { slots: testSlots },
       ),
       [],
       { surfaceSize: { width: 512, height: 288 } },
@@ -375,7 +386,7 @@ describe('HWRT directional light shadow (Track 2)', () => {
     const gVsmContact = compileKernelRenderPipeline(
       createKernelStandardPipeline(
         { ...vsmPlusHwrtContactBase.topology, virtualShadowMap: true },
-        [],
+        { slots: testSlots },
       ),
       [],
       { surfaceSize: { width: 512, height: 288 } },

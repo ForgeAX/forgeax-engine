@@ -42,6 +42,7 @@ import {
   decodeClusterLodDetailPage,
   decodeClusterLodRootPack,
 } from '../../../pack/src/cluster-lod-streaming-pack.js';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   ClusterLodStreamingScenePublisher,
   KernelStandardSceneRenderer,
@@ -49,6 +50,7 @@ import {
   kernelMat4Multiply,
   kernelMat4Perspective,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 function readByteRangeFromFile(filePath: string, offset: number, length: number): Uint8Array {
@@ -493,6 +495,7 @@ describe('Stage 2A (T06): Real binary Root Pack, 3-page atomic group, real GPU f
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       if (liveDevice === undefined) throw new Error('missing Dawn GPUDevice');
@@ -872,6 +875,7 @@ describe('Stage 2A (T06): Real binary Root Pack, 3-page atomic group, real GPU f
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(recoveredRenderer.slots, [standard3dBrowserPlugin()]);
       try {
         recoveredRenderer
           .ensureMaterial({

@@ -29,9 +29,10 @@ export const TWIST_RADIUS = 0.3;
 export const TWIST_EXTENT = 1.2;
 const RINGS = 41;
 const SEGMENTS = 32;
+export const TWIST_VERTICES = RINGS * SEGMENTS;
 
-function cylinder(): MeshAsset {
-  const count = RINGS * SEGMENTS;
+function cylinder(singleLane?: 0 | 1): MeshAsset {
+  const count = TWIST_VERTICES;
   const position = new Float32Array(count * 3);
   const normal = new Float32Array(count * 3);
   const tangent = new Float32Array(count * 4);
@@ -53,6 +54,12 @@ function cylinder(): MeshAsset {
       uv.set([segment / SEGMENTS, ring / (RINGS - 1)], vertex * 2);
       skinIndex.set([0, 1, 0, 0], vertex * 4);
       skinWeight.set([1 - weight, weight, 0, 0], vertex * 4);
+      if (singleLane !== undefined) {
+        // The same joint and unit weight in lane 1 exercise the full layout.
+        const joint = x >= 0 ? 1 : 0;
+        skinIndex.set([joint, joint, 0, 0], vertex * 4);
+        skinWeight.set(singleLane === 0 ? [1, 0, 0, 0] : [0, 1, 0, 0], vertex * 4);
+      }
       if (ring < RINGS - 1) {
         const next = ring * SEGMENTS + ((segment + 1) % SEGMENTS);
         const offset = (ring * SEGMENTS + segment) * 6;
@@ -107,11 +114,15 @@ function emissiveSkinMaterial(): MaterialRootAsset {
 /** Builds the twist scene; `dualQuaternion` selects the blend mode of the one skin. */
 export function twistScene(
   dualQuaternion: boolean,
-  options: { readonly world?: World; readonly antialias?: number } = {},
+  options: {
+    readonly world?: World;
+    readonly antialias?: number;
+    readonly singleLane?: 0 | 1;
+  } = {},
 ) {
   const world = options.world ?? new World({ assets: new AssetRegistry() });
   const assets = world.assets as AssetRegistry;
-  const mesh = cylinder();
+  const mesh = cylinder(options.singleLane);
   const base = world.spawn({ component: Transform, data: {} }).unwrap();
   const tip = world.spawn({ component: Transform, data: {} }).unwrap();
   const ibm = new Float32Array(32);

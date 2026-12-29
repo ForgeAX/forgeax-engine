@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "ForgeaX View product plugin: fallback read-only asset facts.",
+  "description": "ForgeAX View product plugin: fallback read-only asset facts.",
   "exports": {
     ".": "./src/index.ts",
     "./frontend": "./src/frontend.ts",

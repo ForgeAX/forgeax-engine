@@ -8,6 +8,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createMeshBuilder } from '@forgeax/engine-geometry';
 import { Materials } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
@@ -142,6 +143,7 @@ describe('EcsAssetSync procedural mesh range edits [dawn-gpu]', () => {
         : undefined;
 
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
       shadowMapSize: 256,
@@ -350,6 +352,7 @@ describe('EcsAssetSync procedural mesh range edits [dawn-gpu]', () => {
   it('preserves mesh COLOR_0 vertex colors on triplanar and diffuseTransmission standard material variants on GPU', async () => {
     const kernel = await createDawnKernel();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
       shadowMapSize: 256,

@@ -26,7 +26,171 @@
       "forgeax-native": "./dist/kernel-module-native.mjs",
       "default": "./dist/kernel-module-packaged.mjs"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./plugins": {
+      "types": "./dist/plugins/index.d.ts",
+      "import": "./dist/plugins/index.mjs"
+    },
+    "./plugins/standard-3d": {
+      "types": "./dist/plugins/standard-3d.d.ts",
+      "import": "./dist/plugins/standard-3d.mjs"
+    },
+    "./plugins/standard-3d-browser": {
+      "types": "./dist/plugins/standard-3d-browser.d.ts",
+      "import": "./dist/plugins/standard-3d-browser.mjs"
+    },
+    "./plugins/hzb": {
+      "types": "./dist/plugins/hzb.d.ts",
+      "import": "./dist/plugins/hzb.mjs"
+    },
+    "./plugins/ssao": {
+      "types": "./dist/plugins/ssao.d.ts",
+      "import": "./dist/plugins/ssao.mjs"
+    },
+    "./plugins/lumen-hwrt": {
+      "types": "./dist/plugins/lumen-hwrt.d.ts",
+      "import": "./dist/plugins/lumen-hwrt.mjs"
+    },
+    "./plugins/ssgi": {
+      "types": "./dist/plugins/ssgi.d.ts",
+      "import": "./dist/plugins/ssgi.mjs"
+    },
+    "./plugins/tsr": {
+      "types": "./dist/plugins/tsr.d.ts",
+      "import": "./dist/plugins/tsr.mjs"
+    },
+    "./plugins/taa": {
+      "types": "./dist/plugins/taa.d.ts",
+      "import": "./dist/plugins/taa.mjs"
+    },
+    "./plugins/smaa": {
+      "types": "./dist/plugins/smaa.d.ts",
+      "import": "./dist/plugins/smaa.mjs"
+    },
+    "./plugins/vsm": {
+      "types": "./dist/plugins/vsm.d.ts",
+      "import": "./dist/plugins/vsm.mjs"
+    },
+    "./plugins/cluster-lod": {
+      "types": "./dist/plugins/cluster-lod.d.ts",
+      "import": "./dist/plugins/cluster-lod.mjs"
+    },
+    "./plugins/vis-buffer": {
+      "types": "./dist/plugins/vis-buffer.d.ts",
+      "import": "./dist/plugins/vis-buffer.mjs"
+    },
+    "./plugins/occlusion-cull": {
+      "types": "./dist/plugins/occlusion-cull.d.ts",
+      "import": "./dist/plugins/occlusion-cull.mjs"
+    },
+    "./plugins/ssr": {
+      "types": "./dist/plugins/ssr.d.ts",
+      "import": "./dist/plugins/ssr.mjs"
+    },
+    "./plugins/bloom": {
+      "types": "./dist/plugins/bloom.d.ts",
+      "import": "./dist/plugins/bloom.mjs"
+    },
+    "./plugins/volumetric-fog": {
+      "types": "./dist/plugins/volumetric-fog.d.ts",
+      "import": "./dist/plugins/volumetric-fog.mjs"
+    },
+    "./plugins/clouds": {
+      "types": "./dist/plugins/clouds.d.ts",
+      "import": "./dist/plugins/clouds.mjs"
+    },
+    "./plugins/dof": {
+      "types": "./dist/plugins/dof.d.ts",
+      "import": "./dist/plugins/dof.mjs"
+    },
+    "./plugins/motion-blur": {
+      "types": "./dist/plugins/motion-blur.d.ts",
+      "import": "./dist/plugins/motion-blur.mjs"
+    },
+    "./plugins/outline": {
+      "types": "./dist/plugins/outline.d.ts",
+      "import": "./dist/plugins/outline.mjs"
+    },
+    "./plugins/planar-reflection": {
+      "types": "./dist/plugins/planar-reflection.d.ts",
+      "import": "./dist/plugins/planar-reflection.mjs"
+    },
+    "./plugins/decals": {
+      "types": "./dist/plugins/decals.d.ts",
+      "import": "./dist/plugins/decals.mjs"
+    },
+    "./plugins/capsule-shadow": {
+      "types": "./dist/plugins/capsule-shadow.d.ts",
+      "import": "./dist/plugins/capsule-shadow.mjs"
+    },
+    "./plugins/sss": {
+      "types": "./dist/plugins/sss.d.ts",
+      "import": "./dist/plugins/sss.mjs"
+    },
+    "./plugins/light-shafts": {
+      "types": "./dist/plugins/light-shafts.d.ts",
+      "import": "./dist/plugins/light-shafts.mjs"
+    },
+    "./plugins/oit": {
+      "types": "./dist/plugins/oit.d.ts",
+      "import": "./dist/plugins/oit.mjs"
+    },
+    "./plugins/stereo-xr": {
+      "types": "./dist/plugins/stereo-xr.d.ts",
+      "import": "./dist/plugins/stereo-xr.mjs"
+    },
+    "./plugins/atmosphere-sky": {
+      "types": "./dist/plugins/atmosphere-sky.d.ts",
+      "import": "./dist/plugins/atmosphere-sky.mjs"
+    },
+    "./plugins/auto-exposure": {
+      "types": "./dist/plugins/auto-exposure.d.ts",
+      "import": "./dist/plugins/auto-exposure.mjs"
+    },
+    "./plugins/baked-field": {
+      "types": "./dist/plugins/baked-field.d.ts",
+      "import": "./dist/plugins/baked-field.mjs"
+    },
+    "./plugins/vfx": {
+      "types": "./dist/plugins/vfx.d.ts",
+      "import": "./dist/plugins/vfx.mjs"
+    },
+    "./plugins/debug-draw": {
+      "types": "./dist/plugins/debug-draw.d.ts",
+      "import": "./dist/plugins/debug-draw.mjs"
+    },
+    "./plugins/morph-geometry": {
+      "types": "./dist/plugins/morph-geometry.d.ts",
+      "import": "./dist/plugins/morph-geometry.mjs"
+    },
+    "./plugins/points-lines": {
+      "types": "./dist/plugins/points-lines.d.ts",
+      "import": "./dist/plugins/points-lines.mjs"
+    },
+    "./plugins/scene-velocity": {
+      "types": "./dist/plugins/scene-velocity.d.ts",
+      "import": "./dist/plugins/scene-velocity.mjs"
+    },
+    "./plugins/deferred-pipeline": {
+      "types": "./dist/plugins/deferred-pipeline.d.ts",
+      "import": "./dist/plugins/deferred-pipeline.mjs"
+    },
+    "./plugins/csm-shadow": {
+      "types": "./dist/plugins/csm-shadow.d.ts",
+      "import": "./dist/plugins/csm-shadow.mjs"
+    },
+    "./plugins/ibl-pmrem": {
+      "types": "./dist/plugins/ibl-pmrem.d.ts",
+      "import": "./dist/plugins/ibl-pmrem.mjs"
+    },
+    "./plugins/physical-material-extensions": {
+      "types": "./dist/plugins/physical-material-extensions.d.ts",
+      "import": "./dist/plugins/physical-material-extensions.mjs"
+    },
+    "./plugins/water-slw": {
+      "types": "./dist/plugins/water-slw.d.ts",
+      "import": "./dist/plugins/water-slw.mjs"
+    }
   },
   "files": [
     "dist",
@@ -44,7 +208,8 @@
     "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
-    "@webgpu/types": "^0.1.74"
+    "@webgpu/types": "^0.1.74",
+    "@forgeax/engine-plugin": "workspace:*"
   },
   "devDependencies": {
     "upstream-webgpu": "npm:webgpu@0.6.2"

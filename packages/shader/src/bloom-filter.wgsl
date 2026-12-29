@@ -40,3 +40,33 @@ fn bloomAttachmentColor(color: vec3<f32>, packed: bool) -> vec3<f32> {
   let subnormal = round(value * subnormalScale) / subnormalScale;
   return select(normal, subnormal, value < vec3<f32>(0.00006103515625));
 }
+
+// Packed (offset, weight) pairs computed when the graph is built.
+struct GaussianBloomKernel {
+  count: f32,
+  tint: f32,
+  additive: f32,
+  reserved: f32,
+  taps: array<vec4<f32>, 16>,
+};
+
+// FilterPixelShader.usf: a bilinear black border on clamp-to-edge samplers.
+fn bloomBorder(src: texture_2d<f32>, samp: sampler, uv: vec2<f32>) -> vec3<f32> {
+  let extent = vec2<f32>(textureDimensions(src));
+  let halfTexel = 0.5 / extent;
+  let edge = clamp(uv, halfTexel, vec2<f32>(1.0) - halfTexel);
+  let weight = saturate(vec2<f32>(1.0) - abs(edge - uv) * extent);
+  return textureSampleLevel(src, samp, edge, 0.0).rgb * weight.x * weight.y;
+}
+
+fn bloomWeightedSum(
+  src: texture_2d<f32>, samp: sampler, uv: vec2<f32>, step: vec2<f32>, kernel: GaussianBloomKernel,
+) -> vec3<f32> {
+  var sum = vec3<f32>(0.0);
+  for (var i = 0u; i < u32(kernel.count); i++) {
+    let pair = kernel.taps[i / 2u];
+    let tap = select(pair.xy, pair.zw, (i & 1u) != 0u);
+    sum += bloomBorder(src, samp, uv + step * tap.x) * tap.y;
+  }
+  return sum;
+}

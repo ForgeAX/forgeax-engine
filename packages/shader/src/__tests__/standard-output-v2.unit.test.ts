@@ -3,7 +3,11 @@ import { expect, it } from 'vitest';
 import { compileShader } from '../../../shader-compiler/src/compile';
 import { createFilmicLut, FILMIC_LUT_SIZE } from '../kernel-srp/filmic-lut';
 import { kernelErr, ok, type TextureId } from '../kernel-srp/kernel-primitives';
-import { isBoundedFilmic, selectSrgbGrade } from '../kernel-srp/standard-output-v2-passes';
+import {
+  isBoundedFilmic,
+  isPlainSpatialFinish,
+  selectSrgbGrade,
+} from '../kernel-srp/standard-output-v2-passes';
 import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '../standard-output';
 import {
   buildStandardOutputKernelWgsl,
@@ -38,6 +42,8 @@ it('publishes finite native Grade/Final entries with only their selected resourc
     'fs_grade',
     'fs_grade_srgb',
     'fs_grade_filmic_lut',
+    'fs_grade_filmic_lut_gamma',
+    'fs_grade_filmic_lut_bloom',
     'fs_grade_srgb_filmic',
     'fs_grade_lut',
     'fs_grade_bloom',
@@ -148,7 +154,7 @@ it('compiles self-contained STANDARD_OUTPUT_V2_WGSL through Naga for all output 
   if (entries === undefined) throw Error('Self-contained V2 compilation omitted entryPoints');
 
   const allFragmentEntries = Object.values(STANDARD_OUTPUT_V2_ENTRY_POINTS);
-  expect(allFragmentEntries).toHaveLength(13);
+  expect(allFragmentEntries).toHaveLength(15);
   for (const fragment of allFragmentEntries) {
     const pairResult = await compileShader(STANDARD_OUTPUT_V2_WGSL, {
       renderEntries: { vertex: 'vs_main', fragment, colorFormats: ['rgba8unorm'] },
@@ -254,6 +260,32 @@ it('uploads the Filmic volume only on demand and retires it once', () => {
   expect(lut.get()).toBeUndefined();
 });
 
+it('keeps the bounded sRGB and full-range 10-bit Filmic volumes distinct and retires each once', () => {
+  const uploads: string[] = [];
+  const retired: TextureId[] = [];
+  const lut = createFilmicLut({
+    createTexture(desc, bytes) {
+      uploads.push(desc.label ?? '');
+      if (desc.label?.includes('gamma22')) {
+        expect(bytes).toHaveLength(FILMIC_LUT_SIZE ** 3 * 4);
+        const first = bytes && new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true);
+        expect(first).toBe((3 << 30) >>> 0);
+      }
+      return ok(uploads.length as TextureId);
+    },
+    destroyTexture(handle) {
+      retired.push(handle);
+      return ok(undefined);
+    },
+  });
+  expect(lut.get('gamma22')).toBe(1);
+  expect(lut.get()).toBe(2);
+  expect(lut.get('gamma22')).toBe(1);
+  expect(uploads).toEqual(['standard.filmic-gamma22-lut', 'standard.filmic-srgb-lut']);
+  lut.dispose();
+  expect(retired).toEqual([1, 2]);
+});
+
 it('does not retry a rejected Filmic volume on every frame', () => {
   let attempts = 0;
   const lut = createFilmicLut({
@@ -269,4 +301,26 @@ it('does not retry a rejected Filmic volume on every frame', () => {
   expect(lut.get()).toBeUndefined();
   lut.dispose();
   expect(attempts).toBe(1);
+});
+
+it('rechecks the display operations before reusing the two-binding spatial blit', () => {
+  const f = new Float32Array(STANDARD_OUTPUT_V2_PARAMS_FLOATS);
+  const u = new Uint32Array(f.buffer);
+  for (const policy of [
+    STANDARD_OUTPUT_V2_DITHER_POLICY.atEncoding,
+    STANDARD_OUTPUT_V2_DITHER_POLICY.off,
+  ]) {
+    u[38] = policy;
+    expect(isPlainSpatialFinish(f, u)).toBe(true);
+    for (const index of [23, 32, 34]) {
+      f[index] = 0.5;
+      expect(isPlainSpatialFinish(f, u)).toBe(false);
+      f[index] = 0;
+      expect(isPlainSpatialFinish(f, u)).toBe(true);
+    }
+  }
+  u[38] = STANDARD_OUTPUT_V2_DITHER_POLICY.atFinish;
+  expect(isPlainSpatialFinish(f, u)).toBe(false);
+  u[38] = 42;
+  expect(isPlainSpatialFinish(f, u)).toBe(false);
 });

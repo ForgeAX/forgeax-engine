@@ -1,4 +1,4 @@
-import { WGSL_KERNEL_BLOOM_PREFILTER } from '../kernel/index.js';
+import { WGSL_KERNEL_BLOOM_PREFILTER } from '../kernel/features-wgsl/bloom.js';
 
 export { WGSL_KERNEL_BLOOM_PREFILTER };
 
@@ -7,24 +7,39 @@ export { WGSL_KERNEL_BLOOM_PREFILTER };
 // Uses normalized convex weights on `rg11b10ufloat` targets (`packed = true`) so every
 // intermediate attachment stays within full packed float range without truncation bias.
 
-import { BLOOM_PREFILTER_WGSL, buildBloomDownsampleWgsl } from '../embedded-wgsl.js';
+import { BLOOM_PREFILTER_WGSL, buildBloomDownsampleWgsl } from '../embedded/bloom.js';
+import {
+  BLOOM_LEVEL_COUNT,
+  BLOOM_MIP_SCALES,
+  BLOOM_QUALITY_HIGH,
+  BLOOM_QUALITY_LOW,
+  BLOOM_QUALITY_MEDIUM,
+  type BloomBlurUboBank,
+  type BloomQualityLevel,
+  computeBloomStageWeights,
+  createBloomBlurUboBank,
+  FAST_BLUR_THRESHOLD,
+  gaussianBlurRadius,
+  resolveBloomQualityLevel,
+  updateBloomBlurParams,
+} from './feature-keys.js';
 
-export { BLOOM_PREFILTER_WGSL };
-
-export const BLOOM_MIP_SCALES = [0.5, 0.25, 0.125, 0.0625, 0.03125] as const;
-export const BLOOM_LEVEL_COUNT = BLOOM_MIP_SCALES.length;
-
-export const BLOOM_QUALITY_LOW = 3 as const;
-export const BLOOM_QUALITY_MEDIUM = 4 as const;
-export const BLOOM_QUALITY_HIGH = 5 as const;
-
-export type BloomQualityLevel =
-  | typeof BLOOM_QUALITY_LOW
-  | typeof BLOOM_QUALITY_MEDIUM
-  | typeof BLOOM_QUALITY_HIGH;
+export {
+  BLOOM_LEVEL_COUNT,
+  BLOOM_MIP_SCALES,
+  BLOOM_PREFILTER_WGSL,
+  BLOOM_QUALITY_HIGH,
+  BLOOM_QUALITY_LOW,
+  BLOOM_QUALITY_MEDIUM,
+  type BloomBlurUboBank,
+  type BloomQualityLevel,
+  computeBloomStageWeights,
+  createBloomBlurUboBank,
+  resolveBloomQualityLevel,
+  updateBloomBlurParams,
+};
 
 export const BLOOM_PREFILTER_UBO_FLOATS = 8;
-const BLOOM_STAGE_UBO_FLOATS = 4;
 const BLOOM_FP16_MAX = 65504.0;
 
 export interface BloomLevelDimension {
@@ -52,34 +67,17 @@ export interface BloomPrefilterPackOptions {
   readonly karisAverage?: boolean | undefined;
 }
 
-export interface BloomBlurUboBank {
-  /** Horizontal stage UBOs (`level 0..4`): `[level, 0, 0, packed]`. */
-  readonly horizF32: readonly Float32Array[];
-  readonly horizBytes: readonly Uint8Array[];
-  /** Vertical + coarse-to-fine merge UBOs (`level 0..4`): `[level, weight, coarserWeight, packed]`. */
-  readonly vertF32: readonly Float32Array[];
-  readonly vertBytes: readonly Uint8Array[];
-  /** Legacy interleaved view (`[h0, v0, h1, v1, ...]`) kept for frame payload compatibility. */
-  readonly f32: readonly Float32Array[];
-  readonly bytes: readonly Uint8Array[];
-}
-
-/** Clamp/map authored `Camera.bloomQuality` into the closed `[3, 4, 5]` mip-count contract. */
-export function resolveBloomQualityLevel(quality: number | undefined): BloomQualityLevel {
-  if (quality === undefined || !Number.isFinite(quality)) return BLOOM_QUALITY_HIGH;
-  const rounded = Math.trunc(quality);
-  if (rounded <= BLOOM_QUALITY_LOW) return BLOOM_QUALITY_LOW;
-  if (rounded === BLOOM_QUALITY_MEDIUM) return BLOOM_QUALITY_MEDIUM;
-  return BLOOM_QUALITY_HIGH;
-}
-
 /** Derive the bounded ceil-halving Bloom pyramid dimensions starting from half-res D0. */
 export function deriveBloomLevelDimensions(
   outputWidth: number,
   outputHeight: number,
   quality?: number,
+  gaussianTier?: GaussianTier,
 ): readonly BloomLevelDimension[] {
-  const levelCount = resolveBloomQualityLevel(quality);
+  const levelCount =
+    gaussianTier === undefined
+      ? resolveBloomQualityLevel(quality)
+      : GAUSSIAN_BLOOM_SIZE_PERCENT.length;
   const levels: BloomLevelDimension[] = [];
   let width = Math.max(1, Math.ceil(Math.max(1, outputWidth) / 2));
   let height = Math.max(1, Math.ceil(Math.max(1, outputHeight) / 2));
@@ -171,76 +169,50 @@ export function bloomUpsamplePassName(level: number): string {
  * threshold and `rg11b10ufloat` round-to-nearest-even (`bloomAttachmentColor`).
  * Consumes either shared `post-scene-color-half` (half-res texel step) or full-res HDR.
  */
+// Scene.cpp:457-473 and BaseScalability.ini PostProcessQuality. Fine to coarse.
+// Gaussian quality selects the coarsest five or all six levels of the same pyramid.
+const GAUSSIAN_BLOOM_SIZE_PERCENT = [0.3, 1, 2, 10, 30, 64] as const;
+const GAUSSIAN_BLOOM_TINT = [0.3465, 0.138, 0.1176, 0.066, 0.066, 0.061] as const;
+const GAUSSIAN_FILTER_SCALE = [0.6, 0.7, 0.8, 1] as const;
+const MAX_GAUSSIAN_TAPS = 32;
+type GaussianTier = 0 | 1 | 2 | 3;
 
-export function computeBloomStageWeights(
-  level: number,
-  levelCount: number,
-  radius: number,
-  packed: boolean,
-): { readonly weight: number; readonly coarserWeight: number } {
-  const factor = 1 - 0.2 * level;
-  const scale = 1 - 2 * radius;
-  const first = packed ? level : 0;
-  const count = levelCount - first;
-  const sum = count * (1 - 0.2 * first - 0.1 * (count - 1));
-  const denom = sum * scale + 1.2 * count * radius;
-  const weight = denom > 1e-6 ? (factor * scale + 1.2 * radius) / denom : 1 / Math.max(1, count);
-  const hasCoarser = level + 1 < levelCount;
-  const coarserWeight = hasCoarser ? (packed ? 1 - weight : 1) : 0;
-  return { weight, coarserWeight };
-}
-
-export function createBloomBlurUboBank(): BloomBlurUboBank {
-  const horizF32: Float32Array[] = [];
-  const horizBytes: Uint8Array[] = [];
-  const vertF32: Float32Array[] = [];
-  const vertBytes: Uint8Array[] = [];
-  const f32: Float32Array[] = [];
-  const bytes: Uint8Array[] = [];
-  for (let level = 0; level < BLOOM_LEVEL_COUNT; level++) {
-    const h = new Float32Array(BLOOM_STAGE_UBO_FLOATS);
-    const v = new Float32Array(BLOOM_STAGE_UBO_FLOATS);
-    h[0] = level;
-    v[0] = level;
-    const hBytes = new Uint8Array(h.buffer, h.byteOffset, h.byteLength);
-    const vBytes = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
-    horizF32.push(h);
-    horizBytes.push(hBytes);
-    vertF32.push(v);
-    vertBytes.push(vBytes);
-    f32.push(h, v);
-    bytes.push(hBytes, vBytes);
+/** Build immutable sampling coefficients once when the graph changes dimensions or tier. */
+export function gaussianBloomKernel(width: number, level: number, tier: GaussianTier) {
+  const size = GAUSSIAN_BLOOM_SIZE_PERCENT[level];
+  const tint = GAUSSIAN_BLOOM_TINT[level];
+  if (size === undefined || tint === undefined)
+    throw new RangeError('Invalid Gaussian bloom level');
+  const radius = gaussianBlurRadius(width, size * 4);
+  const sigma = Math.min(radius, MAX_GAUSSIAN_TAPS - 1);
+  const limit = Math.min(
+    Math.ceil(Math.fround(radius * Math.fround(GAUSSIAN_FILTER_SCALE[tier]))),
+    MAX_GAUSSIAN_TAPS - 1,
+  );
+  const sampleCount = limit + 1;
+  const samples = new Float32Array(4 + 2 * MAX_GAUSSIAN_TAPS);
+  samples[0] = sampleCount;
+  // PostProcessWeightedSampleSum.cpp::Compute1DGaussianFilterKernel. Each adjacent
+  // pair is one bilinear sample. The final tap stays on its pixel center.
+  let sum = 0;
+  for (let i = -limit, j = 4; i <= limit; i += 2, j += 2) {
+    const left = Math.exp(-16.7 * (i / sigma) ** 2);
+    const right = i === limit ? 0 : Math.exp(-16.7 * ((i + 1) / sigma) ** 2);
+    const weight = left + right;
+    samples[j] = weight > 0 ? i + right / weight : i;
+    samples[j + 1] = weight;
+    sum += weight;
   }
-  updateBloomBlurParams({ horizF32, horizBytes, vertF32, vertBytes, f32, bytes }, 0.4, false);
-  return { horizF32, horizBytes, vertF32, vertBytes, f32, bytes };
-}
-
-export function updateBloomBlurParams(
-  bank: BloomBlurUboBank,
-  radius: number,
-  packed: boolean,
-  quality?: number,
-): void {
-  const packedFlag = packed ? 1 : 0;
-  const clampedRadius = Math.max(0, Math.min(1, Number.isFinite(radius) ? radius : 0.4));
-  const activeLevelCount = resolveBloomQualityLevel(quality);
-  for (let level = 0; level < BLOOM_LEVEL_COUNT; level++) {
-    const h = bank.horizF32[level] as Float32Array;
-    h[0] = level;
-    h[1] = 0;
-    h[2] = 0;
-    h[3] = packedFlag;
-    const v = bank.vertF32[level] as Float32Array;
-    const effectiveLevel = Math.min(level, activeLevelCount - 1);
-    const { weight, coarserWeight } = computeBloomStageWeights(
-      effectiveLevel,
-      activeLevelCount,
-      clampedRadius,
-      packed,
-    );
-    v[0] = level;
-    v[1] = level < activeLevelCount ? weight : 0;
-    v[2] = level < activeLevelCount ? coarserWeight : 0;
-    v[3] = packedFlag;
-  }
+  for (let j = 5; j < 4 + 2 * sampleCount; j += 2) samples[j] = (samples[j] ?? 0) / sum;
+  const vertical = samples.slice();
+  vertical[2] = Number(level < GAUSSIAN_BLOOM_SIZE_PERCENT.length - 1);
+  return {
+    horizontalWidth: radius >= FAST_BLUR_THRESHOLD[tier] ? Math.ceil(width / 2) : width,
+    tint: tint / GAUSSIAN_BLOOM_SIZE_PERCENT.length,
+    horizontal: new Uint8Array(samples.buffer),
+    vertical: new Uint8Array(vertical.buffer),
+    setIntensity(intensity: number) {
+      vertical[1] = intensity * this.tint;
+    },
+  };
 }

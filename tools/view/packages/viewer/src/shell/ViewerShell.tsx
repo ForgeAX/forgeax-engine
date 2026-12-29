@@ -9,8 +9,9 @@ type PanelPresentation = {
   dismissUnpinnedEdge(slot: string): boolean;
   read(): PresentationSnapshot['panels'];
   returnSharedHomePanels(): Promise<void>;
+  reconcileNow(options?: { forceReset?: boolean }): void;
 };
-type ShellPanelPresentation = Pick<PanelPresentation, 'reveal' | 'read'> & { isVisible(slot: string): boolean };
+type ShellPanelPresentation = Pick<PanelPresentation, 'reveal' | 'dismissUnpinnedEdge' | 'read' | 'reconcileNow'> & { isVisible(slot: string): boolean };
 type ReadPanelPlacement = (api: DockviewApi | null, panelId: string) => PanelPlacement;
 import {
   DockviewReact,
@@ -24,15 +25,15 @@ import {
   type IDockviewPanelProps,
 } from 'dockview';
 import { flushSync } from 'react-dom';
-import { Box, Pin, X } from 'lucide-react';
+import { Box, LayoutPanelLeft, Monitor, Moon, Pin, RotateCcw, Sun, X } from 'lucide-react';
 import {
   IconButton,
   MenuDropdown,
   PageTabStrip,
   Text,
+  type MenuItem,
   type PageTabItem,
 } from '@forgeax/view-components';
-import { Monitor, Moon, Sun } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { DragEvent as ReactDragEvent } from 'react';
 import 'dockview/dist/styles/dockview.css';
@@ -93,6 +94,12 @@ import {
 } from './WorkspaceProjectRecovery';
 import { WorkspaceCommandErrorHost } from './WorkspaceCommandErrorHost';
 import { WorkspacePreparationStatus } from './WorkspacePreparationStatus';
+import { SceneEmptyViewportOverlay } from './SceneEmptyViewportOverlay';
+import {
+  clampPageReorderIndex,
+  computePinnedTabOffsets,
+  sortPinnedPagesFirst,
+} from './pinned-page-tabs';
 
 const EMPTY_CLAIMS: readonly SlotClaim[] = [];
 const EMPTY_PAGE_TYPES: readonly PageType[] = [];
@@ -160,7 +167,7 @@ function useViewPages(pageTypes: readonly PageType[], titleFor: (type: PageType)
           next.splice(index < 0 ? next.length : index, 0, page);
         }
       }
-      return next;
+      return sortPinnedPagesFirst(next);
     });
   }, [pageTypes, titleFor, typesById]);
 
@@ -243,11 +250,12 @@ function useViewPages(pageTypes: readonly PageType[], titleFor: (type: PageType)
   const reorderPages = useCallback((pageId: string, toIndex: number) => {
     setPages((current) => {
       const fromIndex = current.findIndex((page) => page.id === pageId);
-      if (fromIndex < 0 || fromIndex === toIndex) return current;
+      const safeToIndex = clampPageReorderIndex(current, pageId, toIndex);
+      if (fromIndex < 0 || safeToIndex < 0 || fromIndex === safeToIndex) return current;
       const next = [...current];
       const [moved] = next.splice(fromIndex, 1);
-      next.splice(toIndex, 0, moved);
-      return next;
+      next.splice(safeToIndex, 0, moved);
+      return sortPinnedPagesFirst(next);
     });
   }, []);
 
@@ -269,10 +277,10 @@ function useViewPages(pageTypes: readonly PageType[], titleFor: (type: PageType)
     if (plan.action !== 'open' || !pageType) return;
     userSelectedPage.current = true;
     const id = plan.pageId ?? pageIdFor(pageType);
-    setPages((current) => [
+    setPages((current) => sortPinnedPagesFirst([
       ...current,
       { id, title: titleFor(pageType), typeId, closable: pageType.closable, pageType },
-    ]);
+    ]));
     setActivePageId(id);
   }, [pages, titleFor, typesById]);
 
@@ -296,6 +304,7 @@ function useViewPages(pageTypes: readonly PageType[], titleFor: (type: PageType)
 type DockPanelParams = {
   id: string;
   attach: (id: string, anchor?: HTMLElement) => void;
+  onClosePanel?: (id: string) => void;
   titleKey?: string;
   closable?: boolean;
 };
@@ -324,6 +333,14 @@ function ForgeaxDockTab({
     () => pinScope?.pinnedIn(api.group.id) === api.id,
     () => pinScope?.pinnedIn(api.group.id) === api.id,
   );
+  const closeThisPanel = () => {
+    if (closeActionOverride) {
+      closeActionOverride();
+      return;
+    }
+    panelParams?.onClosePanel?.(api.id);
+    api.close();
+  };
   return (
     <div
       className="dv-default-tab fx-dock-tab"
@@ -332,7 +349,7 @@ function ForgeaxDockTab({
       onPointerUp={(event) => {
         if (event.button === 1 && !suppressClose) {
           event.preventDefault();
-          api.close();
+          closeThisPanel();
           return;
         }
         onPointerUp?.(event);
@@ -362,8 +379,7 @@ function ForgeaxDockTab({
           onPointerDown={(event) => event.stopPropagation()}
           onClick={(event) => {
             event.stopPropagation();
-            if (closeActionOverride) closeActionOverride();
-            else api.close();
+            closeThisPanel();
           }}
         >
           <X size={13} />
@@ -449,6 +465,9 @@ function DockPageWorkbench({
   returnSharedHomePanels,
   readPanelPlacement,
   preservePanelIds,
+  closedPanelIds,
+  closedPanelIdsRef,
+  onClosePanel,
   resolveDropDock,
   onCrossDockDrop,
 }: {
@@ -466,6 +485,9 @@ function DockPageWorkbench({
   returnSharedHomePanels: (api: DockviewApi) => Promise<void>;
   readPanelPlacement: ReadPanelPlacement;
   preservePanelIds: Pick<ReadonlySet<string>, 'has'>;
+  closedPanelIds: ReadonlySet<string>;
+  closedPanelIdsRef: { readonly current: ReadonlySet<string> };
+  onClosePanel: (id: string) => void;
   resolveDropDock: NonNullable<UeDragOptions['resolveDropDock']>;
   onCrossDockDrop: NonNullable<UeDragOptions['onCrossDockDrop']>;
 }) {
@@ -482,10 +504,43 @@ function DockPageWorkbench({
   const pinScopeRef = useRef<EdgePinScope | null>(null);
   pinScopeRef.current = edgePinScope;
   const [layoutReady, setLayoutReady] = useState(false);
+  const claimsRef = useRef(claims);
+  claimsRef.current = claims;
+  const runReconcile = useCallback((options: { forceReset?: boolean } = {}) => {
+    const api = apiRef.current;
+    if (!api) return;
+    const availableWidth =
+      dockHostRef.current?.clientWidth || workbenchRef.current?.clientWidth || 0;
+    const availableHeight =
+      dockHostRef.current?.clientHeight || workbenchRef.current?.clientHeight || 0;
+    if (availableWidth > 0 && availableHeight > 0) api.layout(availableWidth, availableHeight);
+    if (options.forceReset) edgeDrawerRef.current?.forceClose();
+    reconcileDockPanels(api, claimsRef.current, {
+      titleFor: titleForClaim,
+      preservePanelIds,
+      closedPanelIds: closedPanelIdsRef.current,
+      forceReset: options.forceReset,
+      onClosePanel,
+      attach: (id: string, anchor?: HTMLElement) => {
+        if (getClaimsSnapshot(slotRegistry).some((claim) => claim.id === id)) slotRegistry.resolve(id, anchor);
+      },
+      availableWidth,
+      availableHeight,
+    });
+    for (const claim of claimsRef.current) {
+      if (claim.dockTitleHidden !== true) continue;
+      const panel = api.getPanel(claim.id);
+      applyDefaultDockTitleHidden(panel?.group?.element, true);
+    }
+  }, [closedPanelIdsRef, onClosePanel, preservePanelIds, slotRegistry, titleForClaim]);
   useLayoutEffect(() => registerPanelPresentation?.(pageId, {
     pageType: pageTypeId,
     reveal(slot) {
-      const panel = apiRef.current?.getPanel(slot);
+      let panel = apiRef.current?.getPanel(slot);
+      if (!panel && claimsRef.current.some(claim => claim.id === slot) && !closedPanelIdsRef.current.has(slot)) {
+        runReconcile();
+        panel = apiRef.current?.getPanel(slot);
+      }
       if (!panel) return false;
       panel.api.setActive();
       if (panel.api.location.type === 'edge') edgeDrawerRef.current?.revealPanel(slot);
@@ -511,7 +566,8 @@ function DockPageWorkbench({
       const api = apiRef.current;
       return api ? returnSharedHomePanels(api) : Promise.resolve();
     },
-  }), [active, claims, pageId, pageTypeId, readPanelPlacement, registerPanelPresentation, returnSharedHomePanels, titleForClaim]);
+    reconcileNow: runReconcile,
+  }), [active, claims, closedPanelIdsRef, pageId, pageTypeId, readPanelPlacement, registerPanelPresentation, returnSharedHomePanels, runReconcile, titleForClaim]);
   const [dockReadyRevision, setDockReadyRevision] = useState(0);
   const [presentationReady, setPresentationReady] = useState(0);
   const [panelTopologyRevision, setPanelTopologyRevision] = useState(0);
@@ -618,7 +674,10 @@ function DockPageWorkbench({
       ...(targetClosable
         ? [{
             label: t('view.dock.close'),
-            action: () => params.panel.api.close(),
+            action: () => {
+              onClosePanel(params.panel.id);
+              params.panel.api.close();
+            },
           }]
         : []),
       ...(hasClosableOthers
@@ -628,6 +687,7 @@ function DockPageWorkbench({
               for (const panel of [...params.group.panels]) {
                 if (panel.id === params.panel.id) continue;
                 if (panelClosableById.get(panel.id) === false) continue;
+                onClosePanel(panel.id);
                 panel.api.close();
               }
             },
@@ -652,7 +712,7 @@ function DockPageWorkbench({
     }];
     if (panelItems.length === 0) return titleBarItems;
     return [...titleBarItems, 'separator' as const, ...panelItems];
-  }, [panelClosableById, t]);
+  }, [onClosePanel, panelClosableById, t]);
   useEffect(() => {
     if (!layoutReady) return;
     const api = apiRef.current;
@@ -669,6 +729,8 @@ function DockPageWorkbench({
     reconcileDockPanels(api, claims, {
       titleFor: titleForClaim,
       preservePanelIds,
+      closedPanelIds,
+      onClosePanel,
       attach: (id: string, anchor?: HTMLElement) => {
         if (getClaimsSnapshot(slotRegistry).some((claim) => claim.id === id)) slotRegistry.resolve(id, anchor);
       },
@@ -700,7 +762,7 @@ function DockPageWorkbench({
       panelLayoutSignatureRef.current = nextPanelLayoutSignature;
       setPanelTopologyRevision((revision) => revision + 1);
     }
-  }, [active, claims, dockExtent.height, dockExtent.width, dockReadyRevision, layoutReady, onCrossDockDrop, resolveDropDock, sidebar.applyNow, slotRegistry, titleForClaim]);
+  }, [active, claims, closedPanelIds, dockExtent.height, dockExtent.width, dockReadyRevision, layoutReady, onClosePanel, onCrossDockDrop, preservePanelIds, resolveDropDock, sidebar.applyNow, slotRegistry, titleForClaim]);
   useLayoutEffect(() => {
     if (!layoutReady || !active) return;
     const api = apiRef.current;
@@ -774,6 +836,9 @@ function ShellBottomDock({
   registerPresentation,
   readPanelPlacement,
   preservePanelIds,
+  closedPanelIds,
+  closedPanelIdsRef,
+  onClosePanel,
   canDropIntoEmptyEdge,
   onDragOver,
   onDrop,
@@ -789,6 +854,9 @@ function ShellBottomDock({
   registerPresentation: (presentation: ShellPanelPresentation) => () => void;
   readPanelPlacement: ReadPanelPlacement;
   preservePanelIds: Pick<ReadonlySet<string>, 'has'>;
+  closedPanelIds: ReadonlySet<string>;
+  closedPanelIdsRef: { readonly current: ReadonlySet<string> };
+  onClosePanel: (id: string) => void;
   canDropIntoEmptyEdge: () => boolean;
   onDragOver: (event: ReactDragEvent<HTMLElement>) => void;
   onDrop: (event: ReactDragEvent<HTMLElement>) => void;
@@ -801,6 +869,11 @@ function ShellBottomDock({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const edgeDrawerRef = useRef<EdgeDrawerController | null>(null);
   const ueDragDisposeRef = useRef<(() => void) | null>(null);
+  const [edgePinScope, setEdgePinScope] = useState<EdgePinScope | null>(null);
+  const pinScopeRef = useRef<EdgePinScope | null>(null);
+  pinScopeRef.current = edgePinScope;
+  const claimsRef = useRef(claims);
+  claimsRef.current = claims;
   const [ready, setReady] = useState(false);
   const [readyRevision, setReadyRevision] = useState(0);
   const [extent, setExtent] = useState({ width: 0, height: 0 });
@@ -811,6 +884,9 @@ function ShellBottomDock({
     edgeDrawerRef.current?.dispose();
     ueDragDisposeRef.current?.();
     ueDragDisposeRef.current = null;
+    const pinScope = edgePinScopeFor(event.api);
+    pinScopeRef.current = pinScope;
+    setEdgePinScope(pinScope);
     edgeDrawerRef.current = hostRef.current && rowRef.current
       ? installEdgeDrawer(event.api, hostRef.current, {
           edges: ['bottom'],
@@ -834,7 +910,31 @@ function ShellBottomDock({
     ueDragDisposeRef.current = null;
     edgeDrawerRef.current?.dispose();
     edgeDrawerRef.current = null;
+    setEdgePinScope(null);
   }, []);
+
+  const runReconcile = useCallback((options: { forceReset?: boolean } = {}) => {
+    const api = apiRef.current;
+    if (!api) return;
+    const width = hostRef.current?.clientWidth || extent.width || 0;
+    const height = hostRef.current?.clientHeight || extent.height || 0;
+    if (width > 0 && height > 0) api.layout(width, height);
+    if (options.forceReset) edgeDrawerRef.current?.forceClose();
+    reconcileDockPanels(api, claimsRef.current, {
+      titleFor: titleForClaim,
+      preservePanelIds,
+      closedPanelIds: closedPanelIdsRef.current,
+      forceReset: options.forceReset,
+      onClosePanel,
+      shellBottom: true,
+      attach: (id, anchor) => {
+        if (getClaimsSnapshot(slotRegistry).some(claim => claim.id === id)) slotRegistry.resolve(id, anchor);
+      },
+      availableWidth: width,
+      availableHeight: height,
+    });
+    edgeDrawerRef.current?.refreshBottomSpan();
+  }, [closedPanelIdsRef, extent.height, extent.width, onClosePanel, preservePanelIds, slotRegistry, titleForClaim]);
 
   useEffect(() => {
     const api = apiRef.current;
@@ -850,7 +950,20 @@ function ShellBottomDock({
         : panel?.api.isVisible === true;
     };
     return registerPresentation({
-      reveal: slot => edgeDrawerRef.current?.revealPanel(slot) ?? false,
+      reveal: slot => {
+        if (!apiRef.current?.getPanel(slot) && claimsRef.current.some(claim => claim.id === slot) && !closedPanelIdsRef.current.has(slot)) {
+          runReconcile();
+        }
+        return edgeDrawerRef.current?.revealPanel(slot) ?? false;
+      },
+      dismissUnpinnedEdge: slot => {
+        const panel = apiRef.current?.getPanel(slot);
+        const drawer = edgeDrawerRef.current;
+        if (!panel || panel.api.location.type !== 'edge' || drawer?.getOpenPanelId() !== slot) return false;
+        if (pinScopeRef.current?.pinnedIn(panel.group.id) === slot) return false;
+        drawer.forceClose();
+        return true;
+      },
       isVisible,
       read: () => claims.map(claim => {
         const panel = apiRef.current?.getPanel(claim.id);
@@ -863,8 +976,9 @@ function ShellBottomDock({
           placement: readPanelPlacement(apiRef.current, claim.id),
         };
       }),
+      reconcileNow: runReconcile,
     });
-  }, [claims, readPanelPlacement, registerPresentation, titleForClaim]);
+  }, [claims, closedPanelIdsRef, readPanelPlacement, registerPresentation, runReconcile, titleForClaim]);
 
   useLayoutEffect(() => {
     if (!ready || !hostRef.current || typeof ResizeObserver === 'undefined') return undefined;
@@ -888,6 +1002,8 @@ function ShellBottomDock({
     reconcileDockPanels(api, claims, {
       titleFor: titleForClaim,
       preservePanelIds,
+      closedPanelIds,
+      onClosePanel,
       shellBottom: true,
       attach: (id, anchor) => {
         if (getClaimsSnapshot(slotRegistry).some(claim => claim.id === id)) slotRegistry.resolve(id, anchor);
@@ -896,7 +1012,7 @@ function ShellBottomDock({
       availableHeight: height,
     });
     edgeDrawerRef.current?.refreshBottomSpan();
-  }, [claims, extent.height, extent.width, ready, readyRevision, slotRegistry, titleForClaim]);
+  }, [claims, closedPanelIds, extent.height, extent.width, onClosePanel, preservePanelIds, ready, readyRevision, slotRegistry, titleForClaim]);
 
   useEffect(() => {
     const documentObject = globalThis.document;
@@ -918,24 +1034,32 @@ function ShellBottomDock({
 
   const getTabContextMenuItems = useCallback((params: GetTabContextMenuItemsParams) => {
     const claim = allClaims.find(row => row.id === params.panel.id);
-    return claim?.closable === false ? [] : [{ label: t('view.dock.close'), action: () => params.panel.api.close() }];
-  }, [allClaims, t]);
+    return claim?.closable === false ? [] : [{
+      label: t('view.dock.close'),
+      action: () => {
+        onClosePanel(params.panel.id);
+        params.panel.api.close();
+      },
+    }];
+  }, [allClaims, onClosePanel, t]);
 
   return (
     <div ref={rowRef} className="fx-view-shell-bottom" data-drop-active={dropTargetActive}>
       <div ref={hostRef} className="fx-view-dockview-host fx-view-shell-bottom__host">
-        <DockviewReact
-          className="fx-view-dockview"
-          theme={{ ...themeAbyss, name: 'forgeax-view-abyss', gap: 6, edgeGroupCollapsedSize: 32 }}
-          components={{ slot: DockSlot }}
-          defaultTabComponent={ForgeaxDockTab}
-          onReady={onReady}
-          onWillDrop={event => edgeDrawerRef.current?.onWillDrop(event) ?? true}
-          getTabContextMenuItems={getTabContextMenuItems}
-          disableTabsOverflowList
-          disableFloatingGroups={false}
-          hideBorders
-        />
+        <EdgePinScopeContext.Provider value={edgePinScope}>
+          <DockviewReact
+            className="fx-view-dockview"
+            theme={{ ...themeAbyss, name: 'forgeax-view-abyss', gap: 6, edgeGroupCollapsedSize: 32 }}
+            components={{ slot: DockSlot }}
+            defaultTabComponent={ForgeaxDockTab}
+            onReady={onReady}
+            onWillDrop={event => edgeDrawerRef.current?.onWillDrop(event) ?? true}
+            getTabContextMenuItems={getTabContextMenuItems}
+            disableTabsOverflowList
+            disableFloatingGroups={false}
+            hideBorders
+          />
+        </EdgePinScopeContext.Provider>
       </div>
       {engineVersion && (
         <footer className="fx-view-version" aria-label={`Engine ${engineVersion}`} title={`Engine ${engineVersion}`}>
@@ -1004,8 +1128,41 @@ export function ViewerShell({
   const dockviewInstances = useRef(new Map<string, DockviewInstance>());
   const pendingPanelTransferCompletions = useRef(new Map<string, Promise<void>>());
   const [dockviewRevision, setDockviewRevision] = useState(0);
+  const [closedPanelIds, setClosedPanelIds] = useState<ReadonlySet<string>>(() => new Set());
+  const closedPanelIdsRef = useRef<ReadonlySet<string>>(closedPanelIds);
+  closedPanelIdsRef.current = closedPanelIds;
   const claimsRef = useRef(claims);
   claimsRef.current = claims;
+  useEffect(() => {
+    const liveIds = new Set(claims.map(claim => claim.id));
+    setClosedPanelIds((current) => {
+      let changed = false;
+      for (const id of current) {
+        if (!liveIds.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return current;
+      const next = new Set([...current].filter(id => liveIds.has(id)));
+      closedPanelIdsRef.current = next;
+      return next;
+    });
+  }, [claims]);
+  const markPanelClosed = useCallback((panelId: string) => {
+    if (closedPanelIdsRef.current.has(panelId)) return;
+    const next = new Set(closedPanelIdsRef.current);
+    next.add(panelId);
+    closedPanelIdsRef.current = next;
+    setClosedPanelIds(next);
+  }, []);
+  const markPanelOpen = useCallback((panelId: string) => {
+    if (!closedPanelIdsRef.current.has(panelId)) return;
+    const next = new Set(closedPanelIdsRef.current);
+    next.delete(panelId);
+    closedPanelIdsRef.current = next;
+    setClosedPanelIds(next);
+  }, []);
   const startPanelTransfer = useCallback((options: Parameters<typeof transferDockPanel>[0]) =>
     trackPanelTransfer(
       pendingPanelTransferCompletions.current,
@@ -1020,7 +1177,7 @@ export function ViewerShell({
       if (pageType.typeId === 'scene' || !resource || !('asset' in resource)) return title;
       const kindKey = `view.pages.${resource.asset.kind}`;
       const kindLabel = t(kindKey);
-      return `[${kindLabel === kindKey ? resource.asset.kind : kindLabel}]${title}`;
+      return `[${kindLabel === kindKey ? resource.asset.kind : kindLabel}] ${title}`;
     },
     [pageTitleRevision, t],
   );
@@ -1052,6 +1209,9 @@ export function ViewerShell({
     if (signal?.aborted) return false;
     const claim = claimsRef.current.find(item => item.id === slot);
     if (!claim) return false;
+    if (closedPanelIdsRef.current.has(slot)) {
+      markPanelOpen(slot);
+    }
     const mounted = [...dockviewInstances.current.values()].find(instance => instance.api.getPanel(slot));
     if (mounted?.owner.kind === 'shell-bottom') {
       return shellPanelPresentation.current?.reveal(slot) ?? false;
@@ -1060,10 +1220,11 @@ export function ViewerShell({
     const targetPageType = mounted?.owner.kind === 'page' ? mounted.owner.pageType
       : claim.home.kind === 'page' ? claim.home.pageType : undefined;
     if (!targetPageType) {
+      shellPanelPresentation.current?.reconcileNow();
       for (let attempt = 0; attempt < 80; attempt++) {
         if (signal?.aborted) return false;
         if (shellPanelPresentation.current?.reveal(slot)) return true;
-        await new Promise(resolve => setTimeout(resolve, 100));
+        await new Promise(resolve => setTimeout(resolve, 50));
       }
       return false;
     }
@@ -1078,15 +1239,15 @@ export function ViewerShell({
       const presentation = existing ? panelPresentations.current.get(existing.id)
         : [...panelPresentations.current.values()].find(owner => owner.pageType === targetPageType);
       if (presentation?.reveal(slot)) return true;
-      await new Promise(resolve => setTimeout(resolve, 100));
+      await new Promise(resolve => setTimeout(resolve, 50));
     }
     return false;
-  }), [activePageId, onSelectPageType, pages, panelHost, selectLocalPage]);
+  }), [activePageId, markPanelOpen, onSelectPageType, pages, panelHost, selectLocalPage]);
   useEffect(() => panelHost?.setEdgeDismisser(slot => {
     for (const presentation of panelPresentations.current.values()) {
       if (presentation.dismissUnpinnedEdge(slot)) return true;
     }
-    return false;
+    return shellPanelPresentation.current?.dismissUnpinnedEdge(slot) ?? false;
   }), [panelHost]);
   const pageTypesRef = useRef(pageTypes);
   pageTypesRef.current = pageTypes;
@@ -1443,18 +1604,178 @@ export function ViewerShell({
     [t],
   );
 
+  const togglePanelVisibility = useCallback((claim: SlotClaim) => {
+    const mounted = [...dockviewInstances.current.values()].find(instance => instance.api.getPanel(claim.id));
+    if (mounted) {
+      if (claim.closable === false) return;
+      markPanelClosed(claim.id);
+      mounted.api.getPanel(claim.id)?.api.close();
+      setDockviewRevision(revision => revision + 1);
+      return;
+    }
+    markPanelOpen(claim.id);
+    if (claim.home.kind === 'shell-bottom') {
+      shellPanelPresentation.current?.reconcileNow();
+      shellPanelPresentation.current?.reveal(claim.id);
+    } else if (activePage) {
+      const presentation = panelPresentations.current.get(activePage.id);
+      presentation?.reconcileNow();
+      presentation?.reveal(claim.id);
+    }
+    setDockviewRevision(revision => revision + 1);
+  }, [activePage, markPanelClosed, markPanelOpen]);
+
+  const resetActivePageLayout = useCallback(() => {
+    if (!activePage || activePage.pageType.layout !== 'dock') return;
+    const idsToRestore = new Set(
+      claimsRef.current
+        .filter(claim => claim.home.kind === 'shell-bottom' || (claim.home.kind === 'page' && claim.home.pageType === activePage.typeId))
+        .map(claim => claim.id),
+    );
+    const nextClosed = new Set([...closedPanelIdsRef.current].filter(id => !idsToRestore.has(id)));
+    closedPanelIdsRef.current = nextClosed;
+    setClosedPanelIds(nextClosed);
+    const pageInstance = [...dockviewInstances.current.values()].find(
+      instance => instance.owner.kind === 'page' && instance.owner.pageId === activePage.id,
+    );
+    const runReset = async () => {
+      if (pageInstance) await returnSharedHomePanels(pageInstance.api).catch(() => {});
+      panelPresentations.current.get(activePage.id)?.reconcileNow({ forceReset: true });
+      shellPanelPresentation.current?.reconcileNow({ forceReset: true });
+      setDockviewRevision(revision => revision + 1);
+    };
+    void runReset();
+  }, [activePage, returnSharedHomePanels]);
+
+  const activeLayoutMenuItems = useMemo<MenuItem[]>(() => {
+    if (!activePage || activePage.pageType.layout !== 'dock') return [];
+    const pageOwned = claims.filter(
+      claim => claim.home.kind === 'page' && claim.home.pageType === activePage.typeId,
+    );
+    const sharedOwned = claims.filter(claim => claim.home.kind === 'shell-bottom');
+    const allForMenu = [...pageOwned, ...sharedOwned];
+    if (allForMenu.length === 0) return [];
+    const items: MenuItem[] = [{ type: 'title', label: t('view.layoutMenu.panels') }];
+    for (const claim of allForMenu) {
+      const mounted = !closedPanelIds.has(claim.id)
+        && [...dockviewInstances.current.values()].some(instance => instance.api.getPanel(claim.id) !== undefined);
+      items.push({
+        id: `panel:${claim.id}`,
+        label: titleForClaim(claim),
+        selection: 'checkbox',
+        checked: mounted,
+        closeOnSelect: false,
+        disabled: claim.closable === false && mounted,
+        buttonProps: { 'data-testid': `layout-panel-toggle-${claim.id}` },
+        onSelect: () => togglePanelVisibility(claim),
+      });
+    }
+    items.push({ type: 'separator' });
+    items.push({
+      id: 'reset-layout',
+      label: t('view.layoutMenu.resetLayout'),
+      icon: <RotateCcw className="fx-icon" aria-hidden />,
+      buttonProps: { 'data-testid': 'layout-reset-default' },
+      onSelect: resetActivePageLayout,
+    });
+    return items;
+  }, [activePage, claims, closedPanelIds, dockviewRevision, resetActivePageLayout, t, titleForClaim, togglePanelVisibility]);
+
+  const revealContentBrowser = useCallback(() => {
+    const claim = claimsRef.current.find(item => item.home.kind === 'shell-bottom')
+      ?? claimsRef.current.find(item => item.id === 'content-browser');
+    if (!claim) return;
+    markPanelOpen(claim.id);
+    shellPanelPresentation.current?.reconcileNow();
+    if (!shellPanelPresentation.current?.reveal(claim.id)) {
+      void panelHost?.reveal?.(claim.id);
+    }
+    setDockviewRevision(revision => revision + 1);
+  }, [markPanelOpen, panelHost]);
+
+  const appRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const app = appRef.current;
+    if (!app) return undefined;
+    const list = app.querySelector<HTMLElement>('.fx-page-tab-strip__list');
+    if (!list) return undefined;
+    const syncPinnedTabs = () => {
+      const pinned = [...list.querySelectorAll<HTMLElement>('.fx-page-tab.is-pinned')];
+      const style = typeof getComputedStyle === 'function' ? getComputedStyle(list) : undefined;
+      const gap = Number.parseFloat(style?.columnGap || style?.gap || '2') || 0;
+      const { offsets, totalWidth } = computePinnedTabOffsets(
+        pinned.map((node) => Math.ceil(node.getBoundingClientRect().width || node.offsetWidth || 0)),
+        gap,
+      );
+      pinned.forEach((node, index) => {
+        node.style.setProperty('--fx-pinned-tab-left', `${offsets[index] ?? 0}px`);
+        if (index === pinned.length - 1) node.dataset.fxPinnedLast = 'true';
+        else delete node.dataset.fxPinnedLast;
+      });
+      if (totalWidth > 0) {
+        list.style.setProperty('scroll-padding-left', `${totalWidth + 4}px`);
+      } else {
+        list.style.removeProperty('scroll-padding-left');
+      }
+      if (activePageId && totalWidth > 0) {
+        const activeTab = [...list.querySelectorAll<HTMLElement>('.fx-page-tab')].find(
+          (node) => node.dataset.pageId === activePageId,
+        );
+        if (activeTab && !activeTab.classList.contains('is-pinned')) {
+          const tabLeft = activeTab.offsetLeft;
+          if (tabLeft < list.scrollLeft + totalWidth) {
+            list.scrollLeft = Math.max(0, tabLeft - totalWidth - 4);
+          }
+        }
+      }
+    };
+    syncPinnedTabs();
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(syncPinnedTabs) : undefined;
+    if (ro) {
+      ro.observe(list);
+      for (const node of list.querySelectorAll<HTMLElement>('.fx-page-tab.is-pinned')) {
+        ro.observe(node);
+      }
+    }
+    return () => ro?.disconnect();
+  }, [activePageId, i18n.language, pages]);
+
   return (
-    <div className="fx-view-app" data-forgeax-view="shell">
-      {!projectSession.restoring && <WorkspaceCommandErrorHost />}
-      <WorkspacePreparationStatus client={workspaceClient} connection={hostConnection} />
+    <div ref={appRef} className="fx-view-app" data-forgeax-view="shell">
+      {!projectSession.restoring && <WorkspaceCommandErrorHost hostConnection={hostConnection} workspaceClient={workspaceClient} activePageType={activePage?.typeId} />}
+      <WorkspacePreparationStatus client={workspaceClient} connection={hostConnection} activePageType={activePage?.typeId} />
+      {!projectSession.restoring && (
+        <SceneEmptyViewportOverlay
+          activePageType={activePage?.typeId}
+          client={workspaceClient}
+          connection={hostConnection}
+          onOpenContentBrowser={revealContentBrowser}
+        />
+      )}
 
       <PageTabStrip
         leading={(<div className="fx-view-brand">
-          <Text as="strong" variant="caption" tone="primary">ForgeaX View</Text>
+          <Text as="strong" variant="caption" tone="primary">ForgeAX View</Text>
         </div>)}
         trailing={(<div className="fx-view-header__prefs">
           <WorkspaceProjectChooser client={workspaceClient} connection={hostConnection} launcher={launcher} requiresProject={requiresProject} />
           <HeaderConnectionStatus connection={hostConnection} workspaceClient={workspaceClient} />
+          {activeLayoutMenuItems.length > 0 && (
+            <MenuDropdown
+              label={t('view.layoutMenu.label')}
+              align="end"
+              items={activeLayoutMenuItems}
+              trigger={(
+                <IconButton
+                  variant="quiet"
+                  size="compact"
+                  label={t('view.layoutMenu.label')}
+                  data-testid="shell-layout-menu"
+                  icon={<LayoutPanelLeft className="fx-icon" />}
+                />
+              )}
+            />
+          )}
           <MenuDropdown
             label={t('view.theme')}
             align="end"
@@ -1527,6 +1848,9 @@ export function ViewerShell({
             returnSharedHomePanels={returnSharedHomePanels}
             readPanelPlacement={readPanelPlacement}
             preservePanelIds={pendingPanelTransferCompletions.current}
+            closedPanelIds={closedPanelIds}
+            closedPanelIdsRef={closedPanelIdsRef}
+            onClosePanel={markPanelClosed}
             resolveDropDock={resolveDropDock}
             onCrossDockDrop={onCrossDockDrop}
             claims={pageClaimsFor(page.id, page.typeId)}
@@ -1562,6 +1886,9 @@ export function ViewerShell({
         registerPresentation={registerShellPanelPresentation}
         readPanelPlacement={readPanelPlacement}
         preservePanelIds={pendingPanelTransferCompletions.current}
+        closedPanelIds={closedPanelIds}
+        closedPanelIdsRef={closedPanelIdsRef}
+        onClosePanel={markPanelClosed}
         canDropIntoEmptyEdge={canDropIntoEmptyShellEdge}
         onDragOver={onShellBottomDragOver}
         onDrop={onShellBottomDrop}

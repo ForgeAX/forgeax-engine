@@ -13,6 +13,7 @@ import {
   type Renderer,
   type RenderWorldLease,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { afterAll, describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
@@ -250,6 +251,7 @@ async function createSceneHost(): Promise<SceneHost> {
   let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
   try {
     host = await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       outputFormat: 'rgba8unorm',
       bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL },
     });

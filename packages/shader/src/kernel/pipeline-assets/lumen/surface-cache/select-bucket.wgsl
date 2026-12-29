@@ -9,7 +9,8 @@ __FX_TPL_0__
 
 @compute @workgroup_size(1, 1, 1)
 fn cs_main() {
-  let budget = max(u_sc_dir.params0.y, 1u);
+  // Select against the same physical tile limit as the page allocator.
+  let budget = min(u_sc_dir.params0.y, u_sc_dir.params0.z);
   var accum = 0u;
   var max_bucket = 15u;
   var bucket_rem = budget;

@@ -163,6 +163,7 @@ describe('stock Water material family (9-slot SLW contract)', () => {
     const underwater = buildUnderwaterPostProcessMaterialAsset();
     expect(underwater.domain).toBe('post-process');
     expect(underwater.passes?.[0]?.program.module).toBe('forgeax_material::water_underwater');
+    expect(underwater.passes?.[0]?.program.postProcess?.placement).toBe('after-tonemap');
     const paramNames = (underwater.parameters ?? []).map((entry) => entry.name);
     expect(paramNames).toEqual(
       expect.arrayContaining(['absorptionPerM', 'fogPerM', 'fogScatterColor', 'scatteringAniso']),

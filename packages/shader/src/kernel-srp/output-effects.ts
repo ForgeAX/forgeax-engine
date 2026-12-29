@@ -435,15 +435,18 @@ function writeV2BloomAndReserved(
   outF32[22] = 0;
   outF32[23] = policy.premultipliedAlpha === true ? 1.0 : 0.0;
 
-  // [96..127] reserved neutral slots (built-in vignette retired in v5)
-  outF32[24] = 0;
-  outF32[25] = 0.5;
-  outF32[26] = 0.5;
-  outF32[27] = 0;
-  outF32[28] = 0;
-  outF32[29] = 0;
-  outF32[30] = 0;
-  outF32[31] = 0;
+  // [96..127] Lens attenuation. A zero intensity keeps the plain sRGB route eligible.
+  const lens = camera.postProcessing === false ? undefined : camera.lensEffects;
+  outF32[24] = lens?.vignetteIntensity ?? 0;
+  outF32[25] = lens?.vignetteRadius ?? 0.5;
+  outF32[26] = lens?.vignetteSoftness ?? 0.5;
+  outF32[27] = lens?.vignetteCosineFourth ? 1 : 0;
+  outF32[28] = lens?.vignetteColor[0] ?? 0;
+  outF32[29] = lens?.vignetteColor[1] ?? 0;
+  outF32[30] = lens?.vignetteColor[2] ?? 0;
+  const gamma = camera.outputGamma ?? 0;
+  outF32[31] =
+    camera.postProcessing !== false && gamma > 0 && Number.isFinite(gamma) ? Math.max(1, gamma) : 0;
 }
 
 function writeV2FinishAndPolicy(

@@ -8,7 +8,7 @@ import { runWorkspaceToolApi } from './tool-runtime.ts';
 import { createPresentationRelay, isPresentationOperation } from './presentation.ts';
 import {
   VIEW_DISPLAY_TAB_ID, VIEW_WORKSPACE_TAB_ID, VIEW_WORKSPACE_API_VERSION,
-  VIEW_FILE_GET_SERVICE, VIEW_HTML_FILES_SERVICE, VIEW_PACK_SOURCES_SERVICE, VIEW_PACK_REVEAL_TOPIC, VIEW_PACK_REVEAL_ACK_SERVICE, VIEW_WORKSPACE_SERVICES, VIEW_WORKSPACE_STATE_TOPIC, VIEW_WORKSPACE_OPERATIONS, VIEW_WORKSPACE_CORE_OPERATION_EFFECTS,
+  VIEW_FILE_GET_SERVICE, VIEW_HTML_FILES_SERVICE, VIEW_PACK_SOURCES_SERVICE, VIEW_PACK_REVEAL_TOPIC, VIEW_PACK_REVEAL_SINGLE_TOPIC, VIEW_PACK_REVEAL_ACK_SERVICE, VIEW_WORKSPACE_SERVICES, VIEW_WORKSPACE_STATE_TOPIC, VIEW_WORKSPACE_OPERATIONS, VIEW_WORKSPACE_CORE_OPERATION_EFFECTS,
   assertWorkspaceRequest, cloneWorkspaceValue, requireWorkspaceString,
   serializeWorkspaceState, serializeWorkspaceAsset, serializeWorkspaceInspection,
   serializeWorkspaceOpenRequest, workspaceCapabilities, workspaceError,
@@ -45,7 +45,7 @@ const UI_OPERATIONS = Object.freeze<Record<string, (workspace: ViewWorkspaceBrok
   'pack.reveal': (workspace, args, context) => workspace.revealPack({
     projectId: requireWorkspaceString(args.projectId, 'projectId'),
     sourcePath: requireWorkspaceString(args.sourcePath, 'sourcePath'),
-    revision: requireWorkspaceString(args.revision, 'revision'),
+    ...(args.revision === undefined ? {} : { revision: requireWorkspaceString(args.revision, 'revision') }),
     ...(args.packageId === undefined ? {} : { packageId: requireWorkspaceString(args.packageId, 'packageId') }),
     ...(context.caller?.kind === 'frontend'
       ? { connectionId: workspace.resolvePageConnection(context.caller, args.connectionId) }
@@ -107,7 +107,7 @@ export class ViewWorkspaceBroker {
   declare projectDocumentOwnerId: string | undefined;
   declare transport?: HostTransportServer;
   declare presentation?: ReturnType<typeof createPresentationRelay>;
-  declare readonly pendingReveals: Map<string, { connectionId: string; projectId: string; sourcePath: string; revision: string; settle: (value: unknown) => void }>;
+  declare readonly pendingReveals: Map<string, { connectionId: string; projectId: string; sourcePath: string; revision: string; singleOutputGuid?: string; fallbackTried?: boolean; settle: (value: unknown) => void }>;
   constructor({ engine, engineForCaller, projectDocumentOwner, toolApi, display = () => undefined, accessToken = randomUUID(), authorize, packSources }: BrokerOptions = {}, caller?: ToolCallerIdentity) {
     this.engine = engine;
     this.engineForCaller = engineForCaller;
@@ -148,7 +148,14 @@ export class ViewWorkspaceBroker {
   get projectStatus() { return this.engine?.projectStatus; }
   get projectTarget() {
     const status = this.projectStatus;
-    return status?.phase === 'running' ? status.target : null;
+    if (status?.phase !== 'running') return null;
+    const target = status.target;
+    if (target.generation !== undefined) return target;
+    const matching = this.previews().find((preview) => preview.target.targetId === target.targetId)
+      ?? (this.engine?.preview?.target.targetId === target.targetId ? this.engine.preview : undefined);
+    return matching?.target.generation !== undefined
+      ? { ...target, generation: matching.target.generation }
+      : target;
   }
   get preview() { this.syncBindings(); return this.previewProjection; }
 
@@ -196,9 +203,35 @@ export class ViewWorkspaceBroker {
   syncBindings() {
     const status = this.projectStatus;
     const browserGeneration = status && status.phase !== 'preparing' ? status.browserGeneration ?? 0 : 0;
-    const replaced = this.projectOwner !== this.engine?.project || this.resourceBrowserGeneration !== browserGeneration;
+    const sameProject = this.projectOwner === this.engine?.project;
+    const replaced = !sameProject || this.resourceBrowserGeneration !== browserGeneration;
     if (replaced || this.resourceCatalogEpoch !== this.catalogEpoch) {
-      if (replaced && this.resourceBrowserGeneration !== -1) { this.resourceOpens.clear(); this.openRequest = null; }
+      if (replaced && this.resourceBrowserGeneration !== -1) {
+        if (!sameProject) {
+          this.resourceOpens.clear();
+          this.openRequest = null;
+        } else {
+          // Hot-reload of the same project retires preview targets but keeps open
+          // resource tab identity metadata so tab titles do not collapse to generic labels.
+          for (const [kind, entry] of this.resourceOpens) {
+            if (entry.preview || entry.pending) {
+              this.resourceOpens.set(kind, {
+                asset: entry.asset,
+                ...(entry.detailsOnly ? { detailsOnly: true } : {}),
+                ...(entry.requestId ? { requestId: entry.requestId } : {}),
+                ...(entry.sequence !== undefined ? { sequence: entry.sequence } : {}),
+              });
+            }
+          }
+          if (this.openRequest?.preview) {
+            const { preview: _retiredPreview, target: _retiredTarget, ...retained } = this.openRequest;
+            this.openRequest = retained;
+          }
+        }
+      }
+      if (sameProject && status?.phase === 'running' && this.resourceBrowserGeneration !== -1 && this.resourceBrowserGeneration !== browserGeneration) {
+        this.workspaceTargetLost = false;
+      }
       this.resourceLifetime.abort();
       this.resourceLifetime = new AbortController();
       this.resourceFlights.fence();
@@ -237,8 +270,7 @@ export class ViewWorkspaceBroker {
   summary(): WorkspaceSummary {
     const project = this.project;
     const previews = this.previews();
-    const projectTarget = this.projectTarget && this.engine?.preview?.target.targetId === this.projectTarget.targetId
-      ? this.engine.preview.target : this.projectTarget;
+    const projectTarget = this.projectTarget;
     const active = [
       ...(projectTarget ? [{ target: projectTarget, role: 'project' as const }] : []),
       ...(this.engine?.play ? [{ target: this.engine.play.target, role: 'play' as const }] : []),
@@ -266,6 +298,16 @@ export class ViewWorkspaceBroker {
 
   pageConnections() {
     return [...this.pageSessions.entries()].filter(([connectionId, page]) => page.broker.caller?.connectionId === connectionId);
+  }
+
+  private snapshotPlay(): WorkspaceState['play'] {
+    const play = this.engine?.play;
+    if (!play) return null;
+    return {
+      target: play.target,
+      phase: play.phase,
+      ...(play.failure === undefined ? {} : { failure: cloneWorkspaceValue(play.failure) }),
+    };
   }
 
   snapshot(): WorkspaceState {
@@ -298,7 +340,7 @@ export class ViewWorkspaceBroker {
       preview: this.previewProjection && { ...this.previewProjection, target: this.boundTarget()!.target, asset: this.hydrateAsset(this.previewProjection.asset), assetBinding: this.boundTarget()!.assetBinding },
       scenePreview: this.scenePreview() ? { target: this.scenePreview()!.target, asset: this.hydrateAsset(this.scenePreview()!.asset), assetBinding: this.scenePreview()!.assetBinding } : null,
       previews: this.previews().map(preview => ({ target: preview.target, asset: this.hydrateAsset(preview.asset), assetBinding: preview.assetBinding })),
-      play: this.engine?.play ? { target: this.engine.play.target, phase: this.engine.play.phase } : null,
+      play: this.snapshotPlay(),
       targetBinding: this.targetBinding,
       inspection: this.inspection,
       openRequest: this.openRequest,
@@ -308,13 +350,16 @@ export class ViewWorkspaceBroker {
     });
   }
 
-  changed() {
+  changed(force = false) {
     const current = this.snapshot();
     const fingerprint = workspaceUiFingerprint(current);
-    if (fingerprint === this.publishFingerprint) return;
+    if (!force && fingerprint === this.publishFingerprint) return;
     const state = { ...current, revision: ++this.revision };
     this.publishFingerprint = fingerprint;
     for (const listener of this.listeners) { try { listener(state); } catch { /* UI observers do not own operations. */ } }
+    if (force) {
+      for (const session of this.pageSessions.values()) session.broker.changed(true);
+    }
   }
   subscribe(listener: (state: WorkspaceState) => void) {
     this.listeners.add(listener);
@@ -326,8 +371,7 @@ export class ViewWorkspaceBroker {
   capabilities() {
     const descriptions = this.toolApi?.list().filter(record => record.callable && (record.owner.sourceId === ENGINE_SOURCE || record.descriptor.id.startsWith('view.display.')))
       .map(record => ({ id: record.descriptor.id.replace(/^(engine|view)\./, ''), path: record.descriptor.path, title: record.descriptor.title, summary: record.descriptor.summary, inputSchema: record.descriptor.inputSchema, outputSchema: record.descriptor.outputSchema })) ?? [];
-    const operations = [...Object.keys(UI_OPERATIONS), ...(this.presentation ? Object.keys(VIEW_WORKSPACE_CORE_OPERATION_EFFECTS).filter(isPresentationOperation) : []), ...descriptions.map(item => item.id),
-      ...VIEW_WORKSPACE_OPERATIONS.filter(id => id.startsWith('plugins.') && this.toolApi?.describe(id, 'view-backend').some(record => record.callable))]
+    const operations = [...Object.keys(UI_OPERATIONS), ...(this.presentation ? Object.keys(VIEW_WORKSPACE_CORE_OPERATION_EFFECTS).filter(isPresentationOperation) : []), ...descriptions.map(item => item.id)]
       .filter(id => VIEW_WORKSPACE_OPERATIONS.includes(id));
     return { ...workspaceCapabilities({ ready: !!this.engine && !this.disposing, headed: this.projectTarget?.headed === true, operations }), descriptions };
   }
@@ -387,6 +431,11 @@ export class ViewWorkspaceBroker {
     }
     await this.authorizeRequest(request, caller);
     if (PAGE_OPERATIONS.has(request.operation) && this.pageSessions.size > 0) {
+      const { connectionId, ...restArgs } = request.args;
+      if (connectionId !== undefined) {
+        const id = this.resolvePageConnection(caller, connectionId);
+        return this.pageSessions.get(id)!.broker.call({ ...request, args: restArgs }, { signal, caller });
+      }
       const pages = this.pageConnections();
       if (pages.length !== 1) throw workspaceError('view-page-ambiguous',
         'one View page for this page operation', 'Select the exact View page before retrying.');
@@ -424,12 +473,28 @@ export class ViewWorkspaceBroker {
     const projectTarget = this.projectTarget ?? undefined;
     if (!project || args.projectId !== project.project.id || this.workspaceTargetLost || project.status.phase !== 'running')
       return Promise.reject(workspaceError('view-workspace-project-stale', 'The current project', 'Refresh tabs.get.'));
-    if (args.targetId !== undefined && args.targetId !== projectTarget?.targetId)
+    const activePlayTarget = this.engine?.play?.target;
+    const addressedFromPlay =
+      args.targetId !== undefined &&
+      activePlayTarget?.targetId !== undefined &&
+      args.targetId === activePlayTarget.targetId;
+    if (args.targetId !== undefined && args.targetId !== projectTarget?.targetId && !addressedFromPlay)
       return Promise.reject(workspaceError('view-workspace-target-mismatch', 'The current project target', 'Refresh tabs.get.'));
+    const effectiveArgs: Args = addressedFromPlay
+      ? {
+          ...args,
+          ...(projectTarget?.targetId === undefined ? {} : { targetId: projectTarget.targetId }),
+          ...(projectTarget?.generation === undefined ? {} : { targetGeneration: projectTarget.generation }),
+        }
+      : args;
+    if (addressedFromPlay && projectTarget?.targetId === undefined) {
+      delete effectiveArgs.targetId;
+      delete effectiveArgs.targetGeneration;
+    }
     const addressed = this.scenePreview()?.target ?? projectTarget;
-    const suppliedTarget = [addressed, projectTarget].find(target => target && target.targetId === (args.targetId ?? projectTarget?.targetId)
-      && (args.targetGeneration === undefined || target.generation === args.targetGeneration));
-    if (args.targetGeneration !== undefined && !suppliedTarget)
+    const suppliedTarget = [addressed, projectTarget].find(target => target && target.targetId === (effectiveArgs.targetId ?? projectTarget?.targetId)
+      && (effectiveArgs.targetGeneration === undefined || target.generation === effectiveArgs.targetGeneration));
+    if (effectiveArgs.targetGeneration !== undefined && !suppliedTarget)
       return Promise.reject(workspaceError('view-workspace-target-mismatch', 'The current project target generation', 'Refresh tabs.get.'));
     const lifetime = this.resourceLifetime.signal;
     const key = JSON.stringify([project.project.id, projectTarget?.targetId, this.resourceBrowserGeneration, asset.guid, this.catalogEpoch]);
@@ -450,12 +515,14 @@ export class ViewWorkspaceBroker {
       try {
         signal.throwIfAborted();
         const retained = this.resourceOpens.get(asset.kind);
-        let existing = [...this.previews()].reverse().find(preview => retained?.preview?.target.targetId === preview.target.targetId && retained.preview.target.generation === preview.target.generation && retained.asset.guid === asset.guid && retained.catalogEpoch === this.catalogEpoch && preview.asset?.guid === asset.guid && !this.closingPreviews.has(preview.target.targetId)
-          && (!projectTarget || preview.target.sessionId === projectTarget.sessionId));
+        let existing = retained?.preview
+          ? [...this.previews()].reverse().find(preview => retained.preview!.target.targetId === preview.target.targetId && retained.preview!.target.generation === preview.target.generation && retained.asset.guid === asset.guid && retained.catalogEpoch === this.catalogEpoch && preview.asset?.guid === asset.guid && !this.closingPreviews.has(preview.target.targetId)
+            && (!projectTarget || preview.target.sessionId === projectTarget.sessionId))
+          : undefined;
         if (existing?.assetBinding?.publication && this.toolApi?.describe('engine.asset.inspect', ENGINE_SOURCE).some(record => record.callable)) {
           const inspected = await this.invokeDomain('asset.inspect', { projectId: project.project.id, guid: asset.guid,
-            ...(args.targetId === undefined ? {} : { targetId: args.targetId }),
-            ...(args.targetGeneration === undefined ? {} : { targetGeneration: args.targetGeneration }),
+            ...(effectiveArgs.targetId === undefined ? {} : { targetId: effectiveArgs.targetId }),
+            ...(effectiveArgs.targetGeneration === undefined ? {} : { targetGeneration: effectiveArgs.targetGeneration }),
           }, { ...context, signal }) as WorkspaceDomainResult;
           signal.throwIfAborted();
           if (!current()) throw new DOMException('Resource open became stale', 'AbortError');
@@ -473,7 +540,7 @@ export class ViewWorkspaceBroker {
         publish('opening');
         trace('opening');
         trace('engine-operation-start');
-        const result = await this.invokeDomain('asset.open', args, { ...context, requestId, signal }, false) as WorkspaceDomainResult;
+        const result = await this.invokeDomain('asset.open', effectiveArgs, { ...context, requestId, signal }, false) as WorkspaceDomainResult;
         trace('engine-operation-end');
         signal.throwIfAborted();
         if (!current()) throw new DOMException('Resource open became stale', 'AbortError');
@@ -515,20 +582,37 @@ export class ViewWorkspaceBroker {
     caller ??= this.caller;
     const { tabId, ...input } = args;
     if (tabId !== undefined) this.assertWorkspaceTab(tabId);
-    const inspector = operation.startsWith('plugins.');
     const presentation = operation.startsWith('display.');
     const history = operation.startsWith('history.');
     if (history) {
       if (!this.project) throw workspaceError('view-history-project-required', 'an open project', 'Open the project whose Engine operation history you want to read.');
       input.root = this.project.root;
+      if (operation === 'history.list' && input.before === undefined && typeof input.cursor === 'string') {
+        input.before = input.cursor;
+      }
+      delete input.cursor;
       delete input.targetId;
       delete input.targetGeneration;
     }
     const catalogue = ['project.list', 'project.register', 'project.browse'].includes(operation);
-    const id = inspector ? operation : `${presentation ? 'view' : 'engine'}.${operation}`;
-    const sourceId = inspector || presentation ? 'view-backend' : ENGINE_SOURCE;
-    if (this.caller && !catalogue && !inspector && !presentation && !history && !operation.startsWith('run.') && input.targetId === undefined && this.projectTarget)
+    const id = `${presentation ? 'view' : 'engine'}.${operation}`;
+    const sourceId = presentation ? 'view-backend' : ENGINE_SOURCE;
+    if ((operation === 'play.ready' || operation === 'play.stop') && this.engine?.play?.target) {
+      if (input.targetId === undefined) input.targetId = this.engine.play.target.targetId;
+      if (input.targetGeneration === undefined && input.targetId === this.engine.play.target.targetId && this.engine.play.target.generation !== undefined) {
+        input.targetGeneration = this.engine.play.target.generation;
+      }
+    } else if (operation === 'play.stop' && input.targetId === undefined && !this.engine?.play?.target) {
+      return this.snapshot();
+    } else if (this.caller && !catalogue && !presentation && !history && !operation.startsWith('run.') && !operation.startsWith('play.') && input.targetId === undefined && this.projectTarget) {
       input.targetId = this.projectTarget.targetId;
+    }
+    if (!catalogue && !presentation && !history && !operation.startsWith('run.')
+      && typeof input.targetId === 'string' && input.targetGeneration === undefined) {
+      const liveTarget = [...this.previews(), this.engine?.play]
+        .find(entry => entry?.target.targetId === input.targetId && entry?.target.generation !== undefined)?.target;
+      if (liveTarget?.generation !== undefined) input.targetGeneration = liveTarget.generation;
+    }
     const owner = this.toolApi?.describe(id, sourceId).find(record => record.callable)?.owner;
     if (!owner) throw workspaceError('view-workspace-operation-unavailable', `Engine operation ${operation} to be installed`, 'Enable the Engine capability; UI plugins do not provide domain APIs.', { operation });
     const draftRequest = operation === 'asset.source.draft' ? input.request as PackDraftRequest | undefined : undefined;
@@ -549,15 +633,17 @@ export class ViewWorkspaceBroker {
       this.changed();
     }
     const requestedPreview = [...this.previews(), this.engine?.play].find(preview => preview?.target.targetId === input.targetId);
-    const terminal = await this.toolApi!.run<WorkspaceDomainResult>(id, inspector ? {
-      apiVersion: 'forgeax.view.inspector/1', operation, args: input, ...input, clientId, token, requestId,
-    } : presentation || history ? input : { ...input, clientId }, { sourceId, providerId: owner.providerId, generation: owner.generation, caller, signal }).terminal;
+    const terminal = await this.toolApi!.run<WorkspaceDomainResult>(
+      id,
+      presentation || history ? input : { ...input, clientId },
+      { sourceId, providerId: owner.providerId, generation: owner.generation, caller, signal },
+    ).terminal;
     if (terminal.outcome === 'failed') {
       const resolved = resolveWorkspaceFailure(terminal.failure);
-      const addressesWorkspace = input.targetId === undefined ||
+      const addressesWorkspace = !operation.startsWith('play.') && (input.targetId === undefined ||
         [this.projectTarget, this.scenePreview()?.target].some(target => target &&
           target.targetId === input.targetId &&
-          (input.targetGeneration === undefined || target.generation === input.targetGeneration));
+          (input.targetGeneration === undefined || target.generation === input.targetGeneration)));
       if (isWorkspaceTargetRecoveryCode(resolved.code) && addressesWorkspace) {
         this.workspaceTargetLost = true;
       }
@@ -578,7 +664,29 @@ export class ViewWorkspaceBroker {
       }
       return cloneWorkspaceValue(result);
     }
-    if (Array.isArray(result?.assets)) this.assets = result.assets.map(asset => serializeWorkspaceAsset({ ...asset, ...(asset.ddc || !asset.cookReceiptUrl ? {} : { ddc: { receiptUrl: asset.cookReceiptUrl } }) }));
+    if (Array.isArray(result?.assets)) {
+      const runtimeEntries = (this.assets ?? []).filter(asset => asset.guid.startsWith('runtime:'));
+      const catalogAssets = result.assets.map(asset => serializeWorkspaceAsset({ ...asset, ...(asset.ddc || !asset.cookReceiptUrl ? {} : { ddc: { receiptUrl: asset.cookReceiptUrl } }) }));
+      const known = new Set(catalogAssets.map(asset => asset.guid));
+      this.assets = [...catalogAssets, ...runtimeEntries.filter(asset => !known.has(asset.guid))];
+    }
+    let mergedRuntimeAssets = false;
+    if (operation === 'entity.inspect' && result && typeof result === 'object' && 'assetReferences' in result) {
+      const refs = (result as { assetReferences?: { references?: readonly { status?: string; guid?: string; kind?: string; handle?: number }[] } }).assetReferences?.references;
+      if (Array.isArray(refs) && refs.length > 0) {
+        const current = this.assets ? [...this.assets] : [];
+        const known = new Set(current.map(asset => asset.guid));
+        for (const ref of refs) {
+          if (ref.status !== 'resolved' || typeof ref.guid !== 'string' || !ref.guid.startsWith('runtime:') || known.has(ref.guid)) continue;
+          const kind = typeof ref.kind === 'string' && ref.kind ? ref.kind : 'mesh';
+          const label = ref.handle !== undefined ? `Runtime ${kind} #${ref.handle}` : `Runtime ${kind}`;
+          current.push(serializeWorkspaceAsset({ guid: ref.guid, kind, name: label, previewable: true }));
+          known.add(ref.guid);
+          mergedRuntimeAssets = true;
+        }
+        if (mergedRuntimeAssets) this.assets = current;
+      }
+    }
     if (result?.inspection) this.inspection = serializeWorkspaceInspection(result.inspection);
     if (operation === 'preview.close') {
       for (const [kind, entry] of this.resourceOpens) if (entry.preview?.target.targetId === input.targetId) this.resourceOpens.delete(kind);
@@ -595,10 +703,15 @@ export class ViewWorkspaceBroker {
       this.previewProjection.cameraVersion = result?.version;
       this.previewProjection.interaction = result?.interaction ?? null;
     }
-    if (!history && !operation.startsWith('preview.lighting.') && !['scene.tree.get', 'entity.inspect', 'workspace.get', 'preview.capture', 'preview.texture.get', 'preview.material.get', 'preview.display.get', 'viewport.output.get', 'assets.thumbnails'].includes(operation)) this.changed();
+    if (operation === 'viewport.output.set') {
+      this.changed(true);
+    } else if (mergedRuntimeAssets || (!history && !operation.startsWith('preview.lighting.') && !['scene.tree.get', 'entity.inspect', 'workspace.get', 'preview.capture', 'preview.texture.get', 'preview.material.get', 'preview.display.get', 'viewport.output.get', 'assets.thumbnails'].includes(operation))) {
+      this.changed();
+    }
     if (operation === 'asset.open' && !publishOpen) return cloneWorkspaceValue(result);
     if (['project.open', 'project.close', 'project.reopen', 'asset.open', 'preview.close', 'camera.abort', 'play.start', 'play.ready', 'play.stop'].includes(operation)) {
       if (operation === 'project.open' || operation === 'project.reopen') this.workspaceTargetLost = false;
+      if (operation === 'play.stop' && this.projectStatus?.phase === 'running' && this.projectTarget) this.workspaceTargetLost = false;
       return this.snapshot();
     }
     if (operation.startsWith('camera.')) return { ...cloneWorkspaceValue(result), apiVersion: VIEW_WORKSPACE_API_VERSION, target: requestedPreview?.target };
@@ -647,7 +760,10 @@ export class ViewWorkspaceBroker {
     if (tabId !== undefined) this.assertWorkspaceTab(tabId);
     this.syncBindings();
     const requested = this.boundTarget();
-    if (!requested || requested.target.targetId !== targetId || requested.target.generation !== targetGeneration) throw workspaceError('view-workspace-selection-stale', 'The bound target and generation', 'Select the target before changing its selection.');
+    const effectiveGeneration = targetGeneration === undefined && requested && requested.target.targetId === targetId
+      ? requested.target.generation : targetGeneration;
+    if (!requested || requested.target.targetId !== targetId || requested.target.generation !== effectiveGeneration) throw workspaceError('view-workspace-selection-stale', 'The bound target and generation', 'Select the target before changing its selection.');
+    targetGeneration = effectiveGeneration;
     this.selectionAbort?.abort();
     const controller = new AbortController();
     this.selectionAbort = controller;
@@ -689,11 +805,11 @@ export class ViewWorkspaceBroker {
   inspectAsset(args: Args, context?: WorkspaceCallContext) { return this.invoke('asset.inspect', args, context); }
   rebuildAssetSource(args: Args, { mode = 'rebuild', ...context }: WorkspaceCallContext & { mode?: 'rebuild' | 'cold-cook' } = {}) { return this.invoke(`asset.source.${mode}`, args, context); }
   bindOpenedAsset(result: WorkspaceDomainResult, guid: unknown) {
-    this.targetBinding = 'scene';
     const kind = this.hydrateAsset(result?.preview?.asset)?.kind
       ?? this.hydrateAsset(result?.asset)?.kind
       ?? this.assets?.find((entry) => entry?.guid === guid)?.kind;
     if (kind === 'scene') {
+      this.targetBinding = 'scene';
       const targetId = result?.preview?.target?.targetId
         ?? result?.target?.targetId;
       if (targetId != null) {
@@ -702,6 +818,9 @@ export class ViewWorkspaceBroker {
       }
       return;
     }
+    // Opening a standalone resource preview (mesh/material/texture/etc.) must not
+    // silently detach or hide an active Play session on the Scene page.
+    if (this.targetBinding === 'play' && this.engine?.play) return;
     const sceneId = this.scenePreview()?.target?.targetId;
     if (sceneId !== undefined) this.previewTargetId = sceneId;
   }
@@ -882,11 +1001,57 @@ export class ViewWorkspaceBroker {
     if (!this.packSources) return { ok: false, code: 'view-pack-sources-unavailable' };
     const source = (await this.packSources(project.root, project.assetRoots ?? [])).sources.find(row => row.sourcePath === input.sourcePath);
     if (signal?.aborted) return { ok: false, code: 'view-reveal-cancelled' };
-    if (!source || source.revision !== input.revision || (input.packageId && source.packageId !== input.packageId))
+    if (!source || (input.packageId && source.packageId !== input.packageId))
       return { ok: false, code: 'view-pack-stale' };
+    let revisionMatches = input.revision === undefined || source.revision === input.revision;
+    if (!revisionMatches && input.revision !== undefined) {
+      const matchingAssets = (page.broker.assets ?? []).filter(asset =>
+        (asset.sourcePath ?? asset.path) === input.sourcePath);
+      if (matchingAssets.some(asset => asset.revision === input.revision || asset.publicationId === input.revision)) {
+        revisionMatches = true;
+      } else {
+        const probeGuid = source.outputs[0]?.guid ?? matchingAssets[0]?.guid;
+        if (probeGuid && this.toolApi?.describe('engine.asset.inspect', ENGINE_SOURCE).some(record => record.callable)) {
+          try {
+            const inspected = await page.broker.inspectAsset({ projectId: project.id, guid: probeGuid }, { signal }) as WorkspaceDomainResult;
+            const pub = inspected?.inspection?.source?.publication ?? inspected?.inspection?.publication;
+            if (pub?.sourceRevision === input.revision || pub?.outputSetDigest === input.revision || inspected?.inspection?.revision === input.revision) {
+              revisionMatches = true;
+            }
+          } catch { /* Fall through to stale check. */ }
+        }
+      }
+    }
+    if (signal?.aborted) return { ok: false, code: 'view-reveal-cancelled' };
+    if (!revisionMatches || !source.revision)
+      return { ok: false, code: 'view-pack-stale' };
+    const resolvedRevision = source.revision;
+    // Ensure the Scene page is active before Content Browser checks activePage === 'scene'.
+    if (this.presentation) {
+      try {
+        const probeTimeout = AbortSignal.timeout(200);
+        const probeSignal = signal ? AbortSignal.any([signal, probeTimeout]) : probeTimeout;
+        const current = await this.presentation.call('presentation.get', { connectionId }, undefined, probeSignal);
+        const active = current.pages.find(entry => entry.id === current.activePageId);
+        if (active?.typeId !== 'scene') {
+          const scenePage = current.pages.find(entry => entry.typeId === 'scene');
+          if (scenePage) {
+            await this.presentation.call('presentation.page.select', { connectionId, pageId: scenePage.id }, undefined, signal);
+          }
+        }
+      } catch { /* Presentation may be absent in headless unit tests. */ }
+      if (signal?.aborted) return { ok: false, code: 'view-reveal-cancelled' };
+    }
+    const matchingAssets = (page.broker.assets ?? []).filter(asset =>
+      (asset.sourcePath ?? asset.path) === input.sourcePath);
+    const singleOutputGuid = source.outputs.length === 1
+      ? source.outputs[0]?.guid
+      : source.outputs.length === 0 && matchingAssets.length === 1
+        ? matchingAssets[0]?.guid
+        : undefined;
     const requestId = randomUUID();
     const intent = { requestId, connectionId, projectId: input.projectId,
-      sourcePath: input.sourcePath, revision: input.revision,
+      sourcePath: input.sourcePath, revision: resolvedRevision,
       ...(source.packageId ? { packageId: source.packageId } : {}) };
     return new Promise<unknown>(resolve => {
       const retire = (code: string) => {
@@ -907,7 +1072,7 @@ export class ViewWorkspaceBroker {
       }, 12000);
       timeout.unref?.();
       this.pendingReveals.set(requestId, { connectionId, projectId: input.projectId, sourcePath: input.sourcePath,
-        revision: input.revision, settle });
+        revision: resolvedRevision, ...(singleOutputGuid ? { singleOutputGuid } : {}), settle });
       signal?.addEventListener('abort', cancel, { once: true });
       transport.publish(VIEW_PACK_REVEAL_TOPIC, intent, { connectionId });
     });
@@ -939,7 +1104,7 @@ export class ViewWorkspaceBroker {
           // That caller may connect before the project handle is published,
           // so admit it on its first workspace request as well as connect.
           this.attachPageSession(caller, transport);
-          return routeThroughTools
+          return routeThroughTools && !payload.operation.startsWith('display.')
             ? await runWorkspaceToolApi(this.toolApi!, {
                 operation: `view.workspace.${payload.operation}`, args: payload.args,
                 clientId: payload.clientId, token: payload.token, requestId: payload.requestId,
@@ -986,6 +1151,18 @@ export class ViewWorkspaceBroker {
         this.pendingReveals.delete(requestId);
         pending.settle({ ok: false, code: 'view-reveal-stale', requestId });
         return { ok: false, code: 'view-reveal-stale' };
+      }
+      if (payload.shown !== true && payload.reason === 'pack-card-not-visible' && pending.singleOutputGuid && !pending.fallbackTried) {
+        pending.fallbackTried = true;
+        transport.publish(VIEW_PACK_REVEAL_SINGLE_TOPIC, {
+          requestId,
+          connectionId: caller.connectionId,
+          projectId: pending.projectId,
+          sourcePath: pending.sourcePath,
+          revision: pending.revision,
+          guid: pending.singleOutputGuid,
+        }, { connectionId: caller.connectionId });
+        return { ok: true };
       }
       this.pendingReveals.delete(requestId);
       pending.settle({ ok: payload.shown === true, code: payload.shown === true ? 'shown' : 'view-reveal-not-shown',

@@ -1,4 +1,3 @@
-import { PIPELINE_WGSL_ASSETS } from '../kernel/pipeline-wgsl-assets.js';
 import type {
   KernelGraphTextureHandle,
   KernelRenderGraphBuilderLike,
@@ -10,12 +9,6 @@ import type {
   KernelStandardLightInput,
   KernelStandardPipelineFrame,
 } from './types.js';
-
-export const WGSL_HWRT_DIR_SHADOW_TRACE: string =
-  PIPELINE_WGSL_ASSETS['shadows/hwrt-dir-shadow-trace'];
-
-export const WGSL_HWRT_DIR_SHADOW_FILTER: string =
-  PIPELINE_WGSL_ASSETS['shadows/hwrt-dir-shadow-filter'];
 
 export const HWRT_DIR_SHADOW_UBO_FLOATS = 32;
 export const HWRT_DIR_SHADOW_UBO_BYTES = HWRT_DIR_SHADOW_UBO_FLOATS * 4;

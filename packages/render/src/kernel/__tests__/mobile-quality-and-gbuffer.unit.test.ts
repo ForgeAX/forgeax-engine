@@ -1,4 +1,4 @@
-import { World } from '@forgeax/engine-ecs';
+import { Disabled, World } from '@forgeax/engine-ecs';
 import {
   compileKernelRenderPipeline,
   createKernelStandardPipeline,
@@ -7,8 +7,10 @@ import {
   type KernelStandardCompositeFrameInput,
   type KernelStandardPipelineFrame,
   type KernelStandardSceneRenderer,
+  mountRenderPluginsSync,
   ok,
   type RenderKernelExecutionTarget,
+  RenderPluginSlotRegistry,
   renderProfileForQuality,
   renderProfileForRequirements,
   resolveRenderQualityBudgets,
@@ -16,6 +18,7 @@ import {
   type ShaderProgramId,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
+import { sssPlugin } from '@forgeax/engine-render-kernel/plugins/sss';
 import { Transform } from '@forgeax/engine-scene';
 import {
   buildStandardTopologyKey,
@@ -23,7 +26,8 @@ import {
   resolveRenderScaledExtent,
 } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it, vi } from 'vitest';
-import { Camera, DirectionalLight, perspective } from '../../index';
+import { Camera, DirectionalLight, DynamicResolution, perspective } from '../../index';
+import { ACTIVE_CAMERA_KEY, setActiveCamera } from '../../systems/active-camera';
 import { KernelRenderHost } from '../kernel-render-host';
 
 function createMockHostEnvironment() {
@@ -73,7 +77,10 @@ function createMockHostEnvironment() {
     submitFrame: vi.fn(() => ok({ frameId: 1, status: 'submitted' })),
   } as unknown as RenderKernelExecutionTarget & { readonly assets: KernelAssetApi };
 
+  const slots = new RenderPluginSlotRegistry();
+  mountRenderPluginsSync(slots, [sssPlugin]);
   const renderer = {
+    slots,
     kernel,
     hdrFormat: 'rgba16float',
     outputFormat: 'rgba8unorm',
@@ -388,6 +395,89 @@ describe('KernelRenderHost quality budget propagation & active GBuffer gating', 
       true,
     );
     expect(compositeCalls.at(-1)?.mrtGBuffer).toBe(true);
+  });
+
+  it('excludes Disabled cameras from DynamicResolution reads while another camera coexists and recovers on re-enable', () => {
+    const { host, compositeCalls } = createMockHostEnvironment();
+    const world = new World();
+    const camA = world
+      .spawn(
+        { component: Transform, data: { pos: [0, 0, 5] } },
+        { component: Camera, data: perspective({ fov: 1, aspect: 16 / 9, near: 0.1, far: 100 }) },
+        { component: DynamicResolution, data: { minScale: 0.5, maxScale: 0.6 } },
+      )
+      .unwrap();
+    const camB = world
+      .spawn(
+        { component: Transform, data: { pos: [2, 0, 5] } },
+        { component: Camera, data: perspective({ fov: 1, aspect: 16 / 9, near: 0.1, far: 100 }) },
+        { component: DynamicResolution, data: { minScale: 0.5, maxScale: 0.8 } },
+      )
+      .unwrap();
+    setActiveCamera(world, camA);
+
+    // Enabled camA uses its own scale.
+    expect(host.renderWorld(world, { width: 640, height: 360, renderPath: 'forward' }).ok).toBe(
+      true,
+    );
+    expect(compositeCalls.at(-1)?.renderScale).toBeCloseTo(0.6, 5);
+
+    // Disabling camA must not read camA's DynamicResolution or steal camB's scale.
+    world.addComponent(camA, { component: Disabled, data: {} }).unwrap();
+    expect(
+      host.renderWorld(world, {
+        width: 640,
+        height: 360,
+        renderPath: 'forward',
+        cameraEntity: camA,
+      }).ok,
+    ).toBe(true);
+    expect(compositeCalls.at(-1)?.renderScale).toBeUndefined();
+    expect(host.renderWorld(world, { width: 640, height: 360, renderPath: 'forward' }).ok).toBe(
+      true,
+    );
+    expect(compositeCalls.at(-1)?.renderScale).toBeUndefined();
+
+    // Coexisting enabled camB retains its own scale explicitly and via fallback query when ActiveCamera is absent.
+    expect(
+      host.renderWorld(world, {
+        width: 640,
+        height: 360,
+        renderPath: 'forward',
+        cameraEntity: camB,
+      }).ok,
+    ).toBe(true);
+    expect(compositeCalls.at(-1)?.renderScale).toBeCloseTo(0.8, 5);
+    world.removeResource(ACTIVE_CAMERA_KEY);
+    expect(host.renderWorld(world, { width: 640, height: 360, renderPath: 'forward' }).ok).toBe(
+      true,
+    );
+    expect(compositeCalls.at(-1)?.renderScale).toBeCloseTo(0.8, 5);
+
+    // Re-enabling camA immediately restores camA's DynamicResolution scale.
+    world.removeComponent(camA, Disabled).unwrap();
+    setActiveCamera(world, camA);
+    expect(
+      host.renderWorld(world, {
+        width: 640,
+        height: 360,
+        renderPath: 'forward',
+        cameraEntity: camA,
+      }).ok,
+    ).toBe(true);
+    expect(compositeCalls.at(-1)?.renderScale).toBeCloseTo(0.6, 5);
+
+    // Removing DynamicResolution from camA does not fall back to camB.
+    world.removeComponent(camA, DynamicResolution).unwrap();
+    expect(
+      host.renderWorld(world, {
+        width: 640,
+        height: 360,
+        renderPath: 'forward',
+        cameraEntity: camA,
+      }).ok,
+    ).toBe(true);
+    expect(compositeCalls.at(-1)?.renderScale).toBeUndefined();
   });
 });
 

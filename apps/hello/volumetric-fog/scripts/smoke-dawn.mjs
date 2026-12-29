@@ -199,7 +199,10 @@ try {
   );
   smokeCleanup.own(() => URL.revokeObjectURL(manifestUrl));
 
-  const constructed = await createKernelCompatRenderer(mockCanvas, { gpuDeviceObserver: rhiRecorder.observer, bundler: { shaderManifestUrl: manifestUrl } });
+  const { standard3dBrowserPlugin } = await import(
+    new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+  );
+  const constructed = await createKernelCompatRenderer(mockCanvas, { gpuDeviceObserver: rhiRecorder.observer, bundler: { shaderManifestUrl: manifestUrl }, renderPlugins: [standard3dBrowserPlugin()] });
   if (!constructed.ok)
     throw new Error(`volumetric-fog renderer bootstrap failed: ${constructed.error.code}`);
   const { assets, renderer } = constructed.value;

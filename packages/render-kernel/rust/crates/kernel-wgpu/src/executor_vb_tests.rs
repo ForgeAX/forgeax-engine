@@ -44,6 +44,7 @@ fn mesh_storage_bindings_and_five_storage_texture_indirect_compute() {
             submeshes: Vec::new(),
             vertex_streams: Vec::new(),
             label: Some("vb.mesh".to_owned()),
+            ..Default::default()
         },
         &u32_bytes(&v0),
         Some(&u32_bytes(&i0)),
@@ -84,6 +85,7 @@ fn mesh_storage_bindings_and_five_storage_texture_indirect_compute() {
             submeshes: Vec::new(),
             vertex_streams: Vec::new(),
             label: Some("vb.nonindexed".to_owned()),
+            ..Default::default()
         },
         &u32_bytes(&v1),
         None,
@@ -372,6 +374,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             submeshes: Vec::new(),
             vertex_streams: Vec::new(),
             label: Some("test.cluster-lod.mesh".to_owned()),
+            ..Default::default()
         },
         &verts,
         Some(&fallback_ib),

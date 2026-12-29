@@ -1,6 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import {
@@ -21,6 +22,7 @@ it('keeps Forward VSM fog samples stable as another chamber enters and leaves th
   const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
   const assets = new AssetRegistry();
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba8unorm',
     shadowMapSize: 512,

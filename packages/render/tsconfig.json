@@ -75,9 +75,6 @@
     },
     {
       "path": "../types"
-    },
-    {
-      "path": "../terrain"
     }
   ]
 }

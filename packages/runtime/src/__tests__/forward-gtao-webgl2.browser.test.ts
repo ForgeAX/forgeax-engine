@@ -8,6 +8,7 @@ import {
   PointLight,
   Skylight,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   buildFrameModel,
   decodeTape,
@@ -579,6 +580,7 @@ it.each([
     const profiler = createProfiler();
     const hostAssembly = value(
       await createKernelCompatRenderer(canvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         ...recording.options,
         standardProfile: {
           ...DEFAULT_STANDARD_PROFILE,

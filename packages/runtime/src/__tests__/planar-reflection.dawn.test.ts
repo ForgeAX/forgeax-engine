@@ -18,6 +18,7 @@ import {
   ReadonlyDynamicInputPage,
   type Renderer,
 } from '@forgeax/engine-render';
+import { cloudSyncPlugin } from '@forgeax/engine-render/cloud';
 import {
   buildFrameModel,
   decodeTape,
@@ -176,6 +177,7 @@ it('captures offscreen geometry, clips the opposite half space and records the w
   } as unknown as HTMLCanvasElement;
   let renderer: Renderer | undefined;
   try {
+    cloudSyncPlugin.install();
     const hostResult = await constructRuntimeRendererHost(
       canvas,
       { rhi: recorder.backend.rhi },

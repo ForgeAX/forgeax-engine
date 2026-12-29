@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildFrameModel, decodeTape, summarizePasses, type Tape } from '@forgeax/engine-rhi-debug';
-import { PIPELINE_WGSL_ASSETS, RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
 import {
   kernelMat4Invert,
@@ -12,6 +12,7 @@ import {
   packKernelMeshChannels,
 } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
+import { PIPELINE_WGSL_ASSETS } from '../../../shader/src/kernel/pipeline-wgsl-assets.js';
 import {
   createNativeStandardSceneRenderer,
   isNativeRenderKernelAvailable,

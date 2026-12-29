@@ -6,14 +6,13 @@ import viewport from 'forgeax-view/plugins/viewport/frontend';
 import content from 'forgeax-view/plugins/content-browser/frontend';
 import inspector from 'forgeax-view/plugins/inspector/frontend';
 import tree from 'forgeax-view/plugins/scene-tree/frontend';
-import plugins from 'forgeax-view/plugins/plugins/frontend';
 import material from 'forgeax-view/plugins/material/frontend';
 import mesh from 'forgeax-view/plugins/mesh/frontend';
 import texture from 'forgeax-view/plugins/texture/frontend';
 import asset from 'forgeax-view/plugins/asset/frontend';
 import { startNativePlugin, inspectPluginFiber } from '@forgeax/engine/plugin';
 
-const implementations = [scene, display, viewport, content, inspector, tree, plugins, material, mesh, texture, asset];
+const implementations = [scene, display, viewport, content, inspector, tree, material, mesh, texture, asset];
 export default {
   ...root,
   apply(ctx, config) {

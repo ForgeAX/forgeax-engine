@@ -33,6 +33,10 @@ export interface ExecutionFrameMessage {
   readonly inputSample: InputBackendSample;
   readonly canvasWidth: number;
   readonly canvasHeight: number;
+  /** Previous completed Host frame round-trip duration in microseconds (observational). */
+  readonly hostFrameMicros?: number;
+  /** Previous completed Host audio intent consumption duration in microseconds (observational). */
+  readonly hostAudioMicros?: number;
 }
 
 /** Attach only portable, present receipt fields to the event being built for this frame. */

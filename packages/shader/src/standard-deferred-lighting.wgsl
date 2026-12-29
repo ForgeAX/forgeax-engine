@@ -23,7 +23,7 @@
 #import forgeax_pbr::standard_lighting::{SkylightUniforms, StandardEnvironment, sampleStandardDiffuseIrradiance, evaluateStandardEnvironmentFromRadiance, sampleStandardReflectionRadiance, evaluateStandardDirectSplit, prepareSubsurfaceSolar}
 #import forgeax_pbr::pmrem::{samplePmremArrayLayer}
 #import forgeax_pbr::ibl_sampling::{box_project, environmentDfg, environmentSingleScatteringFromDfg, environmentReflectionDirection}
-#import forgeax_pbr::ibl_shared::{standardSpecularOcclusion, standardAoMultiBounce}
+#import forgeax_pbr::ibl_shared::{standardSpecularOcclusion, standardHorizonSpecularOcclusion, standardAoMultiBounce}
 
 @group(1) @binding(0) var normalRoughness : texture_2d<u32>;
 @group(1) @binding(1) var albedoMetallic : texture_2d<u32>;
@@ -336,8 +336,10 @@ fn shadeDeferredSurface(in : FullscreenOutput, surface : DeferredSurface, enviro
 fn resolveStandardDeferredSurface(in : FullscreenOutput, surface : DeferredSurface,
   receiver : vec2<u32>, compact : bool) -> DeferredOutput {
   let reflection = environmentReflectionDirection(surface.normal, surface.direction, surface.roughness);
+  let geomNormal = select(decodeStandardReceiverNormal(receiver.x), surface.normal, compact || receiver.x == 0u);
+  let horizonAo = standardHorizonSpecularOcclusion(reflection, geomNormal);
   let radiance = sampleStandardReflectionRadiance(skylight, surface.position, reflection, surface.roughness,
-    prefilterMap, linearSampler);
+    prefilterMap, linearSampler) * horizonAo;
   return shadeDeferredSurface(in, surface, deferredEnvironment(surface, radiance), receiver, compact);
 }
 
@@ -370,19 +372,21 @@ fn resolveStandardDeferredArraySurface(in : FullscreenOutput, surface : Deferred
   second : texture_2d_array<f32>, baseClassCount : u32) -> DeferredOutput {
   let env = surface.context.x >> 24u;
   var radiance = vec3<f32>(0.0);
+  let geomNormal = select(decodeStandardReceiverNormal(receiver.x), surface.normal, compact || receiver.x == 0u);
   if (env == 0u || env > DEFERRED_REFLECTION_PROBE_COUNT) {
     let reflection = environmentReflectionDirection(surface.normal, surface.direction, surface.roughness);
     radiance = sampleStandardReflectionRadiance(skylight, surface.position, reflection, surface.roughness,
-      prefilterMap, linearSampler);
+      prefilterMap, linearSampler) * standardHorizonSpecularOcclusion(reflection, geomNormal);
   } else {
     let row = reflectionTable.probes[env - 1u];
     let sizeClass = reflectionProbeClass(row);
     if (view.fogSky.w < 1048576.0 && sizeClass < baseClassCount) {
       let reflection = environmentReflectionDirection(surface.normal, surface.direction, surface.roughness);
+      let horizonAo = standardHorizonSpecularOcclusion(reflection, geomNormal);
       if (sizeClass == 0u) {
-        radiance = reflectionProbeArrayRadiance(surface, reflection, row, first);
+        radiance = reflectionProbeArrayRadiance(surface, reflection, row, first) * horizonAo;
       } else {
-        radiance = reflectionProbeArrayRadiance(surface, reflection, row, second);
+        radiance = reflectionProbeArrayRadiance(surface, reflection, row, second) * horizonAo;
       }
     }
   }

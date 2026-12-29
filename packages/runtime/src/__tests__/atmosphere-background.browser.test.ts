@@ -9,6 +9,7 @@ import {
   MeshRenderer,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
@@ -49,6 +50,7 @@ it.each(['webgpu', 'wgpu-webgl2'] as const)('renders an explicit physical sky ba
     expectedLossErrors = 0;
   try {
     host = await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       ...recording.options,
       deviceFaults: {
         deviceLost: () =>

@@ -36,6 +36,7 @@
   "dependencies": {
     "@forgeax/engine-import": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
+    "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "chokidar": "4.0.3"
   },

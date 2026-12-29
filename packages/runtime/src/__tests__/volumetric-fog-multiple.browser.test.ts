@@ -11,11 +11,18 @@ import {
 } from '@forgeax/engine-render';
 import { propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import type { TextureAsset } from '@forgeax/engine-types';
+import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import { createRenderer } from '../createRenderer';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
+
+async function createRenderer(...args: Parameters<typeof constructRuntimeRendererHost>) {
+  const r = await constructRuntimeRendererHost(...args);
+  return r.ok ? ok(r.value.renderer) : r;
+}
+
 import { testAssets } from './helpers/runtime-assets';
 
 it('renders overlapping local fog, independently removes owners, and retires the collection', async () => {

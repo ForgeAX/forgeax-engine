@@ -2,6 +2,7 @@
 // the former 48-light view-uniform limit shades its own patch, through light-table changes.
 
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   type KernelStandardLightInput,
   KernelStandardSceneRenderer,
@@ -10,6 +11,7 @@ import {
   kernelMat4Perspective,
   packKernelMeshVertices,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const GRID = 16;
@@ -96,6 +98,7 @@ describe('standard renderer local lights beyond the former fixed limit', () => {
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       renderer.ensureMesh({ key: 'floor', vertices: FLOOR_VERTS, indices: FLOOR_INDICES }).unwrap();
       renderer

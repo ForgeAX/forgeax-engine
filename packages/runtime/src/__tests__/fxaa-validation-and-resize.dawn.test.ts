@@ -1,4 +1,5 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { testAssets } from './helpers/runtime-assets';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 // fxaa-validation-and-resize.dawn.test.ts - feat-20260528-fxaa-post-processing
@@ -185,6 +186,7 @@ describe('feat-20260528-fxaa-post-processing M3 w17: AC-07 validation + AC-08 re
     let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
       host = await createKernelCompatRenderer(mockCanvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         outputFormat: 'rgba8unorm',
         bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
@@ -321,6 +323,7 @@ describe('feat-20260528-fxaa-post-processing M3 w17: AC-07 validation + AC-08 re
     let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
       host = await createKernelCompatRenderer(mockCanvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         outputFormat: 'rgba8unorm',
         bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,

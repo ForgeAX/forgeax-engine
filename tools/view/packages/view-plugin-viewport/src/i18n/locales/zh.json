@@ -24,7 +24,7 @@
     "lightingG": "G",
     "lightingB": "B",
     "execution": "场景运行",
-    "navigation": "WASD/QE 移动 · Shift 加速 · 右键观察/飞行 · 滚轮调速 · F 聚焦",
+    "navigation": "滚轮缩放 · 中键平移 · Alt+左键轨道 · 右键观察(WASD/QE 移动 · 滚轮调速) · F 聚焦",
     "play": "运行",
     "stop": "停止",
     "eject": "脱离控制",
@@ -56,6 +56,13 @@
     "outputScreenAo": "屏幕 AO",
     "outputEmissive": "自发光",
     "outputDepth": "深度",
-    "outputUnavailable": "当前后端不支持 GBuffer 可视化"
+    "outputUnavailable": "当前后端不支持 GBuffer 可视化",
+    "caveats": {
+      "screen-ao-disabled": "屏幕 AO 未开启",
+      "forward-only-omitted": "已忽略仅前向物体",
+      "msaa-suspended-for-gbuffer": "已暂停 MSAA",
+      "roughness-includes-specular-aa": "粗糙度含镜面抗锯齿",
+      "geometric-normal-unavailable-in-compact-gbuffer": "紧凑 GBuffer 无几何法线"
+    }
   }
 }

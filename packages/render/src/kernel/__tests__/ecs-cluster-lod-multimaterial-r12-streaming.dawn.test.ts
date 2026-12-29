@@ -22,6 +22,7 @@ import {
   validateSceneGeometryInventory,
   verifyRawRoutingHitsAgainstReferenceMask,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Name, propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -219,6 +220,7 @@ describe.skipIf(SKIP_DAWN)(
     it('preserves multi-material sections across root-only startup, missing-1-page, out-of-order B/A/C arrival, eviction, reload, non-zero batch indices, slot swaps, single-instance overflow, GBuffer/VB, and side-lit shadow (0 missing roof pixels)', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 512,

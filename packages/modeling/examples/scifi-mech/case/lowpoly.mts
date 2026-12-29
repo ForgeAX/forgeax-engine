@@ -3,7 +3,7 @@ import { buildLowpoly } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
 import { bakeMaps } from '@forgeax/engine-modeling/bake';
 import { diffMeshes, type PerspectiveView, silhouetteIoU } from '@forgeax/engine-modeling/recipes';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { check, HIGH, LOW } from '../kit.ts';
 import { GROUPS, type Group } from '../mech.ts';
 import { buildGroup, exportDump, HIGH_NORMALS, LOW_NORMALS, tris } from '../pipeline.ts';

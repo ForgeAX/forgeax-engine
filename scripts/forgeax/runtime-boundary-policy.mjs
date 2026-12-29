@@ -55,10 +55,7 @@ export const NODE_SOURCE_SCOPES = new Map([
 ]);
 
 export const SOURCE_ASSET_PRODUCERS = new Map([
-  [
-    'packages/render/src/terrain/layer-bake.ts',
-    'Render tsup text loader owns Terrain WGSL inlining',
-  ],
+  ['packages/terrain/src/render.ts', 'Terrain tsup text loader owns Terrain WGSL inlining'],
   [
     'packages/shader/src/scene-velocity-source.ts',
     'Shader tsup text loader owns velocity WGSL inlining',
@@ -71,6 +68,13 @@ export const SOURCE_ASSET_PRODUCERS = new Map([
     'packages/shader/src/hzb-ssr-ssao-wgsl.ts',
     'Shader tsup text loader owns HZB, SSR and SSAO WGSL inlining',
   ],
+  [
+    'packages/shader/src/hzb-ssr-common-wgsl.ts',
+    'Shader tsup text loader owns shared HZB/SSR/SSAO WGSL helpers',
+  ],
+  ['packages/shader/src/hzb-wgsl.ts', 'Shader tsup text loader owns HZB WGSL inlining'],
+  ['packages/shader/src/ssr-wgsl.ts', 'Shader tsup text loader owns SSR WGSL inlining'],
+  ['packages/shader/src/ssao-gtao-wgsl.ts', 'Shader tsup text loader owns SSAO/GTAO WGSL inlining'],
   [
     'packages/shader/src/atmosphere-source.ts',
     'Shader tsup text loader owns atmosphere WGSL inlining',
@@ -212,7 +216,11 @@ export function sourceAuthority(file) {
       HOST_ENVIRONMENT_ENTRIES.has(sourceFile) ||
       [...NODE_SOURCE_SCOPES.keys()].some((prefix) => sourceFile.startsWith(prefix)),
     metadata: owner?.startsWith('vite-plugin-') === true,
-    assets: SOURCE_ASSET_PRODUCERS.has(file),
+    assets:
+      SOURCE_ASSET_PRODUCERS.has(file) ||
+      file.startsWith('packages/shader/src/kernel/wgsl-slices/') ||
+      file.startsWith('packages/shader/src/embedded/') ||
+      /^packages\/shader\/src\/render-assets-[a-z-]+\.ts$/.test(file),
   };
 }
 
@@ -237,9 +245,13 @@ export function isBuildTool(specifier) {
 
 const ENGINE_DEPENDENCY_SPECIFIER = /^@forgeax\/engine(?:-|\/|$)/;
 const GEOMETRY_WASM_FORBIDDEN_PATTERN =
-  /modeling_kernel(?:_poly)?\.wasm|@forgeax\/modeling-kernel\/wasm|@forgeax\/modeling-kernel-wasm/;
+  /modeling_kernel(?:_[a-z0-9]+)?\.wasm|@forgeax\/modeling-kernel\/wasm|@forgeax\/modeling-kernel-wasm/;
+const GEOMETRY_KERNEL_FORBIDDEN_IMPORT =
+  /^@forgeax\/modeling-kernel(?:\/(?:poly|core|offline|solid))?$|^@forgeax\/engine(?:-|\/)modeling(?:\/|$)/;
 const POLY_FULL_WASM_FORBIDDEN_PATTERN =
   /(?:^|[^_A-Za-z0-9])modeling_kernel\.wasm(?:\.gz)?(?![_A-Za-z0-9])|@forgeax\/modeling-kernel\/wasm(?!\/poly)/;
+const CORE_OTHER_WASM_FORBIDDEN_PATTERN =
+  /(?:^|[^_A-Za-z0-9])modeling_kernel(?:_(?:poly|offline|full))?\.wasm(?:\.gz)?(?![_A-Za-z0-9])|@forgeax\/modeling-kernel\/wasm(?!\/solid(?![_A-Za-z0-9/-]))/;
 
 export function checkModelingKernelManifestBoundary(name, manifest) {
   if (name !== 'modeling-kernel' && manifest.name !== '@forgeax/modeling-kernel') return [];
@@ -291,7 +303,7 @@ export function isForbiddenModelingKernelImport(specifier) {
 }
 
 export function isForbiddenGeometryRootKernelImport(specifier) {
-  return specifier === '@forgeax/modeling-kernel';
+  return GEOMETRY_KERNEL_FORBIDDEN_IMPORT.test(specifier);
 }
 
 export function findGeometryWasmReferenceLine(source) {
@@ -314,6 +326,22 @@ export function findPolyFullWasmReferenceLine(source) {
   const lines = source.split(/\r?\n/);
   for (let index = 0; index < lines.length; index += 1) {
     if (POLY_FULL_WASM_FORBIDDEN_PATTERN.test(lines[index])) return index + 1;
+  }
+  return undefined;
+}
+
+export function isCoreWasmIsolatedFile(file) {
+  return (
+    file === 'packages/modeling-kernel/src/wasm-solid.ts' ||
+    file === 'packages/modeling-kernel/wasm-solid-node.mjs' ||
+    /^packages\/modeling-kernel\/dist\/wasm-solid(?:\.|\/)/.test(file)
+  );
+}
+
+export function findCoreOtherWasmReferenceLine(source) {
+  const lines = source.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    if (CORE_OTHER_WASM_FORBIDDEN_PATTERN.test(lines[index])) return index + 1;
   }
   return undefined;
 }

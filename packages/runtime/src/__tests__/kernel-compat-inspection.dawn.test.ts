@@ -10,6 +10,7 @@ import {
   TRANSPARENCY_SORTED,
   TRANSPARENCY_WEIGHTED_BLENDED,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -76,6 +77,7 @@ describe('kernel compat renderer: transparency, debug-draw host and bounds inspe
       assets,
       width: 64,
       height: 64,
+      renderPlugins: [standard3dBrowserPlugin()],
     });
     expect(created.ok).toBe(true);
     if (!created.ok) return;
@@ -136,6 +138,7 @@ describe('kernel compat renderer: transparency, debug-draw host and bounds inspe
       assets,
       width: 32,
       height: 16,
+      renderPlugins: [standard3dBrowserPlugin()],
     });
     expect(created.ok).toBe(true);
     if (!created.ok) return;
@@ -211,6 +214,7 @@ describe('kernel compat renderer: transparency, debug-draw host and bounds inspe
       assets,
       width: 32,
       height: 32,
+      renderPlugins: [standard3dBrowserPlugin()],
     });
     expect(created.ok).toBe(true);
     if (!created.ok) return;

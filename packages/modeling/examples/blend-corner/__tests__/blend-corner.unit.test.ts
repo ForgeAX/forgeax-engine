@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
-import type { Model, Tuple3 } from '@forgeax/engine-modeling';
+import type { Model } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { type NurbsSurface, nurbs } from '@forgeax/engine-modeling/surface';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, recordingSessions } from '../../case/record';

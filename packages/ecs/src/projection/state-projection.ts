@@ -208,7 +208,7 @@ class CurrentStateProjection implements StateProjection {
   changed(entity: EntityHandle, component: Component): boolean {
     const id = componentId(component);
     if ((this.#owner.componentMutationEpochs[id] ?? 0) <= this.#acceptedEpoch) return false;
-    return (this.#owner.getComponentChange(entity, id)?.changed ?? -1) > this.#acceptedEpoch;
+    return this.#owner.getChangedEpoch(entity, id) > this.#acceptedEpoch;
   }
   invalidate(): void {
     this.#readToken++;

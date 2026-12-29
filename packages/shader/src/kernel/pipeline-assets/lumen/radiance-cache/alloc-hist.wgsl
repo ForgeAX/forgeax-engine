@@ -102,7 +102,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec4<i32>(wc, i32(clipmap)),
         vec4<f32>(0.0, 0.0, 0.0, 0.0),
         vec4<u32>(frame_num, RC_FRAME_NEVER_TRACED, 1u, 0u),
-        vec4<u32>(0u),
+        vec4<u32>(0u, 0u, idx, 0u),
       );
       let probe_center = (vec3<f32>(wc) + vec3<f32>(0.5)) * spacing;
       let trace_cost = select(

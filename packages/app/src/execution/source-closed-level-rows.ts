@@ -8,10 +8,7 @@ import {
   publicationAssetPayloadTransfers,
 } from '@forgeax/engine-runtime/internal/publication';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import {
-  type LevelRenderSelection,
-  LevelViewObsoleteError,
-} from '../levels/candidate-render-source';
+import type { LevelRenderSelection } from '../levels/candidate-render-source';
 import {
   CLOSED_LEVEL_ROWS_PER_CHUNK,
   type ClosedLevelAttempt,
@@ -24,6 +21,7 @@ import {
   type ClosedLevelRowRequest,
   sameClosedLevelRowIdentity,
 } from './closed-level-row-protocol';
+import { LevelViewObsoleteError } from './level-work-constants';
 
 type Receipt = ClosedLevelRowReceipt['result'];
 type Session = Pick<ClosedLevelRowIdentity, 'publication' | 'worldIdentity'> & {

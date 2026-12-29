@@ -4,6 +4,22 @@ import { useCompileCache } from './compile-cache.js';
 // Before any other module of the CLI is loaded.
 useCompileCache();
 
+// Suppress Node's ExperimentalWarning for stripTypeScriptTypes so CLI stderr stays clean for JSON piping.
+{
+  const originalEmit = process.emit.bind(process);
+  process.emit = ((event: string | symbol, ...args: unknown[]) => {
+    if (
+      event === 'warning' &&
+      args[0] instanceof Error &&
+      args[0].name === 'ExperimentalWarning' &&
+      args[0].message.includes('stripTypeScriptTypes')
+    ) {
+      return false;
+    }
+    return originalEmit(event as never, ...(args as never[]));
+  }) as typeof process.emit;
+}
+
 const rawArgs = process.argv.slice(2);
 
 if (rawArgs[0] === '--__forgeax-backend') {
@@ -112,11 +128,13 @@ if (rawArgs[0] === '--__forgeax-backend') {
   await new Promise<void>((resolveFlush) => process.stderr.write('', () => resolveFlush()));
   process.exit();
 } else {
-  const { detectFastPathCommand, runFastPathCli } = await import('./cli-fast-path.js');
+  const { detectFastPathCommand, runFastPathCli, runResidentFastPathCli } = await import(
+    './cli-fast-path.js'
+  );
   const fastResult =
     detectFastPathCommand(rawArgs) !== undefined
       ? await runFastPathCli(rawArgs, { presentation: 'compact' })
-      : undefined;
+      : await runResidentFastPathCli(rawArgs, { presentation: 'compact' });
   const result =
     fastResult ??
     (await (await import('./unified-cli.js')).runUnifiedCli(rawArgs, { presentation: 'compact' }));

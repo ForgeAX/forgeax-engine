@@ -12,17 +12,57 @@
 // Related: requirements §AC-06 / §AC-14; plan-strategy §M3 + D-P5;
 //          plan-tasks.json w8 acceptanceCheck.
 
-import type { AssetError, MeshAsset } from '@forgeax/engine-types';
-import { err, type Result } from '@forgeax/engine-types';
+import { box3 } from '@forgeax/engine-math';
+import type { AssetError, MeshAsset, VertexAttributeMap } from '@forgeax/engine-types';
+import { err, ok, type Result } from '@forgeax/engine-types';
 import { degenerate } from './box';
 import { poleGridIndices, writeQuadGrid } from './grid-indices';
 import {
   createPrimitiveAttributes,
   finishPrimitiveMesh,
   type PrimitiveAttributes,
+  primitiveMeshWithIndices,
   set2,
   set3,
 } from './primitive-attributes';
+import { packInterleavedVertexAttributes } from './vertex-attribute-layout';
+
+/** Exact analytical orthonormal vec4 tangents for cylinders/cones when tiny radii fall below UV area epsilon. */
+function computeAnalyticalCylinderTangents(
+  rs: number,
+  hs: number,
+  topCap: boolean,
+  bottomCap: boolean,
+): Float32Array {
+  const capCount = Number(topCap) + Number(bottomCap);
+  const tangents = new Float32Array(((rs + 1) * (hs + 1) + capCount * (rs + 2)) * 4);
+  let vIdx = 0;
+  for (let iy = 0; iy <= hs; iy++) {
+    for (let ix = 0; ix <= rs; ix++) {
+      const theta = (ix / rs) * Math.PI * 2;
+      const off = vIdx * 4;
+      tangents[off] = Math.cos(theta);
+      tangents[off + 1] = 0;
+      tangents[off + 2] = -Math.sin(theta);
+      tangents[off + 3] = -1;
+      vIdx++;
+    }
+  }
+  const writeCapTangents = (direction: 1 | -1) => {
+    const w = -direction;
+    for (let k = 0; k < rs + 2; k++) {
+      const off = vIdx * 4;
+      tangents[off] = 1;
+      tangents[off + 1] = 0;
+      tangents[off + 2] = 0;
+      tangents[off + 3] = w;
+      vIdx++;
+    }
+  };
+  if (topCap) writeCapTangents(1);
+  if (bottomCap) writeCapTangents(-1);
+  return tangents;
+}
 
 /** Write one cap fan (centre + ring) at `vIdx`/`iIdx`; returns the next cursors. */
 function writeCap(
@@ -68,7 +108,14 @@ export function createCylinderGeometry(
   heightSegments: number = 1,
   openEnded: boolean = false,
 ): Result<MeshAsset, AssetError> {
-  if (radiusTop < 0 || radiusBottom < 0 || height <= 0)
+  if (
+    !Number.isFinite(radiusTop) ||
+    !Number.isFinite(radiusBottom) ||
+    !Number.isFinite(height) ||
+    radiusTop < 0 ||
+    radiusBottom < 0 ||
+    height <= 0
+  )
     return err(
       degenerate(`radiusTop=${radiusTop}, radiusBottom=${radiusBottom}, height=${height}`),
     );
@@ -110,7 +157,29 @@ export function createCylinderGeometry(
   if (topCap) writeCap(attributes, indices, radiusTop, 1, halfHeight, rs, cursor);
   if (bottomCap) writeCap(attributes, indices, radiusBottom, -1, halfHeight, rs, cursor);
 
-  return finishPrimitiveMesh(attributes, indices);
+  const finished = finishPrimitiveMesh(attributes, indices);
+  if (finished.ok) return finished;
+
+  // Near-zero radii or thin heights can put every triangle below the UV tangent area threshold;
+  // fall back to exact analytical orthonormal cylinder/cone tangents instead of failing.
+  const vertexCount = attributes.position.length / 3;
+  const fullAttrs: VertexAttributeMap = {
+    position: attributes.position,
+    normal: attributes.normal,
+    uv: attributes.uv,
+    tangent: computeAnalyticalCylinderTangents(rs, hs, topCap, bottomCap),
+  };
+  const packed = packInterleavedVertexAttributes(fullAttrs, vertexCount);
+  if (!packed.ok) return packed;
+  return ok(
+    primitiveMeshWithIndices(
+      packed.value.vertices,
+      fullAttrs,
+      vertexCount,
+      indices,
+      box3.fromPositions(box3.create(), attributes.position),
+    ),
+  );
 }
 
 /** A cone has one cylindrical side with a zero top radius. */
@@ -121,8 +190,8 @@ export function createConeGeometry(
   heightSegments: number = 1,
   openEnded: boolean = false,
 ): Result<MeshAsset, AssetError> {
-  if (radius <= 0) return err(degenerate(`radius=${radius}`));
-  if (height <= 0) return err(degenerate(`height=${height}`));
+  if (!Number.isFinite(radius) || radius <= 0) return err(degenerate(`radius=${radius}`));
+  if (!Number.isFinite(height) || height <= 0) return err(degenerate(`height=${height}`));
   return createCylinderGeometry(0, radius, height, radialSegments, heightSegments, openEnded);
 }
 

@@ -27,6 +27,7 @@ import {
   PASS_TAG_GBUFFER,
   type Result,
 } from './kernel-primitives.js';
+import { resolveDeferredGbufferPassShader } from './pass-shader-resolution.js';
 import {
   applyPassViewportScissor,
   type DeferredGBufferTargets,
@@ -362,13 +363,11 @@ function emitRigidDeferredGbufferRanges(
 }
 
 function selectCustomDeferredQueueShader(
+  frame: KernelStandardPipelineFrame,
   entry: KernelStandardPipelineFrame['customDeferredGbufferQueues'][number],
   variant: DeferredGbufferVariant,
-): ShaderProgramId {
-  const shaders = (variant.withTemporal ? entry.temporal : undefined) ?? entry;
-  if (variant.compact) return shaders.compactShaderId ?? shaders.shaderId;
-  if (variant.hasSubsurfaceContext) return shaders.fullSssShaderId ?? shaders.shaderId;
-  return shaders.shaderId;
+): ShaderProgramId | undefined {
+  return resolveDeferredGbufferPassShader(frame, entry, variant).shaderId;
 }
 
 function emitSkinnedDeferredGbufferRanges(
@@ -438,7 +437,6 @@ function createDeferredGbufferDrawEncoder(
     const mask = frame.camera.cullMask ?? 0xffff_ffff;
     const textured = frame.hasTexturedMaterial === true;
     const rigidShader = selectDeferredRigidShader(frame.shaders, variant, textured);
-    const skinnedShader = selectDeferredSkinnedShader(frame.shaders, variant, textured);
     const occlusionFlags = resolveDeferredOcclusionFlags(frame, twoPhase, occlusionEnabled);
     const useDirectRowIndirect =
       !twoPhase &&
@@ -531,8 +529,8 @@ function createDeferredGbufferDrawEncoder(
       const entry = frame.customDeferredGbufferQueues[q];
       if (entry === undefined) continue;
       if (entry.skinned === true && frame.skinnedObjectCount <= 0) continue;
-      const customShaderId = selectCustomDeferredQueueShader(entry, variant);
-      if (customShaderId === 0) continue;
+      const customShaderId = selectCustomDeferredQueueShader(frame, entry, variant);
+      if (customShaderId === undefined) continue;
       if (!tryIndirectGbuf(entry.queue, entry.queue, customShaderId)) {
         pass.drawRenderers({
           cullId: frame.mainCullId,
@@ -549,7 +547,10 @@ function createDeferredGbufferDrawEncoder(
         });
       }
     }
-    emitSkinnedDeferredGbufferRanges(emitGbufRange, frame, skipForwardOnlyQueue, skinnedShader);
+    if (frame.skinnedObjectCount > 0) {
+      const skinnedShader = selectDeferredSkinnedShader(frame.shaders, variant, textured);
+      emitSkinnedDeferredGbufferRanges(emitGbufRange, frame, skipForwardOnlyQueue, skinnedShader);
+    }
     if (includeClusterLod && clusterRowSliceBgs.length > 0) {
       encodeDeferredClusterLodDraws(
         pass,
@@ -577,8 +578,8 @@ function encodeDeferredClusterLodDraws(
   for (let q = 0; q < frame.customDeferredGbufferQueues.length; q++) {
     const entry = frame.customDeferredGbufferQueues[q];
     if (entry === undefined || entry.skinned === true) continue;
-    const cId = selectCustomDeferredQueueShader(entry, variant);
-    if (cId !== 0) {
+    const cId = selectCustomDeferredQueueShader(frame, entry, variant);
+    if (cId !== undefined) {
       customShaderByQueue ??= new Map<number, ShaderProgramId>();
       customShaderByQueue.set(entry.queue, cId);
     }

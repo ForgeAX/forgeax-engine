@@ -1,7 +1,7 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type FaceSelector, model, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, model, sel } from '@forgeax/engine-modeling/edit';
 import type { MeshDiff } from '@forgeax/engine-modeling/recipes';
 import { createModelingTools, type ModelDiffReport } from '@forgeax/engine-modeling/tools';
 import { PNG } from 'pngjs';

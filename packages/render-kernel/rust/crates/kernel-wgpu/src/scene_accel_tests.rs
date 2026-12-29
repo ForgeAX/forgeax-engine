@@ -632,6 +632,7 @@ fn multi_view_tlas_gpu_executor_updates_membership_when_view1_moves() {
             submeshes: Vec::new(),
             vertex_streams: Vec::new(),
             label: Some("test.mv.tri".to_owned()),
+            ..Default::default()
         },
         &vb_bytes,
         None,
@@ -688,4 +689,173 @@ fn multi_view_tlas_gpu_executor_updates_membership_when_view1_moves() {
     exec.set_rt_cull_config(cfg);
     exec.prepare_scene_acceleration(&scene, &rt_cmd, 1).unwrap();
     assert_eq!(exec.scene_accel_stats().tlas_instance_count, 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn compute_mesh_rt_triangles_applies_per_submesh_base_vertex() {
+    use forgeax_render_kernel_core::scene::SubmeshRange;
+
+    // 6 interleaved 12B position-only vertices:
+    //   0..3 -> XY triangle facing +Z (0,0,0), (1,0,0), (0,1,0)
+    //   3..6 -> XZ triangle facing +Y (0,0,0), (0,0,1), (1,0,0)
+    let verts: [[f32; 3]; 6] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+    ];
+    let mut vb = Vec::with_capacity(verts.len() * 12);
+    for p in verts {
+        for c in p {
+            vb.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    // Both submeshes reuse local indices [0, 1, 2]; submesh 1 uses base_vertex = 3.
+    let indices = [0u32, 1, 2, 0, 1, 2];
+    let submeshes = [
+        SubmeshRange {
+            first_index: 0,
+            index_count: 3,
+            base_vertex: 0,
+            first_vertex: 0,
+            vertex_count: 3,
+        },
+        SubmeshRange {
+            first_index: 3,
+            index_count: 3,
+            base_vertex: 3,
+            first_vertex: 0,
+            vertex_count: 3,
+        },
+    ];
+    let tris = compute_mesh_rt_triangles(
+        &vb,
+        6,
+        0,
+        12,
+        None,
+        Some(&indices),
+        Some(&submeshes),
+        0,
+    )
+    .expect("packed triangles with base_vertex");
+    assert_eq!(tris.len(), 2);
+    assert_eq!(
+        tris[0][9],
+        pack_oct_snorm2x16([0.0, 0.0, 1.0]),
+        "submesh 0 face normal must be +Z"
+    );
+    assert_eq!(
+        tris[1][9],
+        pack_oct_snorm2x16([0.0, 1.0, 0.0]),
+        "submesh 1 face normal must be +Y via base_vertex=3"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn far_field_wpo_row_routes_to_far_field_tlas_without_vanishing() {
+    use crate::executor::WgpuKernelExecutor;
+    use crate::types::{NativeMaterialDesc, NativeMeshDesc};
+    use forgeax_render_kernel_core::planner::PHYS_DEF_BINDING_SET;
+    use forgeax_render_kernel_core::scene::{
+        RetainedRenderScene, OBJ_FLAG_RAY_TRACING_FAR_FIELD, OBJ_FLAG_VISIBLE,
+    };
+    const BINDING_KIND_SCENE_TLAS: u32 = 6;
+
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    if !exec.ray_query_supported() {
+        return;
+    }
+
+    let tri_vb: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
+    let mut vb_bytes = Vec::with_capacity(tri_vb.len() * 4);
+    for v in tri_vb {
+        vb_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    exec.create_mesh(
+        95_001,
+        &NativeMeshDesc {
+            vertex_layout_id: 0,
+            vertex_count: 3,
+            index_count: 0,
+            is_uint32_index: false,
+            topology: 0,
+            submeshes: Vec::new(),
+            vertex_streams: Vec::new(),
+            label: Some("test.ff.wpo".to_owned()),
+            ..Default::default()
+        },
+        &vb_bytes,
+        None,
+    );
+    exec.create_material(
+        95_010,
+        &NativeMaterialDesc {
+            shader_program_id: 1,
+            layout_family_id: 1,
+            render_state_bits: 1,
+            variant_flags: 0,
+            queue: 1001,
+            base_color_texture_id: None,
+            normal_texture_id: None,
+            metallic_roughness_texture_id: None,
+            emissive_texture_id: None,
+            occlusion_texture_id: None,
+            sampler_id: None,
+            dynamic_texture_ids: Vec::new(),
+            custom_bindings: Vec::new(),
+            label: Some("test.ff.wpo.mat".to_owned()),
+        },
+        &[0u8; 64],
+    );
+    // Attach a WPO compute shader to the material used by a FarField proxy.
+    exec.set_material_rt_wpo_shader(95_010, Some(95_099));
+
+    let mut scene = RetainedRenderScene::new();
+    scene.object_ids.push(1);
+    scene.mesh_ids.push(95_001);
+    scene.material_ids.push(95_010);
+    scene.layer_masks.push(1);
+    scene
+        .obj_flags
+        .push(OBJ_FLAG_VISIBLE | OBJ_FLAG_RAY_TRACING_FAR_FIELD);
+    scene.skin_slots.push(0);
+    scene.submesh_start.push(0);
+    scene.submesh_count.push(0);
+    scene.draw_params.push([0.0; 8]);
+    scene.local_aabb_min.push([-1.0, -1.0, -1.0]);
+    scene.local_aabb_max.push([1.0, 1.0, 1.0]);
+    scene.world_aabb_min.push([-1.0, -1.0, 500.0]);
+    scene.world_aabb_max.push([1.0, 1.0, 502.0]);
+    scene.transforms.push([
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 501.0, 1.0,
+    ]);
+
+    let rt_cmd = [
+        (6u32 << 16) | u32::from(PHYS_DEF_BINDING_SET),
+        1u32,
+        1u32,
+        BINDING_KIND_SCENE_TLAS << 16,
+        0u32,
+        0u32,
+    ];
+    exec.prepare_scene_acceleration(&scene, &rt_cmd, 1).unwrap();
+    let stats = exec.scene_accel_stats();
+    assert_eq!(
+        stats.tlas_instance_count, 0,
+        "FarField WPO proxy must not appear in near-field TLAS"
+    );
+    assert_eq!(
+        stats.far_field_instance_count, 1,
+        "FarField WPO proxy must route to blas_by_key and remain present in far_field_tlas"
+    );
 }

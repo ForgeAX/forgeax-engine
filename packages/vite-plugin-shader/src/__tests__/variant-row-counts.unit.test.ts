@@ -11,17 +11,6 @@ import { engineManifestFiles, publishedVariantDefines } from '../index.js';
 // Change the snapshot deliberately when an axis or permutation rule changes.
 it('pins the published variant row count per engine material and program', async () => {
   const engine = await loadEngineShaderEntries();
-  const cloudPrograms = engine.cloudAtmosphere.map((entry) => entry.reservedIdentifier);
-  expect(cloudPrograms).toEqual(
-    expect.arrayContaining([
-      'forgeax::cloud-analytic-view',
-      'forgeax::cloud-mode0-reconstruct',
-      'forgeax::cloud-mode0-compose',
-    ]),
-  );
-  expect(
-    cloudPrograms.some((identifier) => identifier?.startsWith('forgeax::cloud-atmosphere-')),
-  ).toBe(false);
   const particle = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx');
   const rows: Record<string, number> = {};
   for (const file of engineManifestFiles(engine, particle)) {

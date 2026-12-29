@@ -26,6 +26,8 @@ Cooked section coordinates, bounds and active layers derive from `TerrainSection
 | Detail weights | Optional sampled linear RGBA8 mask; channels use author layer order, repeat in Terrain-local metres |
 | Layers | Weight, height-adjusted weight, then ordered alpha composition; zero weight uses Standard defaults |
 | Layer period | Optional `period` per layer: texture repeat in Terrain-local metres, continuous across sections. Omitted, a layer repeats once per subsection. ID-encoded layers share one period |
+| Layer projection & macro | Optional per-layer `projection: 'planar' \| 'triplanar'` (`triplanarSharpness` in `[1, 16]`, default `4`) prevents steep-slope stretching; optional `macroPeriod` + `macroVariation` (`[0, 1]`) samples the same baked layer arrays with rotated UVs and inverse-rotated normals at low frequency to break up mid/far tiling without extra bindings |
+| Custom terrain surface | Optional terrain-level `surfaceWgsl` (`<= 16,384` chars declaring `fn evaluate_terrain_surface(in: TerrainSurfaceInput, base: TerrainSurface) -> TerrainSurface`) and `surfaceParams: [f32, f32, f32, f32]`, evaluated post-layer-blend before Standard PBR lighting on both WebGPU and WebGL2 GPU paths with zero overhead when omitted |
 | Active budget | Ordinary controls: at most four active layers per subsection; ID controls: 1–32 original author layers with at most three candidates per fine control triangle |
 | Height | One root RGBA8 atlas stores exact little-endian f32 height bytes; near-square section tiles retain their addresses across all mips, independent of author aspect ratio |
 | Bounds | Independent conservative source min/max, never averaged height mip bounds |
@@ -47,7 +49,7 @@ The runtime source adapter accepts resident RGBA8 2D data and encoded textures t
 
 ## Optional detail weights
 
-Set `weightDetail: { texture, period, strength }` on a source with up to four weight-blended layers and the ordinary `weights` control encoding. `texture` resolves to a linear `rgba8unorm` 2D asset or GPU Texture output in the same dependency closure. A single repeat sampler and texture are shared across sections. A strength of zero gives neutral bias, and the upper bound is four log2 weight units.
+Set `weightDetail: { texture, period, strength }` on a source with weight- or height-blended layers (up to four layers on `weights` encoding, or 1–32 layers on `ids` encoding where channels map by `authorLayer & 3`). `texture` resolves to a linear `rgba8unorm` 2D asset or GPU Texture output in the same dependency closure. A single repeat sampler and texture are shared across sections. A strength of zero gives neutral bias, and the upper bound is four log2 weight units.
 
 The color pass multiplies author weights by $2^{(2d-1)s}$ for the corresponding detail channel $d$ and strength $s$, then preserves the original total weight. An absent layer stays absent, including on sections that omit it from their active roster. The GPU samples the texture in Terrain-local XZ metres with filtering and implicit mip selection. Height, collision and authored controls retain the same data.
 
@@ -57,8 +59,8 @@ The color pass multiplies author weights by $2^{(2d-1)s}$ for the corresponding 
 
 | Fact | ID contract |
 |:--|:--|
-| Eligible input | Pure weight layers; every weight group nonzero and normalized, or the entire field zero |
-| Rejection | Height/alpha, mixed zero coverage, invalid budget or loss beyond budget; no silent fallback |
+| Eligible input | Weight and height-blended layers (optionally with `weightDetail`); every weight group nonzero and normalized, or the entire field zero |
+| Rejection | Ordered alpha, mixed zero coverage, invalid budget or loss beyond budget; no silent fallback |
 | Control | RGBA8unorm mip0: R bottom author ID, G top author ID, BA unsigned 16-bit top weight; 255 is the Standard default |
 | Repair | Fixed 10→01 triangles; retain bottom IDs and remove top candidates deterministically until each triangle has at most three IDs |
 | Edges | Repair one global author-resolution grid before copying shared subsection nodes |
@@ -80,7 +82,7 @@ Canonical closure admission re-derives controls and verifies each section's mate
 
 The owning plugin registers `Terrain` in `World.components` through its ordinary component lease; a directly constructed World uses `world.components.register(Terrain).unwrap()`. One entity retains a managed Terrain asset handle. `assets.create({ kind: 'terrain', ...source })` accepts author height/weight arrays and managed layer handles without a Catalog. Engine assembles the domain decoders for its derived outputs. A standalone `AssetRegistry` must install `samplerContribution` from Render before creating or editing the closure; a missing owner rejects the whole candidate without publishing any outputs. Pack source GUIDs are linked once during loading. The root and all derived outputs are admitted atomically before rendering. Render expands a view-local section draw roster, selects continuous screen-size LOD and clamps to resident levels. Adjacent edges use the coarser of their two LODs. The shared kernel morphs XZ and decoded height using `2^k − 1` normalization; Standard color, GBuffer, depth, temporal and shadow use the same surface coordinates.
 
-`terrainHeight(source, x, z)` queries author triangles. It returns `undefined` outside the source; it is not a display-height query. `terrainHeightfield(source)` converts author samples to the backend's column-major rectangular matrix.
+`terrainHeight(source, x, z)` queries author triangles. It returns `undefined` outside the source; it is not a display-height query. `terrainNormal(source, x, z, mode?)` (`'smooth'` or `'triangle'`), `terrainSlope(source, x, z, mode?)`, `terrainLayerWeights(source, x, z)`, and `terrainSampleWorld(source, worldX, worldZ, origin?, mode?)` provide matching local and world-space surface queries. `scatterOnTerrain(source, options)` generates deterministic grounded `{ pos, quat, scale, normal, slope, layerWeight }` placements filtered by layer weight, elevation, slope, bounds, and circular exclusions, directly consumable by `InstanceBatcher.add(p)`. `terrainHeightfield(source)` converts author samples to the backend's column-major rectangular matrix.
 
 `querySubmittedTerrainHeight(receipt, { entity, x, z, view?, expectedAsset?, expectedVersion? })` from `@forgeax/engine/render` reconstructs the canonical sampled, morphed triangles identified by the completed receipt. Multiple camera views require an explicit view key. It fails for unissued, failed, pending, stale-generation or expired receipts and for terrain that was not drawn. `expectedAsset` and `expectedVersion` optionally fence the exact ECS root handle and captured source version, including held views after replacement. Each Renderer retains eight terrain receipts, with owned CPU height bytes and no backend resources. Held views retain their previously drawn surface. LOD/mip/revision changes reject temporal deformation history and mark reactive coverage.
 

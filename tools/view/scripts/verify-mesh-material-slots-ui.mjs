@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
+import { createFixturePng } from './fixture-png.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const output = resolve(process.env.FORGEAX_EVIDENCE_DIR ?? '/tmp/mesh-material-slots-ui');
@@ -12,11 +13,12 @@ const temporary = await mkdtemp(resolve(tmpdir(), 'view-mesh-slots-'));
 let browser, server, page;
 try {
   await mkdir(output, { recursive: true });
-  await build({ absWorkingDir: root, entryPoints: ['test/fixtures/mesh-material-slots-ui.tsx'], outfile: resolve(temporary, 'ui.js'),
+  await build({ absWorkingDir: root, entryPoints: ['__tests__/fixtures/mesh-material-slots-ui.tsx'], outfile: resolve(temporary, 'ui.js'),
     bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
+  const thumbnailPng = createFixturePng(128, 128, [48, 132, 224]);
   server = createServer(async (request, response) => {
     if (request.url === '/') { response.setHeader('content-type', 'text/html'); response.end('<!doctype html><html lang="en" data-theme="light"><meta charset="utf-8"><link rel="icon" href="data:,"><link rel="stylesheet" href="/ui.css"><style>body{margin:0}#app{width:360px;height:900px}</style><div id="app"></div><script type="module" src="/ui.js"></script></html>'); return; }
-    if (request.url === '/thumbnail.png') { response.setHeader('content-type', 'image/png'); response.end(await readFile(resolve(root, 'packages/view-components/src/story-assets/fantasy-azure.png'))); return; }
+    if (request.url === '/thumbnail.png') { response.setHeader('content-type', 'image/png'); response.end(thumbnailPng); return; }
     if (!['/ui.js', '/ui.css'].includes(request.url)) { response.writeHead(404).end(); return; }
     response.setHeader('content-type', request.url.endsWith('.css') ? 'text/css' : 'text/javascript');
     response.end(await readFile(resolve(temporary, request.url.slice(1))));

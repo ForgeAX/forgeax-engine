@@ -1,4 +1,7 @@
 // Browser acceptance composition; deliberately not a product startup API.
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { startView } from '../dist/modules/index.mjs';
 import { VIEW_WORKSPACE_TAB_ID } from '../dist/modules/workspace/contract.mjs';
 import { openViewProject } from '../src/view-project-open.ts';
@@ -24,16 +27,33 @@ export async function startViewLiveIntegration({ page, projectRoot, config = {} 
   if (typeof projectRoot !== 'string' || !projectRoot) {
     throw new TypeError('View requires a project root');
   }
-  const { devKitWorkspacePlugin: workspacePlugin } = await import('@forgeax/engine/devkit');
-  if (!workspacePlugin) throw new Error('The installed Engine does not expose devKitWorkspacePlugin; install the matching Engine SDK before opening a workspace.');
-  const view = await startView({
-    workspacePlugin,
-    workspaceOptions: config.workspace,
-    disabledPages: config.disabledPages,
-    frontendConfig: { embedded: true, workspace: { resourceBrowser: true }, layout: { responsiveAutoTuck: false } },
-    workspacePort: config.workspacePort ?? 0,
-    frontend: false,
-  });
+  const previousDataHome = process.env.FORGEAX_DATA_HOME;
+  const isolatedDataHome = previousDataHome?.trim()
+    ? null
+    : await mkdtemp(join(tmpdir(), 'view-fixture-data-'));
+  if (isolatedDataHome) process.env.FORGEAX_DATA_HOME = isolatedDataHome;
+  const restoreDataHome = async () => {
+    if (!isolatedDataHome) return;
+    if (previousDataHome === undefined) delete process.env.FORGEAX_DATA_HOME;
+    else process.env.FORGEAX_DATA_HOME = previousDataHome;
+    await rm(isolatedDataHome, { recursive: true, force: true }).catch(() => {});
+  };
+  let view;
+  try {
+    const { devKitWorkspacePlugin: workspacePlugin } = await import('@forgeax/engine/devkit');
+    if (!workspacePlugin) throw new Error('The installed Engine does not expose devKitWorkspacePlugin; install the matching Engine SDK before opening a workspace.');
+    view = await startView({
+      workspacePlugin,
+      workspaceOptions: config.workspace,
+      disabledPages: config.disabledPages,
+      frontendConfig: { embedded: true, workspace: { resourceBrowser: true }, layout: { responsiveAutoTuck: false } },
+      workspacePort: config.workspacePort ?? 0,
+      frontend: false,
+    });
+  } catch (error) {
+    await restoreDataHome();
+    throw error;
+  }
   let disposePromise;
   let targetUrl;
   const dispose = () =>
@@ -43,7 +63,11 @@ export async function startViewLiveIntegration({ page, projectRoot, config = {} 
           await page.goto('about:blank');
         }
       } finally {
-        await view.dispose();
+        try {
+          await view.dispose();
+        } finally {
+          await restoreDataHome();
+        }
       }
     })());
   try {
@@ -75,7 +99,6 @@ export async function startViewLiveIntegration({ page, projectRoot, config = {} 
       tabId: VIEW_WORKSPACE_TAB_ID,
     });
     return Object.freeze({
-      carrier: view.carrier,
       backendHost: view.backendHost,
       hostBinding: view.hostBinding,
       workspaceCore: view.workspaceCore,

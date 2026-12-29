@@ -1,8 +1,8 @@
 import { withMeshAabb } from '@forgeax/engine-geometry';
-import { Collider, ColliderShapeValue } from '@forgeax/engine-physics';
 import { Instances, MeshFilter } from '@forgeax/engine-render';
 import { ChildOf, Transform } from '@forgeax/engine-scene';
 import type { Asset, MeshAsset, SceneAsset, SceneEntity } from '@forgeax/engine-types';
+import { getPhysicsDomainHooks } from '@forgeax/engine-types/internal/domain-hooks';
 
 /** Column-major 4x4, as the engine stores world matrices. */
 export type Mat4 = Float64Array;
@@ -147,23 +147,9 @@ function colliderBox(
   collider: Record<string, unknown>,
   resolve: ResolveAsset,
 ): ArrayLike<number> | undefined {
-  const shape = collider.shape ?? ColliderShapeValue.cuboid;
-  if (shape === ColliderShapeValue.cuboid) {
-    const x = number(collider.halfExtents, 0, 0.5);
-    const y = number(collider.halfExtents, 1, 0.5);
-    const z = number(collider.halfExtents, 2, 0.5);
-    return [-x, -y, -z, x, y, z];
-  }
-  const radius = Number(collider.radius ?? 0.5);
-  if (shape === ColliderShapeValue.sphere)
-    return [-radius, -radius, -radius, radius, radius, radius];
-  if (shape === ColliderShapeValue.capsule) {
-    const half = Number(collider.halfHeight ?? 0.5) + radius;
-    return [-radius, -half, -radius, radius, half, radius];
-  }
-  const guid = guidText(collider.mesh);
-  const mesh = guid === undefined ? undefined : resolve(guid);
-  return mesh?.kind === 'mesh' ? meshBox(mesh) : undefined;
+  const hooks = getPhysicsDomainHooks();
+  if (hooks?.colliderBox !== undefined) return hooks.colliderBox(collider, resolve);
+  return undefined;
 }
 
 /**
@@ -206,7 +192,8 @@ function growByEntity(
       for (let at = 0; at + 16 <= instances.length; at += 16)
         growByLocalBox(box, multiply(world, instances, at), local);
   }
-  const collider = components[Collider.name];
+  const colliderName = getPhysicsDomainHooks()?.colliderName;
+  const collider = colliderName === undefined ? undefined : components[colliderName];
   if (collider !== undefined) {
     const shape = colliderBox(collider, resolve);
     if (shape !== undefined) growByLocalBox(box, world, shape);

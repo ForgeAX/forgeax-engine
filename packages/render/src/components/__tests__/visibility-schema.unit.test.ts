@@ -1,6 +1,12 @@
 import { World } from '@forgeax/engine-ecs';
+import { ChildOf } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { Visibility, VisibilityStateValue, visibilityStateFromU32 } from '../visibility';
+import {
+  resolveVisibility,
+  Visibility,
+  VisibilityStateValue,
+  visibilityStateFromU32,
+} from '../visibility';
 
 describe('M1 Visibility schema', () => {
   it('uses inherited as the default and decodes the closed three-state set', () => {
@@ -31,5 +37,46 @@ describe('M1 Visibility schema', () => {
     for (const row of query) stateFromQuery = row.get(Visibility).state;
 
     expect(stateFromQuery).toBe(VisibilityStateValue.hidden);
+  });
+
+  it('handles empty, visible-only, inherited-hidden, and override visibility snapshots lazily', () => {
+    const emptyWorld = new World();
+    const plain = emptyWorld.spawn().unwrap();
+    const emptySnap = resolveVisibility(emptyWorld);
+    expect(emptySnap.hasAnyIntent).toBe(false);
+    expect(emptySnap.hasAnyHiddenIntent).toBe(false);
+    expect(emptySnap.get(plain)).toBeUndefined();
+    expect(emptySnap.effective(plain)).toBe('visible');
+    expect(emptySnap.diagnostics).toEqual([]);
+
+    const world = new World();
+    const parent = world
+      .spawn({ component: Visibility, data: { state: VisibilityStateValue.visible } })
+      .unwrap();
+    const child = world.spawn({ component: ChildOf, data: { parent } }).unwrap();
+    const grand = world
+      .spawn(
+        { component: ChildOf, data: { parent: child } },
+        { component: Visibility, data: { state: VisibilityStateValue.visible } },
+      )
+      .unwrap();
+
+    const visibleOnly = resolveVisibility(world);
+    expect(visibleOnly.hasAnyIntent).toBe(true);
+    expect(visibleOnly.hasAnyHiddenIntent).toBe(false);
+    expect(visibleOnly.effective(child)).toBe('visible');
+    expect(visibleOnly.get(parent)).toEqual({
+      intent: 'visible',
+      effective: 'visible',
+      source: 'self',
+    });
+
+    world.set(parent, Visibility, { state: VisibilityStateValue.hidden }).unwrap();
+    const hiddenSnap = resolveVisibility(world);
+    expect(hiddenSnap.hasAnyHiddenIntent).toBe(true);
+    expect(hiddenSnap.effective(parent)).toBe('hidden');
+    expect(hiddenSnap.effective(child)).toBe('hidden');
+    expect(hiddenSnap.effective(grand)).toBe('visible');
+    expect(hiddenSnap.get(grand)?.source).toBe('self');
   });
 });

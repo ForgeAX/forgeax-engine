@@ -189,7 +189,37 @@ function translatePointByPreView(
   return [pos[0] + pvt[0], pos[1] + pvt[1], pos[2] + pvt[2]];
 }
 
+function propagateTransmissionCameraFields(
+  source: KernelStandardCameraInput,
+): Pick<
+  KernelStandardCameraInput,
+  | 'hasTransmission'
+  | 'hasRoughTransmission'
+  | 'transparentQueueCount'
+  | 'transmissionPreEnd'
+  | 'transmissionBackEnd'
+> {
+  if (source.hasTransmission !== true) return {};
+  return {
+    hasTransmission: true,
+    ...(source.hasRoughTransmission === undefined
+      ? {}
+      : { hasRoughTransmission: source.hasRoughTransmission }),
+    ...(source.transparentQueueCount === undefined
+      ? {}
+      : { transparentQueueCount: source.transparentQueueCount }),
+    ...(source.transmissionPreEnd === undefined
+      ? {}
+      : { transmissionPreEnd: source.transmissionPreEnd }),
+    ...(source.transmissionBackEnd === undefined
+      ? {}
+      : { transmissionBackEnd: source.transmissionBackEnd }),
+  };
+}
+
 function buildCubeFaceCaptureCamera(
+  kind: CubeCaptureEntry['kind'],
+  sourceCamera: KernelStandardCameraInput,
   faceView: {
     readonly viewProj: Float32Array;
     readonly view: Float32Array;
@@ -209,6 +239,9 @@ function buildCubeFaceCaptureCamera(
     exposure: 1,
     tonemap: 'none',
     fxaa: false,
+    ...(kind === 'reflection-probe'
+      ? { skipTransparent: true }
+      : propagateTransmissionCameraFields(sourceCamera)),
   };
 }
 
@@ -272,6 +305,7 @@ export interface ReflectionHostAdapter {
   readonly hdrFormat: GPUTextureFormat;
   readonly outputFormat?: GPUTextureFormat | undefined;
   readonly kernel?: RenderKernelExecutionTarget | undefined;
+  readonly getIblPmremWgsl?: (() => string | undefined) | undefined;
   /** When `true`, inline Group 2 slots 26..27 handle planar shading (retires HDR copy overlay). */
   readonly inlinePlanarReflection?: boolean | undefined;
   setScenePlanarReflection?(reflectionTexId: TextureId | 0, uniformBufId: BufferId | 0): void;
@@ -491,6 +525,40 @@ export function withoutProbeAerialPerspective(snapshot: unknown): unknown {
   };
 }
 
+function resolveProbeCaptureEnvBinding(
+  kind: CubeCaptureEntry['kind'],
+  envBinding: EcsEnvFrameBinding,
+): EcsEnvFrameBinding {
+  if (
+    kind !== 'reflection-probe' ||
+    envBinding.backgroundCubeTextureId !== undefined ||
+    envBinding.envCubeTextureId === undefined ||
+    (envBinding.envCubeIntensity ?? 1) <= 0
+  ) {
+    return envBinding;
+  }
+  const er = envBinding.envCubeRotation;
+  const [qx, qy, qz, qw] =
+    er !== undefined && er.length >= 4 ? [er[0], er[1], er[2], er[3]] : [0, 0, 0, 1];
+  return {
+    ...envBinding,
+    backgroundCubeTextureId: envBinding.envCubeTextureId,
+    backgroundCubeMipCount: envBinding.envCubeMipCount,
+    backgroundCubePrefiltered: envBinding.envCubePrefiltered,
+    backgroundRotationRows: [
+      1 - 2 * (qy * qy + qz * qz),
+      2 * (qx * qy + qz * qw),
+      2 * (qx * qz - qy * qw),
+      2 * (qx * qy - qz * qw),
+      1 - 2 * (qx * qx + qz * qz),
+      2 * (qy * qz + qx * qw),
+      2 * (qx * qz + qy * qw),
+      2 * (qy * qz - qx * qw),
+      1 - 2 * (qx * qx + qy * qy),
+    ],
+  };
+}
+
 /** Builds the 6 Forward-Z / Reverse-Z [0, 1] cubemap face camera matrices (+X, -X, +Y, -Y, +Z, -Z). */
 export function buildForwardZCubeFaceViews(
   position: readonly [number, number, number],
@@ -587,6 +655,96 @@ function finalizeCompletedCubeCapture(
   }
 }
 
+function cloneEnvBinding(envBinding: EcsEnvFrameBinding): EcsEnvFrameBinding {
+  return {
+    ...envBinding,
+    ...(envBinding.envCubeRotation === undefined
+      ? {}
+      : {
+          envCubeRotation: [
+            envBinding.envCubeRotation[0],
+            envBinding.envCubeRotation[1],
+            envBinding.envCubeRotation[2],
+            envBinding.envCubeRotation[3],
+          ] as const,
+        }),
+    ...(envBinding.envSkySh === undefined
+      ? {}
+      : { envSkySh: new Float32Array(envBinding.envSkySh) }),
+    ...(envBinding.backgroundRotationRows === undefined
+      ? {}
+      : {
+          backgroundRotationRows: [
+            envBinding.backgroundRotationRows[0],
+            envBinding.backgroundRotationRows[1],
+            envBinding.backgroundRotationRows[2],
+            envBinding.backgroundRotationRows[3],
+            envBinding.backgroundRotationRows[4],
+            envBinding.backgroundRotationRows[5],
+            envBinding.backgroundRotationRows[6],
+            envBinding.backgroundRotationRows[7],
+            envBinding.backgroundRotationRows[8],
+          ] as const,
+        }),
+  };
+}
+
+function matchesAnyTextureId(
+  id: TextureId | undefined,
+  ex0: TextureId,
+  ex1: TextureId | undefined,
+  ex2: TextureId | undefined,
+  ex3: TextureId | undefined,
+): boolean {
+  return id !== undefined && (id === ex0 || id === ex1 || id === ex2 || id === ex3);
+}
+
+/**
+ * Strips any texture binding that aliases the cube/probe capture target itself to avoid WebGPU
+ * read-write hazards, while returning the original binding unchanged on the common non-aliasing path.
+ */
+export function stripSelfAliasingEnvBinding(
+  envBinding: EcsEnvFrameBinding,
+  ex0: TextureId,
+  ex1?: TextureId | undefined,
+  ex2?: TextureId | undefined,
+  ex3?: TextureId | undefined,
+): EcsEnvFrameBinding {
+  const dropEnvCube = matchesAnyTextureId(envBinding.envCubeTextureId, ex0, ex1, ex2, ex3);
+  const dropPrefilter2d = matchesAnyTextureId(
+    envBinding.envPrefilter2dTextureId,
+    ex0,
+    ex1,
+    ex2,
+    ex3,
+  );
+  const dropBackgroundCube = matchesAnyTextureId(
+    envBinding.backgroundCubeTextureId,
+    ex0,
+    ex1,
+    ex2,
+    ex3,
+  );
+  if (!dropEnvCube && !dropPrefilter2d && !dropBackgroundCube) return envBinding;
+  const out: Record<string, unknown> = { ...envBinding };
+  if (dropEnvCube) {
+    delete out.envCubeTextureId;
+    delete out.envCubeIntensity;
+    delete out.envCubeMipCount;
+    delete out.envCubePrefiltered;
+    delete out.envCubeYInverted;
+    delete out.envCubeRotation;
+  }
+  if (dropPrefilter2d) delete out.envPrefilter2dTextureId;
+  if (dropBackgroundCube) {
+    delete out.backgroundCubeTextureId;
+    delete out.backgroundCubeMipCount;
+    delete out.backgroundCubePrefiltered;
+    delete out.backgroundRotationRows;
+  }
+  return out as EcsEnvFrameBinding;
+}
+
 function resolveCubeCaptureEnvironment(
   entry: CubeCaptureEntry,
   host: ReflectionHostAdapter,
@@ -602,6 +760,7 @@ function resolveCubeCaptureEnvironment(
     captureSkylight: pinned !== undefined ? pinned.skylight : ctx.skylight,
     captureFog: pinned !== undefined ? pinned.fog : ctx.fog,
     captureSkybox: pinned !== undefined ? pinned.skybox : ctx.skybox,
+    captureEnvBinding: pinned?.envBinding ?? ctx.envBinding,
   };
 }
 
@@ -684,6 +843,7 @@ interface PinnedCubeCaptureState {
   readonly skylight?: KernelStandardSkylightInput | undefined;
   readonly fog?: KernelStandardFogInput | undefined;
   readonly skybox?: KernelStandardSkyboxInput | undefined;
+  readonly envBinding: EcsEnvFrameBinding;
   readonly atmosphereSnapshot?: unknown;
 }
 
@@ -750,6 +910,7 @@ function capturePinnedState(
         ? undefined
         : { ...ctx.fog, color: [ctx.fog.color[0], ctx.fog.color[1], ctx.fog.color[2]] },
     skybox: ctx.skybox === undefined ? undefined : { ...ctx.skybox },
+    envBinding: cloneEnvBinding(ctx.envBinding),
     atmosphereSnapshot: host.snapshotAtmosphere?.(),
   };
 }
@@ -1032,6 +1193,7 @@ export class EcsReflectionSync {
       skipAmbientOcclusion: true,
       skipTemporal: true,
       viewHistoryKey: 'ecs.planar-capture:screen',
+      ...propagateTransmissionCameraFields(ctx.camera),
       ...(planarPrefilter === undefined ? {} : { planarPrefilter }),
     };
     const capRes = host.renderCaptureView({
@@ -1123,6 +1285,7 @@ export class EcsReflectionSync {
       skipAmbientOcclusion: true,
       skipTemporal: true,
       viewHistoryKey: `ecs.planar-capture:${entity}`,
+      ...propagateTransmissionCameraFields(ctx.camera),
     };
     const capRes = host.renderCaptureView({
       width: explicitTarget.width,
@@ -1234,7 +1397,7 @@ export class EcsReflectionSync {
   ): void {
     if (!accumulatePlanarFaces) {
       this.planarCapturedFacesThisFrame = 0;
-      this.planarBindingsByCamera.clear();
+      if (this.planarBindingsByCamera.size > 0) this.planarBindingsByCamera.clear();
     }
     const { Camera, PlanarReflection, Transform, GlobalTransform, ClippingPlanes } = ctx.comps;
     const q = world.query({
@@ -1248,7 +1411,7 @@ export class EcsReflectionSync {
     }
 
     let foundScreen = false;
-    const seenExplicit = new Set<number>();
+    let seenExplicit: Set<number> | undefined;
     const targetCameraEntity = ctx.cameraEntity;
     const activeCameraEntity =
       targetCameraEntity === undefined ? ctx.activeCameraEntity : undefined;
@@ -1290,6 +1453,7 @@ export class EcsReflectionSync {
             row.entity === activeCameraEntity ||
             row.entity === activeViewEntity;
       if (explicitTarget !== undefined) {
+        seenExplicit ??= new Set<number>();
         seenExplicit.add(row.entity);
         const isObservedViewOwner =
           activeViewEntity !== undefined &&
@@ -1352,9 +1516,9 @@ export class EcsReflectionSync {
       foundScreen = this.syncScreenPlanarRow(chosenScreen, assets, host, ctx);
     }
 
-    if (targetCameraEntity === undefined) {
+    if (targetCameraEntity === undefined && this.explicitPlanarStates.size > 0) {
       for (const entity of this.explicitPlanarStates.keys()) {
-        if (!seenExplicit.has(entity)) this.explicitPlanarStates.delete(entity);
+        if (!seenExplicit?.has(entity)) this.explicitPlanarStates.delete(entity);
       }
     }
 
@@ -1668,11 +1832,14 @@ export class EcsReflectionSync {
   ): boolean {
     if (host.kernel === undefined) return false;
     if (this.cubePmremRunner === undefined) {
+      const iblWgsl = host.getIblPmremWgsl?.();
+      if (iblWgsl === undefined) return false;
       this.cubePmremRunner = new KernelPmremPrefilterRunner(
         host.kernel,
         assets,
         host.hdrFormat,
         'ecs.cube-camera.pmrem',
+        iblWgsl,
       );
     }
     if (!this.cubePmremRunner.ready) return false;
@@ -1778,8 +1945,20 @@ export class EcsReflectionSync {
       explicitTarget ?? this.ensureRawCubeTexture(entry, assets, host.hdrFormat);
     if (captureTarget === undefined) return;
 
-    const { pinned, captureLights, captureSkylight, captureFog, captureSkybox } =
+    const { pinned, captureLights, captureSkylight, captureFog, captureSkybox, captureEnvBinding } =
       resolveCubeCaptureEnvironment(entry, host, ctx);
+    // Strip self-aliasing targets BEFORE promoting `envCubeTextureId` as probe backdrop so a
+    // self-referencing capture texture can never be promoted into `backgroundCubeTextureId`.
+    const safeEnvBinding = resolveProbeCaptureEnvBinding(
+      entry.kind,
+      stripSelfAliasingEnvBinding(
+        captureEnvBinding,
+        captureTarget.textureId,
+        entry.rawCubeTextureId,
+        entry.pmremAtlasTextureId,
+        entry.cubemapTextureId,
+      ),
+    );
     const budget =
       hasCallerTarget && entry.kind === 'cube-camera'
         ? 1
@@ -1798,7 +1977,14 @@ export class EcsReflectionSync {
       if (faceView === undefined) continue;
 
       // HDR linear cubemap capture: `tonemap: 'none'` preserves radiance > 1.0, zero CPU readback.
-      const faceCam = buildCubeFaceCaptureCamera(faceView, cubePos, pvt, ctx.camera.clearColor);
+      const faceCam = buildCubeFaceCaptureCamera(
+        entry.kind,
+        ctx.camera,
+        faceView,
+        cubePos,
+        pvt,
+        ctx.camera.clearColor,
+      );
       let capRes: Result<unknown, KernelError>;
       // Unbind scene reflection probes during reflection-probe capture so re-capturing probes
       // never self-sample stale PMREM layers, while preserving Skylight IBL/SH via `ctx.envBinding`
@@ -1826,7 +2012,7 @@ export class EcsReflectionSync {
           skylight: captureSkylight,
           fog: captureFog,
           skybox: captureSkybox,
-          envBinding: ctx.envBinding,
+          envBinding: safeEnvBinding,
           outputTextureId: captureTarget.textureId,
           outputColorLayer: faceIdx,
           outputTextureFormats: [captureTarget.format],
@@ -1862,13 +2048,14 @@ export class EcsReflectionSync {
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: ReflectionHostAdapter,
     ctx: ReflectionCaptureFrameContext,
-    live: Set<number>,
-  ): void {
+    live: Set<number> | undefined,
+  ): Set<number> | undefined {
     const { CubeCamera, Transform, GlobalTransform } = ctx.comps;
     const cubeQ = world.query({ read: [CubeCamera, Transform], optional: [GlobalTransform] });
-    if (!cubeQ.ok) return;
+    if (!cubeQ.ok) return live;
     cubeQ.value.forEach((row) => {
       const entity = Number(row.entity);
+      live ??= new Set<number>();
       live.add(entity);
       const cc = row.get(CubeCamera);
       const explicitTarget =
@@ -1915,6 +2102,7 @@ export class EcsReflectionSync {
         this.stepCubeCameraPmrem(entry, assets, host, ctx.immediatePmrem === true);
       }
     });
+    return live;
   }
 
   private ensureReflectionProbeOwner(
@@ -1933,12 +2121,16 @@ export class EcsReflectionSync {
       this.probeOwner === undefined &&
       hasAnyProbe
     ) {
-      this.probeOwner = new ReflectionProbeRecordOwner(
-        host.kernel,
-        assets,
-        gpuProbes,
-        host.hdrFormat,
-      );
+      const iblWgsl = host.getIblPmremWgsl?.();
+      if (iblWgsl !== undefined) {
+        this.probeOwner = new ReflectionProbeRecordOwner(
+          host.kernel,
+          assets,
+          gpuProbes,
+          host.hdrFormat,
+          iblWgsl,
+        );
+      }
     }
     return gpuProbes;
   }
@@ -2020,26 +2212,29 @@ export class EcsReflectionSync {
     host: ReflectionHostAdapter,
     ctx: ReflectionCaptureFrameContext,
   ): void {
-    const live = new Set<number>();
-    this.syncCubeCameraEntities(world, assets, host, ctx, live);
+    let live = this.syncCubeCameraEntities(world, assets, host, ctx, undefined);
 
     const { ReflectionProbe, Transform, GlobalTransform } = ctx.comps;
     const probeQ = world.query({ read: [ReflectionProbe, Transform], optional: [GlobalTransform] });
-    let hasAnyProbe = false;
+    let gpuProbes:
+      | { readonly setReflectionProbes: NonNullable<KernelAssetApi['setReflectionProbes']> }
+      | undefined;
+    let probesSupported = false;
+    let probeOwnerChecked = false;
+    let probeRows: { readonly entry: CubeCaptureEntry; readonly faceSize: number }[] | undefined;
     if (probeQ.ok) {
-      probeQ.value.forEach(() => {
-        hasAnyProbe = true;
-      });
-    }
-    const gpuProbes = this.ensureReflectionProbeOwner(assets, host, hasAnyProbe);
-    const probeRows: { readonly entry: CubeCaptureEntry; readonly faceSize: number }[] = [];
-    // Only admit reflection-probe capture entries when the device supports GPU probe binding
-    // (or in headless/unit paths without a kernel execution target); otherwise unsupported devices
-    // would capture raw faces without PMREM and leave `pendingReflectionProbes` stuck forever.
-    const probesSupported = host.kernel === undefined || gpuProbes !== undefined;
-    if (probeQ.ok && probesSupported) {
       probeQ.value.forEach((row) => {
+        if (!probeOwnerChecked) {
+          probeOwnerChecked = true;
+          gpuProbes = this.ensureReflectionProbeOwner(assets, host, true);
+          // Only admit reflection-probe capture entries when the device supports GPU probe binding
+          // (or in headless/unit paths without a kernel execution target); otherwise unsupported devices
+          // would capture raw faces without PMREM and leave `pendingReflectionProbes` stuck forever.
+          probesSupported = host.kernel === undefined || gpuProbes !== undefined;
+        }
+        if (!probesSupported) return;
         const entity = Number(row.entity);
+        live ??= new Set<number>();
         live.add(entity);
         const rp = row.get(ReflectionProbe);
         const faceSize = clampCubeResolution(rp.resolution);
@@ -2073,19 +2268,24 @@ export class EcsReflectionSync {
           entry.pinned = undefined;
         }
         entry.lastVersion = rp.invalidationVersion;
+        probeRows ??= [];
         probeRows.push({ entry, faceSize });
       });
     }
 
-    this.stepReflectionProbeWork(probeRows, gpuProbes !== undefined, assets, host, ctx);
+    if (probeRows !== undefined) {
+      this.stepReflectionProbeWork(probeRows, gpuProbes !== undefined, assets, host, ctx);
+    }
 
-    for (const [entity, entry] of this.cubeEntries) {
-      if (!live.has(entity)) {
-        if (entry.kind === 'reflection-probe') {
-          this.probeOwner?.releaseProbe(entity);
+    if (this.cubeEntries.size > 0) {
+      for (const [entity, entry] of this.cubeEntries) {
+        if (!live?.has(entity)) {
+          if (entry.kind === 'reflection-probe') {
+            this.probeOwner?.releaseProbe(entity);
+          }
+          destroyCubeEntryTextures(entry, assets);
+          this.cubeEntries.delete(entity);
         }
-        destroyCubeEntryTextures(entry, assets);
-        this.cubeEntries.delete(entity);
       }
     }
 
@@ -2093,6 +2293,13 @@ export class EcsReflectionSync {
   }
 
   private publishProbeTable(pvt?: readonly [number, number, number]): void {
+    if (
+      this.cubeEntries.size === 0 &&
+      this.probeOwner === undefined &&
+      this.lastProbeTable.rows.length === 0
+    ) {
+      return;
+    }
     const px = pvt?.[0] ?? 0;
     const py = pvt?.[1] ?? 0;
     const pz = pvt?.[2] ?? 0;

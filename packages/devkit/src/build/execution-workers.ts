@@ -1,9 +1,11 @@
+import { type Dirent, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, posix, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ExecutionWorker, ExecutionWorkersOptions } from '@forgeax/engine-app';
 import { PACK_PROGRAM_WORKER_SOURCE } from '@forgeax/engine-pack/runtime-browser';
+import { MATERIAL_WGSL_PROFILE } from '@forgeax/engine-shader-compiler';
 import MagicString from 'magic-string';
 import ts from 'typescript';
 import { normalizePath, type Plugin, type Rollup, searchForWorkspaceRoot } from 'vite';
@@ -87,7 +89,193 @@ export interface EngineCapabilityMeta {
 export { browserDependencyScanEntries, runtimeDependencyEntries };
 
 const staticPackTaskUrlPrefix = 'virtual:forgeax/static-pack-task-url:';
+const disabledRuntimePackTasksId = '\0forgeax:disabled-runtime-pack-tasks';
+const disabledVideoBridgeId = '\0forgeax:disabled-video-frame-bridge';
+const disabledBasisFactoryId = '\0forgeax:disabled-basis-factory';
+const disabledShaderCompilerId = '\0forgeax:disabled-shader-compiler';
+const disabledAcornParserId = '\0forgeax:disabled-acorn-parser';
 export const staticPackEntryUrlPrefix = 'forgeax-pack-task:///';
+
+const SKIP_SCAN_DIRS = new Set(['node_modules', '.git', '.forgeax', '.assetlib', 'dist']);
+
+function shouldSkipScanDir(name: string): boolean {
+  return SKIP_SCAN_DIRS.has(name) || name.startsWith('dist-');
+}
+const BASIS_TEXT_PATTERN =
+  /\b(?:transcodeBasis|transcodeKtx2|ktx2\.transcode|ktx2BasisDecoderPlugin)\b|"compressionMode"\s*:\s*"(?:etc1s|uastc)"/;
+const SHADER_COMPILER_TEXT_PATTERN =
+  /@forgeax\/engine(?:-shader-compiler|\/shader-compiler)|\b(?:prepareShaderProgramCompiler|prepareShaderCompiler|rebuildMaterialSourcePrograms|translateGlslProgram|translateGlslStage)\b/;
+const SOURCE_SHADER_MATERIAL_PATTERN =
+  /\b(?:Materials|MeshRenderer|defineMaterial|createMaterial)\b|["']material\/|"kind"\s*:\s*"material"/;
+const SOURCE_SHADER_COMPILER_TEXT_PATTERN = new RegExp(
+  `${SHADER_COMPILER_TEXT_PATTERN.source}|${SOURCE_SHADER_MATERIAL_PATTERN.source}`,
+);
+
+function readProjectShaderPublication(projectRoot: string): 'compiled' | 'source' {
+  try {
+    const pkg = JSON.parse(readFileSync(resolve(projectRoot, 'package.json'), 'utf8')) as {
+      readonly forgeax?: { readonly shaderPublication?: unknown };
+    };
+    return pkg.forgeax?.shaderPublication === 'compiled' ? 'compiled' : 'source';
+  } catch {
+    return 'source';
+  }
+}
+
+function findProjectRootForClosure(startDir: string | undefined): string | undefined {
+  if (!startDir) return undefined;
+  let current = resolve(startDir);
+  for (;;) {
+    if (existsSync(resolve(current, 'forge.json'))) return current;
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+function scanProjectTree(
+  dir: string,
+  predicate: (fullPath: string, isText: boolean) => boolean,
+): boolean {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (shouldSkipScanDir(entry.name)) continue;
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (scanProjectTree(full, predicate)) return true;
+    } else if (entry.isFile()) {
+      const isText = /\.(?:[cm]?[jt]sx?|json)$/i.test(entry.name);
+      if (predicate(full, isText)) return true;
+    }
+  }
+  return false;
+}
+
+function projectFileMatches(fullPath: string, pattern: RegExp): boolean {
+  try {
+    return pattern.test(readFileSync(fullPath, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+function detectProjectBasisUsage(projectRoot: string | undefined): boolean {
+  if (process.env.FORGEAX_CODEC_BASIS === '1') return true;
+  if (!projectRoot) return true;
+  return scanProjectTree(
+    projectRoot,
+    (full, isText) =>
+      /\.(?:ktx2|basis)$/i.test(full) || (isText && projectFileMatches(full, BASIS_TEXT_PATTERN)),
+  );
+}
+
+function detectProjectShaderCompilerUsage(
+  projectRoot: string | undefined,
+  explicitPublication?: 'compiled' | 'source',
+): boolean {
+  if (process.env.FORGEAX_SHADER_COMPILER === '1') return true;
+  if (!projectRoot) return true;
+  const pattern =
+    (explicitPublication ?? readProjectShaderPublication(projectRoot)) === 'compiled'
+      ? SHADER_COMPILER_TEXT_PATTERN
+      : SOURCE_SHADER_COMPILER_TEXT_PATTERN;
+  return scanProjectTree(
+    projectRoot,
+    (full, isText) =>
+      /\.(?:glsl|vert|frag|comp)$/i.test(full) || (isText && projectFileMatches(full, pattern)),
+  );
+}
+
+function disabledBasisFactoryStub(): string {
+  const msg = 'Basis Universal KTX2 transcoder disabled: build contains no KTX2/Basis textures.';
+  return `export default async function createBasisModule() { throw new Error(${JSON.stringify(msg)}); }
+export async function compileBasisWasm() { return undefined; }`;
+}
+
+function disabledShaderCompilerStub(): string {
+  const msg = 'Runtime shader compiler disabled: build uses pre-cooked shader programs.';
+  const fail = `() => { throw new Error(${JSON.stringify(msg)}); }`;
+  const profile = JSON.stringify(MATERIAL_WGSL_PROFILE);
+  return `const fail = ${fail};
+export const MATERIAL_RASTER_SOURCES_PATH = 'material-raster-sources.json';
+export async function prepareShaderCompiler() { throw new Error(${JSON.stringify(msg)}); }
+export async function prepareShaderProgramCompiler() { throw new Error(${JSON.stringify(msg)}); }
+export async function prepareSourceOnlyShaderProgramCompiler() {
+  return {
+    ok: true,
+    value: Object.freeze({
+      profile: Object.freeze(${profile}),
+      sourceOnly: true,
+      prepareMaterial: fail,
+      compile: fail,
+    }),
+  };
+}
+export const compileMaterialSelection = fail;
+export const compileRayMaterialSelection = fail;
+export const rebuildMaterialRasterProgram = fail;
+export const rebuildMaterialSourcePrograms = fail;
+export const selectMaterialRasterSources = fail;
+export const readMaterialSourceModules = fail;
+export const publishMaterialSourceModules = fail;
+export const translateGlslProgram = fail;
+export const translateGlslStage = fail;
+export const engineMaterialArtifactReceipt = fail;
+export const engineMaterialParamSchema = fail;
+export const engineShaderDefines = fail;
+export const engineShaderSourceImports = fail;
+export const prepareEngineShaderSource = fail;
+export const materialVertexInputs = fail;
+export const manifestMalformed = fail;
+export const shaderCompilerProfilesEqual = fail;
+export class ShaderError extends Error {
+  constructor(init) { super(init?.message ?? ${JSON.stringify(msg)}); }
+}`;
+}
+
+function disabledRuntimePackImportStub(): string {
+  return `const disabledError = () => new Error('Runtime Pack build tasks disabled by build closure');
+const emptyCatalog = Object.freeze({
+  enumerate: async () => ({ ok: true, value: [], revisions: [] }),
+  subscribe: () => () => {},
+  openPackage: () => undefined,
+  retainArtifact: () => undefined,
+});
+export function createRuntimePackTaskKinds() { throw disabledError(); }
+export const runtimePackTaskKinds = Object.freeze({});
+export function projectRuntimePackTools() { return undefined; }
+export class RuntimePackProducer {
+  catalog = emptyCatalog;
+  rows() { return []; }
+  catalogRow() { return undefined; }
+  async fetch() { return new Response(null, { status: 404 }); }
+  async admit() { throw disabledError(); }
+  async generate() { throw disabledError(); }
+  withdraw() {}
+  dispose() {}
+}`;
+}
+
+function loadDisabledOptionalStub(id: string): string | undefined {
+  if (id === disabledRuntimePackTasksId) return disabledRuntimePackImportStub();
+  if (id === disabledVideoBridgeId) {
+    return 'export function closeVideoFrameEndpoints() {} export function videoFrameBridgePlugin() { return { name: "video-bridge-disabled", apply() {} }; }';
+  }
+  if (id === disabledBasisFactoryId) return disabledBasisFactoryStub();
+  if (id === disabledShaderCompilerId) return disabledShaderCompilerStub();
+  if (id === disabledAcornParserId) return disabledAcornStub();
+  return undefined;
+}
+
+function disabledAcornStub(): string {
+  const msg = 'Pack program AST verification disabled: build has no dynamic Runtime Packs.';
+  return `export function parse() { throw new Error(${JSON.stringify(msg)}); }`;
+}
 
 export function staticPackTaskUrlSpecifier(path: string): string {
   return `${staticPackTaskUrlPrefix}${path}`;
@@ -106,7 +294,7 @@ function normalizeRapierWasmGlue(code: string, id: string): { code: string; map:
   const pattern = /new URL\(\s*(['"])rapier_wasm(?:2d|3d)_bg\.wasm\1\s*,\s*import\.meta\.url\s*\)/g;
   if (!pattern.test(code)) return null;
   const replacement = cleanId.endsWith('/rapier-simd.mjs')
-    ? 'void 0'
+    ? 'new URL("./rapier-simd.wasm", import.meta.url)'
     : 'new URL("./rapier.wasm", import.meta.url)';
   return { code: code.replace(pattern, replacement), map: null };
 }
@@ -117,6 +305,11 @@ export function executionWorkerEntries(
   hostRoot?: string,
   workers: ExecutionWorkersOptions | 'unavailable' = {},
   expectedRuntimeIdentity?: string,
+  closure?: {
+    readonly runtimePacks?: boolean;
+    readonly videoBridge?: boolean;
+    readonly shaderPublication?: 'compiled' | 'source';
+  },
 ): Plugin {
   let building = false;
   let base = '/';
@@ -194,7 +387,11 @@ export function executionWorkerEntries(
   };
   const engineOwner = async (directory: string): Promise<boolean> => {
     const name = await ownerName(directory);
-    return name === '@forgeax/engine' || name?.startsWith('@forgeax/engine-') === true;
+    return (
+      name === '@forgeax/engine' ||
+      name === '@forgeax/modeling-kernel' ||
+      name?.startsWith('@forgeax/engine-') === true
+    );
   };
   const admitModuleResources = async (code: string, id: string): Promise<void> => {
     if (!code.includes('new URL(')) return;
@@ -235,6 +432,152 @@ export function executionWorkerEntries(
       return worker;
     return undefined;
   };
+  function rewriteVitePreloadHelper(
+    code: string,
+    id: string,
+    error: (message: string) => never,
+  ): { readonly code: string; readonly map: null } {
+    // Vite owns DOM CSS loading, URL resolution, CSP and error events. The
+    // same graph also runs without a document: there, keep native import
+    // results and failures instead of entering Vite's Window-only handler.
+    const source = ts.createSourceFile(id, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    for (const statement of source.statements) {
+      if (!ts.isVariableStatement(statement)) continue;
+      for (const declaration of statement.declarationList.declarations) {
+        const fn = declaration.initializer;
+        if (
+          !ts.isIdentifier(declaration.name) ||
+          declaration.name.text !== '__vitePreload' ||
+          !fn ||
+          !ts.isFunctionExpression(fn) ||
+          !fn.parameters[0] ||
+          !ts.isIdentifier(fn.parameters[0].name)
+        )
+          continue;
+        const offset = fn.body.getStart(source) + 1;
+        return {
+          code: `${code.slice(0, offset)}\nif (typeof document === 'undefined') return ${fn.parameters[0].name.text}();\n${code.slice(offset)}`,
+          map: null,
+        };
+      }
+    }
+    return error('Vite preload helper no longer exposes its native import function');
+  }
+
+  const registerFacadeReference = (
+    ctx: Pick<Rollup.PluginContext, 'emitFile' | 'error'>,
+    id: string,
+    resolvedId: string,
+    identity: string,
+  ): { readonly external: string; readonly reference: string } => {
+    let reference = facades.get(identity);
+    if (!reference) {
+      reference = ctx.emitFile({ type: 'chunk', id: resolvedId, preserveSignature: 'strict' });
+      facades.set(identity, reference);
+      facadeModules.add(resolvedId);
+    }
+    const external = externalPrefix + encodeURIComponent(id);
+    const previous = imports.get(external);
+    if (previous && previous !== reference)
+      ctx.error(
+        `Engine capability resolves to multiple modules in one player: ${id}; previous=${[...facades].find(([, value]) => value === previous)?.[0]}; current=${resolvedId}`,
+      );
+    imports.set(external, reference);
+    return { external, reference };
+  };
+  const shouldStubEngineImport = async (id: string, filename: string): Promise<boolean> =>
+    building &&
+    closure?.runtimePacks === false &&
+    id === '@forgeax/engine-import' &&
+    isAbsolute(filename) &&
+    (await ownerName(dirname(filename))) === '@forgeax/engine-app';
+  let usesBasisCache: boolean | undefined;
+  let usesShaderCompilerCache: boolean | undefined;
+  const projectUsesBasis = (): boolean => {
+    usesBasisCache ??= detectProjectBasisUsage(findProjectRootForClosure(hostRoot ?? root));
+    return usesBasisCache;
+  };
+  const projectUsesShaderCompiler = (): boolean => {
+    usesShaderCompilerCache ??= detectProjectShaderCompilerUsage(
+      findProjectRootForClosure(hostRoot ?? root),
+      closure?.shaderPublication,
+    );
+    return usesShaderCompilerCache;
+  };
+  const resolveDisabledNonEngineStub = async (
+    id: string,
+    importer: string | undefined,
+  ): Promise<string | undefined> => {
+    if (!building || !importer) return undefined;
+    const filename = importer.split('?')[0] ?? importer;
+    if (!isAbsolute(filename)) return undefined;
+    if (closure?.videoBridge === false && /video-frame-bridge-plugin/.test(id)) {
+      if ((await ownerName(dirname(filename))) === '@forgeax/engine-app') {
+        return disabledVideoBridgeId;
+      }
+    }
+    if (id === 'acorn' && closure?.runtimePacks === false) {
+      if ((await ownerName(dirname(filename))) === '@forgeax/engine-pack') {
+        return disabledAcornParserId;
+      }
+    }
+    return undefined;
+  };
+  const resolveDisabledOptionalStub = (id: string, filename: string): string | undefined => {
+    if (!building || delivery === 'native' || !isAbsolute(filename)) return undefined;
+    if (id === '@forgeax/engine-codec/basis-factory' && !projectUsesBasis()) {
+      return disabledBasisFactoryId;
+    }
+    if (
+      (id === '@forgeax/engine-shader-compiler/program' ||
+        id === '@forgeax/engine/shader-compiler/program') &&
+      !projectUsesShaderCompiler()
+    ) {
+      return disabledShaderCompilerId;
+    }
+    return undefined;
+  };
+  const resolveEngineCapability = async (
+    ctx: Rollup.PluginContext,
+    id: string,
+    importer: string,
+    filename: string,
+    options: Parameters<Rollup.PluginContext['resolve']>[2],
+  ) => {
+    const stub = resolveDisabledOptionalStub(id, filename);
+    if (stub !== undefined) return stub;
+    if (await shouldStubEngineImport(id, filename)) return disabledRuntimePackTasksId;
+    if (building && isAbsolute(filename) && (await engineOwner(dirname(filename)))) return null;
+    const resolved = await ctx.resolve(id, importer, { ...options, skipSelf: true });
+    if (!resolved || resolved.external) ctx.error(`Engine capability unavailable: ${id}`);
+    resolved.id = await canonicalModuleId(resolved.id);
+    if (!building) {
+      resolved.id = developmentModule(id, resolved.id);
+      return {
+        ...resolved,
+        meta: {
+          ...resolved.meta,
+          [engineCapabilityMeta]: { specifier: id } satisfies EngineCapabilityMeta,
+        },
+      };
+    }
+    if (hostModule(filename) && runtimeImports.length === 0 && closure?.runtimePacks === false)
+      return resolved;
+    const { external, reference } = registerFacadeReference(
+      ctx,
+      id,
+      resolved.id,
+      moduleIdentity(resolved.id),
+    );
+    if (hostModule(filename)) return resolved;
+    return {
+      id: external,
+      external: true,
+      meta: {
+        [engineCapabilityMeta]: { specifier: id, reference } satisfies EngineCapabilityMeta,
+      },
+    };
+  };
   return {
     name: executionWorkerEntriesName,
     api: { facadeModules, runtimeFacadeModules } satisfies ExecutionWorkerEntriesApi,
@@ -248,49 +591,20 @@ export function executionWorkerEntries(
       if (id === virtual || id.startsWith(staticPackTaskUrlPrefix)) return `\0${id}`;
       if (delivery === 'native') return null;
       if (id.startsWith(externalPrefix)) return { id, external: true };
+      const nonEngineStub = await resolveDisabledNonEngineStub(id, importer);
+      if (nonEngineStub !== undefined) return nonEngineStub;
       if (!importer || !/^@forgeax\/engine(?:$|[/-])/.test(id)) return null;
-      const filename = importer.split('?')[0] ?? importer;
-      // Dev capture must recognize transitive Engine imports as Host capabilities
-      // before project session URLs are frozen. Builds retain their internal graph.
-      if (building && isAbsolute(filename) && (await engineOwner(dirname(filename)))) return null;
-      const resolved = await this.resolve(id, importer, { ...options, skipSelf: true });
-      if (!resolved || resolved.external) this.error(`Engine capability unavailable: ${id}`);
-      resolved.id = await canonicalModuleId(resolved.id);
-      const identity = moduleIdentity(resolved.id);
-      if (!building) {
-        resolved.id = developmentModule(id, resolved.id);
-        return {
-          ...resolved,
-          meta: {
-            ...resolved.meta,
-            [engineCapabilityMeta]: { specifier: id } satisfies EngineCapabilityMeta,
-          },
-        };
-      }
-      let reference = facades.get(identity);
-      if (!reference) {
-        reference = this.emitFile({ type: 'chunk', id: resolved.id, preserveSignature: 'strict' });
-        facades.set(identity, reference);
-        facadeModules.add(resolved.id);
-      }
-      const external = externalPrefix + encodeURIComponent(id);
-      const previous = imports.get(external);
-      if (previous && previous !== reference)
-        this.error(
-          `Engine capability resolves to multiple modules in one player: ${id}; previous=${[...facades].find(([, value]) => value === previous)?.[0]}; current=${resolved.id}`,
-        );
-      imports.set(external, reference);
-      // The host imports the facade module itself: one instance, no facade file at startup.
-      if (hostModule(filename)) return resolved;
-      return {
-        id: external,
-        external: true,
-        meta: {
-          [engineCapabilityMeta]: { specifier: id, reference } satisfies EngineCapabilityMeta,
-        },
-      };
+      return resolveEngineCapability(
+        this,
+        id,
+        importer,
+        importer.split('?')[0] ?? importer,
+        options,
+      );
     },
     async load(id) {
+      const stub = loadDisabledOptionalStub(id);
+      if (stub !== undefined) return stub;
       if (id.startsWith(`\0${staticPackTaskUrlPrefix}`)) {
         const path = id.slice(staticPackTaskUrlPrefix.length + 1);
         if (!building) {
@@ -463,7 +777,7 @@ export function loadImport(specifier) {
       // helper accesses document, so emitted Worker imports must stay native.
       if (building) return { build: { modulePreload: false } };
       const root = config.root ?? process.cwd();
-      const exclude = ['@forgeax/engine'];
+      const exclude = ['@forgeax/engine', '@forgeax/modeling-kernel'];
       let manifest: string;
       try {
         manifest = require.resolve('@forgeax/engine/package.json', {
@@ -482,7 +796,9 @@ export function loadImport(specifier) {
       // second set of component tokens and Scene module state in that Worker.
       // The umbrella manifest owns this package roster for pnpm and npm alike.
       exclude.push(
-        ...Object.keys(dependencies ?? {}).filter((name) => name.startsWith('@forgeax/engine-')),
+        ...Object.keys(dependencies ?? {}).filter(
+          (name) => name.startsWith('@forgeax/engine-') || name === '@forgeax/modeling-kernel',
+        ),
       );
       if (!exclude.includes('@forgeax/engine-app')) return { optimizeDeps: { exclude } };
       const appManifest = require.resolve('@forgeax/engine-app/package.json', {
@@ -528,70 +844,84 @@ export function loadImport(specifier) {
       const rapierGlue = normalizeRapierWasmGlue(code, id);
       if (rapierGlue !== null) return rapierGlue;
       if (id === '\0vite/preload-helper.js') {
-        // Vite owns DOM CSS loading, URL resolution, CSP and error events. The
-        // same graph also runs without a document: there, keep native import
-        // results and failures instead of entering Vite's Window-only handler.
-        const source = ts.createSourceFile(
-          id,
-          code,
-          ts.ScriptTarget.Latest,
-          true,
-          ts.ScriptKind.JS,
-        );
-        for (const statement of source.statements) {
-          if (!ts.isVariableStatement(statement)) continue;
-          for (const declaration of statement.declarationList.declarations) {
-            const fn = declaration.initializer;
-            if (
-              !ts.isIdentifier(declaration.name) ||
-              declaration.name.text !== '__vitePreload' ||
-              !fn ||
-              !ts.isFunctionExpression(fn) ||
-              !fn.parameters[0] ||
-              !ts.isIdentifier(fn.parameters[0].name)
-            )
-              continue;
-            const offset = fn.body.getStart(source) + 1;
-            return {
-              code: `${code.slice(0, offset)}\nif (typeof document === 'undefined') return ${fn.parameters[0].name.text}();\n${code.slice(offset)}`,
-              map: null,
-            };
-          }
-        }
-        return this.error('Vite preload helper no longer exposes its native import function');
+        return rewriteVitePreloadHelper(code, id, (message) => this.error(message));
       }
       // Only match the owned App and solver constructor sites. Let Rollup
       // emit ordinary entries before Vite creates isolated Worker bundles;
       // otherwise a later bootstrap import evaluates Engine singletons twice
       // in the same realm (components, schedules and scene instance state).
-      const pattern =
-        /new Worker\(\s*new URL\(\s*(['"])(\.\/(?:(?:engine|render|task)-worker-runtime|solver-worker-entry)\.mjs)\1,\s*import\.meta\.url\s*\)/g;
-      const matches = [...code.matchAll(pattern)].filter(
-        (match) => workers === 'unavailable' || match[2] !== './solver-worker-entry.mjs',
-      );
-      if (matches.length === 0) return null;
-      const output = new MagicString(code);
-      for (const match of matches.reverse()) {
-        const source = match[2];
-        if (source === undefined || match.index === undefined) continue;
-        const worker = await disabledAppWorker(source, id);
-        if (worker !== undefined) {
-          // Keep the disabled path explicit if a consumer overrides its sealed policy.
-          // No URL remains for Vite to emit an unreachable Worker graph.
-          output.overwrite(
-            match.index,
-            match.index + match[0].length,
-            `new Worker((() => { throw new Error(${JSON.stringify(`Execution Worker disabled by build policy: ${worker}`)}); })()`,
-          );
-          continue;
-        }
-        if (source === './solver-worker-entry.mjs') continue;
-        const resolved = await this.resolve(source, id, { skipSelf: true });
-        if (resolved === null) this.error(`Cannot resolve execution Worker ${source} from ${id}`);
-        const reference = emitRuntimeEntry(this, resolved.id, basename(source, '.mjs'));
-        output.overwrite(match.index, match.index + match[0].length, `new Worker(${reference}`);
-      }
-      return { code: output.toString(), map: output.generateMap({ hires: true }) };
+      return rewriteExecutionWorkerConstructors(this, code, id, {
+        disabledAppWorker,
+        ownerName,
+        emitRuntimeEntry,
+      });
     },
   };
+}
+
+const EXECUTION_WORKER_CONSTRUCTOR_PATTERN =
+  /new Worker\(\s*new URL\(\s*(['"])(\.\/(?:(?:engine|render|task)-worker-runtime|solver-worker-entry)\.mjs)\1,\s*import\.meta\.url\s*\)/g;
+
+async function rewriteExecutionWorkerConstructors(
+  plugin: {
+    resolve(
+      source: string,
+      importer: string,
+      options: { readonly skipSelf: boolean },
+    ): Promise<{ readonly id: string } | null>;
+    error(message: string): never;
+    emitFile: (file: {
+      readonly type: 'chunk';
+      readonly id: string;
+      readonly fileName?: string;
+    }) => string;
+  },
+  code: string,
+  id: string,
+  helpers: {
+    readonly disabledAppWorker: (source: string, id: string) => Promise<string | undefined>;
+    readonly ownerName: (dir: string) => Promise<string | undefined>;
+    readonly emitRuntimeEntry: (
+      context: {
+        emitFile: (file: {
+          readonly type: 'chunk';
+          readonly id: string;
+          readonly fileName?: string;
+        }) => string;
+      },
+      resolvedId: string,
+      name: string,
+    ) => string;
+  },
+): Promise<{ code: string; map: ReturnType<MagicString['generateMap']> } | null> {
+  const matches = [...code.matchAll(EXECUTION_WORKER_CONSTRUCTOR_PATTERN)];
+  if (matches.length === 0) return null;
+  const output = new MagicString(code);
+  for (const match of matches.reverse()) {
+    const source = match[2];
+    if (source === undefined || match.index === undefined) continue;
+    const worker = await helpers.disabledAppWorker(source, id);
+    if (worker !== undefined) {
+      // Keep the disabled path explicit if a consumer overrides its sealed policy.
+      // No URL remains for Vite to emit an unreachable Worker graph.
+      output.overwrite(
+        match.index,
+        match.index + match[0].length,
+        `new Worker((() => { throw new Error(${JSON.stringify(`Execution Worker disabled by build policy: ${worker}`)}); })()`,
+      );
+      continue;
+    }
+    if (
+      source === './solver-worker-entry.mjs' &&
+      (await helpers.ownerName(dirname(id.split('?')[0] ?? id))) !==
+        '@forgeax/engine-physics-rapier3d'
+    )
+      continue;
+    const resolved = await plugin.resolve(source, id, { skipSelf: true });
+    if (resolved === null) plugin.error(`Cannot resolve execution Worker ${source} from ${id}`);
+    const reference = helpers.emitRuntimeEntry(plugin, resolved.id, basename(source, '.mjs'));
+    output.overwrite(match.index, match.index + match[0].length, `new Worker(${reference}`);
+  }
+  if (!output.hasChanged()) return null;
+  return { code: output.toString(), map: output.generateMap({ hires: true }) };
 }

@@ -3,6 +3,9 @@ import type { BakeFailure } from '../bake';
 import { type BakeRows, bakePhases } from '../compute/bake-ts';
 import { type ComputeJobRequest, WorkMeter } from '../compute/job';
 import type { ModelingError } from '../errors';
+import { initModelingKernel } from './kernel';
+
+initModelingKernel();
 
 /**
  * One bake Worker: prepares the request it was started with exactly like the serial

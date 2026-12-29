@@ -1,4 +1,10 @@
-import { ANTIALIAS_TAA, Camera, CameraView, DynamicResolution } from '@forgeax/engine-render';
+import {
+  ANTIALIAS_TAA,
+  Camera,
+  CameraView,
+  DynamicResolution,
+  TONEMAP_REINHARD,
+} from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { json, scene } from './taa-maturity.fixture';
@@ -34,7 +40,7 @@ it('keeps asynchronous GPU budgets isolated across independently culled views an
           far: 20,
           antialias: ANTIALIAS_TAA,
           bloom: 0,
-          tonemap: 7,
+          tonemap: TONEMAP_REINHARD,
         },
       },
       { component: CameraView, data: { viewport: [0.5, 0, 0.5, 1], order: 1 } },

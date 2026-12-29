@@ -7,7 +7,16 @@ import {
   type DockviewReadyEvent,
   type DockviewTheme,
 } from 'dockview-react';
-import { Columns3, FileUp, Layers3, LayoutPanelTop, PanelTopOpen, RotateCcw } from 'lucide-react';
+import {
+  Camera,
+  Columns3,
+  Copy,
+  FileUp,
+  Layers3,
+  LayoutPanelTop,
+  PanelTopOpen,
+  RotateCcw,
+} from 'lucide-react';
 import {
   type KeyboardEvent,
   type ReactElement,
@@ -36,7 +45,9 @@ import {
   openViewerReplay,
   type ReadResource,
   type RhiDebugViewerGlobal,
+  tapeContainsTimestamps,
   ViewerContext,
+  type ViewerGpuTimingState,
   type ViewerReplay,
   type ViewerSelectionSnapshot,
   ViewModelContext,
@@ -171,6 +182,8 @@ interface DockviewWorkspaceProps {
   readonly readResource: ReadResource;
   readonly artifactRef: ViewerArtifactRef | null;
   readonly capability: ReturnType<typeof viewerShellCapability>;
+  readonly gpuTiming: ViewerGpuTimingState | undefined;
+  readonly measureGpuTiming: (() => void) | undefined;
   readonly onRecovery: (recovery: LayoutRecovery | null) => void;
   readonly onLayoutActions: (actions: LayoutActions | null) => void;
 }
@@ -401,15 +414,37 @@ function DockviewWorkspace({
   readResource,
   artifactRef,
   capability,
+  gpuTiming,
+  measureGpuTiming,
   onRecovery,
   onLayoutActions,
 }: DockviewWorkspaceProps) {
   const t = useViewerTranslation();
   const apiRef = useRef<DockviewApi | null>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
+  const dockviewMessages = useMemo(
+    () => ({
+      panelOpened: (title: string) => t('dvPanelOpened', { title }),
+      panelClosed: (title: string) => t('dvPanelClosed', { title }),
+      groupMaximized: (title: string) => t('dvGroupMaximized', { title }),
+      groupRestored: (title: string) => t('dvGroupRestored', { title }),
+      groupFloated: (title: string) => t('dvGroupFloated', { title }),
+      groupDocked: (title: string) => t('dvGroupDocked', { title }),
+      groupPoppedOut: (title: string) => t('dvGroupPoppedOut', { title }),
+      moveCancelled: () => t('dvMoveCancelled'),
+      moveNotAllowed: () => t('dvMoveNotAllowed'),
+    }),
+    [t],
+  );
   useEffect(() => {
     if (apiRef.current) updatePanelTitles(apiRef.current, t);
+    // Clear stale accessibility announcements from the previous locale so mixed-language
+    // strings (e.g. "<zh-title> opened") never linger in Dockview live regions.
+    const regions = dockRef.current?.querySelectorAll('.dv-live-region, .dv-live-region-assertive');
+    if (regions) {
+      for (const region of regions) region.textContent = '';
+    }
   }, [t]);
-  const dockRef = useRef<HTMLDivElement>(null);
   const storage =
     typeof window === 'undefined'
       ? null
@@ -561,7 +596,17 @@ function DockviewWorkspace({
     >
       <ViewModelContext.Provider value={model}>
         {model && tape ? (
-          <ViewerContext.Provider value={{ model, tape, inspectWork, readResource, capability }}>
+          <ViewerContext.Provider
+            value={{
+              model,
+              tape,
+              inspectWork,
+              readResource,
+              capability,
+              ...(gpuTiming === undefined ? {} : { gpuTiming }),
+              ...(measureGpuTiming === undefined ? {} : { measureGpuTiming }),
+            }}
+          >
             <PanelNavigationProvider openPanel={openPanel}>
               <SelectionProvider>
                 <ViewerGlobalBridge
@@ -574,6 +619,7 @@ function DockviewWorkspace({
                 <div ref={dockRef} className="forgeax-dockview min-h-0 flex-1">
                   <DockviewReact
                     theme={FORGEAX_DOCKVIEW_THEME}
+                    messages={dockviewMessages}
                     components={panelComponents}
                     onReady={handleReady}
                   />
@@ -587,6 +633,7 @@ function DockviewWorkspace({
               <div ref={dockRef} className="forgeax-dockview min-h-0 flex-1">
                 <DockviewReact
                   theme={FORGEAX_DOCKVIEW_THEME}
+                  messages={dockviewMessages}
                   components={panelComponents}
                   onReady={handleReady}
                 />
@@ -599,12 +646,28 @@ function DockviewWorkspace({
   );
 }
 
+export type LiveRhiCaptureOutcome =
+  | {
+      readonly ok: true;
+      readonly url: string;
+      readonly name: string;
+      readonly bytes?: number;
+      readonly frameId?: number;
+    }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly hint: string;
+      readonly busy?: boolean;
+      readonly startCommand?: string;
+    };
+
 type AppState =
   | { readonly status: 'empty' }
   | {
       readonly status: 'loading';
       readonly fileName: string;
-      readonly source: 'drop' | 'picker';
+      readonly source: 'drop' | 'picker' | 'live';
     }
   | {
       readonly status: 'loaded';
@@ -615,7 +678,13 @@ type AppState =
     }
   | { readonly status: 'parse-error'; readonly error: TapeLoadError };
 
-export function App({ locale }: { readonly locale?: ViewerLocale } = {}) {
+export function App({
+  locale,
+  onLiveCapture,
+}: {
+  readonly locale?: ViewerLocale;
+  readonly onLiveCapture?: () => Promise<LiveRhiCaptureOutcome>;
+} = {}) {
   const [standaloneLocale, setStandaloneLocale] = useState<ViewerLocale>('en');
   const activeLocale = locale ?? standaloneLocale;
   return (
@@ -623,21 +692,183 @@ export function App({ locale }: { readonly locale?: ViewerLocale } = {}) {
       <ViewerApp
         locale={activeLocale}
         onLocaleChange={locale === undefined ? setStandaloneLocale : undefined}
+        onLiveCapture={onLiveCapture}
       />
     </ViewerLocaleContext.Provider>
+  );
+}
+
+type LiveCaptureStage = 'idle' | 'capturing' | 'loading-tape' | 'initializing-replay';
+
+interface LiveGuidanceBannerState {
+  readonly code: string;
+  readonly hint: string;
+  readonly busy?: boolean;
+  readonly startCommand?: string;
+}
+
+function ViewerStatusNotices({
+  state,
+  liveGuidance,
+  copiedCommand,
+  onCopyCommand,
+  onDismissLiveGuidance,
+  liveCaptureStage,
+  liveCaptureSeconds,
+  gpuTiming,
+  gpuTimingErrorDismissed,
+  measureGpuTiming,
+  onDismissGpuTimingError,
+  layoutRecovery,
+}: {
+  readonly state: AppState;
+  readonly liveGuidance: LiveGuidanceBannerState | null;
+  readonly copiedCommand: boolean;
+  readonly onCopyCommand: (cmd: string) => void;
+  readonly onDismissLiveGuidance: () => void;
+  readonly liveCaptureStage: LiveCaptureStage;
+  readonly liveCaptureSeconds: number;
+  readonly gpuTiming: ViewerGpuTimingState | undefined;
+  readonly gpuTimingErrorDismissed: boolean;
+  readonly measureGpuTiming: (() => void) | undefined;
+  readonly onDismissGpuTimingError: () => void;
+  readonly layoutRecovery: LayoutRecovery | null;
+}) {
+  const t = useViewerTranslation();
+  const stageKey =
+    liveCaptureStage === 'capturing'
+      ? 'capturingLiveStage'
+      : liveCaptureStage === 'loading-tape'
+        ? 'loadingLiveTapeStage'
+        : 'initializingReplayStage';
+  const sourceKey =
+    state.status !== 'loading'
+      ? 'filePicker'
+      : state.source === 'drop'
+        ? 'drop'
+        : state.source === 'live'
+          ? 'liveCaptureSource'
+          : 'filePicker';
+  return (
+    <>
+      {liveGuidance && (
+        <div
+          className="forgeax-notice forgeax-notice-warning flex items-start justify-between gap-fx-8"
+          role="status"
+          data-forgeax-live-guidance="rhi"
+        >
+          <div className="flex flex-1 min-w-0 flex-wrap items-center gap-fx-8">
+            <strong>{t(liveGuidance.busy ? 'liveCaptureBusy' : 'liveCaptureUnavailable')}</strong>
+            <span>
+              ({liveGuidance.code}): {liveGuidance.hint}
+            </span>
+            {!liveGuidance.busy && liveGuidance.startCommand && (
+              <>
+                <span className="text-muted-foreground">{t('liveCaptureStartHint')}</span>
+                <code className="forgeax-inline-command">{liveGuidance.startCommand}</code>
+                <button
+                  type="button"
+                  className="forgeax-inline-action"
+                  onClick={() => onCopyCommand(liveGuidance.startCommand ?? '')}
+                >
+                  <Copy className="fx-icon inline-block mr-fx-4" />
+                  {copiedCommand ? t('copied') : t('copyCommand')}
+                </button>
+              </>
+            )}
+          </div>
+          <button
+            type="button"
+            className="forgeax-inline-action shrink-0"
+            onClick={onDismissLiveGuidance}
+          >
+            {t('dismiss')}
+          </button>
+        </div>
+      )}
+      {liveCaptureStage !== 'idle' && (
+        <div
+          className="forgeax-notice flex items-center justify-between gap-fx-8"
+          role="status"
+          aria-live="polite"
+          data-forgeax-live-capture-stage={liveCaptureStage}
+        >
+          <span>{t(stageKey)}</span>
+          {liveCaptureSeconds > 0 && (
+            <span className="font-mono text-muted-foreground">{liveCaptureSeconds}s</span>
+          )}
+        </div>
+      )}
+      {gpuTiming?.status === 'error' && !gpuTimingErrorDismissed && (
+        <div
+          className="forgeax-notice forgeax-notice-error flex flex-wrap items-center justify-between gap-fx-8"
+          role="alert"
+          data-forgeax-gpu-timing-error="true"
+        >
+          <span>{t('gpuTimingFailed', { reason: gpuTiming.error ?? t('unavailable') })}</span>
+          <div className="flex items-center gap-fx-6">
+            {measureGpuTiming !== undefined && (
+              <button type="button" className="forgeax-inline-action" onClick={measureGpuTiming}>
+                {t('retry')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="forgeax-inline-action"
+              onClick={onDismissGpuTimingError}
+            >
+              {t('dismiss')}
+            </button>
+          </div>
+        </div>
+      )}
+      {state.status === 'parse-error' && (
+        <div
+          className="forgeax-notice forgeax-notice-error"
+          {...{ [loadStatusAnchor()]: 'parse-error' }}
+        >
+          <strong>{state.error.code}</strong>: {state.error.hint}
+        </div>
+      )}
+      {state.status === 'loading' && (
+        <div className="forgeax-notice" {...{ [loadStatusAnchor()]: 'loading' }}>
+          {t('loadingTape', { name: state.fileName, source: t(sourceKey) })}
+        </div>
+      )}
+      {layoutRecovery && (
+        <div
+          className="forgeax-notice forgeax-notice-warning"
+          data-forgeax-layout-recovery={layoutRecovery.code}
+        >
+          {t('layoutReset', { code: layoutRecovery.code, detail: layoutRecovery.detail })}
+        </div>
+      )}
+    </>
   );
 }
 
 function ViewerApp({
   locale,
   onLocaleChange,
+  onLiveCapture,
 }: {
   readonly locale: ViewerLocale;
   readonly onLocaleChange: ((locale: ViewerLocale) => void) | undefined;
+  readonly onLiveCapture: (() => Promise<LiveRhiCaptureOutcome>) | undefined;
 }) {
   const t = useViewerTranslation();
   const [state, setState] = useState<AppState>({ status: 'empty' });
   const [isDragOver, setIsDragOver] = useState(false);
+  const [capturingLive, setCapturingLive] = useState(false);
+  const [liveCaptureStage, setLiveCaptureStage] = useState<
+    'idle' | 'capturing' | 'loading-tape' | 'initializing-replay'
+  >('idle');
+  const [liveCaptureSeconds, setLiveCaptureSeconds] = useState(0);
+  const [liveGuidance, setLiveGuidance] = useState<LiveGuidanceBannerState | null>(null);
+  const [copiedCommand, setCopiedCommand] = useState(false);
+  const [gpuTiming, setGpuTiming] = useState<ViewerGpuTimingState | undefined>(undefined);
+  const [gpuTimingErrorDismissed, setGpuTimingErrorDismissed] = useState(false);
+  const timingAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const generationRef = useRef(0);
@@ -646,14 +877,42 @@ function ViewerApp({
   const [layoutActions, setLayoutActions] = useState<LayoutActions | null>(null);
 
   const replaceReplay = useCallback((replay: ViewerReplay | null) => {
+    timingAbortRef.current?.abort();
+    timingAbortRef.current = null;
     const previous = replayRef.current;
     replayRef.current = replay;
     if (previous !== null) void previous.dispose();
   }, []);
 
+  const installLoadedTape = useCallback(
+    async (tape: Tape, artifactRef: ViewerArtifactRef, generation: number) => {
+      const replay = await openViewerReplay(tape);
+      if (generation !== generationRef.current) {
+        await replay.dispose();
+        return;
+      }
+      replaceReplay(replay);
+      setGpuTiming({
+        status: replay.timePasses !== undefined ? 'idle' : 'unavailable',
+        tapeHasTimestamps: tapeContainsTimestamps(tape),
+        timing: null,
+        error: null,
+      });
+      setState({
+        status: 'loaded',
+        tape,
+        model: buildViewerModel(tape),
+        artifactRef,
+        replay,
+      });
+    },
+    [replaceReplay],
+  );
+
   const loadFiles = useCallback(
     async (files: File[], source: 'drop' | 'picker') => {
       const generation = ++generationRef.current;
+      setLiveGuidance(null);
       setState({
         status: 'loading',
         fileName:
@@ -664,25 +923,117 @@ function ViewerApp({
       if (generation !== generationRef.current) return;
       if (!result.ok) {
         replaceReplay(null);
+        setGpuTiming(undefined);
         setState({ status: 'parse-error', error: result.error });
         return;
       }
-      const replay = await openViewerReplay(result.value.tape);
-      if (generation !== generationRef.current) {
-        await replay.dispose();
+      await installLoadedTape(result.value.tape, result.value.artifactRef, generation);
+    },
+    [installLoadedTape, replaceReplay],
+  );
+
+  useEffect(() => {
+    if (liveCaptureStage === 'idle') {
+      setLiveCaptureSeconds(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setLiveCaptureSeconds(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [liveCaptureStage]);
+
+  const handleLiveCapture = useCallback(async () => {
+    if (onLiveCapture === undefined || capturingLive) return;
+    setCapturingLive(true);
+    setLiveCaptureStage('capturing');
+    setLiveCaptureSeconds(0);
+    setLiveGuidance(null);
+    setCopiedCommand(false);
+    try {
+      const outcome = await onLiveCapture();
+      if (!outcome.ok) {
+        setLiveGuidance({
+          code: outcome.code,
+          hint: outcome.hint,
+          ...(outcome.busy ? { busy: true } : {}),
+          ...(!outcome.busy && outcome.startCommand !== undefined
+            ? { startCommand: outcome.startCommand }
+            : {}),
+        });
         return;
       }
-      replaceReplay(replay);
-      setState({
-        status: 'loaded',
-        tape: result.value.tape,
-        model: buildViewerModel(result.value.tape),
-        artifactRef: result.value.artifactRef,
-        replay,
+      const generation = ++generationRef.current;
+      setLiveCaptureStage('loading-tape');
+      setState({ status: 'loading', fileName: outcome.name, source: 'live' });
+      const loadedTape = await loadTapeFromUrl(outcome.url);
+      if (generation !== generationRef.current) return;
+      if (!loadedTape.ok) {
+        replaceReplay(null);
+        setGpuTiming(undefined);
+        setState({ status: 'parse-error', error: loadedTape.error });
+        return;
+      }
+      setLiveCaptureStage('initializing-replay');
+      await installLoadedTape(loadedTape.value.tape, loadedTape.value.artifactRef, generation);
+    } catch (cause) {
+      setLiveGuidance({
+        code: 'capture-failed',
+        hint: cause instanceof Error ? cause.message : String(cause),
       });
-    },
-    [replaceReplay],
-  );
+    } finally {
+      setCapturingLive(false);
+      setLiveCaptureStage('idle');
+    }
+  }, [capturingLive, installLoadedTape, onLiveCapture, replaceReplay]);
+
+  const activeTimePasses = state.status === 'loaded' ? state.replay.timePasses : undefined;
+  const measureGpuTiming = useMemo(() => {
+    if (activeTimePasses === undefined || state.status !== 'loaded') return undefined;
+    const tapeHasTimestamps = tapeContainsTimestamps(state.tape);
+    return () => {
+      timingAbortRef.current?.abort();
+      const controller = new AbortController();
+      timingAbortRef.current = controller;
+      setGpuTimingErrorDismissed(false);
+      setGpuTiming({
+        status: 'measuring',
+        tapeHasTimestamps,
+        timing: null,
+        error: null,
+      });
+      void Promise.resolve()
+        .then(() => activeTimePasses(controller.signal))
+        .then((result) => {
+          if (controller.signal.aborted) return;
+          if (result.ok) {
+            setGpuTiming({
+              status: 'ready',
+              tapeHasTimestamps,
+              timing: result.value,
+              error: null,
+            });
+          } else {
+            setGpuTiming({
+              status: 'error',
+              tapeHasTimestamps,
+              timing: null,
+              error: result.error.hint || result.error.code,
+            });
+          }
+        })
+        .catch((cause) => {
+          if (controller.signal.aborted) return;
+          setGpuTiming({
+            status: 'error',
+            tapeHasTimestamps,
+            timing: null,
+            error: cause instanceof Error ? cause.message : String(cause),
+          });
+        });
+    };
+  }, [activeTimePasses, state]);
 
   useEffect(() => {
     const tapeUrl = new URLSearchParams(window.location.search).get('tapeUrl');
@@ -693,27 +1044,16 @@ function ViewerApp({
       if (generation !== generationRef.current) return;
       if (!result.ok) {
         replaceReplay(null);
+        setGpuTiming(undefined);
         setState({ status: 'parse-error', error: result.error });
         return;
       }
-      const replay = await openViewerReplay(result.value.tape);
-      if (generation !== generationRef.current) {
-        await replay.dispose();
-        return;
-      }
-      replaceReplay(replay);
-      setState({
-        status: 'loaded',
-        tape: result.value.tape,
-        model: buildViewerModel(result.value.tape),
-        artifactRef: result.value.artifactRef,
-        replay,
-      });
+      await installLoadedTape(result.value.tape, result.value.artifactRef, generation);
     })();
     return () => {
       if (generationRef.current === generation) generationRef.current++;
     };
-  }, [replaceReplay]);
+  }, [installLoadedTape, replaceReplay]);
 
   useEffect(
     () => () => {
@@ -773,6 +1113,16 @@ function ViewerApp({
       <div className="forgeax-appbar" role="toolbar" aria-label={t('tapeActions')}>
         <div className="flex items-center gap-fx-8">
           <LayoutMenu actions={layoutActions} />
+          {onLiveCapture !== undefined && (
+            <Button
+              leadingIcon={<Camera className="fx-icon" />}
+              disabled={capturingLive}
+              data-forgeax-live-capture="rhi"
+              onClick={() => void handleLiveCapture()}
+            >
+              {capturingLive ? t('capturingLive') : t('captureLive')}
+            </Button>
+          )}
           <Button
             leadingIcon={<FileUp className="fx-icon" />}
             onClick={() => fileInputRef.current?.click()}
@@ -802,41 +1152,35 @@ function ViewerApp({
           />
         </div>
       </div>
-      {state.status === 'parse-error' && (
-        <div
-          className="forgeax-notice forgeax-notice-error"
-          {...{ [loadStatusAnchor()]: 'parse-error' }}
-        >
-          <strong>{state.error.code}</strong>: {state.error.hint}
-        </div>
-      )}
-      {state.status === 'loading' && (
-        <div className="forgeax-notice" {...{ [loadStatusAnchor()]: 'loading' }}>
-          {t('loadingTape', {
-            name: state.fileName,
-            source: t(state.source === 'drop' ? 'drop' : 'filePicker'),
-          })}
-        </div>
-      )}
-      {layoutRecovery && (
-        <div
-          className="forgeax-notice forgeax-notice-warning"
-          data-forgeax-layout-recovery={layoutRecovery.code}
-        >
-          {t('layoutReset', { code: layoutRecovery.code, detail: layoutRecovery.detail })}
-        </div>
-      )}
+      <ViewerStatusNotices
+        state={state}
+        liveGuidance={liveGuidance}
+        copiedCommand={copiedCommand}
+        onCopyCommand={(cmd) => {
+          void navigator.clipboard?.writeText(cmd).then(() => setCopiedCommand(true));
+        }}
+        onDismissLiveGuidance={() => setLiveGuidance(null)}
+        liveCaptureStage={liveCaptureStage}
+        liveCaptureSeconds={liveCaptureSeconds}
+        gpuTiming={gpuTiming}
+        gpuTimingErrorDismissed={gpuTimingErrorDismissed}
+        measureGpuTiming={measureGpuTiming}
+        onDismissGpuTimingError={() => setGpuTimingErrorDismissed(true)}
+        layoutRecovery={layoutRecovery}
+      />
       <main
         className="flex-1 min-h-0"
         {...{ [loadStatusAnchor()]: loaded ? 'loaded' : state.status }}
       >
         <DockviewWorkspace
-          model={state.status === 'loaded' ? state.model : null}
-          tape={state.status === 'loaded' ? state.tape : null}
-          inspectWork={state.status === 'loaded' ? state.replay.inspectWork : defaultInspectWork}
-          readResource={state.status === 'loaded' ? state.replay.readResource : defaultReadResource}
-          artifactRef={state.status === 'loaded' ? state.artifactRef : null}
-          capability={state.status === 'loaded' ? state.replay.capability : viewerShellCapability()}
+          model={loaded ? state.model : null}
+          tape={loaded ? state.tape : null}
+          inspectWork={loaded ? state.replay.inspectWork : defaultInspectWork}
+          readResource={loaded ? state.replay.readResource : defaultReadResource}
+          artifactRef={loaded ? state.artifactRef : null}
+          capability={loaded ? state.replay.capability : viewerShellCapability()}
+          gpuTiming={gpuTiming}
+          measureGpuTiming={measureGpuTiming}
           onRecovery={setLayoutRecovery}
           onLayoutActions={setLayoutActions}
         />

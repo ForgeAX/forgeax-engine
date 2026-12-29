@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { it } from 'vitest';
 import { commands, page } from 'vitest/browser';
@@ -17,6 +18,7 @@ it('matches live Browser WebGPU skin pixels to exact picks and fresh RHI replay'
   const recording = kernelDeviceRecorder(canvas.getContext('webgpu') ?? undefined);
   const host = renderValue(
     await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       gpuDeviceObserver: recording.observer,
       surfaceAlphaMode: 'premultiplied',
       width: SKIN_PICK_SIZE,

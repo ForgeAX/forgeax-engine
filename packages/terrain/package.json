@@ -15,6 +15,14 @@
     "./cook": {
       "types": "./dist/cook.d.ts",
       "import": "./dist/cook.mjs"
+    },
+    "./assets": {
+      "types": "./dist/assets.d.ts",
+      "import": "./dist/assets.mjs"
+    },
+    "./render": {
+      "types": "./dist/render.d.ts",
+      "import": "./dist/render.mjs"
     }
   },
   "main": "./dist/index.mjs",
@@ -30,9 +38,16 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@forgeax/engine-assets-runtime": "workspace:*",
+    "@forgeax/engine-codec": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
-    "@forgeax/engine-types": "workspace:*",
-    "@forgeax/engine-geometry": "workspace:*"
+    "@forgeax/engine-geometry": "workspace:*",
+    "@forgeax/engine-pack": "workspace:*",
+    "@forgeax/engine-plugin": "workspace:*",
+    "@forgeax/engine-render": "workspace:*",
+    "@forgeax/engine-render-kernel": "workspace:*",
+    "@forgeax/engine-scene": "workspace:*",
+    "@forgeax/engine-types": "workspace:*"
   },
   "forgeax": {
     "metrics": {

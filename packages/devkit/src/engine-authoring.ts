@@ -156,9 +156,31 @@ export async function findEngineAuthoringContext(): Promise<EngineAuthoringConte
   }
 }
 
+async function findMonorepoViewHost(): Promise<string | undefined> {
+  let cursor = dirname(fileURLToPath(import.meta.url));
+  for (;;) {
+    const hostPack = resolve(cursor, 'tools/view/host.pack.json');
+    const viewPkg = resolve(cursor, 'tools/view/package.json');
+    const workspaceFile = resolve(cursor, 'pnpm-workspace.yaml');
+    if (
+      (await readable(workspaceFile)) &&
+      (await readable(hostPack)) &&
+      (await readable(viewPkg))
+    ) {
+      return hostPack;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) return undefined;
+    cursor = parent;
+  }
+}
+
 export async function findBundledViewHost(): Promise<string | undefined> {
   const context = await findEngineAuthoringContext();
-  if (context === undefined) return undefined;
-  const path = resolve(context.root, 'tools/view/host.pack.json');
-  return (await readable(path)) ? path : undefined;
+  if (context !== undefined) {
+    const path = resolve(context.root, 'tools/view/host.pack.json');
+    if (await readable(path)) return path;
+  }
+  if (process.env.FORGEAX_ENGINE_AUTHORING_ROOT !== undefined) return undefined;
+  return findMonorepoViewHost();
 }

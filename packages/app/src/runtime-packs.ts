@@ -14,12 +14,12 @@ import {
   type RuntimePackProducerOptions,
   type RuntimeScriptablePackSource,
 } from '@forgeax/engine-import';
-import { loadPackProgram, type PackProgram } from '@forgeax/engine-pack/runtime';
 import {
   AssetGuid,
   definePackageId,
   projectScriptablePackRuntimeOutputs,
-} from '@forgeax/engine-pack/source';
+} from '@forgeax/engine-pack/contract';
+import { loadPackProgram, type PackProgram } from '@forgeax/engine-pack/runtime';
 import type { Context, PluginPrograms } from '@forgeax/engine-plugin';
 import {
   AssetError,

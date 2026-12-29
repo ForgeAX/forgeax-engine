@@ -11,10 +11,12 @@ description: >-
 
 ## Quick start
 
+**Start coding fast**: read only **2–3** task-relevant feature docs (do **not** bulk-read every doc in `feature-catalog.md`) and batch symbol lookups into **1–2** `pnpm exec forgeax api "Sym1,Sym2,..."` calls (or `pnpm exec forgeax api --search <term>`, which covers both TS APIs and WGSL `proc*` functions).
+
 - **Feature Tree & per-feature docs (start here)**: [Feature catalog](references/feature-catalog.md) (hierarchical map linking to focused per-feature docs under `references/features/`).
 - **Project rules & commands**: game-root `AGENTS.md`.
 - **Capabilities & defaults**: [Engine overview](ENGINE-OVERVIEW.md).
-- **Import paths & signatures**: [API index](references/api-index.md) or live `.d.ts`/WGSL query via `pnpm exec forgeax api <Symbol>` — supports dotted members (`Materials.standard`, `mat4.lookAt`), comma-separated batches (`forgeax api "Atmosphere,Fog,PlanarReflection"` — batch all needed symbols into 1–2 calls; related types are deduplicated and JSDoc is stripped by default, pass `--docs` if needed), runtime constant tables (`--values`), symbol/member/augmentation search (`--search <term>`), WGSL surface contracts (`--wgsl SurfaceInput`), and `--facade <name>` instead of grepping `node_modules`.
+- **Import paths & signatures**: [API index](references/api-index.md) or live `.d.ts`/WGSL query via `pnpm exec forgeax api <Symbol>` — supports dotted members (`Materials.standard`, `mat4.lookAt`), comma-separated batches (`forgeax api "Atmosphere,Fog,PlanarReflection"` — batch needed symbols into 1–2 calls; related types are deduplicated and JSDoc is stripped by default, pass `--docs` if needed), runtime constant tables (`--values`), unified symbol/member/augmentation/WGSL `proc*` search (`--search <term>`), WGSL surface contracts (`--wgsl SurfaceInput`), and `--facade <name>` instead of grepping `node_modules`.
 - **CLI flags**: `pnpm exec forgeax help --tree --json` or `pnpm exec forgeax help <command> --json`.
 
 Create a new project outside the Engine install by selecting a template (`game-3d` for a runnable 3D starter, `empty` for a blank starting point; omitting `--template` returns `engine-template-required`):
@@ -111,13 +113,13 @@ export const hud: Plugin.Object<Record<string, never>> = {
 
 ## Feature Tree navigation (open on demand)
 
-Available capabilities are enabled only when your `forge.json`, plugins, components, assets or camera settings select them. Start from [Feature catalog](references/feature-catalog.md) and open only the 1–3 focused per-feature docs linked there that your current task needs:
+Available capabilities are enabled only when your `forge.json`, plugins, components, assets or camera settings select them. Start from [Feature catalog](references/feature-catalog.md) and open only the 2–3 focused per-feature docs your current task needs — do not bulk-read unrelated docs before writing code:
 
 | Domain | Feature Tree branch |
 |:--|:--|
 | Frame loop, ECS, scene hierarchy/paths, math, input, picking | `core` (`core.engine`, `core.types`, `core.math`, `core.plugin`, `core.ecs`, `core.scene`, `core.app`, `core.runtime`, `core.input`) |
 | Scriptable Packs, AssetRegistry, glTF/FBX/image/mesh import, geometry, NavMesh, modeling | `assets` (`assets.pack`, `assets.runtime`, `assets.import`, `assets.gltf`, `assets.fbx`, `assets.image`, `assets.mesh-io`, `assets.geometry`, `assets.modeling`) |
-| Standard pipeline, lights/shadows, atmosphere, volumetric clouds (weather presets and programmable density fields), fog, GI, reflections, PBR materials, post-processing, debug draw, WGSL shaders, water, terrain, VFX, 3D text | `rendering` (`rendering.render`, `rendering.shader`, `rendering.water`, `rendering.terrain`, `rendering.vfx`, `rendering.font`, `rendering.three`) |
+| Standard pipeline, lights/shadows, atmosphere, volumetric clouds (presets, programmable Volume materials and per-view rendering), fog, GI, reflections, PBR materials, post-processing, debug draw, WGSL shaders, water, terrain, VFX, 3D text | `rendering` (`rendering.render`, `rendering.shader`, `rendering.water`, `rendering.terrain`, `rendering.vfx`, `rendering.font`, `rendering.three`) |
 | Physics, skeletal animation, spatial audio, portable UI/HUD, OpenXR/WebXR | `simulation` (`simulation.physics`, `simulation.animation`, `simulation.audio`, `simulation.ui`, `simulation.xr`) |
 | WeChat Mini Game target | `platform` (`platform.wechat`) |
 | DevKit CLI, live look/eval/play, RHI GPU frame capture & replay, CPU profiling | `tooling` (`tooling.devkit`, `tooling.rhi-debug`, `tooling.profiler`) |
@@ -134,6 +136,8 @@ For the full capability list and links to every consumer feature doc, see [Featu
 
 ## Common authoring contracts
 
+- For procedural materials, prefer GPU paths over CPU `Uint8Array` pixel loops: use `GpuTextures.bakePbr(assets, ...)` + `...GpuTextures.pbrBindings(set, { sampler, scale })` (`@forgeax/engine/render`) for tileable PBR patterns and cutout foliage (`fs_pbr_alpha` with valid RGB outside the alpha mask — GPU height/SlopeBlur/normal/AO/curvature + Toksvig mips, auto-setting `roughness: 1, metallic: 1` and all 4 slots), and `surfaceWgsl` with `surfaceSampleNormalWS(input, nRgb, strength)` + built-in `proc*` WGSL atoms (`procFbm3`, `procMacroVariation`, `procWorldWetness`, `procUpwardLayerMask`) for world-space weathering; reserve `OffscreenCanvas` for non-tileable typography/signage.
+- For procedural hard-surface 3D assets, prefer stateless composable `Solid` ops (`await loadModeling()` — lean core WASM only, `0 B` `modeling_kernel.wasm` — + `modelingScope((m) => ...)` from `@forgeax/engine/modeling`; legacy `model()`/`sel.*`/`loadModelingFull()` live in `@forgeax/engine/modeling/edit`, coexisting cleanly via `solidCachedExports`) over manual vertex arrays: use `m.join()` for non-overlapping assembly, `.add()`/`.cut()` for overlaps or voids, apply `.rotate()` after semantic `bevel()`/`inset()`, and export canonical `attributeStorage: 'interleaved'` `MeshAsset` outputs (stride 12 floats) via `toMeshAsset`/`finish`.
 - `Transform` schema fields are strictly `{ pos, quat, scale }` (there is no `euler` field — convert Euler angles with `quat.fromEuler` or math helpers; math helpers expect branded `Quat` from `@forgeax/engine/math`, while `Transform.quat` accepts `[x, y, z, w]` tuples).
 - `new GeometryBatcher<K>()` is plain-constructed (no `.unwrap()` on the constructor; call `.unwrap()` on `.addTransformed(...)` / `.addBetween(...)` / `.build()`).
 - In Deferred scenes, `ReflectionProbe` and subsurface materials (`Materials.surface({ shadingModel: 'subsurface' })` and Deferred subsurface diffusion) work together cleanly on the same scene.

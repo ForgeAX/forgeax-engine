@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -75,7 +74,6 @@ async function resolveEntries<T extends Record<string, unknown>>(
   return Object.fromEntries(resolved) as { [K in keyof T]: Awaited<T[K]> };
 }
 
-/** The same source bytes used by Standard and the Build-only cloud material probe. */
 const readShaderText = (path: string): Promise<string> => readFile(path, 'utf8');
 
 function engineShaderSrcDir(): string {
@@ -216,14 +214,7 @@ const ENGINE_IMPORT_FILES = {
   'forgeax_atmosphere::optics': 'atmosphere-optics.wgsl',
   'forgeax_atmosphere::coordinates': 'atmosphere-coordinates.wgsl',
   'forgeax_atmosphere::table_kernels': 'atmosphere-table-kernels.wgsl',
-  'forgeax_cloud::geometry': 'cloud/geometry.wgsl',
-  'forgeax_cloud::lighting': 'cloud/lighting.wgsl',
   'forgeax_cloud::shadow': 'cloud/shadow.wgsl',
-  'forgeax_cloud::depth_minmax': 'cloud/depth-minmax.wgsl',
-  'forgeax_cloud::reconstruct': 'cloud/reconstruct.wgsl',
-  'forgeax_cloud::compose': 'cloud/compose.wgsl',
-  'forgeax_cloud::aerial': 'cloud/aerial.wgsl',
-  'forgeax_cloud::trace': 'cloud/trace.wgsl',
   'forgeax_hdrp::ssao': 'hdrp-ssao.wgsl',
   'forgeax_pbr::standard_lighting': 'standard-lighting.wgsl',
   'forgeax_pbr::planar_reflection': 'planar-reflection.wgsl',
@@ -260,39 +251,6 @@ const WATER_PLUGIN_IMPORT_FILES = {
   'forgeax_material::water_underwater': 'water-underwater.wgsl',
   'forgeax_material::water_info_raster_water': 'water-info/stream-raster.wgsl',
 } as const;
-
-export async function loadCloudDensityModules(readText = readShaderText) {
-  const srcDir = engineShaderSrcDir();
-  const modules = {
-    'forgeax_cloud::coordinates': resolve(srcDir, 'cloud/coordinates.wgsl'),
-    'forgeax_cloud::medium': resolve(srcDir, 'cloud/medium.wgsl'),
-  } as const;
-  const imports = {
-    'forgeax_cloud::coordinates': await readText(modules['forgeax_cloud::coordinates']),
-    'forgeax_cloud::medium': await readText(modules['forgeax_cloud::medium']),
-  };
-  const identity = createHash('sha256').update(JSON.stringify(imports)).digest('hex');
-  return { imports, identity, sourcePaths: Object.values(modules) };
-}
-
-/** Load canonical Engine shader entries and their import closure. */
-export async function loadCloudRendererModules(readText = readShaderText) {
-  const engine = await loadEngineShaderEntries(readText);
-  const srcDir = engineShaderSrcDir();
-  const [names, cloudNames] = await Promise.all([
-    readdir(srcDir),
-    readdir(resolve(srcDir, 'cloud')),
-  ]);
-  return {
-    imports: engine.imports,
-    sourcePaths: [
-      ...names.filter((name) => name.endsWith('.wgsl')).map((name) => resolve(srcDir, name)),
-      ...cloudNames
-        .filter((name) => name.endsWith('.wgsl'))
-        .map((name) => resolve(srcDir, 'cloud', name)),
-    ],
-  };
-}
 
 /** Load canonical Engine shader entries and their import closure. */
 export async function loadEngineShaderEntries(readText = readShaderText) {
@@ -382,21 +340,6 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
     readEntry(...args).then(compactGbufferEntry);
   const readCompactGBufferFragmentEntry = (...args: Parameters<typeof readFragmentEntry>) =>
     readFragmentEntry(...args).then(compactGbufferEntry);
-  const density = loadCloudDensityModules(readText);
-  const cloudSampled = Promise.all(
-    [false, true].map(async (detail) => {
-      const { identity } = await density;
-      const entry = await readEntry(
-        'cloud/sampled-view.wgsl',
-        `forgeax::cloud-sampled-view-${identity}-${detail ? 1 : 0}`,
-      );
-      return {
-        ...entry,
-        id: `${entry.id}?detail=${detail}`,
-        source: `${entry.source}\nconst CLOUD_DETAIL: bool = ${detail};\n`,
-      };
-    }),
-  );
   const terrainEntries = Promise.all(
     ['', '-ids', '-detail'].flatMap((suffix) =>
       [false, true].map(async (shadow) => {
@@ -442,13 +385,6 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
     standardOutputV2: readEntry('standard-output-v2.wgsl', 'forgeax::standard-output-v2'),
     analyticFog: readEntry('analytic-fog.wgsl', 'forgeax::analytic-fog'),
     cloudLayer: readEntry('cloud.wgsl'),
-    cloudAnalytic: readEntry('cloud/analytic-view.wgsl', 'forgeax::cloud-analytic-view'),
-    cloudShadowFilter: readEntry('cloud/shadow-filter.wgsl', 'forgeax::cloud-shadow-filter'),
-    cloudMode0Reconstruct: readEntry(
-      'cloud/mode0-reconstruct.wgsl',
-      'forgeax::cloud-mode0-reconstruct',
-    ),
-    cloudMode0Compose: readEntry('cloud/mode0-compose.wgsl', 'forgeax::cloud-mode0-compose'),
     taaResolve: readEntry('taa-resolve.wgsl'),
     motionBlur: readEntry('motion-blur.wgsl'),
     depthOfField: readDepthOfField('depth-of-field.wgsl'),
@@ -555,10 +491,6 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
         ) as { [K in keyof typeof WATER_PLUGIN_IMPORT_FILES]: Promise<string> })
       : ({} as { [K in keyof typeof WATER_PLUGIN_IMPORT_FILES]: Promise<string> })),
     'forgeax_cloud::layer': entries.cloudLayer.then((file) => file.source),
-    'forgeax_cloud::coordinates': density.then(
-      ({ imports }) => imports['forgeax_cloud::coordinates'],
-    ),
-    'forgeax_cloud::medium': density.then(({ imports }) => imports['forgeax_cloud::medium']),
     'forgeax_material::water_deformation_v1': Promise.resolve(waterDeformationAbiSource()),
     [SURFACE_SLOT_MODULE]: readSource('default_standard_surface.wgsl').then(
       projectSurfaceSlotSource,
@@ -569,13 +501,6 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
     resolveEntries(imports),
   ]);
   return {
-    cloudAtmosphere: [
-      resolvedEntries.cloudAnalytic,
-      resolvedEntries.cloudShadowFilter,
-      resolvedEntries.cloudMode0Reconstruct,
-      resolvedEntries.cloudMode0Compose,
-      ...(await cloudSampled),
-    ],
     terrain: await terrainEntries,
     ...resolvedEntries,
     imports: resolvedImports,

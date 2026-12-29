@@ -20,7 +20,7 @@ void physics3d;
 |:--|:--|:--|
 | `physics3d` | Cordis plugin registering `PhysicsWorldResource` and three-phase fixed systems (`physicsSyncBackend`, `physicsStepSimulation`, `physicsWriteback`) | Accepts `{ solverIterations }` (`[1, 32]`, default `4`) |
 | `createRapier3DPhysicsWorld` | Manual async `PhysicsWorld` factory | Used for custom standalone harnesses and tests |
-| SIMD / scalar WASM selection | Automatic WebAssembly SIMD probe in browser/Node | Falls back cleanly to scalar `rapier.wasm`; explicit native hosts keep scalar transport |
+| SIMD / scalar WASM selection | Automatic WebAssembly SIMD probe in browser/Node | Loads external `rapier-simd.wasm` when SIMD is supported, otherwise falls back cleanly to scalar `rapier.wasm`; explicit native hosts keep scalar transport |
 
 ## Limits & Diagnostics
 

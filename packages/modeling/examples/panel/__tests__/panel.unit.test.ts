@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { type Model, sel } from '@forgeax/engine-modeling';
+import { type Model, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { booleanKind, attachSourceLines, recordingSessions } from '../../case/record';
 import { buildPanel, PANEL_DEFAULTS, type PanelParameters } from '../panel';

@@ -11,6 +11,7 @@ export * from './dist/wasm.mjs';
 
 // Pack workers and implicit callers reuse whichever tier is active, defaulting to full in Node.
 export function ensureModelingKernelWasm() {
+  enableModelingKernelAutoInit();
   const cached = getModelingKernelWasm();
   if (cached !== undefined) return cached;
   return initBundledModelingKernelWasmSync(
@@ -18,10 +19,14 @@ export function ensureModelingKernelWasm() {
   );
 }
 
-registerModelingKernelWasmEnsurer(ensureModelingKernelWasm, 'full');
+/** Explicitly opt into lazy full-tier WASM auto-initialization on Node hosts. */
+export function enableModelingKernelAutoInit() {
+  registerModelingKernelWasmEnsurer(ensureModelingKernelWasm, 'full');
+}
 
 // Explicit loadModelingKernel() ensures the 'full' tier is active (upgrading 'poly' when 0 handles are live).
 export async function loadModelingKernel() {
+  enableModelingKernelAutoInit();
   const cached = getModelingKernelWasm();
   if (cached !== undefined && getLoadedModelingKernelTier() === 'full') return cached;
   return upgradeOrInitBundledFullWasmSync(

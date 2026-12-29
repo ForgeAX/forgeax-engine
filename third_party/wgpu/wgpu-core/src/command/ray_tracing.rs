@@ -341,7 +341,9 @@ pub(crate) fn build_acceleration_structures(
     } in &tlas_storage
     {
         if tlas.update_mode == wgt::AccelerationStructureUpdateMode::PreferUpdate {
-            log::warn!("build_acceleration_structures called with PreferUpdate, but only rebuild is implemented");
+            log::warn!(
+                "build_acceleration_structures called with PreferUpdate, but only rebuild is implemented"
+            );
         }
         tlas_descriptors.push(hal::BuildAccelerationStructureDescriptor {
             entries,
@@ -545,7 +547,7 @@ impl CommandBufferMutable {
         Ok(())
     }
 
-    pub(crate) fn set_acceleration_structure_dependencies(&self, snatch_guard: &SnatchGuard) {
+    pub(crate) fn set_acceleration_structure_dependencies(&mut self, snatch_guard: &SnatchGuard) {
         profiling::scope!("CommandEncoder::[submission]::set_acceleration_structure_dependencies");
         let tlas_dependencies_locks: Vec<_> = self
             .as_actions
@@ -559,23 +561,34 @@ impl CommandBufferMutable {
             })
             .collect();
         let mut tlas_dependencies_lock_iter = tlas_dependencies_locks.iter();
+        let mut seen = crate::FastHashSet::default();
         let mut dependencies = Vec::new();
         for action in &self.as_actions {
             match action {
                 AsAction::Build(build) => {
                     for tlas_build in build.tlas_s_built.iter() {
                         for dependency in &tlas_build.dependencies {
-                            if let Some(dependency) = dependency.raw(snatch_guard) {
-                                dependencies.push(dependency);
+                            self.trackers.blas_s.insert_single(dependency.clone());
+                            if let Some(raw) = dependency.raw(snatch_guard) {
+                                let key = core::ptr::from_ref(raw).cast::<()>() as usize;
+                                if seen.insert(key) {
+                                    dependencies.push(raw);
+                                }
                             }
                         }
                     }
                 }
                 AsAction::UseTlas(_tlas) => {
-                    let tlas_dependencies = tlas_dependencies_lock_iter.next().unwrap(); // _tlas.dependencies.read();
+                    let tlas_dependencies = tlas_dependencies_lock_iter.next().unwrap();
                     for dependency in tlas_dependencies.iter() {
-                        if let Some(dependency) = dependency.raw(snatch_guard) {
-                            dependencies.push(dependency);
+                        // Keep every BLAS traversed by this TLAS alive in `ActiveSubmission`
+                        // until this submission completes on the GPU.
+                        self.trackers.blas_s.insert_single(dependency.clone());
+                        if let Some(raw) = dependency.raw(snatch_guard) {
+                            let key = core::ptr::from_ref(raw).cast::<()>() as usize;
+                            if seen.insert(key) {
+                                dependencies.push(raw);
+                            }
                         }
                     }
                 }
@@ -688,7 +701,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                                 BuildAccelerationStructureError::BlasIndexCountProvidedMismatch(
                                     blas.error_ident(),
                                 ),
-                            )
+                            );
                         }
                         (Some(create), Some(build)) if create < build => {
                             return Err(
@@ -697,7 +710,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                                     create,
                                     build,
                                 ),
-                            )
+                            );
                         }
                         _ => {}
                     }

@@ -437,9 +437,28 @@ export function createWorkspacePackAuthoring(options: {
       };
     },
   });
+  const assertEditableSourcePath = (rawSource: unknown): void => {
+    if (typeof rawSource !== 'string') return;
+    const normalized = relative(options.root, resolve(options.root, rawSource))
+      .split('\\')
+      .join('/');
+    const inSourceRoot = options.sourceRoots.some((root) => {
+      const base = root.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      return normalized === base || normalized.startsWith(`${base}/`);
+    });
+    if (rawSource.startsWith('@') || !inSourceRoot) {
+      throw Object.assign(
+        new Error(
+          `Read-only library asset "${rawSource}" cannot be edited in Runtime Parameter Settings.`,
+        ),
+        { code: 'engine-workspace-pack-source-not-editable' },
+      );
+    }
+  };
   return {
     async execute(input: Parameters<NonNullable<EngineWorkspaceProvider['authorPack']>>[0]) {
       input.signal?.throwIfAborted();
+      assertEditableSourcePath(input.request.sourcePath);
       const source = input.request.sourcePath
         ? relative(options.root, resolve(options.root, input.request.sourcePath))
             .split('\\')

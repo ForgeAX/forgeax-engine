@@ -22,6 +22,43 @@ use forgeax_render_kernel_core::pso::{
 };
 use std::collections::{HashMap, HashSet};
 
+/// Reusable scratch buffers for `prewarm_stream_pipelines_with_reclaim` so steady-state
+/// frames perform zero heap allocations and deduplicate `(pso_words, split_layout_id)` checks
+/// inline per render pass.
+#[derive(Default)]
+pub(crate) struct PrewarmScratch {
+    pub(super) jobs: Vec<RenderPrewarmRequest>,
+    pub(super) seen_jobs: HashSet<(
+        [u32; 4],
+        u32,
+        u32,
+        Vec<wgpu::TextureFormat>,
+        Option<wgpu::TextureFormat>,
+    )>,
+    pub(super) aux_jobs: Vec<AuxiliaryPrewarmRequest>,
+    pub(super) seen_aux_jobs: HashSet<AuxiliaryPrewarmRequest>,
+    pub(super) active_color_formats: Vec<wgpu::TextureFormat>,
+    pub(super) pool_samples: HashMap<u32, u32>,
+    pub(super) pool_formats: HashMap<u32, wgpu::TextureFormat>,
+    pub(super) seen_split_pass_keys: HashMap<([u32; 4], u32), bool>,
+    pub(super) seen_render_pass_keys: HashSet<([u32; 4], u32)>,
+}
+
+impl PrewarmScratch {
+    #[inline]
+    fn clear_frame(&mut self) {
+        self.jobs.clear();
+        self.seen_jobs.clear();
+        self.aux_jobs.clear();
+        self.seen_aux_jobs.clear();
+        self.active_color_formats.clear();
+        self.pool_samples.clear();
+        self.pool_formats.clear();
+        self.seen_split_pass_keys.clear();
+        self.seen_render_pass_keys.clear();
+    }
+}
+
 /// Cap accumulated `wgpu::Queue::write_*` staging buffers during bulk first-frame uploads
 /// (e.g. hundreds of scene textures/meshes before the first render submit) so unified-memory
 /// mobile devices stay well below Jetsam limits while steady-state frames never flush early.
@@ -385,6 +422,19 @@ impl WgpuKernelExecutor {
         let mat_bytes: u64 = self.materials.values().map(|m| m.uniform_size).sum();
         let accel_stats = self.scene_accel.stats();
         let accel_bytes = accel_stats.instance_buffer_bytes + accel_stats.triangle_buffer_bytes;
+        #[cfg(not(target_arch = "wasm32"))]
+        let rt_extra_bytes = self
+            .surface_cache
+            .stats()
+            .estimated_atlas_vram_bytes
+            .saturating_add(self.scene_accel.skinned_stats().skinned_vb_bytes)
+            .saturating_add(
+                self.scene_accel
+                    .far_field_instance_buffer()
+                    .map_or(0, |b| b.size()),
+            );
+        #[cfg(target_arch = "wasm32")]
+        let rt_extra_bytes = 0u64;
         let hzb_bytes = self
             .hzb_occlusion
             .as_ref()
@@ -396,6 +446,7 @@ impl WgpuKernelExecutor {
             + deferred_buf_bytes
             + mat_bytes
             + accel_bytes
+            + rt_extra_bytes
             + hzb_bytes
             + self.scene_4bgl.as_ref().map_or(0, |scene| scene.instance_frustum_bytes())
             + self.pool_memory_bytes()
@@ -969,30 +1020,29 @@ impl WgpuKernelExecutor {
         eager_reclaim: bool,
     ) -> Result<(), NativeKernelError> {
         let parallel = self.can_parallel_prewarm(eager_reclaim);
-        let mut jobs = Vec::new();
-        let mut seen_jobs = HashSet::new();
-        let mut seen_aux_jobs = HashSet::new();
-        let mut aux_jobs = Vec::new();
+        let mut scratch = std::mem::take(&mut self.prewarm_scratch);
+        scratch.clear_frame();
         let mut cursor = 0usize;
         let mut active_sample_count: u32 = 1;
-        let mut active_color_formats: Vec<wgpu::TextureFormat> = Vec::new();
         let mut active_depth_format: Option<wgpu::TextureFormat> = None;
         let mut active_pso_cmd: Option<[u32; 5]> = None;
-        let mut active_vb0_split_mesh: Option<u32> = None;
-        let mut pool_samples: HashMap<u32, u32> = HashMap::new();
-        let mut pool_formats: HashMap<u32, wgpu::TextureFormat> = HashMap::new();
+        let mut active_vb0_split: Option<(u32, u32)> = None;
+        let mut last_checked_split: Option<([u32; 4], u32, bool)> = None;
+        let mut last_checked_render: Option<([u32; 4], u32)> = None;
         let mut remaining_shader_uses: Option<HashMap<u32, u32>> = None;
         let mut compiled_in_stream: u32 = 0;
         let mut saw_opaque = false;
         let mut saw_transparent = false;
+        let mut stream_err: Option<NativeKernelError> = None;
         while cursor < phys_cmds.len() {
             let hdr = phys_cmds[cursor];
             let opcode = (hdr & 0xFFFF) as u16;
             let word_len = (hdr >> 16) as usize;
             if word_len == 0 || cursor + word_len > phys_cmds.len() {
-                return Err(NativeKernelError::MalformedPhysicalStream(
+                stream_err = Some(NativeKernelError::MalformedPhysicalStream(
                     "invalid word length during pipeline prewarm".to_owned(),
                 ));
+                break;
             }
             let mut compiled_shader_key: Option<u32> = None;
             let mut visited_shader_key: Option<u32> = None;
@@ -1002,8 +1052,8 @@ impl WgpuKernelExecutor {
                     let fsd = phys_cmds[cursor + 2];
                     let format = decode_format_code((fsd & 0xFF) as u8);
                     let samples = ((fsd >> 8) & 0xFF).max(1);
-                    pool_samples.insert(slot_id, samples);
-                    pool_formats.insert(slot_id, format);
+                    scratch.pool_samples.insert(slot_id, samples);
+                    scratch.pool_formats.insert(slot_id, format);
                 }
                 PHYS_BEGIN_RENDER_PASS if word_len >= 3 => {
                     let color_count = (phys_cmds[cursor + 2] & 0xFF) as usize;
@@ -1021,7 +1071,8 @@ impl WgpuKernelExecutor {
                                 Some(1)
                             } else if (h & TEMP_TEXTURE_TAG_BIT) != 0 {
                                 let slot = h & !TEMP_TEXTURE_TAG_BIT;
-                                pool_samples
+                                scratch
+                                    .pool_samples
                                     .get(&slot)
                                     .copied()
                                     .or_else(|| self.pool_textures.get(&slot).map(|t| t.samples))
@@ -1031,7 +1082,7 @@ impl WgpuKernelExecutor {
                         })
                         .unwrap_or(1);
                     active_sample_count = if samples > 1 { 4 } else { 1 };
-                    active_color_formats.clear();
+                    scratch.active_color_formats.clear();
                     let mut all_resolved = color_count > 0;
                     for c in 0..color_count {
                         let base = cursor + 3 + c * 8;
@@ -1044,7 +1095,8 @@ impl WgpuKernelExecutor {
                             Some(self.swapchain_format())
                         } else if (h & TEMP_TEXTURE_TAG_BIT) != 0 {
                             let slot = h & !TEMP_TEXTURE_TAG_BIT;
-                            pool_formats
+                            scratch
+                                .pool_formats
                                 .get(&slot)
                                 .copied()
                                 .or_else(|| self.pool_textures.get(&slot).map(|t| t.format))
@@ -1052,13 +1104,13 @@ impl WgpuKernelExecutor {
                             self.resolve_tex(h).map(|t| t.format)
                         };
                         if let Some(f) = fmt {
-                            active_color_formats.push(f);
+                            scratch.active_color_formats.push(f);
                         } else {
                             all_resolved = false;
                         }
                     }
                     if !all_resolved {
-                        active_color_formats.clear();
+                        scratch.active_color_formats.clear();
                     }
                     active_depth_format = if has_depth {
                         let d_base = cursor + 3 + color_count * 8;
@@ -1066,7 +1118,8 @@ impl WgpuKernelExecutor {
                             let dh = phys_cmds[d_base];
                             if (dh & TEMP_TEXTURE_TAG_BIT) != 0 {
                                 let slot = dh & !TEMP_TEXTURE_TAG_BIT;
-                                pool_formats
+                                scratch
+                                    .pool_formats
                                     .get(&slot)
                                     .copied()
                                     .or_else(|| self.pool_textures.get(&slot).map(|t| t.format))
@@ -1080,14 +1133,22 @@ impl WgpuKernelExecutor {
                         None
                     };
                     active_pso_cmd = None;
-                    active_vb0_split_mesh = None;
+                    active_vb0_split = None;
+                    last_checked_split = None;
+                    last_checked_render = None;
+                    scratch.seen_split_pass_keys.clear();
+                    scratch.seen_render_pass_keys.clear();
                 }
                 PHYS_END_RENDER_PASS => {
                     active_sample_count = 1;
-                    active_color_formats.clear();
+                    scratch.active_color_formats.clear();
                     active_depth_format = None;
                     active_pso_cmd = None;
-                    active_vb0_split_mesh = None;
+                    active_vb0_split = None;
+                    last_checked_split = None;
+                    last_checked_render = None;
+                    scratch.seen_split_pass_keys.clear();
+                    scratch.seen_render_pass_keys.clear();
                 }
                 PHYS_SET_PSO if word_len >= 6 => {
                     // Direct screen shaders and raw RHI slots also encode tag
@@ -1100,7 +1161,18 @@ impl WgpuKernelExecutor {
                         phys_cmds[cursor + 5],
                     ];
                     let pass_tag = (w0 & 0xFF) as u8;
-                    if !active_color_formats.is_empty()
+                    let shader_declares_explicit_targets = w1 != 0
+                        && self
+                            .shaders
+                            .get(&Self::shader_map_key(w1))
+                            .is_some_and(|sh| !sh.desc.color_targets.is_empty());
+                    let eligible_forward_attachments = scratch.active_color_formats.len() == 1
+                        && super::executor_pipelines::format_supports_blending(
+                            scratch.active_color_formats[0],
+                            self.device_features,
+                        );
+                    if eligible_forward_attachments
+                        && !shader_declares_explicit_targets
                         && matches!(
                             pass_tag,
                             PASS_TAG_FORWARD_OPAQUE | PASS_TAG_FORWARD_TRANSPARENT
@@ -1128,7 +1200,7 @@ impl WgpuKernelExecutor {
                                 Some((id, s, fmts, depth_fmt)) => {
                                     *id != pass_att_id
                                         || *s != target_samples
-                                        || fmts.as_slice() != active_color_formats.as_slice()
+                                        || fmts.as_slice() != scratch.active_color_formats.as_slice()
                                         || *depth_fmt != active_depth_format
                                 }
                                 None => true,
@@ -1137,7 +1209,7 @@ impl WgpuKernelExecutor {
                                 *slot = Some((
                                     pass_att_id,
                                     target_samples,
-                                    active_color_formats.clone(),
+                                    scratch.active_color_formats.clone(),
                                     active_depth_format,
                                 ));
                                 self.last_prewarmed_resource_gen = 0;
@@ -1155,24 +1227,31 @@ impl WgpuKernelExecutor {
                         let is_4bgl_draw_list_view_bind =
                             slot == BGL_SLOT_VIEW && word_len == 6 && phys_cmds[cursor + 3] == 2;
                         if set_id != 0 && !is_4bgl_draw_list_view_bind {
-                            let layout_kind = self.resolve_pso_layout_kind(w0, w1, w2, w3);
-                            if layout_kind == PsoLayoutKind::Custom
-                                || (layout_kind == PsoLayoutKind::DeferredLighting
-                                    && slot == BGL_SLOT_MATERIAL)
+                            let words = [w0, w1, w2, w3];
+                            if last_checked_render != Some((words, pso_slot))
+                                && !scratch.seen_render_pass_keys.contains(&(words, pso_slot))
                             {
-                                let before = self.compiled_psos_this_frame;
-                                self.ensure_render_pipeline(
-                                    w0,
-                                    w1,
-                                    w2,
-                                    w3,
-                                    pso_slot,
-                                    active_sample_count,
-                                    &active_color_formats,
-                                    active_depth_format,
-                                );
-                                if self.compiled_psos_this_frame > before {
-                                    compiled_shader_key = Some(sk);
+                                let layout_kind = self.resolve_pso_layout_kind(w0, w1, w2, w3);
+                                if layout_kind == PsoLayoutKind::Custom
+                                    || (layout_kind == PsoLayoutKind::DeferredLighting
+                                        && slot == BGL_SLOT_MATERIAL)
+                                {
+                                    let before = self.compiled_psos_this_frame;
+                                    self.ensure_render_pipeline(
+                                        w0,
+                                        w1,
+                                        w2,
+                                        w3,
+                                        pso_slot,
+                                        active_sample_count,
+                                        &scratch.active_color_formats,
+                                        active_depth_format,
+                                    );
+                                    scratch.seen_render_pass_keys.insert((words, pso_slot));
+                                    last_checked_render = Some((words, pso_slot));
+                                    if self.compiled_psos_this_frame > before {
+                                        compiled_shader_key = Some(sk);
+                                    }
                                 }
                             }
                         }
@@ -1185,12 +1264,16 @@ impl WgpuKernelExecutor {
                     let mesh_id = phys_cmds[cursor + 2];
                     let off = phys_cmds[cursor + 3];
                     if vb_slot == 0 {
-                        active_vb0_split_mesh = if !is_buf
+                        active_vb0_split = if !is_buf
                             && off == 0
-                            && !self.meshes.external_vb.contains_key(&mesh_id)
-                            && self.meshes.vertex_streams.contains_key(&mesh_id)
+                            && (self.meshes.external_vb.is_empty()
+                                || !self.meshes.external_vb.contains_key(&mesh_id))
                         {
-                            Some(mesh_id)
+                            self.meshes
+                                .get(&mesh_id)
+                                .map(|m| m.split_layout_id)
+                                .filter(|&lid| lid != 0)
+                                .map(|lid| (mesh_id, lid))
                         } else {
                             None
                         };
@@ -1200,50 +1283,103 @@ impl WgpuKernelExecutor {
                     if let Some([w0, w1, w2, w3, pso_slot]) = active_pso_cmd {
                         let sk = Self::shader_map_key(w1);
                         visited_shader_key = Some(sk);
+                        let words = [w0, w1, w2, w3];
                         let before = self.compiled_psos_this_frame;
-                        let used_split = active_vb0_split_mesh.is_some_and(|mesh_id| {
-                            self.ensure_split_stream_render_pipeline_for_mesh(
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                pso_slot,
-                                active_sample_count,
-                                &active_color_formats,
-                                active_depth_format,
-                                mesh_id,
-                            )
-                        });
-                        if !used_split {
-                            if parallel {
-                                let words = [w0, w1, w2, w3];
-                                let key = (
-                                    words,
-                                    pso_slot,
-                                    active_sample_count,
-                                    active_color_formats.clone(),
-                                    active_depth_format,
-                                );
-                                if seen_jobs.insert(key) {
-                                    jobs.push(RenderPrewarmRequest {
-                                        words,
-                                        slot: pso_slot,
-                                        samples: active_sample_count,
-                                        color_formats: active_color_formats.clone(),
-                                        depth_format: active_depth_format,
-                                    });
+                        let used_split = if let Some((mesh_id, layout_id)) = active_vb0_split {
+                            if let Some((lw, lid, used)) = last_checked_split {
+                                if lw == words && lid == layout_id {
+                                    used
+                                } else if let Some(&used) =
+                                    scratch.seen_split_pass_keys.get(&(words, layout_id))
+                                {
+                                    last_checked_split = Some((words, layout_id, used));
+                                    used
+                                } else {
+                                    let used = self.ensure_split_stream_render_pipeline_for_mesh(
+                                        w0,
+                                        w1,
+                                        w2,
+                                        w3,
+                                        pso_slot,
+                                        active_sample_count,
+                                        &scratch.active_color_formats,
+                                        active_depth_format,
+                                        mesh_id,
+                                    );
+                                    scratch
+                                        .seen_split_pass_keys
+                                        .insert((words, layout_id), used);
+                                    last_checked_split = Some((words, layout_id, used));
+                                    used
                                 }
+                            } else if let Some(&used) =
+                                scratch.seen_split_pass_keys.get(&(words, layout_id))
+                            {
+                                last_checked_split = Some((words, layout_id, used));
+                                used
                             } else {
-                                self.ensure_render_pipeline(
+                                let used = self.ensure_split_stream_render_pipeline_for_mesh(
                                     w0,
                                     w1,
                                     w2,
                                     w3,
                                     pso_slot,
                                     active_sample_count,
-                                    &active_color_formats,
+                                    &scratch.active_color_formats,
                                     active_depth_format,
+                                    mesh_id,
                                 );
+                                scratch
+                                    .seen_split_pass_keys
+                                    .insert((words, layout_id), used);
+                                last_checked_split = Some((words, layout_id, used));
+                                used
+                            }
+                        } else {
+                            false
+                        };
+                        if !used_split {
+                            let need_check = last_checked_render != Some((words, pso_slot))
+                                && scratch.seen_render_pass_keys.insert((words, pso_slot));
+                            if need_check {
+                                last_checked_render = Some((words, pso_slot));
+                                if parallel {
+                                    if !self.has_compiled_render_pipeline(
+                                        words,
+                                        pso_slot,
+                                        active_sample_count,
+                                        &scratch.active_color_formats,
+                                        active_depth_format,
+                                    ) {
+                                        let key = (
+                                            words,
+                                            pso_slot,
+                                            active_sample_count,
+                                            scratch.active_color_formats.clone(),
+                                            active_depth_format,
+                                        );
+                                        if scratch.seen_jobs.insert(key) {
+                                            scratch.jobs.push(RenderPrewarmRequest {
+                                                words,
+                                                slot: pso_slot,
+                                                samples: active_sample_count,
+                                                color_formats: scratch.active_color_formats.clone(),
+                                                depth_format: active_depth_format,
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    self.ensure_render_pipeline(
+                                        w0,
+                                        w1,
+                                        w2,
+                                        w3,
+                                        pso_slot,
+                                        active_sample_count,
+                                        &scratch.active_color_formats,
+                                        active_depth_format,
+                                    );
+                                }
                             }
                         }
                         if self.compiled_psos_this_frame > before {
@@ -1259,18 +1395,18 @@ impl WgpuKernelExecutor {
                         let request = AuxiliaryPrewarmRequest::Fullscreen {
                             shader_id: phys_cmds[cursor + 1],
                             samples: active_sample_count,
-                            color_formats: active_color_formats.clone(),
+                            color_formats: scratch.active_color_formats.clone(),
                             depth_format: active_depth_format,
                         };
-                        if seen_aux_jobs.insert(request.clone()) {
-                            aux_jobs.push(request);
+                        if scratch.seen_aux_jobs.insert(request.clone()) {
+                            scratch.aux_jobs.push(request);
                         }
                     } else {
                         let before = self.compiled_psos_this_frame;
                         self.ensure_fullscreen_pipeline_for_pass(
                             phys_cmds[cursor + 1],
                             active_sample_count,
-                            &active_color_formats,
+                            &scratch.active_color_formats,
                             active_depth_format,
                         );
                         if self.compiled_psos_this_frame > before {
@@ -1283,8 +1419,8 @@ impl WgpuKernelExecutor {
                     visited_shader_key = Some(sk);
                     if parallel {
                         let request = AuxiliaryPrewarmRequest::Compute(phys_cmds[cursor + 1]);
-                        if seen_aux_jobs.insert(request.clone()) {
-                            aux_jobs.push(request);
+                        if scratch.seen_aux_jobs.insert(request.clone()) {
+                            scratch.aux_jobs.push(request);
                         }
                     } else {
                         let before = self.compiled_psos_this_frame;
@@ -1329,6 +1465,10 @@ impl WgpuKernelExecutor {
             }
             cursor += word_len;
         }
+        if let Some(err) = stream_err {
+            self.prewarm_scratch = scratch;
+            return Err(err);
+        }
         if eager_reclaim && compiled_in_stream > 0 {
             let _ = self.reclaim_compiled_shader_modules_now();
         }
@@ -1350,8 +1490,23 @@ impl WgpuKernelExecutor {
                 }
             }
         }
-        self.prewarm_render_batch(jobs);
-        self.prewarm_auxiliary_batch(aux_jobs);
+        let jobs = if scratch.jobs.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut scratch.jobs)
+        };
+        let aux_jobs = if scratch.aux_jobs.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut scratch.aux_jobs)
+        };
+        self.prewarm_scratch = scratch;
+        if !jobs.is_empty() {
+            self.prewarm_render_batch(jobs);
+        }
+        if !aux_jobs.is_empty() {
+            self.prewarm_auxiliary_batch(aux_jobs);
+        }
         Ok(())
     }
 }

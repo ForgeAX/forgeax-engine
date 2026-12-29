@@ -1,3 +1,4 @@
+#import forgeax_view::fog::{height_fog_density, height_segment_depth}
 #import forgeax_pbr::planar_reflection::{PlanarReflectionUniform, samplePlanarGlossy}
 #ifdef PLANAR_PACKED_GBUFFER
 #import forgeax_pbr::gbuffer::{standardGBufferValid, decodeStandardGBufferNormal, decodeStandardReflectance, decodeStandardGBufferReflectance}
@@ -71,10 +72,8 @@ fn eval_display_fog_factor(world_pos: vec3<f32>) -> f32 {
   let max_op = saturate(u_planar.fog_params2.x);
   var fog_f = 0.0;
   if (fog_mode == 1u) {
-    let rho = density * exp(clamp(-falloff * u_planar.cam_mode.y, -60.0, 60.0));
-    let t_h = clamp(falloff * delta.y, -60.0, 60.0);
-    let h_int = select((1.0 - exp(-t_h)) / t_h, 1.0 - t_h * 0.5 + t_h * t_h / 6.0, abs(t_h) < 0.001);
-    fog_f = 1.0 - exp(-clamp(rho * dist * h_int, 0.0, 80.0));
+    let rho = height_fog_density(density,-falloff * u_planar.cam_mode.y);
+    fog_f = 1.0 - exp(-height_segment_depth(rho,dist,falloff*delta.y));
   } else if (fog_mode == 2u) {
     let dd = dist * density;
     fog_f = 1.0 - exp(-(dd * dd));
@@ -82,7 +81,7 @@ fn eval_display_fog_factor(world_pos: vec3<f32>) -> f32 {
     let t = saturate((dist - f_near) / (f_far - f_near));
     fog_f = t * t * (3.0 - 2.0 * t);
   }
-  return saturate(fog_f) * max_op;
+  return select(saturate(fog_f) * max_op,min(fog_f,max_op),fog_mode == 1u);
 }
 
 @fragment

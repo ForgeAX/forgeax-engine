@@ -1,7 +1,9 @@
 import { expect, it, vi } from 'vitest';
 
 const native = vi.hoisted(() => ({ fingerprint: vi.fn() }));
-vi.mock('@forgeax/engine-render-wasm', () => ({ getCompilerFingerprint: native.fingerprint }));
+vi.mock('@forgeax/engine-render-wasm/composer', () => ({
+  getCompilerFingerprint: native.fingerprint,
+}));
 
 it('forwards the native owner fingerprint as a compiler fact', async () => {
   const { getCompilerFingerprint } = await import('../naga/index.js');

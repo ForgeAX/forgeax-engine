@@ -1,5 +1,6 @@
 import { defineSystem, defineSystemSet, type System } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
+import { definePlugin } from '@forgeax/engine-plugin/core';
 import { type InputBackend, snapshotFromSample } from './input-snapshot';
 import { INPUT_BACKEND_KEY, INPUT_SNAPSHOT_RESOURCE_KEY } from './resources';
 
@@ -15,14 +16,23 @@ export function inputBackendPlugin(backend: InputBackend): Plugin {
 
 /** Provide an App-acquired input backend and release its Host listeners with the Fiber. */
 export function ownedInputBackendPlugin(backend: InputBackend, dispose?: () => void): Plugin {
-  return {
-    name: 'input-backend',
-    provide: 'input',
-    apply(ctx) {
-      ctx.provide('input', backend);
-      if (dispose !== undefined) ctx.effect(() => dispose, 'input/backend');
+  return definePlugin(
+    {
+      id: 'forgeax:input-backend',
+      displayName: 'Input Core Backend',
+      realm: 'host',
+      origin: 'engine',
+      summary: 'Provides keyboard, mouse, and touch InputBackend access to the World.',
     },
-  };
+    {
+      name: 'input-backend',
+      provide: 'input',
+      apply(ctx) {
+        ctx.provide('input', backend);
+        if (dispose !== undefined) ctx.effect(() => dispose, 'input/backend');
+      },
+    },
+  );
 }
 
 export const InputSet = /* @__PURE__ */ defineSystemSet({ name: 'input' });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { type Model, model, type OpReport } from '../index';
+import { type Model, model, type OpReport } from '../edit/index';
 import { type PerspectiveView, silhouetteIoU } from '../recipes/index';
 import { sel } from '../selectors';
 

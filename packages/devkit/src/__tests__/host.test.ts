@@ -210,6 +210,20 @@ describe('standalone host', () => {
             resolve(config.root ?? '', 'execution-bootstrap.ts'),
             'utf8',
           );
+          if (command === 'build') {
+            const transpiledMain = (
+              await transformWithOxc(source, 'generated/main.ts', { lang: 'ts' })
+            ).code;
+            const transpiledBootstrap = (
+              await transformWithOxc(bootstrap, 'generated/execution-bootstrap.ts', { lang: 'ts' })
+            ).code;
+            expect(source).not.toMatch(
+              /^import\s+(?!type\b)[^;]*['"]@forgeax\/engine\/profiler['"]/m,
+            );
+            expect(source).not.toContain('@forgeax/engine/ui');
+            expect(transpiledMain).not.toMatch(/['"]@forgeax\/engine\/app['"]/);
+            expect(transpiledBootstrap).not.toMatch(/['"]@forgeax\/engine\/app['"]/);
+          }
           const options = /const animation = (\{[^\n]+\});/.exec(source)?.[1];
           expect(options).toBeDefined();
           expect(JSON.parse(options ?? 'null')).toEqual({ cadence });
@@ -394,10 +408,18 @@ describe('standalone host', () => {
             const bootstrapRootSource = source.match(/^const bootstrapRoot = .*;$/m)?.[0];
             if (bootstrapRootSource === undefined)
               throw new Error('Host bootstrap root is missing');
+            const renderPluginStubs = Object.fromEntries(
+              [
+                ...source.matchAll(
+                  /^import\s+\{\s*(\w+)\s*\}\s+from\s+'@forgeax\/engine\/render-kernel\/plugins\/[^']+';$/gm,
+                ),
+              ].map((m) => [m[1], {}]),
+            );
             for (const workerExecution of [false, true]) {
               const world = (await runInNewContext(
                 `(async () => { ${bootstrapRootSource}\n${appCall} return result; })()`,
                 {
+                  ...renderPluginStubs,
                   canvas: {},
                   configuration,
                   createBrowserConfigurationHost: () => ({}),
@@ -442,7 +464,19 @@ describe('standalone host', () => {
                   gameVfx: undefined,
                   gameFeatures: { features: [], plugins: [] },
                   audioPlugin: () => ({}),
+                  appWater: {},
+                  audioDecoderPlugin: () => ({}),
                   skinningPlugin: () => ({}),
+                  animationPlugin: () => ({}),
+                  animationClipsPlugin: () => ({}),
+                  animationVisibilityPlugin: () => ({}),
+                  vfxCorePlugin: () => ({}),
+                  gamepadPlugin: () => ({}),
+                  physicsComponentsPlugin: () => ({}),
+                  terrainCorePlugin: () => ({}),
+                  terrainAssetPlugin: () => ({}),
+                  terrainRenderPlugin: () => ({}),
+                  installTerrainRenderHostBridge: () => {},
                   createApp: (
                     _canvas: unknown,
                     options: { configuration: unknown; viewportHitWarmup?: boolean },
@@ -481,13 +515,36 @@ describe('standalone host', () => {
                 { lang: 'ts' },
               )
             ).code;
+            const bootstrapRenderPluginStubs = Object.fromEntries(
+              [
+                ...bootstrap.matchAll(
+                  /^import\s+\{\s*(\w+)\s*\}\s+from\s+'@forgeax\/engine\/render-kernel\/plugins\/[^']+';$/gm,
+                ),
+              ].map((m) => [m[1], {}]),
+            );
             const prepared = await runInNewContext(`${script}\nexecutionBootstrap()`, {
+              ...bootstrapRenderPluginStubs,
               createGameVfx: () => ({}),
               createRuntimePackOptions: async () => ({}),
               runtimeBinding: { scopeId: 'test-profile' },
               createPrograms: () => ({}),
               audioPlugin: () => ({}),
+              audioDecoderPlugin: () => ({}),
+              createAudioIntentBackend: () => ({}),
               skinningPlugin: () => ({}),
+              animationPlugin: () => ({}),
+              animationClipsPlugin: () => ({}),
+              animationVisibilityPlugin: () => ({}),
+              vfxCorePlugin: () => ({}),
+              gamepadPlugin: () => ({}),
+              physicsComponentsPlugin: () => ({}),
+              terrainCorePlugin: () => ({}),
+              terrainAssetPlugin: () => ({}),
+              terrainRenderPlugin: () => ({}),
+              installTerrainRenderHostBridge: () => {},
+              installRhiDebugHostHooks: () => {},
+              createProfiler: () => ({}),
+              appWater: {},
               crypto: { randomUUID: () => 'test-profile' },
               root: null,
             });
@@ -724,6 +781,10 @@ describe('standalone host', () => {
           assetCatalog: {},
           runtimeScopeBinding: {},
           physicsComponentsPlugin: () => ({}),
+          appWater: {},
+          debugDrawPlugin: () => ({ slug: 'debug-draw' }),
+          iblPmremPlugin: () => ({ slug: 'ibl-pmrem' }),
+          physicalMaterialExtensionsPlugin: () => ({ slug: 'physical-material-extensions' }),
           previewRhiDiagnostic: diagnosticFactory,
           createApp,
           bundler: {},
@@ -889,6 +950,10 @@ describe('standalone host', () => {
           assetCatalog: createCatalogSource({ entries: [] }),
           createApp,
           physicsComponentsPlugin: () => ({}),
+          appWater: {},
+          debugDrawPlugin: () => ({ slug: 'debug-draw' }),
+          iblPmremPlugin: () => ({ slug: 'ibl-pmrem' }),
+          physicalMaterialExtensionsPlugin: () => ({ slug: 'physical-material-extensions' }),
           runtimeScopeBinding: { scopeId: 'preview-test' },
           bundler: {},
         },
@@ -2368,13 +2433,15 @@ describe('standalone host', () => {
                   expect(projectId).toBe(facts.value.id);
                   return {};
                 },
-                createProfiler: () => {
+                loadCreateProfiler: async () => () => {
                   profilerAllocations++;
                   return profilingCapability;
                 },
                 programDeliveryChannel: 'test-program-channel',
                 gameChannel: { port1: {}, port2: {} },
                 createApp: (_canvas: unknown, options: unknown) => options,
+                iblPmremPlugin: () => ({ slug: 'ibl-pmrem' }),
+                physicalMaterialExtensionsPlugin: () => ({ slug: 'physical-material-extensions' }),
               },
             );
             const expectedGpuPassTiming =
@@ -2413,9 +2480,8 @@ describe('standalone host', () => {
               expect(options.pluginPrograms).toBe(realmPrograms);
               expect(options.runtimePacks.programHost).toBe(deliveredHost);
             }
-            const cpuEnabled = new URLSearchParams(search).get('forgeax-cpu-profile') === '1';
-            expect(options.profiler).toBe(cpuEnabled ? profilingCapability : undefined);
-            expect(profilerAllocations).toBe(cpuEnabled ? 1 : 0);
+            expect(options.profiler).toBeUndefined();
+            expect(profilerAllocations).toBe(0);
             if (workerExecution) {
               expect(options.execution.assetCatalog).toEqual(
                 dev
@@ -2430,6 +2496,11 @@ describe('standalone host', () => {
           }
         }
       }
+      expect(generated).not.toMatch(/^import\s+(?!type\b)[^;]*['"]@forgeax\/engine\/profiler['"]/m);
+      expect(generated).not.toContain('@forgeax/engine/ui');
+      expect(generated).toContain(
+        "import('@forgeax/engine/app/browser')).DEFAULT_WEBGPU_STUB_PROFILE",
+      );
       expect(generated).toContain('data: { equirect: canonicalEnvironment }');
       expect(generated).toContain('fitToolPreviewCameraToAabb');
       expect(generated).toContain(

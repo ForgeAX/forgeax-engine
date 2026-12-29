@@ -30,6 +30,7 @@ import {
   MeshRenderer,
   PointLight,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { createAsyncDynamicGeometryHost } from '@forgeax/engine-runtime';
 import { ChildOf, propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { type AssetHandle, err, type MeshAsset, ok } from '@forgeax/engine-types';
@@ -139,7 +140,11 @@ it('atomically publishes colored physics and PBR apertures with matching shadow 
   document.body.appendChild(canvas);
   stage = 'setup:create-renderer:pending';
   const renderer = (
-    await createRenderer(canvas, {}, { shaderManifestUrl: '/shaders/manifest.json' })
+    await createRenderer(
+      canvas,
+      { renderPlugins: [standard3dBrowserPlugin()] },
+      { shaderManifestUrl: '/shaders/manifest.json' },
+    )
   ).unwrap();
   stage = 'setup:create-renderer:done';
   const errors: string[] = [];
@@ -658,7 +663,11 @@ it('adopts Runtime Pack mesh siblings and their colliders in the same fixed step
   canvas.width = canvas.height = 128;
   document.body.appendChild(canvas);
   const renderer = (
-    await createRenderer(canvas, {}, { shaderManifestUrl: '/shaders/manifest.json' })
+    await createRenderer(
+      canvas,
+      { renderPlugins: [standard3dBrowserPlugin()] },
+      { shaderManifestUrl: '/shaders/manifest.json' },
+    )
   ).unwrap();
   const world = new World();
   const scene = await createWorldContext(world, [scenePlugin()]);

@@ -1,4 +1,4 @@
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { arrayGeometry } from '@forgeax/engine-modeling/recipes';
 
 /** Selector-synthesis subjects with ranged parameters, built only from kernel operators. */

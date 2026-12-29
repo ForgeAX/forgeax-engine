@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { World } from '@forgeax/engine-ecs';
 import { AssetGuid } from '@forgeax/engine-pack';
 import type { Renderer } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   buildFrameModel,
   decodeTape,
@@ -179,6 +180,7 @@ async function withBillboard(
     },
   });
   const host = await createKernelCompatRenderer(target.canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     gpuDeviceObserver: backend.observer,
     features: [vfx.feature],
     bundler: { shaderManifestUrl: manifestUrl },

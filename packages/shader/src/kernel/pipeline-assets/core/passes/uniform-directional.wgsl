@@ -10,8 +10,11 @@
     }
     if ((lt_channels & u_draw.light_meta.x) != 0u) {
       var atten = 1.0;
-      let ld_len = length(lt.direction_intensity.xyz);
-      let l_dir = select(vec3<f32>(0.0, 1.0, 0.0), -lt.direction_intensity.xyz / ld_len, ld_len > 1e-5);
+      var l_dir = -lt.direction_intensity.xyz;
+      if (fb_cl_active) {
+        let ld_len = length(l_dir);
+        l_dir = select(vec3<f32>(0.0, 1.0, 0.0), l_dir / ld_len, ld_len > 1e-5);
+      }
       if (li == 0u) {
         if (u_scene.shadow_params.x > 0.5 && recv_shadow) {
           atten = atten * mix(1.0, fb_dir_shadow, saturate(u_scene.shadow_params.y));

@@ -1,6 +1,7 @@
 import type { Result } from '@forgeax/engine-types';
 import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
-import { type Model, type ModelingError, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, type Point2, sel } from '@forgeax/engine-modeling/edit';
+import type { ModelingError, Tuple3 } from '@forgeax/engine-modeling';
 import { by, type DetailPart, detailSession, finishDetail, ranged, ring, roundedRect } from './s6c-kit.ts';
 
 /**

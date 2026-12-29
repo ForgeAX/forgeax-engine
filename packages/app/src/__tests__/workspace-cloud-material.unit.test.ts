@@ -1,216 +1,47 @@
-import { createHash } from 'node:crypto';
-import { AssetRegistry, createCatalogSource } from '@forgeax/engine-assets-runtime';
-import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
-import { createRuntimePackPublication } from '@forgeax/engine-pack/runtime';
-import {
-  type CloudMaterialSource,
-  type CloudParameter,
-  createCloudCookers,
-} from '@forgeax/engine-render/authoring';
-import { defaultAssetDecoderContributions } from '@forgeax/engine-runtime';
-import { type ArtifactDescriptor, type Asset, ok } from '@forgeax/engine-types';
+import type { CloudParameter } from '@forgeax/engine-render/authoring';
 import { expect, it, vi } from 'vitest';
+import {
+  instanceGuid,
+  materialGuid,
+  overrideGuid,
+  programFixture,
+  textureGuid,
+} from '../../../runtime/src/__tests__/helpers/volume-material';
+import { getShaderCompilerFingerprint } from '../../../shader-compiler/src/compiler-fingerprint.js';
 import { inspectEngineWorkspaceAsset } from '../workspace';
 import { inspectWorkspaceCloudMaterial } from '../workspace-cloud-material';
-import { publishWorkspaceAssets } from './workspace-asset-fixture';
 
-it('inspects cooked cloud materials and their instance parent without creating a preview', async () => {
-  const assets = new AssetRegistry({});
-  const registry = new NativeCookerRegistry();
-  for (const cooker of createCloudCookers({
-    loadSource: async () => {
-      throw new Error('uniform materials need no shader');
-    },
-    compilerIdentity: async () => 'unused',
-    compile: async () => ok({ wgsl: '', bindings: [] }),
-  }))
-    registry.register(cooker);
-  const materialGuid = '019a50a5-0000-7000-8000-000000000001';
-  const instanceGuid = '019a50a5-0000-7000-8000-000000000002';
-  const source = {
-    version: 1,
-    model: {
-      kind: 'uniform',
-      sample: {
-        extinctionPerMeter: 0.002,
-        albedo: [1, 0.9, 0.8],
-        emissivePerMeter: [0, 0, 0],
-        materialAO: 1,
-      },
-    },
-    parameters: {},
-  };
-  const material = (
-    await registry.runDraft('cloud-material', {
+it('inspects a cooked uniform field and its parent without creating a preview', async () => {
+  const { assets } = await programFixture({});
+  try {
+    expect(await inspectEngineWorkspaceAsset(assets, materialGuid)).toMatchObject({
       guid: materialGuid,
-      sourcePath: 'cloud.pack.ts',
-      source,
-    })
-  ).unwrap();
-  const instance = (
-    await registry.runDraft('cloud-material-instance', {
-      guid: instanceGuid,
-      sourcePath: 'cloud.pack.ts',
-      source: {
-        version: 1,
-        material: materialGuid,
-        parameters: {},
-        overrides: {},
+      meta: {
+        kind: 'cloud-material',
+        parameters: [],
+        truncated: false,
+        variants: [{ selected: true }],
+        declaredDependencies: [],
+        dependenciesTruncated: false,
       },
-    })
-  ).unwrap();
-  publishWorkspaceAssets(assets, [
-    { guid: materialGuid, asset: material.payload as Asset },
-    { guid: instanceGuid, asset: instance.payload as Asset, refs: [materialGuid] },
-  ]);
-  expect(await inspectEngineWorkspaceAsset(assets, materialGuid)).toMatchObject({
-    guid: materialGuid,
-    meta: {
-      kind: 'cloud-material',
-      model: 'uniform',
-      parameters: [],
-      sample: source.model.sample,
-      truncated: false,
-      variants: [],
-      declaredDependencies: [],
-      dependenciesTruncated: false,
-    },
-  });
-  expect(await inspectEngineWorkspaceAsset(assets, instanceGuid)).toMatchObject({
-    guid: instanceGuid,
-    meta: {
-      kind: 'cloud-material-instance',
-      material: { guid: materialGuid, kind: 'cloud-material' },
-      parameters: [],
-    },
-  });
-  const controller = new AbortController();
-  controller.abort();
-  await expect(
-    inspectEngineWorkspaceAsset(assets, materialGuid, controller.signal),
-  ).rejects.toThrow();
+    });
+    expect(await inspectEngineWorkspaceAsset(assets, instanceGuid)).toMatchObject({
+      guid: instanceGuid,
+      meta: {
+        kind: 'cloud-material-instance',
+        material: { guid: materialGuid, kind: 'cloud-material' },
+        parameters: [],
+      },
+    });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      inspectEngineWorkspaceAsset(assets, materialGuid, controller.signal),
+    ).rejects.toThrow();
+  } finally {
+    assets.dispose();
+  }
 });
-
-const materialGuid = '019a50a5-0000-7000-8000-000000000011';
-const instanceGuid = '019a50a5-0000-7000-8000-000000000012';
-const textureGuid = '019a50a5-0000-7000-8000-000000000013';
-const overrideGuid = '019a50a5-0000-7000-8000-000000000014';
-
-async function programFixture(
-  parameters: Readonly<Record<string, CloudParameter>>,
-  overrides: Record<string, unknown> = {},
-) {
-  const assets = new AssetRegistry({});
-  const registry = new NativeCookerRegistry();
-  for (const cooker of createCloudCookers({
-    loadSource: async () => ({ source: '// inspection fixture', path: 'fixture.wgsl' }),
-    compilerIdentity: async () => 'inspection-fixture-compiler',
-    compile: async (wgsl) => ok({ wgsl, bindings: [{ entries: [] }] }),
-  }))
-    registry.register(cooker);
-  const source: CloudMaterialSource = {
-    version: 1,
-    model: { kind: 'program', source: 'fixture.wgsl' },
-    parameters,
-  };
-  const material = (
-    await registry.runDraft('cloud-material', {
-      guid: materialGuid,
-      sourcePath: 'cloud.pack.ts',
-      source,
-    })
-  ).unwrap();
-  const instance = (
-    await registry.runDraft('cloud-material-instance', {
-      guid: instanceGuid,
-      sourcePath: 'cloud.pack.ts',
-      source: {
-        version: 1,
-        material: materialGuid,
-        parameters,
-        overrides,
-      },
-    })
-  ).unwrap();
-  const bytes = new Map<string, Uint8Array>();
-  const artifacts = Object.fromEntries(
-    Object.entries(material.artifacts).map(([name, artifact]) => {
-      bytes.set(name, artifact.bytes);
-      return [
-        name,
-        {
-          path: name,
-          mediaType: artifact.mediaType,
-          contentEncoding: 'identity',
-          byteLength: artifact.bytes.length,
-          integrity: {
-            algorithm: 'sha256',
-            digest: `sha256:${createHash('sha256').update(artifact.bytes).digest('hex')}`,
-          },
-        } satisfies ArtifactDescriptor,
-      ];
-    }),
-  );
-  const textureIds = [
-    ...new Set([...material.refs, ...instance.refs.filter((guid) => guid !== materialGuid)]),
-  ];
-  const entries = [
-    {
-      guid: materialGuid,
-      kind: 'cloud-material',
-      payload: material.payload,
-      refs: material.refs,
-      artifacts,
-    },
-    {
-      guid: instanceGuid,
-      kind: 'cloud-material-instance',
-      payload: instance.payload,
-      refs: instance.refs,
-      artifacts: {},
-    },
-    ...textureIds.map((guid) => ({
-      guid,
-      kind: 'texture',
-      payload: {
-        kind: 'texture',
-        shape: { viewDimension: '2d', extent: { width: 1, height: 1 } },
-        format: 'rgba8unorm',
-        colorSpace: 'linear',
-        mips: { kind: 'none' },
-        data: [255, 255, 255, 255],
-      },
-      refs: [],
-      artifacts: {},
-    })),
-  ];
-  const packageUrl = 'https://workspace.invalid/cloud/fixture.pack.json';
-  const { pack, publication } = createRuntimePackPublication({
-    scopeId: 'asset-runtime',
-    sourcePath: 'cloud.pack.ts',
-    sourceRevision: 'fixture',
-    packageUrl,
-    pack: { assets: entries },
-  });
-  for (const contribution of defaultAssetDecoderContributions)
-    assets.installDecoder(contribution.kind, contribution.decoder);
-  assets.setCatalogSource(
-    createCatalogSource({
-      entries: entries.map(({ guid, kind }) => ({
-        guid,
-        kind,
-        sourcePath: 'cloud.pack.ts',
-        packageUrl,
-        publication,
-      })),
-      fetch: async (input) => {
-        const artifact = bytes.get(new URL(String(input)).pathname.split('/').at(-1) ?? '');
-        return artifact ? new Response(artifact) : new Response(JSON.stringify(pack));
-      },
-    }),
-  );
-  return { assets, material, instance, publication };
-}
 
 it('reports cooked static identities and all declared references separately from resolved instance values', async () => {
   const texture: CloudParameter = {
@@ -322,11 +153,10 @@ it('preserves the selected program for value-only overrides and detaches returne
     );
     expect(instance.meta.variants).toEqual(base.meta.variants);
     expect(instance.meta.cookIdentity).toMatch(/^sha256:[0-9a-f]{64}$/);
-    expect(
-      instance.meta.variants.every(
-        (variant) => variant.compilerIdentity === 'inspection-fixture-compiler',
-      ),
-    ).toBe(true);
+    const compiler = (await getShaderCompilerFingerprint()).unwrap();
+    expect(instance.meta.variants.every((variant) => variant.compilerIdentity === compiler)).toBe(
+      true,
+    );
     expect(instance.meta.parameters.find((parameter) => parameter.name === 'width')?.value).toBe(
       1600,
     );

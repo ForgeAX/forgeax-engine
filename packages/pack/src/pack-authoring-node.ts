@@ -310,7 +310,12 @@ function scanFailureCode(
   ) {
     return reason;
   }
-  if (value.code === 'pack-guid-collision' || value.code === 'pack-source-revision-conflict') {
+  if (
+    value.code === 'pack-guid-collision' ||
+    value.code === 'pack-source-revision-conflict' ||
+    value.code === 'pack-source-syntax-error' ||
+    value.code === 'pack-source-load-failed'
+  ) {
     return value.code;
   }
   return 'pack-parameter-invalid';

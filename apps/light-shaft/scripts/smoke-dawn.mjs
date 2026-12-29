@@ -36,6 +36,9 @@ async function main() {
   const { png, summarize } = await import('./dawn-capture.mjs');
   const { attachGpuDeviceRecorder } = await import('@forgeax/engine/rhi-debug');
   const { createKernelCompatRenderer } = await import('@forgeax/engine/runtime');
+  const { standard3dBrowserPlugin } = await import(
+    new URL('../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+  );
   const { buildEngineShaderTemplateManifest } = await import('@forgeax/engine/vite-plugin-shader');
   const { Camera, DirectionalLight, DEFAULT_STANDARD_PROFILE, DepthOfField, VolumetricFog,
     VolumetricFogSamplingValue } = await import('@forgeax/engine/render');
@@ -58,6 +61,7 @@ async function main() {
     let recorder, device, renderer, lease, boundary;
     try {
       const host = (await createKernelCompatRenderer(null, {
+        renderPlugins: [standard3dBrowserPlugin()],
         assets, width, height, outputFormat: 'rgba8unorm', renderBackend: 'webgpu',
         standardProfile: optimizedProfile,
         bundler: { shaderManifestUrl }, gpuPassTiming: {},
@@ -224,6 +228,7 @@ async function main() {
     let benchDevice, benchRenderer, benchLease;
     try {
       const host = (await createKernelCompatRenderer(null, {
+        renderPlugins: [standard3dBrowserPlugin()],
         assets, width, height, outputFormat: 'rgba8unorm', renderBackend: 'webgpu',
         standardProfile: optimizedProfile,
         bundler: { shaderManifestUrl },

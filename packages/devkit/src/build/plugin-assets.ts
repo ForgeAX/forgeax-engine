@@ -293,6 +293,8 @@ export async function discoverPluginAssets(
     readonly executors?: ScriptablePackModuleExecutorPool;
     /** Override per-worker task budget when creating a local pool. */
     readonly maxTasksPerWorker?: number;
+    /** Skip scanning executable plugin module closures when only reading static tool contracts. */
+    readonly includePluginModuleClosure?: boolean;
   },
 ): Promise<PluginSourceInventory> {
   const engineOptions = await projectEngineSourceOptions(facts.root, options);
@@ -373,7 +375,9 @@ export async function discoverPluginAssets(
       const guid = AssetGuid.format(AssetGuid.derive(packageId, sourceKey));
       if (assets.has(guid)) failure(sourcePath, `duplicate plugin GUID ${guid}`);
       const resolved = resolvePluginProgram(sourcePath, source.value.module, facts.root);
-      await capturePluginProgramInputs(facts.root, programInputs, resolved.module);
+      if (options?.includePluginModuleClosure !== false) {
+        await capturePluginProgramInputs(facts.root, programInputs, resolved.module);
+      }
       const contract = source.value.toolContract;
       if (contract && 'specifier' in contract)
         await capturePluginProgramInputs(

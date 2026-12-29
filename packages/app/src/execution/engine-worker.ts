@@ -37,6 +37,7 @@ interface StartEngineWorkerOptions
   extends Omit<ExecutionInitMessage, 'kind' | 'startupTimeoutMs' | 'canvas'> {
   readonly canvas: HTMLCanvasElement;
   readonly timeoutMs: ExecutionInitMessage['startupTimeoutMs'];
+  readonly videoBridge?: boolean;
   readonly workerFactory?: () => Worker;
 }
 
@@ -87,8 +88,8 @@ interface VideoBridge {
  * frames on a dedicated port. Inert without a document or MessageChannel
  * (e.g. Node hosts), where the Worker provider is simply not installed.
  */
-function openVideoBridge(): VideoBridge {
-  if (typeof document === 'undefined' || typeof MessageChannel === 'undefined')
+function openVideoBridge(enabled = true): VideoBridge {
+  if (!enabled || typeof document === 'undefined' || typeof MessageChannel === 'undefined')
     return { init: {}, transfer: [], dispose: () => {} };
   const channel = new MessageChannel();
   const host = createVideoFrameHost(channel.port1);
@@ -127,7 +128,7 @@ export async function startEngineWorker(
     renderHostPort.close();
     renderHostPort = undefined;
   };
-  const video = openVideoBridge();
+  const video = openVideoBridge(options.videoBridge !== false);
   const releaseSession = (): void => {
     retirePoolWorkers();
     closeRenderHostPort();

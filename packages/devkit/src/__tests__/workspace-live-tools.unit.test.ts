@@ -89,4 +89,22 @@ describe('workspace live operation adapters', () => {
       await api.dispose();
     }
   });
+
+  it('publishes operation-specific inputSchema for engine.run.* without leaking start options onto capture', () => {
+    const tools = createWorkspaceLiveTools();
+    const byId = new Map(tools.map((tool) => [tool.descriptor.id, tool.descriptor]));
+    const captureProps = Object.keys(
+      (byId.get('engine.run.capture')?.inputSchema as { properties: Record<string, unknown> })
+        .properties,
+    );
+    const startProps = Object.keys(
+      (byId.get('engine.run.start')?.inputSchema as { properties: Record<string, unknown> })
+        .properties,
+    );
+    expect(captureProps).toContain('output');
+    expect(captureProps).not.toContain('headless');
+    expect(captureProps).not.toContain('backend');
+    expect(startProps).toContain('headless');
+    expect(startProps).not.toContain('output');
+  });
 });

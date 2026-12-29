@@ -126,26 +126,21 @@ export type GpuPassTimingObservation =
 export const SkyPass = {
   atmosphereBackground: 'atmosphere-background',
   atmosphereComposition: 'atmosphere-opaque-composition',
-  cloudShadow: 'cloud-layer-shadow',
-  cloudShadowFilter: 'cloud-layer-shadow-filter',
-  cloudAnalyticTrace: 'cloud-analytic-trace',
-  cloudSampledTrace: 'cloud-sampled-trace',
-  cloudProbe: 'cloud-mode0-probe',
-  cloudHistoryClear: 'cloud-mode0-history-clear',
+  cloudDepthChecker: 'cloud-scene-depth-checker',
+  cloudDepthHalf: 'cloud-scene-depth-minmax-half',
+  cloudDepthQuarter: 'cloud-scene-depth-minmax-quarter',
+  cloudEmptySpace: 'cloud-empty-space',
+  cloudAerialPerspective: 'cloud-aerial-perspective',
+  cloudTrace: 'cloud-layer-trace',
   cloudReconstruction: 'cloud-layer-transport',
   cloudResolve: 'cloud-layer-resolve',
+  cloudRefraction: 'cloud-layer-refraction',
   analyticFog: 'analytic-fog',
   volumeInject: 'volume-inject',
   volumeIntegrate: 'volume-integrate',
   volumeTemporal: 'volume-temporal',
   volumeComposite: 'volume-composite',
 } as const;
-export const CLOUD_SHADOW_SPATIAL_PASSES = [
-  'cloud-layer-shadow-filter',
-  'cloud-layer-shadow-filter-2',
-  'cloud-layer-shadow-filter-3',
-  'cloud-layer-shadow-filter-4',
-] as const;
 export type GpuPassTimingTickInput = Readonly<Record<'beginningTick' | 'endTick', string>> & {
   readonly timestampPeriodNanoseconds: number;
 };

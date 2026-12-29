@@ -545,12 +545,6 @@ export class SpatialInstancePartitioner {
         const objId = rid !== undefined ? (source.getObjectId(rid) ?? 0) : 0;
         if (!(objId > 0)) continue;
         const rec = source.getObjectByObjectId(objId);
-        if (rec && (ch.boundsDirty || rec.localBoundsMin !== ch.boundsMin)) {
-          rec.localBoundsMin = ch.boundsMin;
-          rec.localBoundsMax = ch.boundsMax;
-          out ??= [];
-          out.push(rec);
-        }
         const noRecv = rec !== undefined && (rec.objFlags & OBJ_FLAG_RECEIVE_SHADOW) === 0;
         writer.setInstances({
           objectId: objId as RenderObjectId,
@@ -559,11 +553,19 @@ export class SpatialInstancePartitioner {
           flags: ch.colors !== undefined ? INSTANCES_FLAG_HAS_COLORS : 0,
           matrices: ch.matrices,
           memberBounds: plan.memberBounds,
+          // The default unit box used for partitioning is not a proven caster bound.
+          shadowBounds: ch.hasBounds && plan.memberBounds?.length === 6 ? ch : undefined,
           colors: ch.colors,
           numCustomDataFloats: plan.numCustomDataFloats,
           customData: ch.customData,
           randoms: ch.randoms,
         });
+        if (rec && (ch.boundsDirty || rec.localBoundsMin !== ch.boundsMin)) {
+          rec.localBoundsMin = ch.boundsMin;
+          rec.localBoundsMax = ch.boundsMax;
+          out ??= [];
+          out.push(rec);
+        }
       }
       ch.boundsDirty = false;
     }

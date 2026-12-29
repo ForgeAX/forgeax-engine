@@ -5,7 +5,15 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { bakeClothSurface, bakeFlesh, createMeshBuilder } from '@forgeax/engine-geometry';
-import { Camera, Materials, MeshFilter, MeshRenderer, Outline } from '@forgeax/engine-render';
+import {
+  Camera,
+  LOCAL_EXPOSURE_INHERIT,
+  LocalExposure,
+  Materials,
+  MeshFilter,
+  MeshRenderer,
+  Outline,
+} from '@forgeax/engine-render';
 import {
   Cloth,
   DEBUG_LINE_VERTEX_FLOATS,
@@ -72,6 +80,7 @@ function createSplitWorkerHarness() {
     MeshFilter,
     MeshRenderer,
     Camera,
+    LocalExposure,
     Outline,
   ]) {
     srcWorld.components.register(c);
@@ -267,6 +276,43 @@ it('remaps outline targets to replica handles and releases the selection on a la
     h.srcWorld.removeComponent(camera, Outline).unwrap();
     h.syncFrame(2);
     expect(h.dstWorld.hasComponent(dstCamera, Outline)).toBe(false);
+  } finally {
+    h.dispose();
+  }
+});
+
+it('replicates camera local exposure settings and removal without resolving quality on the source', () => {
+  const h = createSplitWorkerHarness();
+  try {
+    const camera = h.srcWorld
+      .spawn(
+        { component: Camera, data: {} },
+        { component: Transform, data: {} },
+        {
+          component: LocalExposure,
+          data: {
+            highlightContrastScale: LOCAL_EXPOSURE_INHERIT,
+            shadowContrastScale: LOCAL_EXPOSURE_INHERIT,
+          },
+        },
+      )
+      .unwrap();
+    h.syncFrame(1);
+    const target = h.replica.entity(Number(camera));
+    if (target === undefined) throw new Error('missing camera replica');
+    expect(h.dstWorld.get(target, LocalExposure).unwrap()).toMatchObject({
+      highlightContrastScale: LOCAL_EXPOSURE_INHERIT,
+      shadowContrastScale: LOCAL_EXPOSURE_INHERIT,
+    });
+    h.srcWorld.set(camera, LocalExposure, { shadowContrastScale: 0.5 }).unwrap();
+    h.syncFrame(2);
+    expect(h.dstWorld.get(target, LocalExposure).unwrap()).toMatchObject({
+      highlightContrastScale: LOCAL_EXPOSURE_INHERIT,
+      shadowContrastScale: 0.5,
+    });
+    h.srcWorld.removeComponent(camera, LocalExposure).unwrap();
+    h.syncFrame(3);
+    expect(h.dstWorld.hasComponent(target, LocalExposure)).toBe(false);
   } finally {
     h.dispose();
   }

@@ -1,4 +1,4 @@
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { quadRemesh } from '@forgeax/engine-modeling/quad';
 import { createModelingProtocolClient } from '@forgeax/modeling-kernel';
 import { describe, expect, it } from 'vitest';

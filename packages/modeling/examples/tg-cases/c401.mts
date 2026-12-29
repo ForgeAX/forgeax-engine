@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { rotateMatrix, scaleMatrix } from '@forgeax/engine-modeling/recipes';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { readFileSync } from 'node:fs';
 import { bakeModule, bakeTile, shiftCompare, shiftedBake, fromModel, grid, History, merge, type Module, planarUv, replicate, save, seam, type Scene, tris, writeMesh, meshBytes } from './lib.mts';
 

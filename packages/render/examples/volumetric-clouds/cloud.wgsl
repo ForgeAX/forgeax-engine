@@ -27,13 +27,13 @@ fn cloudFbm(p: vec2f) -> f32 {
   return value;
 }
 
-fn evaluateCloudMedium(context: CloudMediumContext, params: CloudParameters) -> CloudMediumSample {
-  let p = (context.positionMeters.xz - context.windOffsetMeters.xz) * 0.00045;
+fn evaluateVolume(context: VolumeContext, params: VolumeParameters, conservative: vec4f) -> VolumeSample {
+  let p = context.positionMeters.xz * 0.00045;
   let broad = cloudFbm(p);
   let fine = cloudValueNoise(p * 4.7 + vec2f(7.3, -11.9)) - 0.5;
   let field = select(broad, broad + 0.24 * fine, detail);
   let cover = smoothstep(0.38, 0.78, field);
   let h = context.heightFraction;
   let envelope = smoothstep(0.05, 0.3, h) * (1.0 - smoothstep(0.7, 0.98, h));
-  return CloudMediumSample(params.density * cover * envelope, vec3f(0.95), vec3f(0.0), 1.0);
+  return VolumeSample(vec3f(params.density * cover * envelope), vec3f(0.95), vec3f(0.0), 1.0);
 }

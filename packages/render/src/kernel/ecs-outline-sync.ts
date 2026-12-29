@@ -7,21 +7,24 @@ import { meshAttributeWindow } from '@forgeax/engine-geometry';
 import { mat4, vec3 } from '@forgeax/engine-math';
 import {
   type BufferId,
-  createOutlineKernelFeature,
-  FEATURE_OUTLINE,
   gpuTextureFormatToCode,
   type KernelAssetApi,
   type KernelError,
   type KernelRenderFeature,
   type KernelStandardPipelineFrame,
+  kernelErr,
   kernelMat4Invert,
   kernelMat4Multiply,
   type OutlineKernelDrawItem,
   type OutlineKernelFeatureHandle,
+  type OutlineKernelFeatureOptions,
   ok,
   type Result,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
+
+const FEATURE_OUTLINE = 'kernel.outline';
+
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset, MeshAsset } from '@forgeax/engine-types';
 import { type ExtractedKernelWorldView, writePoseMatrixAt } from '../bridge/view-extract.js';
@@ -53,6 +56,12 @@ export interface OutlineHostAdapter {
   readonly linearLdrFormat?: GPUTextureFormat | undefined;
   /** Whether `rgba16float` color attachments are renderable on this device. */
   readonly rgba16floatRenderable?: boolean | undefined;
+  readonly createOutlineFeature?:
+    | ((
+        assets: KernelAssetApi,
+        options?: OutlineKernelFeatureOptions,
+      ) => Result<OutlineKernelFeatureHandle, KernelError>)
+    | undefined;
   registerFeature(
     feature: KernelRenderFeature<KernelStandardPipelineFrame>,
   ): Result<void, KernelError>;
@@ -304,7 +313,15 @@ export class EcsOutlineSync {
 
   private ensureHandle(host: OutlineHostAdapter): Result<OutlineKernelFeatureHandle, KernelError> {
     if (this.handle !== undefined) return ok(this.handle);
-    const created = createOutlineKernelFeature(host.assets, {
+    if (host.createOutlineFeature === undefined) {
+      return kernelErr(
+        'kernel-capability-unsupported',
+        'ecs-outline-sync',
+        'outlinePlugin installed on renderer',
+        'install outlinePlugin from @forgeax/engine/render-kernel/plugins/outline',
+      );
+    }
+    const created = host.createOutlineFeature(host.assets, {
       ...(host.supportsMsaaDepth === undefined
         ? {}
         : { supportsMsaaDepth: host.supportsMsaaDepth }),

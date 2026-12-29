@@ -33,6 +33,8 @@ pub mod shapes;
 pub mod sheet;
 pub mod shell_full;
 pub mod soft;
+pub mod solid_dir;
+pub mod solid_shapes;
 pub mod strands;
 pub mod subd_limit;
 pub mod subdivide;

@@ -133,7 +133,9 @@ export function engineWithoutViewRequired(comparison, keepsModuleEdges = () => f
     !comparison ||
     comparison.files.some(({ path, status }) => {
       if (
-        /^(?:tools\/view$|skills\/.*\.md$|(?:packages\/[^/]+\/)?README(?:\.[^.]+)?\.md$)/.test(path)
+        /^(?:tools\/view(?:\/|$)|skills\/.*\.md$|(?:packages\/[^/]+\/)?README(?:\.[^.]+)?\.md$)/.test(
+          path,
+        )
       )
         return false;
       return status !== 'M' || !withoutViewImplementation.test(path) || !keepsModuleEdges(path);

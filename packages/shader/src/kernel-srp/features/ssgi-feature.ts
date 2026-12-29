@@ -14,8 +14,9 @@ import {
   buildSsgiApplyWgsl,
   buildSsgiTemporalWgsl,
   buildSsgiTraceWgsl,
-} from '../../kernel/index.js';
+} from '../../kernel/features-wgsl/ssgi.js';
 import { readKernelDepthPyramidPlan } from '../depth-pyramid.js';
+import { type GtaoNormalEncoding, gtaoNormalEncodingCode } from '../feature-keys.js';
 import type {
   KernelAssetApi,
   KernelGraphTextureHandle,
@@ -29,7 +30,6 @@ import { err, type KernelError, ok, type Result } from '../kernel-primitives.js'
 import { kernelMat4Invert, packViewUnprojectParams } from '../math.js';
 import type { TemporalHistoryPool, TemporalHistorySlot } from '../temporal-history.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
-import { type GtaoNormalEncoding, gtaoNormalEncodingCode } from './gtao-feature.js';
 
 export {
   type BuildSsgiTraceWgslOptions,

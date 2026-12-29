@@ -38,6 +38,14 @@ const renderSourceAliases = [
     find: /^@forgeax\/engine-render\/kernel$/,
     replacement: fileURLToPath(new URL('../packages/render/src/kernel/index.ts', import.meta.url)),
   },
+  {
+    find: /^@forgeax\/engine-render\/cloud$/,
+    replacement: fileURLToPath(new URL('../packages/render/src/cloud/plugin.ts', import.meta.url)),
+  },
+  {
+    find: /^@forgeax\/engine-render\/glyph$/,
+    replacement: fileURLToPath(new URL('../packages/render/src/glyph/index.ts', import.meta.url)),
+  },
 ] as const;
 
 export function createRenderSourceAliases(): readonly (typeof renderSourceAliases)[number][] {

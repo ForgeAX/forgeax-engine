@@ -10,6 +10,7 @@ import {
   perspective,
   Skylight,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { describe, expect, it } from 'vitest';
@@ -21,6 +22,7 @@ describe('createKernelCompatRenderer GI configuration, fallback, and inspect().g
     timeout: 180_000,
   }, async () => {
     const compatRes = await createKernelCompatRenderer(null, {
+      renderPlugins: [standard3dBrowserPlugin()],
       bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
       width: 64,
       height: 64,

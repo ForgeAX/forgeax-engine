@@ -3684,7 +3684,7 @@ function buildWgslShaderMaterialProgram(
     skinned,
     extraVec4Count,
     helperWgsl: rawFs.replace(/@fragment\s+fn\s+/, 'fn ').replace(/@location\(\s*0\s*\)\s*/g, ''),
-    fsSurfaceWgsl: `  let _wc = ${fnName}(${callArg});\n  base = _wc.rgb / max(u_view.camera_pos_exposure.w, 1e-4);\n  alpha = saturate(_wc.a);`,
+    fsSurfaceWgsl: `  let _wc = ${fnName}(${callArg});\n  base = _wc.rgb / select(1.0, u_view.camera_pos_exposure.w, u_view.camera_pos_exposure.w > 0.0);\n  alpha = saturate(_wc.a);`,
     unlit: true,
   });
 }

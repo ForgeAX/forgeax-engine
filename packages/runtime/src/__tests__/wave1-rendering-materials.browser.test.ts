@@ -13,6 +13,7 @@ import {
 } from '@forgeax/engine-render';
 import { propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import type { MeshAsset, TextureAsset, VertexAttributeMap } from '@forgeax/engine-types';
+import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { page } from 'vitest/browser';
 import {
@@ -20,7 +21,13 @@ import {
   WAVE1_ATMOSPHERE_PRESET,
 } from '../../../../scripts/dev-verify/wave1-rendering/recipe';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { createRenderer } from '../createRenderer';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
+
+async function createRenderer(...args: Parameters<typeof constructRuntimeRendererHost>) {
+  const r = await constructRuntimeRendererHost(...args);
+  return r.ok ? ok(r.value.renderer) : r;
+}
+
 import { testAssets } from './helpers/runtime-assets';
 
 interface ScreenshotPixels {

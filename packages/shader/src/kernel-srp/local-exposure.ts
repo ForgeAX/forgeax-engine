@@ -1,5 +1,9 @@
 import { LOCAL_EXPOSURE_WGSL as code } from '../embedded-wgsl.js';
-import { AUTO_EXPOSURE_DEFAULT_BIAS_EV } from './features/auto-exposure-feature.js';
+import {
+  AUTO_EXPOSURE_DEFAULT_BIAS_EV,
+  FAST_BLUR_THRESHOLD,
+  gaussianBlurRadius,
+} from './feature-keys.js';
 import type {
   KernelGraphTextureHandle,
   KernelOwnedAssetApi,
@@ -29,6 +33,8 @@ export interface LocalExposureSettings {
   readonly blurredLuminanceBlend: number;
   readonly blurredLuminanceKernelSizePercent: number;
   readonly middleGreyBias: number;
+  /** Effective post-processing tier. Unbudgeted views keep the original radius threshold. */
+  readonly blurTier?: 0 | 1 | 2 | 3 | 4 | undefined;
 }
 
 export function localExposureActive(
@@ -141,8 +147,9 @@ export class LocalExposureResources {
     }
     this.active = resources.value;
     // UE 5.9 GetBlurRadius and r.FastBlurThreshold switch the horizontal extent.
-    const mode =
-      (Math.ceil(w / 32) * local.blurredLuminanceKernelSizePercent) / 200 >= 7 ? 'fast' : 'full';
+    const radius = gaussianBlurRadius(Math.ceil(w / 32), local.blurredLuminanceKernelSizePercent);
+    const threshold = local.blurTier === undefined ? 7 : FAST_BLUR_THRESHOLD[local.blurTier];
+    const mode = local.blurredLuminanceBlend === 0 ? 'grid' : radius >= threshold ? 'fast' : 'full';
     return {
       ...base,
       topology: { ...base.topology, localExposure: mode },
@@ -242,7 +249,7 @@ export function addLocalExposurePasses(
     f[7] = s.blurredLuminanceBlend;
     f[8] = ext.width;
     f[9] = ext.height;
-    f[12] = Math.min(31, (logWidth * s.blurredLuminanceKernelSizePercent) / 200);
+    f[12] = Math.min(31, gaussianBlurRadius(logWidth, s.blurredLuminanceKernelSizePercent));
     f[14] = resolveOutputPremultipliedAlpha(frame.camera) ? 1 : 0;
   }
   const gridParams = new Float32Array(16);
@@ -294,7 +301,7 @@ export function addLocalExposurePasses(
     let bg = 0;
     const pass = builder.addRasterPass(`local-exposure-${name}`, {
       reads: blur ? [src, blur] : [src],
-      ...(blur
+      ...(entry === 'apply_local'
         ? {
             bufferReads:
               ae.bufferHandle === undefined ? [grid.value] : [grid.value, ae.bufferHandle],
@@ -311,10 +318,11 @@ export function addLocalExposurePasses(
           const u = res.writeUniform(params);
           b.bindUniformSlice(1, u.offset, u.length);
         }
-        if (blur) {
+        if (entry === 'apply_local') {
           bindV2CandidateBuffer(b, frame, res, ae);
           b.bindBuffer(4, handles(frame).grid);
-          res.bindTexture(b, 5, blur);
+          // The grid-only path keeps the binding layout but never samples slot 5.
+          res.bindTexture(b, 5, blur ?? src);
         }
         b.bindSampler(6, frame.postSampler);
         bg = b.finish();
@@ -325,34 +333,38 @@ export function addLocalExposurePasses(
     });
     return pass.ok ? dst : pass;
   };
-  let source = half;
-  for (const factor of [4, 8, 16]) {
-    const down = raster(
-      `down-${factor}`,
-      'reduce_color',
-      source,
-      Math.ceil(w / factor),
-      Math.ceil(h / factor),
+  let blur: Texture | undefined;
+  if (topology.localExposure !== 'grid') {
+    let source = half;
+    for (const factor of [4, 8, 16]) {
+      const down = raster(
+        `down-${factor}`,
+        'reduce_color',
+        source,
+        Math.ceil(w / factor),
+        Math.ceil(h / factor),
+      );
+      if (!down.ok) return down;
+      source = down.value;
+    }
+    const height = Math.ceil(h / 32);
+    const log = raster('log', 'setup_log', source, logWidth, height);
+    if (!log.ok) return log;
+    const x = raster(
+      'blur-x',
+      'gaussian',
+      log.value,
+      topology.localExposure === 'fast' ? Math.ceil(logWidth / 2) : logWidth,
+      height,
     );
-    if (!down.ok) return down;
-    source = down.value;
+    if (!x.ok) return x;
+    const y = raster('blur-y', 'gaussian', x.value, logWidth, height);
+    if (!y.ok) return y;
+    blur = y.value;
   }
-  const height = Math.ceil(h / 32);
-  const log = raster('log', 'setup_log', source, logWidth, height);
-  if (!log.ok) return log;
-  const x = raster(
-    'blur-x',
-    'gaussian',
-    log.value,
-    topology.localExposure === 'fast' ? Math.ceil(logWidth / 2) : logWidth,
-    height,
-  );
-  if (!x.ok) return x;
-  const y = raster('blur-y', 'gaussian', x.value, logWidth, height);
-  if (!y.ok) return y;
-  const scene = raster('scene', 'apply_local', targets.currentColor, w, h, y.value);
+  const scene = raster('scene', 'apply_local', targets.currentColor, w, h, blur);
   if (!scene.ok) return scene;
   if (!topology.bloomEnabled) return ok({ scene: scene.value, bloom: half });
-  const bloom = raster('bloom', 'apply_local', half, ext.width, ext.height, y.value);
+  const bloom = raster('bloom', 'apply_local', half, ext.width, ext.height, blur);
   return bloom.ok ? ok({ scene: scene.value, bloom: bloom.value }) : bloom;
 }

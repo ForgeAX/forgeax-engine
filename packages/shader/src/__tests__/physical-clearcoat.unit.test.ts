@@ -1,7 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { HORIZON_SPECULAR_OCCLUSION_WGSL } from '../embedded-wgsl.js';
 import { buildKernelUniformPbrWgsl } from '../kernel/core-pipeline-wgsl.js';
+import {
+  KERNEL_VIEW_TRANSMISSION_BACKDROP_BIT,
+  KERNEL_WGSL_IBL_ENERGY_COMP,
+} from '../kernel/shared-pbr-wgsl.js';
 import { StandardMaterialLayer } from '../kernel/standard-material-slots.js';
+import { packStandardViewTailUniforms } from '../kernel-srp/standard-renderer-helpers.js';
 
 const source = (name: string) =>
   readFileSync(new URL(`../material/physical/${name}`, import.meta.url), 'utf8');
@@ -59,11 +65,13 @@ describe('clearcoat physical shader layer', () => {
     expect(root).toContain('color += directRadiance;');
     expect(root).toContain('let safeIor = max(finiteScalar(material.ior, 1.5), 1.0);');
     expect(root).toContain('transmissionBackdropTexture');
-    expect(root).toContain('safeIor, dielectricF0, iblRoughness, transmission.factor, metallic');
-    expect(root).toContain('diffuseAlbedo = albedo * (1.0 - ray.energy)');
+    expect(root).toContain(
+      'safeIor, dielectricSpecular.rgb, dielectricSpecular.a, iblRoughness, transmission.factor, metallic',
+    );
+    expect(root).toContain('diffuseAlbedo = albedo * (vec3<f32>(1.0) - ray.energy)');
     const lighting = readFileSync(new URL('../standard-lighting.wgsl', import.meta.url), 'utf8');
     expect(lighting).toContain(
-      'select(0.0, factor * (1.0 - metallic) * (1.0 - fresnel), lengthSquared > 1e-6)',
+      'select(vec3<f32>(0.0), factor * (1.0 - metallic) * (vec3<f32>(1.0) - fresnel), lengthSquared > 1e-6)',
     );
     const physicalInputs = readFileSync(
       new URL('../material/standard-physical-inputs.wgsl', import.meta.url),
@@ -110,5 +118,112 @@ describe('clearcoat physical shader layer', () => {
     expect(punctual).toContain(
       'l, toLight, lightSource, surface.ms.clearcoat.normal, surface.viewDir, surface.ms.clearcoat.alpha',
     );
+  });
+
+  it('applies single-authority horizon specular occlusion, clearcoat-normal specular AO, and 0.045 Specular AA floor across Forward and Deferred paths', () => {
+    expect(HORIZON_SPECULAR_OCCLUSION_WGSL).toContain('fn standardHorizonSpecularOcclusion(');
+    expect(KERNEL_WGSL_IBL_ENERGY_COMP).toContain('fn standardHorizonSpecularOcclusion(');
+
+    const stdClearcoat = readFileSync(
+      new URL('../kernel/pipeline-assets/material/standard/clearcoat.wgsl', import.meta.url),
+      'utf8',
+    );
+    expect(stdClearcoat).toContain('let _cc_ndotv = max(dot(clearcoat_n, v), 0.001);');
+    expect(stdClearcoat).toContain('pow(max(_cc_ndotv + ao, 0.0), cc_r2)');
+    expect(stdClearcoat).toContain('standardHorizonSpecularOcclusion(cc_r_dir, geom_n)');
+
+    const stdLitHdr = readFileSync(
+      new URL('../kernel/pipeline-assets/material/standard/lit-hdr.wgsl', import.meta.url),
+      'utf8',
+    );
+    expect(stdLitHdr).toContain('standardHorizonSpecularOcclusion(r_dir, geom_n)');
+
+    const physClearcoatSetup = readFileSync(
+      new URL(
+        '../kernel/pipeline-assets/pbr/shared/physical-setup-clearcoat.wgsl',
+        import.meta.url,
+      ),
+      'utf8',
+    );
+    expect(physClearcoatSetup).toContain(
+      'specularAntiAliasedRoughness(max(u_mat.physical0.y, 0.045), normal_spread)',
+    );
+
+    const gbufFullPack = readFileSync(
+      new URL('../kernel/pipeline-assets/core/lit-pack-transmission.wgsl', import.meta.url),
+      'utf8',
+    );
+    const gbufCompactPack = readFileSync(
+      new URL('../kernel/pipeline-assets/core/lit-pack-subsurface.wgsl', import.meta.url),
+      'utf8',
+    );
+    for (const pack of [gbufFullPack, gbufCompactPack]) {
+      expect(pack).toContain(
+        'specularAntiAliasedRoughness(max(u_mat.physical0.y, 0.045), normal_spread)',
+      );
+    }
+
+    const deferredResolve = readFileSync(
+      new URL(
+        '../kernel/pipeline-assets/lighting/deferred/point-shadow-binding.wgsl',
+        import.meta.url,
+      ),
+      'utf8',
+    );
+    expect(deferredResolve).toContain('clearcoat_rough = clamp(cc_u.y, 0.045, 1.0);');
+    expect(deferredResolve).toContain('standardHorizonSpecularOcclusion(r_dir, geom_n)');
+    expect(deferredResolve).toContain('standardHorizonSpecularOcclusion(_cc_r_dir_shared, geom_n)');
+
+    const defaultPbr = readFileSync(
+      new URL('../default-standard-pbr.wgsl', import.meta.url),
+      'utf8',
+    );
+    expect(defaultPbr).toContain('standardHorizonSpecularOcclusion(');
+    const stdDeferred = readFileSync(
+      new URL('../standard-deferred-lighting.wgsl', import.meta.url),
+      'utf8',
+    );
+    expect(stdDeferred).toContain('standardHorizonSpecularOcclusion(');
+  });
+
+  it('guards transmission backdrop sampling behind ViewUniform bit 7 and clears it when skipTransparent is set', () => {
+    expect(KERNEL_VIEW_TRANSMISSION_BACKDROP_BIT).toBe(128);
+    const transmissionWgsl = readFileSync(
+      new URL('../kernel/pipeline-assets/material/standard/transmission.wgsl', import.meta.url),
+      'utf8',
+    );
+    expect(transmissionWgsl).toContain('(u_view.subsurface_profile_meta.w & 128u) != 0u');
+
+    const pbrHelpers = readFileSync(
+      new URL('../kernel/standard-pbr-helpers.ts', import.meta.url),
+      'utf8',
+    );
+    expect(pbrHelpers).toContain('(u_view.subsurface_profile_meta.w & 128u) != 0u');
+
+    const id = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const packMetaW = (camera: { hasTransmission?: boolean; skipTransparent?: boolean }) => {
+      const f = new Float32Array(512);
+      packStandardViewTailUniforms(
+        f,
+        {
+          width: 64,
+          height: 64,
+          camera: { viewProj: id, view: id, proj: id, position: [0, 0, 3], ...camera },
+          lights: [],
+        },
+        undefined,
+        0,
+        undefined,
+        false,
+      );
+      return new Uint32Array(f.buffer)[511] ?? 0;
+    };
+
+    expect(packMetaW({ hasTransmission: true }) & KERNEL_VIEW_TRANSMISSION_BACKDROP_BIT).toBe(128);
+    expect(packMetaW({ hasTransmission: false }) & KERNEL_VIEW_TRANSMISSION_BACKDROP_BIT).toBe(0);
+    expect(
+      packMetaW({ hasTransmission: true, skipTransparent: true }) &
+        KERNEL_VIEW_TRANSMISSION_BACKDROP_BIT,
+    ).toBe(0);
   });
 });

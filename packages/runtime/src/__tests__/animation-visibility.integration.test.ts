@@ -10,6 +10,7 @@ import {
   bindAnimationTargets,
   bindRig,
 } from '@forgeax/engine-animation';
+import { animationVisibilityPlugin } from '@forgeax/engine-animation/visibility';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { createWorldContext, type EntityHandle, World } from '@forgeax/engine-ecs';
 import {
@@ -20,7 +21,6 @@ import {
 } from '@forgeax/engine-render';
 import { ChildOf, Name, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { animationVisibilityPlugin } from '../animation-visibility';
 import { makeMockShaderRegistry } from '../picking/__tests__/helpers/mock-shader-registry';
 
 const DT = 1 / 60;

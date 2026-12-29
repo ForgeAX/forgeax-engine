@@ -18,6 +18,7 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -223,6 +224,7 @@ describe('kernel compat renderer: inspection diagnostics and readback budgets', 
     const created = await createKernelCompatRenderer(null, {
       width: 100,
       height: 80,
+      renderPlugins: [standard3dBrowserPlugin()],
       staticShadowBudgetBytes: 16 * 1024 * 1024,
       shadowWorkload: true,
       renderAblation: { renderScale: 0.5 } as never,
@@ -340,6 +342,7 @@ describe('kernel compat renderer: inspection diagnostics and readback budgets', 
         await createKernelCompatRenderer(null, {
           width: 64,
           height: 64,
+          renderPlugins: [standard3dBrowserPlugin()],
           standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath, gpuOcclusion },
         })
       ).unwrap();

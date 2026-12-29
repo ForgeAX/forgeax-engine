@@ -1,12 +1,12 @@
 import type { Mat4 } from '@forgeax/engine-math';
 import { type AssetError, err, ok, type Result } from '@forgeax/engine-types';
-import { geometryError } from './contour';
 import {
   composeBetweenMatrix,
   composeTrsMatrix,
   type GeometryTransformTRS,
   type OrientGeometryBetweenOptions,
-} from './mesh-ops';
+} from './batch-transform';
+import { geometryError } from './geometry-error';
 
 type Triple = readonly [number, number, number];
 

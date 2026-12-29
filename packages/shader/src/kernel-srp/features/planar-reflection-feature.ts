@@ -1,4 +1,7 @@
-import { PLANAR_DEPTH_PREFILTER_WGSL, PLANAR_MIP_DOWNSAMPLE_WGSL } from '../../kernel/index.js';
+import {
+  PLANAR_DEPTH_PREFILTER_WGSL,
+  PLANAR_MIP_DOWNSAMPLE_WGSL,
+} from '../../kernel/features-wgsl/planar-reflection.js';
 import type { FrameRecorder } from '../command-stream.js';
 
 export { PLANAR_DEPTH_PREFILTER_WGSL, PLANAR_MIP_DOWNSAMPLE_WGSL };

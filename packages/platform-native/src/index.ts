@@ -76,3 +76,25 @@ export {
   DEFAULT_MAX_NATIVE_WORKERS,
   NativeWorkerPool,
 } from './worker-pool.js';
+
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+
+/** Descriptor plugin for the native OS player platform adapter. */
+export function nativePlatformPlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.platform.native',
+      displayName: 'Native Platform',
+      realm: 'host',
+      capabilities: ['native-fs'],
+      origin: 'engine',
+      summary: 'Native player host SPI, window routing, VFS storage, and bounded worker pool.',
+    },
+    {
+      name: 'platform-native',
+      apply() {
+        // Native platform instances are attached explicitly by the native player host.
+      },
+    },
+  );
+}

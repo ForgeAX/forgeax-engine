@@ -107,6 +107,7 @@
   "dependencies": {
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine": "workspace:*",
+    "@forgeax/engine-animation": "workspace:*",
     "@forgeax/engine-app": "workspace:*",
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-devkit": "workspace:*",

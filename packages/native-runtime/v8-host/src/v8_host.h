@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <unordered_map>
@@ -261,6 +262,7 @@ class V8Host {
 
   void DrainCrossThreadTasks(PumpTraceSample* trace = nullptr);
   void FireDueTimers(PumpTraceSample* trace = nullptr);
+  std::optional<double> FallbackFrameDeadlineMs() const;
   void FireVsyncCallbacks(PumpTraceSample* trace = nullptr);
   void PerformMicrotaskCheckpointAndCheckRejections();
   bool HasPendingWorkLocked() const;

@@ -1,5 +1,9 @@
 import type { WorkspaceAsset, WorkspaceInspection, WorkspacePreview, WorkspaceState } from '@forgeax/view-workspace-core/contract';
-import { selectWorkspaceResourcePreview, selectWorkspaceResourceSubject } from '@forgeax/view-workspace-core/resource-open';
+import {
+  selectWorkspaceResourcePreview,
+  selectWorkspaceResourceSubject,
+  workspaceAssetFreshnessKey,
+} from '@forgeax/view-workspace-core/resource-open';
 
 export type MaterialTextureReferences = {
   status: 'ready' | 'unavailable';
@@ -35,7 +39,8 @@ export function materialReferenceScope(state: WorkspaceState | null) {
   const current = state.assets?.find(asset => asset.guid === subject.guid);
   return JSON.stringify([state.project.id, state.project.root, state.projectTarget, state.browserGeneration,
     subject.guid, preview?.target, preview?.assetBinding, state.catalogEpoch,
-    current?.publicationId, current?.revision, current?.lifecycle]);
+    current?.publicationId, current?.revision, current?.lifecycle,
+    workspaceAssetFreshnessKey(state, subject.guid)]);
 }
 
 export function materialThumbnailScope(state: WorkspaceState | null, guids: readonly string[]) {

@@ -214,7 +214,13 @@ test('uncertain CI input changes retain full verification', () => {
     assert.equal(internalSourceOwners([edited]), undefined);
   assert.equal(engineWithoutViewRequired(undefined), true);
   assert.equal(
-    engineWithoutViewRequired({ files: [change('tools/view'), change('skills/example/SKILL.md')] }),
+    engineWithoutViewRequired({
+      files: [
+        change('tools/view'),
+        change('tools/view/src/index.ts'),
+        change('skills/example/SKILL.md'),
+      ],
+    }),
     false,
   );
   assert.equal(engineWithoutViewRequired({ files: [change('scripts/build.mjs')] }), true);

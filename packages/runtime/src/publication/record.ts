@@ -44,7 +44,6 @@ import {
 import {
   type CameraSnapshot,
   collectRenderWorldAssetDependencies,
-  extractStandardCloudLayer,
   getTransparentSortConfig,
   isRenderTextureSourceToken,
   MESH_DRAW_PARAMETER_FLOATS,
@@ -73,6 +72,8 @@ import type {
 import {
   type Asset,
   err,
+  isMaterialTextureParameterType,
+  type MaterialAsset,
   type MaterialRasterSourceRecipe,
   type MeshAsset,
   ok,
@@ -541,7 +542,6 @@ const METADATA_KEYS = [
   'environment',
   'environmentReady',
   'volumetricFog',
-  'cloudLayer',
   'waterBodies',
   'waterZones',
   'terrains',
@@ -1181,11 +1181,32 @@ function collectMaterialTargetSources(
   }
 }
 
+export function materialReferenceFields(
+  assets: AssetRegistry,
+  material: MaterialAsset,
+): Set<string> {
+  const fields = new Set<string>();
+  for (const pass of material.passes ?? [])
+    for (const name of assets.materialShaderTextureFieldNames(pass.program.module) ?? [])
+      fields.add(name);
+  for (const parameter of material.parameters ?? []) {
+    if (isMaterialTextureParameterType(parameter.type)) fields.add(parameter.name);
+    else fields.delete(parameter.name);
+  }
+  return fields;
+}
+
 function publicationVideoClip(
   records: ReturnType<typeof runtimeAssets>,
   val: unknown,
+  allowBareHandle: boolean,
 ): number | undefined {
-  const clip = typeof val === 'number' ? val : (val as { texture?: unknown }).texture;
+  const clip =
+    typeof val === 'number'
+      ? allowBareHandle
+        ? val
+        : undefined
+      : (val as { texture?: unknown }).texture;
   if (typeof clip !== 'number' || !Number.isInteger(clip) || clip <= 0) return undefined;
   const kind = records.kind(clip);
   return kind.ok && kind.value === 'video' ? clip : undefined;
@@ -1229,6 +1250,19 @@ function tryCollectCanvasValue(
   });
 }
 
+// Each pass takes its own live snapshot. Feature and media callbacks can
+// rebind later rows, even without marking them changed. Keep only one row of
+// numeric handles per scan and never expose a borrowed ECS view to a callback.
+function copyMaterialSlots(world: World, entity: EntityHandle, slots: number[]) {
+  const read = world[worldRead];
+  const count = read.copyArray(entity, MeshRenderer, 'materials', slots);
+  if (count !== undefined) return count;
+  const length = read.getArrayLength(entity, MeshRenderer, 'materials');
+  if (length === undefined || length <= slots.length) return undefined;
+  slots.length = length;
+  return read.copyArray(entity, MeshRenderer, 'materials', slots);
+}
+
 function extractPublicationMaterialSources(
   world: World,
   assets: AssetRegistry,
@@ -1253,9 +1287,15 @@ function extractPublicationMaterialSources(
     collectMaterialTargetSources(asset.value, targets);
     if (typeof VideoFrame === 'undefined') return EMPTY;
     let clips: number[] | undefined;
-    for (const value of Object.values(asset.value.values ?? {})) {
+    let refFields: Set<string> | undefined;
+    for (const [fieldName, value] of Object.entries(asset.value.values ?? {})) {
       if (value == null) continue;
-      const clip = publicationVideoClip(records, value);
+      let allowBareHandle = false;
+      if (typeof value === 'number') {
+        refFields ??= materialReferenceFields(assets, asset.value as MaterialAsset);
+        allowBareHandle = refFields.has(fieldName);
+      }
+      const clip = publicationVideoClip(records, value, allowBareHandle);
       if (clip !== undefined) {
         clips ??= [];
         clips.push(clip);
@@ -1266,12 +1306,17 @@ function extractPublicationMaterialSources(
   }
   // Only the clip handles are shared. Two entities can play the same video at different times.
   const seenClips = new Set<number>();
+  const slots = [0];
   const renderers = world.query({ read: [MeshRenderer] });
   try {
     if (renderers.ok)
       renderers.value.forEach((row) => {
         if (seenClips.size) seenClips.clear();
-        for (const handle of row.get(MeshRenderer).materials ?? []) {
+        const count = copyMaterialSlots(world, row.entity, slots);
+        const materials = count === undefined ? (row.get(MeshRenderer).materials ?? []) : slots;
+        const length = count ?? materials.length;
+        for (let i = 0; i < length; i++) {
+          const handle = materials[i];
           if (typeof handle !== 'number' || handle <= 0) continue;
           let clips = materialClips.get(handle);
           if (clips === undefined) {
@@ -1328,23 +1373,9 @@ function extractPublicationDebugLines(
   }
   return { payload: undefined, nextRevision, nextActive: false };
 }
-function publishCloudLayerProgram(
-  cloudLayer: unknown,
-  publishProgram: (mod: string | undefined) => void,
-): void {
-  if (
-    cloudLayer &&
-    typeof cloudLayer === 'object' &&
-    'program' in cloudLayer &&
-    typeof (cloudLayer as { program?: unknown }).program === 'string'
-  ) {
-    publishProgram((cloudLayer as { program: string }).program);
-  }
-}
 function buildPacketMetadataAndTime(
   world: World,
   activeCam: ReturnType<typeof getActiveCamera>,
-  cloudLayer: unknown,
   timeRes:
     | {
         delta?: number;
@@ -1373,7 +1404,6 @@ function buildPacketMetadataAndTime(
           },
         }
       : {}),
-    ...(cloudLayer !== undefined ? { cloudLayer } : {}),
   } as unknown as RenderPublicationMetadata;
   const time = {
     delta: timeRes?.delta ?? 1 / 60,
@@ -1505,6 +1535,7 @@ export function createRenderPublisher(
   >();
 
   const collectComponentRoots = (): Set<number> => {
+    const slots = [0];
     const out = new Set<number>();
     for (const comp of getRenderWorldComponents()) {
       const compTok = (world.components.resolve(comp.name) as typeof comp | undefined) ?? comp;
@@ -1516,8 +1547,30 @@ export function createRenderPublisher(
       if (assetFields.length === 0) continue;
       const q = world.query({ read: [compTok] });
       if (!q.ok) continue;
+      // Extensions can add asset fields. Only project the exact built-in layouts.
+      const filter =
+        compTok === MeshFilter && assetFields.length === 1 && assetFields[0] === 'assetHandle';
+      const renderer =
+        compTok === MeshRenderer && assetFields.length === 1 && assetFields[0] === 'materials';
       q.value.forEach((row) => {
         if (ownsClosedLevelRow?.(Number(row.entity)) === true) return;
+        if (filter) {
+          const handle = world[worldRead].getFieldValue(row.entity, MeshFilter, 'assetHandle');
+          if (handle !== undefined) {
+            if (handle > 0) out.add(handle);
+            return;
+          }
+        }
+        if (renderer) {
+          const count = copyMaterialSlots(world, row.entity, slots);
+          if (count !== undefined) {
+            for (let i = 0; i < count; i++) {
+              const handle = slots[i];
+              if (handle !== undefined && handle > 0) out.add(handle);
+            }
+            return;
+          }
+        }
         const data = row.get(compTok) as Record<string, unknown>;
         for (const fname of assetFields) {
           const fv = data[fname];
@@ -1726,16 +1779,12 @@ export function createRenderPublisher(
         assetRows,
         publishProgram,
       );
-      const cloudRes = extractStandardCloudLayer(world);
-      const cloudLayer = cloudRes.ok ? cloudRes.value : undefined;
-      publishCloudLayerProgram(cloudLayer, publishProgram);
       const activeCam = getActiveCamera(world),
         sortCfg = getTransparentSortConfig(world);
       const timeRes = world.hasResource(Time) ? world.getResource(Time) : undefined;
       const { metadata, time } = buildPacketMetadataAndTime(
         world,
         activeCam,
-        cloudLayer,
         timeRes,
         sampleTimeSeconds,
       );

@@ -11,6 +11,31 @@ import { applyGroundSunIlluminance, partitionForwardLightRows } from './forward-
 import type { KernelViewUniform } from './shared-shaders.js';
 import type { KernelStandardCameraInput, KernelStandardLightInput } from './types.js';
 
+function copyU32Range(dst: Uint32Array, dstOffset: number, src: Uint32Array, count: number): void {
+  for (let i = 0; i < count; i++) {
+    dst[dstOffset + i] = src[i] as number;
+  }
+}
+
+function findSpotAtlasSlot(
+  spotShadowSlots: readonly { readonly lightIndex: number; readonly slot: number }[] | undefined,
+  lightIndex: number,
+): number | undefined {
+  if (spotShadowSlots === undefined) return undefined;
+  for (let i = 0; i < spotShadowSlots.length; i++) {
+    const entry = spotShadowSlots[i];
+    if (
+      entry !== undefined &&
+      entry.lightIndex === lightIndex &&
+      entry.slot >= 0 &&
+      entry.slot < 4
+    ) {
+      return entry.slot;
+    }
+  }
+  return undefined;
+}
+
 export interface KernelClusterGridSize {
   readonly x: number;
   readonly y: number;
@@ -57,6 +82,8 @@ export interface KernelClusterFallbackTextureMeta {
   readonly gridWordOffset: number;
   readonly indexWordOffset: number;
   readonly dirWordOffset: number;
+  /** Optional two-float volume properties indexed by the same packed light row. */
+  readonly volumeWordOffset?: number | undefined;
   /** Directional ordinal, including suns moved past the local admission limit. */
   readonly sunDirectionRow?: number;
   readonly dirCount: number;
@@ -833,8 +860,8 @@ export class KernelClusterLightingBuilder {
       out[8] = localOffset;
       out[9] = KERNEL_CLUSTER_HEADER_WORDS;
       out[10] = dirCount;
-      out.set(this.dirIndices.subarray(0, dirCount), KERNEL_CLUSTER_HEADER_WORDS);
-      out.set(this.localIndices.subarray(0, admittedLocal), localOffset);
+      copyU32Range(out, KERNEL_CLUSTER_HEADER_WORDS, this.dirIndices, dirCount);
+      copyU32Range(out, localOffset, this.localIndices, admittedLocal);
     }
     this.lastFallbackMeta = Object.freeze({
       width: KERNEL_CLUSTER_TEXTURE_WIDTH,
@@ -1282,11 +1309,11 @@ export class KernelClusterLightingBuilder {
     out[14] = 0;
     out[15] = 0;
     if (dirWrite > 0) {
-      out.set(this.dirIndices.subarray(0, dirWrite), dirWordOffset);
+      copyU32Range(out, dirWordOffset, this.dirIndices, dirWrite);
     }
-    out.set(this.clusterGrid.subarray(0, gridWordCount), gridWordOffset);
+    copyU32Range(out, gridWordOffset, this.clusterGrid, gridWordCount);
     if (reserved > 0) {
-      out.set(this.lightIndexList.subarray(0, reserved), indexWordOffset);
+      copyU32Range(out, indexWordOffset, this.lightIndexList, reserved);
     }
     this.storageWordLength = totalStorageWords;
   }
@@ -1353,30 +1380,44 @@ export class KernelClusterLightingBuilder {
     return this.lastStats;
   }
 
+  private packFallbackVolumeRows(
+    lights: readonly KernelStandardLightInput[],
+    admitted: number,
+    volumeWordOffset: number,
+    totalWords: number,
+  ): void {
+    const f32 = this.fallbackTexF32;
+    f32.fill(0, volumeWordOffset, totalWords);
+    for (let i = 0; i < admitted; i++) {
+      const row = this.localIndices[i] as number;
+      const light = lights[row] as KernelStandardLightInput;
+      const address = volumeWordOffset + 2 * row;
+      f32[address] =
+        light.position && !isLightZeroContribution(light)
+          ? Math.max(0, light.volumetricScatteringIntensity ?? 1)
+          : 0;
+      f32[address + 1] = light.kind === 'rect' ? (light.rectRange ?? 0) : 0;
+    }
+  }
+
   /**
    * Pack the WebGL2 `rgba32uint` cluster texture (`width = 1024`, 4 u32 words per texel)
    * matching `packages/shader/src/cluster-texture-data.wgsl` addressing:
    *   `[lights (N * 20 words) | cluster_grid (cells * 2 words) | light_index_list | dir_indices]`.
+   * Private volume passes request an optional tail of two f32 words per row
+   * (scattering intensity and rectangle range). Existing offsets stay unchanged.
    */
   packFallbackTexture(
     lights: readonly KernelStandardLightInput[],
     spotShadowSlots?: readonly { readonly lightIndex: number; readonly slot: number }[],
     view?: KernelViewUniform,
+    includeVolumes = false,
   ): KernelClusterFallbackTextureMeta {
     const meta = this.lastFallbackMeta;
-    if (!meta.active) {
+    if (!meta.active && !includeVolumes) {
       this.ensureFallbackTexRows(1);
       this.fallbackTexWords.fill(0, 0, KERNEL_CLUSTER_TEXTURE_WIDTH * 4);
       return meta;
-    }
-
-    const spotSlotByLight = new Map<number, number>();
-    if (spotShadowSlots !== undefined) {
-      for (const entry of spotShadowSlots) {
-        if (entry.slot >= 0 && entry.slot < 4) {
-          spotSlotByLight.set(entry.lightIndex, entry.slot);
-        }
-      }
     }
 
     // All admitted local indices already refer to the source prefix. When
@@ -1389,12 +1430,15 @@ export class KernelClusterLightingBuilder {
         : (this.localIndices[admitted - 1] ?? -1) + 1;
     const lightWords = lightSlotCount * KERNEL_CLUSTER_FALLBACK_LIGHT_WORDS;
     const gridWordCount = meta.gridX * meta.gridY * meta.gridZ * KERNEL_CLUSTER_GRID_STRIDE_U32;
-    const indexWordCount = this.lastStats.indexCount;
+    // The grid and the flat lists have the same admission policy. A planar
+    // view without independent cells addresses the original local light span.
+    const indexWordCount = meta.active ? this.lastStats.indexCount : admitted;
     const dirWordCount = meta.dirCount;
     const gridWordOffset = lightWords;
     const indexWordOffset = gridWordOffset + gridWordCount;
     const dirWordOffset = indexWordOffset + indexWordCount;
-    const totalWords = dirWordOffset + dirWordCount;
+    const volumeWordOffset = dirWordOffset + dirWordCount;
+    const totalWords = volumeWordOffset + (includeVolumes ? lightSlotCount * 2 : 0);
     const rowWords = KERNEL_CLUSTER_TEXTURE_WIDTH * 4;
     const height = Math.max(1, Math.ceil(totalWords / rowWords));
 
@@ -1408,13 +1452,17 @@ export class KernelClusterLightingBuilder {
         u32,
         i * KERNEL_CLUSTER_FALLBACK_LIGHT_WORDS,
         lights[i] as KernelStandardLightInput,
-        spotSlotByLight.get(i),
+        findSpotAtlasSlot(spotShadowSlots, i),
       );
     }
 
-    u32.set(this.clusterGrid.subarray(0, gridWordCount), gridWordOffset);
+    copyU32Range(u32, gridWordOffset, this.clusterGrid, gridWordCount);
     if (indexWordCount > 0) {
-      u32.set(this.lightIndexList.subarray(0, indexWordCount), indexWordOffset);
+      const indices = meta.active ? this.lightIndexList : this.localIndices;
+      copyU32Range(u32, indexWordOffset, indices, indexWordCount);
+    }
+    if (includeVolumes) {
+      this.packFallbackVolumeRows(lights, admitted, volumeWordOffset, totalWords);
     }
     let next = prefix;
     const sun = view?.atmosphereSunIndex ?? -1;
@@ -1452,6 +1500,7 @@ export class KernelClusterLightingBuilder {
       gridWordOffset,
       indexWordOffset,
       dirWordOffset,
+      volumeWordOffset: includeVolumes ? volumeWordOffset : undefined,
       sunDirectionRow,
     });
     return this.lastFallbackMeta;

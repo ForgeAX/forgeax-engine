@@ -2,6 +2,7 @@
 // behind its own blocker, at a light index far past the first rows of the light table.
 
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   type KernelStandardLightInput,
   KernelStandardSceneRenderer,
@@ -10,6 +11,7 @@ import {
   kernelMat4Perspective,
   packKernelMeshVertices,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const SIZE = 512;
@@ -120,6 +122,7 @@ describe('standard renderer point-light cube shadows', () => {
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       renderer.ensureMesh({ key: 'floor', vertices: FLOOR_VERTS, indices: QUAD_INDICES }).unwrap();
       renderer.ensureMesh({ key: 'plate', vertices: PLATE_VERTS, indices: PLATE_INDICES }).unwrap();

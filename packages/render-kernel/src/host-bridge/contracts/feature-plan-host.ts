@@ -460,13 +460,7 @@ export interface KernelDeclarativePlanContext<
   readonly materialShaderBindingContract?: (materialShaderId: string) => TMatContract;
 }
 
-export interface KernelDeclarativeFrameContext<TCloudLayer, TViewCtx> {
-  readonly cloudLayer?: TCloudLayer;
-  readonly cloudSun?: {
-    readonly direction: ArrayLike<number>;
-    readonly intensity: number;
-    readonly color?: ArrayLike<number>;
-  };
+export interface KernelDeclarativeFrameContext<TViewCtx> {
   readonly view?: TViewCtx;
   readonly aerialPerspectiveIdentity?: string;
 }

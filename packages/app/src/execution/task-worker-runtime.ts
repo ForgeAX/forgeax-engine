@@ -1,9 +1,11 @@
-import { createRuntimePackTaskKinds } from '@forgeax/engine-import';
 import { browserPackProgramScope } from '@forgeax/engine-pack/runtime-browser';
 import { serveTaskWorker } from '@forgeax/engine-platform';
 import { runtimeTaskKinds } from '@forgeax/engine-runtime/internal/tasks';
+import type { TaskRegistry } from '@forgeax/engine-types';
 import type { TaskWorkerConnectMessage } from './protocol';
 import { createSharedKernelSlices } from './shared-kernel-slices';
+
+const RUNTIME_PACK_BUILD_TASK = 'runtime-pack.build';
 
 const scope = globalThis as unknown as {
   onmessage: ((event: MessageEvent<TaskWorkerConnectMessage>) => void) | null;
@@ -38,7 +40,17 @@ async function importBrowserTaskProgram(url: string) {
   return import(/* @vite-ignore */ url);
 }
 
-const kinds = { ...runtimeTaskKinds, ...createRuntimePackTaskKinds(importBrowserTaskProgram) };
+const kinds: TaskRegistry = {
+  ...runtimeTaskKinds,
+  [RUNTIME_PACK_BUILD_TASK]: {
+    load: async () => {
+      const { createRuntimePackTaskKinds } = await import('@forgeax/engine-import');
+      return createRuntimePackTaskKinds(importBrowserTaskProgram)[RUNTIME_PACK_BUILD_TASK].load();
+    },
+    workerOnly: true,
+    maxInFlight: 1,
+  },
+};
 
 // The page connects this pool Worker to the Engine Worker's dispatcher.
 scope.onmessage = (event): void => {

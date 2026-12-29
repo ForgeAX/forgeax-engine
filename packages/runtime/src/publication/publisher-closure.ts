@@ -371,10 +371,8 @@ export function expandRootGuidReferences(assets: AssetRegistry, roots: Set<numbe
     }
     const rec = res.value as unknown as {
       readonly kind?: string;
-      readonly material?: unknown;
       readonly parent?: unknown;
     };
-    if (rec.kind === 'cloud-material-instance') enqueue(rec.material);
-    else if (rec.kind === 'material') enqueue(rec.parent);
+    if (rec.kind === 'material') enqueue(rec.parent);
   }
 }

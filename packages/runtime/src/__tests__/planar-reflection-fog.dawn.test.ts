@@ -10,6 +10,7 @@ import {
   PlanarReflection,
   perspective,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { type AssetHandle, createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
 import { createServer, loadConfigFromFile } from 'vite';
@@ -194,6 +195,7 @@ it.each([
   };
   const target = offscreenCanvas(SIZE);
   const built = await createKernelCompatRenderer(target.canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     bundler: {
       shaderManifestUrl: new URL('shaders/manifest.json', baseUrl).href,
       importTransport: createDevImportTransport(liveBinding),

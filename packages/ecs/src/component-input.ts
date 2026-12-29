@@ -124,6 +124,31 @@ export function isArrayPayload(value: unknown, field: ArrayFieldPlan): boolean {
   return Array.isArray(value) || value instanceof field.element.viewCtor;
 }
 
+function hasAssetInput(component: Component, data: Readonly<Record<string, unknown>>): boolean {
+  const plans = componentDefinition(component).plan.fields;
+  for (const key in data) {
+    if (Object.hasOwn(data, key) && plans[key]?.reference === 'asset') return true;
+  }
+  return false;
+}
+
+function validateSharedFieldValue(
+  componentName: string,
+  name: string,
+  type: string,
+  kind: string,
+  value: unknown,
+): SharedFieldInvalidValueError | undefined {
+  if (kind === 'shared') {
+    return typeof value !== 'number'
+      ? createSharedFieldInvalidValueError(componentName, name, type, value)
+      : undefined;
+  }
+  return Array.isArray(value)
+    ? invalidSharedArrayElement(componentName, name, type, value)
+    : undefined;
+}
+
 /** One payload pass after asset validation; array errors precede shared errors. */
 export function validateComponentFieldValues(
   component: Component,
@@ -132,8 +157,8 @@ export function validateComponentFieldValues(
 ): Result<void, AssetError | ManagedArrayInvalidValueError | SharedFieldInvalidValueError> {
   const definition = componentDefinition(component);
   const plan = definition.plan;
-  if (plan.hasAssetField) {
-    const assets = visitAssetFields(component, data, validateAsset);
+  if (plan.hasAssetField && hasAssetInput(component, data)) {
+    const assets = visitDeclaredAssetFields(component, data, validateAsset);
     if (!assets.ok) return assets;
   }
   if (!plan.hasArrayField && !plan.hasSharedField) return NO_ASSET_FIELDS;
@@ -148,13 +173,8 @@ export function validateComponentFieldValues(
       if (value !== 0 && !isArrayPayload(value, field))
         return err(createManagedArrayInvalidValueError(component.name, name, type, value));
     }
-    if (field.reference !== 'shared' || sharedError !== undefined || !Object.hasOwn(data, name))
-      continue;
-    if (field.kind === 'shared') {
-      if (typeof value !== 'number')
-        sharedError = createSharedFieldInvalidValueError(component.name, name, type, value);
-    } else if (Array.isArray(value)) {
-      sharedError = invalidSharedArrayElement(component.name, name, type, value);
+    if (field.reference === 'shared' && sharedError === undefined && Object.hasOwn(data, name)) {
+      sharedError = validateSharedFieldValue(component.name, name, type, field.kind, value);
     }
   }
   return sharedError === undefined ? NO_ASSET_FIELDS : err(sharedError);
@@ -177,61 +197,108 @@ function invalidSharedArrayElement(
 
 const NO_ASSET_FIELDS: Result<undefined, AssetError> = Object.freeze(ok(undefined));
 
+function describeInvalidAssetValue(value: unknown): string {
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : String(value);
+  if (typeof value === 'string')
+    return JSON.stringify(value.length > 32 ? `${value.slice(0, 32)}...` : value);
+  return typeof value;
+}
+
 /** Visit references in the supplied binding only; never inspect existing holders. */
 export function visitAssetFields(
   component: Component,
   data: Readonly<Record<string, unknown>>,
-  visit: (handle: number, target: string) => Result<void, AssetError>,
+  visit: (handle: number, target: string, path: string) => Result<void, AssetError>,
 ): Result<void, AssetError> {
-  // Guard outside the closure-capturing body (see holdAssetFields).
   if (!componentDefinition(component).plan.hasAssetField) return NO_ASSET_FIELDS;
   return visitDeclaredAssetFields(component, data, visit);
+}
+
+function validateAssetHandle(
+  handle: unknown,
+  path: string,
+  target: string,
+  visit: (handle: number, target: string, path: string) => Result<void, AssetError>,
+): Result<void, AssetError> {
+  if (
+    typeof handle !== 'number' ||
+    !Number.isInteger(handle) ||
+    handle < 0 ||
+    handle > 0xffff_ffff
+  ) {
+    return err(
+      invalidAssetBinding(
+        `${path}: a runtime ${target} reference (received ${describeInvalidAssetValue(handle)})`,
+        'verify assets.create(...) / assets.load(...) succeeded and was unwrapped before binding',
+      ),
+    );
+  }
+  if (handle === 0) return NO_ASSET_FIELDS;
+  const checked = visit(handle, target, path);
+  if (!checked.ok && checked.error.code === 'asset-reference-invalid') {
+    const exp = checked.error.expected ?? `a live ${target} reference`;
+    if (!exp.startsWith(`${path}:`)) {
+      return err(
+        new AssetError({
+          code: 'asset-reference-invalid',
+          expected: `${path}: ${exp} (handle=${handle})`,
+          ...(checked.error.hint === undefined ? {} : { hint: checked.error.hint }),
+          ...(checked.error.detail === undefined ? {} : { detail: checked.error.detail }),
+        }),
+      );
+    }
+  }
+  return checked;
 }
 
 function visitDeclaredAssetFields(
   component: Component,
   data: Readonly<Record<string, unknown>>,
-  visit: (handle: number, target: string) => Result<void, AssetError>,
+  visit: (handle: number, target: string, path: string) => Result<void, AssetError>,
 ): Result<void, AssetError> {
   const definition = componentDefinition(component);
-  for (const key of Object.keys(data)) {
-    const plan = definition.plan.fields[key];
+  const plans = definition.plan.fields;
+  for (const key in data) {
+    if (!Object.hasOwn(data, key)) continue;
+    const plan = plans[key];
     if (plan?.reference !== 'asset') continue;
     const field = definition.fields[key] as FieldReflection;
     const target = plan.target as string;
     const value = data[key];
     if (value === undefined || value === null || value === 0) continue;
-    const validate = (handle: unknown): Result<void, AssetError> => {
-      if (
-        typeof handle !== 'number' ||
-        !Number.isInteger(handle) ||
-        handle < 0 ||
-        handle > 0xffff_ffff
-      )
-        return err(invalidAssetBinding(`${component.name}.${key}: a runtime ${target} reference`));
-      return handle === 0 ? ok(undefined) : visit(handle, target);
-    };
     if (field.arrayMeta === undefined) {
-      const result = validate(value);
+      const result = validateAssetHandle(value, `${component.name}.${key}`, target, visit);
       if (!result.ok) return result;
     } else {
       // Float/byte views cannot carry u32 reference encodings. Do not reinterpret them.
       if (!Array.isArray(value) && !(value instanceof Uint32Array))
-        return err(invalidAssetBinding(`${component.name}.${key}: a reference array`));
+        return err(
+          invalidAssetBinding(
+            `${component.name}.${key}: a reference array (received ${describeInvalidAssetValue(value)})`,
+          ),
+        );
       const count = Math.min(value.length, field.arrayMeta.length ?? value.length);
       for (let i = 0; i < count; i++) {
-        const result = validate(value[i]);
+        const result = validateAssetHandle(
+          value[i],
+          `${component.name}.${key}[${i}]`,
+          target,
+          visit,
+        );
         if (!result.ok) return result;
       }
     }
   }
-  return ok(undefined);
+  return NO_ASSET_FIELDS;
 }
 
-export function invalidAssetBinding(expected: string): AssetError {
+export function invalidAssetBinding(expected: string, hint?: string): AssetError {
   return new AssetError({
     code: 'asset-reference-invalid',
     expected,
+    ...(hint === undefined ? {} : { hint }),
   });
 }
 
@@ -254,7 +321,8 @@ export function holdAssetFields(
 ): Result<(() => void) | undefined, AssetError> {
   // The guard lives outside the closure-capturing body: V8 allocates that
   // body's context on entry, before any early return.
-  if (!componentDefinition(component).plan.hasAssetField) return NO_ASSET_FIELDS;
+  if (!componentDefinition(component).plan.hasAssetField || !hasAssetInput(component, data))
+    return NO_ASSET_FIELDS;
   return holdDeclaredAssetFields(owner, component, data);
 }
 
@@ -267,13 +335,24 @@ function holdDeclaredAssetFields(
   const release = () => {
     if (held !== undefined) for (const handle of held) releaseAssetReference(owner, handle);
   };
-  const result = visitAssetFields(component, data, (handle, target) => {
+  const result = visitAssetFields(component, data, (handle, target, path) => {
     if (owner === undefined)
       return err(invalidAssetBinding('an asset owner attached to the World'));
     const retained = owner.retain(handle, target);
     if (retained.ok) {
       held ??= [];
       held.push(handle);
+      return retained;
+    }
+    if (retained.error.code === 'asset-reference-invalid') {
+      return err(
+        new AssetError({
+          code: 'asset-reference-invalid',
+          expected: `${path}: ${retained.error.expected ?? `a live ${target} reference`} (handle=${handle})`,
+          ...(retained.error.hint === undefined ? {} : { hint: retained.error.hint }),
+          ...(retained.error.detail === undefined ? {} : { detail: retained.error.detail }),
+        }),
+      );
     }
     return retained;
   });

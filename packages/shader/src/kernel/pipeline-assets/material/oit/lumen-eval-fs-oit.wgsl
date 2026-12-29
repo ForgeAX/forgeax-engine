@@ -147,6 +147,7 @@ __FX_TPL_23__
     );
     if (has_env) {
       let ibl_scale = u_view.env_meta.x * u_mat.normal_extra.z;
+      let _env_tint = max(vec3<f32>(1.0) + u_view.surface_mip_bias.yzw, vec3<f32>(0.0));
       let is_pmrem = u_view.env_meta.z > 0.5;
       let spec_max_mip = select(u_view.env_meta.y, max(u_view.env_meta.y - 1.0, 0.0), is_pmrem);
       let r_clamped = saturate(roughness);
@@ -157,14 +158,6 @@ __FX_TPL_23__
       let r_dir_rot = r_dir + _er.w * _rt + cross(_eqi, _rt);
       let _nt = 2.0 * cross(_eqi, n);
       let n_rot = n + _er.w * _nt + cross(_eqi, _nt);
-      var env_rad = textureSampleLevel(t_env_cube, s_env_cube, r_dir_rot, spec_mip).rgb * ibl_scale;
-      if (_rp_base.a > 0.0) {
-        env_rad = mix(env_rad, _rp_base.rgb * u_mat.normal_extra.z, _rp_base.a);
-      }
-      if (ssr_hit.a > 0.0) {
-        env_rad = mix(env_rad, ssr_hit.rgb, ssr_hit.a);
-      }
-      env_rad = planar_refl.rgb + env_rad * (1.0 - planar_refl.a);
       var env_irr_raw: vec3<f32>;
       if (u_view.env_sky_sh[6].w > 0.5) {
         let _sh_lin = vec4<f32>(n_rot, 1.0);
@@ -180,13 +173,26 @@ __FX_TPL_23__
           dot(u_view.env_sky_sh[4], _sh_quad),
           dot(u_view.env_sky_sh[5], _sh_quad),
         );
-        env_irr_raw = max(_sh_a + _sh_b + u_view.env_sky_sh[6].xyz * _sh_diff, vec3<f32>(0.0)) * ibl_scale;
+        env_irr_raw = max(_sh_a + _sh_b + u_view.env_sky_sh[6].xyz * _sh_diff, vec3<f32>(0.0)) * ibl_scale * _env_tint;
       } else {
-        env_irr_raw = textureSampleLevel(t_env_cube, s_env_cube, n_rot, u_view.env_meta.y).rgb * ibl_scale;
+        env_irr_raw = textureSampleLevel(t_env_cube, s_env_cube, n_rot, u_view.env_meta.y).rgb * ibl_scale * _env_tint;
       }
       let env_irr_base = mix(env_irr_raw, probe_irr, probe_blend);
       let env_irr = mix(env_irr_base, _lumen_tr_gi.rgb, _lumen_tr_gi.a);
       env_irr_out = env_irr;
+      var env_rad = textureSampleLevel(t_env_cube, s_env_cube, r_dir_rot, spec_mip).rgb * ibl_scale * _env_tint;
+      if (_lumen_tr_gi.a > 0.0) {
+        // UE 5.9.0 BasePassPixelShader.usf:448-489: when Lumen Translucency GI covers this froxel
+        // (far-Z fade coverage), prevent unoccluded outdoor SkyLight cubemap leaking into indoor OIT glass.
+        env_rad = mix(env_rad, env_irr, _lumen_tr_gi.a);
+      }
+      if (_rp_base.a > 0.0) {
+        env_rad = mix(env_rad, _rp_base.rgb * u_mat.normal_extra.z, _rp_base.a);
+      }
+      if (ssr_hit.a > 0.0) {
+        env_rad = mix(env_rad, ssr_hit.rgb, ssr_hit.a);
+      }
+      env_rad = planar_refl.rgb + env_rad * (1.0 - planar_refl.a);
       var _spec_irr = env_irr;
       let _rp_no_gi = (1.0 - probe_blend) * (1.0 - _lumen_tr_gi.a);
       if (_rp_base.a > 0.0 && metallic > 0.0 && _rp_no_gi > 1e-4) {
@@ -195,7 +201,13 @@ __FX_TPL_23__
       }
       ambient = sum_ibl(eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, _spec_irr, env_irr + base_hemi_irr, surface_dfg));
     } else if ((sky_i > 0.0 || probe_blend > 0.0 || _lumen_tr_gi.a > 0.0 || _rp_base.a > 0.0 || ssr_hit.a > 0.0 || planar_refl.a > 0.0) && !sky_irradiance_only) {
-      var solid_rad = mix(u_view.sky_color_intensity.rgb * sky_i, _rp_base.rgb * u_mat.normal_extra.z, _rp_base.a);
+      var solid_rad = u_view.sky_color_intensity.rgb * sky_i;
+      if (_lumen_tr_gi.a > 0.0) {
+        solid_rad = mix(solid_rad, base_hemi_irr, _lumen_tr_gi.a);
+      }
+      if (_rp_base.a > 0.0) {
+        solid_rad = mix(solid_rad, _rp_base.rgb * u_mat.normal_extra.z, _rp_base.a);
+      }
       if (ssr_hit.a > 0.0) {
         solid_rad = mix(solid_rad, ssr_hit.rgb, ssr_hit.a);
       }

@@ -52,8 +52,9 @@ use objc2_metal::{
     MTLComputePipelineState, MTLCounterSampleBuffer, MTLCullMode, MTLDepthClipMode,
     MTLDepthStencilState, MTLDevice, MTLDrawable, MTLEvent, MTLIndexType, MTLLanguageVersion,
     MTLLibrary, MTLPrimitiveType, MTLReadWriteTextureTier, MTLRenderCommandEncoder,
-    MTLRenderPipelineState, MTLRenderStages, MTLResource, MTLResourceUsage, MTLSamplerState,
-    MTLSharedEvent, MTLSize, MTLTexture, MTLTextureType, MTLTriangleFillMode, MTLWinding,
+    MTLRenderPipelineState, MTLRenderStages, MTLResidencySet, MTLResource, MTLResourceUsage,
+    MTLSamplerState, MTLSharedEvent, MTLSize, MTLTexture, MTLTextureType, MTLTriangleFillMode,
+    MTLWinding,
 };
 use objc2_quartz_core::CAMetalLayer;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -174,7 +175,7 @@ impl crate::Instance for Instance {
             _ => {
                 return Err(crate::InstanceError::new(format!(
                     "window handle {window_handle:?} is not a Metal-compatible handle"
-                )))
+                )));
             }
         };
 
@@ -510,6 +511,8 @@ impl Queue {
                 pending_waits: Mutex::new(Vec::new()),
                 pending_signals: Mutex::new(Vec::new()),
                 relay: OnceLock::new(),
+                as_residency_set: None,
+                as_barrier_event: OnceLock::new(),
             }),
             timestamp_period,
         }
@@ -642,6 +645,26 @@ struct Relay {
 }
 
 #[derive(Debug)]
+struct AsResidencyState {
+    set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    dirty: bool,
+}
+
+// SAFETY: Access is serialized through `Mutex<AsResidencyState>`, and Metal
+// residency sets are safe to mutate from any thread when externally synchronized.
+unsafe impl Send for AsResidencyState {}
+unsafe impl Sync for AsResidencyState {}
+
+#[derive(Debug)]
+struct AsBarrierEvent {
+    event: Retained<ProtocolObject<dyn MTLEvent>>,
+    next_value: atomic::AtomicU64,
+}
+
+unsafe impl Send for AsBarrierEvent {}
+unsafe impl Sync for AsBarrierEvent {}
+
+#[derive(Debug)]
 pub struct QueueShared {
     raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     // Tracks command buffers created via `CommandEncoder::begin_encoding` that
@@ -655,6 +678,24 @@ pub struct QueueShared {
     pending_waits: PendingEvents,
     pending_signals: PendingEvents,
     relay: OnceLock<Relay>,
+    /// Persistent queue-attached residency set holding all live
+    /// `MTLAccelerationStructure` allocations so BLAS/TLAS memory stays resident
+    /// across command buffers without per-submission ephemeral residency set churn.
+    as_residency_set: Option<Arc<Mutex<AsResidencyState>>>,
+    /// Queue-wide Metal event used by `place_acceleration_structure_barrier` so
+    /// BLAS/TLAS builds, refits, compactions (on `PendingWrites`), and ray-query
+    /// compute passes share one strict timeline across command buffers.
+    as_barrier_event: OnceLock<AsBarrierEvent>,
+}
+
+impl Drop for QueueShared {
+    fn drop(&mut self) {
+        if let Some(ref set_lock) = self.as_residency_set {
+            let state = set_lock.lock();
+            self.raw.removeResidencySet(&state.set);
+            state.set.endResidency();
+        }
+    }
 }
 
 fn record_async_device_error(slot: &Mutex<Option<crate::DeviceError>>, error: crate::DeviceError) {
@@ -670,6 +711,16 @@ fn command_buffer_device_error(
     let Some(error) = command_buffer.error() else {
         return crate::DeviceError::Unexpected;
     };
+    let label = command_buffer
+        .label()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "<unlabeled>".into());
+    let desc = error.localizedDescription().to_string();
+    let user_info = error.userInfo();
+    log::error!(
+        "metal: MTLCommandBuffer error label={label:?} code={} desc={desc:?} userInfo={user_info:?}",
+        error.code(),
+    );
     let code = MTLCommandBufferError(error.code() as usize);
     if code == MTLCommandBufferError::OutOfMemory {
         crate::DeviceError::OutOfMemory
@@ -749,6 +800,7 @@ pub struct Device {
     features: wgt::Features,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
+    as_residency_set: Option<Arc<Mutex<AsResidencyState>>>,
 }
 
 #[derive(Debug)]
@@ -799,6 +851,13 @@ impl crate::Queue for Queue {
         autoreleasepool(|_| {
             if let Some(error) = signal_fence.device_error() {
                 return Err(error);
+            }
+            if let Some(ref set_lock) = self.shared.as_residency_set {
+                let mut state = set_lock.lock();
+                if state.dirty {
+                    state.set.commit();
+                    state.dirty = false;
+                }
             }
             let submission_error = Arc::clone(&signal_fence.async_device_error);
             // Drain caller-staged waits onto a dedicated command buffer
@@ -1534,10 +1593,6 @@ struct CommandState {
 
     /// Timer query that should be executed when the next pass starts.
     pending_timer_queries: Vec<(QuerySet, u32)>,
-    /// Metal event used by `place_acceleration_structure_barrier` to strictly order
-    /// BLAS builds/refits before subsequent TLAS builds and ray-query dispatches.
-    as_barrier_event: Option<Retained<ProtocolObject<dyn MTLEvent>>>,
-    as_barrier_value: u64,
 }
 
 // Any state in this struct that may be dirty after an abandoned encoding must

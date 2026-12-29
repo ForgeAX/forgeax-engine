@@ -7,11 +7,6 @@ import type {
   SourceCookedMaterialRecord,
 } from '@forgeax/engine-pack/material-cook';
 import {
-  createMaterialArtifactDigest,
-  materialProgramContextKey,
-  materialRasterSourceSelection,
-} from '@forgeax/engine-pack/material-cook';
-import {
   type MaterialArtifactConflictError,
   type MaterialArtifactRegistry,
   type MaterialRuntimeArtifact,
@@ -49,8 +44,15 @@ import {
 import {
   type BuiltinStandardSurfaceCandidate,
   isBuiltinStandardRuntimeSurface,
+  isBuiltinWaterRuntimeSurface,
   isStandardStaticSwitchName,
+  isWaterStaticSwitchName,
 } from '@forgeax/engine-types/internal/material-static-switches';
+import {
+  createMaterialArtifactDigest,
+  materialProgramContextKey,
+  materialRasterSourceSelection,
+} from './cook-helpers.js';
 import type { MaterialLoadError, MaterialReady, SourceMaterialPayload } from './loader';
 
 export type PrepareMaterialSourceProgram = (
@@ -180,11 +182,14 @@ export function adoptReceivedMaterialTemplatePrograms(
   }
 }
 
-function isBuiltinStandardRuntimeStaticSelection(
+function isBuiltinRuntimeStaticSelection(
   asset: BuiltinStandardSurfaceCandidate | undefined,
   names: readonly string[],
 ): boolean {
-  return isBuiltinStandardRuntimeSurface(asset) && names.every(isStandardStaticSwitchName);
+  return (
+    (isBuiltinStandardRuntimeSurface(asset) && names.every(isStandardStaticSwitchName)) ||
+    (isBuiltinWaterRuntimeSurface(asset) && names.every(isWaterStaticSwitchName))
+  );
 }
 
 /** Static author choices require their exact admitted publication, including children. */
@@ -198,7 +203,7 @@ export function assertMaterialStaticSelection(
   const names = Object.keys(switches) as (keyof MaterialStaticSwitches)[];
   if (
     names.length === 0 ||
-    (projection === undefined && isBuiltinStandardRuntimeStaticSelection(asset, names)) ||
+    (projection === undefined && isBuiltinRuntimeStaticSelection(asset, names)) ||
     (projection !== undefined &&
       names.every((name) =>
         projection.staticSelection.includes(`static-switch:${name}=${switches[name]}`),

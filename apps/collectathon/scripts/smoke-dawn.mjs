@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../bevy/scripts/renderer-smoke.mjs";
 // apps/collectathon — dawn-node structural smoke.
 //
 // Grows per milestone (structural-only, no pixel readback, OOS-7; uses
@@ -25,6 +24,7 @@ import { dirname, resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { emitSmokeReceipt } from '../../shared/scripts/smoke-receipt.mjs';
 import { readShaderManifestText } from '../../../scripts/lib/shader-manifest.mjs';
+import { drawReadyFrame } from '../../../scripts/test/ready-render-frame.mjs';
 
 const SMOKE_MIN_FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
 
@@ -119,6 +119,9 @@ const { AnimationPlayer } = await import('@forgeax/engine-animation');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 const { ChildOf, Transform } = await import('@forgeax/engine-scene');
 const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 const { Materials } = await import('@forgeax/engine-render');
 const { createCylinderGeometry, createPlaneGeometry, createSphereGeometry } = await import(
   '@forgeax/engine-geometry'
@@ -135,7 +138,9 @@ const { fbxImporter } = await import('@forgeax/engine-fbx');
 let renderer;
 let assets;
 try {
-  const created = await createKernelCompatRenderer(mockCanvas);
+  const created = await createKernelCompatRenderer(mockCanvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
+  });
   if (!created.ok) throw created.error;
   ({renderer, assets} = created.value);
 } catch (err) {
@@ -435,7 +440,7 @@ const unsubscribe = renderer.subscribe((event) => {
 let framesObserved = 0;
 for (let i = 0; i < SMOKE_MIN_FRAMES; i++) {
   world.update().unwrap();
-  await drawSmokeFrame(renderer, world);
+  await drawReadyFrame(renderer, { source: worldAttachment1.value });
   framesObserved++;
   // Keep this heavy structural scene paced like a real rAF loop. Without a
   // bounded drain, lavapipe retains every shadow/material command until the

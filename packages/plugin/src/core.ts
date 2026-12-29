@@ -7,3 +7,4 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export * from '@deepseek-ai/cordis';
+export * from './descriptor.js';

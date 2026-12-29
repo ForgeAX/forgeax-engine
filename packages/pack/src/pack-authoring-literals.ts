@@ -267,6 +267,34 @@ export function patchPackLiteralValues(
   return ok(patchPackLiterals(source, edits));
 }
 
+function formatPackSyntaxDiagnostic(
+  file: ts.SourceFile,
+  sourcePath: string,
+  diag: ts.Diagnostic,
+): PackAuthoringError {
+  const pos = diag.start !== undefined ? file.getLineAndCharacterOfPosition(diag.start) : undefined;
+  const line = pos === undefined ? undefined : pos.line + 1;
+  const column = pos === undefined ? undefined : pos.character + 1;
+  const locationText =
+    line !== undefined && column !== undefined ? `${sourcePath}:${line}:${column}` : sourcePath;
+  const diagnosticMessage = ts.flattenDiagnosticMessageText(diag.messageText, '\n');
+  return {
+    code: 'pack-source-syntax-error',
+    expected: 'valid TypeScript syntax in Pack source module',
+    hint: `fix the TypeScript syntax error at ${locationText}, then inspect the Pack again`,
+    detail: {
+      filePath: sourcePath,
+      sourcePath,
+      phase: 'declaration-parse',
+      reason: 'syntax-error',
+      ...(line !== undefined ? { line } : {}),
+      ...(column !== undefined ? { column } : {}),
+      diagnostic: `${locationText}: ${diagnosticMessage}`,
+      diagnosticMessage,
+    },
+  };
+}
+
 /** Parsing never imports or executes user code, including module initialization. */
 export function readPackAuthoringDeclaration(
   sourcePath: string,
@@ -276,8 +304,7 @@ export function readPackAuthoringDeclaration(
     const file = parseSourceAst(sourcePath, source, { scriptKind: ts.ScriptKind.TS });
     const syntax = (file as ts.SourceFile & { readonly parseDiagnostics: readonly ts.Diagnostic[] })
       .parseDiagnostics;
-    if (syntax[0])
-      throw new TypeError(ts.flattenDiagnosticMessageText(syntax[0].messageText, '\n'));
+    if (syntax[0]) return err(formatPackSyntaxDiagnostic(file, sourcePath, syntax[0]));
     const exportNode = file.statements.find(ts.isExportAssignment);
     const call = exportNode && expression(exportNode.expression);
     if (

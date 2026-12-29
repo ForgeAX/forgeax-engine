@@ -29,7 +29,7 @@ const TEXTURE_USAGE_COPY_SRC = 0x01;
 const TEXTURE_USAGE_COPY_DST = 0x02;
 const TEXTURE_USAGE_BINDING = 0x04;
 
-export const SNAPSHOT_RESOURCE_BATCH_SIZE = 32;
+export const SNAPSHOT_RESOURCE_BATCH_SIZE = 128;
 export const SNAPSHOT_STAGING_BYTES = 32 * 1024 * 1024;
 
 export interface SnapshotResourceDescriptor {
@@ -38,6 +38,7 @@ export interface SnapshotResourceDescriptor {
   readonly format?: GPUTextureFormat;
   readonly sampleCount?: number;
   readonly mipLevelCount?: number;
+  readonly dimension?: GPUTextureDimension;
   readonly textureBindingViewDimension?: GPUTextureViewDimension;
   readonly usage: number;
 }
@@ -63,6 +64,7 @@ export function snapshotResourceBytes(entry: SnapshotResourceDescriptor) {
     height,
     layerCount,
     entry.mipLevelCount ?? 1,
+    entry.dimension,
   );
   if (layout === undefined) return { payload: 0, staging: 0 };
   if (entry.format === 'depth32float') {
@@ -75,7 +77,7 @@ export function snapshotResourceBytes(entry: SnapshotResourceDescriptor) {
             textureReadbackLayout(slice.width, slice.height, {
               blockWidth: 1,
               blockHeight: 1,
-              bytesPerBlock: 16,
+              bytesPerBlock: 4,
             }).byteLength,
           ),
         0,
@@ -189,7 +191,6 @@ interface RecorderInternal {
   >;
   tinyTextureShadow: Map<HandleId, Uint8Array>;
   /** @internal */
-  _skipRecord: boolean;
   /** @internal */
   _insideRecorder: number;
   frameIdx: number;
@@ -254,8 +255,19 @@ function retainsCaptureBootstrap(s: RecorderInternal): boolean {
   return isRecordingActive(s) || s.state === RecorderState.Snapshotting;
 }
 
+// Suppress only the synchronous calls issued by the recorder. A pending GPU drain or
+// map must not prevent the application from registering resources for the next frame.
+function runInside<T>(s: RecorderInternal, fn: () => T): T {
+  s._insideRecorder += 1;
+  try {
+    return fn();
+  } finally {
+    s._insideRecorder -= 1;
+  }
+}
+
 function shouldRecord(s: RecorderInternal): boolean {
-  return !s._skipRecord && s._insideRecorder === 0 && isRecordingActive(s);
+  return s._insideRecorder === 0 && isRecordingActive(s);
 }
 
 function pushEvent(s: RecorderInternal, event: RhiCallEvent): void {
@@ -265,7 +277,7 @@ function pushEvent(s: RecorderInternal, event: RhiCallEvent): void {
 }
 
 function pushSnapshotEvent(s: RecorderInternal, event: RhiCallEvent): void {
-  if (s._skipRecord || (!isRecordingActive(s) && s.state !== RecorderState.Snapshotting)) {
+  if (!isRecordingActive(s) && s.state !== RecorderState.Snapshotting) {
     return;
   }
   s.bootstrapCreates.retainEvent(event);
@@ -431,6 +443,7 @@ export {
   RecorderState,
   registerHandle,
   retainsCaptureBootstrap,
+  runInside,
   SNAPSHOT_TIMEOUT_MS,
   shouldRecord,
   snapshotProgressDetail,

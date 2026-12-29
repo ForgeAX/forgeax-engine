@@ -10,6 +10,7 @@ import {
   perspective,
   SpotLight,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -151,6 +152,7 @@ it.each([
   },
   async (path, kind) => {
     const built = await createKernelCompatRenderer(null, {
+      renderPlugins: [standard3dBrowserPlugin()],
       width: SIZE,
       height: SIZE,
       outputFormat: 'rgba8unorm',

@@ -447,6 +447,22 @@ describe('boolean operators: preconditions, policy, budget', () => {
     );
   });
 
+  it('rejects a closed boolean result that retains a degenerate face below tolerance^2', () => {
+    const sc = 0.01;
+    const pivot: Tuple3 = [0.5 * sc, 0.5 * sc, 0.5 * sc];
+    const m = model();
+    m.box({ size: [sc, sc, sc] });
+    const t = model();
+    t.box({ size: [sc, sc, sc] });
+    t.transform(sel.all(), rotateMatrix('x', -1, pivot), { pivot });
+    t.transform(sel.all(), rotateMatrix('y', -0.7, pivot), { pivot });
+    const r = m.boolean('union', t, { onPartial: 'error' });
+    expect(r.status).toBe('failed');
+    expect(r.error?.code).toBe('model-partial');
+    const locations = r.error?.detail?.locations as { reason: string }[];
+    expect(locations.some((l) => l.reason === 'degenerate-face')).toBe(true);
+  });
+
   it('work budget and cancellation end the job', () => {
     const m = plate(model({ budget: { work: 50 } }));
     const r = m.boolean('difference', drills(2));

@@ -1,7 +1,6 @@
 import { scheduleWorkNames, type World } from '@forgeax/engine-ecs';
 import type { Platform } from '@forgeax/engine-platform';
 import type { ProfileFrameToken, Profiler, RecorderSession } from '@forgeax/engine-profiler';
-import { createScheduleRunObserver, schedulePhaseCatalog } from '@forgeax/engine-profiler/schedule';
 import type {
   FrameReceipt,
   RenderError,
@@ -133,10 +132,13 @@ function isFrameReceipt(value: unknown): value is FrameReceipt {
 
 export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
   const { world, renderer } = opts;
+  const scheduleCatalog = opts.profiler?.schedulePhaseCatalog;
   const phaseCatalogRegistration = opts.profiler?.registerPhaseCatalog(
     'app',
     APP_PHASE_CATALOG,
-    () => schedulePhaseCatalog(scheduleWorkNames(world), world.scheduleData()),
+    scheduleCatalog === undefined
+      ? undefined
+      : () => scheduleCatalog(scheduleWorkNames(world), world.scheduleData()),
   );
   let releasePhaseCatalog =
     phaseCatalogRegistration?.ok === true ? phaseCatalogRegistration.value : undefined;
@@ -250,6 +252,59 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
     });
   }
 
+  function notifyCompleted(receipt: FrameReceipt): boolean {
+    // A completion that settles after the App has stopped, been disposed,
+    // or moved to a different renderer generation is not an active startup
+    // witness. Concrete Renderers already fence this in FrameReceipt, while
+    // this host-side check keeps alternate execution adapters fail-closed.
+    if (state === 'stopped') return false;
+    if (typeof renderer.state === 'function' && renderer.state() !== 'alive') {
+      waitingForCredit = false;
+      return false;
+    }
+    try {
+      // currentDeviceGeneration avoids materializing a per-entity
+      // diagnostic snapshot on every completed frame.
+      const generation =
+        renderer.currentDeviceGeneration?.() ?? renderer.inspect?.()?.frame?.deviceGeneration;
+      if (Number.isSafeInteger(generation) && generation !== receipt.deviceGeneration) return false;
+    } catch {
+      // Inspection is diagnostic only. The receipt Result remains the
+      // authoritative completion proof when an adapter has no inspection.
+    }
+    try {
+      const profiler = opts.profiler;
+      if (profiler === undefined || !profiler.hasCompletionCpuObservers()) {
+        opts.onCompleted?.(receipt);
+      } else {
+        let identity:
+          | {
+              readonly profileFrame: NonNullable<FrameReceipt['profileFrame']>;
+              readonly frameId: number;
+              readonly deviceGeneration: number;
+            }
+          | undefined;
+        try {
+          const profileFrame = receipt.profileFrame;
+          if (profileFrame !== undefined)
+            identity = {
+              profileFrame,
+              frameId: receipt.frameId,
+              deviceGeneration: receipt.deviceGeneration,
+            };
+        } catch {
+          // A diagnostic identity read must not prevent the existing notification.
+        }
+        if (identity === undefined) opts.onCompleted?.(receipt);
+        else profiler.observeReceiptCompletion(identity, () => opts.onCompleted?.(receipt));
+      }
+    } catch {
+      // Browser completion projection is observational and cannot change
+      // frame ownership or turn a successful receipt into a failure.
+    }
+    return true;
+  }
+
   function trackReceipt(
     receipt: FrameReceipt,
     fireError: (e: AppError | RenderError) => void,
@@ -265,76 +320,18 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
       // Browser projection is observational and cannot change frame state.
     }
 
-    let settled = false;
-    const settle = (): void => {
-      if (settled) return;
-      settled = true;
-      pendingReceipts -= 1;
-      completedFrames += 1;
-      notifyReceiptDrainWaiters();
-    };
-    const notifyCompleted = (): boolean => {
-      // A completion that settles after the App has stopped, been disposed,
-      // or moved to a different renderer generation is not an active startup
-      // witness. Concrete Renderers already fence this in FrameReceipt, while
-      // this host-side check keeps alternate execution adapters fail-closed.
-      if (state === 'stopped') return false;
-      if (typeof renderer.state === 'function' && renderer.state() !== 'alive') {
-        waitingForCredit = false;
-        return false;
-      }
-      try {
-        // currentDeviceGeneration avoids materializing a per-entity
-        // diagnostic snapshot on every completed frame.
-        const generation =
-          renderer.currentDeviceGeneration?.() ?? renderer.inspect?.()?.frame?.deviceGeneration;
-        if (Number.isSafeInteger(generation) && generation !== receipt.deviceGeneration)
-          return false;
-      } catch {
-        // Inspection is diagnostic only. The receipt Result remains the
-        // authoritative completion proof when an adapter has no inspection.
-      }
-      try {
-        const profiler = opts.profiler;
-        if (profiler === undefined || !profiler.hasCompletionCpuObservers()) {
-          opts.onCompleted?.(receipt);
-        } else {
-          let identity:
-            | {
-                readonly profileFrame: NonNullable<FrameReceipt['profileFrame']>;
-                readonly frameId: number;
-                readonly deviceGeneration: number;
-              }
-            | undefined;
-          try {
-            const profileFrame = receipt.profileFrame;
-            if (profileFrame !== undefined)
-              identity = {
-                profileFrame,
-                frameId: receipt.frameId,
-                deviceGeneration: receipt.deviceGeneration,
-              };
-          } catch {
-            // A diagnostic identity read must not prevent the existing notification.
-          }
-          if (identity === undefined) opts.onCompleted?.(receipt);
-          else profiler.observeReceiptCompletion(identity, () => opts.onCompleted?.(receipt));
-        }
-      } catch {
-        // Browser completion projection is observational and cannot change
-        // frame ownership or turn a successful receipt into a failure.
-      }
-      return true;
-    };
     const completion = receipt.completed;
     if (!isThenable(completion)) {
       reportReceiptError(
         fireError,
         makeWorldUpdateError(new Error('renderer returned an invalid completion Promise')),
       );
-      settle();
+      pendingReceipts -= 1;
+      completedFrames += 1;
+      notifyReceiptDrainWaiters();
       return;
     }
+    let settled = false;
     try {
       completion.then(
         (result: unknown) => {
@@ -346,14 +343,19 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
           if (r?.ok === false && 'error' in r) {
             reportReceiptError(fireError, r.error as RenderError);
           } else if (r?.ok === true) {
-            completed = notifyCompleted();
+            completed = notifyCompleted(receipt);
           } else {
             reportReceiptError(
               fireError,
               makeWorldUpdateError(new Error('renderer returned an invalid completion Result')),
             );
           }
-          settle();
+          if (!settled) {
+            settled = true;
+            pendingReceipts -= 1;
+            completedFrames += 1;
+            notifyReceiptDrainWaiters();
+          }
           // Resume only a Host frame already blocked by credit. Keep its sole
           // reserved successor; ordinary completions never manufacture frames.
           if (
@@ -371,12 +373,22 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
         },
         (cause: unknown) => {
           reportReceiptError(fireError, makeWorldUpdateError(cause));
-          settle();
+          if (!settled) {
+            settled = true;
+            pendingReceipts -= 1;
+            completedFrames += 1;
+            notifyReceiptDrainWaiters();
+          }
         },
       );
     } catch (cause: unknown) {
       reportReceiptError(fireError, makeWorldUpdateError(cause));
-      settle();
+      if (!settled) {
+        settled = true;
+        pendingReceipts -= 1;
+        completedFrames += 1;
+        notifyReceiptDrainWaiters();
+      }
     }
   }
 
@@ -396,16 +408,129 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
     sourceLease = undefined;
   }
 
-  function runProfiledPhase<T>(
+  function runPrimaryUpdate(
     session: RecorderSession | undefined,
-    phase: string,
-    action: () => T,
-  ): T {
-    const opened = beginPhase(session, phase);
+    profileFrame: ProfileFrameToken | undefined,
+    deltaSeconds: number,
+    render: boolean,
+    reportError: (error: AppError | RenderError) => void,
+  ): boolean {
+    let primaryUpdated = false;
+    const updateOpened = beginPhase(session, 'world-update-primary');
     try {
-      return action();
+      const releaseObserver =
+        profileFrame === undefined ||
+        session?.detail !== 'nested' ||
+        opts.profiler?.createScheduleRunObserver === undefined
+          ? undefined
+          : world.observeScheduleRuns(opts.profiler.createScheduleRunObserver('app', session));
+      try {
+        opts.beforeUpdate?.(render);
+        const updated = world.update(deltaSeconds);
+        if (updated.ok) primaryUpdated = true;
+        else reportError(makeWorldUpdateError(updated.error));
+      } catch (cause: unknown) {
+        reportError(makeWorldUpdateError(cause));
+      } finally {
+        releaseObserver?.();
+      }
     } finally {
-      if (opened) safeProfilerOp(session, 'endPhase');
+      if (updateOpened) safeProfilerOp(session, 'endPhase');
+    }
+    return primaryUpdated;
+  }
+
+  function admitScene(
+    session: RecorderSession | undefined,
+    reportError: (error: AppError | RenderError) => void,
+  ): SceneAdmission | undefined {
+    const admissionOpened = beginPhase(session, 'scene-admission');
+    try {
+      const next = opts.sceneAdmission?.() ?? 'scene';
+      if (next !== 'scene' && next !== 'ui-only')
+        throw new TypeError('sceneAdmission must return scene or ui-only');
+      return next;
+    } catch (cause: unknown) {
+      reportError(makeWorldUpdateError(cause));
+      return undefined;
+    } finally {
+      if (admissionOpened) safeProfilerOp(session, 'endPhase');
+    }
+  }
+
+  function buildFrameDrawInput(
+    admission: SceneAdmission,
+    primaryUpdated: boolean,
+    sampleTimeSeconds: number,
+    profileFrame: ProfileFrameToken | undefined,
+  ): RenderFrameInput | undefined {
+    if (admission === 'ui-only') {
+      temporalResetPending = true;
+      const uiInput: {
+        source: null;
+        sampleTimeSeconds: number;
+        profileFrame?: NonNullable<RenderFrameInput['profileFrame']>;
+        geometryLane?: NonNullable<RenderFrameInput['geometryLane']>;
+      } = { source: null, sampleTimeSeconds };
+      if (profileFrame !== undefined) uiInput.profileFrame = profileFrame;
+      if (opts.geometryLane !== undefined) uiInput.geometryLane = opts.geometryLane;
+      return uiInput;
+    }
+    const primaryLease = sourceLease;
+    if (!primaryUpdated || primaryLease === undefined) return undefined;
+    const sceneInput: {
+      source: typeof primaryLease;
+      sampleTimeSeconds: number;
+      temporalReset?: boolean;
+      profileFrame?: NonNullable<RenderFrameInput['profileFrame']>;
+      geometryLane?: NonNullable<RenderFrameInput['geometryLane']>;
+    } = { source: primaryLease, sampleTimeSeconds };
+    if (temporalResetPending) sceneInput.temporalReset = true;
+    if (profileFrame !== undefined) sceneInput.profileFrame = profileFrame;
+    if (opts.geometryLane !== undefined) sceneInput.geometryLane = opts.geometryLane;
+    return sceneInput;
+  }
+
+  function drawFrame(
+    session: RecorderSession | undefined,
+    admission: SceneAdmission,
+    primaryUpdated: boolean,
+    sampleTimeSeconds: number,
+    profileFrame: ProfileFrameToken | undefined,
+    reportError: (error: AppError | RenderError) => void,
+  ): void {
+    const drawOpened = beginPhase(session, 'renderer-draw');
+    try {
+      opts.beforeDraw?.();
+      const drawInput = buildFrameDrawInput(
+        admission,
+        primaryUpdated,
+        sampleTimeSeconds,
+        profileFrame,
+      );
+      if (drawInput === undefined) return;
+      const started = opts.onSubmitted === undefined ? undefined : drawClock();
+      const drawResult = renderer.draw(drawInput);
+      if (!drawResult.ok) {
+        reportError(drawResult.error);
+        return;
+      }
+      if (drawResult.value === undefined) return;
+      if (!isFrameReceipt(drawResult.value)) {
+        reportError(makeWorldUpdateError(new Error('renderer returned an invalid FrameReceipt')));
+        return;
+      }
+      const renderDrawCpuMs = acceptedDrawDuration(started);
+      trackReceipt(drawResult.value, reportError, renderDrawCpuMs);
+      // The raw host sample becomes the next temporal baseline only after
+      // Renderer.draw accepted the queue submission. A failed submit must not
+      // advance the fallback clock used by a later manual step or frame request.
+      lastSampleTimeSeconds = sampleTimeSeconds;
+      if (admission === 'scene') temporalResetPending = false;
+    } catch (cause: unknown) {
+      reportError(makeWorldUpdateError(cause));
+    } finally {
+      if (drawOpened) safeProfilerOp(session, 'endPhase');
     }
   }
 
@@ -457,97 +582,38 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
     const session = opts.profiler?.activeSession();
     const profileFrame = beginFrame(session);
     let frameError: AppError | RenderError | undefined;
-    let primaryUpdated = false;
     const reportError = (error: AppError | RenderError): void => {
       frameError ??= error;
       opts.onError?.(error);
     };
-    runProfiledPhase(session, 'frame-total', () => {
+    const frameTotalOpened = beginPhase(session, 'frame-total');
+    try {
       attachPrimary(reportError);
-
-      runProfiledPhase(session, 'world-update-primary', () => {
-        const releaseObserver =
-          profileFrame === undefined || session?.detail !== 'nested'
-            ? undefined
-            : world.observeScheduleRuns(createScheduleRunObserver('app', session));
-        try {
-          opts.beforeUpdate?.(render);
-          const updated = world.update(deltaSeconds);
-          if (updated.ok) primaryUpdated = true;
-          else reportError(makeWorldUpdateError(updated.error));
-        } catch (cause: unknown) {
-          reportError(makeWorldUpdateError(cause));
-        } finally {
-          releaseObserver?.();
+      const primaryUpdated = runPrimaryUpdate(
+        session,
+        profileFrame,
+        deltaSeconds,
+        render,
+        reportError,
+      );
+      const admission = admitScene(session, reportError);
+      if (admission !== undefined) {
+        if (!render) {
+          skipDraw(sampleTimeSeconds, reportError);
+        } else {
+          drawFrame(
+            session,
+            admission,
+            primaryUpdated,
+            sampleTimeSeconds,
+            profileFrame,
+            reportError,
+          );
         }
-      });
-
-      let admission: SceneAdmission | undefined;
-      runProfiledPhase(session, 'scene-admission', () => {
-        try {
-          const next = opts.sceneAdmission?.() ?? 'scene';
-          if (next !== 'scene' && next !== 'ui-only')
-            throw new TypeError('sceneAdmission must return scene or ui-only');
-          admission = next;
-        } catch (cause: unknown) {
-          reportError(makeWorldUpdateError(cause));
-        }
-      });
-      if (admission === undefined) return;
-
-      if (!render) {
-        skipDraw(sampleTimeSeconds, reportError);
-        return;
       }
-      runProfiledPhase(session, 'renderer-draw', () => {
-        try {
-          opts.beforeDraw?.();
-          let drawInput: RenderFrameInput;
-          if (admission === 'ui-only') {
-            temporalResetPending = true;
-            drawInput = {
-              source: null,
-              sampleTimeSeconds,
-              ...(profileFrame === undefined ? {} : { profileFrame }),
-              ...(opts.geometryLane === undefined ? {} : { geometryLane: opts.geometryLane }),
-            };
-          } else {
-            const primaryLease = sourceLease;
-            if (!primaryUpdated || primaryLease === undefined) return;
-            drawInput = {
-              source: primaryLease,
-              sampleTimeSeconds,
-              ...(temporalResetPending ? { temporalReset: true } : {}),
-              ...(profileFrame === undefined ? {} : { profileFrame }),
-              ...(opts.geometryLane === undefined ? {} : { geometryLane: opts.geometryLane }),
-            };
-          }
-          const started = opts.onSubmitted === undefined ? undefined : drawClock();
-          const drawResult = renderer.draw(drawInput);
-          if (drawResult.ok) {
-            if (drawResult.value === undefined) return;
-            if (isFrameReceipt(drawResult.value)) {
-              const renderDrawCpuMs = acceptedDrawDuration(started);
-              trackReceipt(drawResult.value, reportError, renderDrawCpuMs);
-              // The raw host sample becomes the next temporal baseline only
-              // after Renderer.draw accepted the queue submission. A failed
-              // submit must not advance the fallback clock used by a later
-              // manual step or by the worker-facing frame request.
-              lastSampleTimeSeconds = sampleTimeSeconds;
-              if (admission === 'scene') temporalResetPending = false;
-            } else {
-              reportError(
-                makeWorldUpdateError(new Error('renderer returned an invalid FrameReceipt')),
-              );
-            }
-          } else {
-            reportError(drawResult.error);
-          }
-        } catch (cause: unknown) {
-          reportError(makeWorldUpdateError(cause));
-        }
-      });
-    });
+    } finally {
+      if (frameTotalOpened) safeProfilerOp(session, 'endPhase');
+    }
     safeProfilerOp(session, 'endFrame');
     try {
       if (render) opts.debugRhi?.onFrameEnd();

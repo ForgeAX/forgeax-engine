@@ -17,6 +17,7 @@ import {
   VOLUME_INTEGRATE_3D_WGSL,
 } from '../../embedded-wgsl.js';
 import { extractProjectionNearFar } from '../depth-pyramid.js';
+import { LIGHT_SHAFT_OCCLUSION_EXTRA_KEY } from '../feature-keys.js';
 import type {
   BindingSetBuilder,
   CompiledKernelGraphInfo,
@@ -38,18 +39,20 @@ import {
   kernelErr,
   ok,
   type Result,
+  TEXTURE_FORMAT_DEPTH32_FLOAT,
   TEXTURE_FORMAT_R8_UNORM,
   TEXTURE_FORMAT_RGBA16_FLOAT,
 } from '../kernel-primitives.js';
 import { kernelMat4Invert } from '../math.js';
 import { TemporalHistoryPool, type TemporalHistorySlot } from '../temporal-history.js';
 import type { KernelStandardCloudShadowSource, KernelStandardPipelineFrame } from '../types.js';
-import { LIGHT_SHAFT_OCCLUSION_EXTRA_KEY } from './light-shafts-feature.js';
 
 const DEPTH_CUBE_ARRAY_VIEW_SUBRESOURCE = { dimension: 'cube-array' as const };
 
 /** Matches `MAX_VOLUMETRIC_FOG_OWNERS` (`16 - 5 = 11` sampled texture slots). */
-export const MAX_FROXEL_VOLUMETRIC_OWNERS = 11;
+import { MAX_FROXEL_VOLUMETRIC_OWNERS } from '../feature-keys.js';
+
+export { MAX_FROXEL_VOLUMETRIC_OWNERS } from '../feature-keys.js';
 export const VOLUME_FROXEL_PACKING_Z = 4;
 
 /**
@@ -1099,6 +1102,7 @@ function buildScatterTemporal3dBindGroupLayout(pointShadow: boolean, virtualShad
     { binding: 17, buffer: { type: 'read-only-storage' as const } },
     { binding: 18, texture: { sampleType: 'float' as const, viewDimension: '3d' as const } },
     { binding: 24, texture: { sampleType: 'float' as const, viewDimension: '3d' as const } },
+    { binding: 25, texture: { sampleType: 'depth' as const, viewDimension: '2d' as const } },
     ...(pointShadow
       ? [
           {
@@ -1136,6 +1140,7 @@ interface FroxelComputeResources {
   readonly lightDataBufferId: BufferId;
   readonly lfInfoBufferId: BufferId;
   readonly dummyLumenGiTexId: TextureId;
+  readonly dummyDepthTexId: TextureId;
   readonly injectShaderId: ShaderProgramId;
   readonly temporalShaderId: ShaderProgramId;
   readonly integrateShaderId: ShaderProgramId;
@@ -1196,7 +1201,24 @@ function createFroxelComputeResources(
   }
   const dummyLumenGiTexId = dummyLumenGiTexRes.value;
 
+  // 1x1 zero-initialized depth32float dummy (Reverse-Z 0.0 = unoccluded far plane) for MSAA/depth-less fallback.
+  const dummyDepthTexRes = assets.createTexture({
+    width: 1,
+    height: 1,
+    format: TEXTURE_FORMAT_DEPTH32_FLOAT,
+    usage: GPU_TEX_TEXTURE_BINDING | 0x10,
+    label: `${featureName}.dummy-scene-depth`,
+  });
+  if (!dummyDepthTexRes.ok) {
+    assets.destroyTexture(dummyLumenGiTexId);
+    assets.destroyBuffer(lfInfoBufferId);
+    assets.destroyBuffer(lightDataBufferId);
+    return dummyDepthTexRes;
+  }
+  const dummyDepthTexId = dummyDepthTexRes.value;
+
   const cleanupBuffers = (): void => {
+    assets.destroyTexture(dummyDepthTexId);
     assets.destroyTexture(dummyLumenGiTexId);
     assets.destroyBuffer(lfInfoBufferId);
     assets.destroyBuffer(lightDataBufferId);
@@ -1242,6 +1264,7 @@ function createFroxelComputeResources(
     lightDataBufferId,
     lfInfoBufferId,
     dummyLumenGiTexId,
+    dummyDepthTexId,
     injectShaderId: injRes.value,
     temporalShaderId: tmpRes.value,
     integrateShaderId: integRes.value,
@@ -1342,6 +1365,7 @@ export function createFroxelVolumetricFogFeature(
   let lfInfoCapacityBytes = 32 * LIGHT_FUNCTION_INFO_STRIDE_BYTES;
   let lfInfoBufferId: BufferId | undefined;
   let dummyLumenGiTexId: TextureId | undefined;
+  let dummyDepthTexId: TextureId | undefined;
   let lastUploadedLfRevision = -1;
 
   // Register authoritative WGSL shaders from `@forgeax/engine-shader` (`volume/volume-*.wgsl`).
@@ -1432,6 +1456,7 @@ export function createFroxelVolumetricFogFeature(
     lightDataBufferId = computeRes.value.lightDataBufferId;
     lfInfoBufferId = computeRes.value.lfInfoBufferId;
     dummyLumenGiTexId = computeRes.value.dummyLumenGiTexId;
+    dummyDepthTexId = computeRes.value.dummyDepthTexId;
     injectShaderId = computeRes.value.injectShaderId;
     temporalShaderId = computeRes.value.temporalShaderId;
     integrateShaderId = computeRes.value.integrateShaderId;
@@ -1521,6 +1546,10 @@ export function createFroxelVolumetricFogFeature(
       assets.destroyShaderProgram(s);
     }
     ownedShaders.length = 0;
+    if (dummyDepthTexId !== undefined) {
+      assets.destroyTexture(dummyDepthTexId);
+      dummyDepthTexId = undefined;
+    }
     if (dummyLumenGiTexId !== undefined) {
       assets.destroyTexture(dummyLumenGiTexId);
       dummyLumenGiTexId = undefined;
@@ -1752,12 +1781,14 @@ export function createFroxelVolumetricFogFeature(
   }
 
   function packFroxelCloudShadow(frame: KernelStandardPipelineFrame): void {
-    const cloudShadow = cloudShadowSource?.(frame.camera.position);
+    const { position, preViewTranslation: t } = frame.camera;
+    const cloudShadow = cloudShadowSource?.(
+      t ? [position[0] - t[0], position[1] - t[1], position[2] - t[2]] : position,
+    );
     activeCloudShadowTexId = cloudShadow?.texture;
     if (cloudShadow === undefined || cloudShadow.extentMeters <= 0 || cloudShadow.strength <= 0) {
       return;
     }
-    const t = frame.camera.preViewTranslation;
     viewUboF32[240] = cloudShadow.origin[0] + (t?.[0] ?? 0);
     viewUboF32[241] = cloudShadow.origin[1] + (t?.[1] ?? 0);
     viewUboF32[242] = cloudShadow.origin[2] + (t?.[2] ?? 0);
@@ -1814,8 +1845,11 @@ export function createFroxelVolumetricFogFeature(
     readonly hasPointShadow: boolean;
   } {
     viewUboF32.fill(0);
-    viewUboF32.set(frame.camera.viewProj, 0);
-    kernelMat4Invert(frame.camera.viewProj, invVpScratch);
+    // UE 5.9 BUG-06 parity: Froxel world reconstruction & 3D temporal reprojection MUST use
+    // unjittered ViewProj so TAA/TSR subpixel jitter never smears or jitters the 3D froxel grid.
+    const unjitVp = frame.camera.unjitteredViewProj ?? frame.camera.viewProj;
+    viewUboF32.set(unjitVp, 0);
+    kernelMat4Invert(unjitVp, invVpScratch);
     const primaryDir = activeMedia[0]?.lightDirection ?? frame.fallbackLightDir;
     viewUboF32[16] = primaryDir[0];
     viewUboF32[17] = primaryDir[1];
@@ -1842,8 +1876,8 @@ export function createFroxelVolumetricFogFeature(
     const pointCount = packFroxelPointShadowParams(frame, hasPointShadowTarget);
 
     const prevPos = hasPrevCamera ? prevCamPos : frame.camera.position;
-    viewUboF32.set(frame.camera.viewProj, 196);
-    viewUboF32.set(hasPrevCamera ? prevViewProj : frame.camera.viewProj, 212);
+    viewUboF32.set(unjitVp, 196);
+    viewUboF32.set(hasPrevCamera ? prevViewProj : unjitVp, 212);
     viewUboF32[228] = projRange.near;
     viewUboF32[229] = projRange.far;
     viewUboF32[230] = projRange.isOrtho;
@@ -2181,7 +2215,7 @@ export function createFroxelVolumetricFogFeature(
     previousTranslation[0] = frame.camera.preViewTranslation?.[0] ?? 0;
     previousTranslation[1] = frame.camera.preViewTranslation?.[1] ?? 0;
     previousTranslation[2] = frame.camera.preViewTranslation?.[2] ?? 0;
-    prevViewProj.set(frame.camera.viewProj);
+    prevViewProj.set(frame.camera.unjitteredViewProj ?? frame.camera.viewProj);
     prevCamPos[0] = frame.camera.position[0];
     prevCamPos[1] = frame.camera.position[1];
     prevCamPos[2] = frame.camera.position[2];
@@ -2280,6 +2314,35 @@ export function createFroxelVolumetricFogFeature(
     return slot;
   }
 
+  function resolveTemporalSceneDepthView(
+    builder: Parameters<KernelRenderFeature<KernelStandardPipelineFrame>['install']>[0],
+    targets: KernelPipelineTargets,
+  ): import('../kernel-interfaces.js').KernelGraphTextureViewHandle | undefined {
+    const singleSampleDepth =
+      targets.resolvedDepth ?? (targets.msaaColor === undefined ? targets.sceneDepth : undefined);
+    return singleSampleDepth !== undefined
+      ? builder.view(singleSampleDepth, { aspect: 'depth-only' })
+      : undefined;
+  }
+
+  function collectTemporalReadHandles(
+    baseReads: readonly KernelGraphTextureHandle[],
+    optionalReads: readonly (
+      | KernelGraphTextureHandle
+      | import('../kernel-interfaces.js').KernelGraphTextureViewHandle
+      | undefined
+    )[],
+  ): (KernelGraphTextureHandle | import('../kernel-interfaces.js').KernelGraphTextureViewHandle)[] {
+    const out: (
+      | KernelGraphTextureHandle
+      | import('../kernel-interfaces.js').KernelGraphTextureViewHandle
+    )[] = [...baseReads];
+    for (const handle of optionalReads) {
+      if (handle !== undefined) out.push(handle);
+    }
+    return out;
+  }
+
   function install3dComputePasses(
     builder: Parameters<KernelRenderFeature<KernelStandardPipelineFrame>['install']>[0],
     targets: KernelPipelineTargets,
@@ -2300,12 +2363,14 @@ export function createFroxelVolumetricFogFeature(
           readonly giIntensity?: number | undefined;
           readonly gi0Handle?: KernelGraphTextureHandle | undefined;
           readonly gi1Handle?: KernelGraphTextureHandle | undefined;
+          readonly zScale?: number | (() => number) | undefined;
           hasVolumetricFogConsumer?: (() => boolean) | undefined;
         }
       | undefined;
     if (lumenVolMeta !== undefined) {
       lumenVolMeta.hasVolumetricFogConsumer = () => activeMedia.length > 0;
     }
+    const sceneDepthView = resolveTemporalSceneDepthView(builder, targets);
 
     const graphTargetsRes = allocateFroxel3dGraphTargets(builder, ensureHistorySlot3d);
     if (!graphTargetsRes.ok) return graphTargetsRes;
@@ -2389,19 +2454,21 @@ export function createFroxelVolumetricFogFeature(
     if (!virtual.ok) return virtual;
     let temporalProgram = temporalShaderId;
     let temporalBg = 0;
-    const temporalReads: KernelGraphTextureHandle[] = [
-      vbufferAHandle,
-      vbufferBHandle,
-      historyReadHandle,
-    ];
-    if (shadowTarget !== undefined) temporalReads.push(shadowTarget);
-    if (spotShadowTarget !== undefined) temporalReads.push(spotShadowTarget);
-    if (pointShadowTarget !== undefined) temporalReads.push(pointShadowTarget);
-    if (atmoTransLut !== undefined) temporalReads.push(atmoTransLut);
-    if (lfAtlasTex !== undefined) temporalReads.push(lfAtlasTex);
-    if (lumenVolMeta?.gi0Handle !== undefined && lumenVolMeta.gi1Handle !== undefined) {
-      temporalReads.push(lumenVolMeta.gi0Handle, lumenVolMeta.gi1Handle);
-    }
+    const hasLumenGiHandles =
+      lumenVolMeta?.gi0Handle !== undefined && lumenVolMeta.gi1Handle !== undefined;
+    const temporalReads = collectTemporalReadHandles(
+      [vbufferAHandle, vbufferBHandle, historyReadHandle],
+      [
+        shadowTarget,
+        spotShadowTarget,
+        pointShadowTarget,
+        atmoTransLut,
+        lfAtlasTex,
+        hasLumenGiHandles ? lumenVolMeta.gi0Handle : undefined,
+        hasLumenGiHandles ? lumenVolMeta.gi1Handle : undefined,
+        sceneDepthView,
+      ],
+    );
     const temporalBufReads = [...(virtual.value ?? [])];
     const bindTemporalPointAndVsm = (
       frame: KernelStandardPipelineFrame,
@@ -2477,6 +2544,10 @@ export function createFroxelVolumetricFogFeature(
       ...(temporalBufReads.length > 0 ? { bufferReads: temporalBufReads } : {}),
       textureWrites: [historyWriteHandle],
       prepare: (frame, r) => {
+        const rawZScale =
+          typeof lumenVolMeta?.zScale === 'function' ? lumenVolMeta.zScale() : lumenVolMeta?.zScale;
+        shadowParamsF32[11] =
+          rawZScale !== undefined && Number.isFinite(rawZScale) && rawZScale > 0 ? rawZScale : 0;
         const viewSlice = r.writeUniform(viewUboBytes);
         const setSlice = r.writeUniform(volumeSetBytes);
         const clusterSlice = r.writeUniform(clusterUboBytes);
@@ -2503,6 +2574,11 @@ export function createFroxelVolumetricFogFeature(
         } else if (dummyLumenGiTexId !== undefined) {
           b.bindTexture(18, dummyLumenGiTexId);
           b.bindTexture(24, dummyLumenGiTexId);
+        }
+        if (sceneDepthView !== undefined) {
+          r.bindTexture(b, 25, sceneDepthView);
+        } else if (dummyDepthTexId !== undefined) {
+          b.bindTexture(25, dummyDepthTexId);
         }
         temporalProgram = getScatterTemporalShader(usePointShadow, useVirtual) ?? temporalShaderId;
         temporalBg = b.finish();
@@ -2557,6 +2633,7 @@ export function createFroxelVolumetricFogFeature(
     if (!integratePass.ok) return integratePass;
 
     targets.setExtra?.('volumetric-fog-integrated-3d', integrated3dHandle);
+    targets.setExtraMeta?.('volumetric-fog-range', () => activeUnionMaxDist);
     targets.setExtraMeta?.(HEIGHT_FOG_VOLUME_DEPTH, (entity: number) => {
       for (let i = 0; i < Math.min(activeMedia.length, MAX_FROXEL_VOLUMETRIC_OWNERS); i++) {
         const m = activeMedia[i];

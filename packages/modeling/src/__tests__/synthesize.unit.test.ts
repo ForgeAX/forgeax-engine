@@ -1,4 +1,4 @@
-import { type Selector, sel } from '@forgeax/engine-modeling';
+import { type Selector, sel } from '@forgeax/engine-modeling/edit';
 import {
   type EditMesh,
   jaccard,

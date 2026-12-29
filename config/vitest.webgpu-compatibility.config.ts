@@ -18,9 +18,10 @@ export default defineConfig({
     alias: [
       { find: /^@forgeax\/engine-platform$/, replacement: source('platform/src/index.ts') },
       {
-        find: /^@forgeax\/engine-types\/internal\/(rhi)$/,
+        find: /^@forgeax\/engine-types\/internal\/(rhi|domain-hooks)$/,
         replacement: source('types/src/internal/$1.ts'),
       },
+      { find: /^@forgeax\/engine-plugin\/core$/, replacement: source('plugin/src/core.ts') },
       { find: /^#tape-gzip$/, replacement: source('rhi-debug/src/protocol/gzip.ts') },
       { find: /^@forgeax\/engine-math$/, replacement: source('math/src/index.ts') },
       ...createRhiDebugSourceAliases(),

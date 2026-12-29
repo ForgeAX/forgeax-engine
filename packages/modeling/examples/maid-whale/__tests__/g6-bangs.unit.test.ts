@@ -1,4 +1,4 @@
-import { sel } from '@forgeax/engine-modeling';
+import { sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { facetRegions } from '../facet-metrics.ts';
 import { buildFaceted, facetedContacts } from '../faceting.ts';

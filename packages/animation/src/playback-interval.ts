@@ -19,32 +19,57 @@ export function playbackInterval(
   delta: number,
   looping: boolean,
 ): PlaybackInterval {
+  const from = sampleTime(time, clip.duration, looping);
+  const to = playbackEnd(slot, time, delta, from, clip.duration, looping);
+  return { clip, clipHandle, slot, from, to, looping, advance: delta };
+}
+
+/** Advance an unobserved slot with exactly the same validation and boundary rules. */
+export function advanceSampleTime(
+  slot: number,
+  time: number,
+  delta: number,
+  duration: number,
+  looping: boolean,
+): number {
+  const from = sampleTime(time, duration, looping);
+  const end = playbackEnd(slot, time, delta, from, duration, looping);
+  return looping ? sampleTime(end, duration, true) : end;
+}
+
+function playbackEnd(
+  slot: number,
+  time: number,
+  delta: number,
+  from: number,
+  duration: number,
+  looping: boolean,
+): number {
   if (
     !Number.isFinite(time) ||
     !Number.isFinite(delta) ||
     !Number.isFinite(time + delta) ||
-    !Number.isFinite(clip.duration) ||
-    clip.duration < 0
+    !Number.isFinite(duration) ||
+    duration < 0
   ) {
     throw new AnimationPlaybackError('animation-playback-invalid', {
       reason: 'finite clocks and non-negative duration required',
       slot,
     });
   }
-  const from = sampleTime(time, clip.duration, looping);
   const to =
-    clip.duration === 0
+    duration === 0
       ? from
       : looping
-        ? snapDurationBoundary(from + delta, clip.duration)
-        : sampleTime(from + delta, clip.duration, false);
-  if (!Number.isSafeInteger(Math.floor(to / (clip.duration || 1)))) {
+        ? snapDurationBoundary(from + delta, duration)
+        : sampleTime(from + delta, duration, false);
+  if (!Number.isSafeInteger(Math.floor(to / (duration || 1)))) {
     throw new AnimationPlaybackError('animation-playback-invalid', {
       reason: 'cycle count exceeds integer precision',
       slot,
     });
   }
-  return { clip, clipHandle, slot, from, to, looping, advance: delta };
+  return to;
 }
 
 export function sampleTime(time: number, duration: number, looping: boolean): number {
@@ -58,6 +83,7 @@ export function sampleTime(time: number, duration: number, looping: boolean): nu
 // Canonicalize a duration boundary within one clock ulp, including accumulated
 // decimal steps such as ten 0.1-second updates. Mid-clip keys are never snapped.
 function snapDurationBoundary(time: number, duration: number): number {
+  if (time === 0 || time === duration) return time;
   const boundary = Math.round(time / duration) * duration;
   return Math.abs(time - boundary) <= Number.EPSILON * Math.abs(time) ? boundary : time;
 }

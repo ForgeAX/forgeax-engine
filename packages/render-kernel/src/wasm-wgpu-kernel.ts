@@ -93,6 +93,7 @@ export interface RawWasmWgpuKernel {
   peak_mesh_retiring_bytes?(): number;
   supports_cube_array_depth?(): boolean;
   supports_float16_filterable?(): boolean;
+  float16_storage_load_mask?(): number;
   supports_r16float_renderable?(): boolean;
   supports_rg16float_renderable?(): boolean;
   supports_rgba16float_renderable?(): boolean;
@@ -440,6 +441,12 @@ function shaderProgramExtraJson(desc: KernelShaderProgramDesc): string | null {
   return Object.values(extra).some((value) => value !== undefined) ? JSON.stringify(extra) : null;
 }
 
+interface WorkDoneWaiter {
+  /** A polled wgpu serial or the state of a browser queue notification. */
+  fence: number | 'pending' | 'done';
+  readonly resolve: () => void;
+}
+
 export class WasmWgpuRenderKernel
   extends WasmFrameStaging<RawWasmWgpuKernel>
   implements RenderKernelExecutionTarget
@@ -581,8 +588,8 @@ export class WasmWgpuRenderKernel
   private observerFrameSubmitted = false;
   private journal: JournaledWasmWgpuKernel | undefined;
   /** Callers waiting for submitted work, in request order. */
-  private readonly workDoneWaiters: { readonly serial: number; readonly resolve: () => void }[] =
-    [];
+  private readonly workDoneWaiters: WorkDoneWaiter[] = [];
+  private workDoneClosed = false;
   private workDonePoll: ReturnType<typeof setTimeout> | undefined;
   private workDoneEmptyPolls = 0;
   private readonly pendingSurfacePipelines: number[] = [];
@@ -613,6 +620,8 @@ export class WasmWgpuRenderKernel
       readonly journalBudgetBytes?: number | undefined;
       /** `false` keeps a WebGL2 kernel from running a WebGPU twin for the observer. */
       readonly captureTwin?: boolean | undefined;
+      /** Optional WebGPU-capable module used to construct a headless capture twin for a WebGL2 kernel. */
+      readonly captureTwinModule?: WasmWgpuKernelModule | undefined;
       /** How the page composites the canvas; `'opaque'` when omitted. */
       readonly surfaceAlphaMode?: 'opaque' | 'premultiplied' | undefined;
       /** Omits `indirect-first-instance` from requested WebGPU device features (for capability-gate testing). */
@@ -666,6 +675,7 @@ export class WasmWgpuRenderKernel
       backend === 'webgl2' && observer !== undefined && options?.captureTwin !== false
         ? await WasmWgpuRenderKernel.createCaptureTwin(
             mod,
+            options?.captureTwinModule,
             primary,
             canvas,
             observer,
@@ -722,13 +732,15 @@ export class WasmWgpuRenderKernel
   /** A headless WebGPU kernel that follows `primary` so the observer has a device to record. */
   private static async createCaptureTwin(
     mod: WasmWgpuKernelModule,
+    captureTwinModule: WasmWgpuKernelModule | undefined,
     primary: RawWasmWgpuKernel,
     canvas: WasmWgpuKernelCanvas | null,
     observer: KernelGpuDeviceObserver,
     retired: (reason: string) => void,
     onCacheCreated?: (clear: () => void) => void,
   ): Promise<MirroredWasmWgpuKernel | undefined> {
-    const second = await mod
+    const twinMod = captureTwinModule ?? mod;
+    const second = await twinMod
       .createWasmWgpuKernelForCanvas?.(
         null,
         'webgpu',
@@ -747,6 +759,7 @@ export class WasmWgpuRenderKernel
       () => mod.kernelWasmMemory().buffer,
       { width: canvas?.width ?? 1, height: canvas?.height ?? 1 },
       retired,
+      () => twinMod.kernelWasmMemory().buffer,
     );
   }
 
@@ -906,10 +919,26 @@ export class WasmWgpuRenderKernel
     return this.ownedDevice !== undefined;
   }
 
-  get supportsShaderF16(): boolean {
+  private deviceHas(feature: GPUFeatureName): boolean {
     if (this.disposed || this.rawPoisoned) return false;
-    const device = this.raw.native_device?.() as GPUDevice | undefined;
-    return device?.features?.has('shader-f16') === true;
+    const device = this.ownedDevice ?? (this.raw.native_device?.() as GPUDevice | undefined);
+    return device?.features?.has(feature) === true;
+  }
+
+  get supportsShaderF16(): boolean {
+    return this.deviceHas('shader-f16');
+  }
+  get textureCompressionBc(): boolean {
+    return this.deviceHas('texture-compression-bc');
+  }
+  get textureCompressionEtc2(): boolean {
+    return this.deviceHas('texture-compression-etc2');
+  }
+  get textureCompressionAstc(): boolean {
+    return this.deviceHas('texture-compression-astc');
+  }
+  get float32Filterable(): boolean {
+    return this.deviceHas('float32-filterable');
   }
 
   supportsScene4Bgl(): boolean {
@@ -933,6 +962,23 @@ export class WasmWgpuRenderKernel
   supportsRg11b10ufloatRenderable(): boolean {
     if (this.disposed || this.rawPoisoned) return false;
     return this.raw.supports_rg11b10ufloat_renderable?.() === true;
+  }
+
+  private storageLoadMask(): number {
+    if (this.disposed || this.rawPoisoned) return 0;
+    return this.raw.float16_storage_load_mask?.() ?? 0;
+  }
+
+  supportsR16FloatStorageLoad(): boolean {
+    return (this.storageLoadMask() & 1) !== 0;
+  }
+
+  supportsRg16FloatStorageLoad(): boolean {
+    return (this.storageLoadMask() & 2) !== 0;
+  }
+
+  supportsRgba16FloatStorageLoad(): boolean {
+    return (this.storageLoadMask() & 4) !== 0;
   }
 
   supportsDepth32FloatStencil8(): boolean {
@@ -2439,33 +2485,30 @@ export class WasmWgpuRenderKernel
    * resolves when the kernel is disposed or its device is lost, since nothing more completes.
    */
   onSubmittedWorkDone(): Promise<void> {
-    if (this.disposed || this.rawPoisoned) return Promise.resolve();
-    const serial = this.raw.begin_submitted_work_done();
+    if (this.workDoneClosed || this.disposed || this.rawPoisoned) return Promise.resolve();
+    if (this.workDoneQueue === undefined) {
+      const device = this.raw.native_device?.() as GPUDevice | undefined;
+      const q = device?.queue;
+      this.workDoneQueue = typeof q?.onSubmittedWorkDone === 'function' ? q : null;
+    }
+    const queue = this.workDoneQueue;
     const primaryDone = new Promise<void>((resolve) => {
-      this.workDoneWaiters.push({ serial, resolve });
-      if (this.workDoneQueue === undefined) {
-        const device = this.raw.native_device?.() as GPUDevice | undefined;
-        this.workDoneQueue = device?.queue ?? null;
-      }
-      if (this.workDoneQueue === null) {
+      if (queue === null) {
+        this.workDoneWaiters.push({ fence: this.raw.begin_submitted_work_done(), resolve });
         if (this.workDonePoll === undefined) this.workDoneEmptyPolls = 0;
         this.scheduleWorkDonePoll();
         return;
       }
-      // The device set the serial from its own, earlier request for this same event, so the
-      // waiters settle in the task the browser reports completion in. A timer here would add
-      // its delay to every completed-frame interval.
+      // Web wgpu implements its serial with this same queue promise. Register once and
+      // settle in the notification task, even when a later frame is still in flight.
+      const completion = queue.onSubmittedWorkDone();
+      const waiter: WorkDoneWaiter = { fence: 'pending', resolve };
+      this.workDoneWaiters.push(waiter);
       const wake = () => {
-        if (this.disposed || this.rawPoisoned) return;
-        if (this.settleWorkDoneWaiters() > 0) {
-          queueMicrotask(() => {
-            if (!this.disposed && !this.rawPoisoned && this.settleWorkDoneWaiters() > 0) {
-              this.scheduleWorkDonePoll(0);
-            }
-          });
-        }
+        waiter.fence = 'done';
+        if (this.workDoneWaiters[0] === waiter) this.settleWorkDoneWaiters();
       };
-      this.workDoneQueue.onSubmittedWorkDone().then(wake, wake);
+      void completion.then(wake, wake);
     });
     const twinPaced = this.captureTwin?.paceSubmittedWork();
     if (twinPaced === undefined) return primaryDone;
@@ -2474,13 +2517,14 @@ export class WasmWgpuRenderKernel
 
   /** Resolves every waiter the device has finished; returns how many still wait. */
   private settleWorkDoneWaiters(): number {
-    if (this.disposed || this.rawPoisoned) return 0;
+    if (this.workDoneClosed || this.disposed || this.rawPoisoned) return 0;
     this.drainStaleTimingTickets();
     this.drainStaleReadBufferTickets();
-    const completed = this.raw.completed_work_serial();
+    const completed = this.workDoneQueue === null ? this.raw.completed_work_serial() : 0;
     let settled = 0;
     for (const waiter of this.workDoneWaiters) {
-      if (waiter.serial > completed) break;
+      if (typeof waiter.fence === 'number' ? waiter.fence > completed : waiter.fence === 'pending')
+        break;
       waiter.resolve();
       settled += 1;
     }
@@ -2495,20 +2539,12 @@ export class WasmWgpuRenderKernel
    * One adaptive-backoff timer serves every waiter of a device that completes work only when polled
    * (such as WebGL2 fence syncs), coalescing empty busy-queue polls while staying prompt when idle.
    */
-  private scheduleWorkDonePoll(overrideDelayMs?: number): void {
+  private scheduleWorkDonePoll(): void {
     if (this.workDonePoll !== undefined) return;
-    const delayMs =
-      overrideDelayMs ??
-      (this.workDoneQueue !== null
-        ? 0
-        : this.workDoneEmptyPolls === 0
-          ? 1
-          : this.workDoneEmptyPolls === 1
-            ? 4
-            : 8);
+    const delayMs = this.workDoneEmptyPolls === 0 ? 1 : this.workDoneEmptyPolls === 1 ? 4 : 8;
     this.workDonePoll = setTimeout(() => {
       this.workDonePoll = undefined;
-      if (this.disposed || this.rawPoisoned) return;
+      if (this.workDoneClosed || this.disposed || this.rawPoisoned) return;
       this.workDoneEmptyPolls += 1;
       if (this.settleWorkDoneWaiters() > 0) {
         this.scheduleWorkDonePoll();
@@ -2517,6 +2553,8 @@ export class WasmWgpuRenderKernel
   }
 
   private releaseWorkDoneWaiters(): void {
+    this.workDoneClosed = true;
+    this.workDoneQueue = undefined;
     if (this.workDonePoll !== undefined) {
       clearTimeout(this.workDonePoll);
       this.workDonePoll = undefined;

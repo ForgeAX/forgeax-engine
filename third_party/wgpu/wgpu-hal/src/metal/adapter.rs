@@ -3,9 +3,9 @@ use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{available, sel};
 use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
 use objc2_metal::{
-    MTLArgumentBuffersTier, MTLCounterSamplingPoint, MTLDevice, MTLFeatureSet, MTLGPUFamily,
-    MTLIndirectAccelerationStructureInstanceDescriptor, MTLLanguageVersion, MTLPixelFormat,
-    MTLReadWriteTextureTier,
+    MTLArgumentBuffersTier, MTLCommandQueue, MTLCounterSamplingPoint, MTLDevice, MTLFeatureSet,
+    MTLGPUFamily, MTLIndirectAccelerationStructureInstanceDescriptor, MTLLanguageVersion,
+    MTLPixelFormat, MTLReadWriteTextureTier, MTLResidencySet, MTLResidencySetDescriptor,
 };
 use wgt::{AstcBlock, AstcChannel};
 
@@ -104,12 +104,49 @@ impl crate::Adapter for super::Adapter {
                 1.0
             };
 
+            let as_residency_set =
+                if features.intersects(
+                    wgt::Features::EXPERIMENTAL_RAY_QUERY
+                        | wgt::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN,
+                ) && available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0,)
+                {
+                    let desc = MTLResidencySetDescriptor::new();
+                    desc.setLabel(Some(objc2_foundation::ns_string!(
+                        "(wgpu internal) AS ResidencySet"
+                    )));
+                    unsafe { desc.setInitialCapacity(256) };
+                    match self
+                        .shared
+                        .device
+                        .newResidencySetWithDescriptor_error(&desc)
+                    {
+                        Ok(set) => {
+                            set.commit();
+                            set.requestResidency();
+                            queue.addResidencySet(&set);
+                            Some(Arc::new(Mutex::new(super::AsResidencyState {
+                                set,
+                                dirty: false,
+                            })))
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "metal: failed to create persistent AS residency set: {err}"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
             Ok(crate::OpenDevice {
                 device: super::Device {
                     shared: Arc::clone(&self.shared),
                     features,
                     counters: Default::default(),
                     limits: limits.clone(),
+                    as_residency_set: as_residency_set.clone(),
                 },
                 queue: super::Queue {
                     shared: Arc::new(QueueShared {
@@ -118,6 +155,8 @@ impl crate::Adapter for super::Adapter {
                         pending_waits: Mutex::new(Vec::new()),
                         pending_signals: Mutex::new(Vec::new()),
                         relay: OnceLock::new(),
+                        as_residency_set,
+                        as_barrier_event: OnceLock::new(),
                     }),
                     timestamp_period,
                 },

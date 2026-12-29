@@ -44,7 +44,41 @@ export const previewKeyLight = {
   color: [1, 1, 1],
 } as const;
 
-export const resourcePresentationSource = `async function prepareResourcePreview(app, resource, previewCanvas = canvas, presentation = {}) {
+export const resourcePresentationSource = `async function isSingleLayerWaterPreviewAsset(assets, guid) {
+  const handles = [];
+  try {
+    await prepareAssetRegistry(assets);
+    let currentRef = guid;
+    for (let depth = 0; depth < 16 && currentRef !== undefined; depth += 1) {
+      let handle = currentRef;
+      if (typeof handle !== 'number') {
+        const loaded = await assets.load(handle, 'material');
+        if (!loaded.ok) return false;
+        handle = loaded.value;
+        handles.push(handle);
+      }
+      const read = assets.read(handle);
+      if (!read.ok) return false;
+      const payload = read.value;
+      if (
+        payload?.surface?.model === 'single-layer-water' ||
+        (Array.isArray(payload?.passes) &&
+          payload.passes.some((p) => p?.program?.module === 'forgeax::single-layer-water'))
+      ) {
+        return true;
+      }
+      currentRef = payload?.parent;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    for (let i = handles.length - 1; i >= 0; i -= 1) {
+      try { assets.release(handles[i]); } catch {}
+    }
+  }
+}
+async function prepareResourcePreview(app, resource, previewCanvas = canvas, presentation = {}) {
 const [appPreview, workspace, ecs, geometry, assetsRuntime, render, scene, vfx, textureView] = await Promise.all([import('@forgeax/engine/app'), import('@forgeax/engine/app/workspace'), import('@forgeax/engine/ecs'), import('@forgeax/engine/geometry'), import('@forgeax/engine/assets-runtime'), import('@forgeax/engine/render'), import('@forgeax/engine/scene'), import('@forgeax/engine/vfx'), import('@forgeax/engine/app/texture-view')]);
 const { createTextureWorkspacePreview, fitToolPreviewCameraToAabb } = appPreview;
 const { captureEngineWorkspaceAssetBinding, createWorkspaceMeshDisplay, createWorkspaceMaterialPreview, loadEngineWorkspaceMaterialSlots } = workspace;
@@ -54,7 +88,57 @@ let preparedResourceBinding, meshDisplay, materialPreview, videoSourceProvider, 
 await prepareAssetRegistry(app.assets);
 const assets = app.assets, ownedEntities = [], ownedHandles = [];
 const createOwned = (payload) => { const h = assets.create(payload).unwrap(); ownedHandles.push(h); return h; };
+const TYPED_ARRAYS = { Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array };
+const decodeRuntimeValue = (value, handleMap, textureParamNames, isValuesObject = false) => {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (typeof value.__fxTypedArray === 'string' && typeof value.base64 === 'string') {
+    const Ctor = TYPED_ARRAYS[value.__fxTypedArray] ?? Uint8Array;
+    const binary = atob(value.base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return new Ctor(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / Ctor.BYTES_PER_ELEMENT));
+  }
+  if (Array.isArray(value)) return value.map((entry) => decodeRuntimeValue(entry, handleMap, textureParamNames));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (isValuesObject && typeof v === 'number' && handleMap.has(v) && (textureParamNames.has(k) || /(?:Map|Texture|Tex|Cube|Volume)$/i.test(k))) {
+      out[k] = handleMap.get(v);
+    } else {
+      out[k] = decodeRuntimeValue(v, handleMap, textureParamNames, false);
+    }
+  }
+  return out;
+};
+const adoptRuntimeSnapshot = (snapshot) => {
+  const handleMap = new Map();
+  for (const entry of snapshot.entries ?? []) {
+    const raw = entry.payload;
+    const textureParamNames = new Set();
+    if (entry.kind === 'material' && Array.isArray(raw?.parameters)) {
+      for (const p of raw.parameters) if (typeof p?.name === 'string' && typeof p?.type === 'string' && p.type.startsWith('texture')) textureParamNames.add(p.name);
+    }
+    const decoded = decodeRuntimeValue(raw, handleMap, textureParamNames);
+    if (entry.kind === 'mesh' && Array.isArray(decoded?.materialSlots)) {
+      decoded.materialSlots = decoded.materialSlots.map((slot) =>
+        typeof slot?.defaultMaterial === 'number' && handleMap.has(slot.defaultMaterial)
+          ? { ...slot, defaultMaterial: handleMap.get(slot.defaultMaterial) }
+          : slot
+      );
+    } else if (entry.kind === 'material') {
+      if (typeof decoded?.parent === 'number' && handleMap.has(decoded.parent)) decoded.parent = handleMap.get(decoded.parent);
+      if (decoded?.values && typeof decoded.values === 'object' && !Array.isArray(decoded.values)) {
+        decoded.values = decodeRuntimeValue(raw.values, handleMap, textureParamNames, true);
+      }
+    }
+    const adopted = createOwned(decoded);
+    handleMap.set(entry.handle, adopted);
+  }
+  const root = handleMap.get(snapshot.rootHandle);
+  if (root === undefined) throw new Error('Runtime asset snapshot missing root handle');
+  return root;
+};
 const loadOwned = async (guid, kind) => { const h = (await assets.load(guid, kind)).unwrap(); ownedHandles.push(h); return h; };
+const resolveResourceHandle = async (res, targetKind) => res.runtimeSnapshot ? adoptRuntimeSnapshot(res.runtimeSnapshot) : loadOwned(res.guid, targetKind);
 const spawnOwned = (...components) => { const s = app.world.spawn(...components); if (!s.ok) throw s.error; ownedEntities.push(s.value); return s.value; };
 const cleanup = async () => {
   if (cleanupPromise !== undefined) return cleanupPromise;
@@ -75,7 +159,7 @@ const cleanup = async () => {
 try {
 if (resource !== undefined) {
   if (resource.kind === 'texture' || resource.kind === 'equirect' || resource.kind === 'gpu-texture' || resource.kind === 'texture-generator') {
-    const resourceHandle = await loadOwned(resource.guid, resource.kind), payload = assets.read(resourceHandle).unwrap();
+    const resourceHandle = await resolveResourceHandle(resource, resource.kind), payload = assets.read(resourceHandle).unwrap();
     if (!['texture', 'equirect', 'texture-generator', 'gpu-texture'].includes(payload.kind)) throw new Error('Texture preview requires TextureAsset or EquirectAsset');
     const firstOutput = payload.kind === 'texture-generator' ? Object.keys(payload.outputs)[0] : undefined;
     const source = payload.kind === 'texture-generator' ? { kind: 'gpu-texture', ...payload.outputs[firstOutput], source: { kind: 'generated', generator: resource.guid, output: firstOutput } } : textureViewSource(payload);
@@ -95,7 +179,7 @@ if (resource !== undefined) {
     const installed = installDomVideoSourceProvider?.(app.world);
     if (installed?.ok) videoSourceProvider = installed.value;
   }
-  const resourceHandle = await loadOwned(resource.guid, resource.kind === 'vfx' ? 'particle-effect' : resource.kind), payload = assets.read(resourceHandle).unwrap();
+  const resourceHandle = await resolveResourceHandle(resource, resource.kind === 'vfx' ? 'particle-effect' : resource.kind), payload = assets.read(resourceHandle).unwrap();
   if (resource.kind === 'vfx' && payload.kind !== 'particle-effect') throw new Error(\`VFX preview expected ParticleEffectAsset, received \${payload.kind}\`);
   const vfxBounds = resource.kind === 'vfx' ? previewVfxBounds(payload) : undefined;
   if (resource.kind === 'vfx' && vfxBounds === undefined) throw new Error('VFX preview owner did not publish finite emitter bounds');
@@ -434,10 +518,10 @@ export function workspacePreviewSource(
   canvasPixelRatio: DevKitAppOptions['canvasPixelRatio'],
 ) {
   const preview = isWorkspacePreview(binding);
+  const workspaceGame = binding?.workspace?.execution === 'game';
   const lighting = preview && binding?.scenePreviewLighting;
-  const previewPixelRatio = preview
-    ? canvasPixelRatioSource({ mode: 'device', max: 2 })
-    : undefined;
+  const previewPixelRatio =
+    preview || workspaceGame ? canvasPixelRatioSource({ mode: 'device', max: 2 }) : undefined;
   const pixelRatio =
     canvasPixelRatio === undefined ? previewPixelRatio : canvasPixelRatioSource(canvasPixelRatio);
   return {
@@ -602,9 +686,10 @@ export function toolPreviewHostSource(pluginsExpr: string): string {
   } else if (recipeValue !== null) {
     const { createToolPreviewRecipe, createToolPreviewHost } = await import('@forgeax/engine/app');
     const previewRecipe = createToolPreviewRecipe(JSON.parse(recipeValue)), previewVfx = await vfxRuntimeHost;
+    const previewWater = resource?.kind === 'material' ? (await import('@forgeax/engine/water/app')).appWater : undefined;
     const host = await createToolPreviewHost({
       ...(runIdValue === null ? {} : { runId: runIdValue }), recipe: previewRecipe, snapshot: JSON.parse(snapshotValue ?? 'null'), ...(resource === undefined ? {} : { resource }), canvas, bundler, prepare: prepareProject,
-      app: { plugins: [${pluginsExpr}], ...(import.meta.env.DEV ? { assetRuntimeBinding: runtimeScopeBinding } : {}), ...(previewVfx === undefined ? {} : { features: [previewVfx.feature] }) },
+      app: { plugins: [${pluginsExpr}], ...(previewWater === undefined ? {} : { water: previewWater }), ...(import.meta.env.DEV ? { assetRuntimeBinding: runtimeScopeBinding } : {}), ...(previewVfx === undefined ? {} : { features: [previewVfx.feature] }) },
       async collectResourceFacts(app, current) {
         if (current === undefined) return current;
         if (resource?.kind === 'mesh') { const { aabb, submeshes, materialSlots } = current.asset ?? {}; return !Array.isArray(aabb) || aabb.length !== 6 || !Array.isArray(submeshes) || !Array.isArray(materialSlots) ? current : { ...current, observation: { ...current.ownerFacts, aabb, submeshCount: submeshes.length, materialSlotCount: materialSlots.length } }; }

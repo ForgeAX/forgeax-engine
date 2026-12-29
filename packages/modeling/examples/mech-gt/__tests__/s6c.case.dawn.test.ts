@@ -1,7 +1,7 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { type StandardMaterialOptions, studioEnvironment, type TextureSink } from '@forgeax/engine-modeling/bake';
 import type { MeshAsset } from '@forgeax/engine-types';
 import type { PNG } from 'pngjs';

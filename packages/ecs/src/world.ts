@@ -158,6 +158,7 @@ import {
   copyColumnArray,
   type FieldView,
   isNumericArray,
+  sliceColumnArray,
 } from './storage/column';
 import { EntityRecords } from './storage/entity-records';
 import { appendTableRow, copyColumnRow, removeTableRow, type Table } from './storage/table';
@@ -292,6 +293,10 @@ export interface WorldScheduleData {
   readonly dependencies: readonly (readonly [number, number])[];
 }
 
+function updateRemovedEventBuffer(events: RemovedComponentEvents): void {
+  events.update();
+}
+
 /** `Object.is` over stored column numbers, inlinable without boxing doubles. */
 function sameStoredValue(a: number, b: number): boolean {
   return a === b ? a !== 0 || 1 / a === 1 / b : Number.isNaN(a) && Number.isNaN(b);
@@ -328,8 +333,12 @@ export class World {
     getChangedEpoch: (entity, component) =>
       this.internalgetChangedEpoch(entity, componentId(component)),
     getComponentEpoch: (component) => this.componentMutationEpochs[componentId(component)] ?? 0,
-    getAddedEpoch: (entity, component) =>
-      this.internalgetComponentChange(entity, componentId(component))?.added ?? 0,
+    getAddedEpoch: (entity, component) => {
+      const slot = this.liveSlot(entity);
+      return slot < 0
+        ? 0
+        : (readComponentAdded(this.graph, this.records, slot, entity, componentId(component)) ?? 0);
+    },
     getMutationEpoch: () => this.mutationEpoch,
     readRemoved: (component, cursor, visit) =>
       this.removedEventsFor(componentId(component)).read(cursor, visit),
@@ -435,10 +444,12 @@ export class World {
       closeScheduleArena: this.closeArena.bind(this),
       resumeFixedStep: () => this.runScheduleScope(resumeWorldFixedStep, undefined),
       updateRemovedComponents: () => {
-        for (const events of this.removedComponents.values()) events.update();
+        if (this.removedComponents.size > 0)
+          this.removedComponents.forEach(updateRemovedEventBuffer);
       },
       clockWriter: this.clock.writer,
       getComponentChange: this.internalgetComponentChange.bind(this),
+      getChangedEpoch: this.internalgetChangedEpoch.bind(this),
       componentMutationEpochs: this.componentMutationEpochs,
       beginDerivedWrite: () => {
         if (this.derivedWriteActive) return false;
@@ -588,8 +599,11 @@ export class World {
       }
       return sparseSet.size;
     }
-    for (const table of this.graph.tables) {
-      const changed = table?.storage.get(componentId)?.changed;
+    const tables = this.graph.tables;
+    for (let tableIndex = 0; tableIndex < tables.length; tableIndex++) {
+      const table = tables[tableIndex];
+      if (table === undefined) continue;
+      const changed = table.storage.get(componentId)?.changed;
       if (changed === undefined) continue;
       examined++;
       if (changed.max <= floor) continue;
@@ -2351,6 +2365,7 @@ export class World {
       return out;
     }
     const fieldNames = definition.fieldNames;
+    const relationshipTarget = isRelationshipTarget(component);
     for (let index = 0; index < fieldNames.length; index++) {
       const fieldName = fieldNames[index] as string;
       const col = fieldCols.get(fieldName);
@@ -2365,9 +2380,10 @@ export class World {
         );
       } else {
         // Protected mirror and asset arrays cannot expose mutable World storage.
-        const values = borrowColumnArray(this.arrayStore, col, row, plan);
         (out as Record<string, unknown>)[fieldName] =
-          isRelationshipTarget(component) || plan.reference === 'asset' ? values.slice() : values;
+          relationshipTarget || plan.reference === 'asset'
+            ? sliceColumnArray(this.arrayStore, col, row, plan)
+            : borrowColumnArray(this.arrayStore, col, row, plan);
       }
     }
     return out;

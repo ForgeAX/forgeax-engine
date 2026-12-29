@@ -210,12 +210,16 @@ test('a secondary Engine checkout neither retires nor supplies root View prepara
   );
 });
 
-test('the shared action resolves the parent gitlink, authenticates the exact child and preserves ancestry', () => {
+test('the shared action supports in-tree View source and legacy gitlink pins while rejecting missing tools/view', () => {
   assert.match(action, /token:[\s\S]*?required: true/);
   assert.match(action, /using: composite/);
   assert.match(action, /value: \$\{\{ steps.view-pin.outputs.sha \}\}/);
-  const [resolveStep, child, verification] = action.split('    - name: ').slice(1);
+  const [resolveStep, verifyInTree, child, verification] = action.split('    - name: ').slice(1);
   assert.match(resolveStep, /id: view-pin[\s\S]*?shell: bash/);
+  assert.match(verifyInTree, /if: steps\.view-pin\.outputs\.mode == 'in-tree'/);
+  assert.match(verifyInTree, /git clean -ffdx -- tools\/view/);
+  assert.match(verifyInTree, /test -f tools\/view\/package\.json/);
+  assert.match(child, /if: steps\.view-pin\.outputs\.mode == 'gitlink'/);
   assert.match(child, /uses: actions\/checkout@v5/);
   assert.equal(scalar(child, 'repository'), 'ForgeAX/forgeax-view');
   assert.equal(scalar(child, 'ref'), '${{ steps.view-pin.outputs.sha }}');
@@ -260,7 +264,7 @@ test('the shared action resolves the parent gitlink, authenticates the exact chi
       env: { ...process.env, GITHUB_OUTPUT: output },
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(readFileSync(output, 'utf8').trim(), `sha=${pinned}`);
+    assert.equal(readFileSync(output, 'utf8').trim(), `mode=gitlink\nsha=${pinned}`);
     const verifyScript = verification
       .split('      run: |\n')[1]
       .split('\n')
@@ -272,8 +276,25 @@ test('the shared action resolves the parent gitlink, authenticates the exact chi
     assert.notEqual(verify().status, 0, 'a foreign child head must fail exact-pin admission');
     git(childRoot, 'checkout', '--detach', pinned);
     assert.equal(verify().status, 0, 'the actual pinned child must pass admission');
+
+    // In-tree tools/view resolves to mode=in-tree without requiring a gitlink.
     git(temporary, 'update-index', '--force-remove', 'tools/view');
-    git(temporary, 'commit', '-qm', 'remove View pin');
+    rmSync(childRoot, { recursive: true, force: true });
+    mkdirSync(childRoot, { recursive: true });
+    writeFileSync(join(childRoot, 'package.json'), '{"name":"@forgeax/view"}\n');
+    git(temporary, 'add', 'tools/view/package.json');
+    git(temporary, 'commit', '-qm', 'fold View in-tree');
+    writeFileSync(output, '');
+    const inTree = spawnSync(shell, ['-c', script], {
+      cwd: temporary,
+      encoding: 'utf8',
+      env: { ...process.env, GITHUB_OUTPUT: output },
+    });
+    assert.equal(inTree.status, 0, inTree.stderr);
+    assert.equal(readFileSync(output, 'utf8').trim(), 'mode=in-tree\nsha=in-tree');
+
+    git(temporary, 'rm', '-rf', 'tools/view');
+    git(temporary, 'commit', '-qm', 'remove View completely');
     writeFileSync(output, '');
     const missing = spawnSync(shell, ['-c', script], {
       cwd: temporary,
@@ -283,7 +304,7 @@ test('the shared action resolves the parent gitlink, authenticates the exact chi
     assert.notEqual(
       missing.status,
       0,
-      'a missing gitlink must stop before child checkout can fall back',
+      'a missing tools/view entry must stop before workspace installation can proceed',
     );
     assert.equal(readFileSync(output, 'utf8'), '');
   } finally {

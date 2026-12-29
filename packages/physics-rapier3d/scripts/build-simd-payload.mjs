@@ -41,7 +41,7 @@ export async function buildSimdPayload({ root, work, bindings, staged, cache, ru
     const simdGlue = await readFile(simdGluePath, 'utf8');
     const rewritten = simdGlue.replace(
       "new URL('rapier_wasm3d_bg.wasm', import.meta.url)",
-      "undefined",
+      "new URL('./rapier-simd.wasm', import.meta.url)",
     );
     if (rewritten === simdGlue)
       throw new Error('Expected wasm-bindgen default URL in rapier_wasm3d.js');
@@ -50,10 +50,18 @@ export async function buildSimdPayload({ root, work, bindings, staged, cache, ru
   await writeFile(
     join(js, 'init.ts'),
     `import initWasm from './rapier_wasm3d.js';
-import bytes from './rapier_wasm3d_bg.wasm';
-export async function init() { await initWasm({ module_or_path: bytes }); }
+export async function init() {
+  const source = new URL('./rapier-simd.wasm', import.meta.url);
+  if (source.protocol === 'file:') {
+    const { readFile } = globalThis.process.getBuiltinModule('node:fs/promises');
+    await initWasm({ module_or_path: await readFile(source) });
+  } else {
+    await initWasm({ module_or_path: source });
+  }
+}
 `,
   );
+  await cp(join(wasm, 'rapier_wasm3d_bg.wasm'), join(staged, 'rapier-simd.wasm'));
   await build({
     entryPoints: [join(js, 'rapier.ts')],
     bundle: true,
@@ -61,7 +69,6 @@ export async function init() { await initWasm({ module_or_path: bytes }); }
     platform: 'neutral',
     target: 'es2022',
     outfile: join(staged, 'rapier-simd.mjs'),
-    loader: { '.wasm': 'binary' },
     legalComments: 'eof',
     minify: true,
   });

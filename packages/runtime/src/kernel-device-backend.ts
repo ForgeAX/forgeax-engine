@@ -217,14 +217,17 @@ export function mayRetryKernelOnWebGl2(
 }
 
 /**
- * The initialized render-wasm module that contains the device-owning kernel, or why this host
+ * The initialized render-wasm module that contains the device-owning kernel for the selected
+ * backend (or the full compatibility module when `backend` is omitted), or why this host
  * could not load it.
  */
-export async function loadKernelWasmModule(): Promise<
+export async function loadKernelWasmModule(
+  backend?: KernelDeviceBackend,
+): Promise<
   { readonly ok: true; readonly module: unknown } | { readonly ok: false; readonly reason: string }
 > {
   try {
-    const ns = (await ensureKernelModuleReady()) as
+    const ns = (await ensureKernelModuleReady(backend === undefined ? undefined : { backend })) as
       | { createWasmWgpuKernelForCanvas?: unknown; kernelWasmMemory?: unknown }
       | undefined;
     if (

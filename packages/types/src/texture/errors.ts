@@ -161,17 +161,30 @@ export function validateTextureShape(
   return validateTextureLayoutOptions(shape, dimension, mips, format);
 }
 
+const ALPHA_COVERAGE_RGBA_FORMATS = new Set<string>([
+  'rgba8unorm',
+  'rgba8unorm-srgb',
+  'bgra8unorm',
+  'bgra8unorm-srgb',
+  'rgba16float',
+]);
+
 function validateTextureLayoutOptions(
   shape: TextureShape,
   dimension: TextureShape['viewDimension'],
   mips: TextureMipPolicy | CustomTextureMipPolicy | undefined,
   format: GPUTextureFormat | undefined,
 ): Result<void, TextureError> {
-  if (mips?.kind === 'packed' && !isPosInt(mips.levelCount))
+  if (
+    mips?.kind === 'packed' &&
+    (!isPosInt(mips.levelCount) ||
+      mips.levelCount >
+        numMipLevels(shape.extent, shape.viewDimension === '3d' ? shape.extent.depth : 1))
+  )
     return mipPolicyError(
       shape.viewDimension,
       mips.kind,
-      'packed mip policy requires a positive integer levelCount',
+      'packed mip policy requires a positive integer levelCount within the full mip chain',
     );
   if (shape.viewDimension === '3d' && mips?.kind === 'generate')
     return mipPolicyError(
@@ -179,6 +192,27 @@ function validateTextureLayoutOptions(
       mips.kind,
       '3d textures require none or packed mip policy',
     );
+  if (mips?.kind === 'generate' && mips.alphaCoverageThreshold !== undefined) {
+    const t = mips.alphaCoverageThreshold;
+    if (typeof t !== 'number' || !Number.isFinite(t) || t <= 0 || t >= 1)
+      return mipPolicyError(
+        shape.viewDimension,
+        mips.kind,
+        'alphaCoverageThreshold must be a finite number strictly in (0, 1)',
+      );
+    if (shape.viewDimension !== '2d' && shape.viewDimension !== '2d-array')
+      return mipPolicyError(
+        shape.viewDimension,
+        mips.kind,
+        'alphaCoverageThreshold requires a 2d or 2d-array texture shape',
+      );
+    if (format !== undefined && !ALPHA_COVERAGE_RGBA_FORMATS.has(format))
+      return mipPolicyError(
+        shape.viewDimension,
+        mips.kind,
+        'alphaCoverageThreshold requires an uncompressed RGBA/BGRA color format',
+      );
+  }
 
   return validateTextureFormat(dimension, format);
 }
@@ -200,8 +234,11 @@ function validateTextureFormat(
   const expected =
     format.startsWith('depth') || format.startsWith('stencil')
       ? 'authored sampled textures cannot use depth or stencil formats'
-      : viewDimension === '3d' && isCompressedFormat(format)
-        ? 'compressed 3d textures are not supported by this contract'
+      : viewDimension === '3d' &&
+          isCompressedFormat(format) &&
+          format !== 'bc3-rgba-unorm' &&
+          format !== 'bc3-rgba-unorm-srgb'
+        ? '3d block compression requires BC3 with sliced-device support or its RGBA8 decode'
         : undefined;
   return expected === undefined
     ? ok(undefined)

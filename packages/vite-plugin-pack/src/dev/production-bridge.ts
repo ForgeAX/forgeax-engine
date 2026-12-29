@@ -276,8 +276,16 @@ export function createProductionBridge(context: ProductionBridgeContext): Produc
         // Presentation observers cannot reject an authoritative publication.
       }
     };
-    const stage = (value: 'inventory' | 'publish' | 'ready' | 'failed' | 'cancelled') =>
-      observe({ generation: observedGeneration, kind: 'stage', stage: value });
+    const stage = (
+      value: 'inventory' | 'publish' | 'ready' | 'failed' | 'cancelled',
+      error?: unknown,
+    ) =>
+      observe({
+        generation: observedGeneration,
+        kind: 'stage',
+        stage: value,
+        ...(error === undefined ? {} : { error }),
+      });
     const sourceProgress = (
       signal: AbortSignal,
       source: import('../plugin-contract.js').PluginPackSourceProgress,
@@ -522,7 +530,7 @@ export function createProductionBridge(context: ProductionBridgeContext): Produc
         stage('ready');
       },
       discard: async ({ state: generationState, error }) => {
-        stage(error === undefined ? 'cancelled' : 'failed');
+        stage(error === undefined ? 'cancelled' : 'failed', error);
         await generationState.metaPreparation?.drain();
         generationState.metaPreparation = undefined;
       },

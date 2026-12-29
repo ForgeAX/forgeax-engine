@@ -14,7 +14,7 @@
 //               and blends premultiplied-over (`OIT_COMPOSITE_BLEND_STATE`) onto HDR scene color.
 
 import { OIT_COMPOSITE_KERNEL_WGSL } from '../../embedded-wgsl.js';
-import { OIT_ACCUMULATE_WGSL_HELPER } from '../../kernel/index.js';
+import { OIT_ACCUMULATE_WGSL_HELPER } from '../../kernel/oit-pbr-wgsl.js';
 
 export { OIT_ACCUMULATE_WGSL_HELPER };
 

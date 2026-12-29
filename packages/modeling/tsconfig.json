@@ -8,9 +8,14 @@
     "outDir": "./dist",
     "rootDir": "./src",
     "tsBuildInfoFile": "./dist/.tsbuildinfo",
-    "types": ["@webgpu/types", "node"]
+    "types": [
+      "@webgpu/types",
+      "node"
+    ]
   },
-  "include": ["src/**/*"],
+  "include": [
+    "src/**/*"
+  ],
   "references": [
     {
       "path": "../geometry"
@@ -26,7 +31,12 @@
     },
     {
       "path": "../types"
+    },
+    {
+      "path": "../plugin"
     }
   ],
-  "exclude": ["src/**/__tests__/**/*.ts"]
+  "exclude": [
+    "src/**/__tests__/**/*.ts"
+  ]
 }

@@ -1,7 +1,9 @@
-import '../../../water/src/asset-registration.js';
 import type { Asset, AssetRef } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
+import { registerWaterAssetExtensions } from '../../../water/src/asset-registration.js';
 import { validateAssetReferences } from '../prepare-payload.js';
+
+registerWaterAssetExtensions();
 
 const recipeGuid = '019ffa97-7000-7000-8000-000000000011';
 const noiseGuid = '019ffa97-7000-7000-8000-000000000012';

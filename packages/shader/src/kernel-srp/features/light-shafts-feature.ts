@@ -13,6 +13,14 @@ import {
   LIGHT_SHAFTS_OCCLUSION_FINISH_WGSL,
 } from '../../embedded-wgsl.js';
 import { COLOR_DOMAIN_LINEAR_HDR } from '../command-stream.js';
+import {
+  DEFAULT_LIGHT_SHAFTS_PROFILE,
+  LIGHT_SHAFT_OCCLUSION_EXTRA_KEY,
+  LIGHT_SHAFT_OCCLUSION_FEATURE_NAME,
+  PREPASS_CENTER_DEPTH_EXTRA_KEY,
+  resolveLightShaftBloomFormat,
+  resolveLightShaftOcclusionFormat,
+} from '../feature-keys.js';
 import type {
   KernelGraphBufferHandle,
   KernelGraphFrameResources,
@@ -33,20 +41,17 @@ import type {
   KernelStandardLightShaftsProfile,
   KernelStandardPipelineFrame,
 } from '../types.js';
-import { PREPASS_CENTER_DEPTH_EXTRA_KEY } from './scene-velocity-feature.js';
 
-export const LIGHT_SHAFT_OCCLUSION_FEATURE_NAME = 'kernel.light-shaft-occlusion';
+export {
+  DEFAULT_LIGHT_SHAFTS_PROFILE,
+  LIGHT_SHAFT_OCCLUSION_EXTRA_KEY,
+  LIGHT_SHAFT_OCCLUSION_FEATURE_NAME,
+  resolveLightShaftBloomFormat,
+  resolveLightShaftOcclusionFormat,
+};
 export const LIGHT_SHAFT_BLOOM_FEATURE_NAME = 'kernel.light-shaft-bloom';
-export const LIGHT_SHAFT_OCCLUSION_EXTRA_KEY = 'light-shaft-occlusion';
 export const MAX_LIGHT_SHAFT_BLOOM_LIGHTS = 4;
 export const LIGHT_SHAFT_PARAMS_BYTES = 96;
-export const DEFAULT_LIGHT_SHAFTS_PROFILE: KernelStandardLightShaftsProfile = Object.freeze({
-  enabled: true,
-  downSampleFactor: 2,
-  blurPasses: 3,
-  numSamples: 12,
-  firstPassDistance: 0.1,
-});
 
 const UNIFORM_ALIGN_BYTES = 256;
 const UNIFORM_ALIGN_FLOATS = UNIFORM_ALIGN_BYTES / 4;
@@ -160,14 +165,6 @@ export function projectLightShaftOrigin(
   out[4] = 1;
   out[5] = downHeight / downWidth;
   return true;
-}
-
-export function resolveLightShaftOcclusionFormat(r16floatRenderable: boolean) {
-  return r16floatRenderable ? 'r16float' : 'rgba16float';
-}
-
-export function resolveLightShaftBloomFormat(rg11b10ufloatRenderable: boolean) {
-  return rg11b10ufloatRenderable ? 'rg11b10ufloat' : 'rgba16float';
 }
 
 interface ShaftLight {
@@ -642,7 +639,9 @@ class OcclusionShaftPasses extends ShaftPassBase<LightShaftOcclusionRuntimeParam
       ],
       enabled: options.enabled ?? true,
       install: (builder, targets) => this.install(builder, targets),
-    };
+      consumeOrPrepareView: (camera: KernelStandardCameraInput, directOutput: boolean) =>
+        this.consumeOrPrepareView(camera, directOutput),
+    } as KernelRenderFeature<Frame>;
     LIGHT_SHAFT_PASSES_BY_FEATURE.set(this.feature, this);
   }
 
@@ -819,7 +818,9 @@ class BloomShaftPasses extends ShaftPassBase<LightShaftBloomRuntimeParams> {
       before: ['kernel.depth-of-field', 'kernel.debug-draw'],
       enabled: options.enabled ?? true,
       install: (builder, targets) => this.install(builder, targets),
-    };
+      consumeOrPrepareView: (camera: KernelStandardCameraInput, directOutput: boolean) =>
+        this.consumeOrPrepareView(camera, directOutput),
+    } as KernelRenderFeature<Frame>;
     LIGHT_SHAFT_PASSES_BY_FEATURE.set(this.feature, this);
   }
 
@@ -938,9 +939,8 @@ class BloomShaftPasses extends ShaftPassBase<LightShaftBloomRuntimeParams> {
         const bind = res.beginBindingSet();
         bind.bindUniformSlice(0, offsets.baseOffset, LIGHT_SHAFT_PARAMS_BYTES);
         res.bindTexture(bind, 1, sceneColor);
-        bind.bindSampler(2, frame.postSampler);
-        res.bindTexture(bind, 3, depthView);
-        bind.bindBuffer(4, this.eyeAdaptationBuffer || this.neutralExposureBuffer);
+        res.bindTexture(bind, 2, depthView);
+        bind.bindBuffer(3, this.eyeAdaptationBuffer || this.neutralExposureBuffer);
         downBg = bind.finish() as BindingSetId;
       },
       encode: (pass) => pass.drawFullscreen(downShader, downBg),

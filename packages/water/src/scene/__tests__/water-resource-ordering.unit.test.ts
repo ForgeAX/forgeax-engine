@@ -2,10 +2,10 @@ import { bindReceivedAsset } from '@forgeax/engine-assets-runtime/internal';
 import { createWorldContext, defineResource, World } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { GlobalTransform, scenePlugin } from '@forgeax/engine-scene';
+import { installTerrainAssetHooks, terrainContribution } from '@forgeax/engine-terrain/assets';
 import type { WaterZoneAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { AssetRegistry } from '../../../../assets-runtime/src/asset-registry.js';
-import { terrainContribution } from '../../../../assets-runtime/src/terrain.js';
 import { testAssets } from '../../../../runtime/src/__tests__/helpers/runtime-assets.js';
 import {
   defaultAssetDecoderContributions,
@@ -90,12 +90,11 @@ describe('Water resource, render source, and zone ground isolation', () => {
   it('isolates terrain providers to overlapping WaterZones without polluting distant WaterZones', async () => {
     const world = new World();
     const assets = new AssetRegistry();
-    installAssetDecoderContributions(
-      assets,
-      defaultAssetDecoderContributions.map((entry) =>
-        entry.kind.kind === 'terrain' ? terrainContribution : entry,
-      ),
-    );
+    installTerrainAssetHooks();
+    installAssetDecoderContributions(assets, [
+      ...defaultAssetDecoderContributions,
+      terrainContribution,
+    ]);
     world.bindAssets(assets).unwrap();
     const installed = installWaterRenderWorld(world, assets);
     try {

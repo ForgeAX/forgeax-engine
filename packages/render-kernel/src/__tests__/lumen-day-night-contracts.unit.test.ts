@@ -5,12 +5,16 @@ import {
   KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
-  LumenGlobalLightingTracker,
   packStandardViewTailUniforms,
   resolveAtmosphereSunLightIndex,
   resolveFrameGroundSolarTransmittance,
   VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET,
 } from '@forgeax/engine-shader/kernel-srp';
+import {
+  iblPrefilterPmremWgsl,
+  prefilterEnvironmentCubemapRgb32f,
+} from '@forgeax/engine-shader/srp-ibl-pmrem';
+import { LumenGlobalLightingTracker } from '@forgeax/engine-shader/srp-lumen-hwrt';
 import { describe, expect, it } from 'vitest';
 import { KernelEnvSync, KernelSrpFeatureSuite } from '../index.js';
 import type {
@@ -455,6 +459,10 @@ describe('Lumen 04 day-night contracts (T15 solar transmittance & UE 5.9 global 
     } as never;
     const hostAdapter = {
       rgba16floatRenderable: false,
+      getIblPmrem: () => ({
+        prefilterEnvironmentCubemapRgb32f,
+        iblPrefilterPmremWgsl,
+      }),
       installKernelFeature: () => ({ ok: true as const, value: undefined }),
       setFeatureEnabled: () => true,
     } as never;
@@ -555,13 +563,59 @@ describe('Lumen 04 day-night contracts (T15 solar transmittance & UE 5.9 global 
     expect(syncIblCalls.at(-1)).toBe(false);
     expect(coldBound.envCubeTextureId).toBeUndefined();
 
-    // 2) Asset ready: binds specified equirect cubemap, status=ready, NEVER requests physical capture.
+    // 2) Asset ready: binds specified equirect cubemap, status=ready, preserves Skylight.color tint, NEVER requests physical capture.
     snapOk = true;
-    const readyRaw = envSync.sync(makeWorld([{ equirect: 7, intensity: 1 }]), assets, hostAdapter);
+    const readyRaw = envSync.sync(
+      makeWorld([{ equirect: 7, intensity: 1, color: [1.1, 0.9, 0.7] }]),
+      assets,
+      hostAdapter,
+    );
     expect(readyRaw.envCubeSource).toBe('specified-equirect');
     expect(readyRaw.envCubeTextureId).toBeDefined();
+    expect(readyRaw.envCubeTint).toEqual([1.1, 0.9, 0.7]);
     expect(readyRaw.skylightDiagnostics?.status).toBe('ready');
     const readyTex = readyRaw.envCubeTextureId;
+
+    // 2b) Generated equirect (GPU studio environment): preserves default 128x128 cubemap with 6 mips and carries envCubeTint.
+    const createdDescs: {
+      width: number;
+      height: number;
+      mipLevelCount?: number;
+      label?: string;
+    }[] = [];
+    const genAssets = {
+      createTexture: (desc: {
+        width: number;
+        height: number;
+        mipLevelCount?: number;
+        label?: string;
+      }) => {
+        createdDescs.push(desc);
+        return { ok: true as const, value: nextTexId++ };
+      },
+      destroyTexture: () => {},
+    } as never;
+    const genHost = {
+      rgba16floatRenderable: true,
+      resolveGeneratedTexture: () => ({ textureId: 777, revision: 3, width: 512, height: 256 }),
+      installKernelFeature: () => ({ ok: true as const, value: undefined }),
+      setFeatureEnabled: () => true,
+    } as never;
+    const genRegistry = {
+      revision: () => ({ ok: true as const, value: 3 }),
+      snapshot: () => ({ ok: false as const }),
+    };
+    const genWorld = {
+      ...makeWorld([{ generatedEquirect: 9, intensity: 1.5, color: [0.85, 0.95, 1.05] }]),
+      assets: genRegistry,
+    };
+    const genEnvSync = new KernelEnvSync({ Skylight, SkyboxBackground, Atmosphere });
+    const genBinding = genEnvSync.sync(genWorld, genAssets, genHost);
+    expect(genBinding.envCubeSource).toBe('specified-equirect');
+    expect(genBinding.envCubeMipCount).toBe(6);
+    expect(genBinding.envCubeTint).toEqual([0.85, 0.95, 1.05]);
+    const cubeDesc = createdDescs.find((d) => d.label === 'ecs.env-gen-pmrem.9');
+    expect(cubeDesc).toMatchObject({ width: 128, height: 128, mipLevelCount: 6 });
 
     // 3) Hot update read failure on rev=2: retains last valid cached cube (status=stale-fallback).
     revVal = 2;

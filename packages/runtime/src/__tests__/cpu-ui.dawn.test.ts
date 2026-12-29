@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { World } from '@forgeax/engine-ecs';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { beforeAll, expect, it } from 'vitest';
 import { createBlitzUi, type UiWasmHost } from '../../../ui-blitz/src/index.js';
@@ -71,6 +72,7 @@ it('composes real Blitz WASM at the WeChat DPR3 physical extent while retaining 
   });
   let byteLength: number | undefined;
   const host = await createKernelCompatRenderer(surface.canvas as never, {
+    renderPlugins: [standard3dBrowserPlugin()],
     ui: {
       kind: 'rgba',
       paint(time, outputWidth, outputHeight) {

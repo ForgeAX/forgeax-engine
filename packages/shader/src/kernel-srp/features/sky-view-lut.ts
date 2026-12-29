@@ -4,6 +4,8 @@
  * the GPU test near the boundary, including cancellation for large translated worlds.
  */
 export function canUseSkyViewLut(view: Float32Array, medium: number): boolean {
+  // The table-only program uses the standard sky parameterization and no mirror mask.
+  if (view[351] !== 0 || ((view[medium + 27] ?? 0) & 4) !== 0) return false;
   if (view[230] !== 0 || !((view[medium + 24] ?? Number.NaN) <= 0)) return false;
   const ground = view[medium + 3] ?? Number.NaN;
   const top = ground + (view[medium + 20] ?? Number.NaN);

@@ -6,6 +6,7 @@ import {
 } from '@forgeax/engine-rhi-debug';
 import { describe, expect, it } from 'vitest';
 import type { KernelGpuDeviceObserver } from '../contract.js';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   type KernelStandardLightInput,
   type KernelStandardRenderObjectInput,
@@ -16,6 +17,7 @@ import {
   MAX_CACHED_SURFACE_SHADE_PROGRAMS,
   packKernelMeshVertices,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -174,6 +176,7 @@ describe('Visibility Buffer v1 Post-Merge Review Hardening (Dawn WebGPU)', () =>
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       // Verify default controller cache capacity is strictly MAX_CACHED_SURFACE_SHADE_PROGRAMS (256),
@@ -432,6 +435,7 @@ describe('Visibility Buffer v1 Post-Merge Review Hardening (Dawn WebGPU)', () =>
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const cam = buildOrthoLikeCamera(1);
@@ -566,6 +570,7 @@ describe('Visibility Buffer v1 Post-Merge Review Hardening (Dawn WebGPU)', () =>
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const cam = buildOrthoLikeCamera(1);
@@ -727,6 +732,7 @@ describe('Visibility Buffer v1 Post-Merge Review Hardening (Dawn WebGPU)', () =>
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const cam = buildOrthoLikeCamera(1);

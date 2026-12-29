@@ -1,19 +1,11 @@
-// Pass SC-10: LumenCardBatchDirectLightingCS (UE 5.8.1 LumenSceneDirectLighting).
+// Pass SC-10: LumenCardBatchDirectLightingCS (UE 5.9.0 LumenSceneDirectLighting.usf).
 // 1 8x8 workgroup per `ScCardTile` (`dispatchIndirect` at byte offset 16).
-// Accumulates `E_direct` across the tile's Top-8 `s_tile_light_refs` multiplied by
-// `s_shadow_mask_tiles`, tracks per-light shadow uniformity across the 8x8 tile to update
-// persistent `s_tile_shadow_ds` (enabling 4x-faster 2x2 shadow downsampling on subsequent updates),
-// and stores pre-exposed `E_direct` into `out_sc_direct`.
+// Accumulates `E_direct` across the tile's Top-N `s_tile_light_refs` multiplied by the 16-bit
+// RGB555+1b `s_shadow_mask_tiles` (which already includes LightFunction, IES, Cookie, Cloud,
+// and HWRT shadow visibility), tracks per-light binary visibility uniformity across the 8x8 tile
+// to update persistent `s_tile_shadow_ds`, and stores pre-exposed `E_direct` into `out_sc_direct`.
 
 __FX_TPL_0__
-__FX_TPL_1__
-
-struct SceneLightModifier {
-  axis_x: vec4<f32>,
-  axis_y: vec4<f32>,
-  projection: vec4<f32>,
-  slices: vec4<u32>,
-};
 
 @group(0) @binding(0) var<uniform> u_sc_dir: ScDirectUniforms;
 @group(0) @binding(1) var<storage, read> s_cards: array<GpuCardData>;
@@ -27,110 +19,6 @@ struct SceneLightModifier {
 @group(0) @binding(9) var t_sc_normal: texture_2d<f32>;
 @group(0) @binding(10) var<storage, read_write> s_tile_shadow_ds: array<u32>;
 @group(0) @binding(11) var out_sc_direct: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(12) var t_light_function_atlas: texture_2d<f32>;
-@group(0) @binding(13) var<storage, read> s_light_function_info: array<LightFunctionAtlasLightInfo>;
-@group(0) @binding(14) var t_light_ies: texture_2d_array<f32>;
-@group(0) @binding(15) var t_light_cookie: texture_2d_array<f32>;
-@group(0) @binding(16) var<storage, read> s_light_modifiers: array<SceneLightModifier>;
-@group(0) @binding(17) var s_light_modifier: sampler;
-
-fn sc_eval_light_modulation(
-  light_index: u32,
-  light: SceneLightGpu,
-  tw_pos: vec3<f32>,
-  cam_pos_tw: vec3<f32>,
-) -> vec3<f32> {
-  var mod_color = vec3<f32>(1.0);
-  let lf_idx = light_index + 1u;
-  if (lf_idx < arrayLength(&s_light_function_info)) {
-    let lf_info = s_light_function_info[lf_idx];
-    if (lf_info.worldToLight[3].w != 0.0) {
-      let atlas = s_light_function_info[0].params;
-      mod_color = evaluateLightFunctionInfo(
-        lf_info,
-        tw_pos,
-        cam_pos_tw,
-        t_light_function_atlas,
-        s_light_modifier,
-        atlas.x,
-        u32(atlas.y),
-      );
-      if (max(mod_color.r, max(mod_color.g, mod_color.b)) <= 1e-6) {
-        return vec3<f32>(0.0);
-      }
-    }
-  }
-  let mod_idx = light_index + 1u;
-  if (mod_idx >= arrayLength(&s_light_modifiers)) {
-    return mod_color;
-  }
-  let modifier = s_light_modifiers[mod_idx];
-  let ies_slice = modifier.slices.x;
-  let cookie_slice = modifier.slices.y;
-  if (ies_slice == 0u && cookie_slice == 0u && modifier.projection.z == 0.0) {
-    return mod_color;
-  }
-  let outgoing = tw_pos - light.position_range.xyz;
-  if (dot(outgoing, outgoing) <= 1e-12) {
-    return mod_color;
-  }
-  let kind = light.flags_meta.x;
-  var ies = 1.0;
-  var cookie = vec3<f32>(1.0);
-  let direction = select(
-    lightModifierLocalDirection(outgoing, modifier.axis_x.xyz, modifier.axis_y.xyz),
-    spotModifierLocalDirection(outgoing, light.direction_intensity.xyz, modifier.projection.x),
-    kind == 2u,
-  );
-  if (ies_slice > 0u) {
-    ies = sampleIesTexture(t_light_ies, s_light_modifier, direction, ies_slice - 1u);
-  }
-  if (cookie_slice > 0u) {
-    if (kind == 2u) {
-      cookie = sampleSpotCookieTexture(
-        t_light_cookie,
-        s_light_modifier,
-        direction,
-        light.color_outer_cos.w,
-        modifier.projection.y,
-        cookie_slice - 1u,
-      );
-    } else if (kind == 3u) {
-      let front = cross(modifier.axis_x.xyz, modifier.axis_y.xyz);
-      let dist_to_plane = max(dot(front, outgoing), 1e-4);
-      let hw = max(modifier.axis_x.w, 1e-4);
-      let hh = max(modifier.axis_y.w, 1e-4);
-      let uv = vec2<f32>(
-        0.5 + 0.5 * dot(modifier.axis_x.xyz, outgoing) / hw,
-        0.5 - 0.5 * dot(modifier.axis_y.xyz, outgoing) / hh,
-      );
-      let footprint = dist_to_plane * inverseSqrt(max(hw * hh, 1e-8));
-      let level = clamp(log2(max(footprint, 1e-8)) + 6.0, 0.0, 8.0);
-      let fine = floor(level);
-      let coarse = min(fine + 1.0, 8.0);
-      let b0 = 0.5 / max(256.0 / exp2(fine), 1.0);
-      let b1 = 0.5 / max(256.0 / exp2(coarse), 1.0);
-      let s0 = textureSampleLevel(
-        t_light_cookie,
-        s_light_modifier,
-        clamp(uv, vec2<f32>(b0), vec2<f32>(1.0 - b0)),
-        cookie_slice - 1u,
-        fine,
-      ).rgb;
-      let s1 = textureSampleLevel(
-        t_light_cookie,
-        s_light_modifier,
-        clamp(uv, vec2<f32>(b1), vec2<f32>(1.0 - b1)),
-        cookie_slice - 1u,
-        coarse,
-      ).rgb;
-      cookie = max(mix(s0, s1, level - fine), vec3<f32>(0.0));
-    }
-  }
-  let range_term = dot(outgoing, outgoing) * modifier.projection.z;
-  let range_factor = saturate(1.0 - range_term * range_term);
-  return mod_color * ies * cookie * (range_factor * range_factor);
-}
 
 var<workgroup> wg_min_sh: array<atomic<u32>, 32>;
 var<workgroup> wg_max_sh: array<atomic<u32>, 32>;
@@ -152,7 +40,7 @@ fn cs_main(
   let dims = textureDimensions(t_sc_depth, 0);
 
   if (lidx < SC_MAX_LIGHTS_PER_TILE_CAP) {
-    atomicStore(&wg_min_sh[lidx], 127u);
+    atomicStore(&wg_min_sh[lidx], 1u);
     atomicStore(&wg_max_sh[lidx], 0u);
   }
   workgroupBarrier();
@@ -187,6 +75,8 @@ fn cs_main(
   let light_count = min(s_tile_light_counts[tid], max_lpt);
   let ref_base = tid * max_lpt;
   let mask_len = arrayLength(&s_shadow_mask_tiles);
+  let mask_half_shift = (lidx & 1u) * 16u;
+  let mask_word_off = lidx >> 1u;
   var direct_e = vec3<f32>(0.0);
 
   for (var k = 0u; k < light_count; k = k + 1u) {
@@ -197,27 +87,29 @@ fn cs_main(
     let light_idx = lref.x;
     let lt_idx = lref.y;
     if (valid && light_idx < arrayLength(&s_lights)) {
-      let ev = sc_eval_light_irradiance(
-        s_lights[light_idx],
-        light_idx,
-        wp,
-        wn,
-        u_sc_dir.pre_view_translation.xyz,
-        u_sc_dir.solar_meta.x,
-        u_sc_dir.solar_transmittance.rgb,
+      let mask_slot = lt_idx * SC_SHADOW_MASK_TILE_DWORDS + mask_word_off;
+      let m16 = select(
+        0xffffu,
+        (s_shadow_mask_tiles[mask_slot] >> mask_half_shift) & 0xffffu,
+        mask_slot < mask_len,
       );
-      let mask_slot = lt_idx * 64u + lid.y * 8u + lid.x;
-      let sh_u = select(127u, s_shadow_mask_tiles[mask_slot] & 0x7fu, mask_slot < mask_len);
-      atomicMin(&wg_min_sh[k], sh_u);
-      atomicMax(&wg_max_sh[k], sh_u);
-      let shadow_factor = f32(sh_u) * (1.0 / 127.0);
-      let light_mod = sc_eval_light_modulation(
-        light_idx,
-        s_lights[light_idx],
-        wp + u_sc_dir.pre_view_translation.xyz,
-        u_sc_dir.cam_pos_pre_exp.xyz + u_sc_dir.pre_view_translation.xyz,
-      );
-      direct_e += ev.irradiance * light_mod * shadow_factor;
+      let shadow_rgb = sc_unpack_shadow_mask16_rgb(m16);
+      let vis_bit = select(0u, 1u, sc_is_visible_to_light(shadow_rgb));
+      atomicMin(&wg_min_sh[k], vis_bit);
+      atomicMax(&wg_max_sh[k], vis_bit);
+      if (vis_bit != 0u) {
+        let light = s_lights[light_idx];
+        let ev = sc_eval_light_irradiance(
+          light,
+          light_idx,
+          wp,
+          wn,
+          u_sc_dir.pre_view_translation.xyz,
+          u_sc_dir.solar_meta.x,
+          u_sc_dir.solar_transmittance.rgb,
+        );
+        direct_e += ev.irradiance * shadow_rgb;
+      }
     }
   }
   workgroupBarrier();
@@ -236,7 +128,7 @@ fn cs_main(
         let light_idx = s_tile_light_refs[ref_base + k].x;
         let sh_min = atomicLoad(&wg_min_sh[k]);
         let sh_max = atomicLoad(&wg_max_sh[k]);
-        // Uniformly lit (127..127) or uniformly shadowed (0..0) enables 2x2 downsampling next update.
+        // Uniformly visible (1..1) or uniformly shadowed (0..0) enables 2x2 downsampling next update.
         if (sh_min == sh_max) {
           let w_idx = (light_idx & 255u) >> 5u;
           let bit = 1u << (light_idx & 31u);

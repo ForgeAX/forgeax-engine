@@ -1,16 +1,21 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Monitor, Smartphone, Tablet, RectangleVertical, RectangleHorizontal, RefreshCw, Scan, Hand, MousePointer2, AlertTriangle } from 'lucide-react';
+import { Monitor, Smartphone, Tablet, RectangleVertical, RectangleHorizontal, RefreshCw, Scan, Hand, MousePointer2, AlertTriangle, FolderOpen } from 'lucide-react';
 import type { ViewWorkspaceClient } from '@forgeax/view-workspace-core/client';
 import { VIEW_FILE_GET_SERVICE } from '@forgeax/view-workspace-core/contract';
 import { CodeHighlight } from '@forgeax/view-components';
 import '@forgeax/view-components/styles.css';
 import { useTranslation } from '../i18n/useTranslation.ts';
-import { HTML_DEVICE_PRESETS, presetSize, type HtmlUiStateStore, type HtmlUiViewState } from '../state.ts';
+import { actualZoomPan, HTML_DEVICE_PRESETS, presetSize, type HtmlUiStateStore, type HtmlUiViewState } from '../state.ts';
 import { resolveProjectReference, resolveStandaloneHtml, type ProjectFile } from '../resolver.ts';
 import './html.css';
 
-type Props = { state: HtmlUiStateStore; client?: ViewWorkspaceClient; mountElement: HTMLElement };
+type Props = {
+  state: HtmlUiStateStore;
+  client?: ViewWorkspaceClient;
+  mountElement: HTMLElement;
+  onOpenContentBrowser?: () => Promise<boolean> | boolean;
+};
 type SourceTab = { path: string; kind: 'html' | 'style'; file?: ProjectFile };
 const DEVICES = [['phone', Smartphone], ['tablet', Tablet], ['desktop', Monitor]] as const;
 const ORIENTATIONS = [['portrait', RectangleVertical], ['landscape', RectangleHorizontal]] as const;
@@ -35,7 +40,10 @@ function useHtmlState(state: HtmlUiStateStore) { return useSyncExternalStore(sta
 function bridgeIframeInput(srcdoc: string) {
   // Screen coordinates stay stable while the iframe itself moves under the pointer.
   const bridge = `<script>(()=>{let active=false,lastX=0,lastY=0;const send=(type,e)=>parent.postMessage({type:'forgeax-html-pan',event:type,dx:e.screenX-lastX,dy:e.screenY-lastY},'*');document.addEventListener('pointerdown',e=>{if(e.button!==1&&e.button!==2)return;active=true;lastX=e.screenX;lastY=e.screenY;send('start',e);try{e.target.setPointerCapture(e.pointerId)}catch{}e.preventDefault()},true);document.addEventListener('pointermove',e=>{if(!active)return;send('move',e);lastX=e.screenX;lastY=e.screenY;e.preventDefault()},true);document.addEventListener('pointerup',e=>{if(!active)return;send('end',e);active=false},true);document.addEventListener('pointercancel',e=>{if(active){send('end',e);active=false}},true);document.addEventListener('wheel',e=>{e.preventDefault();parent.postMessage({type:'forgeax-html-pan',event:'wheel',x:e.clientX,y:e.clientY,deltaY:e.deltaY,deltaMode:e.deltaMode},'*')},{capture:true,passive:false});document.addEventListener('contextmenu',e=>e.preventDefault(),true)})()</script>`;
-  return srcdoc.replace(/<\/body\s*>/i, `${bridge}</body>`);
+  // When running inside an opaque sandbox="allow-scripts" document (never combined
+  // with allow-same-origin), allow our inline input-bridge script in CSP.
+  const withBridgeCsp = srcdoc.replace(/script-src\s+'none'/i, "script-src 'unsafe-inline'");
+  return withBridgeCsp.replace(/<\/body\s*>/i, `${bridge}</body>`);
 }
 
 function zoomPreview(state: HtmlUiStateStore, node: HTMLDivElement, clientX: number, clientY: number, deltaY: number, deltaMode: number) {
@@ -78,16 +86,18 @@ function ResolutionSelect({ view, state }: { view: HtmlUiViewState; state: HtmlU
   </select>;
 }
 
-function HtmlUiPreview({ state, client }: Props) {
+function HtmlUiPreview({ state, client, onOpenContentBrowser }: Props) {
   const { t } = useTranslation();
   const view = useHtmlState(state);
-  const [document, setDocument] = useState<{ key: string; content: string; touchContent?: string } | null>(null);
+  const [document, setDocument] = useState<{ key: string; content: string; touchContent?: string; hasScripts: boolean } | null>(null);
   const [space, setSpace] = useState({ width: 0, height: 0 });
   const stage = useRef<HTMLDivElement>(null);
   const drag = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const temporaryPan = useRef(false);
   const [panning, setPanning] = useState(false);
   const iframe = useRef<HTMLIFrameElement>(null);
+  const detachFrameInput = useRef<(() => void) | null>(null);
+  useEffect(() => () => { detachFrameInput.current?.(); detachFrameInput.current = null; }, []);
   useEffect(() => {
     const node = stage.current;
     if (!node) return;
@@ -151,7 +161,7 @@ function HtmlUiPreview({ state, client }: Props) {
       if (file?.content == null) throw new Error(`HTML file is unavailable: ${current.path}`);
       const result = await resolveStandaloneHtml(file.content, file.path, read, controller.signal);
       if (controller.signal.aborted) return;
-      setDocument({ key, content: result.srcdoc, touchContent: result.touchSrcdoc });
+      setDocument({ key, content: result.srcdoc, touchContent: result.touchSrcdoc, hasScripts: result.hasScripts });
       state.update({ status: result.issues.length ? 'error' : 'ready', issues: result.issues, size: file.size, mtime: file.mtime });
     }).catch((error: unknown) => { if (!controller.signal.aborted) state.update({ status: 'error', issues: [error instanceof Error ? error.message : String(error)] }); });
     return () => controller.abort();
@@ -193,7 +203,87 @@ function HtmlUiPreview({ state, client }: Props) {
     setPanning(false);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
   };
-  const effectiveSrcdoc = srcdoc ? bridgeIframeInput(srcdoc) : '';
+  const hasScripts = document?.key === documentKey && document.hasScripts;
+  // On high-DPI displays (DPR > 1), scriptless HTML UI documents run with
+  // sandbox="allow-same-origin" and CSP script-src 'none' (no allow-scripts),
+  // keeping zero script execution while avoiding Chrome's DPR>1 opaque-origin
+  // OOPIF viewport halving. At DPR=1 or for scripted HTML documents, keep the
+  // opaque sandbox="allow-scripts" contract; the two flags are never combined.
+  const useSameOriginForRetina = !hasScripts && typeof window !== 'undefined' && window.devicePixelRatio > 1;
+  const sandboxAttr = useSameOriginForRetina ? 'allow-same-origin' : 'allow-scripts';
+  const effectiveSrcdoc = srcdoc ? (useSameOriginForRetina ? srcdoc : bridgeIframeInput(srcdoc)) : '';
+  const attachSameOriginFrameInput = () => {
+    detachFrameInput.current?.();
+    detachFrameInput.current = null;
+    if (!useSameOriginForRetina) return;
+    const frame = iframe.current;
+    const doc = frame?.contentDocument;
+    if (!frame || !doc) return;
+    let active = false;
+    let lastX = 0;
+    let lastY = 0;
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.button !== 1 && event.button !== 2) return;
+      active = true;
+      lastX = event.screenX;
+      lastY = event.screenY;
+      temporaryPan.current = true;
+      setPanning(true);
+      try { (event.target as Element | null)?.setPointerCapture?.(event.pointerId); } catch {}
+      event.preventDefault();
+    };
+    const onPointerMove = (event: PointerEvent) => {
+      if (!active) return;
+      const dx = event.screenX - lastX;
+      const dy = event.screenY - lastY;
+      lastX = event.screenX;
+      lastY = event.screenY;
+      if (dx || dy) state.panBy(dx, dy);
+      event.preventDefault();
+    };
+    const endFramePan = () => {
+      if (!active) return;
+      active = false;
+      temporaryPan.current = false;
+      setPanning(false);
+    };
+    const onWheel = (event: WheelEvent) => {
+      const node = stage.current;
+      if (!node || !frame.clientWidth || !frame.clientHeight) return;
+      event.preventDefault();
+      const bounds = frame.getBoundingClientRect();
+      zoomPreview(
+        state,
+        node,
+        bounds.left + event.clientX * bounds.width / frame.clientWidth,
+        bounds.top + event.clientY * bounds.height / frame.clientHeight,
+        event.deltaY,
+        event.deltaMode,
+      );
+    };
+    const onContextMenu = (event: MouseEvent) => event.preventDefault();
+    doc.addEventListener('pointerdown', onPointerDown, true);
+    doc.addEventListener('pointermove', onPointerMove, true);
+    doc.addEventListener('pointerup', endFramePan, true);
+    doc.addEventListener('pointercancel', endFramePan, true);
+    doc.addEventListener('wheel', onWheel, { capture: true, passive: false });
+    doc.addEventListener('contextmenu', onContextMenu, true);
+    detachFrameInput.current = () => {
+      endFramePan();
+      doc.removeEventListener('pointerdown', onPointerDown, true);
+      doc.removeEventListener('pointermove', onPointerMove, true);
+      doc.removeEventListener('pointerup', endFramePan, true);
+      doc.removeEventListener('pointercancel', endFramePan, true);
+      doc.removeEventListener('wheel', onWheel, true);
+      doc.removeEventListener('contextmenu', onContextMenu, true);
+    };
+  };
+  const openHtmlFileFromEmptyState = () => {
+    void Promise.resolve(onOpenContentBrowser?.()).then(() => {
+      const browser = window.document.querySelector<HTMLElement>('[data-testid="panel-content-browser"]');
+      browser?.focus?.();
+    });
+  };
   return <div className="html-preview" data-testid="html-ui-preview">
     <div className="html-preview-toolbar">
       <div className="html-preview-controls" role="toolbar" aria-label={t('view.html.viewport')}>
@@ -205,7 +295,7 @@ function HtmlUiPreview({ state, client }: Props) {
         <span className="html-orientation" role="group" aria-label={t('view.html.orientation')}>{ORIENTATIONS.map(([name, Icon]) => <button type="button" key={name} title={t(`view.html.${name}`)} aria-label={t(`view.html.${name}`)} aria-pressed={view.orientation === name} onClick={() => state.selectOrientation(name)}><Icon size={15}/></button>)}</span>
         <span className="html-interaction" role="group" aria-label={t('view.html.mode')}>{INTERACTIONS.map(([name, Icon]) => <button type="button" key={name} title={t(`view.html.${name}`)} aria-label={t(`view.html.${name}`)} aria-pressed={view.interaction === name} onClick={() => state.update({ interaction: name })}><Icon size={15}/>{t(`view.html.${name}`)}</button>)}</span>
         <button type="button" title={t('view.html.fit')} aria-label={t('view.html.fit')} aria-pressed={view.zoom === 'fit'} onClick={() => state.setZoom('fit')}><Scan size={15}/></button>
-        <button type="button" title="100%" aria-label="100%" aria-pressed={view.zoom === 'actual'} onClick={() => state.setZoom('actual')}>100%</button>
+        <button type="button" title="100%" aria-label="100%" aria-pressed={view.zoom === 'actual'} onClick={() => state.setZoom('actual', actualZoomPan(space, extent))}>100%</button>
         <button type="button" title={t('view.html.refresh')} aria-label={t('view.html.refresh')} onClick={() => state.update({ revision: view.revision + 1 })}><RefreshCw size={15}/></button>
       </div>
     </div>
@@ -213,16 +303,16 @@ function HtmlUiPreview({ state, client }: Props) {
       {view.file && srcdoc ? <div className="html-preview-scale" style={{ width: extent.width * scale, height: extent.height * scale, transform: `translate(-50%, -50%) translate(${view.pan.x}px, ${view.pan.y}px)` }}><div className={`html-preview-device is-${view.device}${phone && landscape ? ' is-landscape' : ''}`} style={{ width: extent.width, height: extent.height, transform: `scale(${scale})` }}>
         <div className="html-preview-frame" style={{ width: extent.width, height: extent.height - (view.device === 'desktop' ? 64 : 0) }}>
           {phone ? <div className="html-preview-notch" aria-hidden="true"/> : null}
-          <iframe ref={iframe} key={`${view.file.path}:${view.revision}`} title={view.file.path} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={effectiveSrcdoc} style={{ width: view.width, height: view.height }} />
+          <iframe ref={iframe} key={`${view.file.path}:${view.revision}:${sandboxAttr}`} title={view.file.path} sandbox={sandboxAttr} referrerPolicy="no-referrer" srcDoc={effectiveSrcdoc} onLoad={attachSameOriginFrameInput} style={{ width: view.width, height: view.height }} />
           {view.interaction === 'pan' ? <div className="html-preview-shield" style={{ width: view.width, height: view.height }} aria-hidden="true"/> : null}
           {phone ? <div className="html-preview-home" aria-hidden="true"/> : null}
           {view.device === 'tablet' ? <div className="html-preview-camera" aria-hidden="true"/> : null}
           {view.device === 'desktop' ? <div className="html-preview-monitor-led" aria-hidden="true"/> : null}
         </div>
         {view.device === 'desktop' ? <div className="html-preview-stand" aria-hidden="true"/> : null}
-      </div></div> : <div className="html-preview-placeholder" role="status">{view.status === 'loading' ? t('view.html.loading') : view.file ? t('view.html.failed') : t('view.html.empty')}</div>}
+      </div></div> : <div className="html-preview-placeholder" role="status">{view.status === 'loading' ? t('view.html.loading') : view.file ? t('view.html.failed') : <button type="button" className="html-preview-empty-action" data-testid="html-ui-open-file-button" onPointerDown={(event) => event.stopPropagation()} onClick={openHtmlFileFromEmptyState}><FolderOpen size={15} aria-hidden="true"/><span>{t('view.html.empty')}</span></button>}</div>}
     </div>
-    <div className="html-preview-footer"><span>{Math.round(scale * 100)}%</span>{view.status === 'error' ? <span role="status"><AlertTriangle size={14}/>{t('view.html.issueCount', { count: view.issues.length })}</span> : null}</div>
+    <div className="html-preview-footer"><span className="html-preview-zoom-badge">{Math.round(scale * 100)}%</span>{view.status === 'error' ? <span role="status"><AlertTriangle size={14}/>{t('view.html.issueCount', { count: view.issues.length })}</span> : null}</div>
   </div>;
 }
 
@@ -253,10 +343,13 @@ function HtmlUiInspector({ state, client }: Props) {
     }).catch((error: unknown) => { if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : String(error)); });
     return () => controller.abort();
   }, [client, view.file?.path, view.file?.projectId, view.revision]);
+  const activePath = selected?.path ?? view.file?.path;
+  const activeSize = selected?.file?.size ?? view.size;
+  const activeMtime = selected?.file?.mtime ?? view.mtime;
   return <div className="html-inspector" data-testid="html-ui-inspector">
-    <header className="html-source-header"><div className="html-source-file"><strong title={view.file?.path}>{view.file?.path?.split('/').at(-1) ?? t('view.html.file')}</strong><span>{view.size == null ? '' : `${(view.size / 1024).toFixed(1)} KB`} {view.mtime == null ? '' : new Date(view.mtime).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US')}</span></div></header>
+    <header className="html-source-header"><div className="html-source-file"><strong title={activePath}>{activePath?.split('/').at(-1) ?? t('view.html.file')}</strong><span>{activeSize == null ? '' : `${(activeSize / 1024).toFixed(1)} KB`} {activeMtime == null ? '' : new Date(activeMtime).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US')}</span></div></header>
     <nav className="html-source-tabs" aria-label={t('view.html.sourceFiles')}>{files.map((file) => <button key={file.path} className={selected?.path === file.path ? 'is-selected' : ''} title={file.path} aria-current={selected?.path === file.path ? 'page' : undefined} onClick={() => setSelectedPath(file.path)}>{file.path.split('/').at(-1)}</button>)}</nav>
-    <div className="html-source-reader" aria-label={t('view.html.preview')}><CodeHighlight content={selected?.file?.content || (selected ? t('view.html.emptySource') : '')} lang={selected ? selected.kind === 'style' ? 'css' : 'html' : null} name={selected?.path} wrap={false}/></div>
+    <div className="html-source-reader" aria-label={t('view.html.preview')}><CodeHighlight content={selected?.file?.content || (selected ? t('view.html.emptySource') : '')} lang={selected ? selected.kind === 'style' ? 'css' : 'html' : null} name={selected?.path} wrap/></div>
     <footer className="html-source-footer">{loadError || view.issues.length ? <span className="html-status-error" role="alert">{loadError || t('view.html.issueCount', { count: view.issues.length })}</span> : null}{view.issues.length ? <ul className="html-issues">{view.issues.map((issue, index) => <li key={`${index}:${issue}`}>{issue}</li>)}</ul> : null}<span>{selected?.file ? new Date(selected.file.mtime).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US') : ''}</span></footer>
   </div>;
 }

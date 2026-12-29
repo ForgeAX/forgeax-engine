@@ -1,13 +1,13 @@
 {
-  "contentKey": "f93431f5bd966f8aa0081f20c1f0a793685188628aedeb35ba6413b1c3275f89",
+  "contentKey": "78926048ccd587b190eeda933d09bda9afb49ae1cdb841962dcf3622c7d31989",
   "inputHashes": {
-    "package.json": "b2dcd0132b9526da4bb0549106da34e183c705cf9f914f8eab7986700c87373b",
+    "package.json": "898ca8e6479ec32ef120072dbc800a361bdfa41276c71b127388712074d8228f",
     "scripts/source.json": "128ccf7fd6c51b59cf8337955ea86fc4cb2d8d2a556a8ffc004966c08b35efff",
     "scripts/build-wasm.mjs": "2628df1671b4b56f1b30821744d740edc534e062d250a2d600c841a51b64801f",
     "scripts/prepare-rapier-source.mjs": "bc21032163405647ec5432048856bfb89a7f1f18cb799023323a3eda81ed74c7",
     "scripts/native-init.js": "4b48c2123433d6fe079607b7527a12b5b3791be653fd76779ab4c5c814d6c732",
     "scripts/build-declarations.mjs": "12d720d5b612558e670259f51a9c62d0f722b9d28f5040da87779323050fd10c",
-    "scripts/build-simd-payload.mjs": "886dfd41654a45f90c11ad7628a724ea42a6aec5cc570de5ec6e768f4c30422d",
+    "scripts/build-simd-payload.mjs": "9114047b9b41aba781c64028e1b84e5280cd07351836e5d5bbffc9cff3d4c79e",
     "scripts/native-tests.Cargo.toml": "f8d74ad9d57a7bf997d483569036d83f919a81935a5af2c33c6409f9a0b9ce3a",
     "scripts/native-tests.Cargo.lock": "50db2486bc3393e27617d248456cfe396605880c253990f7a59853c94ce93582",
     "src/__tests__/contact-point-velocity.native.rs": "295079ce299dfc45645371e12c890f254e793ee4487ee57faa2669db58e32ac5",
@@ -39,11 +39,12 @@
   "artifacts": {
     "LICENSE": "4c05555705e3efde601fb1252ae48f1d63992af8a8fb8947745b7fa834e8f519",
     "rapier-native.d.mts": "24af2f779a154d792bb1f0a7fb90d4f495b3e63b046d9a476f068e398806c3de",
-    "rapier-native.mjs": "098726c198db4defa4ca7971d4d8c990b022c10229001dba35e888bb0b05ea4e",
+    "rapier-native.mjs": "cd699f9c9145ab848a343a0c72f3959cfaa9d8dc3ba96aa616387c335592d2ca",
     "rapier-simd.d.mts": "39c971b29a1204ea466e1d0f27de2ef26f2e12f25ffc4e09db8ab2428d817348",
-    "rapier-simd.mjs": "ce0ea3a52faf6e48f8e058ea818bf772aaad669f98183953856eabc9a99bb818",
+    "rapier-simd.mjs": "c837c38eb275857bda99b7d1f600711a1786520797f3d09a147ca3b3b3e27cc8",
+    "rapier-simd.wasm": "c5b5c1e8e0a459e31ce0f904d71f608082b828bb6c087e81c4dd3441bcd55b8a",
     "rapier.d.mts": "0d7a9a475395a957b059163f0cdeb0d704d427465670fa19f9b85c66da2d78c9",
     "rapier.mjs": "01044687fb7236fdf22d5318530f4b8bb87bb717d3d9d3a430faf2bdd0e9e3bc",
-    "rapier.wasm": "1d3c79453261fd7f02c03fb35bad73bebc9e7039278bf6b7e4df9a222a931d2e"
+    "rapier.wasm": "91ca08cce9811caa1fe690cd287523068a2bad75e98759109c8d5b7f5d609d6e"
   }
 }

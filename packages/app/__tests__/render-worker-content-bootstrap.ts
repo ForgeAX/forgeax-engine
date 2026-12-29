@@ -16,6 +16,7 @@ import {
 } from '@forgeax/engine-render';
 import { GlyphText } from '@forgeax/engine-render/authoring';
 import { VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-assets-runtime';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { ok, type FontAsset, type TextureAsset } from '@forgeax/engine-types';
 import type { ExecutionBootstrapEntry } from '../src/execution/bootstrap-entry';
@@ -60,6 +61,7 @@ const entry: ExecutionBootstrapEntry = (data) => {
   };
   return {
     features: [feature],
+    renderPlugins: [standard3dBrowserPlugin()],
     configureRenderer(value) {
       renderer = value;
       renderer.subscribe((event) => {

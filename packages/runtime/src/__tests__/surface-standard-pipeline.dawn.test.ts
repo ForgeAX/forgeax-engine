@@ -18,6 +18,7 @@ import {
   type Renderer,
   type RenderFrameInput,
 } from '@forgeax/engine-render';
+import { cloudSyncPlugin } from '@forgeax/engine-render/cloud';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset } from '@forgeax/engine-types';
@@ -1634,6 +1635,7 @@ describe('Standard Surface runtime Dawn publication', () => {
       throw new Error('FORGEAX_SURFACE_RHI_CAPTURE_FRAME_ID must be a positive safe integer');
     if (captureRoot !== undefined) recorder = attachRecorder(captureWebgpu).unwrap();
     const captureRecorder = recorder;
+    cloudSyncPlugin.install();
     const constructed = await constructRuntimeRendererHost(
       dawnCanvas,
       {

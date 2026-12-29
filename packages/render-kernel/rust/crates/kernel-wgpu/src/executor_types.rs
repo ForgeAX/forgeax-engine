@@ -1,5 +1,6 @@
 //! Internal resource state types, dense slot table, and wgpu state/view parsers for `WgpuKernelExecutor`.
 
+use super::executor_pipelines::{SplitStreamBinding, MAX_SPLIT_VERTEX_STREAMS};
 use crate::types::{
     NativeBlendComponent, NativeBlendState, NativeCustomMaterialBinding,
     NativeMeshVertexStreamDesc, NativeShaderProgramDesc, NativeVertexAttribute,
@@ -215,9 +216,23 @@ pub(crate) struct SelectedVertexStream {
     pub(super) attributes: Vec<NativeVertexAttribute>,
 }
 
+/// Canonical layout signature of a mesh's split vertex streams (stride + attributes only,
+/// independent of mesh-specific buffer offsets/sizes), interned into a compact `u32` ID.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SplitStreamSigEntry {
+    pub(crate) stride: u64,
+    pub(crate) attributes: Vec<NativeVertexAttribute>,
+}
+
+pub(crate) type SplitStreamLayoutSig = Vec<SplitStreamSigEntry>;
+
 pub(super) struct SplitPipeline {
     pub(super) colors: Vec<wgpu::TextureFormat>,
     pub(super) layout: Vec<SelectedVertexStream>,
+    /// Interned mesh `split_layout_id`s verified to match `layout` under this shader & pass.
+    pub(super) layout_ids: Vec<u32>,
+    pub(super) bindings: [SplitStreamBinding; MAX_SPLIT_VERTEX_STREAMS],
+    pub(super) binding_count: usize,
     pub(super) entry: PsoEntry,
 }
 
@@ -242,11 +257,18 @@ pub(crate) struct NativeMesh {
     pub(crate) vertex_stride: u64,
     /// Original total vertex bytes per vertex across all streams (`vb_bytes / vertex_count`).
     pub(crate) raw_vertex_stride: u64,
+    /// Compact interned ID for split vertex stream layout (`0` = interleaved / non-split).
+    pub(crate) split_layout_id: u32,
+    /// Per-stream `(byte_offset, byte_size)` ranges in `vb` for zero-HashMap draw binding.
+    pub(crate) split_stream_ranges: Vec<(u64, u64)>,
     pub(crate) index_count: u32,
     pub(crate) is_uint32_index: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) topology: u8,
     pub(crate) version: u64,
+    /// True only when vertex/index contents have been mutated after creation (`update_mesh_vertices`
+    /// / `update_mesh_indices`), never on static stream or cooked card metadata registration.
+    pub(crate) is_dynamic_geometry: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) rt_indices: Option<Vec<u32>>,
     /// Packed 48-byte (`[u32; 12]`) per-triangle RT attributes (UV0, smooth normals, face normal/tangent, UV density).
@@ -257,10 +279,15 @@ pub(crate) struct NativeMesh {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) submesh_local_bounds: Option<Vec<([f32; 3], [f32; 3])>>,
     /// Adaptive multi-card build templates per submesh (or a 1-element list for single-submesh
-    /// meshes), lazily computed once during `ensure_rt_mesh_tables`.
+    /// meshes), lazily computed once during `ensure_rt_mesh_tables` or pre-populated from a cooked
+    /// offline `MeshCardLayout` artifact during `create_mesh`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) submesh_card_templates:
         Option<Vec<crate::surface_cache_card_build::MeshCardBuildTemplate>>,
+    /// True when `submesh_card_templates` came from a cooked offline `MeshCardLayout` artifact
+    /// so split-stream metadata registration preserves it and runtime voxel-DDA rebuild is skipped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) has_cooked_card_templates: bool,
 }
 
 #[derive(Clone)]
@@ -293,6 +320,9 @@ pub(crate) struct NativeShader {
     pub(super) fragment_module: Option<wgpu::ShaderModule>,
     pub(super) last_module_use_frame: u64,
     pub(super) has_compiled_pso: bool,
+    /// Monotonic revision bumped whenever this shader slot is installed or re-specialized so
+    /// auto-layout bind-group caches (e.g. RT WPO compute) never reuse a stale pipeline BGL.
+    pub(crate) revision: u64,
     pub(super) desc: NativeShaderProgramDesc,
     pub(super) max_vertex_stream_count: Option<u32>,
     pub(super) dynamic_uniform_sizes: HashMap<(u32, u32), u64>,

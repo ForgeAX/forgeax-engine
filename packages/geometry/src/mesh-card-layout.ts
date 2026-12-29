@@ -394,6 +394,7 @@ export async function buildMeshCardLayout(
     bounds: { min, max },
     cards,
     sidednessDigest: await meshCardSidednessDigest(sidedness),
+    mostlyTwoSided,
     sampling: {
       resolution,
       spacing,

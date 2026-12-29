@@ -56,6 +56,7 @@ import {
 } from '../hierarchy-filters.ts';
 import {
   HIERARCHY_SCENE_FOLDER_ID,
+  isBrowsableSceneAsset,
   isSceneRootRow,
   sceneTreeComponentFilters,
   normalizeSceneTreeRows,
@@ -171,6 +172,7 @@ function HierarchyContextMenu({ state, close }: { state: Exclude<MenuState, null
               data-danger={item.danger || undefined}
               data-forge={item.forge || undefined}
               disabled={item.disabled}
+              aria-disabled={item.disabled ? 'true' : undefined}
               onClick={event => {
                 if (item.children) {
                   setSubmenu(submenu === item.id ? null : item.id);
@@ -406,6 +408,8 @@ function SceneTreeRowsPanel({
   const [headerMenuAnchor, setHeaderMenuAnchor] = useState<AnchorRect | null>(null);
   const filterButtonRef = useRef<HTMLButtonElement>(null);
   const settingsButtonRef = useRef<HTMLButtonElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const lastScrolledEntityRef = useRef<string | null>(null);
   const [contextMenu, setContextMenu] = useState<MenuState>(null);
   const menuObservation = useRef<ReturnType<typeof createWorkspaceObservation> | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -433,9 +437,30 @@ function SceneTreeRowsPanel({
       const entityIds: string[] = JSON.parse(externalSelectionKey);
       setSelected(new Set(entityIds.length > 0 ? entityIds.filter(id => rows.some(row => row.id === id)) : [externalEntityId]));
       setAnchor(externalEntityId);
+      const targetIndex = rows.findIndex((row) => row.id === externalEntityId);
+      if (targetIndex > 0) {
+        let depth = rows[targetIndex]!.depth;
+        const ancestors: string[] = [];
+        for (let i = targetIndex - 1; i >= 0 && depth > 0; i--) {
+          const candidate = rows[i]!;
+          if (candidate.depth < depth) {
+            if (candidate.hasChildren) ancestors.push(candidate.id);
+            depth = candidate.depth;
+          }
+        }
+        if (ancestors.length > 0) {
+          setExpanded((current) => {
+            if (ancestors.every((id) => current.has(id))) return current;
+            const next = new Set(current);
+            for (const id of ancestors) next.add(id);
+            return next;
+          });
+        }
+      }
     } else if (!externalEntityId) {
       setSelected(new Set());
       setAnchor(null);
+      lastScrolledEntityRef.current = null;
     }
   }, [externalEntityId, externalSelectionKey, rows]);
 
@@ -497,6 +522,34 @@ function SceneTreeRowsPanel({
       return !hiddenByParent;
     });
   }, [expanded, filters, query, rowLabel, rows, typeLabelFor]);
+
+  useEffect(() => {
+    if (!externalEntityId || lastScrolledEntityRef.current === externalEntityId) return;
+    const body = bodyRef.current;
+    if (!body) return;
+    const rowsInDom = body.querySelectorAll<HTMLElement>('[data-testid^="hier-row-"]');
+    const expectedTestId = `hier-row-${externalEntityId}`;
+    let targetEl: HTMLElement | null = null;
+    for (const candidate of rowsInDom) {
+      if (candidate.dataset.testid === expectedTestId) {
+        targetEl = candidate;
+        break;
+      }
+    }
+    if (!targetEl) return;
+    lastScrolledEntityRef.current = externalEntityId;
+    if (body.clientHeight > 0 && targetEl.offsetHeight > 0) {
+      const bodyRect = body.getBoundingClientRect();
+      const rowRect = targetEl.getBoundingClientRect();
+      if (rowRect.top < bodyRect.top) {
+        body.scrollTop = Math.max(0, body.scrollTop - (bodyRect.top - rowRect.top) - 8);
+      } else if (rowRect.bottom > bodyRect.bottom) {
+        body.scrollTop = Math.max(0, body.scrollTop + (rowRect.bottom - bodyRect.bottom) + 8);
+      }
+    } else if (typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ block: 'nearest' });
+    }
+  }, [externalEntityId, visibleRows]);
 
   const selectRow = (row: HierarchyRow, event: MouseEvent) => {
     if (row.kind === 'folder') {
@@ -571,24 +624,43 @@ function SceneTreeRowsPanel({
       if (!observation.signal.aborted) setActionError(String(error));
     }).finally(() => observation.dispose());
   };
-  const rowMenu = (row: HierarchyRow, asset?: WorkspaceAsset, pending = false, failure?: string): MenuItem[] => [
-    { kind: 'title', label: `${rowLabel(row)}${pending ? ` · ${t('sceneTree.menu.resolvingAsset')}` : ''}`, icon: <RowIcon row={row} /> },
-    ...(row.kind === 'entity' && !isSceneRootRow(row) ? [
-      { kind: 'item' as const, id: SCENE_TREE_ACTIONS.browseAsset, label: t('sceneTree.menu.browseToAsset'), icon: <FolderSearch size={14} />,
-        disabled: !asset || !canBrowseAsset?.(),
-        title: pending ? t('sceneTree.menu.resolvingAsset') : failure ?? (!asset ? t('sceneTree.menu.assetIdentityUnavailable')
-          : !canBrowseAsset?.() ? t('sceneTree.menu.assetBrowserUnavailable') : undefined),
-        action: () => { if (asset) runAssetAction(asset, 'browse'); } },
-      { kind: 'item' as const, id: SCENE_TREE_ACTIONS.editAsset,
-        label: asset ? t('sceneTree.menu.editAssetNamed', { name: resourceAssetName(asset) ?? asset.guid }) : t('sceneTree.menu.editAsset'),
-        icon: <PencilLine size={14} />, disabled: !asset,
-        title: pending ? t('sceneTree.menu.resolvingAsset') : failure ?? (!asset ? t('sceneTree.menu.assetIdentityUnavailable') : undefined),
-        action: () => { if (asset) runAssetAction(asset, 'edit'); } },
-      { kind: 'separator' as const },
-    ] : []),
-    { kind: 'item', id: 'copy-json', label: t('sceneTree.menu.copyJson'), icon: <Braces size={14} />, action: () => void writeClipboard(JSON.stringify(row, null, 2)) },
-    { kind: 'item', id: 'focus', label: t('sceneTree.menu.focusInViewport'), icon: <Crosshair size={14} />, shortcut: 'F', disabled: !workspace?.preview || isSceneRootRow(row), action: () => { const target = workspace?.preview?.target; if (target) void client.call('entity.focus', { entityId: row.id, targetId: target.targetId, targetGeneration: target.generation }); } },
-  ];
+  const rowMenu = (row: HierarchyRow, asset?: WorkspaceAsset, pending = false, failure?: string): MenuItem[] => {
+    const browsableAsset = isBrowsableSceneAsset(asset) ? asset : undefined;
+    return [
+      { kind: 'title', label: `${rowLabel(row)}${pending ? ` · ${t('sceneTree.menu.resolvingAsset')}` : ''}`, icon: <RowIcon row={row} /> },
+      ...(row.kind === 'entity' && !isSceneRootRow(row) ? [
+        { kind: 'item' as const, id: SCENE_TREE_ACTIONS.browseAsset, label: t('sceneTree.menu.browseToAsset'), icon: <FolderSearch size={14} />,
+          disabled: !browsableAsset || !canBrowseAsset?.(),
+          title: pending ? t('sceneTree.menu.resolvingAsset') : failure ?? (!browsableAsset ? t('sceneTree.menu.assetIdentityUnavailable')
+            : !canBrowseAsset?.() ? t('sceneTree.menu.assetBrowserUnavailable') : undefined),
+          action: () => { if (browsableAsset) runAssetAction(browsableAsset, 'browse'); } },
+        { kind: 'item' as const, id: SCENE_TREE_ACTIONS.editAsset,
+          label: browsableAsset ? t('sceneTree.menu.editAssetNamed', { name: resourceAssetName(browsableAsset) ?? browsableAsset.guid }) : t('sceneTree.menu.editAsset'),
+          icon: <PencilLine size={14} />, disabled: !browsableAsset,
+          title: pending ? t('sceneTree.menu.resolvingAsset') : failure ?? (!browsableAsset ? t('sceneTree.menu.assetIdentityUnavailable') : undefined),
+          action: () => { if (browsableAsset) runAssetAction(browsableAsset, 'edit'); } },
+        { kind: 'separator' as const },
+      ] : []),
+      { kind: 'item', id: 'copy-json', label: t('sceneTree.menu.copyJson'), icon: <Braces size={14} />, action: () => void writeClipboard(JSON.stringify(row, null, 2)) },
+      (() => {
+        const missingTransform = Array.isArray(row.componentNames) && row.componentNames.length > 0 && !row.componentNames.includes('Transform');
+        return {
+          kind: 'item' as const,
+          id: 'focus',
+          label: t('sceneTree.menu.focusInViewport'),
+          icon: <Crosshair size={14} />,
+          shortcut: 'F',
+          disabled: !workspace?.preview || isSceneRootRow(row) || missingTransform,
+          title: missingTransform ? t('sceneTree.menu.focusNoTransform') : undefined,
+          action: () => {
+            if (missingTransform) return;
+            const target = workspace?.preview?.target;
+            if (target) void client.call('entity.focus', { entityId: row.id, targetId: target.targetId, targetGeneration: target.generation });
+          },
+        };
+      })(),
+    ];
+  };
   const showMeshContext = (event: MouseEvent, row: HierarchyRow) => {
     showContext(event, rowMenu(row, undefined, true), row.id);
     const projectId = workspace?.project?.id;
@@ -711,6 +783,7 @@ function SceneTreeRowsPanel({
       </div>
       {actionError ? <div className="hier-action-error" role="alert">{actionError}</div> : null}
       <div
+        ref={bodyRef}
         className="ol-body"
         data-testid="hier-root-dropzone"
         onClick={(event) => {

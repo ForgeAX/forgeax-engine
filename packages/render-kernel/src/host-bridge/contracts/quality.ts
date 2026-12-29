@@ -27,8 +27,6 @@ export const RENDERING_REQUIREMENT_KEYS = [
   'featureReadOnlyDepthBatching',
   'roughRefraction',
   'atmosphereLutModel',
-  'cloudMode0Model',
-  'realtimeSkyCapture',
   'outputContract',
   'atmosphere',
   'subsurfaceQuality',
@@ -102,9 +100,14 @@ export interface LumenScalabilityBudgets {
   readonly rcTraceBudget: number;
   readonly reflectionsEnabled: boolean;
   readonly maxReflectionRoughness: number;
-  readonly maxReflectionBounces: 1 | 2;
+  readonly maxReflectionBounces: number;
   readonly hitLightingAllowed: boolean;
   readonly lightingMode: 'surface-cache' | 'hit-lighting-for-reflections';
+  /** UE 5.9.0 `SingleLayerWaterRendering.cpp`: Single-Layer Water reflections allowed at High/Epic/Cinematic (`false` Low/Medium). */
+  readonly waterReflectionsAllowed: boolean;
+  /** UE 5.9.0 `BaseScalability.ini:580-593` `r.Lumen.TranslucencyReflections.FrontLayer.Allow` (`false` Low/Medium/High, `true` Epic/Cinematic). */
+  readonly frontLayerReflectionsAllowed: boolean;
+  /** Backward-compatible secondary-reflection summary (`waterReflectionsAllowed || frontLayerReflectionsAllowed`). */
   readonly secondaryReflectionsAllowed: boolean;
   readonly rtSkinningEnabled: boolean;
   readonly maxDynamicBlasUpdatesPerFrame: number;
@@ -138,10 +141,22 @@ export interface LumenScalabilityBudgets {
   readonly shortRangeAoSliceCount: 1 | 2;
   /** UE 5.9.0 `r.Lumen.ScreenProbeGather.ShortRangeAO.BentNormal` (`false` low/med, `true` high/ultra). */
   readonly shortRangeAoBentNormal: boolean;
-  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.GridPixelSize` (`64` low/med, `32` high/ultra). */
-  readonly tvGridPixelSize: 32 | 64;
-  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.SpatialFilter` (`false` low, `true` med/high/ultra). */
+  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.ShortRangeAO.HardwareRayTracing` (`false` default across all tiers). */
+  readonly shortRangeAoHardwareRayTracing?: boolean | undefined;
+  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.GridPixelSize` (`128` med, `64` high, `32` epic/cine). */
+  readonly tvGridPixelSize: 32 | 64 | 128;
+  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.SpatialFilter` (`false` low/med, `true` high/epic/cine). */
   readonly tvSpatialFilter: boolean;
+  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.TraceFromVolume` (`false` med/high, `true` epic/cine). */
+  readonly tvTraceFromVolume?: boolean | undefined;
+  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.RadianceCache.GridResolution` (`12` med, `24` high/epic/cine). */
+  readonly tvRcGridRes?: 12 | 24 | undefined;
+  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.RadianceCache.ProbeResolution` (`8` med/high/epic, `16` cine). */
+  readonly tvRcProbeResolution?: 8 | 16 | undefined;
+  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.RadianceCache.NumProbesToTraceBudget` (`30` med, `70` high, `100` epic, `350` cine). */
+  readonly tvRcTraceBudget?: number | undefined;
+  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.TracingOctahedronResolution` (`3` med/high/epic, `4` cine). */
+  readonly tvTracingOctRes?: 3 | 4 | undefined;
   /** UE 5.9.0 `r.Lumen.Reflections.MaxRoughnessToTraceForFoliage` (`0.2` med, `0.4` high/ultra). */
   readonly reflMaxRoughnessForFoliage: number;
   /** UE 5.9.0 `r.Lumen.TranslucencyReflections.FrontLayer.Enable` (`false` low/med/high, `true` ultra). */
@@ -200,11 +215,13 @@ export interface PostProcessScalabilityTierConfig {
 }
 
 /**
- * Post-processing scalability budgets attached to `RenderQualityBudgets`, combining the 5-tier
- * scalability entry with ForgeAX's AO multi-bounce flag (`aoLevel !== 'low'`).
+ * The resolved tier includes the AO multi-bounce flag and an optional camera contrast default.
+ * Authored local exposure remains independent of this default on every tier.
  */
 export interface PostProcessScalabilityBudgets extends PostProcessScalabilityTierConfig {
   readonly aoMultiBounce: boolean;
+  /** Highlight and shadow contrast for cameras that request the quality default. */
+  readonly defaultLocalExposureContrastScale?: number;
 }
 
 export interface RenderQualityGroups {
@@ -304,8 +321,14 @@ const LUMEN_GI_OFF = Object.freeze({
   shortRangeAoDownsampleFactor: 1 as const,
   shortRangeAoSliceCount: 1 as const,
   shortRangeAoBentNormal: false,
+  shortRangeAoHardwareRayTracing: false,
   tvGridPixelSize: 64 as const,
   tvSpatialFilter: false,
+  tvTraceFromVolume: false,
+  tvRcGridRes: 12 as const,
+  tvRcProbeResolution: 8 as const,
+  tvRcTraceBudget: 30,
+  tvTracingOctRes: 3 as const,
   tlasBuildMode: 'fast-build' as const,
   skeletalMeshCards: false,
 });
@@ -336,8 +359,14 @@ const LUMEN_GI_CINEMATIC = Object.freeze({
   shortRangeAoDownsampleFactor: 1 as const,
   shortRangeAoSliceCount: 2 as const,
   shortRangeAoBentNormal: true,
+  shortRangeAoHardwareRayTracing: false,
   tvGridPixelSize: 32 as const,
   tvSpatialFilter: true,
+  tvTraceFromVolume: true,
+  tvRcGridRes: 24 as const,
+  tvRcProbeResolution: 16 as const,
+  tvRcTraceBudget: 350,
+  tvTracingOctRes: 4 as const,
   tlasBuildMode: 'fast-trace' as const,
   skeletalMeshCards: true,
 });
@@ -373,8 +402,14 @@ const LUMEN_GI_TIER_TABLE = {
     shortRangeAoDownsampleFactor: 1 as const,
     shortRangeAoSliceCount: 1 as const,
     shortRangeAoBentNormal: false,
-    tvGridPixelSize: 64 as const,
+    shortRangeAoHardwareRayTracing: false,
+    tvGridPixelSize: 128 as const,
     tvSpatialFilter: false,
+    tvTraceFromVolume: false,
+    tvRcGridRes: 12 as const,
+    tvRcProbeResolution: 8 as const,
+    tvRcTraceBudget: 30,
+    tvTracingOctRes: 3 as const,
     tlasBuildMode: 'fast-build' as const,
     skeletalMeshCards: false,
   }),
@@ -405,8 +440,14 @@ const LUMEN_GI_TIER_TABLE = {
     shortRangeAoDownsampleFactor: 2 as const,
     shortRangeAoSliceCount: 2 as const,
     shortRangeAoBentNormal: false,
+    shortRangeAoHardwareRayTracing: false,
     tvGridPixelSize: 64 as const,
     tvSpatialFilter: true,
+    tvTraceFromVolume: false,
+    tvRcGridRes: 24 as const,
+    tvRcProbeResolution: 8 as const,
+    tvRcTraceBudget: 70,
+    tvTracingOctRes: 3 as const,
     tlasBuildMode: 'fast-build' as const,
     skeletalMeshCards: true,
   }),
@@ -437,8 +478,14 @@ const LUMEN_GI_TIER_TABLE = {
     shortRangeAoDownsampleFactor: 1 as const,
     shortRangeAoSliceCount: 2 as const,
     shortRangeAoBentNormal: true,
+    shortRangeAoHardwareRayTracing: false,
     tvGridPixelSize: 32 as const,
     tvSpatialFilter: true,
+    tvTraceFromVolume: true,
+    tvRcGridRes: 24 as const,
+    tvRcProbeResolution: 8 as const,
+    tvRcTraceBudget: 100,
+    tvTracingOctRes: 3 as const,
     tlasBuildMode: 'fast-trace' as const,
     skeletalMeshCards: true,
   }),
@@ -452,6 +499,8 @@ const LUMEN_REFL_DISABLED = Object.freeze({
   reflectionsDownsampleFactor: 2 as const,
   maxReflectionRoughness: 0.25,
   maxReflectionBounces: 1 as const,
+  waterReflectionsAllowed: false,
+  frontLayerReflectionsAllowed: false,
   secondaryReflectionsAllowed: false,
   reflMaxRoughnessForFoliage: 0.2,
   reflFrontLayerEnable: false,
@@ -462,6 +511,8 @@ const LUMEN_REFL_CINEMATIC = Object.freeze({
   reflectionsDownsampleFactor: 1 as const,
   maxReflectionRoughness: 0.4,
   maxReflectionBounces: 2 as const,
+  waterReflectionsAllowed: true,
+  frontLayerReflectionsAllowed: true,
   secondaryReflectionsAllowed: true,
   reflMaxRoughnessForFoliage: 0.4,
   reflFrontLayerEnable: true,
@@ -471,13 +522,16 @@ const LUMEN_REFL_TIER_TABLE = {
   // UE 5.9.0 ReflectionQuality@0/@1: r.Lumen.Reflections.Allow=0
   low: LUMEN_REFL_DISABLED,
   medium: LUMEN_REFL_DISABLED,
-  // UE 5.9.0 ReflectionQuality@2 (High): Reflections.Allow=1, DownsampleFactor=2
+  // UE 5.9.0 ReflectionQuality@2 (High): Reflections.Allow=1, DownsampleFactor=2,
+  // Single-Layer Water reflections allowed (`SingleLayerWaterRendering.cpp`), FrontLayer.Allow=0.
   high: Object.freeze({
     reflectionsEnabled: true,
     reflectionsDownsampleFactor: 2 as const,
     maxReflectionRoughness: 0.25,
     maxReflectionBounces: 1 as const,
-    secondaryReflectionsAllowed: false,
+    waterReflectionsAllowed: true,
+    frontLayerReflectionsAllowed: false,
+    secondaryReflectionsAllowed: true,
     reflMaxRoughnessForFoliage: 0.2,
     reflFrontLayerEnable: false,
   }),
@@ -487,6 +541,8 @@ const LUMEN_REFL_TIER_TABLE = {
     reflectionsDownsampleFactor: 1 as const,
     maxReflectionRoughness: 0.4,
     maxReflectionBounces: 2 as const,
+    waterReflectionsAllowed: true,
+    frontLayerReflectionsAllowed: true,
     secondaryReflectionsAllowed: true,
     reflMaxRoughnessForFoliage: 0.4,
     reflFrontLayerEnable: false,
@@ -713,6 +769,9 @@ export function resolvePostProcessScalabilityBudgets(
   );
   return Object.freeze({
     ...shadingTier,
+    ...(shadingTier.tier >= 2 && !isMobileScalabilityPlatform(platform) && platform !== 'unknown'
+      ? { defaultLocalExposureContrastScale: 0.8 }
+      : {}),
     ambientOcclusionLevels: aoTier.ambientOcclusionLevels,
     ambientOcclusionMaxQuality: aoTier.ambientOcclusionMaxQuality,
     ambientOcclusionMipLevelFactor: aoTier.ambientOcclusionMipLevelFactor,
@@ -736,6 +795,8 @@ export function resolveLumenScalabilityBudgets(
     reflectionsDownsampleFactor: reflTier.reflectionsDownsampleFactor,
     maxReflectionRoughness: reflTier.maxReflectionRoughness,
     maxReflectionBounces: reflTier.maxReflectionBounces,
+    waterReflectionsAllowed: giActive && reflTier.waterReflectionsAllowed,
+    frontLayerReflectionsAllowed: giActive && reflTier.frontLayerReflectionsAllowed,
     secondaryReflectionsAllowed: giActive && reflTier.secondaryReflectionsAllowed,
     reflMaxRoughnessForFoliage: reflTier.reflMaxRoughnessForFoliage,
     reflFrontLayerEnable: giActive && reflTier.reflFrontLayerEnable,
@@ -763,8 +824,9 @@ export function applyLumenScalabilityToOptions<
     readonly rcTraceBudget?: number | undefined;
     readonly reflectionsEnabled?: boolean | undefined;
     readonly maxReflectionRoughness?: number | undefined;
-    readonly maxReflectionBounces?: 1 | 2 | undefined;
+    readonly maxReflectionBounces?: number | undefined;
     readonly secondaryReflectionsAllowed?: boolean | undefined;
+    readonly frontLayerReflectionsAllowed?: boolean | undefined;
     readonly rtSkinningEnabled?: boolean | undefined;
     readonly maxDynamicBlasUpdatesPerFrame?: number | undefined;
     readonly reflectionsDownsampleFactor?: 1 | 2 | undefined;
@@ -782,8 +844,14 @@ export function applyLumenScalabilityToOptions<
     readonly shortRangeAoDownsampleFactor?: 1 | 2 | undefined;
     readonly shortRangeAoSliceCount?: 1 | 2 | undefined;
     readonly shortRangeAoBentNormal?: boolean | undefined;
-    readonly tvGridPixelSize?: 32 | 64 | undefined;
+    readonly shortRangeAoHardwareRayTracing?: boolean | undefined;
+    readonly tvGridPixelSize?: 32 | 64 | 128 | undefined;
     readonly tvSpatialFilter?: boolean | undefined;
+    readonly tvTraceFromVolume?: boolean | undefined;
+    readonly tvRcGridRes?: 12 | 24 | undefined;
+    readonly tvRcProbeResolution?: 8 | 16 | undefined;
+    readonly tvRcTraceBudget?: number | undefined;
+    readonly tvTracingOctRes?: 3 | 4 | undefined;
     readonly reflMaxRoughnessForFoliage?: number | undefined;
     readonly reflFrontLayerEnable?: boolean | undefined;
     readonly tlasBuildMode?: LumenTlasBuildMode | undefined;
@@ -807,6 +875,7 @@ export function applyLumenScalabilityToOptions<
     maxReflectionRoughness: scalability.maxReflectionRoughness,
     maxReflectionBounces: scalability.maxReflectionBounces,
     secondaryReflectionsAllowed: scalability.secondaryReflectionsAllowed,
+    frontLayerReflectionsAllowed: scalability.frontLayerReflectionsAllowed,
     rtSkinningEnabled: scalability.rtSkinningEnabled,
     maxDynamicBlasUpdatesPerFrame: scalability.maxDynamicBlasUpdatesPerFrame,
     reflectionsDownsampleFactor: scalability.reflectionsDownsampleFactor,
@@ -824,8 +893,22 @@ export function applyLumenScalabilityToOptions<
     shortRangeAoDownsampleFactor: scalability.shortRangeAoDownsampleFactor,
     shortRangeAoSliceCount: scalability.shortRangeAoSliceCount,
     shortRangeAoBentNormal: scalability.shortRangeAoBentNormal,
+    shortRangeAoHardwareRayTracing: scalability.shortRangeAoHardwareRayTracing,
     tvGridPixelSize: scalability.tvGridPixelSize,
     tvSpatialFilter: scalability.tvSpatialFilter,
+    ...(scalability.tvTraceFromVolume !== undefined
+      ? { tvTraceFromVolume: scalability.tvTraceFromVolume }
+      : {}),
+    ...(scalability.tvRcGridRes !== undefined ? { tvRcGridRes: scalability.tvRcGridRes } : {}),
+    ...(scalability.tvRcProbeResolution !== undefined
+      ? { tvRcProbeResolution: scalability.tvRcProbeResolution }
+      : {}),
+    ...(scalability.tvRcTraceBudget !== undefined
+      ? { tvRcTraceBudget: scalability.tvRcTraceBudget }
+      : {}),
+    ...(scalability.tvTracingOctRes !== undefined
+      ? { tvTracingOctRes: scalability.tvTracingOctRes }
+      : {}),
     reflMaxRoughnessForFoliage: scalability.reflMaxRoughnessForFoliage,
     reflFrontLayerEnable: scalability.reflFrontLayerEnable,
     tlasBuildMode: scalability.tlasBuildMode,
@@ -1273,8 +1356,18 @@ function resolveGiSurfaceCacheFields(
     ) as 1 | 2,
     shortRangeAoBentNormal:
       gi.shortRangeAoBentNormal === false ? false : budget.shortRangeAoBentNormal,
-    tvGridPixelSize: clampOptionalMax(gi.tvGridPixelSize, budget.tvGridPixelSize) as 32 | 64,
+    shortRangeAoHardwareRayTracing:
+      gi.shortRangeAoHardwareRayTracing ?? budget.shortRangeAoHardwareRayTracing ?? false,
+    tvGridPixelSize: clampOptionalMax(gi.tvGridPixelSize, budget.tvGridPixelSize) as 32 | 64 | 128,
     tvSpatialFilter: gi.tvSpatialFilter === false ? false : budget.tvSpatialFilter,
+    tvTraceFromVolume: gi.tvTraceFromVolume === false ? false : budget.tvTraceFromVolume,
+    tvRcGridRes: clampOptionalMin(gi.tvRcGridRes, budget.tvRcGridRes ?? 24) as 12 | 24,
+    tvRcProbeResolution: clampOptionalMin(
+      gi.tvRcProbeResolution,
+      budget.tvRcProbeResolution ?? 8,
+    ) as 8 | 16,
+    tvRcTraceBudget: clampOptionalMin(gi.tvRcTraceBudget, budget.tvRcTraceBudget ?? 100),
+    tvTracingOctRes: clampOptionalMin(gi.tvTracingOctRes, budget.tvTracingOctRes ?? 3) as 3 | 4,
   };
 }
 
@@ -1292,9 +1385,13 @@ function resolveGiReflectionAndRtFields(
       gi.maxReflectionRoughness,
       budget.maxReflectionRoughness,
     ),
-    maxReflectionBounces: clampOptionalMin(gi.maxReflectionBounces, budget.maxReflectionBounces) as
-      | 1
-      | 2,
+    maxReflectionBounces: Math.min(
+      64,
+      Math.max(
+        1,
+        Math.round(clampOptionalMin(gi.maxReflectionBounces, budget.maxReflectionBounces)),
+      ),
+    ),
     lightingMode: budget.hitLightingAllowed
       ? (gi.lightingMode ?? budget.lightingMode)
       : ('surface-cache' as const),
@@ -1306,7 +1403,7 @@ function resolveGiReflectionAndRtFields(
     ),
     reflFrontLayerEnable:
       gi.reflFrontLayerEnable !== undefined
-        ? gi.reflFrontLayerEnable && budget.secondaryReflectionsAllowed
+        ? gi.reflFrontLayerEnable && budget.frontLayerReflectionsAllowed
         : budget.reflFrontLayerEnable,
     tlasBuildMode: gi.tlasBuildMode ?? budget.tlasBuildMode,
     skeletalMeshCards: gi.skeletalMeshCards === false ? false : budget.skeletalMeshCards,
@@ -1446,6 +1543,7 @@ const POST_PROCESS_BUDGET_KEYS = [
   'ambientOcclusionRadiusScale',
   'gtaoNumAngles',
   'aoMultiBounce',
+  'defaultLocalExposureContrastScale',
 ];
 
 function isValidPostProcessCoreFields(post: PostProcessScalabilityBudgets): boolean {
@@ -1456,7 +1554,11 @@ function isValidPostProcessCoreFields(post: PostProcessScalabilityBudgets): bool
     Number.isFinite(post.bloomScreenPercentage) &&
     post.bloomScreenPercentage > 0 &&
     post.bloomScreenPercentage <= 100 &&
-    [0, 1, 2, 3, 4, 5].includes(post.tonemapperQuality)
+    [0, 1, 2, 3, 4, 5].includes(post.tonemapperQuality) &&
+    (post.defaultLocalExposureContrastScale === undefined ||
+      (Number.isFinite(post.defaultLocalExposureContrastScale) &&
+        post.defaultLocalExposureContrastScale >= 0 &&
+        post.defaultLocalExposureContrastScale <= 1))
   );
 }
 
@@ -1507,6 +1609,8 @@ const LUMEN_BUDGET_KEYS = [
   'maxReflectionBounces',
   'hitLightingAllowed',
   'lightingMode',
+  'waterReflectionsAllowed',
+  'frontLayerReflectionsAllowed',
   'secondaryReflectionsAllowed',
   'rtSkinningEnabled',
   'maxDynamicBlasUpdatesPerFrame',
@@ -1525,8 +1629,14 @@ const LUMEN_BUDGET_KEYS = [
   'shortRangeAoDownsampleFactor',
   'shortRangeAoSliceCount',
   'shortRangeAoBentNormal',
+  'shortRangeAoHardwareRayTracing',
   'tvGridPixelSize',
   'tvSpatialFilter',
+  'tvTraceFromVolume',
+  'tvRcGridRes',
+  'tvRcProbeResolution',
+  'tvRcTraceBudget',
+  'tvTracingOctRes',
   'reflMaxRoughnessForFoliage',
   'reflFrontLayerEnable',
   'tlasBuildMode',
@@ -1594,13 +1704,44 @@ function isValidLumenGatherBudgets(lumen: LumenScalabilityBudgets): boolean {
   );
 }
 
+function isValidLumenTvRcBudgets(lumen: LumenScalabilityBudgets): boolean {
+  return (
+    (lumen.tvTraceFromVolume === undefined || typeof lumen.tvTraceFromVolume === 'boolean') &&
+    (lumen.tvRcGridRes === undefined || lumen.tvRcGridRes === 12 || lumen.tvRcGridRes === 24) &&
+    (lumen.tvRcProbeResolution === undefined ||
+      lumen.tvRcProbeResolution === 8 ||
+      lumen.tvRcProbeResolution === 16) &&
+    (lumen.tvRcTraceBudget === undefined || isIntIn(lumen.tvRcTraceBudget, 8, 1024)) &&
+    (lumen.tvTracingOctRes === undefined ||
+      lumen.tvTracingOctRes === 3 ||
+      lumen.tvTracingOctRes === 4)
+  );
+}
+
 function isValidLumenAoAndTvBudgets(lumen: LumenScalabilityBudgets): boolean {
   return (
     (lumen.shortRangeAoDownsampleFactor === 1 || lumen.shortRangeAoDownsampleFactor === 2) &&
     (lumen.shortRangeAoSliceCount === 1 || lumen.shortRangeAoSliceCount === 2) &&
     typeof lumen.shortRangeAoBentNormal === 'boolean' &&
-    (lumen.tvGridPixelSize === 32 || lumen.tvGridPixelSize === 64) &&
-    typeof lumen.tvSpatialFilter === 'boolean'
+    (lumen.shortRangeAoHardwareRayTracing === undefined ||
+      typeof lumen.shortRangeAoHardwareRayTracing === 'boolean') &&
+    (lumen.tvGridPixelSize === 32 ||
+      lumen.tvGridPixelSize === 64 ||
+      lumen.tvGridPixelSize === 128) &&
+    typeof lumen.tvSpatialFilter === 'boolean' &&
+    isValidLumenTvRcBudgets(lumen)
+  );
+}
+
+function isValidLumenReflectionFlags(lumen: LumenScalabilityBudgets): boolean {
+  return (
+    typeof lumen.reflectionsEnabled === 'boolean' &&
+    typeof lumen.hitLightingAllowed === 'boolean' &&
+    typeof lumen.waterReflectionsAllowed === 'boolean' &&
+    typeof lumen.frontLayerReflectionsAllowed === 'boolean' &&
+    typeof lumen.secondaryReflectionsAllowed === 'boolean' &&
+    typeof lumen.reflFrontLayerEnable === 'boolean' &&
+    typeof lumen.rtSkinningEnabled === 'boolean'
   );
 }
 
@@ -1617,20 +1758,14 @@ function isValidLumenReflectionAndRtBudgets(lumen: LumenScalabilityBudgets): boo
     lumen.lightingMode === 'surface-cache' || lumen.lightingMode === 'hit-lighting-for-reflections';
   const validBuildMode =
     lumen.tlasBuildMode === 'fast-build' || lumen.tlasBuildMode === 'fast-trace';
-  const validBools =
-    typeof lumen.reflectionsEnabled === 'boolean' &&
-    typeof lumen.hitLightingAllowed === 'boolean' &&
-    typeof lumen.secondaryReflectionsAllowed === 'boolean' &&
-    typeof lumen.reflFrontLayerEnable === 'boolean' &&
-    typeof lumen.rtSkinningEnabled === 'boolean';
   return (
     validRough &&
     validFoliageRough &&
     validLighting &&
     validBuildMode &&
-    validBools &&
+    isValidLumenReflectionFlags(lumen) &&
     (lumen.reflectionsDownsampleFactor === 1 || lumen.reflectionsDownsampleFactor === 2) &&
-    (lumen.maxReflectionBounces === 1 || lumen.maxReflectionBounces === 2) &&
+    isIntIn(lumen.maxReflectionBounces, 1, 64) &&
     isIntIn(lumen.maxDynamicBlasUpdatesPerFrame, 0, 1_000_000)
   );
 }

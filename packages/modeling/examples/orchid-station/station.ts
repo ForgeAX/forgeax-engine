@@ -1,6 +1,6 @@
 import { scaleMatrix } from '@forgeax/engine-modeling/recipes';
-import { type Model, type Tuple3, sel } from '@forgeax/engine-modeling';
-
+import { type Model, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 const ring = Array.from({ length: 10 }, (_, i) => {
   const a = (2 * Math.PI * i) / 10;
   return [Math.cos(a), Math.sin(a)] as const;

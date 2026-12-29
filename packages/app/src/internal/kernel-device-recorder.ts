@@ -1,10 +1,7 @@
-import {
-  createKernelJournalRecorder,
-  createRhiDebugError,
-  type KernelJournalReader,
-  type RecorderAttachment,
-} from '@forgeax/engine-rhi-debug';
+import type { KernelJournalReader, RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import { err, ok } from '@forgeax/engine-types';
+import { getRhiDebugHostHooks } from '@forgeax/engine-types/internal/domain-hooks';
+import { makeRhiDebugError } from './rhi-capture';
 
 /** What a renderer without any WebGPU device may keep for a capture. */
 export const KERNEL_JOURNAL_BUDGET_BYTES = 64 * 1024 * 1024;
@@ -40,7 +37,7 @@ export function createKernelDeviceRecorder(
   let retired: string | undefined;
   const refused = () =>
     err(
-      createRhiDebugError('capture-unavailable', {
+      makeRhiDebugError('capture-unavailable', {
         stage: 'capture',
         cause:
           retired === undefined
@@ -99,7 +96,8 @@ export function createKernelDeviceRecorder(
       journalBudgetBytes: KERNEL_JOURNAL_BUDGET_BYTES,
       journalCreated(read) {
         retired = undefined;
-        current = createKernelJournalRecorder(read);
+        const factory = getRhiDebugHostHooks()?.createKernelJournalRecorder;
+        current = factory === undefined ? undefined : (factory(read) as RecorderAttachment);
       },
     },
     attachment,

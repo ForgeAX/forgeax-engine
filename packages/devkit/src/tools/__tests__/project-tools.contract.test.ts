@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { discoverPluginAssets } from '../../build/plugin-assets.js';
 import { projectPluginPrograms } from '../../build/plugin-programs.js';
 import { createToolClient } from '../client.js';
-import { discoverProjectTools } from '../project-tools.js';
+import { discoverHostPackTools, discoverProjectTools } from '../project-tools.js';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -246,6 +246,46 @@ describe('Pack-owned tool contracts', () => {
     } finally {
       await client.dispose?.();
     }
+  });
+  it('discovers compiled .mjs Host Pack tool contracts natively without starting Vite SSR', async () => {
+    const root = await mkdtemp(resolve(import.meta.dirname, '../../..', '.host-pack-native-'));
+    roots.push(root);
+    await mkdir(resolve(root, 'dist/modules'), { recursive: true });
+    await writeFile(
+      resolve(root, 'dist/modules/chunk.mjs'),
+      `export const contract = { schemaVersion: '1.0.0', commands: [{ id: 'host.ping', path: ['host', 'ping'], title: 'Ping', summary: 'Ping host', realm: 'host' }] };`,
+    );
+    await writeFile(
+      resolve(root, 'dist/modules/commands.mjs'),
+      `export { contract } from './chunk.mjs';`,
+    );
+    const hostPack = resolve(root, 'host.pack.json');
+    await writeFile(
+      hostPack,
+      JSON.stringify({
+        schemaVersion: '3.0.0',
+        packageId: namespace,
+        assets: {
+          'plugin/main': {
+            kind: 'plugin',
+            payload: {
+              module: { specifier: './dist/modules/plugin.mjs' },
+              toolContract: { specifier: './dist/modules/commands.mjs', export: 'contract' },
+            },
+          },
+        },
+      }),
+    );
+    await writeFile(
+      resolve(root, 'dist/modules/plugin.mjs'),
+      `import './non-existent-runtime-only.ts'; throw new Error('plugin.mjs must not be evaluated or scanned');`,
+    );
+    const bindings = await discoverHostPackTools(hostPack);
+    expect(bindings).toHaveLength(1);
+    expect(bindings[0]).toMatchObject({
+      declaration: { id: 'host.ping', realm: 'host' },
+      moduleName: resolve(root, 'dist/modules/commands.mjs'),
+    });
   });
 });
 

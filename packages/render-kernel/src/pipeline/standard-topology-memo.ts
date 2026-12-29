@@ -1,6 +1,7 @@
 import {
   type ClusterLodPreparedViewPlan,
   encodeFeatureTopologyKey,
+  isStandardCameraOrtho,
   isVirtualShadowMapOptionEnabled,
   type KernelStandardCameraInput,
   type KernelStandardFrameInput,
@@ -62,14 +63,6 @@ function boolBit(value: boolean | undefined, shift: number): number {
   return value ? 1 << shift : 0;
 }
 
-function cameraOrthoFlag(cam: KernelStandardCameraInput): number {
-  if (cam.projection === 'orthographic') return 1;
-  const p = cam.proj;
-  return p !== undefined && Math.abs((p[15] ?? 0) - 1) < 1e-4 && Math.abs(p[11] ?? -1) < 1e-4
-    ? 1
-    : 0;
-}
-
 function serializeTupleRect(rect: readonly [number, number, number, number] | undefined): string {
   return rect === undefined ? '' : `${rect[0]},${rect[1]},${rect[2]},${rect[3]}`;
 }
@@ -86,35 +79,48 @@ function serializeCameraCoreFlags(cam: KernelStandardCameraInput): string {
   const flags =
     boolBit(cam.fxaa === true, 0) |
     boolBit(cam.colorLutTextureId !== undefined, 1) |
-    boolBit(cam.hasTransmission === true, 2) |
+    boolBit(cam.hasTransmission === true && cam.skipTransparent !== true, 2) |
     boolBit(cam.fogStartsAtMirror === true, 3) |
     boolBit(cam.surfaceMipBias !== undefined, 4) |
     boolBit(cam.lensFlare !== undefined, 5) |
     boolBit(hasCameraBarrelDistortion(cam), 6) |
-    boolBit(cameraOrthoFlag(cam) === 1, 7) |
-    boolBit((cam.planarPrefilter?.prefilterRoughness ?? 0) > 0, 8);
-  return [
-    cam.sampleCount ?? 1,
-    flags,
-    cam.clearColorOp ?? '',
-    cam.clearDepthOp ?? '',
-    cam.outputColorSpace ?? '',
-    cam.outputContract ?? '',
-    cam.outputDither ?? '',
-    serializeTupleRect(cam.viewport),
-    serializeTupleRect(cam.scissor),
-  ].join('|');
+    boolBit(isStandardCameraOrtho(cam), 7) |
+    boolBit((cam.planarPrefilter?.prefilterRoughness ?? 0) > 0, 8) |
+    boolBit(cam.skipTemporal === true, 9);
+  if (
+    cam.clearColorOp === undefined &&
+    cam.clearDepthOp === undefined &&
+    cam.outputColorSpace === undefined &&
+    cam.outputContract === undefined &&
+    cam.outputDither === undefined &&
+    cam.viewport === undefined &&
+    cam.scissor === undefined
+  ) {
+    return `${cam.sampleCount ?? 1}|${flags}|||||||`;
+  }
+  return `${cam.sampleCount ?? 1}|${flags}|${cam.clearColorOp ?? ''}|${cam.clearDepthOp ?? ''}|${cam.outputColorSpace ?? ''}|${cam.outputContract ?? ''}|${cam.outputDither ?? ''}|${serializeTupleRect(cam.viewport)}|${serializeTupleRect(cam.scissor)}`;
+}
+
+function hasCameraPostEffects(cam: KernelStandardCameraInput): boolean {
+  return (
+    cam.bloomQuality !== undefined ||
+    cam.bloom !== undefined ||
+    cam.ao !== undefined ||
+    cam.motionBlur !== undefined ||
+    cam.outputEffects !== undefined
+  );
 }
 
 function serializeCameraPostEffects(cam: KernelStandardCameraInput): string {
+  if (!hasCameraPostEffects(cam)) return '||||';
   const bloom = cam.bloom;
+  const oe = cam.outputEffects;
   const bloomSig =
     bloom === undefined
       ? ''
-      : `${bloom.enabled !== false ? 1 : 0}:${bloom.quality ?? ''}:${bloom.threshold ?? ''}`;
-  const aoSig = cam.ao === undefined ? '' : String(cam.ao.enabled !== false ? 1 : 0);
-  const mbSig = cam.motionBlur === undefined ? '' : String(cam.motionBlur.sampleCount ?? '');
-  const oe = cam.outputEffects;
+      : `${bloom.enabled !== false ? 1 : 0}:${bloom.quality ?? ''}:${bloom.gaussianTier ?? ''}:${bloom.threshold ?? ''}`;
+  const aoSig = cam.ao === undefined ? '' : cam.ao.enabled !== false ? '1' : '0';
+  const mbSig = cam.motionBlur === undefined ? '' : `${cam.motionBlur.sampleCount ?? ''}`;
   const oeFlags =
     oe === undefined
       ? 0
@@ -126,54 +132,89 @@ function serializeCameraPostEffects(cam: KernelStandardCameraInput): string {
     oe === undefined
       ? ''
       : `${oeFlags}:${oe.temperature ?? ''}:${oe.tint ?? ''}:${oe.saturation ?? ''}:${oe.contrast ?? ''}`;
-  return [cam.bloomQuality ?? '', bloomSig, aoSig, mbSig, oeSig].join('|');
+  return `${cam.bloomQuality ?? ''}|${bloomSig}|${aoSig}|${mbSig}|${oeSig}`;
+}
+
+function serializeExtraReadbackFormats(
+  extraReadbacks: Omit<KernelStandardFrameInput, 'objects'>['extraReadbacks'],
+): string {
+  if (extraReadbacks === undefined || extraReadbacks.length === 0) return '';
+  let out = '';
+  for (let i = 0; i < extraReadbacks.length; i++) {
+    const fmt = extraReadbacks[i]?.format ?? 'rgba8unorm';
+    out = i === 0 ? fmt : `${out},${fmt}`;
+  }
+  return out;
+}
+
+function hasEnvironmentOrOutputOverrides(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+): boolean {
+  return (
+    input.fixedSceneScale === true ||
+    input.geometryLane !== undefined ||
+    input.forwardScreenRoute !== undefined ||
+    input.forwardSsaoScale !== undefined ||
+    input.outputContract !== undefined ||
+    input.outputDither !== undefined ||
+    input.premultipliedAlpha !== undefined ||
+    input.outputColorLayer !== undefined ||
+    input.outputTextureId !== undefined ||
+    input.outputDepthTextureId !== undefined ||
+    (input.snapshotCopies !== undefined && input.snapshotCopies.length > 0) ||
+    (input.extraReadbacks !== undefined && input.extraReadbacks.length > 0)
+  );
 }
 
 function serializeEnvironmentAndOutputInput(
   input: Omit<KernelStandardFrameInput, 'objects'>,
 ): string {
-  const extraFormats =
-    input.extraReadbacks === undefined || input.extraReadbacks.length === 0
-      ? ''
-      : input.extraReadbacks.map((r) => r.format ?? 'rgba8unorm').join(',');
-  const quantizedScale =
+  const scale =
     input.renderScale !== undefined && input.renderScale < 0.999
       ? Math.round(input.renderScale * 100)
       : 100;
-  return [
-    input.fixedSceneScale ? `fixed-${input.renderScale}` : quantizedScale,
-    input.geometryLane ?? '',
-    input.forwardScreenRoute ?? '',
-    input.forwardSsaoScale ?? 1,
-    input.outputContract ?? '',
-    input.outputDither ?? '',
-    input.premultipliedAlpha ?? '',
-    input.outputColorLayer ?? '',
-    input.outputTextureId ?? '',
-    input.outputDepthTextureId ?? '',
-    input.fog?.mode ?? '',
-    input.snapshotCopies?.length ?? 0,
-    extraFormats,
-  ].join('|');
+  const fogMode = input.fog?.mode ?? '';
+  if (!hasEnvironmentOrOutputOverrides(input)) {
+    return `${scale}|||1|||||||${fogMode}|0|`;
+  }
+  const scaleSig = input.fixedSceneScale ? `fixed-${input.renderScale}` : `${scale}`;
+  return `${scaleSig}|${input.geometryLane ?? ''}|${input.forwardScreenRoute ?? ''}|${input.forwardSsaoScale ?? 1}|${input.outputContract ?? ''}|${input.outputDither ?? ''}|${input.premultipliedAlpha ?? ''}|${input.outputColorLayer ?? ''}|${input.outputTextureId ?? ''}|${input.outputDepthTextureId ?? ''}|${fogMode}|${input.snapshotCopies?.length ?? 0}|${serializeExtraReadbackFormats(input.extraReadbacks)}`;
 }
 
 function serializeBackgroundAndDeferredInput(
   input: Omit<KernelStandardFrameInput, 'objects'>,
 ): string {
   const dao = input.deferredAo;
+  const fao = input.forwardFullDepthSsao;
+  const featFlags =
+    boolBit(input.skylight?.irradianceOnly === true, 0) |
+    boolBit(input.backgroundCubePrefiltered === true, 1) |
+    boolBit(input.backgroundRotationRows !== undefined, 2) |
+    boolBit(input.deferredSsr?.enabled === true, 3) |
+    boolBit(input.forwardInlineSsr?.enabled === true, 4) |
+    boolBit(input.forwardFullDepthSsao?.enabled === true, 5) |
+    boolBit(input.visibleSurface !== undefined, 6);
+  if (
+    input.backgroundBlurriness === undefined &&
+    input.backgroundCubeMipCount === undefined &&
+    input.backgroundIntensity === undefined &&
+    dao === undefined &&
+    fao === undefined
+  ) {
+    return `${featFlags}|||||`;
+  }
   const daoFlags =
     dao === undefined
       ? 0
       : boolBit(dao.enabled, 0) |
         boolBit(dao.downsample === true, 1) |
-        boolBit(dao.spatialFilter === true, 2) |
-        boolBit(dao.temporalFilter === true, 3) |
+        boolBit(dao.spatialFilter !== false, 2) |
+        boolBit(dao.temporalFilter !== false, 3) |
         boolBit(dao.useNormals === true, 4);
   const daoSig =
     dao === undefined
       ? ''
       : `${daoFlags}:${dao.method ?? ''}:${dao.execution ?? ''}:${dao.levels ?? ''}`;
-  const fao = input.forwardFullDepthSsao;
   const faoFlags =
     fao === undefined
       ? 0
@@ -185,25 +226,19 @@ function serializeBackgroundAndDeferredInput(
     fao === undefined
       ? ''
       : `${faoFlags}:${fao.method ?? ''}:${fao.execution ?? ''}:${fao.levels ?? ''}`;
-  const featFlags =
-    boolBit(input.skylight?.irradianceOnly === true, 0) |
-    boolBit(input.backgroundCubePrefiltered === true, 1) |
-    boolBit(input.backgroundRotationRows !== undefined, 2) |
-    boolBit(input.deferredSsr?.enabled === true, 3) |
-    boolBit(input.forwardInlineSsr?.enabled === true, 4) |
-    boolBit(input.forwardFullDepthSsao?.enabled === true, 5) |
-    boolBit(input.visibleSurface !== undefined, 6);
-  return [
-    featFlags,
-    input.backgroundBlurriness ?? '',
-    input.backgroundCubeMipCount ?? '',
-    input.backgroundIntensity ?? '',
-    daoSig,
-    faoSig,
-  ].join('|');
+  return `${featFlags}|${input.backgroundBlurriness ?? ''}|${input.backgroundCubeMipCount ?? ''}|${input.backgroundIntensity ?? ''}|${daoSig}|${faoSig}`;
 }
 
-function buildMemoSignature(m: StandardTopologyMemoInput): string {
+function serializeOutputColorFormats(formats: readonly GPUTextureFormat[]): string {
+  const len = formats.length;
+  if (len === 0) return '';
+  if (len === 1) return formats[0] as string;
+  let out = formats[0] as string;
+  for (let i = 1; i < len; i++) out = `${out},${formats[i]}`;
+  return out;
+}
+
+export function buildStandardTopologyMemoSignature(m: StandardTopologyMemoInput): string {
   const inp = m.input;
   const bitsA =
     boolBit(m.directTargetOutput, 0) |
@@ -259,30 +294,10 @@ function buildMemoSignature(m: StandardTopologyMemoInput): string {
     boolBit(m.nativeUi === 'texture', 15) |
     boolBit(inp.forwardPrepass === 'auto', 16) |
     boolBit(inp.forwardPrepass === true, 17) |
-    boolBit(m.hasSlwDeferredMat === true, 18);
+    boolBit(m.hasSlwDeferredMat === true, 18) |
+    boolBit(inp.waterPossiblyIntersecting === true, 19);
 
-  return [
-    m.width,
-    m.height,
-    m.materialsRevision,
-    bitsA,
-    bitsB,
-    m.shadowAtlasWidth,
-    m.shadowAtlasHeight,
-    m.primaryShadowTileDim,
-    m.csmArrayLayers,
-    m.spotArrayLayers,
-    m.pointCubeArrayLayers,
-    m.effectiveOutputFormat,
-    m.effectiveHdrFormat,
-    m.outputColorFormats.join(','),
-    m.forwardScreenShadowFormat ?? '',
-    m.forwardScreenRouteInput ?? '',
-    serializeEnvironmentAndOutputInput(inp),
-    serializeBackgroundAndDeferredInput(inp),
-    serializeCameraCoreFlags(inp.camera),
-    serializeCameraPostEffects(inp.camera),
-  ].join('#');
+  return `${m.width}#${m.height}#${m.materialsRevision}#${bitsA}#${bitsB}#${m.shadowAtlasWidth}#${m.shadowAtlasHeight}#${m.primaryShadowTileDim}#${m.csmArrayLayers}#${m.spotArrayLayers}#${m.pointCubeArrayLayers}#${m.effectiveOutputFormat}#${m.effectiveHdrFormat}#${serializeOutputColorFormats(m.outputColorFormats)}#${m.forwardScreenShadowFormat ?? ''}#${m.forwardScreenRouteInput ?? ''}#${serializeEnvironmentAndOutputInput(inp)}#${serializeBackgroundAndDeferredInput(inp)}#${serializeCameraCoreFlags(inp.camera)}#${serializeCameraPostEffects(inp.camera)}`;
 }
 
 export function buildStandardTopologyMemoInput(
@@ -336,7 +351,10 @@ export function buildStandardTopologyMemoInput(
     height,
     materialsRevision,
     unfoggedOpaqueCount: host.unfoggedOpaqueMaterials.size,
-    ...matFlags,
+    hasForwardOnlyDeferredMat: matFlags.hasForwardOnlyDeferredMat,
+    hasFullDeferredContextYMat: matFlags.hasFullDeferredContextYMat,
+    hasDeferredGbufferMat: matFlags.hasDeferredGbufferMat,
+    hasSlwDeferredMat: matFlags.hasSlwDeferredMat,
     hasShadowLight: sh.hasShadowLight,
     shadowUseStaticLayer: sh.shadowUseStaticLayer,
     shadowAtlasWidth: sh.atlas.width,
@@ -358,7 +376,14 @@ export function buildStandardTopologyMemoInput(
       : forwardScreenShadow?.format,
     forwardScreenShadowNeutral: forwardScreenShadow?.neutral,
     forwardScreenRouteInput,
-    ...flags,
+    hasDebugLines: flags.hasDebugLines,
+    hasUiOverlay: flags.hasUiOverlay,
+    nativeUi: flags.nativeUi,
+    hasOpaqueDepthSnapshot: flags.hasOpaqueDepthSnapshot,
+    hasOpaqueColorSnapshot: flags.hasOpaqueColorSnapshot,
+    hasPlanarReflectionInline: flags.hasPlanarReflectionInline,
+    supportsHzbOcclusion: flags.supportsHzbOcclusion,
+    supportsDepth32FloatStencil8: flags.supportsDepth32FloatStencil8,
     supportsCompute: host.supportsCompute,
     supportsStorageTexture: host.supportsStorageTexture,
     features,
@@ -371,11 +396,10 @@ export class StandardTopologyMemoizer {
   private hits = 0;
   private misses = 0;
 
-  resolve(
+  match(
     memoInput: StandardTopologyMemoInput,
-    compute: () => BuiltStandardTopologyResult,
-  ): BuiltStandardTopologyResult {
-    const sig = buildMemoSignature(memoInput);
+    sig: string,
+  ): BuiltStandardTopologyResult | undefined {
     // A feature can resize its attachments without changing its name or stage.
     // Evaluate the graph's own key against the matching view topology.
     if (
@@ -387,11 +411,24 @@ export class StandardTopologyMemoizer {
       this.hits += 1;
       return this.lastResult;
     }
+    return undefined;
+  }
+
+  store(sig: string, computed: BuiltStandardTopologyResult): BuiltStandardTopologyResult {
     this.misses += 1;
-    const computed = compute();
     this.lastSignature = sig;
     this.lastResult = computed;
     return computed;
+  }
+
+  resolve(
+    memoInput: StandardTopologyMemoInput,
+    compute: () => BuiltStandardTopologyResult,
+  ): BuiltStandardTopologyResult {
+    const sig = buildStandardTopologyMemoSignature(memoInput);
+    const hit = this.match(memoInput, sig);
+    if (hit !== undefined) return hit;
+    return this.store(sig, compute());
   }
 
   invalidate(): void {

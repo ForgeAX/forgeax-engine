@@ -1,9 +1,3 @@
-export * from '@forgeax/view-plugin-display/carrier-contract';
-export * from '@forgeax/view-plugin-display/effects';
-export * from '@forgeax/view-plugin-display/page-broker';
-export * from './platform/browser-page.ts';
-export * from './platform/resource-browser.ts';
-export * from '@forgeax/view-plugin-display/carrier';
 export * from '@forgeax/view-plugin-display/frontend';
 export { default as viewDisplayFrontendPlugin } from '@forgeax/view-plugin-display/frontend';
 export {
@@ -16,7 +10,6 @@ export {
   mountViewViewer,
 } from '@forgeax/view-viewer/host/frontend';
 export * from './plugins/backend.ts';
-export * from '@forgeax/view-plugin-plugins/runtime';
 export * from '@forgeax/view-workspace-core/contract';
 export * from '@forgeax/view-workspace-core/id';
 export * from '@forgeax/view-workspace-core/engine-adapter';

@@ -21,6 +21,30 @@ fn sp_tile_jitter(frame_u: u32, tile_size: i32) -> vec2<i32> {
   return clamp(vec2<i32>(floor(s * f32(tile_size))), vec2<i32>(0), vec2<i32>(tile_size - 1));
 }
 
+// UE 5.9.0 StochasticLightingTileClassification.usf:813: exact previous-frame camera distance
+// from 3D velocity (previous DeviceZ in t_scene_velocity.y + prev_inv_view_proj), avoiding the
+// 3x depth-threshold hack for moving objects.
+fn sp_expected_prev_dist(
+  uv: vec2<f32>,
+  prev_uv: vec2<f32>,
+  curr_wp: vec3<f32>,
+  has_obj_vel: bool,
+) -> f32 {
+  var prev_wp = curr_wp;
+  if (has_obj_vel) {
+    let v_dims = vec2<i32>(textureDimensions(t_scene_velocity, 0));
+    let vp = clamp(vec2<i32>(uv * vec2<f32>(v_dims)), vec2<i32>(0), v_dims - vec2<i32>(1));
+    let vel_y = textureLoad(t_scene_velocity, vp, 0).y;
+    if (vel_y != 0u && vel_y != SCENE_VELOCITY_INVALID_DEPTH) {
+      let prev_z = lumen_decode_scene_velocity_prev_depth(vel_y);
+      if (prev_z > 0.0 && prev_z <= 1.0) {
+        prev_wp = lumen_reconstruct_world(prev_uv, prev_z, u_lumen.prev_inv_view_proj);
+      }
+    }
+  }
+  return max(length(prev_wp - u_lumen.prev_cam_pos.xyz), 0.1);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let grid_w = i32(u_lumen.probe_grid.x + 0.5);
@@ -107,11 +131,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (reproj.valid) {
               let hp = clamp(vec2<i32>(reproj.prev_uv * vec2<f32>(g_dims)), vec2<i32>(0), g_dims - vec2<i32>(1));
               let pg = textureLoad(t_gi_geom_hist, hp, 0);
-              let exp_prev_d = max(length(swp - u_lumen.prev_cam_pos.xyz), 0.1);
-              let vdir = normalize(u_lumen.cam_pos_maxdist.xyz - swp);
+              let exp_prev_d = sp_expected_prev_dist(suv, reproj.prev_uv, swp, reproj.has_obj_vel);
+              let vdir = lumen_safe_normalize(u_lumen.cam_pos_maxdist.xyz - swp, swn);
               let ndv = saturate(dot(swn, vdir));
-              let base_tol = exp_prev_d * 0.012 / max(mix(0.1, 1.0, ndv), 0.1);
-              let d_tol = select(base_tol, base_tol * 3.0, reproj.has_obj_vel);
+              let d_tol = exp_prev_d * 0.012 / max(mix(0.1, 1.0, ndv), 0.1);
               let prev_nf = lumen_unpack_gi_frames(pg.w);
               if (pg.z > 1e-3 && abs(pg.z - exp_prev_d) < d_tol && prev_nf >= 4.0) {
                 pt_disocc = false;

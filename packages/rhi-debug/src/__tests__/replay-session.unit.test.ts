@@ -402,4 +402,227 @@ describe('ReplaySession', () => {
     expect(reused.ok).toBe(false);
     if (!reused.ok) expect(reused.error.code).toBe('replay-position-invalid');
   });
+
+  it('serializes concurrent inspectWork and timePasses without wiping non-retained bootstrap textures mid-prepare', async () => {
+    const tape: Tape = {
+      header: { rhiCaps: {}, eventCount: 9, blobCount: 0 },
+      bootstrap: [
+        {
+          handleId: 'shader:shadow',
+          kind: 'shader-module',
+          initialData: [],
+          create: {
+            kind: 'createShaderModule',
+            handleId: 'shader:shadow',
+            wgslCode:
+              '@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }',
+          },
+        },
+        {
+          handleId: 'texture:694',
+          kind: 'texture',
+          initialData: [],
+          create: {
+            kind: 'createTexture',
+            handleId: 'texture:694',
+            desc: {
+              label: 'standard-shadow-csm-0',
+              size: { width: 4, height: 4, depthOrArrayLayers: 1 },
+              format: 'depth32float',
+              usage: 0x10 | 0x04 | 0x01,
+            },
+          },
+        },
+        {
+          handleId: 'textureView:402064',
+          kind: 'texture-view',
+          initialData: [],
+          create: {
+            kind: 'createTextureView',
+            sourceHandleId: 'texture:694',
+            resultHandleId: 'textureView:402064',
+            desc: { aspect: 'depth-only' },
+          },
+        },
+        {
+          handleId: 'texture:702',
+          kind: 'texture',
+          initialData: [],
+          create: {
+            kind: 'createTexture',
+            handleId: 'texture:702',
+            desc: {
+              size: { width: 4, height: 4, depthOrArrayLayers: 1 },
+              format: 'rgba16float',
+              usage: 0x10 | 0x04,
+            },
+          },
+        },
+        {
+          handleId: 'shader:pause-point',
+          kind: 'shader-module',
+          initialData: [],
+          create: {
+            kind: 'createShaderModule',
+            handleId: 'shader:pause-point',
+            wgslCode: '@compute @workgroup_size(1) fn main() {}',
+          },
+        },
+        {
+          handleId: 'textureView:703',
+          kind: 'texture-view',
+          initialData: [],
+          create: {
+            kind: 'createTextureView',
+            sourceHandleId: 'texture:702',
+            resultHandleId: 'textureView:703',
+            desc: {},
+          },
+        },
+        {
+          handleId: 'pipeline:shadow',
+          kind: 'pipeline',
+          initialData: [],
+          create: {
+            kind: 'createRenderPipeline',
+            handleId: 'pipeline:shadow',
+            layoutHandleId: 'layout:auto',
+            vertexShaderModuleHandleId: 'shader:shadow',
+            desc: {
+              vertex: { entryPoint: 'vs', buffers: [] },
+              depthStencil: {
+                format: 'depth32float',
+                depthWriteEnabled: true,
+                depthCompare: 'less',
+              },
+            },
+          },
+        },
+      ],
+      events: [
+        { kind: 'createCommandEncoder', cmdHandleId: 'encoder:1', desc: {} },
+        {
+          kind: 'beginRenderPass',
+          cmdHandleId: 'encoder:1',
+          passHandleId: 'renderPass:402065',
+          colorAttachmentViewHandleIds: [],
+          depthStencilViewHandleId: 'textureView:402064',
+          desc: {
+            label: 'standard-shadow-csm-0',
+            colorAttachments: [],
+            depthStencilAttachment: {
+              depthLoadOp: 'clear',
+              depthStoreOp: 'store',
+              depthClearValue: 1,
+            },
+          },
+        },
+        {
+          kind: 'setPipeline',
+          passHandleId: 'renderPass:402065',
+          pipelineHandleId: 'pipeline:shadow',
+        },
+        {
+          kind: 'draw',
+          passHandleId: 'renderPass:402065',
+          vertexCount: 3,
+          instanceCount: 1,
+          firstVertex: 0,
+          firstInstance: 0,
+        },
+        { kind: 'endRenderPass', passHandleId: 'renderPass:402065' },
+        { kind: 'finish', cmdHandleId: 'encoder:1' },
+        { kind: 'submit', cmdHandleIds: ['encoder:1'] },
+        { kind: 'frameMark', frameIdx: 0 },
+      ],
+      blobs: [],
+    };
+    const device = createStubGpuDevice({ timestampPeriod: 1 });
+    let pauseFirstCall = true;
+    const createEvents: string[] = [];
+    const origCreateTexture = device.createTexture.bind(device);
+    device.createTexture = ((desc: GPUTextureDescriptor) => {
+      createEvents.push(`tex:${desc.label ?? desc.format}`);
+      return origCreateTexture(desc);
+    }) as typeof device.createTexture;
+    let releasePause!: () => void;
+    const firstReachedPause = new Promise<void>((resolve) => {
+      releasePause = resolve;
+    });
+    const backend: ReplayBackend = {
+      device,
+      async createShaderModule(dev, desc) {
+        if (pauseFirstCall && desc.code.includes('workgroup_size')) {
+          pauseFirstCall = false;
+          releasePause();
+          // Yield while a concurrent timePasses() attempts to reset table mid-prepare.
+          await new Promise((resolve) => setTimeout(resolve, 35));
+        }
+        return compileStubShaderModule(dev, desc);
+      },
+    };
+    const opened = await openReplay(tape, backend);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    try {
+      const inspectPromise = opened.value.inspectWork(0, ['pipeline', 'bindings']);
+      await firstReachedPause;
+      // Launch timePasses() right while inspectWork(0) is paused between texture:702 and textureView:703!
+      const timePromise = opened.value.timePasses();
+      const [inspected, timed] = await Promise.all([inspectPromise, timePromise]);
+      expect(inspected.ok, JSON.stringify(inspected)).toBe(true);
+      expect(timed.ok, JSON.stringify(timed)).toBe(true);
+      // Verify strict serialization: each prepare created both textures in full without interleaving.
+      expect(createEvents).toEqual([
+        'tex:standard-shadow-csm-0',
+        'tex:rgba16float',
+        'tex:standard-shadow-csm-0',
+        'tex:rgba16float',
+      ]);
+    } finally {
+      await opened.value.dispose();
+    }
+  });
+
+  it('replays bootstrap resources in dependency order even when createTextureView precedes its source createTexture', async () => {
+    const tape: Tape = {
+      ...makeWorkTape(),
+      bootstrap: [
+        {
+          handleId: 'textureView:703',
+          kind: 'texture-view',
+          initialData: [],
+          create: {
+            kind: 'createTextureView',
+            sourceHandleId: 'texture:702',
+            resultHandleId: 'textureView:703',
+            desc: {},
+          },
+        },
+        {
+          handleId: 'texture:702',
+          kind: 'texture',
+          initialData: [],
+          create: {
+            kind: 'createTexture',
+            handleId: 'texture:702',
+            desc: {
+              size: { width: 4, height: 4, depthOrArrayLayers: 1 },
+              format: 'rgba8unorm',
+              usage: 0x10 | 0x04,
+            },
+          },
+        },
+      ],
+    };
+    const opened = await openReplay(tape, makeBackend());
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    try {
+      const inspected = await opened.value.inspectWork(0);
+      expect(inspected.ok, JSON.stringify(inspected)).toBe(true);
+    } finally {
+      await opened.value.dispose();
+    }
+  });
 });

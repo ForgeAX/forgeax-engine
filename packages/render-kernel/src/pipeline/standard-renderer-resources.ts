@@ -111,23 +111,35 @@ export function writeUnjitteredViewUniformSlice(
   viewUniformF32: Float32Array,
   viewUniformBytes: Uint8Array,
   savedViewProjScratch: Float32Array,
-  writeUniform: (bytes: Uint8Array) => { readonly offset: number; readonly length: number },
+  writer: {
+    writeUniform(bytes: Uint8Array): { readonly offset: number; readonly length: number };
+  },
   out: {
     unjitteredViewUniformOffset?: number | undefined;
     unjitteredViewUniformLength?: number | undefined;
   },
 ): void {
-  if (
-    unjitteredViewProj === undefined ||
-    !features.some((f) => f.enabled !== false && f.needsOutputDepth === true)
-  ) {
+  if (unjitteredViewProj === undefined) {
+    out.unjitteredViewUniformOffset = undefined;
+    out.unjitteredViewUniformLength = undefined;
+    return;
+  }
+  let needsOutputDepth = false;
+  for (let i = 0; i < features.length; i++) {
+    const f = features[i];
+    if (f !== undefined && f.enabled !== false && f.needsOutputDepth === true) {
+      needsOutputDepth = true;
+      break;
+    }
+  }
+  if (!needsOutputDepth) {
     out.unjitteredViewUniformOffset = undefined;
     out.unjitteredViewUniformLength = undefined;
     return;
   }
   for (let i = 0; i < 16; i++) savedViewProjScratch[i] = viewUniformF32[i] as number;
   for (let i = 0; i < 16; i++) viewUniformF32[i] = unjitteredViewProj[i] as number;
-  const uSlice = writeUniform(viewUniformBytes);
+  const uSlice = writer.writeUniform(viewUniformBytes);
   for (let i = 0; i < 16; i++) viewUniformF32[i] = savedViewProjScratch[i] as number;
   out.unjitteredViewUniformOffset = uSlice.offset;
   out.unjitteredViewUniformLength = uSlice.length;

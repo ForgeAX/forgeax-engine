@@ -22,6 +22,17 @@ export const UNIFORM_NO_SCREEN_MASKS = 1024;
 export const UNIFORM_SCENE_COLOR_ONLY = 2048;
 // Only the primary-only family omits the extra directional loop. No layout or draw bits.
 export const UNIFORM_PRIMARY_ONLY = 4096;
+// Program only. The frame graph owns fog for opaque draws; no additional bindings.
+export const UNIFORM_EXTERNAL_OPAQUE_FOG = 8192;
+// One common camera/IBL program. All other combinations share the general program.
+export const UNIFORM_PREFILTERED_PERSPECTIVE = 16384;
+
+// Use the mask-free texture budget only after a successful LUT upload.
+export const UNIFORM_FITTED_DFG = 32768;
+
+export function uniformUsesFittedDfg(flags: number): boolean {
+  return (flags & UNIFORM_FITTED_DFG) !== 0 && !uniformUsesScreenMasks(flags);
+}
 
 export function uniformUsesScreenMasks(flags: number): boolean {
   return (flags & UNIFORM_NO_SCREEN_MASKS) === 0;

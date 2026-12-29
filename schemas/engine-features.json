@@ -490,12 +490,32 @@
               "ownerPackage": "modeling",
               "audience": "consumer",
               "status": "stable",
-              "summary": "Arched/window boolean cutouts, recessed coffers/doorways (inset+extrude), multi-material beveled shells, NURBS/loft, and auto-UVs in *.pack.ts or runtime loadModelingKernelPoly.",
+              "summary": "Stateless composable Solid modeling (loadModeling, modelingScope, FaceDir, join/CSG, 6 spatial checks, interleaved MeshAsset) plus /edit legacy model/sel/rig, NURBS, and bake.",
               "doc": "packages/modeling/features/procedural-modeling.md",
               "exports": [
-                "@forgeax/engine/modeling#model",
-                "@forgeax/engine/modeling#sel",
-                "@forgeax/engine/modeling#loadModelingKernelPoly"
+                "@forgeax/engine/modeling#loadModeling",
+                "@forgeax/engine/modeling#modelingScope",
+                "@forgeax/engine/modeling/edit#loadModelingFull",
+                "@forgeax/engine/modeling/edit#model",
+                "@forgeax/engine/modeling/edit#sel",
+                "@forgeax/engine/modeling/edit#loadModelingKernelPoly"
+              ]
+            },
+            {
+              "id": "assets.modeling.foliage",
+              "title": "Zero-WASM Foliage, Branching & Surface Helpers",
+              "ownerPackage": "modeling",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Zero-WASM branching skeletons, ribbons (incl. pivot:'top'), parametric grids, placement frames, Poisson/lobe scatter, normal transfer, and color ramps.",
+              "doc": "packages/modeling/features/foliage-and-surfaces.md",
+              "exports": [
+                "@forgeax/engine/modeling#buildBranchSkeletonGeometry",
+                "@forgeax/engine/modeling#createRibbonGeometry",
+                "@forgeax/engine/modeling#createParametricGridGeometry",
+                "@forgeax/engine/modeling#transferLobeFieldNormals",
+                "@forgeax/engine/modeling#scatterOnLobeField",
+                "@forgeax/engine/modeling#generatePhyllotaxisFrames"
               ]
             }
           ]
@@ -610,10 +630,13 @@
                   "ownerPackage": "render",
                   "audience": "consumer",
                   "status": "stable",
-                  "summary": "VolumetricCloudLayer with Materials.volume.cloud WGSL density and emission fields, EngineContent.clouds weather presets, view sampling, wind and shadows.",
+                  "summary": "VolumetricCloudLayer with programmable Volume materials, EngineContent.clouds presets, light and sky shadows, per-view tracing, reconstruction and diagnostics.",
                   "doc": "packages/render/features/volumetric-clouds.md",
                   "exports": [
                     "@forgeax/engine/render#VolumetricCloudLayer",
+                    "@forgeax/engine/render#VolumetricCloudRendering",
+                    "@forgeax/engine/render/authoring#cloudMaterialKind",
+                    "@forgeax/engine/render/authoring#cloudMaterialInstanceKind",
                     "@forgeax/engine/render#Materials"
                   ]
                 },
@@ -843,10 +866,13 @@
               "ownerPackage": "terrain",
               "audience": "consumer",
               "status": "stable",
-              "summary": "Terrain component, terrainSampleHeight lookups, splat PBR layers, and closure budget validation.",
+              "summary": "Terrain component, multi-layer PBR splatting (weights/ids, triplanar cliffs, macro anti-tiling), crack-free LOD, custom surfaceWgsl, queries, and scatter.",
               "doc": "packages/terrain/features/terrain-system.md",
               "exports": [
                 "@forgeax/engine/terrain#Terrain",
+                "@forgeax/engine/terrain#terrainWeightsFromSlopeHeight",
+                "@forgeax/engine/terrain#terrainSampleWorld",
+                "@forgeax/engine/terrain#scatterOnTerrain",
                 "@forgeax/engine/terrain#terrainSampleHeight"
               ]
             }

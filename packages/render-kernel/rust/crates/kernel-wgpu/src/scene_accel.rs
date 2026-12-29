@@ -69,6 +69,7 @@ pub struct SceneAccelStats {
     pub blas_count: u32,
     pub compacted_blas_count: u32,
     pub tlas_instance_count: u32,
+    pub far_field_instance_count: u32,
     pub triangle_count: u32,
     pub instance_buffer_bytes: u64,
     pub triangle_buffer_bytes: u64,
@@ -133,6 +134,11 @@ pub const RT_MAT_FLAG_TWO_SIDED_FOLIAGE: u32 = 1 << 5;
 pub const RT_MAT_FLAG_HAS_ALPHA_TEX: u32 = 1 << 6;
 pub const RT_MAT_FLAG_CUSTOM_SURFACE: u32 = 1 << 7;
 pub const RT_MAT_FLAG_USE_VERTEX_COLOR: u32 = 1 << 20;
+/// 3-bit UE `LightingChannelMask` (`[0..2]`) packed into unused bits `[24..26]` of `rt_mat_flags` (zero byte growth).
+pub const RT_MAT_FLAG_LIGHTING_CHANNEL_SHIFT: u32 = 24;
+pub const RT_MAT_FLAG_LIGHTING_CHANNEL_MASK: u32 = 0x7 << RT_MAT_FLAG_LIGHTING_CHANNEL_SHIFT;
+pub const RT_MAT_FLAG_HAS_LIGHTING_CHANNEL_MASK: u32 = 1 << 27;
+pub const RT_DEFAULT_LIGHTING_CHANNEL_MASK: u32 = 0b001;
 
 /// TLAS instance visibility mask bit for opaque geometry.
 pub const RT_INSTANCE_MASK_OPAQUE: u8 = 0x01;
@@ -188,19 +194,9 @@ pub(crate) fn compute_mesh_face_normals_at(
         return None;
     }
     let read_pos = |vi: usize| -> [f32; 3] {
-        let base = pos_off + vi * stride;
-        let x = f32::from_le_bytes(vertex_bytes[base..base + 4].try_into().unwrap_or([0; 4]));
-        let y = f32::from_le_bytes(
-            vertex_bytes[base + 4..base + 8]
-                .try_into()
-                .unwrap_or([0; 4]),
-        );
-        let z = f32::from_le_bytes(
-            vertex_bytes[base + 8..base + 12]
-                .try_into()
-                .unwrap_or([0; 4]),
-        );
-        [x, y, z]
+        let b = pos_off + vi * stride;
+        let f = |o: usize| f32::from_le_bytes(vertex_bytes[b + o..b + o + 4].try_into().unwrap_or([0; 4]));
+        [f(0), f(4), f(8)]
     };
     let tri_normal = |i0: usize, i1: usize, i2: usize| -> [f32; 4] {
         if i0 >= max_verts || i1 >= max_verts || i2 >= max_verts {
@@ -249,39 +245,23 @@ pub(crate) fn compute_mesh_face_normals_at(
 /// Decodes raw index bytes into `Vec<u32>` for fast RT face-normal rebuilds on vertex edits.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn decode_index_u32(
-    index_bytes: &[u8],
-    index_count: u32,
-    is_uint32: bool,
+    index_bytes: &[u8], index_count: u32, is_uint32: bool,
 ) -> Option<Vec<u32>> {
-    if index_count < 3 {
-        return None;
-    }
+    if index_count < 3 { return None; }
     let count = index_count as usize;
-    if is_uint32 {
-        let avail = (index_bytes.len() / 4).min(count);
-        if avail < 3 {
-            return None;
-        }
-        let mut out = Vec::with_capacity(avail);
-        for i in 0..avail {
-            let b = i * 4;
-            out.push(u32::from_le_bytes(
-                index_bytes[b..b + 4].try_into().unwrap_or([0; 4]),
-            ));
-        }
-        Some(out)
-    } else {
-        let avail = (index_bytes.len() / 2).min(count);
-        if avail < 3 {
-            return None;
-        }
-        let mut out = Vec::with_capacity(avail);
-        for i in 0..avail {
-            let b = i * 2;
-            out.push(u16::from_le_bytes(index_bytes[b..b + 2].try_into().unwrap_or([0; 2])) as u32);
-        }
-        Some(out)
+    let step = if is_uint32 { 4 } else { 2 };
+    let avail = (index_bytes.len() / step).min(count);
+    if avail < 3 { return None; }
+    let mut out = Vec::with_capacity(avail);
+    for i in 0..avail {
+        let b = i * step;
+        out.push(if is_uint32 {
+            u32::from_le_bytes(index_bytes[b..b + 4].try_into().unwrap_or([0; 4]))
+        } else {
+            u16::from_le_bytes(index_bytes[b..b + 2].try_into().unwrap_or([0; 2])) as u32
+        });
     }
+    Some(out)
 }
 
 /// Estimates average linear RGB of an uncompressed 8-bit texture via bounded 16x16 strided sampling.
@@ -512,54 +492,64 @@ struct ExtractedRtMaterial {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
+pub(crate) fn extract_rt_lighting_channel_mask(
+    scene: &RetainedRenderScene,
+    row: usize,
+    batch: Option<&forgeax_render_kernel_core::scene::InstanceBatch>,
+) -> u32 {
+    let inv_bits = batch
+        .map(|b| b.param_y)
+        .or_else(|| scene.draw_params.get(row).map(|p| p[5]))
+        .unwrap_or(0.0)
+        .to_bits();
+    (!inv_bits) & 0x7
+}
+
+#[inline]
+pub(crate) fn pack_rt_lighting_channel_mask(rt_mat_flags: u32, channel_mask: u32) -> u32 {
+    (rt_mat_flags & !RT_MAT_FLAG_LIGHTING_CHANNEL_MASK)
+        | ((channel_mask & 0x7) << RT_MAT_FLAG_LIGHTING_CHANNEL_SHIFT)
+        | RT_MAT_FLAG_HAS_LIGHTING_CHANNEL_MASK
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn apply_instance_batch_color_tint(
+    albedo_roughness: [f32; 4],
+    batch: Option<&forgeax_render_kernel_core::scene::InstanceBatch>,
+    member_index: usize,
+) -> [f32; 4] {
+    let Some(c) = batch.and_then(|b| b.colors.get(member_index)) else {
+        return albedo_roughness;
+    };
+    let s = |v: f32| if v.is_finite() { v.max(0.0) } else { 1.0 };
+    [
+        albedo_roughness[0] * s(c[0]),
+        albedo_roughness[1] * s(c[1]),
+        albedo_roughness[2] * s(c[2]),
+        albedo_roughness[3],
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn push_rt_instance_bytes(
-    out: &mut Vec<u8>,
-    world: &[f32; 16],
-    prev_world: &[f32; 16],
-    ids: [u32; 4],
-    flags: [u32; 4],
-    albedo_roughness: [f32; 4],
-    emissive_metallic: [f32; 4],
-    geom: [u32; 4],
-    tex_slots: [u32; 4],
-    uv_xform0: [f32; 4],
-    uv_xform1: [f32; 4],
-    subsurface: [f32; 4],
+    out: &mut Vec<u8>, world: &[f32; 16], prev_world: &[f32; 16], ids: [u32; 4], flags: [u32; 4],
+    albedo_roughness: [f32; 4], emissive_metallic: [f32; 4], geom: [u32; 4], tex_slots: [u32; 4],
+    uv_xform0: [f32; 4], uv_xform1: [f32; 4], subsurface: [f32; 4],
 ) {
-    for &f in world {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
-    for &f in prev_world {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
-    for v in ids {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    for v in flags {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    for f in albedo_roughness {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
-    for f in emissive_metallic {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
-    for v in geom {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    for v in tex_slots {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    for f in uv_xform0 {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
-    for f in uv_xform1 {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
-    for f in subsurface {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
+    for &f in world { out.extend_from_slice(&f.to_le_bytes()); }
+    for &f in prev_world { out.extend_from_slice(&f.to_le_bytes()); }
+    for v in ids { out.extend_from_slice(&v.to_le_bytes()); }
+    for v in flags { out.extend_from_slice(&v.to_le_bytes()); }
+    for f in albedo_roughness { out.extend_from_slice(&f.to_le_bytes()); }
+    for f in emissive_metallic { out.extend_from_slice(&f.to_le_bytes()); }
+    for v in geom { out.extend_from_slice(&v.to_le_bytes()); }
+    for v in tex_slots { out.extend_from_slice(&v.to_le_bytes()); }
+    for f in uv_xform0 { out.extend_from_slice(&f.to_le_bytes()); }
+    for f in uv_xform1 { out.extend_from_slice(&f.to_le_bytes()); }
+    for f in subsurface { out.extend_from_slice(&f.to_le_bytes()); }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1399,6 +1389,21 @@ impl SceneAccelerationState {
         self.total_skinned_bytes = 0;
     }
 
+    pub fn invalidate_wpo_shader(&mut self, shader_id: u32) {
+        let masked = shader_id & 0x000F_FFFF;
+        for entry in self.wpo_entries.values_mut() {
+            if entry.last_wpo_shader_id == shader_id
+                || (entry.last_wpo_shader_id & 0x000F_FFFF) == masked
+                || entry
+                    .cached_wpo_bg
+                    .as_ref()
+                    .is_some_and(|c| c.shader_id == shader_id || (c.shader_id & 0x000F_FFFF) == masked)
+            {
+                entry.cached_wpo_bg = None;
+            }
+        }
+    }
+
     pub fn remove_material(
         &mut self,
         material_id: u32,
@@ -1495,6 +1500,7 @@ impl SceneAccelerationState {
             blas_count: (self.blas_by_key.len() + skinned_blas_count) as u32,
             compacted_blas_count: self.compacted_blas_count,
             tlas_instance_count: self.last_instance_count,
+            far_field_instance_count: self.last_far_field_instance_count,
             triangle_count: self.total_triangle_count,
             instance_buffer_bytes: self.instance_buffer.as_ref().map_or(0, |b| b.size()),
             triangle_buffer_bytes: self.triangle_buffer.as_ref().map_or(0, |b| b.size()),
@@ -1545,14 +1551,14 @@ impl SceneAccelerationState {
     /// `[0..static_triangle_count)` when static/skinned mesh membership changes, and ensures the
     /// disjoint dynamic tail `[static_triangle_count..total_triangle_count)` has capacity and
     /// deterministic offsets for all live `SkinnedPoseEntry` entries.
-    /// Returns `(buffer_reallocated, any_dyn_offset_changed)`.
+    /// Returns `(buffer_reallocated, static_rebuilt, any_dyn_offset_changed)`.
     fn sync_triangle_buffer(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         meshes: &SlotVec<NativeMesh>,
         deferred_buffers: &mut Option<&mut Vec<wgpu::Buffer>>,
-    ) -> Result<(bool, bool), NativeKernelError> {
+    ) -> Result<(bool, bool, bool), NativeKernelError> {
         let mut need_static_rebuild = self.triangle_buffer.is_none()
             || self.triangle_table_generation != self.static_tri_table_generation;
 
@@ -1695,7 +1701,7 @@ impl SceneAccelerationState {
         }
 
         self.total_triangle_count = total;
-        Ok((growth.is_some(), any_dyn_offset_changed))
+        Ok((growth.is_some(), need_static_rebuild, any_dyn_offset_changed))
     }
 
     /// Stages BLAS creation, async compaction, GPU compute skinning -> dynamic BLAS, packed
@@ -1829,7 +1835,7 @@ impl SceneAccelerationState {
                 continue;
             }
             let is_far_field = (obj_flags & OBJ_FLAG_RAY_TRACING_FAR_FIELD) != 0;
-            let in_near = passes_tlas_cull(scene, row, &self.cull_config);
+            let in_near = !is_far_field && passes_tlas_cull(scene, row, &self.cull_config);
             let in_far = is_far_field && passes_far_field_tlas_cull(scene, row, &self.cull_config);
             if !in_near && !in_far {
                 continue;
@@ -1857,8 +1863,10 @@ impl SceneAccelerationState {
 
             // Check whether this row qualifies for GPU compute skinning -> dynamic BLAS
             // (including Morph + Skinning when `ext_buf_ref` is bound on a skinned mesh).
+            // FarField proxies stay on `blas_by_key` so they are never dropped from `far_field_tlas`.
             let skin_slot = scene.skin_slots[row];
-            let skinned_layout = if skin_available
+            let skinned_layout = if !is_far_field
+                && skin_available
                 && skin_slot != 0
                 && mesh.topology == 0
                 && mesh.vertex_count >= 3
@@ -2096,8 +2104,12 @@ impl SceneAccelerationState {
             }
 
             // Custom Surface WPO (`deform_vertex`) dynamic local-space deformation -> BLAS refit.
+            // FarField proxies stay on `blas_by_key` so they are never dropped from `far_field_tlas`.
             let row_mat_id = scene.material_ids[row];
-            if let Some(&wpo_shader_id) = wpo_shaders.get(&row_mat_id) {
+            if let Some(&wpo_shader_id) = (!is_far_field)
+                .then(|| wpo_shaders.get(&row_mat_id))
+                .flatten()
+            {
                 let raw_stride = if mesh.raw_vertex_stride > 0 {
                     mesh.raw_vertex_stride
                 } else {
@@ -2315,7 +2327,7 @@ impl SceneAccelerationState {
             } else {
                 mesh.vertex_stride
             };
-            let is_dynamic_mesh = mesh.version > 1 || ext_buf_id.is_some();
+            let is_dynamic_mesh = mesh.is_dynamic_geometry || ext_buf_id.is_some();
             let needs_create_or_rebuild = match self.blas_by_key.get(&blas_key) {
                 Some(entry) => {
                     entry.mesh_version != mesh.version
@@ -2338,9 +2350,6 @@ impl SceneAccelerationState {
                 }
                 continue;
             }
-            if blas_builds_this_frame >= self.max_blas_builds_per_frame {
-                continue;
-            }
             let Some((size_desc, _)) = mesh_blas_geometry_size(
                 mesh,
                 ext_buf_ref,
@@ -2358,12 +2367,13 @@ impl SceneAccelerationState {
                 }
                 continue;
             };
-            let periodic_rebuild = self.blas_by_key.get(&blas_key).is_some_and(|e| {
-                e.is_dynamic
-                    && e.built
-                    && e.updates_since_build >= MAX_BLAS_UPDATES_BEFORE_FULL_REBUILD
-                    && forced_rebuilds_this_frame < MAX_FORCED_FULL_REBUILDS_PER_FRAME
-            });
+            let periodic_rebuild = blas_builds_this_frame < self.max_blas_builds_per_frame
+                && self.blas_by_key.get(&blas_key).is_some_and(|e| {
+                    e.is_dynamic
+                        && e.built
+                        && e.updates_since_build >= MAX_BLAS_UPDATES_BEFORE_FULL_REBUILD
+                        && forced_rebuilds_this_frame < MAX_FORCED_FULL_REBUILDS_PER_FRAME
+                });
             let had_existing_blas = self.blas_by_key.contains_key(&blas_key);
             let needs_new_blas_object = match self.blas_by_key.get(&blas_key) {
                 Some(entry) => {
@@ -2379,6 +2389,17 @@ impl SceneAccelerationState {
                 }
                 None => true,
             };
+            // Only gate brand-new / initial BLAS builds on `max_blas_builds_per_frame`;
+            // already-built dynamic raw-VB / external_vb BLAS refits are budgeted separately
+            // by `max_dynamic_blas_updates_per_frame`.
+            let is_raw_dyn_refit = !needs_new_blas_object
+                && self
+                    .blas_by_key
+                    .get(&blas_key)
+                    .is_some_and(|e| e.is_dynamic && e.built);
+            if !is_raw_dyn_refit && blas_builds_this_frame >= self.max_blas_builds_per_frame {
+                continue;
+            }
             if needs_new_blas_object {
                 if periodic_rebuild {
                     forced_rebuilds_this_frame += 1;
@@ -2507,7 +2528,7 @@ impl SceneAccelerationState {
         self.prune_skinned_poses(true, 0, &mut deferred_buffers);
 
         // 2. Sync packed GPU triangle attribute buffer (static prefix + dynamic skinned tail).
-        let (tri_buf_reallocated, dyn_offsets_changed) =
+        let (tri_buf_reallocated, static_rebuilt, dyn_offsets_changed) =
             self.sync_triangle_buffer(device, queue, meshes, &mut deferred_buffers)?;
         if tri_buf_reallocated {
             bindings_reallocated = true;
@@ -2968,25 +2989,64 @@ impl SceneAccelerationState {
                         _ => (0, false),
                     };
                     let is_indexed = mesh.index_count > 0 && mesh.ib.is_some();
-                    let slot_idx = pipes.push_tri_param_slot(
-                        entry.mesh_tri_count,
-                        0,
-                        static_tri_base,
-                        entry.dyn_tri_offset,
-                        mesh.vertex_count,
-                        0,
-                        is_indexed,
-                        mesh.is_uint32_index,
-                        has_static_uvs,
-                        None,
-                    );
-                    self.pending_wpo_tri_dispatches.push(PendingWpoTriDispatch {
-                        wpo_key,
-                        param_slot_index: slot_idx,
-                        workgroups: entry.mesh_tri_count.div_ceil(64).max(1),
-                    });
-                    self.skinned_stats.total_triangle_dispatches =
-                        self.skinned_stats.total_triangle_dispatches.saturating_add(1);
+                    let any_nonzero_base_vertex =
+                        entry.submesh_blases.values().any(|s| s.first_vertex > 0);
+                    if any_nonzero_base_vertex {
+                        let mut sub_keys: Vec<(u32, bool)> =
+                            entry.submesh_blases.keys().copied().collect();
+                        sub_keys.sort_unstable();
+                        for sub_k in sub_keys {
+                            let Some(sub) = entry.submesh_blases.get(&sub_k) else {
+                                continue;
+                            };
+                            if sub.submesh_tri_count == 0 {
+                                continue;
+                            }
+                            let slot_idx = pipes.push_tri_param_slot(
+                                sub.submesh_tri_count,
+                                if is_indexed {
+                                    sub.first_index
+                                } else {
+                                    sub.first_vertex
+                                },
+                                static_tri_base.saturating_add(sub.submesh_tri_offset),
+                                entry.dyn_tri_offset.saturating_add(sub.submesh_tri_offset),
+                                mesh.vertex_count,
+                                if is_indexed { sub.first_vertex } else { 0 },
+                                is_indexed,
+                                mesh.is_uint32_index,
+                                has_static_uvs,
+                                None,
+                            );
+                            self.pending_wpo_tri_dispatches.push(PendingWpoTriDispatch {
+                                wpo_key,
+                                param_slot_index: slot_idx,
+                                workgroups: sub.submesh_tri_count.div_ceil(64).max(1),
+                            });
+                            self.skinned_stats.total_triangle_dispatches =
+                                self.skinned_stats.total_triangle_dispatches.saturating_add(1);
+                        }
+                    } else {
+                        let slot_idx = pipes.push_tri_param_slot(
+                            entry.mesh_tri_count,
+                            0,
+                            static_tri_base,
+                            entry.dyn_tri_offset,
+                            mesh.vertex_count,
+                            0,
+                            is_indexed,
+                            mesh.is_uint32_index,
+                            has_static_uvs,
+                            None,
+                        );
+                        self.pending_wpo_tri_dispatches.push(PendingWpoTriDispatch {
+                            wpo_key,
+                            param_slot_index: slot_idx,
+                            workgroups: entry.mesh_tri_count.div_ceil(64).max(1),
+                        });
+                        self.skinned_stats.total_triangle_dispatches =
+                            self.skinned_stats.total_triangle_dispatches.saturating_add(1);
+                    }
                 }
             }
 
@@ -3041,6 +3101,29 @@ impl SceneAccelerationState {
 
         // 2d. Schedule in-place GPU triangle attribute refreshes (`cs_rt_skin_triangles` raw-VB
         //     mode) for Morph/Cloth `external_vb` and dynamic CPU VB (`update_mesh_vertices`).
+        //     Whenever `triangle_buffer` reallocated or its static prefix was re-uploaded, also
+        //     re-enqueue every active dynamic raw-VB / external-VB mesh so deformed GPU normals
+        //     overwrite the bind-pose CPU static prefix.
+        if tri_buf_reallocated || static_rebuilt {
+            let mut active_dyn_meshes: Vec<(u32, Option<u32>)> = self
+                .blas_by_key
+                .iter()
+                .filter(|(_, entry)| entry.is_dynamic)
+                .map(|(key, entry)| {
+                    (
+                        key.mesh_id,
+                        entry.ext_buf_id.filter(|bid| buffers.contains_key(bid)),
+                    )
+                })
+                .collect();
+            active_dyn_meshes.sort_unstable();
+            active_dyn_meshes.dedup_by_key(|(m, _)| *m);
+            for (m_id, ext_id) in active_dyn_meshes {
+                if !raw_tri_refresh_meshes.iter().any(|&(m, _)| m == m_id) {
+                    raw_tri_refresh_meshes.push((m_id, ext_id));
+                }
+            }
+        }
         for (mesh_id, ext_buf_id) in raw_tri_refresh_meshes {
             let Some(mesh) = meshes.get(&mesh_id) else {
                 continue;
@@ -3088,26 +3171,67 @@ impl SceneAccelerationState {
                 .get_or_insert_with(|| RtSkinningPipelines::new(device));
             let is_indexed = mesh.index_count > 0 && mesh.ib.is_some();
             let vb_word_count = ((src_vb.size() / 4) as u32).max(1);
-            let slot_idx = pipes.push_tri_param_slot(
-                tri_count,
-                0,
-                tri_base,
-                tri_base,
-                mesh.vertex_count,
-                0,
-                is_indexed,
-                mesh.is_uint32_index,
-                true,
-                Some((raw_layout, vb_word_count)),
-            );
-            self.pending_raw_tri_dispatches.push(PendingRawTriDispatch {
-                mesh_id,
-                ext_buf_id,
-                param_slot_index: slot_idx,
-                workgroups: tri_count.div_ceil(64).max(1),
-            });
-            self.skinned_stats.total_raw_tri_dispatches =
-                self.skinned_stats.total_raw_tri_dispatches.saturating_add(1);
+            let submeshes_with_base_vtx = is_indexed
+                .then(|| scene.meshes.get(mesh_id).ok())
+                .flatten()
+                .filter(|meta| {
+                    !meta.submeshes.is_empty()
+                        && meta.submeshes.iter().any(|sm| sm.base_vertex > 0)
+                });
+            if let Some(meta) = submeshes_with_base_vtx {
+                for sm in &meta.submeshes {
+                    let sm_tri_count = sm.index_count / 3;
+                    if sm_tri_count == 0 {
+                        continue;
+                    }
+                    let sm_tri_offset = sm.first_index / 3;
+                    if sm_tri_offset >= tri_count {
+                        continue;
+                    }
+                    let clamped_tris = sm_tri_count.min(tri_count.saturating_sub(sm_tri_offset));
+                    let slot_idx = pipes.push_tri_param_slot(
+                        clamped_tris,
+                        sm.first_index,
+                        tri_base.saturating_add(sm_tri_offset),
+                        tri_base.saturating_add(sm_tri_offset),
+                        mesh.vertex_count,
+                        sm.base_vertex.max(0) as u32,
+                        true,
+                        mesh.is_uint32_index,
+                        true,
+                        Some((raw_layout, vb_word_count)),
+                    );
+                    self.pending_raw_tri_dispatches.push(PendingRawTriDispatch {
+                        mesh_id,
+                        ext_buf_id,
+                        param_slot_index: slot_idx,
+                        workgroups: clamped_tris.div_ceil(64).max(1),
+                    });
+                    self.skinned_stats.total_raw_tri_dispatches =
+                        self.skinned_stats.total_raw_tri_dispatches.saturating_add(1);
+                }
+            } else {
+                let slot_idx = pipes.push_tri_param_slot(
+                    tri_count,
+                    0,
+                    tri_base,
+                    tri_base,
+                    mesh.vertex_count,
+                    0,
+                    is_indexed,
+                    mesh.is_uint32_index,
+                    true,
+                    Some((raw_layout, vb_word_count)),
+                );
+                self.pending_raw_tri_dispatches.push(PendingRawTriDispatch {
+                    mesh_id,
+                    ext_buf_id,
+                    param_slot_index: slot_idx,
+                    workgroups: tri_count.div_ceil(64).max(1),
+                });
+                self.skinned_stats.total_raw_tri_dispatches =
+                    self.skinned_stats.total_raw_tri_dispatches.saturating_add(1);
+            }
         }
 
         if let Some(ref mut pipes) = self.rt_skinning {
@@ -3684,29 +3808,18 @@ impl SceneAccelerationState {
                         ));
                     }
 
+                    let rt_mat_flags = pack_rt_lighting_channel_mask(
+                        mat_rt.rt_mat_flags,
+                        extract_rt_lighting_channel_mask(scene, row, batch),
+                    );
+                    let albedo_rough = apply_instance_batch_color_tint(mat_rt.albedo_roughness, batch, index);
                     push_rt_instance_bytes(
-                        &mut self.scratch_instance_bytes,
-                        &world,
-                        &prev_world,
+                        &mut self.scratch_instance_bytes, &world, &prev_world,
                         [row as u32, object_id, mesh_id, material_id],
-                        [
-                            scene.layer_masks[row],
-                            obj_flags,
-                            scene.submesh_start[row] as u32,
-                            scene.submesh_count[row] as u32,
-                        ],
-                        mat_rt.albedo_roughness,
-                        mat_rt.emissive_metallic,
-                        [
-                            first_tri,
-                            tri_count,
-                            mat_rt.rt_mat_flags,
-                            mat_rt.packed_alpha_shading,
-                        ],
-                        tex_slots,
-                        mat_rt.uv_xform0,
-                        mat_rt.uv_xform1,
-                        mat_rt.subsurface,
+                        [scene.layer_masks[row], obj_flags, scene.submesh_start[row] as u32, scene.submesh_count[row] as u32],
+                        albedo_rough, mat_rt.emissive_metallic,
+                        [first_tri, tri_count, rt_mat_flags, mat_rt.packed_alpha_shading],
+                        tex_slots, mat_rt.uv_xform0, mat_rt.uv_xform1, mat_rt.subsurface,
                     );
                     slot += 1;
                 }
@@ -3836,29 +3949,18 @@ impl SceneAccelerationState {
                                 rt_mask,
                             ));
                         }
+                        let rt_mat_flags = pack_rt_lighting_channel_mask(
+                            mat_rt.rt_mat_flags,
+                            extract_rt_lighting_channel_mask(scene, row, batch),
+                        );
+                        let albedo_rough = apply_instance_batch_color_tint(mat_rt.albedo_roughness, batch, index);
                         push_rt_instance_bytes(
-                            &mut self.scratch_far_field_instance_bytes,
-                            &world,
-                            &world,
+                            &mut self.scratch_far_field_instance_bytes, &world, &world,
                             [row as u32, object_id, mesh_id, material_id],
-                            [
-                                scene.layer_masks[row],
-                                obj_flags,
-                                scene.submesh_start[row] as u32,
-                                scene.submesh_count[row] as u32,
-                            ],
-                            mat_rt.albedo_roughness,
-                            mat_rt.emissive_metallic,
-                            [
-                                first_tri,
-                                tri_count,
-                                mat_rt.rt_mat_flags,
-                                mat_rt.packed_alpha_shading,
-                            ],
-                            tex_slots,
-                            mat_rt.uv_xform0,
-                            mat_rt.uv_xform1,
-                            mat_rt.subsurface,
+                            [scene.layer_masks[row], obj_flags, scene.submesh_start[row] as u32, scene.submesh_count[row] as u32],
+                            albedo_rough, mat_rt.emissive_metallic,
+                            [first_tri, tri_count, rt_mat_flags, mat_rt.packed_alpha_shading],
+                            tex_slots, mat_rt.uv_xform0, mat_rt.uv_xform1, mat_rt.subsurface,
                         );
                         ff_slot += 1;
                     }
@@ -3920,40 +4022,62 @@ pub struct SceneAccelerationState;
 
 #[cfg(target_arch = "wasm32")]
 impl SceneAccelerationState {
-    pub fn new() -> Self {
-        Self
-    }
+    pub fn new() -> Self { Self }
     pub fn set_cull_config(&mut self, _config: SceneRtCullConfig) {}
-    pub fn cull_config(&self) -> SceneRtCullConfig {
-        SceneRtCullConfig::default()
-    }
+    pub fn cull_config(&self) -> SceneRtCullConfig { SceneRtCullConfig::default() }
     pub fn mark_textures_dirty(&mut self) {}
     pub fn mark_material_params_dirty(&mut self) {}
     pub fn clear(&mut self, _deferred_buffers: Option<&mut Vec<wgpu::Buffer>>) {}
-    pub fn remove_mesh(
-        &mut self,
-        _mesh_id: u32,
-        _deferred_buffers: Option<&mut Vec<wgpu::Buffer>>,
-    ) {
-    }
-    pub fn remove_material(
-        &mut self,
-        _material_id: u32,
-        _deferred_buffers: Option<&mut Vec<wgpu::Buffer>>,
-    ) {
-    }
-    pub fn stats(&self) -> SceneAccelStats {
-        SceneAccelStats::default()
-    }
-    pub fn has_pending_skinning(&self) -> bool {
-        false
-    }
-    pub fn has_pending_gpu_build(&self) -> bool {
-        false
-    }
+    pub fn remove_mesh(&mut self, _mesh_id: u32, _deferred_buffers: Option<&mut Vec<wgpu::Buffer>>) {}
+    pub fn invalidate_wpo_shader(&mut self, _shader_id: u32) {}
+    pub fn remove_material(&mut self, _material_id: u32, _deferred_buffers: Option<&mut Vec<wgpu::Buffer>>) {}
+    pub fn stats(&self) -> SceneAccelStats { SceneAccelStats::default() }
+    pub fn has_pending_skinning(&self) -> bool { false }
+    pub fn has_pending_gpu_build(&self) -> bool { false }
     pub fn mark_frame_submitted(&mut self) {}
 }
 
 #[cfg(test)]
 #[path = "scene_accel_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod r5_p0_10_tests {
+    use super::*;
+    use forgeax_render_kernel_core::scene::InstanceBatch;
+
+    #[test]
+    fn lighting_channel_mask_packs_zero_byte_into_rt_mat_flags() {
+        assert_eq!(SCENE_RT_INSTANCE_STRIDE_BYTES, 272);
+        let mut scene = RetainedRenderScene::new();
+        scene.draw_params.push([0.0; 8]);
+        assert_eq!(extract_rt_lighting_channel_mask(&scene, 0, None), 0b111);
+        scene.draw_params[0][5] = f32::from_bits(!0b010u32);
+        assert_eq!(extract_rt_lighting_channel_mask(&scene, 0, None), 0b010);
+        let base_flags = RT_MAT_FLAG_DOUBLE_SIDED | RT_MAT_FLAG_USE_VERTEX_COLOR;
+        let packed = pack_rt_lighting_channel_mask(base_flags, 0b010);
+        assert_eq!(packed & base_flags, base_flags);
+        assert_eq!((packed >> RT_MAT_FLAG_LIGHTING_CHANNEL_SHIFT) & 0x7, 0b010);
+        assert_ne!(packed & RT_MAT_FLAG_HAS_LIGHTING_CHANNEL_MASK, 0);
+        let packed_zero = pack_rt_lighting_channel_mask(base_flags, 0);
+        assert_eq!((packed_zero >> RT_MAT_FLAG_LIGHTING_CHANNEL_SHIFT) & 0x7, 0);
+        assert_ne!(packed_zero & RT_MAT_FLAG_HAS_LIGHTING_CHANNEL_MASK, 0);
+    }
+
+    #[test]
+    fn instance_batch_colors_and_param_y_propagate_to_hwrt_instance() {
+        let mut scene = RetainedRenderScene::new();
+        scene.draw_params.push([0.0; 8]);
+        let batch = InstanceBatch {
+            member_bounds: None, count: 2, batch_row_offset: 0, batch_row_capacity: 2,
+            dirty: false, matrices_local: false, write_instance_index: false,
+            param_y: f32::from_bits(!0b100u32), param_z: 0.0, matrices: vec![],
+            colors: vec![[0.5, 0.25, 1.0], [f32::NAN, -0.2, 2.0]],
+            num_custom_data_floats: 0, custom_data: vec![], randoms: vec![],
+        };
+        assert_eq!(extract_rt_lighting_channel_mask(&scene, 0, Some(&batch)), 0b100);
+        assert_eq!(apply_instance_batch_color_tint([0.8, 0.4, 0.2, 0.6], Some(&batch), 0), [0.4, 0.1, 0.2, 0.6]);
+        assert_eq!(apply_instance_batch_color_tint([0.8, 0.4, 0.2, 0.6], Some(&batch), 1), [0.8, 0.0, 0.4, 0.6]);
+        assert_eq!(apply_instance_batch_color_tint([0.8, 0.4, 0.2, 0.6], None, 0), [0.8, 0.4, 0.2, 0.6]);
+    }
+}

@@ -74,6 +74,7 @@ fn external_mesh_buffer_switch_rebinds_only_that_mesh() {
             submeshes: Vec::new(),
             vertex_streams: Vec::new(),
             label: None,
+            ..Default::default()
         },
         data(0.5).as_flattened(),
         None,

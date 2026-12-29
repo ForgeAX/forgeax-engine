@@ -1,4 +1,5 @@
-import type { Point2, Tuple3 } from '@forgeax/engine-modeling';
+import type { Point2 } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { INTAKE, SPLITS } from './s2-body.ts';
 import { BODY_TAIL, fasciaEnd, lifted, NOSE, T, tForY } from './s3-rough.ts';
 import { type Anchor, cross3, dot3, hull2, scale3, sub3, unit3 } from './s6c-kit.ts';

@@ -25,6 +25,7 @@ import type {
   KernelStandardRenderObjectInput,
   KernelStandardSubmeshInput,
   KernelStandardTextureInput,
+  KernelTextureRegionUpdateInput,
   KernelUniformFallbackDraw,
 } from './pipeline-types.js';
 import {
@@ -32,7 +33,11 @@ import {
   type SceneDeltaWriter,
   type SceneInstancedBatchInput,
 } from './scene-delta.js';
-import { KernelSceneObjects, sceneObjectFlags } from './scene-objects.js';
+import {
+  KernelSceneObjects,
+  type MutableTranslucencyCountAccumulator,
+  sceneObjectFlags,
+} from './scene-objects.js';
 
 function encodeIncrementalParamZ(obj: KernelStandardRenderObjectInput): number {
   const skinLocal = obj.skinInLocalSpace === true || obj.skinAffinePoint === true;
@@ -224,6 +229,7 @@ export interface KernelSceneSourceHost {
         readonly transparent: boolean;
         readonly masked: boolean;
         readonly queue: number;
+        readonly hasTransmission?: boolean | undefined;
         readonly hasCustomShadow?: boolean | undefined;
         readonly nonSurfaceTopology?: boolean | undefined;
         readonly boundsMin: readonly [number, number, number];
@@ -248,6 +254,10 @@ export interface KernelSceneSourceHost {
     boundsMax: readonly [number, number, number],
   ): void;
   ensureTexture(input: KernelStandardTextureInput): Result<TextureId, KernelError>;
+  updateTextureRegion?(
+    key: KernelResourceKey,
+    region: KernelTextureRegionUpdateInput,
+  ): Result<boolean, KernelError>;
   ensureExternalImageTexture?(input: {
     readonly key: KernelResourceKey;
     readonly source: unknown;
@@ -281,7 +291,12 @@ export interface KernelSceneSourceHost {
   ): Result<ShaderProgramId, KernelError>;
   removeCustomShader?(key: KernelResourceKey): boolean;
   getCustomShaderCode?(key: KernelResourceKey): string | undefined;
-  setSkinPalette(skinKey: KernelResourceKey, matrices: Float32Array, jointCount?: number): number;
+  setSkinPalette(
+    skinKey: KernelResourceKey,
+    matrices: Float32Array,
+    jointCount?: number,
+    encoding?: 'linear',
+  ): number;
   registerMeshClusterLod?(
     key: KernelResourceKey,
     tables: import('./cluster-lod/cluster-lod-types.js').ClusterLodAssetTables,
@@ -340,6 +355,7 @@ export class KernelSceneSource {
   private readonly fallbackDrawsByEntity = new Map<number, KernelUniformFallbackDraw>();
   private isDisposed = false;
   private hasTransparentObjects = false;
+  private hasExternalTransparentMeta = false;
   private lodFadeUsed = false;
   private skinnedObjectsCount = 0;
   private currentFallbackDraws: readonly KernelUniformFallbackDraw[] = [];
@@ -389,6 +405,32 @@ export class KernelSceneSource {
     return this.hasTransparentObjects;
   }
 
+  /**
+   * True when this source declared `hasTransparent: true` via raw `commitSceneDelta` / `updateSyncMeta`
+   * without populating `KernelSceneObjects` (e.g. `RetainedSceneSync`), so per-view visibility must
+   * consult backend `KernelCullSummary` rather than tracked rows alone.
+   */
+  get hasUntrackedTransparent(): boolean {
+    this.pruneRetiredFallbackDraws();
+    return this.hasExternalTransparentMeta;
+  }
+
+  /** True when this source owns any tracked transparent or SLW rows in `KernelSceneObjects`. */
+  get hasTrackedTransparent(): boolean {
+    return !this.isDisposed && this.objects.transparent > 0;
+  }
+
+  accumulateVisibleTranslucencyCounts(
+    planes24: Float32Array,
+    layerMask: number,
+    out: MutableTranslucencyCountAccumulator,
+  ): void {
+    if (this.isDisposed || this.objects.transparent === 0) return;
+    this.objects.accumulateVisibleTranslucencyCounts(planes24, layerMask, out, (entityId) =>
+      this.instancedCounts.has(entityId),
+    );
+  }
+
   get hasLodFade(): boolean {
     return this.lodFadeUsed;
   }
@@ -416,7 +458,14 @@ export class KernelSceneSource {
     if (kept.length === this.currentFallbackDraws.length) return;
     this.currentFallbackDraws = kept;
     this.hasTransparentObjects = kept.some((draw) => draw.transparent);
+    this.hasExternalTransparentMeta = false;
     this.host.bumpShadowCastersRevision();
+  }
+
+  /** A failed or retired binding still needs a full upsert on the next edit. */
+  hasFallbackDraw(rowId: number): boolean {
+    const draw = this.fallbackDrawsByEntity.get(rowId);
+    return draw !== undefined && !this.retiredFallbackMeshes.has(draw.meshId);
   }
 
   get fallbackDraws(): readonly KernelUniformFallbackDraw[] {
@@ -442,8 +491,19 @@ export class KernelSceneSource {
     return this.objects;
   }
 
-  mirrorObjectWorld(objectId: number, matrix: ArrayLike<number>): void {
-    this.objects.mirrorWorldByObjectId(objectId, matrix);
+  mirrorObjectWorld(objectId: number, matrix: ArrayLike<number>, writer?: SceneDeltaWriter): void {
+    this.objects.mirrorWorldByObjectId(objectId, matrix, writer);
+  }
+
+  updateRowTint(
+    objectId: number,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+    writer: SceneDeltaWriter,
+  ): boolean {
+    return this.objects.updateRowTintByObjectId(objectId, r, g, b, a, writer);
   }
 
   /** Re-binds mesh/material handles and re-commits all tracked partition rows after device-loss recovery. */
@@ -505,7 +565,7 @@ export class KernelSceneSource {
   }
 
   scopeKey(localKey: KernelResourceKey): string {
-    return `${this.namespace}:${String(localKey)}`;
+    return `${this.namespace}:${localKey}`;
   }
 
   /** Match a CCW prepass to the actual material variant admitted for this scene row. */
@@ -588,6 +648,17 @@ export class KernelSceneSource {
     const res = this.host.ensureTexture({ ...input, key: scoped });
     if (res.ok) this.ownedTextureKeys.add(scoped);
     return res;
+  }
+
+  updateTextureRegion(
+    key: KernelResourceKey,
+    region: KernelTextureRegionUpdateInput,
+  ): Result<boolean, KernelError> {
+    if (this.isDisposed) return this.disposedError('updateTextureRegion');
+    if (this.host.updateTextureRegion === undefined) return ok(false);
+    const scoped = this.scopeKey(key);
+    const resolved = this.ownedTextureKeys.has(scoped) ? scoped : key;
+    return this.host.updateTextureRegion(resolved, region);
   }
 
   ensureExternalImageTexture(input: {
@@ -743,9 +814,14 @@ export class KernelSceneSource {
     return this.host.getCustomShaderCode?.(this.scopeKey(key));
   }
 
-  setSkinPalette(skinKey: KernelResourceKey, matrices: Float32Array, jointCount?: number): number {
+  setSkinPalette(
+    skinKey: KernelResourceKey,
+    matrices: Float32Array,
+    jointCount?: number,
+    encoding?: 'linear',
+  ): number {
     if (this.isDisposed) return 0;
-    return this.host.setSkinPalette(this.scopeKey(skinKey), matrices, jointCount);
+    return this.host.setSkinPalette(this.scopeKey(skinKey), matrices, jointCount, encoding);
   }
 
   /**
@@ -849,8 +925,13 @@ export class KernelSceneSource {
     }
   }
 
-  private acceptSyncMeta(meta: KernelSceneSourceSyncMeta): void {
+  private acceptSyncMeta(meta: KernelSceneSourceSyncMeta, fromTrackedObjects = false): void {
     this.hasTransparentObjects = meta.hasTransparent;
+    this.hasExternalTransparentMeta =
+      !fromTrackedObjects &&
+      this.host.supportsScene4Bgl &&
+      meta.hasTransparent &&
+      this.objects.transparent === 0;
     this.skinnedObjectsCount = meta.skinnedObjectCount ?? 0;
     this.currentFallbackDraws = meta.fallbackDraws ?? [];
   }
@@ -898,7 +979,7 @@ export class KernelSceneSource {
     if (!result.ok) return result;
     // A host without a delta transport may return ok(false) without invoking the writer.
     const accepted = meta ?? this.stageIncremental(input);
-    this.acceptSyncMeta(accepted);
+    this.acceptSyncMeta(accepted, true);
     return ok(accepted);
   }
 
@@ -932,6 +1013,8 @@ export class KernelSceneSource {
       scene.upserts.length > 0 ||
       scene.removed.length > 0 ||
       scene.transforms.length > 0 ||
+      (scene.drawParams.length > 0 &&
+        (scene.staticShadowChanges.hasChanges || scene.dynamicShadowChanges.hasChanges)) ||
       scene.skinned > 0;
     return {
       hasTransparent: scene.transparent > (this.host.supportsScene4Bgl ? scene.waterSlw : 0),
@@ -954,6 +1037,7 @@ export class KernelSceneSource {
     this.retiredFallbackMeshes.clear();
     this.fallbackDrawsByEntity.clear();
     this.hasTransparentObjects = false;
+    this.hasExternalTransparentMeta = false;
     this.skinnedObjectsCount = 0;
     this.currentFallbackDraws = [];
     if (toRemove.length > 0 && this.host.supportsScene4Bgl) {
@@ -983,6 +1067,7 @@ export class KernelSceneSource {
     key: KernelResourceKey,
     ownedSet: ReadonlySet<KernelResourceKey>,
   ): KernelResourceKey {
+    if (ownedSet.size === 0) return key;
     const scoped = this.scopeKey(key);
     return ownedSet.has(scoped) ? scoped : key;
   }
@@ -1220,7 +1305,9 @@ export class KernelSceneSource {
         obj,
         transparent,
         binding.masked,
-        obj.castShadow !== false && !transparent && binding.nonSurfaceTopology !== true,
+        obj.castShadow !== false &&
+          (!transparent || binding.hasTransmission === true) &&
+          binding.nonSurfaceTopology !== true,
       ),
       queue,
       skinSlot,
@@ -1258,10 +1345,13 @@ export class KernelSceneSource {
     // Apply before replacement upserts, including reuse of the old allocation.
     this.pruneRetiredFallbackDraws();
     if (input.removedEntityIds !== undefined) {
-      for (const id of input.removedEntityIds) this.fallbackDrawsByEntity.delete(id);
+      for (let i = 0; i < input.removedEntityIds.length; i++) {
+        this.fallbackDrawsByEntity.delete(input.removedEntityIds[i] as number);
+      }
     }
     if (input.upserts !== undefined) {
-      for (const obj of input.upserts) {
+      for (let i = 0; i < input.upserts.length; i++) {
+        const obj = input.upserts[i] as KernelStandardRenderObjectInput;
         const meshKey = this.resolveResourceKey(obj.meshKey, this.ownedMeshKeys);
         const matKey = this.resolveResourceKey(obj.materialKey, this.ownedMaterialKeys);
         const skinKey = obj.skinKey === undefined ? undefined : this.scopeKey(obj.skinKey);
@@ -1277,12 +1367,30 @@ export class KernelSceneSource {
       for (let i = 0; i < count; i++) {
         const draw = this.fallbackDrawsByEntity.get(ids[i] as number);
         if (draw !== undefined) {
-          draw.worldMatrix.set(mats.subarray(i * 16, i * 16 + 16));
+          const offset = i * 16;
+          for (let j = 0; j < 16; j++) draw.worldMatrix[j] = mats[offset + j] as number;
         }
       }
     }
-    const draws = Array.from(this.fallbackDrawsByEntity.values());
-    const hasTransparent = draws.some((d) => d.transparent);
+    // A matrix edit preserves membership, order and blend classification.
+    const changed =
+      !!input.upserts?.length ||
+      !!input.removedEntityIds?.length ||
+      this.currentFallbackDraws.length !== this.fallbackDrawsByEntity.size;
+    let draws: readonly KernelUniformFallbackDraw[];
+    let hasTransparent = this.hasTransparentObjects;
+    if (changed) {
+      draws = Array.from(this.fallbackDrawsByEntity.values());
+      hasTransparent = false;
+      for (let i = 0; i < draws.length; i++) {
+        if ((draws[i] as KernelUniformFallbackDraw).transparent) {
+          hasTransparent = true;
+          break;
+        }
+      }
+    } else {
+      draws = this.currentFallbackDraws;
+    }
     const meta: KernelSceneSourceSyncMeta = {
       hasTransparent,
       skinnedObjectCount: 0,

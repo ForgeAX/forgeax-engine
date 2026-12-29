@@ -51,6 +51,7 @@ __FX_TPL_0__
 @group(0) @binding(35) var<storage, read> s_light_modifiers: array<SceneLightModifier>;
 @group(0) @binding(36) var s_light_modifier: sampler;
 @group(0) @binding(37) var t_sc_indirect: texture_2d<f32>;
+@group(0) @binding(38) var t_cloud_shadow: texture_2d<f32>;
 
 __FX_TPL_1__
 
@@ -114,14 +115,14 @@ fn shade_hwrt_hit(
       let surf = rt_eval_hit_surface(inst, prim_idx, bary, rd, hit_t, 0.25, tri_len, false);
       if (surf.invalid_backface <= 0.5) {
         let stoch_rt = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
-        rad = lumen_eval_hit_lighting(hit_pos, -rd, surf, hit_t, max_dist, stoch_rt, ray_seed, false, true);
+        rad = lumen_eval_hit_lighting_cloud(hit_pos, -rd, surf, hit_t, max_dist, stoch_rt, ray_seed, false, true, t_cloud_shadow);
       }
     }
   }
   let pre_exp = lumen_pre_exposure(u_lumen);
   // UE 5.9.0 LumenScreenProbeFiltering.usf:79-85: defer MaxRayIntensity (10.0) clamp until
   // post-weight accumulation in composite-oct.wgsl to preserve 4x energy on 16x16 subdivided rays.
-  let out_rad = max(rad * pre_exp, vec3<f32>(0.0));
+  let out_rad = lumen_sanitize_rgb(rad * pre_exp);
   return vec4<f32>(out_rad, select(hit_t, -hit_t, moving));
 }
 
@@ -190,22 +191,22 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         f_bary = hit2.barycentrics;
       } else {
         let stoch_ff = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
-        let ff = rt_trace_far_field_continuation(origin, rd, max_dist, RT_MASK_OPAQUE_GI, 0.12, ray_seed, false, stoch_ff);
+        let ff = rt_trace_far_field_continuation_cloud(origin, rd, max_dist, RT_MASK_OPAQUE_GI, 0.12, ray_seed, false, stoch_ff, t_cloud_shadow);
         if (ff.w >= 0.0) {
-          result = vec4<f32>(max(ff.rgb * pre_exp, vec3<f32>(0.0)), min(ff.w, max_dist));
+          result = vec4<f32>(lumen_sanitize_rgb(ff.rgb * pre_exp), min(ff.w, max_dist));
         } else {
-          let sky = max(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * pre_exp, vec3<f32>(0.0));
+          let sky = lumen_sanitize_rgb(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * pre_exp);
           result = vec4<f32>(sky, max_dist);
         }
       }
     }
   } else {
     let stoch_ff = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
-    let ff = rt_trace_far_field_continuation(origin, rd, tmax, RT_MASK_OPAQUE_GI, 0.12, ray_seed, false, stoch_ff);
+    let ff = rt_trace_far_field_continuation_cloud(origin, rd, tmax, RT_MASK_OPAQUE_GI, 0.12, ray_seed, false, stoch_ff, t_cloud_shadow);
     if (ff.w >= 0.0) {
-      result = vec4<f32>(max(ff.rgb * pre_exp, vec3<f32>(0.0)), min(ff.w, max_dist));
+      result = vec4<f32>(lumen_sanitize_rgb(ff.rgb * pre_exp), min(ff.w, max_dist));
     } else {
-      let sky = max(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * pre_exp, vec3<f32>(0.0));
+      let sky = lumen_sanitize_rgb(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * pre_exp);
       result = vec4<f32>(sky, max_dist);
     }
   }

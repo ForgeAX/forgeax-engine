@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import type { AssetHandle } from '@forgeax/engine-types';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
 
@@ -367,7 +368,7 @@ export async function createExtendedLightingRuntime(input: {
       ? undefined
       : createControlledDeviceLoss(input.deviceLoss.destroyCurrentDevice);
   input.onRecoveryPhase?.({ phase: 'renderer-create', edge: 'start' });
-  const constructed = await createKernelCompatRenderer(input.canvas, {
+  const constructed = await createKernelCompatRenderer(input.canvas, { renderPlugins: [standard3dBrowserPlugin()],
     surfaceAlphaMode: 'premultiplied',
     standardProfile: DEFAULT_STANDARD_PROFILE,
     ...(controlledLoss === undefined

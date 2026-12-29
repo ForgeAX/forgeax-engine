@@ -1,11 +1,5 @@
-import {
-  type FaceSelector,
-  type FlowGuide,
-  type MeshQualityLimits,
-  type Model,
-  sel,
-  type Tuple3,
-} from '@forgeax/engine-modeling';
+import { type FaceSelector, type FlowGuide, type MeshQualityLimits, type Model, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import PLAN from './facet-plan.json' with { type: 'json' };
 import { surfaceArea } from './lowpoly.ts';
 

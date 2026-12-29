@@ -1,7 +1,8 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { createWorldContext, defineSystem, Update, World } from '@forgeax/engine-ecs';
-import { Camera, SceneInstance } from '@forgeax/engine-render';
+import { Camera, Materials, SceneInstance, samplerContribution } from '@forgeax/engine-render';
 import { ChildOf, Children, GlobalTransform, Name, Transform } from '@forgeax/engine-scene';
+import type { Asset, AssetHandle, MaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import {
   publishBrowserFrameCompleted,
@@ -10,6 +11,7 @@ import {
 import { levelServicePlugin } from '../levels/level-service';
 import { createAppObservation } from '../observation';
 import type { App } from '../types';
+import { formatRuntimeAssetGuid } from '../workspace-asset-references';
 import { engineWorkspaceBrowserPlugin } from '../workspace-browser';
 import { publishWorkspaceAssets } from './workspace-asset-fixture';
 
@@ -902,6 +904,673 @@ describe('workspace browser plugin lifecycle', () => {
       releaseFrame();
       vi.unstubAllGlobals();
       await context.fiber.dispose();
+    }
+  });
+
+  it('fails fast on fatal render-backend-error during inline preview without waiting 30s for capture', async () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    for (const component of [
+      Camera,
+      SceneInstance,
+      ChildOf,
+      Children,
+      GlobalTransform,
+      Transform,
+    ]) {
+      world.components.register(component).unwrap();
+    }
+    const context = await createWorldContext(world);
+    const dataset: Record<string, string> = {};
+    const events = new EventTarget();
+    const canvas = {
+      width: 128,
+      height: 128,
+      style: { width: '', height: '' },
+      clientWidth: 128,
+      clientHeight: 128,
+      dataset,
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ width: 128, height: 128, left: 0, top: 0 }),
+      toDataURL: () => 'data:image/png;base64,AA==',
+      ownerDocument: {
+        documentElement: {
+          dataset,
+          removeAttribute: (name: string) => {
+            if (name === 'data-forgeax-workspace-ready') delete dataset.forgeaxWorkspaceReady;
+          },
+        },
+        defaultView: { devicePixelRatio: 1 },
+      },
+      addEventListener: events.addEventListener.bind(events),
+      removeEventListener: events.removeEventListener.bind(events),
+      dispatchEvent: events.dispatchEvent.bind(events),
+    } as unknown as HTMLCanvasElement;
+    const errorListeners = new Set<(error: Record<string, unknown>) => void>();
+    const pause = vi.fn(() => ({ ok: true, value: undefined, unwrap() {} }));
+    const app = {
+      world,
+      assets,
+      renderer: { inspect: () => ({ state: 'alive', frame: { frameId: 0 } }) },
+      execution: { report: () => ({ world: { identity: world.identity } }) },
+      observation: createAppObservation(world, {} as never, { report: () => ({}) }),
+      start: vi.fn(() => ({ ok: true, value: undefined, unwrap() {} })),
+      pause,
+      resume: vi.fn(() => ({ ok: true, value: undefined, unwrap() {} })),
+      stepFrame: vi.fn(() => ({ ok: true, value: undefined })),
+      onError: vi.fn((listener: (error: Record<string, unknown>) => void) => {
+        errorListeners.add(listener);
+        return () => errorListeners.delete(listener);
+      }),
+    } as unknown as App;
+    const listeners = new Set<(value: unknown) => void>();
+    const failures: Record<string, unknown>[] = [];
+    const replies = new Map<string, (value: Record<string, unknown>) => void>();
+    const transport = {
+      async request(_service: string, payload: unknown) {
+        const value = payload as Record<string, unknown>;
+        if (value.kind === 'failed') failures.push(value);
+        if (value.id !== undefined) replies.get(String(value.id))?.(value);
+        return {};
+      },
+      subscribe(_topic: string, listener: (value: unknown) => void) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    let seq = 0;
+    const command = (operation: string, input: unknown) => {
+      const id = String(++seq);
+      const pending = new Promise<Record<string, unknown>>((resolve) => replies.set(id, resolve));
+      for (const listener of [...listeners]) {
+        listener({ kind: 'command', id, sessionId: 'session', operation, input });
+      }
+      return pending;
+    };
+    const matGuid = '019fc0e7-1000-7000-8000-000000000099';
+    try {
+      const fiber = await context.plugin(engineWorkspaceBrowserPlugin, {
+        app,
+        canvas,
+        transport,
+        project: { id: 'project', root: '/project' },
+        target: {
+          targetId: 'preview-water',
+          sessionId: 'session',
+          worldId: world.identity,
+          width: 128,
+          height: 128,
+          headed: true,
+        },
+        initialAsset: { guid: matGuid, kind: 'material', name: 'water/lake' },
+        openResourcePreview: async () => ({ close: () => {} }),
+      });
+      await fiber.await();
+      const startedAt = Date.now();
+      const capturePromise = command('capture', {
+        targetId: 'preview-water',
+        previewOwner: 'preview-water',
+      });
+      // Simulate fatal render-backend-error arriving on frame 1 while ECS health remains healthy.
+      const fatal = {
+        code: 'render-backend-error',
+        expected: 'Unified RenderKernel host operation to succeed',
+        hint: 'shader-module-not-found: every referenced module exists in the source catalog',
+        detail: { reason: 'shader-module-not-found' },
+      };
+      for (const listener of errorListeners) listener(fatal);
+      const captureResult = await capturePromise;
+      const elapsedMs = Date.now() - startedAt;
+      expect(elapsedMs).toBeLessThan(2_000);
+      expect(captureResult).toMatchObject({
+        ok: false,
+        error: {
+          code: 'render-backend-error',
+          hint: expect.stringContaining('shader-module-not-found'),
+        },
+      });
+      expect(pause).toHaveBeenCalled();
+      expect(failures).toEqual([
+        expect.objectContaining({
+          kind: 'failed',
+          targetId: 'preview-water',
+          error: expect.objectContaining({
+            code: 'render-backend-error',
+            hint: expect.stringContaining('shader-module-not-found'),
+          }),
+        }),
+      ]);
+      await fiber.dispose();
+    } finally {
+      await context.fiber.dispose();
+    }
+  });
+
+  it('exports and adopts cross-scope runtime material with { texture, sampler } bindings and parent into a fresh preview AssetRegistry with zero leaks', async () => {
+    const sourceAssets = new AssetRegistry();
+    sourceAssets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+    const sourceWorld = new World({ assets: sourceAssets });
+    for (const component of [
+      Camera,
+      SceneInstance,
+      ChildOf,
+      Children,
+      GlobalTransform,
+      Transform,
+    ]) {
+      sourceWorld.components.register(component).unwrap();
+    }
+    const albedoTex = sourceAssets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+        format: 'rgba8unorm',
+        colorSpace: 'srgb',
+        mips: { kind: 'none' },
+        data: new Uint8Array(16).fill(200),
+      } as Asset)
+      .unwrap() as AssetHandle<'texture'>;
+    const normalTex = sourceAssets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        data: new Uint8Array([
+          128, 128, 255, 255, 128, 128, 255, 255, 128, 128, 255, 255, 128, 128, 255, 255,
+        ]),
+      } as Asset)
+      .unwrap() as AssetHandle<'texture'>;
+    const sampler = sourceAssets
+      .create({
+        kind: 'sampler',
+        magFilter: 'linear',
+        minFilter: 'linear',
+        mipmapFilter: 'linear',
+        addressModeU: 'repeat',
+        addressModeV: 'repeat',
+      } as Asset)
+      .unwrap() as AssetHandle<'sampler'>;
+    const sourceMat = sourceAssets
+      .create(
+        Materials.standard({
+          baseColor: [0.8, 0.4, 0.2, 1],
+          baseColorTexture: { texture: albedoTex, sampler },
+          normalTexture: { texture: normalTex, sampler },
+          roughness: 0.4,
+        }) as unknown as Asset,
+      )
+      .unwrap();
+
+    const makeMockCanvas = () => {
+      const dataset: Record<string, string> = {};
+      const events = new EventTarget();
+      return {
+        width: 128,
+        height: 128,
+        style: { width: '', height: '' },
+        clientWidth: 128,
+        clientHeight: 128,
+        dataset,
+        getAttribute: () => null,
+        getBoundingClientRect: () => ({ width: 128, height: 128, left: 0, top: 0 }),
+        ownerDocument: {
+          documentElement: {
+            dataset,
+            removeAttribute: (name: string) => {
+              if (name === 'data-forgeax-workspace-ready') delete dataset.forgeaxWorkspaceReady;
+            },
+          },
+          defaultView: { devicePixelRatio: 1 },
+        },
+        addEventListener: events.addEventListener.bind(events),
+        removeEventListener: events.removeEventListener.bind(events),
+        dispatchEvent: events.dispatchEvent.bind(events),
+      } as unknown as HTMLCanvasElement;
+    };
+    const makeMockApp = (w: World, a: AssetRegistry) =>
+      ({
+        world: w,
+        assets: a,
+        renderer: { inspect: () => ({ state: 'alive', frame: { frameId: 0 } }) },
+        execution: { report: () => ({ world: { identity: w.identity } }) },
+        observation: createAppObservation(w, {} as never, { report: () => ({}) }),
+        start: () => ({ ok: true, value: undefined, unwrap() {} }),
+        pause: () => ({ ok: true, value: undefined, unwrap() {} }),
+        resume: () => ({ ok: true, value: undefined, unwrap() {} }),
+        onError: () => () => {},
+      }) as unknown as App;
+
+    const sourceCtx = await createWorldContext(sourceWorld);
+    const sourceListeners = new Set<(v: unknown) => void>();
+    const sourceReplies = new Map<string, (v: Record<string, unknown>) => void>();
+    const sourceTransport = {
+      async request(_service: string, payload: unknown) {
+        const value = payload as Record<string, unknown>;
+        if (value.id !== undefined) sourceReplies.get(String(value.id))?.(value);
+        return {};
+      },
+      subscribe(_topic: string, listener: (v: unknown) => void) {
+        sourceListeners.add(listener);
+        return () => sourceListeners.delete(listener);
+      },
+    };
+    let exportedSnapshot: {
+      readonly rootHandle: number;
+      readonly entries: readonly {
+        readonly handle: number;
+        readonly kind: string;
+        readonly payload: unknown;
+      }[];
+    };
+    const matGuid = formatRuntimeAssetGuid(sourceWorld.identity, 'material', Number(sourceMat));
+    try {
+      const sourceFiber = await sourceCtx.plugin(engineWorkspaceBrowserPlugin, {
+        app: makeMockApp(sourceWorld, sourceAssets),
+        canvas: makeMockCanvas(),
+        transport: sourceTransport,
+        project: { id: 'p', root: '/p' },
+        target: {
+          targetId: 'play',
+          sessionId: 's-play',
+          worldId: sourceWorld.identity,
+          width: 128,
+          height: 128,
+          headed: true,
+        },
+      });
+      await sourceFiber.await();
+      const pending = new Promise<Record<string, unknown>>((resolve) =>
+        sourceReplies.set('1', resolve),
+      );
+      for (const listener of [...sourceListeners]) {
+        listener({
+          kind: 'command',
+          id: '1',
+          sessionId: 's-play',
+          operation: 'exportRuntimeAsset',
+          input: { guid: matGuid },
+        });
+      }
+      const reply = await pending;
+      expect(reply).toMatchObject({ ok: true });
+      exportedSnapshot = reply.value as typeof exportedSnapshot;
+      expect(exportedSnapshot.entries.map((e) => e.kind)).toEqual(
+        expect.arrayContaining(['texture', 'sampler', 'material']),
+      );
+      expect(exportedSnapshot.entries.filter((e) => e.kind === 'texture').length).toBe(2);
+      await sourceFiber.dispose();
+    } finally {
+      await sourceCtx.fiber.dispose();
+    }
+
+    // Now open that snapshot in an isolated preview AssetRegistry with shifted handle indices!
+    const previewAssets = new AssetRegistry();
+    previewAssets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+    // Allocate dummy handles so preview handle numbers intentionally differ from source handle numbers.
+    const dummyHandles: AssetHandle[] = [];
+    for (let i = 0; i < 5; i++) {
+      dummyHandles.push(
+        previewAssets
+          .create({
+            kind: 'sampler',
+            magFilter: 'nearest',
+            minFilter: 'nearest',
+          } as Asset)
+          .unwrap(),
+      );
+    }
+    const previewWorld = new World({ assets: previewAssets });
+    for (const component of [
+      Camera,
+      SceneInstance,
+      ChildOf,
+      Children,
+      GlobalTransform,
+      Transform,
+    ]) {
+      previewWorld.components.register(component).unwrap();
+    }
+    const previewCtx = await createWorldContext(previewWorld);
+    let createdRootHandle: AssetHandle | undefined;
+    try {
+      const previewFiber = await previewCtx.plugin(engineWorkspaceBrowserPlugin, {
+        app: makeMockApp(previewWorld, previewAssets),
+        canvas: makeMockCanvas(),
+        transport: {
+          request: async () => ({}),
+          subscribe: () => () => {},
+        },
+        project: { id: 'p', root: '/p' },
+        target: {
+          targetId: 'preview-mat',
+          sessionId: 's-preview',
+          worldId: previewWorld.identity,
+          width: 128,
+          height: 128,
+          headed: true,
+        },
+        initialAsset: { guid: matGuid, kind: 'material', name: 'Runtime material' },
+        initialRuntimeSnapshot: exportedSnapshot,
+        openResourcePreview: async ({ assets: targetAssets, runtimeSnapshot }) => {
+          // Reproduce resource-presentation-source.ts: adopt root entry directly into targetAssets.
+          const snap = runtimeSnapshot as typeof exportedSnapshot;
+          expect(snap.entries).toHaveLength(1);
+          const rootEntry = snap.entries[0];
+          if (rootEntry === undefined) throw new Error('Expected single root snapshot entry');
+          const created = targetAssets.create(rootEntry.payload as Asset).unwrap();
+          createdRootHandle = created;
+          const readMat = targetAssets.read(created).unwrap() as MaterialAsset;
+          const bcBinding = readMat.values?.baseColorTexture as {
+            texture: number;
+            sampler: number;
+          };
+          const nBinding = readMat.values?.normalTexture as { texture: number; sampler: number };
+          expect(targetAssets.validate(bcBinding.texture as AssetHandle, 'texture').ok).toBe(true);
+          expect(targetAssets.validate(bcBinding.sampler as AssetHandle, 'sampler').ok).toBe(true);
+          expect(targetAssets.validate(nBinding.texture as AssetHandle, 'texture').ok).toBe(true);
+          expect(nBinding.sampler).toBe(bcBinding.sampler);
+          expect(bcBinding.texture).not.toBe(Number(albedoTex));
+          return {
+            close() {
+              targetAssets.release(created);
+            },
+          };
+        },
+      });
+      await previewFiber.await();
+      expect(createdRootHandle).toBeDefined();
+      await previewFiber.dispose();
+      // Every adopted dependency and root handle must be cleanly released (only the 5 dummy handles remain).
+      const liveAfterClose = previewAssets.liveHandles?.() ?? [];
+      expect(liveAfterClose.length).toBeLessThanOrEqual(dummyHandles.length);
+    } finally {
+      for (const h of dummyHandles) previewAssets.release(h);
+      await previewCtx.fiber.dispose();
+      previewAssets.dispose();
+      sourceAssets.dispose();
+    }
+  });
+
+  it('bounds and fast-exports runtime materials with 4 large procedural PBR textures in <500ms', async () => {
+    const sourceAssets = new AssetRegistry();
+    sourceAssets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+    const sourceWorld = new World({ assets: sourceAssets });
+    for (const component of [
+      Camera,
+      SceneInstance,
+      ChildOf,
+      Children,
+      GlobalTransform,
+      Transform,
+    ]) {
+      sourceWorld.components.register(component).unwrap();
+    }
+
+    const makeFilledRgba = (
+      width: number,
+      height: number,
+      rgba: readonly [number, number, number, number],
+    ) => {
+      const data = new Uint8Array(width * height * 4);
+      for (let i = 0; i < data.length; i += 4) {
+        data[i] = rgba[0];
+        data[i + 1] = rgba[1];
+        data[i + 2] = rgba[2];
+        data[i + 3] = rgba[3];
+      }
+      return data;
+    };
+
+    // Match Concourse's 4-texture PBR runtime material: 3x 2048x2048 + 1x 1024x1024 = 52 MiB raw.
+    const albedoTex = sourceAssets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 2048, height: 2048 } },
+        format: 'rgba8unorm-srgb',
+        colorSpace: 'srgb',
+        mips: { kind: 'generate' },
+        data: makeFilledRgba(2048, 2048, [212, 180, 120, 255]),
+      } as Asset)
+      .unwrap() as AssetHandle<'texture'>;
+    const mrTex = sourceAssets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 2048, height: 2048 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'generate' },
+        data: makeFilledRgba(2048, 2048, [240, 64, 220, 255]),
+      } as Asset)
+      .unwrap() as AssetHandle<'texture'>;
+    const normalTex = sourceAssets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 2048, height: 2048 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'generate' },
+        data: makeFilledRgba(2048, 2048, [128, 128, 255, 255]),
+      } as Asset)
+      .unwrap() as AssetHandle<'texture'>;
+    const clearcoatNormalTex = sourceAssets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 1024, height: 1024 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'generate' },
+        data: makeFilledRgba(1024, 1024, [130, 126, 255, 255]),
+      } as Asset)
+      .unwrap() as AssetHandle<'texture'>;
+    const sampler = sourceAssets
+      .create({
+        kind: 'sampler',
+        magFilter: 'linear',
+        minFilter: 'linear',
+        mipmapFilter: 'linear',
+        addressModeU: 'repeat',
+        addressModeV: 'repeat',
+      } as Asset)
+      .unwrap() as AssetHandle<'sampler'>;
+    const sourceMat = sourceAssets
+      .create(
+        Materials.standard({
+          baseColor: [1, 1, 1, 1],
+          baseColorTexture: { texture: albedoTex, sampler },
+          metallicRoughnessTexture: { texture: mrTex, sampler },
+          normalTexture: { texture: normalTex, sampler },
+          clearcoatNormalTexture: { texture: clearcoatNormalTex, sampler },
+          roughness: 0.3,
+        }) as unknown as Asset,
+      )
+      .unwrap();
+
+    const makeMockCanvas = () => {
+      const dataset: Record<string, string> = {};
+      const events = new EventTarget();
+      return {
+        width: 128,
+        height: 128,
+        style: { width: '', height: '' },
+        clientWidth: 128,
+        clientHeight: 128,
+        dataset,
+        getAttribute: () => null,
+        getBoundingClientRect: () => ({ width: 128, height: 128, left: 0, top: 0 }),
+        ownerDocument: {
+          documentElement: {
+            dataset,
+            removeAttribute: (name: string) => {
+              if (name === 'data-forgeax-workspace-ready') delete dataset.forgeaxWorkspaceReady;
+            },
+          },
+          defaultView: { devicePixelRatio: 1 },
+        },
+        addEventListener: events.addEventListener.bind(events),
+        removeEventListener: events.removeEventListener.bind(events),
+        dispatchEvent: events.dispatchEvent.bind(events),
+      } as unknown as HTMLCanvasElement;
+    };
+    const makeMockApp = (w: World, a: AssetRegistry) =>
+      ({
+        world: w,
+        assets: a,
+        renderer: { inspect: () => ({ state: 'alive', frame: { frameId: 0 } }) },
+        execution: { report: () => ({ world: { identity: w.identity } }) },
+        observation: createAppObservation(w, {} as never, { report: () => ({}) }),
+        start: () => ({ ok: true, value: undefined, unwrap() {} }),
+        pause: () => ({ ok: true, value: undefined, unwrap() {} }),
+        resume: () => ({ ok: true, value: undefined, unwrap() {} }),
+        onError: () => () => {},
+      }) as unknown as App;
+
+    const sourceCtx = await createWorldContext(sourceWorld);
+    const sourceListeners = new Set<(v: unknown) => void>();
+    const sourceReplies = new Map<string, (v: Record<string, unknown>) => void>();
+    const sourceTransport = {
+      async request(_service: string, payload: unknown) {
+        const value = payload as Record<string, unknown>;
+        if (value.id !== undefined) sourceReplies.get(String(value.id))?.(value);
+        return {};
+      },
+      subscribe(_topic: string, listener: (v: unknown) => void) {
+        sourceListeners.add(listener);
+        return () => sourceListeners.delete(listener);
+      },
+    };
+    const matGuid = formatRuntimeAssetGuid(sourceWorld.identity, 'material', Number(sourceMat));
+    let exportedSnapshot: {
+      readonly rootHandle: number;
+      readonly entries: readonly {
+        readonly handle: number;
+        readonly kind: string;
+        readonly payload: unknown;
+      }[];
+    };
+    try {
+      const sourceFiber = await sourceCtx.plugin(engineWorkspaceBrowserPlugin, {
+        app: makeMockApp(sourceWorld, sourceAssets),
+        canvas: makeMockCanvas(),
+        transport: sourceTransport,
+        project: { id: 'p', root: '/p' },
+        target: {
+          targetId: 'play',
+          sessionId: 's-play',
+          worldId: sourceWorld.identity,
+          width: 128,
+          height: 128,
+          headed: true,
+        },
+      });
+      await sourceFiber.await();
+
+      const started = performance.now();
+      const pending = new Promise<Record<string, unknown>>((resolve) =>
+        sourceReplies.set('large-1', resolve),
+      );
+      for (const listener of [...sourceListeners]) {
+        listener({
+          kind: 'command',
+          id: 'large-1',
+          sessionId: 's-play',
+          operation: 'exportRuntimeAsset',
+          input: { guid: matGuid },
+        });
+      }
+      const reply = await pending;
+      const elapsedMs = performance.now() - started;
+
+      expect(reply).toMatchObject({ ok: true });
+      expect(elapsedMs).toBeLessThan(500);
+      const wireBytes = Buffer.byteLength(JSON.stringify(reply), 'utf8');
+      expect(wireBytes).toBeLessThan(8 * 1024 * 1024);
+
+      exportedSnapshot = reply.value as typeof exportedSnapshot;
+      const textureEntries = exportedSnapshot.entries.filter((e) => e.kind === 'texture');
+      expect(textureEntries).toHaveLength(4);
+      for (const texEntry of textureEntries) {
+        const payload = texEntry.payload as {
+          shape: { extent: { width: number; height: number } };
+          format: string;
+        };
+        expect(payload.shape.extent.width).toBeLessThanOrEqual(512);
+        expect(payload.shape.extent.height).toBeLessThanOrEqual(512);
+      }
+      await sourceFiber.dispose();
+    } finally {
+      await sourceCtx.fiber.dispose();
+    }
+
+    // Re-adopt into an isolated preview registry and verify intact texture metadata & pixel bytes.
+    const previewAssets = new AssetRegistry();
+    previewAssets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+    const previewWorld = new World({ assets: previewAssets });
+    for (const component of [
+      Camera,
+      SceneInstance,
+      ChildOf,
+      Children,
+      GlobalTransform,
+      Transform,
+    ]) {
+      previewWorld.components.register(component).unwrap();
+    }
+    const previewCtx = await createWorldContext(previewWorld);
+    try {
+      const previewFiber = await previewCtx.plugin(engineWorkspaceBrowserPlugin, {
+        app: makeMockApp(previewWorld, previewAssets),
+        canvas: makeMockCanvas(),
+        transport: {
+          request: async () => ({}),
+          subscribe: () => () => {},
+        },
+        project: { id: 'p', root: '/p' },
+        target: {
+          targetId: 'preview-large-mat',
+          sessionId: 's-preview-large',
+          worldId: previewWorld.identity,
+          width: 128,
+          height: 128,
+          headed: true,
+        },
+        initialAsset: { guid: matGuid, kind: 'material', name: 'Concourse Runtime Material' },
+        initialRuntimeSnapshot: exportedSnapshot,
+        openResourcePreview: async ({ assets: targetAssets, runtimeSnapshot }) => {
+          const snap = runtimeSnapshot as typeof exportedSnapshot;
+          expect(snap.entries).toHaveLength(1);
+          const created = targetAssets.create(snap.entries[0]?.payload as Asset).unwrap();
+          const readMat = targetAssets.read(created).unwrap() as MaterialAsset;
+          const albedoBinding = readMat.values?.baseColorTexture as { texture: number };
+          const albedo = targetAssets.read(albedoBinding.texture as AssetHandle).unwrap() as {
+            kind: 'texture';
+            format: string;
+            colorSpace: string;
+            shape: { extent: { width: number; height: number } };
+            data: Uint8Array;
+          };
+          expect(albedo.format).toBe('rgba8unorm-srgb');
+          expect(albedo.colorSpace).toBe('srgb');
+          expect(albedo.shape.extent.width).toBeLessThanOrEqual(512);
+          expect(albedo.shape.extent.height).toBeLessThanOrEqual(512);
+          expect(albedo.data.byteLength).toBe(
+            albedo.shape.extent.width * albedo.shape.extent.height * 4,
+          );
+          expect(Array.from(albedo.data.subarray(0, 4))).toEqual([212, 180, 120, 255]);
+          return {
+            close() {
+              targetAssets.release(created);
+            },
+          };
+        },
+      });
+      await previewFiber.await();
+      await previewFiber.dispose();
+    } finally {
+      await previewCtx.fiber.dispose();
+      previewAssets.dispose();
+      sourceAssets.dispose();
     }
   });
 });

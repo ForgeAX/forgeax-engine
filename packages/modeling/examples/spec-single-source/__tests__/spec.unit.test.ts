@@ -1,4 +1,4 @@
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { attachDrawing } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { buildLeg, legDrawing, shin, thigh } from '../body.ts';

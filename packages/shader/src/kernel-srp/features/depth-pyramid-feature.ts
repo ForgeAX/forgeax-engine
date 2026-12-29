@@ -1,7 +1,7 @@
 import {
   buildDepthPyramidFirstLevelNdcWgsl,
   DEPTH_PYRAMID_NEXT_LEVEL_NDC_WGSL,
-} from '../../kernel/index.js';
+} from '../../kernel/features-wgsl/hzb.js';
 
 // Depth pyramid feature on KernelRenderGraph:
 // - `'shared-hzb'` mode (and `createSharedHzbKernelFeature`) delegates directly to the single

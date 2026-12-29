@@ -1,6 +1,6 @@
 import type { Component, World } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
-import { Terrain } from '@forgeax/engine-terrain';
+import { type DescribedPlugin, definePlugin } from '@forgeax/engine-plugin/core';
 import {
   AmbientOcclusion,
   Atmosphere,
@@ -48,7 +48,10 @@ import {
   RenderTargetEnvironment,
 } from './components/index';
 import { Outline } from './components/outline.js';
-import { VolumetricCloudLayer } from './components/volumetric-cloud-layer';
+import {
+  VolumetricCloudLayer,
+  VolumetricCloudRendering,
+} from './components/volumetric-cloud-layer';
 import { Cloth, Flesh } from './deformation/feature';
 import { VolumetricFog } from './volume/component';
 
@@ -66,6 +69,7 @@ const RENDER_COMPONENTS: readonly Component[] = [
   ShadowParticipation,
   PlanarReflection,
   VolumetricCloudLayer,
+  VolumetricCloudRendering,
   CubeCamera,
   DirectionalLight,
   DynamicResolution,
@@ -80,7 +84,6 @@ const RENDER_COMPONENTS: readonly Component[] = [
   LightFunction,
   MeshDrawParameters,
   MeshFilter,
-  Terrain,
   MeshRenderer,
   LocalExposure,
   MotionBlur,
@@ -119,3 +122,19 @@ export function renderComponentsPlugin(): Plugin {
     },
   };
 }
+
+/** L0 kernel-level plugin descriptor for the `@forgeax/engine-render` host subsystem. */
+export const renderHostKernelPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(
+  {
+    origin: 'engine',
+    id: 'forgeax.kernel.render-host',
+    displayName: 'Render Host',
+    realm: 'render',
+    tier: 'kernel',
+    capabilities: ['webgpu'],
+  },
+  {
+    name: 'forgeax.kernel.render-host',
+    apply() {},
+  },
+);

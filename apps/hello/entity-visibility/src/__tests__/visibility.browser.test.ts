@@ -1,5 +1,6 @@
 import { createWorldContext } from '@forgeax/engine-ecs';
 import type { Renderer } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { scenePlugin } from '@forgeax/engine-scene';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -166,7 +167,9 @@ describe('entity visibility browser visual red test', () => {
         canvas.style.height = `${CANVAS_HEIGHT}px`;
         document.body.append(canvas);
 
-        const created = await createKernelCompatRenderer(canvas);
+        const created = await createKernelCompatRenderer(canvas, {
+          renderPlugins: [standard3dBrowserPlugin()],
+        });
         if (!created.ok) {
           throw new Error(`createRenderer failed: ${describeStructuredError(created.error)}`);
         }

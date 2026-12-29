@@ -1395,7 +1395,7 @@ impl Queue {
                             .and_then(|data| mem::take(&mut data.trace_commands));
 
                         let mut baked = match cmd_buf_data {
-                            Ok(cmd_buf_data) => {
+                            Ok(mut cmd_buf_data) => {
                                 let res = validate_command_buffer(
                                     command_buffer,
                                     self,
@@ -1803,7 +1803,14 @@ impl Queue {
                 src_raw,
                 raw.as_ref(),
                 wgt::AccelerationStructureCopy::Compact,
-            )
+            );
+            cmd_buf_raw.place_acceleration_structure_barrier(hal::AccelerationStructureBarrier {
+                usage: hal::StateTransition {
+                    from: hal::AccelerationStructureUses::COPY_DST,
+                    to: hal::AccelerationStructureUses::BUILD_INPUT
+                        | hal::AccelerationStructureUses::SHADER_INPUT,
+                },
+            });
         };
 
         let handle = unsafe {
@@ -2039,7 +2046,9 @@ impl Global {
 
             let id = fid.assign(Fallible::Valid(new_blas));
 
-            api_log!("CommandEncoder::compact_blas {blas_id:?} (size: {old_blas_size}) -> {id:?} (size: {new_blas_size})");
+            api_log!(
+                "CommandEncoder::compact_blas {blas_id:?} (size: {old_blas_size}) -> {id:?} (size: {new_blas_size})"
+            );
 
             return (id, Some(handle), None);
         };

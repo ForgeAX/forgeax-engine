@@ -1,6 +1,7 @@
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { halfFloat, quat } from '@forgeax/engine-math';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   attachGpuDeviceRecorder,
   buildFrameModel,
@@ -10,18 +11,20 @@ import {
   traceSinglePixelOnGrid,
 } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { TSR_WEIGHT_RELAXATION_WGSL } from '@forgeax/engine-shader';
 import {
   type BindingSetId,
   type ShaderProgramId,
   TEXTURE_FORMAT_RGBA16_FLOAT,
   type TextureId,
-  TSR_SEPARATE_OPAQUE_COLOR_EXTRA_KEY,
-  TSR_SEPARATE_TRANSLUCENCY_EXTRA_KEY,
-  TSR_THIN_PARAMS_BYTES,
   type TsrThinGeometryInspection,
   type TsrThinGeometryShadingRange,
 } from '@forgeax/engine-shader/kernel-srp';
+import {
+  TSR_SEPARATE_OPAQUE_COLOR_EXTRA_KEY,
+  TSR_SEPARATE_TRANSLUCENCY_EXTRA_KEY,
+  TSR_THIN_PARAMS_BYTES,
+  TSR_WEIGHT_RELAXATION_WGSL,
+} from '@forgeax/engine-shader/srp-tsr';
 import { type MaterialAsset, ok } from '@forgeax/engine-types';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { Camera, perspective, TONEMAP_NONE } from '../components/camera';
@@ -736,6 +739,7 @@ export async function runHostThinMaterialScenario(
   });
   if (!recorder) throw new Error('Expected Dawn recorder');
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba16float',
   }).unwrap();
@@ -868,6 +872,7 @@ export async function runMatchedPhaseWorkgroupSeamExperiment(
   });
   if (!recorder) throw new Error('Expected Dawn recorder');
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba16float',
   }).unwrap();
@@ -1104,6 +1109,7 @@ export async function runLocalGlassEnterOccludeExitTrajectory(
   });
   if (!recorder) throw new Error('Expected Dawn recorder');
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba16float',
   }).unwrap();
@@ -1387,6 +1393,7 @@ export async function runSubpixelLineZeroCoverageKeepClassComparison(
   });
   if (!recorder) throw new Error('Expected Dawn recorder');
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba16float',
   }).unwrap();

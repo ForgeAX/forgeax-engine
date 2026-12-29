@@ -4,14 +4,14 @@ import {
   type MaterialParameter,
   type MaterialValue,
 } from '@forgeax/engine-types';
-import {
-  type CameraPostEffectPassInput,
-  type CameraPostEffectsKernelFeatureHandle,
-  createCameraPostEffectsKernelFeature,
-  type KernelOwnedAssetApi,
-  type KernelRenderFeature,
-  type KernelStandardPipelineFrame,
+import type {
+  CameraPostEffectPassInput,
+  CameraPostEffectsKernelFeatureHandle,
+  KernelOwnedAssetApi,
+  KernelRenderFeature,
+  KernelStandardPipelineFrame,
 } from '../core-index.js';
+import { createCameraPostEffectsKernelFeature } from '../pipeline/features/camera-post-effects-feature.js';
 
 export const FEATURE_CAMERA_POST_EFFECTS = 'kernel.camera-post-effects';
 

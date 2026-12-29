@@ -82,8 +82,14 @@
   }
 }
 .fx-history-toolbar {
+  flex-wrap: wrap;
+  gap: var(--fx-ref-space-8);
   padding-bottom: var(--fx-ref-space-12);
   border-bottom: 1px solid var(--fx-color-border-subtle);
+}
+.fx-history-filter {
+  margin-left: auto;
+  white-space: nowrap;
 }
 .fx-history-project {
   max-width: 18rem;

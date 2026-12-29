@@ -1,4 +1,8 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import {
+  buildKernelSubsystemsStatus,
+  computeOitAndSubsurfaceSyncState,
+} from '@forgeax/engine-render-kernel';
 import { ok } from '@forgeax/engine-types';
 import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -64,7 +68,18 @@ function makeFakeKernelRenderer(backend: 'webgpu' | 'wgpu-webgl2', assets: Asset
       supportsScene4Bgl: backend === 'webgpu',
     })),
     occlusionStatistics: vi.fn(() => undefined),
-    getSubsystemsStatus: vi.fn(() => ({ waterUnderwaterActive: false, pcssActive: false })),
+    getSubsystemsStatus: vi.fn(() =>
+      buildKernelSubsystemsStatus(
+        0,
+        { active: false, issue: undefined, feature: undefined },
+        computeOitAndSubsurfaceSyncState({
+          profiles: [],
+          transparentFacts: [],
+          wantsOit: false,
+          r16: true,
+        }),
+      ),
+    ),
     inspectDepthOfField: vi.fn(() => undefined),
     inspectLightShafts: vi.fn(() => undefined),
     inspectCapsuleShadow: vi.fn(() => ({ activeCasters: 0 })),
@@ -187,6 +202,7 @@ describe('createKernelCompatRenderer recovery re-evaluation and stale callback f
 
     try {
       expect(renderer.inspect().capabilities.backendKind).toBe('webgpu');
+      expect(renderer.inspect().cloudLayer).toBeUndefined();
       expect(renderer.inspect().ssrDependencies?.status).toBe('admitted');
 
       // Trigger device loss on first generation.
@@ -208,6 +224,7 @@ describe('createKernelCompatRenderer recovery re-evaluation and stale callback f
       expect(created.value.host).toBe(second.renderer.host);
       const afterInspect = renderer.inspect();
       expect(afterInspect.capabilities.backendKind).toBe('wgpu-webgl2');
+      expect(afterInspect.cloudLayer).toBeUndefined();
       expect(afterInspect.capabilities.compute).toBe(false);
       expect(afterInspect.capabilities.storageBuffer).toBe(false);
       expect(afterInspect.ssrDependencies?.status).not.toBe('admitted');

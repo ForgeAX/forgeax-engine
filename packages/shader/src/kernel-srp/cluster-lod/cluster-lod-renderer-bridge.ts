@@ -404,6 +404,21 @@ function prepareAllShadowClusterPlans(
   }
 }
 
+const EMPTY_SHADOW_PLANS: ReadonlyMap<string, ClusterLodPreparedViewPlan> = new Map();
+const EMPTY_CUT_CHANGED: ReadonlySet<number> = new Set();
+const EMPTY_CLUSTER_LOD_PLANS: readonly ClusterLodPreparedViewPlan[] = Object.freeze([]);
+const EMPTY_CLUSTER_LOD_BUNDLE: PreparedClusterLodFrameBundle = Object.freeze({
+  active: false,
+  mainPlan: undefined,
+  allPlans: EMPTY_CLUSTER_LOD_PLANS,
+  shadowPlans: EMPTY_SHADOW_PLANS,
+  cutChangedObjectIds: EMPTY_CUT_CHANGED,
+});
+
+function isClusterLodOptionEnabled(opt: boolean | ClusterLodFrameOptions | undefined): boolean {
+  return opt === true || (typeof opt === 'object' && opt !== null && opt.enabled !== false);
+}
+
 export function prepareClusterLodFramePlans(args: {
   readonly controller: ClusterLodController;
   readonly cfg: ResolvedClusterLodConfig;
@@ -420,18 +435,12 @@ export function prepareClusterLodFramePlans(args: {
   readonly materialMetaById: ReadonlyMap<MaterialId, DirectRowIndirectMaterialMeta>;
 }): PreparedClusterLodFrameBundle {
   args.controller.beginFrame(args.cfg.enabled);
-  const shadowPlans = new Map<string, ClusterLodPreparedViewPlan>();
-  const cutChanged = new Set<number>();
   if (!args.cfg.enabled || !args.controller.hasRegisteredAssets) {
     args.controller.endFrame();
-    return {
-      active: false,
-      mainPlan: undefined,
-      allPlans: [],
-      shadowPlans,
-      cutChangedObjectIds: cutChanged,
-    };
+    return EMPTY_CLUSTER_LOD_BUNDLE;
   }
+  const shadowPlans = new Map<string, ClusterLodPreparedViewPlan>();
+  const cutChanged = new Set<number>();
 
   const mainPlan = args.controller.prepareView(
     {
@@ -498,13 +507,13 @@ export class RendererClusterLodState {
   readonly geometryRouting: GeometryRoutingDebugController;
   lastFrameMeta:
     | {
-        readonly width: number;
-        readonly height: number;
-        readonly cameraViewProj: Float32Array;
-        readonly cameraLayerMask: number;
-        readonly deferredPath: boolean;
-        readonly requestedClusterLod: boolean;
-        readonly requestedVisibilityBuffer: boolean;
+        width: number;
+        height: number;
+        cameraViewProj: Float32Array;
+        cameraLayerMask: number;
+        deferredPath: boolean;
+        requestedClusterLod: boolean;
+        requestedVisibilityBuffer: boolean;
       }
     | undefined;
   private readonly byMeshKey = new Map<KernelResourceKey, ClusterLodAssetTables>();
@@ -557,25 +566,38 @@ export class RendererClusterLodState {
     height: number,
   ): PreparedClusterLodFrameBundle => {
     const h = this.boundHost;
-    if (h === undefined)
-      return {
-        active: false,
-        mainPlan: undefined,
-        shadowPlans: new Map(),
-        allPlans: [],
-        cutChangedObjectIds: new Set(),
-      };
-    const cfg = resolveClusterLodConfig(input.clusterLod);
+    if (h === undefined) return EMPTY_CLUSTER_LOD_BUNDLE;
+    const cfgEnabled = isClusterLodOptionEnabled(input.clusterLod);
     const vp = input.camera.unjitteredViewProj ?? input.camera.viewProj;
-    this.lastFrameMeta = {
-      width,
-      height,
-      cameraViewProj: new Float32Array(vp),
-      cameraLayerMask: input.camera.cullMask ?? 0xffffffff,
-      deferredPath: input.deferredPath === true,
-      requestedClusterLod: cfg.enabled,
-      requestedVisibilityBuffer: input.visibilityBuffer === true,
-    };
+    let meta = this.lastFrameMeta;
+    if (meta === undefined) {
+      meta = {
+        width,
+        height,
+        cameraViewProj: new Float32Array(16),
+        cameraLayerMask: input.camera.cullMask ?? 0xffffffff,
+        deferredPath: input.deferredPath === true,
+        requestedClusterLod: cfgEnabled,
+        requestedVisibilityBuffer: input.visibilityBuffer === true,
+      };
+      this.lastFrameMeta = meta;
+    } else {
+      meta.width = width;
+      meta.height = height;
+      meta.cameraLayerMask = input.camera.cullMask ?? 0xffffffff;
+      meta.deferredPath = input.deferredPath === true;
+      meta.requestedClusterLod = cfgEnabled;
+      meta.requestedVisibilityBuffer = input.visibilityBuffer === true;
+    }
+    const metaVp = meta.cameraViewProj;
+    const copyLen = vp.length < 16 ? vp.length : 16;
+    for (let i = 0; i < copyLen; i++) metaVp[i] = vp[i] as number;
+    for (let i = copyLen; i < 16; i++) metaVp[i] = 0;
+    if (!cfgEnabled || !this.controller.hasRegisteredAssets) {
+      this.controller.beginFrame(false);
+      this.controller.endFrame();
+      return EMPTY_CLUSTER_LOD_BUNDLE;
+    }
     return this.prepareFrame({
       // Visibility and routing overlays address static ranges before GPU selection.
       clusterLodOpt:

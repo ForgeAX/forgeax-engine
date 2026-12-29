@@ -1,4 +1,5 @@
-import { type Model, model, type OpReport, type Point2, path, region2d, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, type OpReport, type Point2, path, region2d, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { textRegion } from '@forgeax/engine-modeling/recipes';
 import { arrayGeometry, cutPanelLine, rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import {

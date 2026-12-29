@@ -1,6 +1,7 @@
-import { Button, EmptyState, PropertyRow, Toolbar } from '@forgeax/view-components';
+import { Button, EmptyState, IconButton, PropertyRow, Toolbar } from '@forgeax/view-components';
 import type { ViewWorkspaceClient } from '@forgeax/view-workspace-core/client';
 import { createWorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
+import { X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { type RuntimeParameter as Parameter, parameterDrafts, parameterValues, runtimePackTarget } from './runtime-packs.ts';
 import './runtime-packs.css';
@@ -13,18 +14,45 @@ type Inspection = { packs: Pack[]; executions: Execution[] };
 type Installation = { uid: number; state: string };
 type Asset = { guid: string; kind: string; name?: string; sourceKey?: string; packageId?: string };
 
-export function RuntimePacksPanel({ client }: { client: ViewWorkspaceClient }) {
+export function RuntimePacksPanel({ client, onClose }: { client: ViewWorkspaceClient; onClose?: () => void }) {
   const { t } = useTranslation();
   const reader = useMemo(() => createWorkspaceStateReader(client), [client]);
   const workspace = useSyncExternalStore(reader.subscribe, reader.getSnapshot, reader.getSnapshot);
   const target = runtimePackTarget(workspace);
   const key = target ? `${target.projectId}/${target.targetId}/${target.worldId}` : '';
+
+  useEffect(() => {
+    if (!onClose) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
   // A replacement project gets fresh drafts and cancels all old requests.
-  return target ? <BoundRuntimePacks key={key} client={client} target={target} /> :
-    <EmptyState title={t('contentBrowser.runtime.unavailable')} description={t('contentBrowser.runtime.waitForTarget')} />;
+  return target ? <BoundRuntimePacks key={key} client={client} target={target} onClose={onClose} /> : (
+    <section className="cb-runtime" aria-label={t('contentBrowser.runtime.title')} data-testid="runtime-content">
+      <Toolbar className="cb-runtime-toolbar">
+        <strong>{t('contentBrowser.runtimeTools')}</strong>
+        {onClose ? (
+          <IconButton
+            className="cb-runtime-close"
+            variant="quiet"
+            size="compact"
+            icon={<X size={14} />}
+            label={t('contentBrowser.runtime.close')}
+            data-testid="cb-runtime-close"
+            onClick={onClose}
+          />
+        ) : null}
+      </Toolbar>
+      <EmptyState title={t('contentBrowser.runtime.unavailable')} description={t('contentBrowser.runtime.waitForTarget')} />
+    </section>
+  );
 }
 
-function BoundRuntimePacks({ client, target }: { client: ViewWorkspaceClient; target: { projectId: string; targetId: string; worldId: string } }) {
+function BoundRuntimePacks({ client, target, onClose }: { client: ViewWorkspaceClient; target: { projectId: string; targetId: string; worldId: string }; onClose?: () => void }) {
   const { t } = useTranslation();
   const [inspection, setInspection] = useState<Inspection>({ packs: [], executions: [] });
   const [plugins, setPlugins] = useState<Installation[]>([]);
@@ -104,11 +132,22 @@ function BoundRuntimePacks({ client, target }: { client: ViewWorkspaceClient; ta
     }
   }
   return <section className="cb-runtime" aria-label={t('contentBrowser.runtime.title')} data-testid="runtime-content">
-    <Toolbar>
+    <Toolbar className="cb-runtime-toolbar">
       <strong>{t('contentBrowser.runtimeTools')}</strong>
       <Button size="compact" disabled={busy} onClick={() => void act(async () => {})}>{t('contentBrowser.refresh')}</Button>
       <Button size="compact" disabled={busy} onClick={() => upload.current?.click()}>{t('contentBrowser.runtime.import')}</Button>
       <Button size="compact" disabled={busy} onClick={() => void act(save)}>{t('contentBrowser.runtime.save')}</Button>
+      {onClose ? (
+        <IconButton
+          className="cb-runtime-close"
+          variant="quiet"
+          size="compact"
+          icon={<X size={14} />}
+          label={t('contentBrowser.runtime.close')}
+          data-testid="cb-runtime-close"
+          onClick={onClose}
+        />
+      ) : null}
       <input ref={upload} type="file" accept=".json,application/json" hidden onChange={event => {
         const file = event.target.files?.[0]; event.target.value = '';
         if (file) void act(async () => {

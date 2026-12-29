@@ -13,4 +13,4 @@ export {
   type TemporalViewEvaluationInput,
   type TemporalViewHistorySnapshot,
   type TemporalViewResetReason,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-taa';

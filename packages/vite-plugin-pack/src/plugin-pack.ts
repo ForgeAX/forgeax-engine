@@ -451,6 +451,12 @@ export function createPluginPackInternal(
     // Admit live cooker identity at each source preparation, including after edits.
     return createSourcePackageBuildDdc({
       root: composition.ddc.buildCacheRoot,
+      ...(composition.ddc.buildCacheSeedRoot === undefined
+        ? {}
+        : { seedRoot: composition.ddc.buildCacheSeedRoot }),
+      ...(composition.ddc.buildCacheSharedRoot === undefined
+        ? {}
+        : { sharedWriteRoot: composition.ddc.buildCacheSharedRoot }),
       identityRoot: composition.ddc.identityRoot ?? process.cwd(),
       producerIdentity: opts.producerIdentity,
       cookers: opts.cookers,

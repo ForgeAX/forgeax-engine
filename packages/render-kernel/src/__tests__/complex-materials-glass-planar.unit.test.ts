@@ -1,6 +1,9 @@
-import { PLANAR_MIP_DOWNSAMPLE_WGSL, PLANAR_REFLECTION_WGSL } from '@forgeax/engine-shader';
+import { PLANAR_REFLECTION_WGSL } from '@forgeax/engine-shader';
+import { packMaterialParams } from '@forgeax/engine-shader/kernel-srp';
+import { PLANAR_MIP_DOWNSAMPLE_WGSL } from '@forgeax/engine-shader/srp-planar-reflection';
 import { isBuiltinStandardRuntimeSurface } from '@forgeax/engine-types/internal/material-static-switches';
 import { describe, expect, it } from 'vitest';
+import { MaterialTransmissionContractError } from '../host-bridge/contracts/materials.js';
 import {
   KernelCustomSurfaceSync,
   readCustomSurfaceModuleName,
@@ -23,21 +26,24 @@ import {
   ok,
   type PlanarReflectionKernelFeatureHandle,
 } from '../index.js';
+import { OBJ_FLAG_CAST_SHADOW } from '../scene-delta.js';
+import { computeRetainedRowFlags } from '../scene-sync-primitives.js';
 
 describe('Complex materials, thin-translucent glass, transmission & planar reflection contracts', () => {
-  it('routes physical transmission materials to post-backdrop transparent queue 3002 with noBlending', () => {
+  it('routes physical transmission materials to post-backdrop transparent queue 3002 with noBlending and depthWriteEnabled: true by default', () => {
     const iceMat = Materials.standard({
       baseColor: [0.78, 0.92, 0.99, 1],
       roughness: 0.22,
       transmission: 0.62,
       ior: 1.31,
       thickness: 1.85,
+      dispersion: 0.06,
       attenuationColor: [0.14, 0.54, 0.88],
       attenuationDistance: 2.2,
     });
 
     const fwd = iceMat.passes?.[0];
-    expect(fwd?.renderState?.depthWriteEnabled).toBe(false);
+    expect(fwd?.renderState?.depthWriteEnabled).toBe(true);
     expect(fwd?.renderState?.queue).toBe(3002);
 
     const decoded = decodeKernelMaterialInput({
@@ -49,8 +55,111 @@ describe('Complex materials, thin-translucent glass, transmission & planar refle
     });
     expect(decoded.input.transparent).toBe(true);
     expect(decoded.input.noBlending).toBe(true);
+    expect(decoded.input.depthWrite).toBe(true);
     expect(decoded.input.queue).toBe(3002);
     expect(decoded.input.transmission).toBeCloseTo(0.62, 5);
+    expect(decoded.input.dispersion).toBeCloseTo(0.06, 5);
+
+    const packed = new Float32Array(80);
+    packMaterialParams(decoded.input, packed);
+    expect(packed[71]).toBeCloseTo(0.06, 5);
+
+    // Explicit caller override depthWriteEnabled: false must be preserved.
+    const noDepthWriteGlass = Materials.standard({
+      baseColor: [1, 1, 1, 1],
+      roughness: 0.05,
+      transmission: 0.9,
+      renderState: { depthWriteEnabled: false },
+    });
+    expect(noDepthWriteGlass.passes?.[0]?.renderState?.depthWriteEnabled).toBe(false);
+    const decodedNoDepth = decodeKernelMaterialInput({
+      key: 'ice-no-depth-write',
+      asset: noDepthWriteGlass,
+      vals: (noDepthWriteGlass.values ?? {}) as Record<string, never>,
+      isMed: false,
+      resolveTex: () => undefined,
+    });
+    expect(decodedNoDepth.input.depthWrite).toBe(false);
+
+    // Negative or non-finite dispersion violates the transmission contract.
+    expect(() =>
+      Materials.standard({ baseColor: [1, 1, 1, 1], transmission: 0.8, dispersion: -0.1 }),
+    ).toThrow(MaterialTransmissionContractError);
+    expect(() =>
+      Materials.standard({ baseColor: [1, 1, 1, 1], transmission: 0.8, dispersion: Number.NaN }),
+    ).toThrow(MaterialTransmissionContractError);
+  });
+
+  it('defaults subsurfaceOpacity to 0.35 for subsurface shadingModel and preserves explicit 0 through extraction', () => {
+    const omitted = Materials.surface({
+      shadingModel: 'subsurface',
+      baseColor: [0.9, 0.7, 0.6, 1],
+      subsurfaceColor: [0.95, 0.35, 0.2],
+    });
+    expect(omitted.values?.subsurfaceOpacity).toBeCloseTo(0.35, 5);
+    const decodedOmitted = decodeKernelMaterialInput({
+      key: 'sss-omitted',
+      asset: omitted,
+      vals: (omitted.values ?? {}) as Record<string, never>,
+      isMed: false,
+      resolveTex: () => undefined,
+    });
+    expect(decodedOmitted.input.subsurfaceOpacity).toBeCloseTo(0.35, 5);
+
+    const explicitZero = Materials.surface({
+      shadingModel: 'subsurface',
+      baseColor: [0.9, 0.7, 0.6, 1],
+      subsurfaceColor: [0.95, 0.35, 0.2],
+      subsurfaceOpacity: 0,
+    });
+    expect(explicitZero.values?.subsurfaceOpacity).toBe(0);
+    const decodedZero = decodeKernelMaterialInput({
+      key: 'sss-zero',
+      asset: explicitZero,
+      vals: (explicitZero.values ?? {}) as Record<string, never>,
+      isMed: false,
+      resolveTex: () => undefined,
+    });
+    expect(decodedZero.input.subsurfaceOpacity).toBe(0);
+    const packedZero = new Float32Array(80);
+    packMaterialParams(decodedZero.input, packedZero);
+    expect(packedZero[79]).toBe(0);
+  });
+
+  it('enables OBJ_FLAG_CAST_SHADOW for transmissive meshes while keeping non-transmissive alpha blends non-casting', () => {
+    const transmissiveFlags = computeRetainedRowFlags(
+      true,
+      true,
+      true,
+      false,
+      true,
+      false,
+      false,
+      true,
+    );
+    expect((transmissiveFlags & OBJ_FLAG_CAST_SHADOW) !== 0).toBe(true);
+    const transmissiveNoCastFlags = computeRetainedRowFlags(
+      false,
+      true,
+      true,
+      false,
+      true,
+      false,
+      false,
+      true,
+    );
+    expect((transmissiveNoCastFlags & OBJ_FLAG_CAST_SHADOW) !== 0).toBe(false);
+    const ordinaryBlendFlags = computeRetainedRowFlags(
+      true,
+      true,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false,
+    );
+    expect((ordinaryBlendFlags & OBJ_FLAG_CAST_SHADOW) !== 0).toBe(false);
   });
 
   it('prevents double coverage multiplication in thin-translucent radiance pass WGSL', () => {

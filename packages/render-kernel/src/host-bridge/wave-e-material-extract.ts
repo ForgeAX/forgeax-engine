@@ -492,8 +492,9 @@ function extractSubsurfaceAndFoliageFields(
   if (values.subsurfaceColor !== undefined) {
     out.subsurfaceColor = readRgb(values.subsurfaceColor, [1, 1, 1]);
   }
-  const sssOpacity = readNum(values.subsurfaceOpacity, 0);
-  if (sssOpacity > 0) out.subsurfaceOpacity = sssOpacity;
+  if (values.subsurfaceOpacity !== undefined && values.subsurfaceOpacity !== null) {
+    out.subsurfaceOpacity = readNum(values.subsurfaceOpacity, 0.35);
+  }
   const sssParsed = extractMaterialSubsurface(asset);
   if (sssParsed !== undefined) {
     out.compactSubsurfaceProfileId = resolveCompactSubsurfaceProfileId?.(sssParsed.key) ?? 1;
@@ -586,6 +587,8 @@ function extractTransAnisoSpecularFields(
   }
   const attenDist = readNum(values.attenuationDistance, Number.POSITIVE_INFINITY);
   if (Number.isFinite(attenDist) && attenDist > 0) out.attenuationDistance = attenDist;
+  const dispersion = readNum(values.dispersion, 0);
+  if (dispersion > 0) out.dispersion = dispersion;
   const anisoSigned = readNum(values.anisotropyStrength ?? values.anisotropy, 0);
   if (anisoSigned !== 0) {
     out.anisotropy = Math.abs(anisoSigned);

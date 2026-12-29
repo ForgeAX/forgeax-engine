@@ -74,14 +74,16 @@ fn directionalContactShadow(origin_px: vec2<i32>, idims: vec2<i32>, dims: vec2<f
   if (pixel_span < 1.5) {
     return 1.0;
   }
-  let steps = clamp(ceil(pixel_span / 3.0), 4.0, 10.0);
-  let cs_frame = max(u_cs.proj_meta.w - 1.0, 0.0);
-  let noise_coord = vec2<f32>(origin_px) + 5.588238 * cs_frame;
-  let jitter = fract(52.9829189 * fract(dot(noise_coord, vec2<f32>(0.06711056, 0.00583715))));
+  // UE 5.9.0 ShadowProjectionPixelShader.usf: dense 8-12 step contact march with spatial IGN
+  // (no raw per-frame temporal phase baked into pre-TSR SceneColor sampled by Lumen Reflections/GI),
+  // solid-occluder thickness with continuous depth falloff, and tail-only ray fadeout.
+  let steps = clamp(ceil(pixel_span / 1.5), 8.0, 12.0);
+  let jitter = fract(52.9829189 * fract(dot(vec2<f32>(origin_px), vec2<f32>(0.06711056, 0.00583715))));
   let start_dist = select(clip_start.w, cs_linear_depth(clip_start.z / clip_start.w, near, far, true), is_ortho);
   let end_dist = select(clip_end.w, cs_linear_depth(clip_end.z / clip_end.w, near, far, true), is_ortho);
-  let thickness = max(abs(end_dist - start_dist) / steps * 2.0, ray_len * 0.25) + start_dist * 0.002;
+  let thickness = max(abs(end_dist - start_dist) / steps * 2.5, ray_len * 0.75) + start_dist * 0.004;
   let min_delta = start_dist * 0.0008;
+  var visibility = 1.0;
   for (var i = 0.0; i < steps; i = i + 1.0) {
     let t = (i + 0.25 + 0.5 * jitter) / steps;
     let clip = mix(clip_start, clip_end, t);
@@ -102,10 +104,16 @@ fn directionalContactShadow(origin_px: vec2<i32>, idims: vec2<i32>, dims: vec2<f
     let ray_dist = select(clip.w, cs_linear_depth(ndc.z, near, far, true), is_ortho);
     let delta = ray_dist - scene_dist;
     if (delta > min_delta && delta < thickness) {
-      return t * t;
+      let depth_occ = smoothstep(min_delta, min_delta * 2.5, delta) *
+        (1.0 - smoothstep(thickness * 0.65, thickness, delta));
+      let ray_fade = 1.0 - smoothstep(0.65, 1.0, t);
+      visibility = min(visibility, 1.0 - depth_occ * ray_fade);
+      if (visibility <= 0.005) {
+        return 0.0;
+      }
     }
   }
-  return 1.0;
+  return visibility;
 }
 
 @fragment

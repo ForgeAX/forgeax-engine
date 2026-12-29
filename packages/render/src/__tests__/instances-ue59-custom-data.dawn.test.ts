@@ -3,11 +3,13 @@
 // - Unbounded NumCustomDataFloats (slot 9 > 8), out-of-range DefaultValue fallback (slot 99),
 //   deterministic UE 5.9 FRandomStream PerInstanceRandom, and deform_vertex custom data access
 //   across both CPU-expanded (N = 4) and GPU-batched (N = 40) paths in Forward & Deferred.
+
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import { fillUe59InstanceRandoms, Materials } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, MaterialAsset, MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -157,6 +159,7 @@ describe('Instances UE 5.9 colors, PerInstanceRandom, and NumCustomDataFloats [d
     it(`renders distinct Instances.colors on built-in Standard PBR (N=${instanceCount})`, async () => {
       const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 256,
@@ -287,6 +290,7 @@ describe('Instances UE 5.9 colors, PerInstanceRandom, and NumCustomDataFloats [d
     it(`reads unbounded PerInstanceCustomData (slot 9), DefaultValue fallback (slot 99), PerInstanceRandom, and deform_vertex shift (N=${instanceCount})`, async () => {
       const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 256,

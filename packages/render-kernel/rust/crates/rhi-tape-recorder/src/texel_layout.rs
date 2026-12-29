@@ -116,21 +116,15 @@ pub fn texture_block_layout(format: wgpu::TextureFormat) -> Option<TextureBlockL
 
 pub fn is_snapshottable_texture(
     format: wgpu::TextureFormat,
-    dimension: wgpu::TextureDimension,
     width: u32,
     height: u32,
     depth_or_array_layers: u32,
-    mip_level_count: u32,
     sample_count: u32,
 ) -> bool {
     if width == 0 || height == 0 || depth_or_array_layers == 0 || sample_count > 1 {
         return false;
     }
     if format.is_depth_stencil_format() && format != wgpu::TextureFormat::Depth32Float {
-        return false;
-    }
-    // ReplaySession's computeTextureLayout treats layerCount as invariant across mips.
-    if dimension == wgpu::TextureDimension::D3 && mip_level_count > 1 && depth_or_array_layers > 1 {
         return false;
     }
     texture_block_layout(format).is_some()
@@ -142,6 +136,7 @@ pub fn compute_texture_layout(
     height: u32,
     layer_count: u32,
     mip_level_count: u32,
+    dimension: wgpu::TextureDimension,
 ) -> Option<TextureLayout> {
     if width == 0 || height == 0 || layer_count == 0 {
         return None;
@@ -149,11 +144,14 @@ pub fn compute_texture_layout(
     let block = texture_block_layout(format)?;
     let layers = layer_count.max(1);
     let mips = mip_level_count.max(1);
-    let mut slices = Vec::with_capacity((layers * mips) as usize);
+    let mut slices = Vec::new();
     let mut offset = 0usize;
 
     for layer in 0..layers {
         for mip in 0..mips {
+            if dimension == wgpu::TextureDimension::D3 && layer >= (layers >> mip.min(31)).max(1) {
+                break;
+            }
             let mw = (width >> mip.min(31)).max(1);
             let mh = (height >> mip.min(31)).max(1);
             let blocks_x = mw.div_ceil(block.block_width);
@@ -193,9 +191,34 @@ mod tests {
     use super::compute_texture_layout;
 
     #[test]
+    fn shrinks_volume_depth_for_each_mip() {
+        let volume = compute_texture_layout(
+            wgpu::TextureFormat::R8Unorm,
+            64,
+            64,
+            64,
+            7,
+            wgpu::TextureDimension::D3,
+        )
+        .unwrap();
+        assert_eq!(volume.slices.len(), 127);
+        assert_eq!(volume.total_bytes, 299593);
+        for slice in volume.slices {
+            assert!(slice.layer < (64 >> slice.mip));
+        }
+    }
+
+    #[test]
     fn uses_layer_major_mip_minor_ordering() {
-        let layout =
-            compute_texture_layout(wgpu::TextureFormat::Rgba8Unorm, 8, 4, 2, 2).expect("layout");
+        let layout = compute_texture_layout(
+            wgpu::TextureFormat::Rgba8Unorm,
+            8,
+            4,
+            2,
+            2,
+            wgpu::TextureDimension::D2,
+        )
+        .expect("layout");
         assert_eq!(layout.slices.len(), 4);
         assert_eq!((layout.slices[0].layer, layout.slices[0].mip), (0, 0));
         assert_eq!((layout.slices[1].layer, layout.slices[1].mip), (0, 1));

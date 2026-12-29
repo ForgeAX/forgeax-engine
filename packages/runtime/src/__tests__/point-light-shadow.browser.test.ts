@@ -1,4 +1,5 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { testAssets } from './helpers/runtime-assets';
@@ -354,7 +355,9 @@ it.skipIf(!browserReady)(
     document.body.appendChild(canvas);
     let renderer: import('@forgeax/engine-render').Renderer | undefined;
     try {
-      const host = await createKernelCompatRenderer(canvas);
+      const host = await createKernelCompatRenderer(canvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
+      });
       if (!host.ok) throw host.error;
       renderer = host.value.renderer;
       const errors: string[] = [];

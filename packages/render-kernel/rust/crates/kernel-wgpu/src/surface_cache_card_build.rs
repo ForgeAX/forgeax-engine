@@ -75,8 +75,166 @@ pub struct MeshCardBuildTemplate {
     pub local_bounds: ([f32; 3], [f32; 3]),
     /// True when at least one valid finite triangle was processed.
     pub has_geometry: bool,
-    /// Adaptively generated cards (`0..=SC_MAX_CARDS_PER_MESH`).
+    /// True when this template marks a mostly-two-sided / foliage mesh (`SetCardsFromBounds`).
+    pub mostly_two_sided: bool,
+    /// Adaptively generated or cooked cards (`0..=SC_MAX_CARDS_PER_MESH`).
     pub cards: Vec<CardTemplateEntry>,
+}
+
+/// Maps a unit local-space outward normal to the closest canonical 6-axis card direction index
+/// (`0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z`).
+#[inline]
+pub fn normal_to_card_dir_index(n: [f32; 3]) -> u8 {
+    let ax = n[0].abs();
+    let ay = n[1].abs();
+    let az = n[2].abs();
+    if ax >= ay && ax >= az {
+        if n[0] >= 0.0 {
+            1
+        } else {
+            0
+        }
+    } else if ay >= az {
+        if n[1] >= 0.0 {
+            3
+        } else {
+            2
+        }
+    } else if n[2] >= 0.0 {
+        5
+    } else {
+        4
+    }
+}
+
+/// Converts a cooked offline `MeshCardLayout` artifact (`@forgeax/engine-geometry`) directly into
+/// a runtime `MeshCardBuildTemplate`, bypassing GPU VB/IB staging readbacks and runtime voxel-DDA
+/// card fitting. Returns `None` if the cooked payload has non-finite bounds/extents or zero valid
+/// cards (allowing transparent fallback to the runtime builder).
+pub fn build_cooked_card_template(
+    layout: &crate::types::NativeMeshCardLayout,
+) -> Option<MeshCardBuildTemplate> {
+    let bmin = layout.bounds.min;
+    let bmax = layout.bounds.max;
+    for a in 0..3 {
+        if !bmin[a].is_finite() || !bmax[a].is_finite() || bmin[a] > bmax[a] {
+            return None;
+        }
+    }
+    if layout.mostly_two_sided && layout.cards.is_empty() {
+        return Some(MeshCardBuildTemplate {
+            local_bounds: (bmin, bmax),
+            has_geometry: true,
+            mostly_two_sided: true,
+            cards: build_cards_from_bounds(bmin, bmax),
+        });
+    }
+    struct ParsedCard {
+        dir_index: u8,
+        explicit_split: Option<bool>,
+        front_z: f32,
+        local_min: [f32; 3],
+        local_max: [f32; 3],
+    }
+    let mut parsed: Vec<ParsedCard> =
+        Vec::with_capacity(layout.cards.len().min(SC_MAX_CARDS_PER_MESH));
+    let mut dir_counts = [0u32; 6];
+    let mut max_front_z = [f32::NEG_INFINITY; 6];
+
+    for card in layout.cards.iter().take(SC_MAX_CARDS_PER_MESH) {
+        if !(card.width.is_finite()
+            && card.width > 0.0
+            && card.height.is_finite()
+            && card.height > 0.0
+            && card.depth.is_finite()
+            && card.depth > 0.0)
+        {
+            continue;
+        }
+        if !card
+            .origin
+            .iter()
+            .chain(card.u.iter())
+            .chain(card.v.iter())
+            .chain(card.n.iter())
+            .all(|v| v.is_finite())
+        {
+            continue;
+        }
+        let u_len = dot3(card.u, card.u).sqrt();
+        let v_len = dot3(card.v, card.v).sqrt();
+        let n_len = dot3(card.n, card.n).sqrt();
+        if u_len <= 1e-5 || v_len <= 1e-5 || n_len <= 1e-5 {
+            continue;
+        }
+        let u = [card.u[0] / u_len, card.u[1] / u_len, card.u[2] / u_len];
+        let v = [card.v[0] / v_len, card.v[1] / v_len, card.v[2] / v_len];
+        let n = [card.n[0] / n_len, card.n[1] / n_len, card.n[2] / n_len];
+        let dir_index = normal_to_card_dir_index(n);
+
+        // `MeshCardProjection` spans `origin + s*width*u + t*height*v - d*depth*n` for s,t,d in [0,1].
+        let center = [
+            card.origin[0] + 0.5 * (u[0] * card.width + v[0] * card.height - n[0] * card.depth),
+            card.origin[1] + 0.5 * (u[1] * card.width + v[1] * card.height - n[1] * card.depth),
+            card.origin[2] + 0.5 * (u[2] * card.width + v[2] * card.height - n[2] * card.depth),
+        ];
+        let half = [
+            0.5 * (u[0].abs() * card.width + v[0].abs() * card.height + n[0].abs() * card.depth),
+            0.5 * (u[1].abs() * card.width + v[1].abs() * card.height + n[1].abs() * card.depth),
+            0.5 * (u[2].abs() * card.width + v[2].abs() * card.height + n[2].abs() * card.depth),
+        ];
+        let local_min = [
+            center[0] - half[0],
+            center[1] - half[1],
+            center[2] - half[2],
+        ];
+        let local_max = [
+            center[0] + half[0],
+            center[1] + half[1],
+            center[2] + half[2],
+        ];
+        let frame = &CARD_AXIS_FRAMES[dir_index as usize];
+        let front_z = dot3(center, frame.axis_z) + 0.5 * card.depth;
+        let d = dir_index as usize;
+        dir_counts[d] += 1;
+        if front_z > max_front_z[d] {
+            max_front_z[d] = front_z;
+        }
+        parsed.push(ParsedCard {
+            dir_index,
+            explicit_split: card.is_split_layer,
+            front_z,
+            local_min,
+            local_max,
+        });
+    }
+
+    if parsed.is_empty() {
+        return None;
+    }
+
+    let cards = parsed
+        .into_iter()
+        .map(|p| {
+            let d = p.dir_index as usize;
+            let is_split_layer = p
+                .explicit_split
+                .unwrap_or(dir_counts[d] > 1 && p.front_z < max_front_z[d] - 1e-3);
+            CardTemplateEntry {
+                dir_index: p.dir_index,
+                is_split_layer,
+                local_min: p.local_min,
+                local_max: p.local_max,
+            }
+        })
+        .collect();
+
+    Some(MeshCardBuildTemplate {
+        local_bounds: (bmin, bmax),
+        has_geometry: true,
+        mostly_two_sided: layout.mostly_two_sided,
+        cards,
+    })
 }
 
 /// UE 5.9.0 `MeshCardRepresentation::SetCardsFromBounds` (`MeshCardRepresentation.cpp:151-189`):
@@ -1197,6 +1355,7 @@ fn build_single_range_template(
         return MeshCardBuildTemplate {
             local_bounds: ([0.0; 3], [0.0; 3]),
             has_geometry: false,
+            mostly_two_sided: false,
             cards: Vec::new(),
         };
     }
@@ -1208,6 +1367,7 @@ fn build_single_range_template(
         return MeshCardBuildTemplate {
             local_bounds: (bmin, bmax),
             has_geometry: true,
+            mostly_two_sided: true,
             cards: build_cards_from_bounds(bmin, bmax),
         };
     }
@@ -1292,6 +1452,7 @@ fn build_single_range_template(
     MeshCardBuildTemplate {
         local_bounds: (bmin, bmax),
         has_geometry: true,
+        mostly_two_sided: false,
         cards: selected,
     }
 }
@@ -1543,5 +1704,102 @@ mod tests {
             assert_eq!(ca.local_min, cb.local_min);
             assert_eq!(ca.local_max, cb.local_max);
         }
+    }
+
+    #[test]
+    fn cooked_card_layout_converts_axes_bounds_and_split_layers() {
+        use crate::types::{NativeMeshCardBounds, NativeMeshCardLayout, NativeMeshCardProjection};
+
+        // Construct a cooked MeshCardLayout matching `packages/geometry/src/mesh-card-layout.ts`
+        // for a [-1, 1]^3 box plus one interior split card along +X.
+        let layout = NativeMeshCardLayout {
+            bounds: NativeMeshCardBounds {
+                min: [-1.0, -1.0, -1.0],
+                max: [1.0, 1.0, 1.0],
+            },
+            mostly_two_sided: false,
+            cards: vec![
+                // +X outer card: origin = [1, -1, 1], u=[0,1,0], v=[0,0,-1], n=[1,0,0], w=2,h=2,d=2
+                NativeMeshCardProjection {
+                    origin: [1.0, -1.0, 1.0],
+                    u: [0.0, 1.0, 0.0],
+                    v: [0.0, 0.0, -1.0],
+                    n: [1.0, 0.0, 0.0],
+                    width: 2.0,
+                    height: 2.0,
+                    depth: 2.0,
+                    is_split_layer: None,
+                },
+                // +X interior split card: X in [-0.625, 0.0], Y in [-1, 1], Z in [-1, 1]
+                NativeMeshCardProjection {
+                    origin: [0.0, -1.0, 1.0],
+                    u: [0.0, 1.0, 0.0],
+                    v: [0.0, 0.0, -1.0],
+                    n: [1.0, 0.0, 0.0],
+                    width: 2.0,
+                    height: 2.0,
+                    depth: 0.625,
+                    is_split_layer: None,
+                },
+                // -Z outer card: origin = [1, -1, -1], u=[-1,0,0], v=[0,1,0], n=[0,0,-1]
+                NativeMeshCardProjection {
+                    origin: [1.0, -1.0, -1.0],
+                    u: [-1.0, 0.0, 0.0],
+                    v: [0.0, 1.0, 0.0],
+                    n: [0.0, 0.0, -1.0],
+                    width: 2.0,
+                    height: 2.0,
+                    depth: 2.0,
+                    is_split_layer: None,
+                },
+            ],
+        };
+        let tpl = build_cooked_card_template(&layout).expect("valid cooked layout");
+        assert!(tpl.has_geometry);
+        assert!(!tpl.mostly_two_sided);
+        assert_eq!(tpl.local_bounds, ([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]));
+        assert_eq!(tpl.cards.len(), 3);
+
+        // Card 0: +X outer
+        assert_eq!(tpl.cards[0].dir_index, 1);
+        assert!(!tpl.cards[0].is_split_layer);
+        assert_eq!(tpl.cards[0].local_min, [-1.0, -1.0, -1.0]);
+        assert_eq!(tpl.cards[0].local_max, [1.0, 1.0, 1.0]);
+
+        // Card 1: +X interior split layer
+        assert_eq!(tpl.cards[1].dir_index, 1);
+        assert!(tpl.cards[1].is_split_layer);
+        assert_eq!(tpl.cards[1].local_min, [-0.625, -1.0, -1.0]);
+        assert_eq!(tpl.cards[1].local_max, [0.0, 1.0, 1.0]);
+
+        // Card 2: -Z outer
+        assert_eq!(tpl.cards[2].dir_index, 4);
+        assert!(!tpl.cards[2].is_split_layer);
+        assert_eq!(tpl.cards[2].local_min, [-1.0, -1.0, -1.0]);
+        assert_eq!(tpl.cards[2].local_max, [1.0, 1.0, 1.0]);
+
+        // mostly_two_sided with empty cards emits 6 clean bounds cards.
+        let two_sided = NativeMeshCardLayout {
+            bounds: NativeMeshCardBounds {
+                min: [-2.0, 0.0, -2.0],
+                max: [2.0, 4.0, 2.0],
+            },
+            mostly_two_sided: true,
+            cards: Vec::new(),
+        };
+        let ts_tpl = build_cooked_card_template(&two_sided).expect("mostly_two_sided layout");
+        assert!(ts_tpl.mostly_two_sided);
+        assert_eq!(ts_tpl.cards.len(), 6);
+
+        // Invalid NaN bounds return None cleanly for fallback.
+        let invalid = NativeMeshCardLayout {
+            bounds: NativeMeshCardBounds {
+                min: [f32::NAN, 0.0, 0.0],
+                max: [1.0, 1.0, 1.0],
+            },
+            mostly_two_sided: false,
+            cards: Vec::new(),
+        };
+        assert!(build_cooked_card_template(&invalid).is_none());
     }
 }

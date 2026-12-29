@@ -2,7 +2,7 @@ import { bindReceivedAsset } from '@forgeax/engine-assets-runtime/internal';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import type { Plugin } from '@forgeax/engine-plugin';
-import { Materials } from '@forgeax/engine-render';
+import { Camera, Materials } from '@forgeax/engine-render';
 import { GlobalTransform, scenePlugin, Transform } from '@forgeax/engine-scene';
 import type {
   WaterBodyAsset,
@@ -446,6 +446,130 @@ describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume 
         });
       }
       expect(remaining).toBe(0);
+    } finally {
+      await context.fiber.dispose();
+      assets.dispose();
+    }
+  });
+
+  it('classifies primary camera intersection using 2D view-space XY nearPlaneCornerDistanceM', async () => {
+    const world = new World();
+    world.components.register(Camera);
+    const assets = testAssets(world);
+    const provideAssets: Plugin = {
+      name: 'test-water-assets-near-plane',
+      provide: 'assets',
+      apply(ctx) {
+        ctx.provide('assets', assets);
+      },
+    };
+    const context = await createWorldContext(world, [
+      provideAssets,
+      scenePlugin(),
+      waterScenePlugin(),
+    ]);
+    try {
+      const water = world.getResource(WATER_SYSTEM_RESOURCE);
+      const zoneGuid = '019a0000-0000-7000-8000-000000000901';
+      const bodyGuid = '019a0000-0000-7000-8000-000000000902';
+      const matGuid = '019a0000-0000-7000-8000-000000000903';
+      const matHandle = assets
+        .create(Materials.standard({ baseColor: [0.1, 0.4, 0.6, 1] }))
+        .unwrap();
+      bindReceivedAsset(assets, matHandle, matGuid, 'material');
+      const zoneAsset: WaterZoneAsset = {
+        kind: 'water-zone',
+        extentM: { spanXM: 200, spanZM: 200 },
+        tileSizeM: 10,
+        tessellationFactor: 2,
+        lodScale: 1,
+        waterInfo: {
+          resolution: { widthPx: 64, heightPx: 64 },
+          format: 'rgba16f',
+          blurRadius: 0,
+          localTessellation: false,
+        },
+      };
+      const point = (inputKey: number, x: number, z: number) => ({
+        inputKey,
+        positionM: [x, 0, z] as const,
+        arriveTangentM: [0, 0, 0] as const,
+        leaveTangentM: [0, 0, 0] as const,
+        up: [0, 1, 0] as const,
+        widthM: 2,
+        depthM: 4,
+        velocityMPerSec: 0,
+        audioIntensity: 0,
+      });
+      const cookedWithCollision = (
+        await buildWaterPackOutputs(
+          {
+            body: {
+              kind: 'water-body',
+              type: 'lake',
+              zoneGuid,
+              spline: {
+                closed: true,
+                points: [
+                  point(0, -50, -50),
+                  point(1, 50, -50),
+                  point(2, 50, 50),
+                  point(3, -50, 50),
+                ],
+              },
+              baseHeightM: 0,
+              overlapPriority: 0,
+              surfaceMaterialGuid: matGuid,
+              waterInfoMaterialGuid: matGuid,
+              underwaterPostProcessMaterialGuid: matGuid,
+              flags: { affectsWaterInfo: false, affectsWaterMesh: true, affectsLandscape: false },
+              collision: { type: 'polygon', enabled: true, channelDepthM: 12 },
+              queryFootprint: [
+                [-50, -50],
+                [50, -50],
+                [50, 50],
+                [-50, 50],
+              ],
+            },
+          },
+          { packageId: definePackageId('019a0000-0000-7000-8000-000000000909') },
+        )
+      ).unwrap();
+      const { visibleMeshGuid: _omitted, ...lakeAsset } =
+        cookedWithCollision.body as WaterBodyAsset;
+      const zoneHandle = assets.create(zoneAsset).unwrap();
+      const bodyHandle = assets.create(lakeAsset as never).unwrap();
+      bindReceivedAsset(assets, zoneHandle, zoneGuid, 'water-zone');
+      bindReceivedAsset(assets, bodyHandle, bodyGuid, 'water-body');
+
+      world
+        .spawn(
+          { component: Transform, data: {} },
+          { component: WaterZoneInstance, data: { zone: zoneHandle } },
+        )
+        .unwrap();
+      world
+        .spawn(
+          { component: Transform, data: {} },
+          { component: WaterBodyInstance, data: { body: bodyHandle } },
+        )
+        .unwrap();
+
+      // near=0.4, fov=90deg, aspect=0.75 => halfH=0.4, halfW=0.3 => 2D hypot=0.50m (3D hypot would be ~0.6403m)
+      const camEntity = world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([0, 0.55, 0]) } },
+          { component: Camera, data: { fov: Math.PI / 2, aspect: 0.75, near: 0.4, far: 500 } },
+        )
+        .unwrap();
+
+      world.update(1 / 60).unwrap();
+      expect(water.viewState('main')?.overlappedBodies).toEqual([bodyGuid]);
+      expect(water.viewState('main')?.intersection).toBe('above-water');
+
+      world.set(camEntity, Transform, { pos: new Float32Array([0, 0.48, 0]) }).unwrap();
+      world.update(1 / 60).unwrap();
+      expect(water.viewState('main')?.intersection).toBe('possibly-intersecting');
     } finally {
       await context.fiber.dispose();
       assets.dispose();

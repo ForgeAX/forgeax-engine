@@ -46,6 +46,7 @@ import {
 } from './engine-template-cache.mjs';
 import {
   pinViewRegistryDependencies,
+  resolveViewSourceCommit,
   stageViewConsumerSkills,
   stageViewToolPackage,
 } from './engine-view.mjs';
@@ -206,15 +207,11 @@ try {
       cause,
     });
   });
-  const viewCommit = await git(['rev-parse', 'HEAD:tools/view']);
-  const actualViewCommit = (
-    await run('git', ['rev-parse', 'HEAD'], { cwd: viewRoot })
-  ).stdout.trim();
-  if (
-    actualViewCommit !== viewCommit ||
-    (await run('git', ['status', '--porcelain'], { cwd: viewRoot })).stdout.trim()
-  )
-    throw new Error('engine-view-source-mismatch');
+  const viewCommit = await resolveViewSourceCommit({
+    root,
+    viewRoot,
+    allowDirty: args.includes('--allow-dirty'),
+  });
 
   for (const entry of ENGINE_SOURCE_WASM.filter((item) => item.postinstallScripts?.length !== 0))
     for (const file of entry.files) {

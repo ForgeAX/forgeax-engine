@@ -73,7 +73,7 @@ it('shadows only direct air scattering with geometry and cloud visibility on the
   owned.push(depth);
   const filtering = device.createSampler({ minFilter: 'linear', magFilter: 'linear' });
   const comparison = device.createSampler({ compare: 'greater-equal' });
-  const values = new Float32Array(320);
+  const values = new Float32Array(viewLayout.span / Float32Array.BYTES_PER_ELEMENT);
   values[42] = 0.5;
   values[43] = 1;
   values[124] = 1; // constant projected depth, one containing cascade
@@ -143,11 +143,30 @@ it('shadows only direct air scattering with geometry and cloud visibility on the
     expect(lit[0]).toBeGreaterThan(0.0001);
     expect(blocked.slice(0, 3)).toEqual([0, 0, 0]);
     expect(blocked.slice(4, 7)).toEqual(lit.slice(4, 7));
-    values[252] = 1000;
-    values[253] = 1;
-    fill(cloud, 13312); // 0.25
+    // VolumetricCloudCommon.ush stores front distance (km), mean extinction
+    // (1/m) and the optical depth limit. The consumer computes exp(-tau).
+    const projection = VIEW_ABI.fields.find((field) => field.name === 'cloudShadowProjection');
+    if (!projection) throw new Error('Missing cloud shadow projection in the View ABI');
+    const start = projection.offsetBytes / Float32Array.BYTES_PER_ELEMENT;
+    values.set([0, 1000, 0, 2000, 1, 0, 0, 1, 0, 0, -1, 0, 2000, 1, 0, 2], start);
+    // The entire ray lies before a 2 km front, then behind a 250 m front.
+    const column = (front: number) =>
+      device.queue.writeTexture(
+        { texture: cloud },
+        new Uint16Array([front, 0x3400, 0x3d8c, 0x3c00]),
+        { bytesPerRow: 8 },
+        [1, 1],
+      );
+    column(0x4000);
+    expect(await run(0)).toEqual(lit);
+    column(0x3400);
     const cloudy = await run(0);
-    for (let c = 0; c < 3; c++) expect(cloudy[c]).toBeCloseTo((lit[c] ?? 0) * 0.25, 7);
+    // log(4) rounds to 0x3d8c = 1.38671875 in the production rgba16float map.
+    const transmittance = Math.exp(-1.38671875);
+    for (let c = 0; c < 3; c++) {
+      expect(cloudy[c]).toBeCloseTo((lit[c] ?? 0) * transmittance, 7);
+    }
+    expect(cloudy.slice(4, 7)).toEqual(lit.slice(4, 7));
     fill(multi, 11878); // approximately 0.1; multiple scattering is unshadowed
     const indirect = await run(1);
     expect(indirect[0]).toBeGreaterThan(0.0001);

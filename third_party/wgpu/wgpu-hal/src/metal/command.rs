@@ -57,8 +57,6 @@ impl Default for super::CommandState {
             vertex_buffer_size_map: Default::default(),
             immediates: Vec::new(),
             pending_timer_queries: Vec::new(),
-            as_barrier_event: None,
-            as_barrier_value: 0,
         }
     }
 }
@@ -2297,10 +2295,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         &mut self,
         barriers: crate::AccelerationStructureBarrier,
     ) {
-        if !barriers
-            .usage
-            .from
-            .contains(crate::AccelerationStructureUses::BUILD_OUTPUT)
+        let write_uses = crate::AccelerationStructureUses::BUILD_OUTPUT
+            | crate::AccelerationStructureUses::COPY_DST;
+        if !barriers.usage.from.intersects(write_uses) && !barriers.usage.to.intersects(write_uses)
         {
             return;
         }
@@ -2309,14 +2306,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let Some(raw) = self.raw_cmd_buf.as_ref() else {
             return;
         };
-        let event = self
-            .state
+        let barrier = self
+            .queue_shared
             .as_barrier_event
-            .get_or_insert_with(|| self.shared.device.newEvent().unwrap());
-        self.state.as_barrier_value = self.state.as_barrier_value.wrapping_add(1);
-        let value = self.state.as_barrier_value;
-        raw.encodeSignalEvent_value(event, value);
-        raw.encodeWaitForEvent_value(event, value);
+            .get_or_init(|| super::AsBarrierEvent {
+                event: self.shared.device.newEvent().unwrap(),
+                next_value: atomic::AtomicU64::new(0),
+            });
+        let value = barrier
+            .next_value
+            .fetch_add(1, atomic::Ordering::AcqRel)
+            .wrapping_add(1);
+        raw.encodeSignalEvent_value(barrier.event.as_ref(), value);
+        raw.encodeWaitForEvent_value(barrier.event.as_ref(), value);
     }
 
     unsafe fn read_acceleration_structure_compact_size(
@@ -2339,22 +2341,31 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let Some(first_command_buffer) = command_buffers.first() else {
             return;
         };
+        if let Some(ref set_lock) = first_command_buffer.queue_shared.as_residency_set {
+            let mut state = set_lock.lock();
+            if state.dirty {
+                state.set.commit();
+                state.dirty = false;
+            }
+            return;
+        }
         let desc = MTLResidencySetDescriptor::new();
         desc.setLabel(first_command_buffer.first_raw().label().as_deref());
+        unsafe { desc.setInitialCapacity(dependencies.len()) };
         let residency_set = first_command_buffer
             .first_raw()
             .device()
             .newResidencySetWithDescriptor_error(&desc)
             .unwrap();
+        for dependency in dependencies {
+            residency_set.addAllocation(ProtocolObject::from_ref(&*dependency.raw));
+        }
+        residency_set.commit();
         for command_buffer in command_buffers {
             for segment in &command_buffer.segments {
                 segment.raw().useResidencySet(&residency_set);
             }
         }
-        for dependency in dependencies {
-            residency_set.addAllocation(ProtocolObject::from_ref(&*dependency.raw));
-        }
-        residency_set.commit();
     }
 
     unsafe fn begin_ray_tracing_pass(&mut self, _desc: &crate::RayTracingPassDescriptor) {

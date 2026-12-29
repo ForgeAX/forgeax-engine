@@ -21,6 +21,9 @@ import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { emitSmokeReceipt, smokeFrameBudget } from '../../../shared/scripts/smoke-receipt.mjs';
 import { physicalMaterialChild, physicalMaterialRoots, withPhysicalMaterialModule } from '../src/material-contract.ts';
 import { readCookedShaderManifestPublication, readShaderManifestText, processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const caseInputPath = resolve(here, '..', 'evidence', 'case-input.json');
@@ -269,7 +272,7 @@ function describeMaterial(item, material) {
 const captureDirectory = process.env.FORGEAX_PHYSICAL_CAPTURE_DIR;
 const recorder = captureDirectory === undefined ? undefined :
   (await import('@forgeax/engine-rhi-debug')).kernelDeviceRecorder();
-const constructed = await createKernelCompatRenderer(canvas, {
+const constructed = await createKernelCompatRenderer(canvas, { renderPlugins: [standard3dBrowserPlugin()],
   ...(recorder === undefined ? {} : { gpuDeviceObserver: recorder.observer }),
   bundler: { shaderManifestUrl: productManifestUrl },
 });
@@ -1061,7 +1064,7 @@ if (defaultSurface.ok && customSurface.ok && (
 let mutantRenderer;
 let mutantObservationHost;
 let mutantFrameRequest;
-const mutantConstructed = await createKernelCompatRenderer(mutantCanvas, {
+const mutantConstructed = await createKernelCompatRenderer(mutantCanvas, { renderPlugins: [standard3dBrowserPlugin()],
   bundler: { shaderManifestUrl: mutantManifestUrl },
 });
 if (!mutantConstructed.ok) {

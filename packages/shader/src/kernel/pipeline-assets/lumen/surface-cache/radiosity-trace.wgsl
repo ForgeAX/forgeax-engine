@@ -1,14 +1,14 @@
 // Pass SC-RAD-1: LumenRadiosityTraceCS (UE 5.9.0 LumenRadiosityHardwareRayTracing).
-// 1 workgroup (up to 64 threads = probes_per_tile x hemi_res^2 rays) per updated 8x8 Radiosity ScCardTile
-// (`dispatchIndirect` from indirectArgsB at byte offset 16).
-// - Supports dynamic UE 5.9.0 scalability: `ProbeSpacing` in {4, 8} (2x2 or 1x1 probes per 8x8 tile)
-//   and `HemisphereProbeResolution` in {3, 4} (3x3 = 9 or 4x4 = 16 rays per probe: 9..64 rays/tile).
-// - Writes persistent physical-atlas-indexed `s_rad_probe_meta` (4B/probe) and RGB9E5
-//   `s_rad_trace_rad` (4B/ray) so cross-page filtering can sample neighbor pages updated on
-//   earlier frames with zero 128x128 page seams.
-// - Traces stratified uniform-hemisphere HWRT rays (`p(w) = 1/(2*PI)`):
-//     * On hit: evaluates `sample_lumen_mesh_cards_final` (Direct + Prev-Frame Indirect -> infinite bounce!).
-//     * On miss: samples `lumen_sample_sky` (real sky visibility inside every card!).
+// Dense 1D indirect dispatch (`indirectArgsA` byte offset 16 = ceil(num_valid_probes * rays_per_probe / 64),
+// 64 threads/WG, near-100% occupancy across all ProbeSpacing {4,8} x HemisphereProbeResolution {3,4}
+// configurations after `cs_build_radiosity_tiles` valid-probe culling).
+// - Uses per-page `IndirectLightingTemporalIndex` + per-probe spatio-temporal Blue Noise keyed by
+//   physical probe coordinate (`rad_probe_blue_noise`).
+// - Uses UE 5.9.0 `LumenRadiosity.cpp:122-135` 0.1cm (`0.001m`) normal bias & `tmin`, retaining
+//   `AvoidSelfIntersections` backface/two-sided skip (`0.05m`/`0.01m`).
+// - Multiplies traced radiance by `CachedLightingPreExposure` (`u_sc_dir.cam_pos_pre_exp.w`) BEFORE
+//   clamping & packing into RGB9E5 `s_rad_trace_rad` (`LumenRadiosityHardwareRayTracing.usf:145`)
+//   so RGB9E5 (65408) & downstream FP16 SH (65504) never overflow under bright sunlight.
 
 enable wgpu_ray_query;
 enable wgpu_binding_array;
@@ -37,6 +37,10 @@ struct ScDirectUniforms {
   rad_params: vec4<u32>,
   frustum_padding: vec4<f32>,
   extra_frustum_planes: array<vec4<f32>, 18>,
+  cloud_shadow_origin: vec4<f32>,
+  cloud_shadow_right: vec4<f32>,
+  cloud_shadow_up: vec4<f32>,
+  cloud_shadow_dir: vec4<f32>,
 };
 
 struct ScCardTile {
@@ -44,6 +48,13 @@ struct ScCardTile {
   phys_tile_xy: u32,
   page_tile_xy: u32,
   depth_min_max: u32,
+};
+
+struct ScRadProbeItem {
+  tile_idx: u32,
+  probe_atlas_idx: u32,
+  packed_coords: u32,
+  temporal_idx: u32,
 };
 
 // wgpu rejects implicit layouts that mix var<uniform> and binding_array in the same bind group;
@@ -63,7 +74,7 @@ struct ScCardTile {
 @group(0) @binding(12) var t_sc_final: texture_2d<f32>;
 @group(0) @binding(13) var t_sky_env: texture_cube<f32>;
 @group(0) @binding(14) var s_lin: sampler;
-@group(0) @binding(15) var<storage, read_write> s_rad_probe_meta: array<u32>;
+@group(0) @binding(15) var<storage, read> s_rad_probes: array<ScRadProbeItem>;
 @group(0) @binding(16) var<storage, read_write> s_rad_trace_rad: array<u32>;
 @group(0) @binding(19) var t_rt_textures: binding_array<texture_2d<f32>, 4096>;
 @group(0) @binding(20) var s_rt_rep: sampler;
@@ -76,6 +87,10 @@ const RAD_RT_MAT_FLIP_Y_BASE: u32 = 1u << 4u;
 const RAD_RT_MAT_HAS_ALPHA_TEX: u32 = 1u << 6u;
 // Naga RayFlag::CULL_BACK_FACING = 0x10 (SPIR-V CullBackFacingTrianglesKHR / HLSL RAY_FLAG_CULL_BACK_FACING_TRIANGLES).
 const RAD_RAY_FLAG_CULL_BACK_FACING: u32 = 0x10u;
+// UE 5.9.0 LumenRadiosity.cpp:122-135:
+// r.LumenScene.Radiosity.HardwareRayTracing.Bias = 0.1cm (0.001m), NormalBias = 0.1cm (0.001m).
+const RAD_HWRT_RAY_BIAS_M: f32 = 0.001;
+const RAD_HWRT_NORMAL_BIAS_M: f32 = 0.001;
 // UE 5.9.0 LumenHardwareRayTracingCommon.ush:651,1203 & LumenRadiosityHardwareRayTracing.usf:104.
 const RAD_SKIP_BACK_FACE_HIT_DIST: f32 = 0.05;
 const RAD_SKIP_TWO_SIDED_HIT_DIST: f32 = 0.01;
@@ -207,20 +222,28 @@ fn rad_onb(n: vec3<f32>) -> mat3x3<f32> {
   return mat3x3<f32>(t, bt, n);
 }
 
+// Per-probe spatio-temporal Blue Noise (orthogonal IGN + temporal R2 sequence), bit-identical to
+// `sc_rad_probe_blue_noise` in `direct-common.wgsl` (UE 5.9.0 LumenRadiosity.ush:203-214).
+fn rad_probe_blue_noise(probe_coord: vec2<u32>, temporal_idx: u32) -> vec2<f32> {
+  let p = vec2<f32>(f32(probe_coord.x), f32(probe_coord.y));
+  let bu = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+  let bv = fract(52.9829189 * fract(dot(vec2<f32>(-p.y + 17.0, p.x + 31.0), vec2<f32>(0.06711056, 0.00583715))));
+  let t = f32(temporal_idx & 63u);
+  return fract(vec2<f32>(bu, bv) + vec2<f32>(t * 0.7548776662, t * 0.5698402909));
+}
+
 fn rad_hemisphere_dir(
   wn: vec3<f32>,
   rx: u32,
   ry: u32,
   hemi_res: u32,
-  frame_idx: u32,
+  probe_coord: vec2<u32>,
+  temporal_idx: u32,
 ) -> vec3<f32> {
-  // R2 quasirandom jitter shared per-frame across probes for coherent 5-tap spatial filtering.
-  let f = f32(frame_idx & 63u);
-  let jx = fract(0.5 + f * 0.7548776662);
-  let jy = fract(0.5 + f * 0.5698402909);
+  let bn = rad_probe_blue_noise(probe_coord, temporal_idx);
   let inv_hemi = 1.0 / f32(hemi_res);
-  let u = clamp((f32(rx) + jx) * inv_hemi, 0.02, 0.999);
-  let v = fract((f32(ry) + jy) * inv_hemi);
+  let u = clamp((f32(rx) + bn.x) * inv_hemi, 0.02, 0.999);
+  let v = fract((f32(ry) + bn.y) * inv_hemi);
   let sin_t = sqrt(max(1.0 - u * u, 0.0));
   let phi = 2.0 * PI * v;
   let local_d = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), u);
@@ -251,14 +274,18 @@ fn rad_trace_near_field(
   rayQueryInitialize(
     &rq,
     scene_tlas,
-    RayDesc(RAD_RAY_FLAG_CULL_BACK_FACING, 0x03u, tmin, tmax, origin, dir),
+    RayDesc(0u, 0x03u, tmin, tmax, origin, dir),
   );
   var steps = 0u;
   while (rayQueryProceed(&rq)) {
     steps += 1u;
     if (steps > 12u) {
       rayQueryConfirmIntersection(&rq);
-      break;
+      rayQueryTerminate(&rq);
+      if (steps > 13u) {
+        break;
+      }
+      continue;
     }
     let cand = rayQueryGetCandidateIntersection(&rq);
     if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
@@ -330,8 +357,8 @@ fn rad_eval_hit_radiance(
   }
   let mc_idx = inst.tex_slots.w;
   // UE 5.9.0 LumenSurfaceCacheSampling.ush:278: un-expose Surface Cache FinalLighting by
-  // OneOverCachedLightingPreExposure (`u_sc_dir.tuning.x`) so Radiosity operates in linear
-  // world radiance before `radiosity-integrate.wgsl` re-applies `cached_pre_exposure`.
+  // OneOverCachedLightingPreExposure (`u_sc_dir.tuning.x`) so SC hits, emissive fallback, and sky
+  // are in a uniform linear radiance space before applying CachedLightingPreExposure ahead of RGB9E5 packing.
   let inv_pre_exp = select(1.0, u_sc_dir.tuning.x, u_sc_dir.tuning.x > 0.0);
   let sc = sample_lumen_mesh_cards_final_ex(mc_idx, hit_pos, face_wn, inv_pre_exp);
   if (sc.valid) {
@@ -377,128 +404,82 @@ fn rad_pack_rgb9e5(rgb_in: vec3<f32>) -> u32 {
   return rm | (gm << 9u) | (bm << 18u) | (u32(exp_s) << 27u);
 }
 
-fn rad_pack_probe_meta(
-  chosen_dx: u32,
-  chosen_dy: u32,
-  probe_spacing: u32,
-  hemi_res: u32,
-  frame_idx: u32,
-) -> u32 {
-  let sp8 = select(0u, 1u, probe_spacing >= 8u);
-  let h3 = select(0u, 1u, hemi_res == 3u);
-  return 1u |
-    ((chosen_dx & 7u) << 1u) |
-    ((chosen_dy & 7u) << 4u) |
-    (sp8 << 7u) |
-    (h3 << 8u) |
-    ((frame_idx & 0x7fffffu) << 9u);
-}
-
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_index) lidx: u32,
 ) {
-  let tid = wid.x;
+  let probe_len = arrayLength(&s_rad_probes);
+  if (probe_len <= 1u) {
+    return;
+  }
+  let num_probes = min(s_rad_probes[0].tile_idx, probe_len - 1u);
+  let probe_spacing = select(4u, 8u, u_sc_dir.rad_params.x >= 8u);
+  let probe_shift = select(2u, 3u, probe_spacing >= 8u);
+  let hemi_res = select(4u, 3u, u_sc_dir.rad_params.y == 3u);
+  let rays_per_probe = hemi_res * hemi_res;
+
+  let global_ray_idx = wid.x * 64u + lidx;
+  let probe_list_idx = global_ray_idx / rays_per_probe;
+  let ray_idx = global_ray_idx % rays_per_probe;
+  if (probe_list_idx >= num_probes) {
+    return;
+  }
+
+  let item = s_rad_probes[1u + probe_list_idx];
+  let tid = item.tile_idx;
   if (tid >= arrayLength(&s_card_tiles)) {
     return;
   }
-  let probe_spacing = select(4u, 8u, u_sc_dir.rad_params.x >= 8u);
-  let probe_shift = select(2u, 3u, probe_spacing >= 8u);
-  let probes_per_tile_axis = 8u >> probe_shift;
-  let probes_per_tile = probes_per_tile_axis * probes_per_tile_axis;
-  let hemi_res = select(4u, 3u, u_sc_dir.rad_params.y == 3u);
-  let rays_per_probe = hemi_res * hemi_res;
-  let total_rays = probes_per_tile * rays_per_probe;
-  if (lidx >= total_rays) {
-    return;
-  }
+  let probe_atlas_idx = item.probe_atlas_idx;
+  let ray_atlas_idx = (probe_atlas_idx << 4u) | ray_idx;
+
+  let px = item.packed_coords & 3u;
+  let py = (item.packed_coords >> 2u) & 3u;
+  let chosen_dx = (item.packed_coords >> 4u) & 7u;
+  let chosen_dy = (item.packed_coords >> 7u) & 7u;
+  let probe_coord = vec2<u32>(
+    (item.packed_coords >> 10u) & 0x7ffu,
+    (item.packed_coords >> 21u) & 0x7ffu,
+  );
+  let ind_temporal_idx = item.temporal_idx;
+  let rx = ray_idx % hemi_res;
+  let ry = ray_idx / hemi_res;
 
   let tile = s_card_tiles[tid];
   let ptx = tile.phys_tile_xy & 0xffffu;
   let pty = tile.phys_tile_xy >> 16u;
-  let frame_idx = max(u_sc_dir.params0.x, 1u);
-  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * probes_per_tile_axis;
-
-  let probe_idx = lidx / rays_per_probe;
-  let ray_idx = lidx % rays_per_probe;
-  let px = select(probe_idx & 1u, 0u, probe_spacing >= 8u);
-  let py = select(probe_idx >> 1u, 0u, probe_spacing >= 8u);
-  let rx = ray_idx % hemi_res;
-  let ry = ray_idx / hemi_res;
-  let probe_atlas_idx = (pty * probes_per_tile_axis + py) * probe_atlas_w + (ptx * probes_per_tile_axis + px);
-  let ray_atlas_idx = (probe_atlas_idx << 4u) | ray_idx;
-
-  let page = s_card_pages[tile.page_idx];
-  let card = s_cards[page.card_meta.x];
-  let dims = textureDimensions(t_sc_depth, 0);
   let ltx = tile.page_tile_xy & 0xffffu;
   let lty = tile.page_tile_xy >> 16u;
-
-  // Per-page decorrelated temporal sub-texel jitter matching sc_rad_probe_jitter in direct-common.wgsl.
-  let cell_texels = probe_spacing * probe_spacing;
-  let cell_mask = cell_texels - 1u;
-  let axis_mask = probe_spacing - 1u;
-  let j_step = select(5u, 21u, probe_spacing >= 8u);
-  let j_seq = ((frame_idx + tile.page_idx) * j_step) & cell_mask;
-  var chosen_dx = j_seq & axis_mask;
-  var chosen_dy = (j_seq >> probe_shift) & axis_mask;
-  var found = false;
-  var depth_val = 1.0;
-  var phys_coord = vec2<i32>(0, 0);
-
-  for (var attempt = 0u; attempt < cell_texels; attempt = attempt + 1u) {
-    let s_idx = (j_seq + attempt) & cell_mask;
-    let dx = s_idx & axis_mask;
-    let dy = (s_idx >> probe_shift) & axis_mask;
-    let lx = (px << probe_shift) + dx;
-    let ly = (py << probe_shift) + dy;
-    let c = vec2<i32>(i32((ptx << 3u) + lx), i32((pty << 3u) + ly));
-    if (c.x < i32(dims.x) && c.y < i32(dims.y)) {
-      let d = textureLoad(t_sc_depth, c, 0).r;
-      if (d < SC_DEPTH_INVALID) {
-        chosen_dx = dx;
-        chosen_dy = dy;
-        depth_val = d;
-        phys_coord = c;
-        found = true;
-        break;
-      }
+  let lx = (px << probe_shift) + chosen_dx;
+  let ly = (py << probe_shift) + chosen_dy;
+  let phys_coord = vec2<i32>(i32((ptx << 3u) + lx), i32((pty << 3u) + ly));
+  let dims = textureDimensions(t_sc_depth, 0);
+  if (phys_coord.x >= i32(dims.x) || phys_coord.y >= i32(dims.y)) {
+    if (ray_atlas_idx < arrayLength(&s_rad_trace_rad)) {
+      s_rad_trace_rad[ray_atlas_idx] = 0u;
     }
+    return;
   }
-
-  if (!found) {
-    if (ray_idx == 0u && probe_atlas_idx < arrayLength(&s_rad_probe_meta)) {
-      s_rad_probe_meta[probe_atlas_idx] = 0u;
-    }
+  let depth_val = textureLoad(t_sc_depth, phys_coord, 0).r;
+  if (depth_val >= SC_DEPTH_INVALID) {
     if (ray_atlas_idx < arrayLength(&s_rad_trace_rad)) {
       s_rad_trace_rad[ray_atlas_idx] = 0u;
     }
     return;
   }
 
-  let lx = (px << probe_shift) + chosen_dx;
-  let ly = (py << probe_shift) + chosen_dy;
+  let page = s_card_pages[tile.page_idx];
+  let card = s_cards[page.card_meta.x];
   let texel_in_page = vec2<f32>(f32((ltx << 3u) + lx), f32((lty << 3u) + ly));
   let raw_n = textureLoad(t_sc_normal, phys_coord, 0).rg;
   let wn = rad_decode_card_normal_world(card, raw_n);
   let wp = rad_reconstruct_world_pos(card, page, texel_in_page, depth_val);
 
-  if (ray_idx == 0u && probe_atlas_idx < arrayLength(&s_rad_probe_meta)) {
-    s_rad_probe_meta[probe_atlas_idx] = rad_pack_probe_meta(
-      chosen_dx,
-      chosen_dy,
-      probe_spacing,
-      hemi_res,
-      frame_idx,
-    );
-  }
-
-  let ray_dir = rad_hemisphere_dir(wn, rx, ry, hemi_res, frame_idx);
-  // UE 5.9.0 LumenRadiosityHardwareRayTracing: small normal bias to clear R16F card depth quantization without punching through 0.15m walls.
-  let card_ext = rad_card_local_extent(card);
-  let bias = clamp(card_ext.z * 0.002, 0.008, 0.025);
-  let ray_origin = wp + wn * bias;
+  let ray_dir = rad_hemisphere_dir(wn, rx, ry, hemi_res, probe_coord, ind_temporal_idx);
+  // UE 5.9.0 LumenRadiosity.cpp:122-135: 0.1cm (0.001m) normal bias + 0.1cm tmin, paired with
+  // AvoidSelfIntersections (0.05m backface / 0.01m two-sided skip) to eliminate wall punch-through.
+  let ray_origin = wp + wn * RAD_HWRT_NORMAL_BIAS_M;
   let max_dist = max(u_lumen.cam_pos_maxdist.w, 32.0);
   let is_far_field_card = ((bitcast<u32>(card.mc_origin_axes.w) >> 25u) & 1u) != 0u;
   let tri_len = arrayLength(&rt_triangles);
@@ -508,7 +489,7 @@ fn cs_main(
   var got_hit = false;
 
   if (!is_far_field_card) {
-    var hit = rad_trace_near_field(ray_origin, ray_dir, 0.005, max_dist, tri_len);
+    var hit = rad_trace_near_field(ray_origin, ray_dir, RAD_HWRT_RAY_BIAS_M, max_dist, tri_len);
     let skip_dist = rad_compute_self_intersection_skip(hit, ray_dir, tri_len);
     if (skip_dist > 0.0 && skip_dist < max_dist) {
       hit = rad_trace_near_field(ray_origin, ray_dir, skip_dist, max_dist, tri_len);
@@ -562,9 +543,15 @@ fn cs_main(
     rad = lumen_sample_sky(ray_dir, 1.0, t_sky_env, s_lin, u_lumen);
   }
 
-  // UE 5.9.0 LumenRadiosityHardwareRayTracing.usf:135: MaxRayIntensity scaled by View.OneOverPreExposure.
+  // UE 5.9.0 LumenRadiosityHardwareRayTracing.usf:135-145:
+  // Multiply traced linear radiance by CachedLightingPreExposure BEFORE clamping to pre-exposed
+  // MaxRayIntensity (40.0) and packing into RGB9E5 `s_rad_trace_rad`, preventing RGB9E5 (65408)
+  // and downstream FP16 SH (65504) overflow under bright sunlight.
+  let cached_pre_exp = select(1.0, u_sc_dir.cam_pos_pre_exp.w, u_sc_dir.cam_pos_pre_exp.w > 0.0);
   let one_over_pre_exp = select(1.0, u_lumen.pre_exposure.y, u_lumen.pre_exposure.y > 0.0);
-  let clamped_rad = lumen_clamp_ray_intensity(max(rad, vec3<f32>(0.0)), 40.0 * one_over_pre_exp);
+  let max_rad_pre_exp = min(40.0 * one_over_pre_exp * cached_pre_exp, 65000.0);
+  let pre_exposed_rad = max(rad, vec3<f32>(0.0)) * cached_pre_exp;
+  let clamped_rad = lumen_clamp_ray_intensity(pre_exposed_rad, max_rad_pre_exp);
   if (ray_atlas_idx < arrayLength(&s_rad_trace_rad)) {
     s_rad_trace_rad[ray_atlas_idx] = rad_pack_rgb9e5(clamped_rad);
   }

@@ -1,9 +1,16 @@
 import { World } from '@forgeax/engine-ecs';
+import { resolvePostProcessScalabilityBudgets } from '@forgeax/engine-render-kernel';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { extractWorldViewToKernel } from '../../bridge/view-extract';
 import { Camera } from '../../components/camera';
-import { CameraView, ClippingPlanes, DepthOfField, LocalExposure } from '../../components/index';
+import {
+  CameraView,
+  ClippingPlanes,
+  DepthOfField,
+  LOCAL_EXPOSURE_INHERIT,
+  LocalExposure,
+} from '../../components/index';
 import { setActiveCamera } from '../../systems/active-camera';
 
 describe('extractWorldViewToKernel ActiveCamera { entity, viewEntity } contract', () => {
@@ -29,6 +36,7 @@ describe('extractWorldViewToKernel ActiveCamera { entity, viewEntity } contract'
           },
         },
         { component: DepthOfField, data: { focusDistance: 12, fStop: 2.8 } },
+        { component: LocalExposure, data: { highlightContrastScale: LOCAL_EXPOSURE_INHERIT } },
       )
       .unwrap();
 
@@ -45,7 +53,12 @@ describe('extractWorldViewToKernel ActiveCamera { entity, viewEntity } contract'
     world.update(0).unwrap();
 
     setActiveCamera(world, observerCam, gameCam);
-    const extracted = extractWorldViewToKernel(world, { width: 1280, height: 720 });
+    const options = {
+      width: 1280,
+      height: 720,
+      postProcessQuality: resolvePostProcessScalabilityBudgets('high'),
+    };
+    const extracted = extractWorldViewToKernel(world, options);
     expect(extracted.camera.viewHistoryKey).toBe(`camera:${Number(observerCam)}`);
     expect(extracted.camera.historyVersion).toBe(3);
     expect(extracted.camera.position[0]).toBeCloseTo(-14);
@@ -59,6 +72,12 @@ describe('extractWorldViewToKernel ActiveCamera { entity, viewEntity } contract'
     // Companion effects borrowed from viewEntity (gameCam).
     expect(extracted.camera.clippingPlanes?.length).toBe(1);
     expect(extracted.camera.depthOfField?.focusDistance).toBeCloseTo(12);
+    expect(extracted.camera.localExposure).toMatchObject({
+      highlightContrastScale: 0.8,
+      shadowContrastScale: 1,
+    });
+    const explicit = extractWorldViewToKernel(world, { ...options, cameraEntity: observerCam });
+    expect(explicit.camera.localExposure).toBeUndefined();
 
     // Subsequent observation camera cut bumps observerCam.historyVersion without mutating gameCam.
     world.set(observerCam, Camera, { historyVersion: 4 }).unwrap();
@@ -74,6 +93,84 @@ describe('extractWorldViewToKernel ActiveCamera { entity, viewEntity } contract'
     expect(restored.camera.historyVersion).toBe(0);
     expect(restored.camera.proj?.[5]).toBeCloseTo(1 / Math.tan(1.0 / 2), 4);
   });
+});
+
+it('resolves contrast per field and re-evaluates only inherited values on quality changes', () => {
+  const world = new World();
+  const cameraEntity = world
+    .spawn({ component: Transform, data: {} }, { component: Camera, data: { exposure: 0.75 } })
+    .unwrap();
+  const high = resolvePostProcessScalabilityBudgets('high');
+  const low = resolvePostProcessScalabilityBudgets('low');
+  const mobile = resolvePostProcessScalabilityBudgets('epic', 'epic', 'ios');
+  const camera = (postProcessQuality?: typeof high) =>
+    extractWorldViewToKernel(world, { width: 960, height: 540, cameraEntity, postProcessQuality })
+      .camera;
+  expect(camera(high).localExposure).toBeUndefined();
+  world.addComponent(cameraEntity, { component: LocalExposure, data: {} }).unwrap();
+  expect(camera(high).localExposure).toBeUndefined();
+  const inherited = {
+    highlightContrastScale: LOCAL_EXPOSURE_INHERIT,
+    shadowContrastScale: LOCAL_EXPOSURE_INHERIT,
+  };
+  world.set(cameraEntity, LocalExposure, { ...inherited, middleGreyBias: 0.25 }).unwrap();
+  expect(camera().localExposure).toBeUndefined();
+  expect(camera(mobile).localExposure).toBeUndefined();
+  const view = camera(high);
+  expect(view.exposure).toBe(0.75);
+  expect(view.localExposure).toMatchObject({
+    highlightContrastScale: 0.8,
+    shadowContrastScale: 0.8,
+    detailStrength: 1,
+    middleGreyBias: 0.25,
+    blurTier: 2,
+  });
+  expect(camera(low).localExposure).toBeUndefined();
+  expect(world.get(cameraEntity, LocalExposure).unwrap()).toMatchObject(inherited);
+
+  world.set(cameraEntity, LocalExposure, { highlightContrastScale: 0.5 }).unwrap();
+  expect(camera(high).localExposure).toMatchObject({
+    highlightContrastScale: 0.5,
+    shadowContrastScale: 0.8,
+  });
+  expect(camera(low).localExposure).toMatchObject({
+    highlightContrastScale: 0.5,
+    shadowContrastScale: 1,
+    blurTier: 0,
+  });
+  world.set(cameraEntity, LocalExposure, { ...inherited, shadowContrastScale: 1 }).unwrap();
+  expect(camera(high).localExposure).toMatchObject({
+    highlightContrastScale: 0.8,
+    shadowContrastScale: 1,
+  });
+  expect(camera(mobile).localExposure).toBeUndefined();
+  world.set(cameraEntity, LocalExposure, { shadowContrastScale: 0.5 }).unwrap();
+  expect(camera(high).localExposure).toMatchObject({
+    highlightContrastScale: 0.8,
+    shadowContrastScale: 0.5,
+  });
+  expect(camera(mobile).localExposure).toMatchObject({
+    highlightContrastScale: 1,
+    shadowContrastScale: 0.5,
+    blurTier: 3,
+  });
+  world.set(cameraEntity, LocalExposure, { ...inherited, detailStrength: 1.25 }).unwrap();
+  expect(camera(high).localExposure).toMatchObject({
+    highlightContrastScale: 0.8,
+    shadowContrastScale: 0.8,
+    detailStrength: 1.25,
+  });
+  world
+    .set(cameraEntity, LocalExposure, {
+      highlightContrastScale: 1,
+      shadowContrastScale: 1,
+      detailStrength: 1,
+    })
+    .unwrap();
+  expect(camera(high).localExposure).toBeUndefined();
+  world.set(cameraEntity, LocalExposure, inherited).unwrap();
+  world.set(cameraEntity, Camera, { postProcessing: false }).unwrap();
+  expect(camera(high).localExposure).toBeUndefined();
 });
 
 it('keeps local exposure neutral until requested and removes it on post disable', () => {

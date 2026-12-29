@@ -5,14 +5,17 @@ import type {
 import { describe, expect, it } from 'vitest';
 import {
   CMD_BEGIN_RENDER_PASS,
+  CMD_DRAW_RENDERERS,
   CMD_RHI_DRAW,
   CMD_RHI_SET_VB,
   CMD_SET_SHADER_PIPELINE,
+  DRAW_FLAG_SEEDED_DEPTH,
   FrameRecorder,
 } from '../command-stream.js';
 import type { KernelOwnedAssetApi, KernelShaderProgramDesc } from '../contract.js';
 import { ok } from '../errors.js';
 import { compileKernelRenderPipeline, KernelRenderGraphBuilder } from '../graph/builder.js';
+import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
 import { TemporalHistoryPool } from '../graph/temporal-history.js';
 import type {
   KernelGraphBufferHandle,
@@ -22,8 +25,11 @@ import type {
 import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
 import {
   createSceneVelocityKernelFeature,
+  PREPASS_CENTER_DEPTH_EXTRA_KEY,
+  PREPASS_DISABLED_EXTRA_KEY,
   SCENE_COVERAGE_EXTRA_KEY,
   SCENE_SECONDARY_REACTIVITY_EXTRA_KEY,
+  VelocityOutputPass,
 } from '../pipeline/features/scene-velocity-feature.js';
 import { haltonJitterNdc } from '../pipeline/features/taa-feature.js';
 import {
@@ -33,6 +39,7 @@ import {
   TSR_SEPARATE_TRANSLUCENCY_EXTRA_KEY,
 } from '../pipeline/features/tsr-feature.js';
 import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
+import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
 
 function createMockAssets() {
   let nextId = 1;
@@ -673,40 +680,274 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
     vel.dispose();
   });
 
-  it('Deferred standard-gbuffer loads velocity-primed hdrp-depth instead of wiping it with loadOp clear (C-P0-5)', () => {
-    const { assets } = createMockAssets();
+  it('gates Deferred AfterBasePass read-only velocity on real pre-BasePass depth consumers and EVelocityOutputPass (P2-11a)', () => {
+    const { assets, registeredShaders } = createMockAssets();
     const vel = createSceneVelocityKernelFeature(assets).unwrap();
     vel.setActive(true);
     vel.setEmitCoverage(false);
     try {
+      const slots = new RenderPluginSlotRegistry();
+      mountRenderPluginsSync(slots, [deferredPipelinePlugin]);
+      const ident = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      const moved = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2, 0, 0, 1]);
+
+      // Verify read-only velocity PSO uses UE 5.9 TStaticDepthStencilState<false, CF_DepthNearOrEqual>,
+      // @invariant position, and no private per-draw dynamic-offset UBO layout.
+      const roVelEntry = [...registeredShaders.entries()].find(
+        ([, d]) => d.label === 'kernel.scene-velocity.writer-ro',
+      );
+      expect(roVelEntry).toBeDefined();
+      expect(roVelEntry?.[1].depthStencil).toMatchObject({
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'greater-equal',
+      });
+      expect(roVelEntry?.[1].code).toContain('@invariant');
+      expect(roVelEntry?.[1].bindGroupLayouts).toBeUndefined();
+
+      const baseDeferredTopo: KernelStandardGraphTopology = {
+        hdrFormat: 'rgba16float',
+        outputFormat: 'rgba8unorm',
+        headless: true,
+        supportsScene4Bgl: true,
+        hasShadowLight: false,
+        shadowAtlasDim: 0,
+        hasSkybox: false,
+        hasTransparent: false,
+        bloomEnabled: false,
+        fxaaEnabled: false,
+        hasDebugLines: false,
+        hasUiOverlay: false,
+        hasReadback: false,
+        deferredPath: true,
+        compactGbuffer: true,
+      };
+
+      vel.setDraws([
+        {
+          vertexBuf: 11 as BufferId,
+          vertexCount: 3,
+          indexBuf: undefined,
+          indexCount: 0,
+          isUint32: false,
+          currModel: ident,
+          prevModel: ident,
+          writeVelocity: false,
+          motionValid: true,
+          reactive: 0,
+        },
+        {
+          vertexBuf: 22 as BufferId,
+          vertexCount: 6,
+          indexBuf: undefined,
+          indexCount: 0,
+          isUint32: false,
+          currModel: moved,
+          prevModel: ident,
+          writeVelocity: true,
+          motionValid: true,
+          reactive: 0,
+        },
+      ]);
+
+      // 1. Clean Deferred (no pre-BasePass depth consumers): omits standard-depth-prepass,
+      //    standard-gbuffer clears hdrp-depth without DRAW_FLAG_SEEDED_DEPTH, and
+      //    standard-depth-velocity runs AfterBasePass read-only with moving draws only.
       const defCompiled = compileKernelRenderPipeline(
-        createKernelStandardPipeline({
-          hdrFormat: 'rgba16float',
-          outputFormat: 'rgba8unorm',
-          headless: true,
-          supportsScene4Bgl: true,
-          hasShadowLight: false,
-          shadowAtlasDim: 0,
-          hasSkybox: false,
-          hasTransparent: false,
-          bloomEnabled: false,
-          fxaaEnabled: false,
-          hasDebugLines: false,
-          hasUiOverlay: false,
-          hasReadback: false,
-          deferredPath: true,
-          compactGbuffer: true,
-        }),
+        createKernelStandardPipeline(baseDeferredTopo, { slots }),
         [vel.feature],
         { surfaceSize: { width: 128, height: 128 } },
       ).unwrap();
       const defInfo = defCompiled.inspect();
-      const defPrepass = defInfo.passes.find((p) => p.name === 'standard-depth-prepass');
-      const defVel = defInfo.passes.find((p) => p.name === 'standard-depth-velocity');
-      const defGbuf = defInfo.passes.find((p) => p.name === 'standard-gbuffer');
-      expect(defPrepass?.depthAttachment).toMatchObject({ target: 'hdrp-depth', loadOp: 'clear' });
-      expect(defVel?.depthAttachment).toMatchObject({ target: 'hdrp-depth', loadOp: 'load' });
-      expect(defGbuf?.depthAttachment).toMatchObject({ target: 'hdrp-depth', loadOp: 'load' });
+      const defNames = defInfo.passes.map((p) => p.name);
+      expect(defNames).not.toContain('standard-depth-prepass');
+      expect(defNames.indexOf('standard-gbuffer')).toBeLessThan(
+        defNames.indexOf('standard-depth-velocity'),
+      );
+      expect(
+        defInfo.passes.find((p) => p.name === 'standard-gbuffer')?.depthAttachment,
+      ).toMatchObject({ target: 'hdrp-depth', loadOp: 'clear' });
+      expect(
+        defInfo.passes.find((p) => p.name === 'standard-depth-velocity')?.depthAttachment,
+      ).toMatchObject({ target: 'hdrp-depth', loadOp: 'load', readOnly: true });
+
+      const rec = new FrameRecorder();
+      defCompiled.record(rec, {
+        width: 128,
+        height: 128,
+        compositeOnly: false,
+        supportsScene4Bgl: true,
+        skipScene4BglDraw: false,
+        camera: { viewProj: ident, position: [0, 0, 5], cullMask: 0xffff_ffff },
+        clearColor: [0, 0, 0, 1],
+        clearColorOp: 'clear',
+        clearDepthOp: 'clear',
+        mainCullId: 1,
+        viewUniformOffset: 0,
+        viewUniformLength: 64,
+        skinnedObjectCount: 0,
+        customOpaqueDraws: [],
+        customTransparentDraws: [],
+        customShadowQueues: [],
+        customDeferredGbufferQueues: [],
+        fallbackDraws: [],
+        shadowBindSet: 1,
+        tonemapUboBytes: new Uint8Array(64),
+        postSampler: 1,
+        defaultWhiteTexture: 1,
+        colorLutTextureId: 0,
+        shaders: {
+          gbufferCompact: 500,
+          gbufferCompactSkinned: 501,
+          deferredGbufferCompact: 500,
+          deferredGbufferCompactUntextured: 500,
+          deferredGbuffer: 500,
+          deferredGbufferUntextured: 500,
+          deferredLighting: 502,
+          tonemapOutput: 503,
+          tonemapLdr: 504,
+        },
+      } as unknown as KernelStandardPipelineFrame);
+
+      const words = rec.commandSlice;
+      const roDrawnVbs: number[] = [];
+      const gbufDrawFlags: number[] = [];
+      let curShader = 0;
+      let curVb = 0;
+      for (let cursor = 0; cursor < words.length; ) {
+        const hdr = words[cursor] as number;
+        const op = hdr & 0xffff;
+        const len = hdr >>> 16;
+        if (op === CMD_SET_SHADER_PIPELINE) curShader = words[cursor + 1] as number;
+        else if (op === CMD_RHI_SET_VB) curVb = words[cursor + 2] as number;
+        else if (op === CMD_RHI_DRAW && curShader === roVelEntry?.[0]) roDrawnVbs.push(curVb);
+        else if (op === CMD_DRAW_RENDERERS && len === 11) {
+          gbufDrawFlags.push(((words[cursor + 2] as number) >>> 16) & 0xffff);
+        }
+        cursor += len;
+      }
+      expect(roDrawnVbs).toEqual([22]);
+      expect(gbufDrawFlags.length).toBeGreaterThan(0);
+      expect(gbufDrawFlags.every((f) => (f & DRAW_FLAG_SEEDED_DEPTH) === 0)).toBe(true);
+
+      // 2. Stencil-bearing depth uses UE 5.9 DepthRead_StencilWrite (depth readOnly, stencil writable).
+      const stencilInfo = compileKernelRenderPipeline(
+        createKernelStandardPipeline({ ...baseDeferredTopo, hasStencil: true }, { slots }),
+        [vel.feature],
+        { surfaceSize: { width: 128, height: 128 } },
+      )
+        .unwrap()
+        .inspect();
+      expect(
+        stencilInfo.passes.find((p) => p.name === 'standard-depth-velocity')?.depthAttachment,
+      ).toMatchObject({
+        loadOp: 'load',
+        readOnly: true,
+        stencilLoadOp: 'load',
+        stencilStoreOp: 'store',
+        stencilReadOnly: false,
+      });
+
+      // 3. Deferred at renderScale=0.5 WITHOUT coverage pass (TSR) still activates AfterBasePass
+      //    (proving prepass skipping is NOT hardcoded to Deferred 1x).
+      const scaledTsrInfo = compileKernelRenderPipeline(
+        createKernelStandardPipeline({ ...baseDeferredTopo, renderScale: 0.5 }, { slots }),
+        [vel.feature],
+        { surfaceSize: { width: 128, height: 128 } },
+      )
+        .unwrap()
+        .inspect();
+      expect(scaledTsrInfo.passes.map((p) => p.name)).not.toContain('standard-depth-prepass');
+      expect(
+        scaledTsrInfo.passes.find((p) => p.name === 'standard-depth-velocity')?.depthAttachment,
+      ).toMatchObject({ readOnly: true });
+
+      // 4. Every real pre-BasePass depth consumer retains split prepass -> velocity -> gbuffer(load).
+      const checkRetainsPrepass = (
+        label: string,
+        topoOverride: Partial<KernelStandardGraphTopology>,
+        extraFeatures: readonly (typeof vel.feature)[] = [],
+      ) => {
+        const info = compileKernelRenderPipeline(
+          createKernelStandardPipeline({ ...baseDeferredTopo, ...topoOverride }, { slots }),
+          [vel.feature, ...extraFeatures],
+          { surfaceSize: { width: 128, height: 128 } },
+        )
+          .unwrap()
+          .inspect();
+        const names = info.passes.map((p) => p.name);
+        expect(names, label).toContain('standard-depth-prepass');
+        expect(
+          info.passes.find((p) => p.name === 'standard-depth-velocity')?.depthAttachment,
+          label,
+        ).toMatchObject({ loadOp: 'load', readOnly: false });
+        expect(
+          info.passes.find((p) => p.name === 'standard-gbuffer')?.depthAttachment,
+          label,
+        ).toMatchObject({ loadOp: 'load' });
+      };
+
+      checkRetainsPrepass('computeAoBeforeBasePass', { computeAoBeforeBasePass: true });
+      checkRetainsPrepass('selectiveBasePassOutputs', { selectiveBasePassOutputs: true });
+      checkRetainsPrepass('dbufferDecals', { dbufferDecals: true });
+      checkRetainsPrepass('clusterLodTwoPass', { clusterLodTwoPass: true });
+      checkRetainsPrepass('hasExternalDepthTarget', { hasExternalDepthTarget: true });
+      checkRetainsPrepass('explicit EVelocityOutputPass.DepthPass', {
+        velocityOutputPass: VelocityOutputPass.DepthPass,
+      });
+
+      // Real coverage pass (TAAU at renderScale=0.5 with emitCoverage=true) keeps full prepass.
+      vel.setEmitCoverage(true);
+      checkRetainsPrepass('TAAU coverage pass at renderScale=0.5', { renderScale: 0.5 });
+      vel.setEmitCoverage(false);
+
+      // Real material-classification pass reading prepass depth keeps full prepass.
+      vel.setEmitMaterialClassification(true);
+      checkRetainsPrepass('TSR material-classification pass', {});
+      vel.setEmitMaterialClassification(false);
+
+      // Direct feature install with prepassCenterDepth or prepassDisabled never activates AfterBasePass.
+      for (const extraKey of [PREPASS_CENTER_DEPTH_EXTRA_KEY, PREPASS_DISABLED_EXTRA_KEY]) {
+        const b = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+        const sc = b.createTexture('c', { format: 'rgba16float' }).unwrap();
+        const sd = b.createTexture('d', { format: 'depth32float' }).unwrap();
+        const aux = b.createTexture('aux', { format: 'depth32float' }).unwrap();
+        const out = b.importSurface('s', { format: 'bgra8unorm' }).unwrap();
+        const extras: Record<string, KernelGraphTextureHandle> = { [extraKey]: aux };
+        const extraMeta: Record<string, unknown> = {
+          velocityPrepassPolicyInput: { deferredGbufferEnabled: true, forwardPath: false },
+        };
+        const targets: MutableKernelPipelineTargets = {
+          sceneColor: sc,
+          sceneDepth: sd,
+          hdrFormat: 'rgba16float',
+          extras,
+          extraMeta,
+          setExtra: (k, v) => {
+            extras[k] = v;
+          },
+          setExtraMeta: (k, v) => {
+            extraMeta[k] = v;
+          },
+          outputTarget: out,
+        };
+        vel.feature.install(b, targets).unwrap();
+        expect(extraMeta.installAfterBasePassVelocity, extraKey).toBeUndefined();
+      }
+
+      // BasePass velocity (deferredVisibleSurface -> deferredGbufVelocity) emits neither prepass nor AfterBasePass velocity.
+      const basePassInfo = compileKernelRenderPipeline(
+        createKernelStandardPipeline(
+          { ...baseDeferredTopo, compactGbuffer: false, deferredVisibleSurface: true },
+          { slots },
+        ),
+        [vel.feature],
+        { surfaceSize: { width: 128, height: 128 } },
+      )
+        .unwrap()
+        .inspect();
+      expect(basePassInfo.passes.map((p) => p.name)).not.toContain('standard-depth-prepass');
+      expect(basePassInfo.passes.map((p) => p.name)).not.toContain('standard-depth-velocity');
     } finally {
       vel.dispose();
     }

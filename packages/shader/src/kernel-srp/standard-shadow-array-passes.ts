@@ -34,6 +34,11 @@ import {
   TEXTURE_FORMAT_DEPTH32_FLOAT,
   type TextureFormatCode,
 } from './kernel-primitives.js';
+import {
+  hasPassShaderDescriptor,
+  resolveShaderForPass,
+  selectValidBuiltinShader,
+} from './pass-shader-resolution.js';
 import { OBJ_FLAG_CAST_SHADOW, OBJ_FLAG_STATIC } from './scene-delta.js';
 import {
   type ChangedShadowBoundsTracker,
@@ -449,8 +454,10 @@ function evaluateFallbackShadowCache(
   input: TypedShadowFrameCacheInput,
 ): TypedShadowFrameCacheResult {
   input.pool.destroyStaticCsm(input.assets);
-  input.staticChanges.reset();
-  input.dynamicChanges.reset();
+  if (!input.skipShadowRender) {
+    input.staticChanges.reset();
+    input.dynamicChanges.reset();
+  }
   const renderShadowPass = input.hasShadowLight && !input.skipShadowRender;
   const activeCsm = input.ensured.shapes.activeCsmLayers;
   const activeSpot = Math.min(input.ensured.shapes.activeSpotLayers, input.spotShadows.length);
@@ -487,6 +494,23 @@ function hasValidLiveTypedShadowArrays(input: TypedShadowFrameCacheInput): boole
     ensured.shapes.pointCubeArrayLayers === 0 ||
     pool.hasValidPoint(pointTileDim, ensured.shapes.pointCubeArrayLayers);
   return csmValid && spotValid && pointValid;
+}
+
+function resolveStaticCsmShadowTarget(
+  input: TypedShadowFrameCacheInput,
+  useStaticCsm: boolean,
+): Result<TextureId | undefined, KernelError> {
+  if (useStaticCsm) {
+    return input.pool.ensureStaticCsm(
+      input.assets,
+      input.csmTileDim,
+      input.ensured.shapes.csmArrayLayers,
+    );
+  }
+  if (input.pool.staticCsmTextureId !== undefined) {
+    input.pool.destroyStaticCsm(input.assets);
+  }
+  return ok(undefined);
 }
 
 /**
@@ -541,22 +565,15 @@ export function evaluateTypedShadowFrameCache(
     dynamicChanges: input.dynamicChanges,
     staticBudgetBytes: input.staticBudgetBytes,
   });
-  input.staticChanges.reset();
-  input.dynamicChanges.reset();
-
-  let cachedStaticShadowTextureId: TextureId | undefined;
-  const useStaticCsm = evalRes.useStaticLayer && hasCsm;
-  if (useStaticCsm) {
-    const staticRes = input.pool.ensureStaticCsm(
-      input.assets,
-      input.csmTileDim,
-      input.ensured.shapes.csmArrayLayers,
-    );
-    if (!staticRes.ok) return staticRes;
-    cachedStaticShadowTextureId = staticRes.value;
-  } else if (input.pool.staticCsmTextureId !== undefined) {
-    input.pool.destroyStaticCsm(input.assets);
+  if (evalRes.skipped !== true) {
+    input.staticChanges.reset();
+    input.dynamicChanges.reset();
   }
+
+  const useStaticCsm = evalRes.useStaticLayer && hasCsm;
+  const staticTargetRes = resolveStaticCsmShadowTarget(input, useStaticCsm);
+  if (!staticTargetRes.ok) return staticTargetRes;
+  const cachedStaticShadowTextureId = staticTargetRes.value;
 
   const masks = deriveTypedDirtyLayerMasks(
     evalRes.slotReasons,
@@ -694,6 +711,56 @@ function emitShadowCasterRange(
   });
 }
 
+function hasCustomShadowShader(
+  entry: KernelStandardPipelineFrame['customShadowQueues'][number],
+): boolean {
+  return (
+    hasPassShaderDescriptor(entry.shaderKey, entry.shaderId) ||
+    entry.defaultShadowFallback !== undefined
+  );
+}
+
+function resolveBuiltinRigidShadowShader(
+  frame: KernelStandardPipelineFrame,
+  masked: boolean,
+  reflectedWinding: boolean,
+): ShaderProgramId {
+  if (masked || frame.hasShadowClipping) {
+    return reflectedWinding
+      ? selectValidBuiltinShader(
+          frame.shaders.shadowMaskedReflected,
+          () => frame.shaders.shadowMasked,
+        )
+      : frame.shaders.shadowMasked;
+  }
+  return reflectedWinding
+    ? selectValidBuiltinShader(frame.shaders.shadowReflected, () => frame.shaders.shadow)
+    : frame.shaders.shadow;
+}
+
+function resolveBuiltinSkinnedShadowShader(
+  frame: KernelStandardPipelineFrame,
+  masked: boolean,
+  reflectedWinding: boolean,
+): ShaderProgramId {
+  if (masked || frame.hasShadowClipping) {
+    return reflectedWinding
+      ? selectValidBuiltinShader(
+          frame.shaders.skinnedShadowReflected,
+          () => frame.shaders.skinnedShadow,
+        )
+      : frame.shaders.skinnedShadow;
+  }
+  return reflectedWinding
+    ? selectValidBuiltinShader(frame.shaders.skinnedShadowOpaqueReflected, () =>
+        resolveBuiltinSkinnedShadowShader(frame, true, true),
+      )
+    : selectValidBuiltinShader(
+        frame.shaders.skinnedShadowOpaque,
+        () => frame.shaders.skinnedShadow,
+      );
+}
+
 function emitShadowCasterRangeExcludingCustom(
   pass: KernelGraphRasterEncoder,
   frame: KernelStandardPipelineFrame,
@@ -706,11 +773,25 @@ function emitShadowCasterRangeExcludingCustom(
   extraDrawFlags = 0,
 ): void {
   if (overrideShader === 0 || rangeMin > rangeMax) return;
+  if (frame.customShadowQueues.length === 0) {
+    emitShadowCasterRange(
+      pass,
+      cullId,
+      rangeMin,
+      rangeMax,
+      viewOffset,
+      viewLength,
+      overrideShader,
+      extraDrawFlags,
+    );
+    return;
+  }
   forEachUnexcludedQueueRange(
     rangeMin,
     rangeMax,
     frame.customShadowQueues,
-    (entry) => (entry as KernelStandardPipelineFrame['customShadowQueues'][number]).shaderId !== 0,
+    (entry) =>
+      hasCustomShadowShader(entry as KernelStandardPipelineFrame['customShadowQueues'][number]),
     (qMin, qMax) => {
       emitShadowCasterRange(
         pass,
@@ -735,13 +816,10 @@ function encode4BglSkinnedShadowCasters(
   reflectedWinding = false,
 ): void {
   if (frame.skinnedObjectCount <= 0) return;
-  const skinMasked = reflectedWinding
-    ? (frame.shaders.skinnedShadowReflected ?? frame.shaders.skinnedShadow)
-    : frame.shaders.skinnedShadow;
-  const skinOpaqueBase = reflectedWinding
-    ? (frame.shaders.skinnedShadowOpaqueReflected ?? skinMasked)
-    : (frame.shaders.skinnedShadowOpaque ?? skinMasked);
-  const skinOpaque = frame.hasShadowClipping ? skinMasked : skinOpaqueBase;
+  const skinMasked = resolveBuiltinSkinnedShadowShader(frame, true, reflectedWinding);
+  const skinOpaque = frame.hasShadowClipping
+    ? skinMasked
+    : resolveBuiltinSkinnedShadowShader(frame, false, reflectedWinding);
   if (frame.unfoggedOpaque === true) {
     emitShadowCasterRangeExcludingCustom(
       pass,
@@ -805,14 +883,34 @@ function encode4BglCustomShadowCasters(
   viewLength: number,
   extraDrawFlags: number,
   includeSkinned: boolean,
+  reflectedWinding = false,
 ): void {
   const customQueues = frame.customShadowQueues;
   for (let i = 0; i < customQueues.length; i++) {
     const q = customQueues[i];
-    if (q === undefined || q.shaderId === 0) continue;
+    if (q === undefined) continue;
     const isSkinnedQueue =
-      q.queue >= SKINNED_SHADOW_QUEUE_MIN && q.queue <= SKINNED_SHADOW_QUEUE_MAX;
-    if (!includeSkinned && isSkinnedQueue) continue;
+      q.skinned === true ||
+      (q.queue >= SKINNED_SHADOW_QUEUE_MIN && q.queue <= SKINNED_SHADOW_QUEUE_MAX);
+    if (isSkinnedQueue && (!includeSkinned || frame.skinnedObjectCount <= 0)) continue;
+    if (!hasCustomShadowShader(q)) continue;
+    const resolved =
+      q.defaultShadowFallback !== undefined
+        ? resolveShaderForPass(frame, {
+            fallback: () =>
+              q.defaultShadowFallback === 'skinned'
+                ? resolveBuiltinSkinnedShadowShader(frame, true, reflectedWinding)
+                : resolveBuiltinRigidShadowShader(frame, true, reflectedWinding),
+          })
+        : resolveShaderForPass(frame, {
+            shaderKey: q.shaderKey,
+            shaderId: q.shaderId,
+            fallback: () =>
+              isSkinnedQueue
+                ? resolveBuiltinSkinnedShadowShader(frame, q.masked === true, reflectedWinding)
+                : resolveBuiltinRigidShadowShader(frame, q.masked === true, reflectedWinding),
+          });
+    if (resolved.shaderId === undefined) continue;
     emitShadowCasterRange(
       pass,
       cullId,
@@ -820,7 +918,7 @@ function encode4BglCustomShadowCasters(
       q.queue,
       viewOffset,
       viewLength,
-      q.shaderId,
+      resolved.shaderId,
       isSkinnedQueue ? 0 : extraDrawFlags,
     );
   }
@@ -837,13 +935,10 @@ function encode4BglLayerShadowCasters(
   reflectedWinding = false,
 ): void {
   if (frame.skipScene4BglDraw) return;
-  const baseOpaque = reflectedWinding
-    ? (frame.shaders.shadowReflected ?? frame.shaders.shadow)
-    : frame.shaders.shadow;
-  const maskedShader = reflectedWinding
-    ? (frame.shaders.shadowMaskedReflected ?? frame.shaders.shadowMasked)
-    : frame.shaders.shadowMasked;
-  const opaqueShader = frame.hasShadowClipping ? maskedShader : baseOpaque;
+  const maskedShader = resolveBuiltinRigidShadowShader(frame, true, reflectedWinding);
+  const opaqueShader = frame.hasShadowClipping
+    ? maskedShader
+    : resolveBuiltinRigidShadowShader(frame, false, reflectedWinding);
   // Preserve Wave A masked shadow queues `2346..2347`, `2450`, and `2489..2490`,
   // plus unfogged masked queues (`2344` rigid, `2468` skinned) when `unfoggedOpaque` is active.
   if (frame.unfoggedOpaque === true) {
@@ -926,6 +1021,20 @@ function encode4BglLayerShadowCasters(
     maskedShader,
     extraDrawFlags,
   );
+  if (frame.camera.hasTransmission === true) {
+    // Transmissive meshes render in transparent queues (e.g. 3001/3002) while casting grounding shadows.
+    emitShadowCasterRangeExcludingCustom(
+      pass,
+      frame,
+      cullId,
+      2501,
+      5000,
+      viewOffset,
+      viewLength,
+      opaqueShader,
+      extraDrawFlags,
+    );
+  }
   if (includeSkinned) {
     encode4BglSkinnedShadowCasters(pass, frame, cullId, viewOffset, viewLength, reflectedWinding);
   }
@@ -937,6 +1046,7 @@ function encode4BglLayerShadowCasters(
     viewLength,
     extraDrawFlags,
     includeSkinned,
+    reflectedWinding,
   );
 }
 
@@ -985,16 +1095,15 @@ function encodeClusterLodShadowDraws(
   rowBgs: readonly BindingSetId[],
 ): void {
   if (rowBgs.length === 0) return;
-  const baseOpaque = reflectedWinding
-    ? (frame.shaders.shadowReflected ?? frame.shaders.shadow)
-    : frame.shaders.shadow;
-  const maskedShader = reflectedWinding
-    ? (frame.shaders.shadowMaskedReflected ?? frame.shaders.shadowMasked)
-    : frame.shaders.shadowMasked;
+  const overrideShader = resolveBuiltinRigidShadowShader(
+    frame,
+    frame.hasShadowClipping === true,
+    reflectedWinding,
+  );
   encodeClusterLodPairedIndirectDraws(pass, draws, rowBgs, {
     viewUniformOffset: viewOffset,
     extraBindings: 0,
-    overrideShader: frame.hasShadowClipping ? maskedShader : baseOpaque,
+    overrideShader,
     passAttachmentId: 1,
   });
 }

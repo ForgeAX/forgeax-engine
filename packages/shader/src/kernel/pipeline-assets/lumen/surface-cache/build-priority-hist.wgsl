@@ -109,8 +109,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var high_res_last_used_u16 = 0u;
   var needs_global_update = false;
   var needs_local_update = false;
-  if (state_slot < arrayLength(&s_page_state)) {
-    let st = s_page_state[state_slot];
+  if (state_slot < (arrayLength(&s_page_state) >> 1u)) {
+    let st = s_page_state[state_slot * 2u];
     last_frame = select(st.x, st.y, is_rad);
     high_res_last_used_u16 = (st.z >> 16u) & 0xffffu;
     let dir_epoch = st.w & 0xffffu;

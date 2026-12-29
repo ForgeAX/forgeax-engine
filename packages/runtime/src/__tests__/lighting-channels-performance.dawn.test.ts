@@ -17,6 +17,7 @@ import {
   SpotLight,
 } from '@forgeax/engine-render';
 import { summarizeGpuPassTimingIntervals } from '@forgeax/engine-render/internal';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
@@ -241,6 +242,7 @@ it.skipIf(process.env.LIGHTING_CHANNEL_PERF !== '1')(
       const outer = nativeOuterProbe();
       const host = renderValue(
         await createKernelCompatRenderer(target.canvas as unknown as HTMLCanvasElement, {
+          renderPlugins: [standard3dBrowserPlugin()],
           gpuPassTiming: {},
           profiler,
           gpuDeviceObserver: outer.observer,

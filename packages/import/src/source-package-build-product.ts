@@ -22,6 +22,8 @@ export interface SourcePackageBuildDdc {
 /** Build and live dev use the same producer identity and Pack product store. */
 export async function createSourcePackageBuildDdc(options: {
   readonly root: string | undefined;
+  readonly seedRoot?: string;
+  readonly sharedWriteRoot?: string;
   readonly identityRoot: string;
   readonly producerIdentity: string | undefined;
   readonly cookers: readonly NativeCooker[] | undefined;
@@ -29,6 +31,7 @@ export async function createSourcePackageBuildDdc(options: {
   if (options.root === undefined || options.producerIdentity === undefined) return undefined;
   const cacheOptions = {
     root: options.root,
+    ...defined({ seedRoot: options.seedRoot, sharedWriteRoot: options.sharedWriteRoot }),
     identityRoot: options.identityRoot,
     outputVersions: { 'meta-source-package': '1' },
     cookers: options.cookers ?? [],

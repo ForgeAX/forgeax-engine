@@ -73,3 +73,15 @@ export function normalizeSceneTreeResponse(result: unknown) {
   const rows = normalizeSceneTreeRows(result);
   return { rows, filterOptions: sceneTreeComponentFilters(rows) };
 }
+
+export function isBrowsableSceneAsset(
+  asset: { guid?: unknown; lifecycle?: unknown; sourcePath?: unknown; path?: unknown; packageId?: unknown } | undefined,
+): boolean {
+  if (!asset || typeof asset.guid !== 'string' || asset.guid.trim().length === 0) return false;
+  if (asset.lifecycle === 'missing') return false;
+  return Boolean(
+    (typeof asset.sourcePath === 'string' && asset.sourcePath.trim().length > 0)
+    || (typeof asset.path === 'string' && asset.path.trim().length > 0)
+    || (typeof asset.packageId === 'string' && asset.packageId.trim().length > 0),
+  );
+}

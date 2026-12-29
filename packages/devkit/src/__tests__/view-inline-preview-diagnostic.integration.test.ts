@@ -17,7 +17,7 @@ it.skipIf(process.env.FOCUS_SELECTOR !== selector)(
       ...process.env,
       FORGEAX_SKIP_HARNESS_SYNC: '1',
       FORGEAX_BROWSER_CI_LIGHTWEIGHT: '1',
-      FORGEAX_VIEW_ADDITIONAL_PAGES: '["rhi-debug","profiler"]',
+      FORGEAX_VIEW_ADDITIONAL_PAGES: '["rhi-debug","profiler","modularity-mri"]',
     };
     const script = resolve(
       root,

@@ -14,7 +14,7 @@ export async function verifyContentBrowserQueryLifetime({ output = resolve(proce
   const errors = [];
   try {
     await mkdir(output, { recursive: true });
-    await build({ absWorkingDir: view, entryPoints: ['test/fixtures/content-browser-query-lifetime-ui.tsx'],
+    await build({ absWorkingDir: view, entryPoints: ['__tests__/fixtures/content-browser-query-lifetime-ui.tsx'],
       outfile: join(temporary, 'fixture.js'), bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
     server = createServer(async (request, response) => {
       if (request.url === '/') {

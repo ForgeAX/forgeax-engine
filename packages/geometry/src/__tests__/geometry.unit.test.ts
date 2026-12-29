@@ -393,6 +393,42 @@ import { describe, expect, it } from 'vitest';
         expect(Math.abs(tangent[v * 4 + 3] ?? 0)).toBe(1);
       }
     });
+
+    it('emits valid orthonormal tangents for near-zero radii and cone-like zero-radius ends without failing material-tangent-required', () => {
+      const cases = [
+        createCylinderGeometry(1e-5, 1e-5, 1e-3, 32, 1, false),
+        createCylinderGeometry(0, 1e-5, 1e-3, 32, 1, false),
+        createCylinderGeometry(0, 1e-5, 1e-3, 32, 1, true),
+        createCylinderGeometry(1e-5, 0, 1e-3, 32, 1, false),
+        createCylinderGeometry(1e-4, 1e-4, 1e-4, 64, 4, false),
+        createCylinderGeometry(0, 1, 2, 16, 1, false),
+        createCylinderGeometry(1, 0, 2, 16, 1, false),
+        createConeGeometry(1e-5, 1e-3, 32, 2, false),
+      ];
+      for (const res of cases) {
+        expect(res.ok).toBe(true);
+        const m = unwrap(res);
+        const tangent = asF32(m.attributes.tangent);
+        const normal = asF32(m.attributes.normal);
+        const vertexCount = normal.length / 3;
+        expect(tangent.length).toBe(vertexCount * 4);
+        for (let v = 0; v < vertexCount; v++) {
+          const t = readVec3(tangent.subarray(v * 4, v * 4 + 3), 0);
+          const n = readVec3(normal, v);
+          expect(Number.isFinite(t[0]) && Number.isFinite(t[1]) && Number.isFinite(t[2])).toBe(
+            true,
+          );
+          expect(len3(t)).toBeCloseTo(1, 4);
+          expect(Math.abs(dot3(t, n))).toBeLessThan(1e-3);
+          expect(Math.abs(tangent[v * 4 + 3] ?? 0)).toBe(1);
+        }
+      }
+
+      // Non-finite dimensions still fail cleanly.
+      expect(createCylinderGeometry(Number.NaN, 1, 1).ok).toBe(false);
+      expect(createCylinderGeometry(1, Number.POSITIVE_INFINITY, 1).ok).toBe(false);
+      expect(createConeGeometry(Number.NaN, 1).ok).toBe(false);
+    });
   });
 
   describe('openEnded cylinder / cone (Three.js openEnded)', () => {

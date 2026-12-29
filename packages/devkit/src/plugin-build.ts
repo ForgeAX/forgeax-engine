@@ -46,8 +46,10 @@ export type DevKitAppOptions = Pick<
     readonly config?: Readonly<Record<string, unknown>>;
   }[];
   /**
-   * Install water (`appWater` of `@forgeax/engine/water/app`) in every App and realm DevKit
-   * generates. Omitted, the game loads no water module and refuses water content.
+   * Override whether DevKit installs water (`appWater` of `@forgeax/engine/water/app`) in
+   * generated Apps and realms. When omitted, DevKit automatically enables water whenever project
+   * source or Packs reference `@forgeax/engine/water` or water assets/components (and omits it
+   * with zero bundle cost otherwise). Set `false` to opt out explicitly.
    */
   readonly water?: boolean;
   /** Selected feature identities whose managed outputs particles sample. */

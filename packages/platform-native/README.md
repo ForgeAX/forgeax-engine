@@ -22,6 +22,12 @@ memory does not describe the process memory limit or remaining free memory.
 
 The root entry installs no browser globals and has zero `node:*` imports.
 
+The Android V8 player wakes visible, requested frames from the activity's display
+callback when both request and cancellation are available. A wake polls the
+window before running a frame. It does not replace redraw or visibility checks.
+A 64 ms watchdog keeps lifecycle events moving if callbacks stop during a pause.
+Hidden windows and hosts without a display clock keep the normal poll path.
+
 The Android game activity sends touch samples as numbers to the matching V8 host library. Build the activity and native library together. The host coalesces pending moves by pointer before creating the JavaScript payload. Down, up, cancel and intervening bridge events preserve their order. Subscribers still receive the same physical and logical coordinates through the input plugin.
 
 The Android game activity uses the whole window for its surface and allows

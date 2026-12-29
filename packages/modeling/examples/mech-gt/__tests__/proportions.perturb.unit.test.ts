@@ -1,7 +1,7 @@
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type Model, model, rig, sel } from '@forgeax/engine-modeling';
+import { type Model, model, rig, sel } from '@forgeax/engine-modeling/edit';
 import { afterAll, describe, expect, it } from 'vitest';
 
 /**
@@ -17,6 +17,7 @@ async function perturbed(factor: number) {
   const root = mkdtempSync(join(EXAMPLES, '.perturb-'));
   copies.push(root);
   for (const dir of ['mech-gt', 'body-panels', 'case']) cpSync(join(EXAMPLES, dir), join(root, dir), { recursive: true, filter: (p) => !p.includes('__tests__') });
+  cpSync(join(EXAMPLES, 'local-hardware.ts'), join(root, 'local-hardware.ts'));
   const file = join(root, 'mech-gt/proportions.ts');
   const source = readFileSync(file, 'utf8');
   const nominal = 'wheelbase: pub(2.779),';

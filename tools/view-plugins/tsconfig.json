@@ -29,6 +29,9 @@
       "@forgeax/engine-plugin": [
         "../../packages/plugin/dist/index.d.ts"
       ],
+      "@forgeax/view-components": [
+        "../view/packages/view-components/src/index.ts"
+      ],
       "@forgeax/view-workspace-core/frontend-contract": [
         "../view/packages/view-workspace-core/src/frontend-contract.ts"
       ],

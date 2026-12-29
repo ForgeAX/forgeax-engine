@@ -11,6 +11,7 @@ import {
   MeshRenderer,
   TONEMAP_LINEAR,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -25,7 +26,9 @@ const ROTATION = 0.37;
 
 export async function verifyAnalyticFogMsaa() {
   const target = offscreenCanvas(SIZE);
-  const host = renderValue(await createKernelCompatRenderer(target.canvas));
+  const host = renderValue(
+    await createKernelCompatRenderer(target.canvas, { renderPlugins: [standard3dBrowserPlugin()] }),
+  );
   const { renderer, assets } = host;
   renderValue(
     renderer.setProfile({

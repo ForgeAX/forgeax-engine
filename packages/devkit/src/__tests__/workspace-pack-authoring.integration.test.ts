@@ -603,3 +603,27 @@ it('generates direct JSON without losing its reference table or artifact bytes',
     owner.dispose();
   }
 });
+
+it('rejects read-only external library sourcePath cleanly without ENOENT', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'forgeax-pack-readonly-'));
+  roots.push(root);
+  await mkdir(resolve(root, 'assets'));
+  const owner = createWorkspacePackAuthoring({
+    root,
+    sourceRoots: ['assets'],
+    preview: () => undefined,
+  });
+  try {
+    await expect(
+      owner.execute({
+        project: { id: 'proof', root },
+        previewTargetId: 'preview',
+        request: { action: 'open', sourcePath: '@forgeax/engine-assets/materials/stone.pack.ts' },
+      }),
+    ).rejects.toMatchObject({
+      code: 'engine-workspace-pack-source-not-editable',
+    });
+  } finally {
+    owner.dispose();
+  }
+});

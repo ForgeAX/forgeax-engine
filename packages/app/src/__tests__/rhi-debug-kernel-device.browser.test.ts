@@ -1,5 +1,5 @@
 import { Camera, perspective } from '@forgeax/engine-render';
-import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
+import { buildFrameModel, decodeTape, installRhiDebugHostHooks } from '@forgeax/engine-rhi-debug';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { decodeKernelJournal, isKernelJournal } from '../../../render-kernel/src/wasm-wgpu-journal';
@@ -15,6 +15,7 @@ it('captures an App frame from the WebGPU device its kernel owns', {
   document.body.append(canvas);
   let recordedDevices = 0;
   try {
+    installRhiDebugHostHooks();
     const created = await createApp(canvas, undefined, {
       shaderManifestUrl: '/shaders/manifest.json',
       attachGpuDeviceRecorder: (device, surface) => {
@@ -167,6 +168,7 @@ it('captures a kernel journal on WebGL2 when the host grants no WebGPU adapter',
   });
   let recordedDevices = 0;
   try {
+    installRhiDebugHostHooks();
     const created = await createApp(canvas, undefined, {
       shaderManifestUrl: '/shaders/manifest.json',
       attachGpuDeviceRecorder: (device, surface) => {

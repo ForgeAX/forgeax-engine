@@ -1,5 +1,6 @@
 import { type DecalLayer, type DecalTextureOptions, decalTexture, type Rgba, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling/bake';
-import { type FaceSelector, type Model, type ModelingError, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling/edit';
+import type { ModelingError } from '@forgeax/engine-modeling';
 import type { Result, TextureAsset } from '@forgeax/engine-types';
 import { FACE_SHEET } from './head-plan.ts';
 import { paletteEntry, srgbToLinear } from './materials.ts';

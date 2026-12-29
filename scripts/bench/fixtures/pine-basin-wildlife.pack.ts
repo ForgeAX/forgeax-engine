@@ -1,6 +1,6 @@
 import { AnimationPlayer, AnimationTargetId } from '@forgeax/engine/animation';
 import { Skin } from '@forgeax/engine/geometry/skinning';
-import { model, rig, sel } from '@forgeax/engine/modeling';
+import { model, rig, sel } from '@forgeax/engine/modeling/edit';
 import { scaleMatrix } from '@forgeax/engine/modeling/recipes';
 import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine/render';

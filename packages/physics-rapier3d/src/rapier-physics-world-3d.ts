@@ -8,6 +8,7 @@ import {
   Time,
   type World,
 } from '@forgeax/engine-ecs';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { type Vec3, vec3 } from '@forgeax/engine-math';
 import {
   applyJointDrive,
@@ -82,6 +83,7 @@ import {
   configureRapierRigidBodyDesc,
   type Fxp1FfiCallCounters,
   type Fxp1StepCounters,
+  getFxp1Rapier3DModule,
   isFxp1World,
   type NativePhysicsCapabilities,
   type PhysicsBatchMode,
@@ -97,7 +99,9 @@ import {
   localPositionForWorld3D,
   type PackedPoseBuffer,
   rotateAttachedColliders3D,
+  rotateAttachedColliders3DScalars,
   translateAttachedColliders3D,
+  translateAttachedColliders3DScalars,
   validateBodyAxes,
   writeNativeBodyMotion,
 } from './body-motion.js';
@@ -148,7 +152,10 @@ import {
   physicsSourcePoseKey,
   readPhysicsSyncDescriptor,
   sameColliderScale,
-  samePhysicsValue,
+  samePhysicsQuat,
+  samePhysicsTransform,
+  samePhysicsVec3,
+  sameRigidBodyConfig,
 } from './physics-sync-descriptor.js';
 import { SharedCollisionGeometry } from './shared-collision-geometry.js';
 import {
@@ -190,6 +197,56 @@ const TIMING_FIELDS = [
   'ccdSolver',
 ] as const;
 
+function contactParticipant<T extends object>(
+  entity: number | undefined,
+  shape: T | undefined,
+): (T & { entity: number }) | { entity: number } | undefined {
+  if (entity === undefined) return undefined;
+  return shape === undefined ? { entity } : { ...shape, entity };
+}
+
+function buildContactObservation(
+  phase: 'started' | 'stopped',
+  fixedStep: number,
+  entityA: number,
+  entityB: number,
+  shapeA: string | undefined,
+  shapeB: string | undefined,
+): PhysicsContactObservation {
+  if (shapeA !== undefined && shapeB !== undefined) {
+    return { phase, fixedStep, entityA, entityB, shapeA, shapeB };
+  }
+  if (shapeA !== undefined) return { phase, fixedStep, entityA, entityB, shapeA };
+  if (shapeB !== undefined) return { phase, fixedStep, entityA, entityB, shapeB };
+  return { phase, fixedStep, entityA, entityB };
+}
+
+function buildCollisionEvent(
+  type: 'started' | 'stopped',
+  fixedStep: number,
+  entityA: number,
+  entityB: number,
+  shapeA: string | undefined,
+  shapeB: string | undefined,
+): Omit<Rapier3DCollisionEvent, 'sequence'> {
+  if (shapeA !== undefined && shapeB !== undefined) {
+    return { type, entityA, entityB, fixedStep, shapeA, shapeB };
+  }
+  if (shapeA !== undefined) return { type, entityA, entityB, fixedStep, shapeA };
+  if (shapeB !== undefined) return { type, entityA, entityB, fixedStep, shapeB };
+  return { type, entityA, entityB, fixedStep };
+}
+
+function pushSyncUpdate(
+  indices: number[] | undefined,
+  descriptors: (PhysicsSyncDescriptor | undefined)[] | undefined,
+  index: number,
+  descriptor: PhysicsSyncDescriptor | undefined,
+): void {
+  (indices as number[]).push(index);
+  (descriptors as (PhysicsSyncDescriptor | undefined)[]).push(descriptor);
+}
+
 // biome-ignore lint/suspicious/noExplicitAny: Rapier SoftBody tip API spans dynamic WASM bindings
 type NativeSoftBody = any;
 
@@ -209,6 +266,8 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
   private solverTimeSeconds = 0;
   private solverHostTimeAnchorSeconds = 0;
   private readonly asyncResultsInterpolation: boolean;
+  private pendingSourceOwnedTypeRejections: SourceOwnedTypeRejection[] | undefined;
+
   private readonly solverParticipants = new SolverParticipants(
     () => !this.nativeExecuting && !this.disposed,
   );
@@ -494,7 +553,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     this.fixedStep = solveStep;
     this.collisions.beginStep();
     this.completeSolverTime(timestampSeconds, deltaTime);
-    if (workerEvents === undefined) {
+    if (workerEvents === undefined && this.forceAccumulatorBodies.size > 0) {
       // Rapier user forces persist until explicitly reset. All admitted forces
       // share this native accumulator and must expire even on a dry next step.
       for (const entity of this.forceAccumulatorBodies) {
@@ -502,8 +561,10 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
         body?.resetForces(false);
         body?.resetTorques(false);
       }
+      this.forceAccumulatorBodies.clear();
+    } else if (this.forceAccumulatorBodies.size > 0) {
+      this.forceAccumulatorBodies.clear();
     }
-    this.forceAccumulatorBodies.clear();
     this.drainRapierCollisionEvents(workerEvents);
     this.derivedPublicationPending = true;
   }
@@ -1335,7 +1396,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     const delta = { x: target.x - before.x, y: target.y - before.y, z: target.z - before.z };
     const ctx = this.moveContext;
     const local = ctx
-      ? localPositionForWorld3D(ctx.world, entity as EntityHandle, target)
+      ? localPositionForWorld3D(ctx.world, entity as EntityHandle, target.x, target.y, target.z)
       : undefined;
 
     this.contactDeltaTime = 0;
@@ -1475,16 +1536,18 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
         deferFixedStep(this.syncState.world, completion);
         return;
       }
-      this.solverParticipants.preSimulate({
-        solveStep: this.nextFixedStep(),
-        deltaSeconds: deltaTime,
-        timestampSeconds: this.solverTimeSeconds,
-        getBodyDynamics: this.getCommittedBodyDynamics.bind(this),
-        applyForceAtPoint: this.applyBodyForceAtPoint.bind(this),
-        applyTorque: this.applyBodyTorque.bind(this),
-        raycast: this.raycast.bind(this),
-        traceTerrainDown: () => undefined,
-      });
+      if (this.solverParticipants.hasInline) {
+        this.solverParticipants.preSimulate({
+          solveStep: this.nextFixedStep(),
+          deltaSeconds: deltaTime,
+          timestampSeconds: this.solverTimeSeconds,
+          getBodyDynamics: this.getCommittedBodyDynamics.bind(this),
+          applyForceAtPoint: this.applyBodyForceAtPoint.bind(this),
+          applyTorque: this.applyBodyTorque.bind(this),
+          raycast: this.raycast.bind(this),
+          traceTerrainDown: () => undefined,
+        });
+      }
       this.nativeExecuting = true;
       // biome-ignore lint/suspicious/noExplicitAny: Rapier World.step
       (this.raw as any).step(this.eventQueue);
@@ -1638,13 +1701,17 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     });
     // Only identities already observed by a consumer need refreshing. A new
     // identity is captured when its actual overlap or primitive is requested.
-    for (const handle of this.sensorColliderIdentities.keys()) {
-      const collider = raw.getCollider(handle);
-      if (collider == null || this.sensorIdentity(collider) === undefined)
-        this.sensorColliderIdentities.delete(handle);
+    if (this.sensorColliderIdentities.size > 0) {
+      for (const handle of this.sensorColliderIdentities.keys()) {
+        const collider = raw.getCollider(handle);
+        if (collider == null || this.sensorIdentity(collider) === undefined)
+          this.sensorColliderIdentities.delete(handle);
+      }
     }
     if (!hasSensors) {
-      publishSensorExits(this.entityMap, this.completedSensorRosters, step);
+      if (this.completedSensorRosters.size > 0) {
+        publishSensorExits(this.entityMap, this.completedSensorRosters, step);
+      }
       return;
     }
     for (const [entity, record] of this.entityMap) {
@@ -1685,8 +1752,10 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
         }),
       );
     }
-    for (const entity of this.completedSensorRosters.keys())
-      if (!this.entityMap.has(entity)) this.completedSensorRosters.delete(entity);
+    if (this.completedSensorRosters.size > 0) {
+      for (const entity of this.completedSensorRosters.keys())
+        if (!this.entityMap.has(entity)) this.completedSensorRosters.delete(entity);
+    }
   }
 
   /**
@@ -1700,68 +1769,77 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     workerEvents?: readonly (readonly [number, number, boolean])[],
   ): void {
     this.collectNativeCollisionEvents(workerEvents);
-    restoreStaticContactObservations(
-      this.staticContactTransitions,
-      this.raw,
-      this.fixedStep,
-      (a, b) => this.collisions.addPair(a, b),
-      (handle) => this.derivedColliderToShape.get(handle)?.id,
-      (observation, first, second) => this.recordContactObservation(observation, first, second),
-      (event) => this.pushCollisionEvent(event),
-    );
-    this.retiredColliderOwners.clear();
+    if (this.staticContactTransitions.size > 0) {
+      restoreStaticContactObservations(
+        this.staticContactTransitions,
+        this.raw,
+        this.fixedStep,
+        (a, b) => this.collisions.addPair(a, b),
+        (handle) =>
+          this.derivedColliderToShape.size > 0
+            ? this.derivedColliderToShape.get(handle)?.id
+            : undefined,
+        (observation, first, second) => this.recordContactObservation(observation, first, second),
+        (event) => this.pushCollisionEvent(event),
+      );
+    }
+    if (this.retiredColliderOwners.size > 0) this.retiredColliderOwners.clear();
   }
+
+  private readonly consumeNativeCollisionEvent = (
+    handle1: number,
+    handle2: number,
+    started: boolean,
+  ): void => {
+    const a = this.colliderHandleToEntity(handle1);
+    const b = this.colliderHandleToEntity(handle2);
+    const hasDerived = this.derivedColliderToShape.size > 0;
+    const shapeA = hasDerived ? this.derivedColliderToShape.get(handle1) : undefined;
+    const shapeB = hasDerived ? this.derivedColliderToShape.get(handle2) : undefined;
+    const grouped =
+      this.groupedContactEvents.active || shapeA?.grouped || shapeB?.grouped
+        ? this.groupedContactEvents.consume(
+            handle1,
+            handle2,
+            started,
+            contactParticipant(a, shapeA),
+            contactParticipant(b, shapeB),
+          )
+        : false;
+    if (a === undefined || b === undefined) return;
+    const phase = started ? 'started' : 'stopped';
+    if (!grouped) {
+      this.recordContactObservation(
+        buildContactObservation(phase, this.fixedStep, a, b, shapeA?.id, shapeB?.id),
+        handle1,
+        handle2,
+      );
+    }
+    const changed = started
+      ? this.collisions.addPair(a, b)
+      : this.collisions.hasPair(a, b) &&
+        !this.bodiesShareCollision(a, b, [handle1, handle2]) &&
+        this.collisions.removePair(a, b);
+    if (!changed) return;
+    this.pushCollisionEvent(
+      buildCollisionEvent(phase, this.fixedStep, a, b, shapeA?.id, shapeB?.id),
+    );
+  };
 
   private collectNativeCollisionEvents(
     workerEvents?: readonly (readonly [number, number, boolean])[],
   ): void {
-    const consume = (handle1: number, handle2: number, started: boolean) => {
-      const a = this.colliderHandleToEntity(handle1);
-      const b = this.colliderHandleToEntity(handle2);
-      const shapeA = this.derivedColliderToShape.get(handle1);
-      const shapeB = this.derivedColliderToShape.get(handle2);
-      const grouped =
-        this.groupedContactEvents.active || shapeA?.grouped || shapeB?.grouped
-          ? this.groupedContactEvents.consume(
-              handle1,
-              handle2,
-              started,
-              a === undefined ? undefined : { entity: a, ...shapeA },
-              b === undefined ? undefined : { entity: b, ...shapeB },
-            )
-          : false;
-      if (a === undefined || b === undefined) return;
-      const shapes = {
-        ...(shapeA === undefined ? {} : { shapeA: shapeA.id }),
-        ...(shapeB === undefined ? {} : { shapeB: shapeB.id }),
-      };
-      const phase = started ? ('started' as const) : ('stopped' as const);
-      if (!grouped)
-        this.recordContactObservation(
-          { phase, fixedStep: this.fixedStep, entityA: a, entityB: b, ...shapes },
-          handle1,
-          handle2,
-        );
-      const changed = started
-        ? this.collisions.addPair(a, b)
-        : this.collisions.hasPair(a, b) &&
-          !this.bodiesShareCollision(a, b, [handle1, handle2]) &&
-          this.collisions.removePair(a, b);
-      if (!changed) return;
-      this.pushCollisionEvent({
-        type: phase,
-        entityA: a,
-        entityB: b,
-        fixedStep: this.fixedStep,
-        ...shapes,
-      });
-    };
-    if (workerEvents === undefined) this.eventQueue.drainCollisionEvents(consume);
-    else for (const [a, b, started] of workerEvents) consume(a, b, started);
+    if (workerEvents === undefined)
+      this.eventQueue.drainCollisionEvents(this.consumeNativeCollisionEvent);
+    else {
+      for (let i = 0; i < workerEvents.length; i++) {
+        const pair = workerEvents[i] as readonly [number, number, boolean];
+        this.consumeNativeCollisionEvent(pair[0], pair[1], pair[2]);
+      }
+    }
     this.groupedContactEvents.drain(this.fixedStep, (observation, a, b) =>
       this.recordContactObservation(observation, a, b),
     );
-    this.retiredColliderOwners.clear();
   }
 
   private recordContactObservation(
@@ -2224,9 +2302,12 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     this.contactDeltaTime = 0;
     if (this.recoveryBlocked())
       throw DerivedPhysicsError.from('derived-recovery-invalid', { entity });
-    return this.withNativeExecution(() =>
-      this.computeMove(entity, desiredDelta, options, deltaTime, up),
-    );
+    this.nativeExecuting = true;
+    try {
+      return this.computeMove(entity, desiredDelta, options, deltaTime, up);
+    } finally {
+      this.nativeExecuting = false;
+    }
   }
 
   private pendingManagedMutation(
@@ -2257,66 +2338,167 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     const collider = body.collider(0); // D-4: zero-schema reverse lookup
 
     // ── Read CharacterController tuning + lazily build/configure the KCC ──
-    const cc = readCharacterController(this.moveContext?.world, entity);
-    const ctrl = this.kccCache.configure(
+    const moveWorld = this.moveContext?.world;
+    const reader = moveWorld?.[worldRead];
+    let ccOffset = 0.01;
+    let ccMaxSlopeClimbDeg = 45;
+    let ccMinSlopeSlideDeg = 30;
+    let ccAutoStepMaxHeight = 0.3;
+    let ccAutoStepMinWidth = 0.2;
+    let ccSnapToGroundDist = 0.2;
+    let ccGrounded = false;
+    if (reader !== undefined) {
+      const handle = entity as EntityHandle;
+      const offset = reader.getFieldValue(handle, CharacterController, 'offset');
+      if (offset !== undefined) {
+        ccOffset = offset;
+        ccMaxSlopeClimbDeg = reader.getFieldValue(
+          handle,
+          CharacterController,
+          'maxSlopeClimbDeg',
+        ) as number;
+        ccMinSlopeSlideDeg = reader.getFieldValue(
+          handle,
+          CharacterController,
+          'minSlopeSlideDeg',
+        ) as number;
+        ccAutoStepMaxHeight = reader.getFieldValue(
+          handle,
+          CharacterController,
+          'autoStepMaxHeight',
+        ) as number;
+        ccAutoStepMinWidth = reader.getFieldValue(
+          handle,
+          CharacterController,
+          'autoStepMinWidth',
+        ) as number;
+        ccSnapToGroundDist = reader.getFieldValue(
+          handle,
+          CharacterController,
+          'snapToGroundDist',
+        ) as number;
+        ccGrounded = reader.getFieldValue(handle, CharacterController, 'grounded') === 1;
+      }
+    } else if (moveWorld !== undefined) {
+      const cc = readCharacterController(moveWorld, entity);
+      ccOffset = cc.offset;
+      ccMaxSlopeClimbDeg = cc.maxSlopeClimbDeg;
+      ccMinSlopeSlideDeg = cc.minSlopeSlideDeg;
+      ccAutoStepMaxHeight = cc.autoStepMaxHeight;
+      ccAutoStepMinWidth = cc.autoStepMinWidth;
+      ccSnapToGroundDist = cc.snapToGroundDist;
+      ccGrounded = cc.grounded;
+    }
+    const applyImpulses = deltaTime !== 0 && options?.applyImpulsesToDynamicBodies !== false;
+    const ctrl = this.kccCache.configureScalars(
       this.raw,
       entity,
-      cc,
-      deltaTime !== 0 && options?.applyImpulsesToDynamicBodies !== false,
+      ccOffset,
+      ccMaxSlopeClimbDeg,
+      ccMinSlopeSlideDeg,
+      ccAutoStepMaxHeight,
+      ccAutoStepMinWidth,
+      ccSnapToGroundDist,
+      applyImpulses,
       up,
     );
 
-    const delta = toRapierVec3(desiredDelta);
     // The KCC consumes producer time synchronously under the native-execution
     // guard. Default live calls leave its World timestep untouched.
     const timestep = deltaTime === undefined ? 0 : this.raw.timestep;
+    let mx: number;
+    let my: number;
+    let mz: number;
+    let grounded: boolean;
     try {
       if (deltaTime !== undefined) this.raw.timestep = deltaTime;
-      ctrl.computeColliderMovement(
-        collider,
-        delta,
-        RAPIER.QueryFilterFlags.EXCLUDE_SENSORS,
-        collider.collisionGroups(),
-        // biome-ignore lint/suspicious/noExplicitAny: Rapier Collider in filter predicate
-        (other: any) => other.parent()?.userData !== entity,
-      );
+      if (isFxp1World(this.raw)) {
+        const fxp1 = getFxp1Rapier3DModule();
+        const rawCtrl: unknown = ctrl;
+        if (
+          !(rawCtrl instanceof fxp1.KinematicCharacterController) ||
+          !(collider instanceof fxp1.Collider)
+        ) {
+          throw new TypeError('FXP1 world requires Fxp1CharacterController and Fxp1Collider');
+        }
+        this.raw._execKccMoveScalarsExcludingUserData(
+          rawCtrl,
+          collider,
+          desiredDelta[0] ?? 0,
+          desiredDelta[1] ?? 0,
+          desiredDelta[2] ?? 0,
+          entity,
+          RAPIER.QueryFilterFlags.EXCLUDE_SENSORS,
+          collider.collisionGroups(),
+        );
+        const mv = rawCtrl._getLastComputedMovement();
+        mx = mv.x;
+        my = mv.y;
+        mz = mv.z;
+        grounded = rawCtrl.computedGrounded();
+      } else {
+        const delta = toRapierVec3(desiredDelta);
+        ctrl.computeColliderMovement(
+          collider,
+          delta,
+          RAPIER.QueryFilterFlags.EXCLUDE_SENSORS,
+          collider.collisionGroups(),
+          // biome-ignore lint/suspicious/noExplicitAny: Rapier Collider in filter predicate
+          (other: any) => other.parent()?.userData !== entity,
+        );
+        // ── Step 2/3: read corrected movement + grounded ──
+        const movement = ctrl.computedMovement() as { x: number; y: number; z: number };
+        mx = movement.x;
+        my = movement.y;
+        mz = movement.z;
+        grounded = ctrl.computedGrounded() as boolean;
+      }
     } finally {
       if (deltaTime !== undefined) this.raw.timestep = timestep;
     }
 
-    // ── Step 2/3: read corrected movement + grounded ──
-    const movement = ctrl.computedMovement() as { x: number; y: number; z: number };
-    const grounded = ctrl.computedGrounded() as boolean;
-
     // ── Write back: push the kinematic body + ECS Transform + grounded ──
-    const t = body.translation();
-    const next = { x: t.x + movement.x, y: t.y + movement.y, z: t.z + movement.z };
+    let nx: number;
+    let ny: number;
+    let nz: number;
     // setNextKinematicTranslation feeds the physics step pipeline; setTranslation
     // advances the body + its collider immediately so consecutive moveAndSlide
     // calls (without an intervening world.step) see the updated pose for the next
     // collision solve + grounded check. The query structures are refreshed so the
     // next computeColliderMovement reads the new position.
-    body.setNextKinematicTranslation(next);
-    body.setTranslation(next, true);
+    if (isFxp1World(this.raw)) {
+      nx = this.raw.getBodyTranslationX(body.slot) + mx;
+      ny = this.raw.getBodyTranslationY(body.slot) + my;
+      nz = this.raw.getBodyTranslationZ(body.slot) + mz;
+      this.raw._setBodyTranslationImmediateAndNext(body.slot, body.handle, nx, ny, nz, true);
+    } else {
+      const t = body.translation();
+      nx = t.x + mx;
+      ny = t.y + my;
+      nz = t.z + mz;
+      const next = { x: nx, y: ny, z: nz };
+      body.setNextKinematicTranslation(next);
+      body.setTranslation(next, true);
+    }
     // Translation-only KCC motion preserves each collider's parent-local pose.
     // Update this body's colliders directly instead of repeatedly propagating
     // the accumulating modified-body roster for every character in the frame.
-    translateAttachedColliders3D(body, movement);
+    translateAttachedColliders3DScalars(body, mx, my, mz);
 
     const ctx = this.moveContext;
     if (ctx) {
       // D-6: writeback Result ignored — entry checks already guard liveness.
       ctx.world
         .set(entity as EntityHandle, ctx.transform, {
-          pos: localPositionForWorld3D(ctx.world, entity as EntityHandle, next),
+          pos: localPositionForWorld3D(ctx.world, entity as EntityHandle, nx, ny, nz),
         })
         .unwrap();
       // An unchanged flag skips the checked write; the row already holds `grounded`.
-      if (cc.grounded !== grounded)
+      if (ccGrounded !== grounded)
         ctx.world.set(entity as EntityHandle, CharacterController, { grounded });
     }
 
-    return vec3.create(movement.x, movement.y, movement.z);
+    return vec3.create(mx, my, mz);
   }
 
   /** Remove backend rows whose Collider disappeared from the World query. */
@@ -2363,11 +2545,23 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     );
   }
 
+  private canReuseCharacterPosition(
+    entity: EntityHandle,
+    previous: PhysicsSyncDescriptor | undefined,
+  ): boolean {
+    return (
+      previous !== undefined &&
+      this.hasBody(entity) &&
+      !isMeshColliderShape(previous.collider?.shape) &&
+      !(this.derivedBodies.size > 0 && this.derivedBodies.has(entity))
+    );
+  }
+
   private reconcilePhysicsEntity(
     state: PhysicsSyncState,
     entity: EntityHandle,
     previous: PhysicsSyncDescriptor | undefined,
-    sourceOwnedTypeRejections: SourceOwnedTypeRejection[],
+    sourceOwnedTypeRejections?: SourceOwnedTypeRejection[],
   ): PhysicsSyncDescriptor | undefined {
     const fixedBodyType = this.rapierModule.RigidBodyType.Fixed;
     const row = findSyncQueryRow(state, entity);
@@ -2395,7 +2589,8 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       return this.hasBody(entity) ? previous : undefined;
     }
 
-    let descriptor = readPhysicsSyncDescriptor(row, state, previous);
+    const reuseCharPos = this.canReuseCharacterPosition(entity, previous);
+    let descriptor = readPhysicsSyncDescriptor(row, state, previous, reuseCharPos);
     if (descriptor === undefined) {
       this.removeEntity(entity);
       return;
@@ -2417,8 +2612,16 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     if (
       this.hasBody(entity) &&
       (authoredColliderChanged(previous, descriptor, this.derivedBodies) ||
-        !samePhysicsValue(previous?.rigidBody, descriptor.rigidBody))
+        !sameRigidBodyConfig(previous?.rigidBody, descriptor.rigidBody))
     ) {
+      if (reuseCharPos) {
+        // Never feed a reused character position into syncAuthoredEcsMutation/syncAuthoredPose.
+        descriptor = readPhysicsSyncDescriptor(row, state, previous, false);
+        if (descriptor === undefined) {
+          this.removeEntity(entity);
+          return;
+        }
+      }
       // Authored properties share one native-body mutation path with derived
       // shapes, preserving motion and joint identity through ordinary edits.
       descriptor = this.syncAuthoredEcsMutation(entity, descriptor, sourceOwnedTypeRejections);
@@ -2443,7 +2646,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       this.kccCache.reconcile(this.raw, entity, descriptor.characterControllerOffset);
     }
     if (
-      samePhysicsValue(previous?.transform, descriptor.transform) &&
+      samePhysicsTransform(previous?.transform, descriptor.transform) &&
       !(previous?.hasCharacterController && !descriptor.hasCharacterController)
     ) {
       return descriptor;
@@ -2451,7 +2654,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
 
     // Translation and rotation do not change primitive geometry. Rewriting the
     // dimensions marks Rapier's shape dirty and discards retained contact work.
-    const scaledCollider = samePhysicsValue(previous?.transform.scale, descriptor.transform.scale)
+    const scaledCollider = samePhysicsVec3(previous?.transform.scale, descriptor.transform.scale)
       ? undefined
       : descriptor.collider;
     const bodyType =
@@ -2466,7 +2669,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       // rotation and collider scale immediately without overwriting body position.
       this.syncCharacterOrientationAndScale(
         entity,
-        !samePhysicsValue(previous?.transform.rotation, descriptor.transform.rotation)
+        !samePhysicsQuat(previous?.transform.rotation, descriptor.transform.rotation)
           ? descriptor.transform.rotation
           : undefined,
         descriptor.transform.scale,
@@ -2518,7 +2721,12 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     record: PhysicsEntityRecord,
     scale: { readonly x: number; readonly y: number; readonly z: number },
   ): void {
-    record.scale = Object.freeze([Math.abs(scale.x), Math.abs(scale.y), Math.abs(scale.z)]);
+    const ax = Math.abs(scale.x);
+    const ay = Math.abs(scale.y);
+    const az = Math.abs(scale.z);
+    const prev = record.scale;
+    if (prev[0] === ax && prev[1] === ay && prev[2] === az) return;
+    record.scale = Object.freeze([ax, ay, az]);
   }
 
   private isAuthoredCollider(entity: number, handle: number): boolean {
@@ -2596,7 +2804,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
   private syncAuthoredEcsMutation(
     entity: number,
     descriptor: PhysicsSyncDescriptor,
-    sourceOwnedTypeRejections: SourceOwnedTypeRejection[],
+    sourceOwnedTypeRejections?: SourceOwnedTypeRejection[],
   ): PhysicsSyncDescriptor {
     const body = this.bodyForEntity(entity);
     if (body === undefined) return descriptor;
@@ -2606,7 +2814,14 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     const bodyType = committed?.bodyType ?? requestedBodyType;
     if (committed?.sourceTransform !== undefined && requestedBodyType !== 'static') {
       body.setBodyType(RAPIER.RigidBodyType.Fixed, true);
-      sourceOwnedTypeRejections.push({
+      let targetRejections = sourceOwnedTypeRejections;
+      if (targetRejections === undefined) {
+        if (this.pendingSourceOwnedTypeRejections === undefined) {
+          this.pendingSourceOwnedTypeRejections = [];
+        }
+        targetRejections = this.pendingSourceOwnedTypeRejections;
+      }
+      targetRejections.push({
         entity: entity as EntityHandle,
         candidateId: committed.candidateId,
         revision: committed.revision,
@@ -2745,6 +2960,57 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     }
     this.terrainSync.sync();
   }
+  private ensureSyncState(
+    world: World,
+    transformComponent: Component,
+    globalTransformComponent: Component,
+  ): PhysicsSyncState | undefined {
+    const existing = this.syncState;
+    if (
+      existing !== undefined &&
+      existing.world === world &&
+      existing.transformComponent === transformComponent &&
+      existing.globalTransformComponent === globalTransformComponent
+    ) {
+      return existing;
+    }
+    const created = createPhysicsSyncState(world, transformComponent, globalTransformComponent);
+    if (created !== undefined) this.syncState = created;
+    return created;
+  }
+
+  private applySyncUpdates(
+    state: PhysicsSyncState,
+    indices: number[],
+    descriptors: (PhysicsSyncDescriptor | undefined)[],
+  ): void {
+    for (let i = 0; i < indices.length; i++) {
+      const idx = indices[i] as number;
+      const desc = descriptors[i];
+      if (desc === undefined) state.accepted.delete(idx);
+      else state.accepted.set(idx, desc);
+    }
+  }
+
+  private commitSyncUpdates(
+    state: PhysicsSyncState,
+    firstUpdateIndex: number,
+    firstUpdateDescriptor: PhysicsSyncDescriptor | undefined,
+    updateIndices: number[] | undefined,
+    updateDescriptors: (PhysicsSyncDescriptor | undefined)[] | undefined,
+  ): void {
+    if (updateIndices !== undefined) {
+      this.applySyncUpdates(
+        state,
+        updateIndices,
+        updateDescriptors as (PhysicsSyncDescriptor | undefined)[],
+      );
+    } else if (firstUpdateIndex >= 0) {
+      if (firstUpdateDescriptor === undefined) state.accepted.delete(firstUpdateIndex);
+      else state.accepted.set(firstUpdateIndex, firstUpdateDescriptor);
+    }
+  }
+
   /** @internal ECS system bridge; consumers should register PhysicsSyncBackend. */
   _syncFromEcs(
     world: World,
@@ -2760,17 +3026,8 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       this.syncTerrain(world);
       return;
     }
-    let state = this.syncState;
-    if (
-      state === undefined ||
-      state.world !== world ||
-      state.transformComponent !== transformComponent ||
-      state.globalTransformComponent !== globalTransformComponent
-    ) {
-      state = createPhysicsSyncState(world, transformComponent, globalTransformComponent);
-      if (state === undefined) return;
-      this.syncState = state;
-    }
+    const state = this.ensureSyncState(world, transformComponent, globalTransformComponent);
+    if (state === undefined) return;
 
     const batch = state.projection.read();
     const configChanged = hasNonTransformProjectionChange(
@@ -2778,38 +3035,70 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       transformComponent,
       globalTransformComponent,
     );
-    const updates: { index: number; descriptor: PhysicsSyncDescriptor | undefined }[] = [];
-    const sourceOwnedTypeRejections: SourceOwnedTypeRejection[] = [];
-    for (const index of batch.indices) {
-      const entity = state.projection.entity(index);
-      const previous = state.accepted.get(index);
-      if (previous !== undefined && previous.entity !== entity) this.removeEntity(previous.entity);
-      if (entity === undefined) {
-        updates.push({ index, descriptor: undefined });
-        continue;
+    let firstUpdateIndex = -1;
+    let firstUpdateDescriptor: PhysicsSyncDescriptor | undefined;
+    let updateIndices: number[] | undefined;
+    let updateDescriptors: (PhysicsSyncDescriptor | undefined)[] | undefined;
+    this.pendingSourceOwnedTypeRejections = undefined;
+    let sourceOwnedTypeRejections: SourceOwnedTypeRejection[] | undefined;
+    const indices = batch.indices;
+    try {
+      for (let i = 0; i < indices.length; i++) {
+        const index = indices[i] as number;
+        const entity = state.projection.entity(index);
+        const previous = state.accepted.get(index);
+        if (previous !== undefined && previous.entity !== entity)
+          this.removeEntity(previous.entity);
+        let nextDescriptor: PhysicsSyncDescriptor | undefined;
+        if (entity === undefined) {
+          if (previous === undefined) continue;
+        } else {
+          if (
+            previous !== undefined &&
+            this.tryFastSyncDynamicBody(state, entity, previous, configChanged)
+          ) {
+            continue;
+          }
+          const resident = this.staticResidency.reconcile(state.world, entity);
+          const descriptor =
+            resident !== undefined
+              ? resident
+              : this.reconcilePhysicsEntity(
+                  state,
+                  entity,
+                  previous?.entity === entity ? previous : undefined,
+                );
+          if (descriptor === previous) continue;
+          nextDescriptor = descriptor;
+        }
+        if (firstUpdateIndex < 0) {
+          firstUpdateIndex = index;
+          firstUpdateDescriptor = nextDescriptor;
+        } else {
+          if (updateIndices === undefined) {
+            updateIndices = [firstUpdateIndex];
+            updateDescriptors = [firstUpdateDescriptor];
+          }
+          pushSyncUpdate(updateIndices, updateDescriptors, index, nextDescriptor);
+        }
       }
-      if (
-        previous !== undefined &&
-        this.tryFastSyncDynamicBody(state, entity, previous, configChanged)
-      ) {
-        continue;
-      }
-      const descriptor =
-        this.staticResidency.reconcile(state.world, entity) ??
-        this.reconcilePhysicsEntity(
-          state,
-          entity,
-          previous?.entity === entity ? previous : undefined,
-          sourceOwnedTypeRejections,
-        );
-      updates.push({ index, descriptor });
+      batch.accept();
+      this.commitSyncUpdates(
+        state,
+        firstUpdateIndex,
+        firstUpdateDescriptor,
+        updateIndices,
+        updateDescriptors,
+      );
+      sourceOwnedTypeRejections = this.pendingSourceOwnedTypeRejections as
+        | SourceOwnedTypeRejection[]
+        | undefined;
+    } finally {
+      this.pendingSourceOwnedTypeRejections = undefined;
     }
-    batch.accept();
-    for (const { index, descriptor } of updates) {
-      if (descriptor === undefined) state.accepted.delete(index);
-      else state.accepted.set(index, descriptor);
+    if (sourceOwnedTypeRejections !== undefined && sourceOwnedTypeRejections.length > 0) {
+      this.normalizeSourceOwnedTypeRejections(world, sourceOwnedTypeRejections);
     }
-    this.normalizeSourceOwnedTypeRejections(world, sourceOwnedTypeRejections);
     this.syncTerrain(world);
     this.deformables.sync(world, globalTransformComponent);
     this.joints.sync(world);
@@ -2937,9 +3226,25 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     const body = this.bodyForEntity(entity);
     if (!record || !body) return;
     if (rotation !== undefined) {
-      body.setNextKinematicRotation(rotation);
-      body.setRotation(rotation, true);
-      rotateAttachedColliders3D(body, rotation);
+      if (isFxp1World(this.raw)) {
+        const n2 =
+          rotation.x * rotation.x +
+          rotation.y * rotation.y +
+          rotation.z * rotation.z +
+          rotation.w * rotation.w;
+        const valid = n2 > 1e-12 && Number.isFinite(n2);
+        const inv = valid ? 1 / Math.sqrt(n2) : 0;
+        const qx = valid ? rotation.x * inv : 0;
+        const qy = valid ? rotation.y * inv : 0;
+        const qz = valid ? rotation.z * inv : 0;
+        const qw = valid ? rotation.w * inv : 1;
+        this.raw._setBodyRotationImmediateAndNext(body.slot, body.handle, qx, qy, qz, qw, true);
+        rotateAttachedColliders3DScalars(body, qx, qy, qz, qw);
+      } else {
+        body.setNextKinematicRotation(rotation);
+        body.setRotation(rotation, true);
+        rotateAttachedColliders3D(body, rotation);
+      }
       this.notifyMotion(entity, true);
     }
     if (scaledCollider !== undefined) {
@@ -2955,11 +3260,18 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     collider: ColliderSnapshot | undefined,
   ): void {
     this.setEntityScale(record, scale);
-    const [scaleX, scaleY, scaleZ] = record.scale;
     if (collider === undefined) return;
-    const rapierCollider = this.bodyColliders(body).find((shape) =>
-      this.isAuthoredCollider(entity, shape.handle),
-    );
+    const scaleX = record.scale[0];
+    const scaleY = record.scale[1];
+    const scaleZ = record.scale[2];
+    let rapierCollider: RapierCollider | undefined;
+    for (let i = 0, n = body.numColliders(); i < n; i++) {
+      const shape = body.collider(i);
+      if (shape !== null && shape !== undefined && this.isAuthoredCollider(entity, shape.handle)) {
+        rapierCollider = shape;
+        break;
+      }
+    }
     if (!rapierCollider) return;
     switch (colliderShapeFromF32(collider.shape)) {
       case 'cuboid': {

@@ -13,6 +13,8 @@ import { taskCompileMaterialSourcePrograms } from './tasks';
 export function createMaterialSourceCompiler(
   shaders: ShaderRegistry,
   tasks: TaskExecutor | undefined,
+  loadCompiler: () => Promise<typeof import('@forgeax/engine-shader-compiler/program')> = () =>
+    import('@forgeax/engine-shader-compiler/program'),
 ): PrepareMaterialSourceProgram {
   const encoder = new TextEncoder();
   const batches = new WeakMap<MaterialRasterSourceInputs, ReturnType<typeof createBatch>>();
@@ -45,7 +47,7 @@ export function createMaterialSourceCompiler(
       return rebuilt.ok ? ok(rebuilt.value.map(({ bytes }) => bytes)) : rebuilt;
     }
 
-    const compiler = await import('@forgeax/engine-shader-compiler/program');
+    const compiler = await loadCompiler();
     inlineCompiler ??= compiler.prepareShaderCompiler();
     const prepared = await inlineCompiler;
     if (!prepared.ok) return prepared;

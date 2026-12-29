@@ -1,4 +1,4 @@
-import { type ArapOptions, type BendOptions, type Model, model, sel } from '@forgeax/engine-modeling';
+import { type ArapOptions, type BendOptions, type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { MECH } from '../mech-gt/proportions.ts';

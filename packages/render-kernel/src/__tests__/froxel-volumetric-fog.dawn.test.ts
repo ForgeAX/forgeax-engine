@@ -8,12 +8,8 @@
 
 import { describe, expect, it } from 'vitest';
 import { createWaterAdvancedKernelFeature } from '../../../water/src/render/water-advanced-feature.js';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
-  createDepthOfFieldKernelFeature,
-  createFroxelVolumetricFogFeature,
-  createOitCompositeKernelFeature,
-  createTaaKernelFeature,
-  createVfxKernelFeature,
   type FroxelVolumetricMediumInput,
   type KernelStandardLightInput,
   KernelStandardSceneRenderer,
@@ -23,6 +19,12 @@ import {
   packKernelMeshVertices,
   TEXTURE_FORMAT_RGBA8_UNORM,
 } from '../index.js';
+import { createDepthOfFieldKernelFeature } from '../pipeline/features/depth-of-field-feature.js';
+import { createFroxelVolumetricFogFeature } from '../pipeline/features/froxel-volumetric-fog-feature.js';
+import { createOitCompositeKernelFeature } from '../pipeline/features/oit-composite-feature.js';
+import { createTaaKernelFeature } from '../pipeline/features/taa-feature.js';
+import { createVfxKernelFeature } from '../pipeline/features/vfx-feature.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 async function createDawnKernel() {
@@ -79,6 +81,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     // Register in deliberately scrambled order to verify soft `before`/`after` topological ordering.
     const dof = createDepthOfFieldKernelFeature(kernel.assets, {
@@ -141,14 +144,18 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       const idxOit = passNames.findIndex((n) => n.includes('oit'));
       const idxVfx = passNames.findIndex((n) => n.includes('vfx'));
       const idxWater = passNames.findIndex((n) => n.includes('water'));
+      const idxGrade = passNames.indexOf('standard-grade');
       const idxDof = passNames.findIndex((n) => n.includes('dof'));
       const idxTaa = passNames.findIndex((n) => n.includes('taa'));
 
       if (idxOit >= 0) expect(idxInject).toBeGreaterThan(idxOit);
       if (idxVfx >= 0) expect(idxInject).toBeGreaterThan(idxVfx);
-      if (idxWater >= 0) expect(idxInject).toBeGreaterThan(idxWater);
       if (idxDof >= 0) expect(idxComposite).toBeLessThan(idxDof);
       if (idxTaa >= 0) expect(idxComposite).toBeLessThan(idxTaa);
+      if (idxGrade >= 0 && idxWater >= 0) {
+        expect(idxComposite).toBeLessThan(idxGrade);
+        expect(idxWater).toBeGreaterThan(idxGrade);
+      }
     } finally {
       vol.dispose();
       dof.dispose();
@@ -167,6 +174,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     // Create two 4x4 Light Function Atlas textures: white (all 255) vs black/masked (all 0).
     const texUsage = 0x04 | 0x02; // TEXTURE_BINDING | COPY_DST
@@ -287,6 +295,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     const smallLocalVolume: FroxelVolumetricMediumInput = {
       boundsMin: [-0.8, -0.8, -0.8],
@@ -437,6 +446,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       outputFormat: 'rgba8unorm',
       shadowMapSize: 128,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const spot = {
       position: [2, 0, 2],
       direction: [-1, 0, -1],
@@ -587,6 +597,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const vol = createFroxelVolumetricFogFeature(kernel.assets, {
       hdrFormat: 'rgba16float',
       historyPool: renderer.historyPool,
@@ -669,6 +680,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const vol = createFroxelVolumetricFogFeature(kernel.assets, {
       hdrFormat: 'rgba16float',
       historyPool: renderer.historyPool,
@@ -758,6 +770,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const texture = kernel.assets
       .createTexture(
         {
@@ -873,6 +886,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const vol = createFroxelVolumetricFogFeature(kernel.assets, {
       hdrFormat: 'rgba16float',
       historyPool: renderer.historyPool,
@@ -948,6 +962,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const vol = createFroxelVolumetricFogFeature(kernel.assets, {
       hdrFormat: 'rgba16float',
       historyPool: renderer.historyPool,
@@ -1081,6 +1096,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     const texUsage = 0x04 | 0x02; // TEXTURE_BINDING | COPY_DST
     const whitePixels = new Uint8Array(4 * 4 * 4).fill(255);

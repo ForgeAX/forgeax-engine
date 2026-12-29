@@ -148,13 +148,27 @@ describe('animation target isolation and lifecycle', () => {
     const clipHandle = runtimeAssetRegistry(world.assets).create(clip()).unwrap();
     const { target } = await spawnPair(world, clipHandle);
     const set = vi.spyOn(world, 'set');
+    const setArrayRange = vi.spyOn(world, 'setArrayRange');
 
     world.update(0.1);
 
     const targetSets = set.mock.calls.filter(
       ([entity, component]) => entity === target && component === Transform,
     );
-    expect(targetSets).toHaveLength(1);
+    const targetRanges = setArrayRange.mock.calls.filter(
+      ([entity, component]) => entity === target && component === Transform,
+    );
+    expect(targetSets.length + targetRanges.length).toBe(1);
+    const writtenFields = [
+      ...targetSets.flatMap(([, , value]) => Object.keys(value as Record<string, unknown>)),
+      ...targetRanges.map(([, , field]) => field),
+    ];
+    expect(writtenFields).toEqual(['pos']);
+    if (targetRanges.length === 1) {
+      expect(targetRanges[0]?.[3]).toBe(0);
+      expect(targetRanges[0]?.[4].length).toBe(3);
+    }
+    expect(world.get(target, Transform).unwrap().pos[0]).toBeCloseTo(1);
   });
 
   it('keeps targets alive after player despawn and permits stale-owner recovery', async () => {

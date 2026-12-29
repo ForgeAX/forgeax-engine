@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import Ajv2020 from 'ajv/dist/2020.js';
@@ -408,7 +409,7 @@ async function capturePipelineEvidence(
 ): Promise<CapturedProducerEvidence> {
   const surface = createDawnSurface(sceneCase.scene.width, sceneCase.scene.height);
   const expectedRenderPath = sceneCase.pipeline?.renderPath ?? 'forward';
-  const constructed = await createKernelCompatRenderer(surface.canvas, {
+  const constructed = await createKernelCompatRenderer(surface.canvas, { renderPlugins: [standard3dBrowserPlugin()],
     surfaceAlphaMode: 'premultiplied',
     standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: expectedRenderPath },
     bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL },

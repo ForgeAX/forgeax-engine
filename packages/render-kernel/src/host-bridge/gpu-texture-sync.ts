@@ -1,11 +1,13 @@
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
-// One-shot GPU baking of `GpuTextureAsset` / `TextureGeneratorAsset` raster outputs onto
-// persistent `TextureId`s registered on `KernelStandardSceneRenderer` via `registerExternalTexture`.
-
 import {
+  PROCEDURAL_V1_WGSL,
   TEXTURE_GENERATOR_VERTEX_ENTRY,
   TEXTURE_GENERATOR_VOLUME_GROUP,
 } from '@forgeax/engine-shader';
+import {
+  GPU_TEXTURE_BUILTIN_FILTERS,
+  GPU_TEXTURE_PROC_COMMON_WGSL,
+  RENDER_GPU_TEXTURE_WGSL_ASSETS as RENDER_WGSL_ASSETS,
+} from '@forgeax/engine-shader/internal/render-assets-gpu-texture';
 import type {
   KernelResourceKey,
   KernelStandardPipelineFrame,
@@ -40,6 +42,10 @@ import type {
   KernelRenderGraphBuilderLike,
 } from '../graph/types.js';
 import type { BindingSetId, BufferId, ShaderProgramId, TextureId } from '../handles.js';
+import {
+  AlphaCoverageMipGenCache,
+  addAlphaCoverageMipGenPasses,
+} from '../pipeline/alpha-coverage-mipgen.js';
 import type { ShaderSourceProviderLike } from './custom-surface-sync.js';
 
 export const FEATURE_GPU_TEXTURE_BAKE = 'kernel.gpu-texture-bake';
@@ -117,6 +123,7 @@ interface BakeTarget {
   readonly format: GPUTextureFormat;
   readonly mipLevelCount: number;
   readonly generateMips: boolean;
+  readonly alphaCoverageThreshold?: number | undefined;
   readonly storageWrite?: boolean;
 }
 
@@ -181,6 +188,7 @@ type BakePass =
 interface BakeGroup {
   readonly key: number;
   readonly revision: number;
+  readonly avoidSameTextureMipFeedback: boolean;
   readonly inputs: readonly BakeInput[];
   readonly outputs: ReadonlyMap<string, BakeOutput>;
   readonly transient: readonly BakeTarget[];
@@ -214,6 +222,7 @@ function bakeTarget(
     format,
     mipLevelCount: layout.value.levels.length,
     generateMips: mips.kind === 'generate' && layout.value.levels.length > 1,
+    alphaCoverageThreshold: mips.kind === 'generate' ? mips.alphaCoverageThreshold : undefined,
     storageWrite,
   };
 }
@@ -222,29 +231,78 @@ function alignUp(offset: number, align: number): number {
   return (offset + align - 1) & ~(align - 1);
 }
 
-function wgslFieldLayout(rawType: string):
-  | {
-      readonly size: number;
-      readonly align: number;
-      readonly components: number;
-      readonly scalarKind: 'f32' | 'i32' | 'u32';
-    }
-  | undefined {
+interface WgslFieldLayout {
+  readonly size: number;
+  readonly align: number;
+  readonly components: number;
+  readonly scalarKind: 'f32' | 'i32' | 'u32';
+  readonly count: number;
+  readonly stride: number;
+}
+
+const WGSL_SCALAR_OR_VEC_LAYOUTS: Readonly<
+  Record<string, Omit<WgslFieldLayout, 'count' | 'stride'>>
+> = {
+  f32: { size: 4, align: 4, components: 1, scalarKind: 'f32' },
+  i32: { size: 4, align: 4, components: 1, scalarKind: 'i32' },
+  u32: { size: 4, align: 4, components: 1, scalarKind: 'u32' },
+  'vec2<f32>': { size: 8, align: 8, components: 2, scalarKind: 'f32' },
+  vec2f: { size: 8, align: 8, components: 2, scalarKind: 'f32' },
+  'vec3<f32>': { size: 12, align: 16, components: 3, scalarKind: 'f32' },
+  vec3f: { size: 12, align: 16, components: 3, scalarKind: 'f32' },
+  'vec4<f32>': { size: 16, align: 16, components: 4, scalarKind: 'f32' },
+  vec4f: { size: 16, align: 16, components: 4, scalarKind: 'f32' },
+  'vec2<i32>': { size: 8, align: 8, components: 2, scalarKind: 'i32' },
+  vec2i: { size: 8, align: 8, components: 2, scalarKind: 'i32' },
+  'vec4<i32>': { size: 16, align: 16, components: 4, scalarKind: 'i32' },
+  vec4i: { size: 16, align: 16, components: 4, scalarKind: 'i32' },
+  'vec2<u32>': { size: 8, align: 8, components: 2, scalarKind: 'u32' },
+  vec2u: { size: 8, align: 8, components: 2, scalarKind: 'u32' },
+  'vec4<u32>': { size: 16, align: 16, components: 4, scalarKind: 'u32' },
+  vec4u: { size: 16, align: 16, components: 4, scalarKind: 'u32' },
+};
+
+const WGSL_VEC4_ARRAY_RE = /^array<(vec4<f32>|vec4f|vec4<i32>|vec4i|vec4<u32>|vec4u),(\d+)u?>$/;
+
+function wgslFieldLayout(rawType: string): WgslFieldLayout | undefined {
   const t = rawType.replace(/\s+/g, '');
-  if (t === 'f32') return { size: 4, align: 4, components: 1, scalarKind: 'f32' };
-  if (t === 'i32') return { size: 4, align: 4, components: 1, scalarKind: 'i32' };
-  if (t === 'u32') return { size: 4, align: 4, components: 1, scalarKind: 'u32' };
-  if (t === 'vec2<f32>' || t === 'vec2f')
-    return { size: 8, align: 8, components: 2, scalarKind: 'f32' };
-  if (t === 'vec3<f32>' || t === 'vec3f')
-    return { size: 12, align: 16, components: 3, scalarKind: 'f32' };
-  if (t === 'vec4<f32>' || t === 'vec4f')
-    return { size: 16, align: 16, components: 4, scalarKind: 'f32' };
-  if (t === 'vec2<u32>' || t === 'vec2u')
-    return { size: 8, align: 8, components: 2, scalarKind: 'u32' };
-  if (t === 'vec4<u32>' || t === 'vec4u')
-    return { size: 16, align: 16, components: 4, scalarKind: 'u32' };
-  return undefined;
+  const direct = WGSL_SCALAR_OR_VEC_LAYOUTS[t];
+  if (direct !== undefined) {
+    return { ...direct, count: 1, stride: direct.size };
+  }
+  const arrayMatch = WGSL_VEC4_ARRAY_RE.exec(t);
+  if (arrayMatch === null) return undefined;
+  const elem = WGSL_SCALAR_OR_VEC_LAYOUTS[arrayMatch[1] ?? ''];
+  const count = Number(arrayMatch[2]);
+  if (elem === undefined || !Number.isSafeInteger(count) || count < 1) return undefined;
+  return {
+    size: count * 16,
+    align: 16,
+    components: 4,
+    scalarKind: elem.scalarKind,
+    count,
+    stride: 16,
+  };
+}
+
+function splitWgslStructFields(body: string): string[] {
+  const stripped = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  const parts: string[] = [];
+  let angleDepth = 0;
+  let start = 0;
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
+    if (ch === '<') angleDepth += 1;
+    else if (ch === '>' && angleDepth > 0) angleDepth -= 1;
+    else if (angleDepth === 0 && (ch === ',' || ch === ';')) {
+      const part = stripped.slice(start, i).trim();
+      if (part.length > 0) parts.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = stripped.slice(start).trim();
+  if (tail.length > 0) parts.push(tail);
+  return parts;
 }
 
 function writeParamNumbers(
@@ -382,19 +440,27 @@ function packFromWgslStruct(
     readonly offset: number;
     readonly components: number;
     readonly scalarKind: 'f32' | 'i32' | 'u32';
+    readonly count: number;
+    readonly stride: number;
   }[] = [];
   let offset = 0;
   let maxAlign = 16;
-  for (const rawLine of body.split(/[,;]/)) {
-    const line = rawLine.replace(/\/\/.*$/gm, '').trim();
-    const fieldMatch = /^(\w+)\s*:\s*([^,;]+)$/.exec(line);
+  for (const line of splitWgslStructFields(body)) {
+    const fieldMatch = /^(\w+)\s*:\s*(.+)$/.exec(line);
     if (fieldMatch === null) continue;
     const name = fieldMatch[1] ?? '';
     const layout = wgslFieldLayout(fieldMatch[2] ?? '');
     if (layout === undefined) continue;
     offset = alignUp(offset, layout.align);
     maxAlign = Math.max(maxAlign, layout.align);
-    fields.push({ name, offset, components: layout.components, scalarKind: layout.scalarKind });
+    fields.push({
+      name,
+      offset,
+      components: layout.components,
+      scalarKind: layout.scalarKind,
+      count: layout.count,
+      stride: layout.stride,
+    });
     offset += layout.size;
   }
   const totalBytes = Math.max(16, alignUp(offset, maxAlign));
@@ -402,9 +468,50 @@ function packFromWgslStruct(
   const view = new DataView(bytes.buffer);
   for (const field of fields) {
     const nums = resolveGeneratorParamNumbers(field.name, values, width, height, layer);
-    writeParamNumbers(view, field.offset, field.scalarKind, nums, field.components);
+    for (let index = 0; index < field.count; index++) {
+      const start = index * field.components;
+      writeParamNumbers(
+        view,
+        field.offset + index * field.stride,
+        field.scalarKind,
+        nums.slice(start, start + field.components),
+        field.components,
+      );
+    }
   }
   return bytes;
+}
+
+const PROCEDURAL_V1_USAGE_RE = /\bproc[A-Z]\w*\b|\bProc(?:Voronoi|Tile)\b/;
+const PROC_TEXTURE_HELPER_RE = /\bproc(?:WrapTexel|LoadWrap|SampleWrap)\b/;
+
+function composeRawGeneratorWgsl(raw: string, prependFullscreenVertex: boolean): string {
+  const stripped = raw
+    .split('\n')
+    .filter(
+      (l) =>
+        !l.trimStart().startsWith('#define_import_path') && !l.trimStart().startsWith('#import'),
+    )
+    .join('\n');
+  const parts: string[] = [];
+  if (prependFullscreenVertex) parts.push(FULLSCREEN_VERTEX_WGSL);
+  if (PROCEDURAL_V1_USAGE_RE.test(stripped)) parts.push(PROCEDURAL_V1_WGSL);
+  if (PROC_TEXTURE_HELPER_RE.test(stripped)) parts.push(GPU_TEXTURE_PROC_COMMON_WGSL);
+  parts.push(stripped);
+  return parts.join('\n');
+}
+
+function parseWgslTexture2dBindings(wgsl: string): ReadonlyMap<string, number> {
+  const clean = wgsl.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
+  const bindings = new Map<string, number>();
+  const re =
+    /@group\(\s*0\s*\)\s*@binding\(\s*(\d+)\s*\)\s*var\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*texture_(?:2d|2d_array|3d|cube)\s*</g;
+  let match = re.exec(clean);
+  while (match !== null) {
+    bindings.set(match[2] ?? '', Number(match[1]));
+    match = re.exec(clean);
+  }
+  return bindings;
 }
 
 function resolveGeneratorModuleShader(
@@ -412,12 +519,16 @@ function resolveGeneratorModuleShader(
   moduleName: string,
   shaderRegistry: ShaderSourceProviderLike | undefined,
   prependFullscreenVertex: boolean,
+  inlineWgsl?: string,
 ):
   | {
       readonly code: string;
       readonly globals?: readonly ShaderReflectionBoundGlobal[] | undefined;
     }
   | undefined {
+  if (typeof inlineWgsl === 'string' && inlineWgsl.trim().length > 0) {
+    return { code: composeRawGeneratorWgsl(inlineWgsl, prependFullscreenVertex) };
+  }
   const cookedEntry = generator.programs?.entries.find((e) => e.identifier === moduleName);
   if (
     cookedEntry !== undefined &&
@@ -426,17 +537,12 @@ function resolveGeneratorModuleShader(
   ) {
     return { code: cookedEntry.wgsl, globals: cookedEntry.reflection?.boundGlobals };
   }
-  const raw = shaderRegistry?.shaderTemplateSources?.()?.[moduleName];
+  const raw =
+    GPU_TEXTURE_BUILTIN_FILTERS[moduleName] ??
+    shaderRegistry?.shaderTemplateSources?.()?.[moduleName];
   if (typeof raw !== 'string' || raw.length === 0) return undefined;
-  const stripped = raw
-    .split('\n')
-    .filter(
-      (l) =>
-        !l.trimStart().startsWith('#define_import_path') && !l.trimStart().startsWith('#import'),
-    )
-    .join('\n');
   return {
-    code: prependFullscreenVertex ? `${FULLSCREEN_VERTEX_WGSL}\n${stripped}` : stripped,
+    code: composeRawGeneratorWgsl(raw, prependFullscreenVertex),
   };
 }
 
@@ -509,27 +615,98 @@ function missingBakeTarget(name: string): Result<never, KernelError> {
   );
 }
 
+function findBakeTargetMeta(group: BakeGroup, name: string): BakeTarget | undefined {
+  return group.outputs.get(name) ?? group.transient.find((t) => t.name === name);
+}
+
+interface MipScratchCopy {
+  readonly name: string;
+  readonly source: KernelGraphTextureHandle;
+  readonly destination: KernelGraphTextureViewHandle;
+  readonly width: number;
+  readonly height: number;
+}
+
+function prepareRasterColorAttachments(
+  builder: BakeBuilder,
+  name: string,
+  group: BakeGroup,
+  textures: ReadonlyMap<string, KernelGraphTextureHandle>,
+  job: Extract<BakePass, { readonly kind: 'raster' }>,
+  layer: number,
+): Result<
+  {
+    readonly colorAttachments: readonly KernelGraphColorAttachment<KernelStandardPipelineFrame>[];
+    readonly scratchCopies: readonly MipScratchCopy[];
+  },
+  KernelError
+> {
+  const colorAttachments: KernelGraphColorAttachment<KernelStandardPipelineFrame>[] = [];
+  const scratchCopies: MipScratchCopy[] = [];
+  for (const targetName of job.writes) {
+    const target = textures.get(targetName);
+    if (target === undefined) return missingBakeTarget(targetName);
+    const sameTexFeedback =
+      group.avoidSameTextureMipFeedback &&
+      job.reads.some((r) => !r.isInput && r.name === targetName);
+    if (!sameTexFeedback) {
+      colorAttachments.push({
+        target,
+        mipLevel: job.mipLevel,
+        arrayLayer: layer,
+        loadOp: 'clear',
+        storeOp: 'store',
+      });
+      continue;
+    }
+    const meta = findBakeTargetMeta(group, targetName);
+    if (meta === undefined) return missingBakeTarget(targetName);
+    const mipW = mipDimension(meta.width, job.mipLevel);
+    const mipH = mipDimension(meta.height, job.mipLevel);
+    const scratch = builder.createTexture(`${name}/scratch-${targetName}`, {
+      format: meta.format,
+      width: mipW,
+      height: mipH,
+      dimension: '2d',
+      arrayLayerCount: 1,
+      mipLevelCount: 1,
+    });
+    if (!scratch.ok) return scratch;
+    colorAttachments.push({
+      target: scratch.value,
+      mipLevel: 0,
+      arrayLayer: 0,
+      loadOp: 'clear',
+      storeOp: 'store',
+    });
+    scratchCopies.push({
+      name: `${name}/publish-${targetName}`,
+      source: scratch.value,
+      destination: builder.view(target, {
+        baseMipLevel: job.mipLevel,
+        mipLevelCount: 1,
+        baseArrayLayer: layer,
+      }),
+      width: mipW,
+      height: mipH,
+    });
+  }
+  return ok({ colorAttachments, scratchCopies });
+}
+
 function addRasterBakePass(
   builder: BakeBuilder,
   name: string,
+  group: BakeGroup,
   textures: ReadonlyMap<string, KernelGraphTextureHandle>,
   inputs: ReadonlyMap<string, KernelGraphTextureHandle>,
   job: Extract<BakePass, { readonly kind: 'raster' }>,
   layer: number,
   uniformBytes: Uint8Array | undefined,
 ): Result<void, KernelError> {
-  const colorAttachments: KernelGraphColorAttachment<KernelStandardPipelineFrame>[] = [];
-  for (const targetName of job.writes) {
-    const target = textures.get(targetName);
-    if (target === undefined) return missingBakeTarget(targetName);
-    colorAttachments.push({
-      target,
-      mipLevel: job.mipLevel,
-      arrayLayer: layer,
-      loadOp: 'clear',
-      storeOp: 'store',
-    });
-  }
+  const prepared = prepareRasterColorAttachments(builder, name, group, textures, job, layer);
+  if (!prepared.ok) return prepared;
+  const { colorAttachments, scratchCopies } = prepared.value;
   const reads: { slot: number; view: KernelGraphTextureViewHandle | KernelGraphTextureHandle }[] =
     [];
   for (const read of job.reads) {
@@ -541,8 +718,8 @@ function addRasterBakePass(
     reads.push({ slot: read.slot, view });
   }
   let bindingSet: BindingSetId | 0 = 0;
-  return builder.addRasterPass(name, {
-    colorAttachments,
+  const added = builder.addRasterPass(name, {
+    colorAttachments: [...colorAttachments],
     reads: reads.map((read) => read.view),
     prepare: (_frame, resources) => {
       if (uniformBytes === undefined && reads.length === 0) return;
@@ -556,6 +733,17 @@ function addRasterBakePass(
     },
     encode: (pass) => pass.drawFullscreen(job.programId, bindingSet),
   });
+  if (!added.ok) return added;
+  for (const copy of scratchCopies) {
+    const copied = builder.addCopyTexturePass(copy.name, {
+      source: copy.source,
+      destination: copy.destination,
+      width: copy.width,
+      height: copy.height,
+    });
+    if (!copied.ok) return copied;
+  }
+  return ok(undefined);
 }
 
 function addComputeVolumeBakePass(
@@ -732,7 +920,12 @@ function registerBakeGroupTextures(
   return ok(undefined);
 }
 
-function installBakeGroup(builder: BakeBuilder, group: BakeGroup): Result<void, KernelError> {
+function installBakeGroup(
+  builder: BakeBuilder,
+  assets: KernelAssetApi,
+  alphaCoverageMipGen: AlphaCoverageMipGenCache,
+  group: BakeGroup,
+): Result<void, KernelError> {
   const prefix = `gpu-texture-bake-${group.key}`;
   const textures = new Map<string, KernelGraphTextureHandle>();
   const inputs = new Map<string, KernelGraphTextureHandle>();
@@ -760,6 +953,7 @@ function installBakeGroup(builder: BakeBuilder, group: BakeGroup): Result<void, 
       const added = addRasterBakePass(
         builder,
         passName,
+        group,
         textures,
         inputs,
         job,
@@ -773,7 +967,21 @@ function installBakeGroup(builder: BakeBuilder, group: BakeGroup): Result<void, 
     if (!output.generateMips) continue;
     const target = textures.get(output.name);
     if (target === undefined) return missingBakeTarget(output.name);
-    const added = builder.addMipGenPass(`${prefix}/mips-${output.name}`, target);
+    const added =
+      output.alphaCoverageThreshold !== undefined &&
+      output.dimension === '2d' &&
+      output.viewDimension !== 'cube'
+        ? addAlphaCoverageMipGenPasses(builder, assets, alphaCoverageMipGen, {
+            prefix: `${prefix}/mips-${output.name}`,
+            target,
+            width: output.width,
+            height: output.height,
+            arrayLayerCount: output.arrayLayerCount,
+            mipLevelCount: output.mipLevelCount,
+            format: output.format,
+            alphaCoverageThreshold: output.alphaCoverageThreshold,
+          })
+        : builder.addMipGenPass(`${prefix}/mips-${output.name}`, target);
     if (!added.ok) return added;
   }
   return ok(undefined);
@@ -791,6 +999,7 @@ function compatibleOutput(
     previous.arrayLayerCount === target.arrayLayerCount &&
     previous.format === target.format &&
     previous.mipLevelCount === target.mipLevelCount &&
+    previous.alphaCoverageThreshold === target.alphaCoverageThreshold &&
     Boolean(previous.storageWrite) === Boolean(target.storageWrite)
   );
 }
@@ -809,6 +1018,7 @@ export class EcsGpuTextureSync {
   private readonly groups = new Map<number, BakeGroup>();
   private readonly pending = new Map<number, BakeGroup>();
   private readonly activeKeys = new Set<number>();
+  private readonly alphaCoverageMipGen = new AlphaCoverageMipGenCache();
   private featureInstalled = false;
   private pendingChanged = false;
 
@@ -869,6 +1079,37 @@ export class EcsGpuTextureSync {
     return this.groups.get(Number(generatorHandle))?.outputs.get(gpuAsset.source.output)?.textureId;
   }
 
+  /**
+   * Resolves a `gpu-texture` handle into its physical GPU `TextureId`, owning generator revision,
+   * and base dimensions for direct consumers such as `KernelEnvSync` (`generatedEquirect`).
+   */
+  resolveGeneratedTextureInfo(
+    registry: GpuTextureBakeRegistryLike,
+    handle: AssetHandle,
+  ):
+    | {
+        readonly textureId: TextureId;
+        readonly revision: number;
+        readonly width: number;
+        readonly height: number;
+      }
+    | undefined {
+    const gpuAsset = readGpuTextureAsset(registry, handle);
+    if (gpuAsset === undefined || gpuAsset.source.kind !== 'generated') return undefined;
+    if (this.ensureGeneratedTexture(registry, handle, gpuAsset) === undefined) return undefined;
+    const generatorHandle = this.lookupGuid(registry, gpuAsset.source.generator);
+    if (generatorHandle === undefined) return undefined;
+    const group = this.groups.get(Number(generatorHandle));
+    const output = group?.outputs.get(gpuAsset.source.output);
+    if (group === undefined || output === undefined) return undefined;
+    return {
+      textureId: output.textureId,
+      revision: group.revision,
+      width: output.width,
+      height: output.height,
+    };
+  }
+
   private resolveInputs(
     registry: GpuTextureBakeRegistryLike,
     recipe: TextureGeneratorAsset,
@@ -910,6 +1151,7 @@ export class EcsGpuTextureSync {
       pass.program.module,
       registry.shaderRegistry,
       true,
+      pass.program.wgsl,
     );
     if (shaderInfo === undefined) return undefined;
     const fragmentEntry = pass.program.fragmentEntry;
@@ -919,18 +1161,21 @@ export class EcsGpuTextureSync {
       if (format === undefined) return undefined;
       formats.push(format);
     }
+    const wgslBindings =
+      shaderInfo.globals === undefined ? parseWgslTexture2dBindings(shaderInfo.code) : undefined;
     const reads: BakeRead[] = [];
     for (const [name, read] of Object.entries(pass.reads)) {
       const isInput = read.kind === 'input';
       if (isInput ? !inputs.has(read.name) : !targets.has(read.name)) return undefined;
-      const binding = shaderInfo.globals?.find(
-        (global) => global.group === 0 && global.name === name,
-      );
-      if (binding === undefined) return undefined;
+      const slot =
+        shaderInfo.globals !== undefined
+          ? shaderInfo.globals.find((global) => global.group === 0 && global.name === name)?.binding
+          : wgslBindings?.get(name);
+      if (slot === undefined) return undefined;
       reads.push({
         name: read.name,
         mipLevel: isInput ? 0 : (read.mipLevel ?? 0),
-        slot: binding.binding,
+        slot,
         isInput,
       });
     }
@@ -1332,6 +1577,7 @@ export class EcsGpuTextureSync {
       return {
         key,
         revision,
+        avoidSameTextureMipFeedback: this.host.supportsCompute === false,
         inputs: Array.from(inputs.values()),
         outputs,
         transient,
@@ -1372,6 +1618,7 @@ export class EcsGpuTextureSync {
   }
 
   syncRevisions(registry: GpuTextureBakeRegistryLike): boolean {
+    if (this.groups.size === 0) return false;
     let changed = false;
     for (const [key, previous] of this.groups) {
       const handle = key as unknown as AssetHandle;
@@ -1403,7 +1650,12 @@ export class EcsGpuTextureSync {
       stage: 'before-scene',
       install: (builder) => {
         for (const group of pending) {
-          const installed = installBakeGroup(builder, group);
+          const installed = installBakeGroup(
+            builder,
+            this.host.assets,
+            this.alphaCoverageMipGen,
+            group,
+          );
           if (!installed.ok) return installed;
         }
         return ok(undefined);
@@ -1430,5 +1682,6 @@ export class EcsGpuTextureSync {
     }
     this.groups.clear();
     this.pending.clear();
+    this.alphaCoverageMipGen.dispose(this.host.assets);
   }
 }

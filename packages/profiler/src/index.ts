@@ -27,6 +27,7 @@ export {
   buildProfileModel,
   type ProfileRecordOrderEvidence,
 } from './model.js';
+export { profilerPlugin } from './plugin.js';
 /** Bounded CPU profiler capability; it is inert until a host passes it to App or Render. */
 export type { Profiler } from './profiler.js';
 /** Creates an opt-in bounded profiler with optional sink and allocation evidence. */

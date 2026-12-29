@@ -25,6 +25,11 @@ import { installedEngineRoot, installedEngineVersion } from '../engine-root.ts';
 import { openViewProject, viewProjectOpenError } from '../view-project-open.ts';
 import { resolveProjectIntent } from '../view-start.ts';
 import { viewStartFrontendConfigSchema } from '../commands.ts';
+import {
+  attachSameOriginEngineProxy,
+  createBrokerUpstreamResolver,
+  derivePreferredViewPort,
+} from '../same-origin-proxy.ts';
 
 const ownerArgs = toolJsonSchema({ type: 'object', properties: { root: { type: 'string' } }, additionalProperties: false });
 const startArgs = toolJsonSchema({ type: 'object', properties: {
@@ -209,22 +214,49 @@ export default {
           workspaceCore = readWorkspaceCore(owner);
           const core = workspaceCore;
           serverEffect = owner.effect(async () => {
-            const ownedServer = await startViewHostServer({
-            ...(config.port === undefined ? {} : {port: config.port}),
-            backendHost: host,
-            accessToken: token,
-            ...(ctx.devkitBackend.viewBootstrap === undefined
-              ? { staticRoot: config.staticRoot ?? builtRoot }
-              : {}),
-            engineRoot: installedEngineRoot(ctx.devkitBackend.hostPackageRoot),
-            frontendConfig,
-            ...(core === undefined ? {} : {
-              onClientConnect: (caller) => core.attachPageSession(caller, host.transport),
-              onClientDisconnect: (caller) => core.revokeConnection(caller.connectionId),
-            }),
-          });
+            const staticRoot = ctx.devkitBackend.viewBootstrap === undefined
+              ? config.staticRoot ?? builtRoot
+              : undefined;
+            const engineRoot = installedEngineRoot(ctx.devkitBackend.hostPackageRoot);
+            const baseOptions: ViewHostServerOptions = {
+              backendHost: host,
+              accessToken: token,
+              ...(staticRoot === undefined ? {} : { staticRoot }),
+              engineRoot,
+              frontendConfig,
+              ...(core === undefined ? {} : {
+                onClientConnect: (caller) => core.attachPageSession(caller, host.transport),
+                onClientDisconnect: (caller) => core.revokeConnection(caller.connectionId),
+              }),
+            };
+            let ownedServer: Awaited<ReturnType<typeof startViewHostServer>>;
+            if (config.port !== undefined) {
+              ownedServer = await startViewHostServer({ ...baseOptions, port: config.port });
+            } else if (ctx.devkitBackend.viewBootstrap === undefined && project !== undefined) {
+              try {
+                ownedServer = await startViewHostServer({ ...baseOptions, port: derivePreferredViewPort(project) });
+              } catch (error) {
+                const code = (error as NodeJS.ErrnoException | undefined)?.code;
+                if (code !== 'EADDRINUSE' && code !== 'EACCES') throw error;
+                ownedServer = await startViewHostServer({ ...baseOptions, port: 0 });
+              }
+            } else {
+              ownedServer = await startViewHostServer(baseOptions);
+            }
+            const selfHost = ownedServer.host === '0.0.0.0' ? '127.0.0.1' : ownedServer.host;
+            const selfOrigin = `http://${selfHost}:${ownedServer.port}`;
+            const detachProxy = attachSameOriginEngineProxy(ownedServer.server, {
+              resolveUpstream: createBrokerUpstreamResolver(() => workspaceCore, { selfOrigin: () => selfOrigin }),
+              staticRoot,
+              engineRoot,
+              selfOrigin: () => selfOrigin,
+              workspaceWsPath: ownedServer.path,
+            });
             server = ownedServer;
-            return () => ownedServer.close();
+            return async () => {
+              detachProxy();
+              await ownedServer.close();
+            };
           });
           await serverEffect;
           ctx.devkitBackend.viewBootstrap?.publishSource(server!.bootstrapUrl);

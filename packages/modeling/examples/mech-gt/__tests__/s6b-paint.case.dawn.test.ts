@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type Model, model } from '@forgeax/engine-modeling';
+import { type Model, model } from '@forgeax/engine-modeling/edit';
 import { type StandardMaterialOptions, studioEnvironment, type TextureSink } from '@forgeax/engine-modeling/bake';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';

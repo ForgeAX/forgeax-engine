@@ -14,7 +14,13 @@ type U0 = 'alphaClip' | 'alphaCutoff' | 'normalScale' | 'bumpScale' | 'displacem
 type U1 = 'displacementBias' | 'displacementMode' | 'triplanar' | 'normalMapSpace';
 type U2 = 'flatShading' | 'directMultiscattering' | 'profileShapeMm' | 'scatterMask';
 type AuthParam = U0 | U1 | U2 | 'textureScroll';
-type TransParam = 'transmission' | 'ior' | 'thickness' | 'attenuationColor' | 'attenuationDistance';
+type TransParam =
+  | 'transmission'
+  | 'ior'
+  | 'thickness'
+  | 'dispersion'
+  | 'attenuationColor'
+  | 'attenuationDistance';
 const TRIPLANAR_UNSUPPORTED = ['bumpTexture', 'displacementTexture'] as const;
 const HINTS: Partial<Record<AuthParam, string>> = {
   profileShapeMm: 'set profileShapeMm to three finite RGB support radii in [0, 12] millimetres',
@@ -271,6 +277,8 @@ export interface StandardOpts {
   readonly ior?: number;
   readonly thickness?: number;
   readonly thicknessTexture?: T.MaterialValue;
+  /** Chromatic dispersion strength (`KHR_materials_dispersion`, default `0`). */
+  readonly dispersion?: number;
   readonly attenuationColor?: readonly [number, number, number];
   readonly attenuationDistance?: number;
   readonly renderState?: T.MaterialRenderState;
@@ -348,16 +356,17 @@ const PHYS_GROUPS = [
   s: (s ?? '').split(',') as (keyof StandardOpts)[],
   t: (t ?? '').split(',') as (keyof StandardOpts)[],
 }));
-const TRANS_PARAMS = 'transmission,ior,thickness,attenuationColor,attenuationDistance'.split(
-  ',',
-) as (keyof StandardOpts)[];
+const TRANS_PARAMS =
+  'transmission,ior,thickness,dispersion,attenuationColor,attenuationDistance'.split(
+    ',',
+  ) as (keyof StandardOpts)[];
 const TRANS_TRIGGERS = [
   ...TRANS_PARAMS,
   'transmissionTexture' as const,
   'thicknessTexture' as const,
 ];
 const DIRECT_KEYS =
-  'metallicChannel,roughnessChannel,clearcoat,clearcoatRoughness,clearcoatTexture,clearcoatRoughnessTexture,clearcoatNormalTexture,clearcoatNormalScale,anisotropyStrength,anisotropyRotation,anisotropyTexture,sheenRoughness,sheenColorTexture,sheenRoughnessTexture,diffuseTransmission,diffuseTransmissionTexture,diffuseTransmissionColorTexture,iridescence,iridescenceIor,iridescenceThicknessMinimum,iridescenceThicknessMaximum,iridescenceTexture,iridescenceThicknessTexture,emissiveIntensity,emissiveTexture,baseColorTexture,metallicRoughnessTexture,metallicTexture,roughnessTexture,alphaTexture,alphaChannel,normalTexture,bumpTexture,bumpScale,displacementTexture,occlusionTexture,specularTexture,specularColorTexture,alphaCutoff,transmissionTexture,thicknessTexture,attenuationDistance'.split(
+  'metallicChannel,roughnessChannel,clearcoat,clearcoatRoughness,clearcoatTexture,clearcoatRoughnessTexture,clearcoatNormalTexture,clearcoatNormalScale,anisotropyStrength,anisotropyRotation,anisotropyTexture,sheenRoughness,sheenColorTexture,sheenRoughnessTexture,diffuseTransmission,diffuseTransmissionTexture,diffuseTransmissionColorTexture,iridescence,iridescenceIor,iridescenceThicknessMinimum,iridescenceThicknessMaximum,iridescenceTexture,iridescenceThicknessTexture,emissiveIntensity,emissiveTexture,baseColorTexture,metallicRoughnessTexture,metallicTexture,roughnessTexture,alphaTexture,alphaChannel,normalTexture,bumpTexture,bumpScale,displacementTexture,occlusionTexture,specularTexture,specularColorTexture,alphaCutoff,transmissionTexture,thicknessTexture,dispersion,attenuationDistance'.split(
     ',',
   ) as (keyof DefaultStandardOptions)[];
 function standardDeclarations(o: StandardOpts): Set<string> {
@@ -703,6 +712,7 @@ function validateStdTriplanarAndTrans(
   tRange('transmission', trans, 0, 1);
   tRange('ior', ior, 1);
   tRange('thickness', thick, 0);
+  tRange('dispersion', o.dispersion, 0);
   tRange('attenuationDistance', o.attenuationDistance, Number.MIN_VALUE);
   if (attCol.length !== 3 || attCol.some((v) => !Number.isFinite(v) || v < 0 || v > 1))
     throw new MaterialTransmissionContractError('attenuationColor', 'shape', attCol);
@@ -759,6 +769,7 @@ function buildBaseStdValues(
     transmission: trans,
     ior,
     thickness: thick,
+    dispersion: o.dispersion ?? 0,
     attenuationColor: [...attCol],
   };
 }
@@ -820,7 +831,7 @@ function standardInstance(
   if (passes === undefined) {
     passes = projectPasses({
       surfaceModule: DEFAULT_STANDARD_SURFACE_MODULE,
-      renderState: transmissive ? { depthWriteEnabled: false } : undefined,
+      renderState: transmissive ? { depthWriteEnabled: true } : undefined,
       queue: transmissive ? 3002 : undefined,
       skinned: opts.skinned,
       // Transmission reads opaque color in the post-backdrop transparent pass (queue 3002).
@@ -831,7 +842,7 @@ function standardInstance(
   }
   if (opts.renderState !== undefined || opts.queue !== undefined) {
     const state = transmissive
-      ? { depthWriteEnabled: false, ...opts.renderState }
+      ? { depthWriteEnabled: true, ...opts.renderState }
       : opts.renderState;
     const effectiveQueue = opts.queue ?? (transmissive ? 3002 : undefined);
     const result: T.MaterialPass[] = [];
@@ -1064,12 +1075,14 @@ export type SurfaceMaterialOptions =
   | (({ readonly [K in 'profileShapeMm' | 'scatterMask']?: never } & {
       readonly shadingModel: 'subsurface';
       readonly subsurfaceColor?: MaterialColorInput3;
+      /** Subsurface opacity in `[0, 1]`: `0` = maximum translucency, `1` = opaque (no scattering). Defaults to `0.35`. */
       readonly subsurfaceOpacity?: number;
     }) &
       LitSurf<'subsurfaceDiffusion'>)
   | (({ readonly [K in 'profileShapeMm' | 'scatterMask']?: never } & {
       readonly shadingModel: 'preintegrated-skin';
       readonly subsurfaceColor?: MaterialColorInput3;
+      /** Subsurface opacity in `[0, 1]`: `0` = maximum translucency, `1` = opaque (no scattering). Defaults to `0.35`. */
       readonly subsurfaceOpacity?: number;
     }) &
       LitSurf<'subsurfaceDiffusion'> &
@@ -1242,7 +1255,7 @@ function buildSubsurfaceFamilySurface(
     throw new Error('Materials.surface: owns model payload');
   const inp = {
     subsurfaceColor: toLinColor(o.subsurfaceColor ?? [1, 1, 1], 3),
-    subsurfaceOpacity: o.subsurfaceOpacity ?? (o.shadingModel === 'preintegrated-skin' ? 0.35 : 1),
+    subsurfaceOpacity: o.subsurfaceOpacity ?? 0.35,
   };
   chkUnit(inp.subsurfaceOpacity, 'Materials.surface: invalid subsurfaceOpacity');
   const hasClearcoatInput =

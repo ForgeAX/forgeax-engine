@@ -6,11 +6,11 @@ TypeScript game on `@forgeax/engine`. This project pins its `@forgeax/engine` ve
 
 ## Quick references (on demand)
 
-Start from the **Feature Tree** to build a quick mental map, then open only the 1–3 focused feature docs your task needs — no upfront plan or full read is required before writing code:
+**Start coding fast**: read only **2–3** task-relevant feature docs (do **not** bulk-read every doc in `feature-catalog.md` or write an upfront plan before coding) and batch symbol lookups into **1–2** `pnpm exec forgeax api "Sym1,Sym2,..."` calls (or `pnpm exec forgeax api --search <term>`, which covers both TS APIs and WGSL `proc*` functions):
 
 - **Feature Tree & per-feature docs (start here)**: [Feature catalog](skills/forgeax-engine-authoring/references/feature-catalog.md) (hierarchical capability tree linking directly to per-feature contracts under `skills/forgeax-engine-authoring/references/features/`)
 - **Engine map & defaults**: [Engine overview](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md)
-- **Imports & signatures**: `pnpm exec forgeax api "SymA,SymB" [--values]` (dotted members, comma-batched queries, `--search`, `--wgsl`) or [API index](skills/forgeax-engine-authoring/references/api-index.md)
+- **Imports & signatures**: `pnpm exec forgeax api "SymA,SymB" [--values]` (dotted members, comma-batched queries, `--search <term>` for TS APIs + WGSL `proc*` functions, `--wgsl`) or [API index](skills/forgeax-engine-authoring/references/api-index.md)
 - **CLI commands & flags**: `pnpm exec forgeax help --tree --json` or `pnpm exec forgeax help <command> --json`
 
 ## Engine perspective & Skye

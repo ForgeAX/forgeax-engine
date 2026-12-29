@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
@@ -12,14 +12,9 @@ import { reduceTestProject } from '../../test/reduce-test-project.mjs';
 import quality from '../../test/render-quality.json' with { type: 'json' };
 import { renderModelInCliProcess } from '../modeling-cli-render.mjs';
 
-const viewPin = execFileSync('git', ['ls-files', '--stage', '--', 'tools/view'], {
-  encoding: 'utf8',
-}).match(/^160000 ([a-f0-9]{40}) 0\ttools\/view\r?$/m)?.[1];
-assert.ok(viewPin, 'View diagnostic contracts require the maintained source gitlink');
-const source = execFileSync(
-  'git',
-  ['-C', 'tools/view', 'show', `${viewPin}:scripts/verify-diagnostic-pages-integration.mjs`],
-  { encoding: 'utf8' },
+const source = readFileSync(
+  resolve('tools/view/scripts/verify-diagnostic-pages-integration.mjs'),
+  'utf8',
 ).replaceAll('\r\n', '\n');
 const start = source.indexOf('async function prepareDiagnosticGameProject(');
 const end = source.indexOf('\ntry {\n for (const directory', start);

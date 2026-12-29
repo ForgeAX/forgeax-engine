@@ -9,7 +9,7 @@ import {
   evaluateBakeMaps,
   resolveBakeCages,
 } from '../bake/index';
-import { model, sel } from '../index';
+import { model, sel } from '../edit/index';
 
 function makeMixedArmorPair() {
   const high = model();

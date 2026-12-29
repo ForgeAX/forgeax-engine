@@ -1,9 +1,11 @@
+import { cloudSyncPlugin } from '@forgeax/engine-render/cloud';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 // Cloud shadow in the air through the public Renderer: a physical sky under a cloud layer, seen
 // along the horizon from below the cloud base, so the picture is sunlight scattered by the air
 // under the layer. The Atmosphere and the layer are ordinary ECS components; nothing is wired by
 // hand.
 
-import { type EntityHandle, World } from '@forgeax/engine-ecs';
+import { World } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
 import {
   Atmosphere,
@@ -12,38 +14,31 @@ import {
   DirectionalLight,
   perspective,
   VolumetricCloudLayer,
+  VolumetricCloudRendering,
 } from '@forgeax/engine-render';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
-import { testAssets } from './helpers/runtime-assets';
+import { constantVolume } from './helpers/volume-material';
 
 const SIZE = 64;
 
-const LAYER = {
-  enabled: true,
-  bottomMeters: 800,
-  thicknessMeters: 2500,
-  // Thin enough to see the sky through, thick enough to take a clear share of the sun.
-  extinctionOverridePerMeter: 0.001,
-  coverageBias: 1,
-  shadowMode: 1,
-  shadowResolution: 128,
-  shadowMapSpatialPasses: 2,
-  shadowExtentMeters: 40000,
-  // Surfaces are kept out of it: only the air's share of the Beer factor changes.
-  surfaceShadowStrength: 0,
-};
-
-function scene() {
-  const world = new World();
-  testAssets(world);
-  world
+async function scene() {
+  const { assets, material: volume } = await constantVolume(0.001);
+  const world = new World({ assets });
+  const sun = world
     .spawn({
       component: DirectionalLight,
-      data: { direction: [-0.3, -0.75, -0.5], color: [1, 1, 1], intensity: 2 },
+      data: {
+        direction: [-0.3, -0.75, -0.5],
+        color: [1, 1, 1],
+        intensity: 2,
+        castCloudShadows: true,
+        cloudShadowExtentMeters: 40000,
+        cloudShadowOnSurfaceStrength: 0,
+      },
     })
     .unwrap();
   world.spawn({ component: Atmosphere, data: {} }).unwrap();
@@ -60,8 +55,23 @@ function scene() {
       },
     )
     .unwrap();
-  const layer = world.spawn({ component: VolumetricCloudLayer, data: LAYER }).unwrap();
-  return { world, layer };
+  world
+    .spawn(
+      {
+        // Isolate inscattering in air. Toggling the Beer map also changes the
+        // self-shadow of visible cloud material, which the surface test covers separately.
+        component: VolumetricCloudLayer,
+        data: {
+          material: volume,
+          bottomMeters: 800,
+          thicknessMeters: 2500,
+          renderInMainPass: false,
+        },
+      },
+      { component: VolumetricCloudRendering, data: { shadowSpatialFiltering: 2 } },
+    )
+    .unwrap();
+  return { world, sun, assets };
 }
 
 it('dims the sky under a cloud layer by the atmosphere strength', {
@@ -69,22 +79,22 @@ it('dims the sky under a cloud layer by the atmosphere strength', {
 }, async () => {
   const target = offscreenCanvas(SIZE);
   const built = await createKernelCompatRenderer(target.canvas, {
+    renderPlugins: [standard3dBrowserPlugin(), cloudSyncPlugin],
     standardProfile: { ...DEFAULT_STANDARD_PROFILE },
   });
   if (!built.ok) throw new Error(JSON.stringify(built.error));
   const renderer = built.value.renderer;
+  const { world, sun, assets } = await scene();
   try {
-    const { world, layer } = scene();
     const lease = renderer.attach(world);
     if (!lease.ok) throw lease.error;
     /** Mean 8-bit brightness of the displayed sky once the layer's edit has settled. */
     const sky = async (atmosphereShadowStrength: number, castCloudShadows = true) => {
       world
-        .set(layer as EntityHandle, VolumetricCloudLayer, {
-          ...LAYER,
-          atmosphereShadowStrength,
+        .set(sun, DirectionalLight, {
           castCloudShadows,
-        } as never)
+          cloudShadowOnAtmosphereStrength: atmosphereShadowStrength,
+        })
         .unwrap();
       for (let index = 0; index < 6; index++) {
         world.update(1 / 60).unwrap();
@@ -129,6 +139,7 @@ it('dims the sky under a cloud layer by the atmosphere strength', {
     expect(Math.abs(again - full), values).toBeLessThan(0.5);
   } finally {
     renderer.dispose();
+    assets.dispose();
     target.destroy();
   }
 });

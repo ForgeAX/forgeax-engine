@@ -1,14 +1,14 @@
 import { readFileSync } from 'node:fs';
 import {
-  createKernelDepthPyramidShaders,
-  createLumenHwrtKernelFeature,
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
   packKernelMeshChannels,
   packKernelMeshVertices,
 } from '@forgeax/engine-shader/kernel-srp';
-import { describe, expect, it, vi } from 'vitest';
+import { createKernelDepthPyramidShaders } from '@forgeax/engine-shader/srp-hzb';
+import { createLumenHwrtKernelFeature } from '@forgeax/engine-shader/srp-lumen-hwrt';
+import { describe, expect, it } from 'vitest';
 import { FrameRecorder, TEXTURE_FORMAT_RGBA8_UNORM } from '../command-stream.js';
 import {
   createNativeStandardSceneRenderer,
@@ -16,10 +16,14 @@ import {
 } from '../desktop/index.js';
 import { ok } from '../errors.js';
 import { KernelRenderGraphBuilder } from '../graph/builder.js';
+import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
 import { TemporalHistoryPool } from '../graph/temporal-history.js';
 import type { BufferId, CullId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
 import { buildKernel4BglCustomSurfaceWgsl } from '../pipeline/shaders.js';
 import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
+import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
+import { hzbPlugin } from '../plugins/hzb.js';
+import { waterSlwPlugin } from '../plugins/water-slw.js';
 import { LAYOUT_FAMILY_SCENE_4BGL } from '../pso-key.js';
 import { createDeferredKernelPipeline } from '../srp/deferred.js';
 import {
@@ -27,18 +31,6 @@ import {
   createKernelWaterSlwTileBuffers,
   WATER_SLW_COMPOSITE_BLEND_STATE,
 } from '../srp/stages/targets.js';
-
-vi.mock('@forgeax/engine-shader', async (importOriginal) => {
-  const actual = await importOriginal<Record<string, unknown>>();
-  const s = loadAuthoritativeWaterSlwSources();
-  return {
-    ...actual,
-    WATER_TILE_CLASSIFY_WGSL: s.tileClassifyWgsl,
-    WATER_REFLECTION_COMPOSITE_WGSL: s.reflectionCompositeWgsl,
-    WATER_SSR_TRACE_FULL_TILED_WGSL: s.ssrTraceFullWgsl,
-    WATER_SSR_TRACE_COMPACT_TILED_WGSL: s.ssrTraceCompactWgsl,
-  };
-});
 
 function loadAuthoritativeWaterSlwSources() {
   const shaderDir = new URL('../../../shader/src/', import.meta.url);
@@ -291,7 +283,14 @@ describe('RT-U01-B3: Opaque SLW BasePass + Deferred Water GBuffer / Tile Classif
       destroySampler() {},
     } as unknown as import('@forgeax/engine-shader/kernel-srp').KernelAssetApi;
 
-    const slwShaders = createKernelWaterSlwShaders(mockAssets, 'rgba16float').unwrap();
+    const s = loadAuthoritativeWaterSlwSources();
+    const slwShaders = createKernelWaterSlwShaders(mockAssets, 'rgba16float', {
+      tileClassify: s.tileClassifyWgsl,
+      ssrTraceFull: s.ssrTraceFullWgsl,
+      ssrTraceCompact: s.ssrTraceCompactWgsl,
+      reflectionComposite: s.reflectionCompositeWgsl,
+      hitColorDownsample: '/* test */',
+    }).unwrap();
     const slwBuffers = createKernelWaterSlwTileBuffers(mockAssets, 256).unwrap();
     const hzbShaders = createKernelDepthPyramidShaders(mockAssets, true).unwrap();
 
@@ -331,6 +330,8 @@ describe('RT-U01-B3: Opaque SLW BasePass + Deferred Water GBuffer / Tile Classif
 
     for (const compactGbuffer of [true, false]) {
       const builder = new KernelRenderGraphBuilder();
+      const testSlots = new RenderPluginSlotRegistry();
+      mountRenderPluginsSync(testSlots, [deferredPipelinePlugin, hzbPlugin]);
       const pipeline = createDeferredKernelPipeline(
         {
           supportsScene4Bgl: true,
@@ -347,6 +348,7 @@ describe('RT-U01-B3: Opaque SLW BasePass + Deferred Water GBuffer / Tile Classif
           surfaceHeight: 128,
         },
         {
+          slots: testSlots,
           depthPyramidShaders: hzbShaders,
           waterSlwShaders: slwShaders,
           waterSlwBuffers: slwBuffers,
@@ -441,6 +443,7 @@ describe('RT-U01-B3: Opaque SLW BasePass + Deferred Water GBuffer / Tile Classif
       outputFormat: 'bgra8unorm',
       headless: true,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [deferredPipelinePlugin, hzbPlugin, waterSlwPlugin]);
     try {
       renderer.registerCustomShader('slw-fwd', '/* fwd */').unwrap();
       renderer
@@ -478,9 +481,16 @@ describe('RT-U01-B3: Opaque SLW BasePass + Deferred Water GBuffer / Tile Classif
         customDeferredGbufferQueueList: readonly { queue: number }[];
         customSlwDeferredQueueList: readonly {
           queue: number;
-          shaderId: number;
+          shaderKey?: string;
+          shaderId?: number;
+          compactShaderKey?: string;
           compactShaderId?: number;
-          temporal?: { shaderId: number; compactShaderId?: number };
+          temporal?: {
+            shaderKey?: string;
+            shaderId?: number;
+            compactShaderKey?: string;
+            compactShaderId?: number;
+          };
         }[];
         passes: {
           prepareFrameGraph(
@@ -510,8 +520,21 @@ describe('RT-U01-B3: Opaque SLW BasePass + Deferred Water GBuffer / Tile Classif
       expect(internal.customDeferredGbufferQueueList).toEqual([]);
       expect(internal.customSlwDeferredQueueList.length).toBe(1);
       expect(internal.customSlwDeferredQueueList[0]?.queue).toBe(2550);
-      expect(internal.customSlwDeferredQueueList[0]?.temporal?.shaderId).toBeGreaterThan(0);
-      expect(internal.customSlwDeferredQueueList[0]?.temporal?.compactShaderId).toBeGreaterThan(0);
+      expect(internal.customSlwDeferredQueueList[0]?.temporal?.shaderKey).toBe(
+        'slw-def-full-temporal',
+      );
+      expect(internal.customSlwDeferredQueueList[0]?.temporal?.compactShaderKey).toBe(
+        'slw-def-compact-temporal',
+      );
+      // Explicit pass-time resolution materializes the lazy temporal variants on demand.
+      expect(renderer.resolveShaderForPass('slw-def-full-temporal')).toMatchObject({
+        status: 'ready',
+        shaderId: expect.any(Number),
+      });
+      expect(renderer.resolveShaderForPass('slw-def-compact-temporal')).toMatchObject({
+        status: 'ready',
+        shaderId: expect.any(Number),
+      });
 
       const vp = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
       const camera = { position: [0, 2, 5] as const, viewProj: vp };

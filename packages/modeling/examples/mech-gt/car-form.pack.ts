@@ -1,4 +1,4 @@
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { buildS3Car, buildS3Mech } from './s3-rough.ts';
 import { buildS5Internals } from './s5-chassis.ts';

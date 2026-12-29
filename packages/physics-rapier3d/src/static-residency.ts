@@ -536,6 +536,7 @@ export class StaticPhysicsResidency {
   }
   /** One source guard per group before shared native asset adoption, without rescanning inactive ECS rows. */
   validateSources(world: World): void {
+    if (this.groups.size === 0) return;
     for (const group of this.groups) {
       if (group.phase === 'retiring' || group.phase === 'failed') continue;
       if (group.world !== world) throw failure('static-residency-stale', 'resident World changed');

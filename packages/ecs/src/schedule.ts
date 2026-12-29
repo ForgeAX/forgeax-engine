@@ -165,6 +165,7 @@ export interface Schedule {
   predecessors: Map<ScheduleNode, readonly ScheduleNode[]>;
   systemToSets: Map<SystemToken, SystemSet[]>;
   plain: boolean;
+  hasGatedSets: boolean;
   deferredCommands: boolean;
   referencesValidated: boolean;
 }
@@ -183,6 +184,7 @@ export function createSchedule(
     predecessors: new Map(),
     systemToSets: new Map(),
     plain: true,
+    hasGatedSets: false,
     deferredCommands: false,
     referencesValidated: false,
   };
@@ -359,8 +361,10 @@ export function buildSchedule(schedule: Schedule): ScheduleNode[] {
   schedule.sortedOrder = sorted;
   schedule.predecessors = predecessors;
   schedule.systemToSets = memberships;
+  const hasGatedSets = [...schedule.sets.values()].some((set) => set.runIf !== undefined);
+  schedule.hasGatedSets = hasGatedSets;
   schedule.plain =
-    ![...schedule.sets.values()].some((set) => set.runIf !== undefined) &&
+    !hasGatedSets &&
     sorted.every((node) => {
       const record = systems.get(node as SystemToken);
       return (
@@ -446,14 +450,19 @@ function flushPredecessorCommands(
   world: World,
   commandsBySystem: Map<SystemToken, ReturnType<typeof createCommandBuffer>> | undefined,
 ): void {
-  // Systems without inbound edges skip the iterator entirely.
-  if (predecessors === undefined || predecessors.length === 0 || commandsBySystem === undefined)
+  // Systems without inbound edges or live buffers skip the lookup and loop.
+  if (
+    predecessors === undefined ||
+    predecessors.length === 0 ||
+    commandsBySystem === undefined ||
+    commandsBySystem.size === 0
+  )
     return;
   let observation: ReturnType<typeof beginScheduleCommandDrain>;
   let observationAttempted = false;
   try {
-    for (const predecessor of predecessors) {
-      const producerCommands = commandsBySystem.get(predecessor as SystemToken);
+    for (let index = 0; index < predecessors.length; index++) {
+      const producerCommands = commandsBySystem.get(predecessors[index] as SystemToken);
       if (producerCommands) {
         if (!observationAttempted) {
           observationAttempted = true;
@@ -470,28 +479,61 @@ function flushPredecessorCommands(
   }
 }
 
+function setConditionsPass(
+  schedule: Schedule,
+  world: World,
+  system: SystemToken,
+  setRunIfCache: Map<SystemSet, boolean> | undefined,
+): boolean {
+  const sets = schedule.systemToSets.get(system);
+  if (sets === undefined) return true;
+  for (let index = 0; index < sets.length; index++) {
+    const set = sets[index] as SystemSet;
+    const record = schedule.sets.get(set);
+    if (!record?.runIf) continue;
+    let allowed = setRunIfCache?.get(set);
+    if (allowed === undefined) {
+      allowed = record.runIf(world);
+      setRunIfCache?.set(set, allowed);
+    }
+    if (!allowed) return false;
+  }
+  return true;
+}
+
+/** Keep query construction outside prepareSystemRun so V8 allocates no closure context per tick. */
+function initializeSystemQueries(world: World, record: SystemRecord): void {
+  const descriptors = record.descriptor.queries;
+  const queries = new Array<Query>(descriptors.length);
+  for (let index = 0; index < descriptors.length; index++) {
+    const result = world.query(descriptors[index] as QueryDescriptor);
+    if (!result.ok) throw result.error;
+    queries[index] = result.value;
+  }
+  record.queries = queries;
+}
+
 function prepareSystemRun(
   schedule: Schedule,
   world: World,
   name: SystemToken,
   record: SystemRecord,
   commandsBySystem: Map<SystemToken, ReturnType<typeof createCommandBuffer>> | undefined,
-  setConditionsPass: (system: SystemToken) => boolean,
+  setRunIfCache: Map<SystemSet, boolean> | undefined,
 ): boolean {
-  flushPredecessorCommands(
-    schedule.predecessors.get(name),
-    schedule.token.name,
-    world,
-    commandsBySystem,
-  );
-  if (record.queries === null) {
-    record.queries = record.descriptor.queries.map((descriptor) => {
-      const result = world.query(descriptor);
-      if (!result.ok) throw result.error;
-      return result.value;
-    });
+  if (commandsBySystem !== undefined && commandsBySystem.size > 0) {
+    flushPredecessorCommands(
+      schedule.predecessors.get(name),
+      schedule.token.name,
+      world,
+      commandsBySystem,
+    );
   }
-  return setConditionsPass(name) && (!record.descriptor.runIf || record.descriptor.runIf(world));
+  if (record.queries === null) initializeSystemQueries(world, record);
+  return (
+    (!schedule.hasGatedSets || setConditionsPass(schedule, world, name, setRunIfCache)) &&
+    (!record.descriptor.runIf || record.descriptor.runIf(world))
+  );
 }
 
 function failSystem(
@@ -554,6 +596,22 @@ function invokeSystem(
  * Empty required queries skip their system; explicit runIf predicates gate execution.
  * A returned Result error poisons the active frame and stops execution.
  */
+function sliceSuspendedOrder(
+  schedule: Schedule,
+  name: SystemToken,
+  selected: ReadonlySet<ScheduleNode> | undefined,
+): readonly ScheduleNode[] {
+  const rest = schedule.sortedOrder.slice(schedule.sortedOrder.indexOf(name) + 1);
+  return selected === undefined ? rest : rest.filter((candidate) => selected.has(candidate));
+}
+
+function createSetRunIfCache(
+  schedule: Schedule,
+  plain: boolean,
+): Map<SystemSet, boolean> | undefined {
+  return !plain && schedule.hasGatedSets ? new Map<SystemSet, boolean>() : undefined;
+}
+
 function runScheduleBody(
   schedule: Schedule,
   world: World,
@@ -565,27 +623,10 @@ function runScheduleBody(
 ): readonly ScheduleNode[] | undefined {
   const order = schedule.sortedOrder;
   const plain = selected === undefined && (commandsBySystem?.size ?? 0) === 0 && schedule.plain;
-  const systemToSets = schedule.systemToSets;
 
   // Per-frame set runIf cache (D-5). Discarded at frame end — no cross-frame state.
-  // Created on the first gated set so ungated schedules allocate nothing here.
-  let setRunIfCache: Map<SystemSet, boolean> | undefined;
-  const setConditionsPass = (system: SystemToken): boolean => {
-    const sets = systemToSets.get(system);
-    if (sets === undefined) return true;
-    for (const set of sets) {
-      const record = schedule.sets.get(set);
-      if (!record?.runIf) continue;
-      setRunIfCache ??= new Map();
-      let allowed = setRunIfCache.get(set);
-      if (allowed === undefined) {
-        allowed = record.runIf(world);
-        setRunIfCache.set(set, allowed);
-      }
-      if (!allowed) return false;
-    }
-    return true;
-  };
+  // Created only when the schedule actually has a gated set.
+  const setRunIfCache = createSetRunIfCache(schedule, plain);
 
   for (let index = start; index < end; index++) {
     const name = order[index] as SystemToken;
@@ -599,7 +640,7 @@ function runScheduleBody(
     try {
       if (
         !plain &&
-        !prepareSystemRun(schedule, world, name, record, commandsBySystem, setConditionsPass)
+        !prepareSystemRun(schedule, world, name, record, commandsBySystem, setRunIfCache)
       )
         continue;
 
@@ -620,10 +661,7 @@ function runScheduleBody(
         outcome = 'failed-invoke';
         throw cause;
       }
-      if (schedule.suspendIf?.(world)) {
-        const rest = schedule.sortedOrder.slice(schedule.sortedOrder.indexOf(name) + 1);
-        return selected === undefined ? rest : rest.filter((candidate) => selected.has(candidate));
-      }
+      if (schedule.suspendIf?.(world)) return sliceSuspendedOrder(schedule, name, selected);
     } catch (cause) {
       if (!plain && outcome === 'skipped') outcome = 'failed-before-invoke';
       throw cause;

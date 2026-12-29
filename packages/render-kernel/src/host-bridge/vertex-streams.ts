@@ -2,6 +2,8 @@ import {
   packFiveStreamSkinned36B,
   packFiveStreamStatic24B,
   packKernelMeshVertices,
+  SINGLE_WEIGHT_VERTEX_BYTES,
+  SKIN_UNIFORM_TASK_MAX_JOINTS,
   STANDARD_VERTEX_LOCATIONS,
 } from '@forgeax/engine-shader/kernel-srp';
 import type { MeshAsset } from '@forgeax/engine-types';
@@ -15,7 +17,14 @@ import {
 export const SPLIT_VERTEX_STREAM_BUFFER_USAGE = 0x0020 | 0x0008 | 0x0080;
 
 export interface KernelMeshAttributeWindowLike {
-  readonly data: Float32Array | Uint32Array | Uint16Array | Uint8Array | Int16Array | Int8Array;
+  readonly data:
+    | Float32Array
+    | Uint32Array
+    | Uint16Array
+    | Uint8Array
+    | Uint8ClampedArray
+    | Int16Array
+    | Int8Array;
   readonly offset: number;
   readonly stride: number;
   readonly components: number;
@@ -46,6 +55,12 @@ const EXTRA_LOCS = [
   STANDARD_VERTEX_LOCATIONS.uv7,
 ] as const;
 
+function colorComponentScale(data: KernelMeshAttributeWindowLike['data']): number {
+  if (data instanceof Uint8Array || data instanceof Uint8ClampedArray) return 1 / 255;
+  if (data instanceof Uint16Array) return 1 / 65535;
+  return 1;
+}
+
 function extractLinearColors(
   w: KernelMeshAttributeWindowLike | undefined,
   srgb: boolean,
@@ -53,7 +68,7 @@ function extractLinearColors(
 ): Float32Array | undefined {
   if (!w || w.count < n) return undefined;
   const out = new Float32Array(n * 4);
-  const sc = w.data instanceof Uint8Array ? 1 / 255 : w.data instanceof Uint16Array ? 1 / 65535 : 1;
+  const sc = colorComponentScale(w.data);
   for (let i = 0; i < n; i++) {
     const s = w.offset + i * w.stride;
     const [r, g, b] = [(w.data[s] ?? 0) * sc, (w.data[s + 1] ?? 0) * sc, (w.data[s + 2] ?? 0) * sc];
@@ -205,13 +220,37 @@ function buildPure12Vertices(
   return packKernelMeshVertices(copyWin(pw, n, 3), norms, copyWin(uw, n, 2), tangs);
 }
 
+function completeSkinRows(w: KernelMeshAttributeWindowLike, count: number): boolean {
+  return (
+    count > 0 &&
+    w.components === 4 &&
+    w.count === count &&
+    w.stride >= 4 &&
+    w.offset >= 0 &&
+    w.offset + (count - 1) * w.stride + 4 <= w.data.length
+  );
+}
+
+function jointMaximum(joints: KernelMeshAttributeWindowLike, base: number, max: number) {
+  for (let i = 0; i < 4; i++) {
+    const joint = joints.data[base + i] as number;
+    if (!Number.isSafeInteger(joint) || joint < 0) return undefined;
+    max = Math.max(max, joint);
+  }
+  return max;
+}
+
 function packSkinnedVertices20(
   pure12: Float32Array,
   n: number,
   jw: KernelMeshAttributeWindowLike,
   ww: KernelMeshAttributeWindowLike,
-): Float32Array {
+  checkSingleJoint: boolean,
+) {
   const out20 = new Float32Array(n * 20);
+  // Check source rows before the legacy normalization and zero-weight defaults below.
+  let singleJointMax =
+    checkSingleJoint && completeSkinRows(jw, n) && completeSkinRows(ww, n) ? 0 : undefined;
   const sc =
     ww.data instanceof Uint8Array ? 1 / 255 : ww.data instanceof Uint16Array ? 1 / 65535 : 1;
   for (let i = 0; i < n; i++) {
@@ -224,6 +263,12 @@ function packSkinnedVertices20(
       (ww.data[wb + 2] ?? 0) * sc,
       (ww.data[wb + 3] ?? 0) * sc,
     ];
+    if (singleJointMax !== undefined) {
+      singleJointMax =
+        w0 === 1 && w1 === 0 && w2 === 0 && w3 === 0
+          ? jointMaximum(jw, jb, singleJointMax)
+          : undefined;
+    }
     const sum = w0 + w1 + w2 + w3;
     const inv = sum > 1e-6 ? 1 / sum : 0;
     out20[d + 16] = inv > 0 ? w0 * inv : 1;
@@ -231,7 +276,7 @@ function packSkinnedVertices20(
     out20[d + 18] = w2 * inv;
     out20[d + 19] = w3 * inv;
   }
-  return out20;
+  return { vertices: out20, singleJointMax };
 }
 
 function assemblePackedFiveStreamPayload(
@@ -356,6 +401,7 @@ export function packKernelMeshFromAttributeWindows(
 ): {
   readonly vertices: Float32Array;
   readonly skinned: boolean;
+  readonly singleJointMax?: number | undefined;
   readonly hasVertexColors: boolean;
   readonly splitVertexData?: Float32Array;
   readonly vertexStreams?: readonly KernelMeshVertexStreamDesc[];
@@ -377,9 +423,16 @@ export function packKernelMeshFromAttributeWindows(
     writeLinearColorsToBase12(legacy12, n, colors);
   }
   if (jw && ww) {
-    const pure20 = packSkinnedVertices20(pure12, n, jw, ww);
-    const legacy20 = colors !== undefined ? packSkinnedVertices20(legacy12, n, jw, ww) : pure20;
+    const { vertices: legacy20, singleJointMax } = packSkinnedVertices20(
+      legacy12,
+      n,
+      jw,
+      ww,
+      !preferTangentFrame32,
+    );
     if (preferTangentFrame32) {
+      const pure20 =
+        colors !== undefined ? packSkinnedVertices20(pure12, n, jw, ww, false).vertices : legacy20;
       const five = assemblePackedFiveStreamPayload(
         packFiveStreamSkinned36B(pure20, n),
         n,
@@ -405,6 +458,7 @@ export function packKernelMeshFromAttributeWindows(
       return {
         vertices: legacy20,
         skinned: true,
+        singleJointMax,
         hasVertexColors: colors !== undefined,
         splitVertexData: data,
         vertexStreams: [
@@ -444,6 +498,7 @@ export function packKernelMeshFromAttributeWindows(
     return {
       vertices: legacy20,
       skinned: true,
+      singleJointMax,
       hasVertexColors: colors !== undefined,
     };
   }
@@ -573,22 +628,17 @@ export function packDeformableMeshFromAttributeWindows(
   return { restVertices, packedColorSlots };
 }
 
-export function buildLegacyVertexColorCompanionMesh(
-  vcMeshKey: import('@forgeax/engine-shader/kernel-srp').KernelResourceKey,
-  meshInput: import('@forgeax/engine-shader/kernel-srp').KernelStandardMeshInput & {
-    readonly vertexLayoutId?: number;
-    readonly vertexBufferUsage?: number;
-  },
-  getWin?: (k: string) => KernelMeshAttributeWindowLike | undefined,
-): import('@forgeax/engine-shader/kernel-srp').KernelStandardMeshInput {
-  const base12 = meshInput.vertices;
-  const n = Math.floor(base12.length / 12);
-  const bf = n * 12;
-  const uvs = getWin ? packExtraUvStream(getWin, n, bf * 4) : undefined;
-  const split = new Float32Array(bf + (uvs ? uvs.bytes.byteLength >> 2 : 0));
-  writeStaticSplitStreams(base12, split, n);
-  if (uvs) new Uint8Array(split.buffer, bf * 4, uvs.bytes.byteLength).set(uvs.bytes);
-  const streams: KernelMeshVertexStreamDesc[] = [
+export interface PackedLegacyVcSplitPayload {
+  readonly vertexCount: number;
+  readonly splitVertexData: Float32Array;
+  readonly vertexStreams: readonly KernelMeshVertexStreamDesc[];
+}
+
+function buildLegacyVcStreams(
+  n: number,
+  extraStream: KernelMeshVertexStreamDesc | undefined,
+): readonly KernelMeshVertexStreamDesc[] {
+  return [
     {
       offset: 0,
       size: n * 12,
@@ -610,8 +660,266 @@ export function buildLegacyVertexColorCompanionMesh(
       arrayStride: 8,
       attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x2' }],
     },
-    ...(uvs ? [uvs.stream] : []),
+    ...(extraStream ? [extraStream] : []),
   ];
+}
+
+function hasCompleteWindow(
+  w: KernelMeshAttributeWindowLike,
+  n: number,
+  minComponents: number,
+): boolean {
+  return (
+    n > 0 &&
+    w.count >= n &&
+    w.components >= minComponents &&
+    w.offset >= 0 &&
+    w.stride >= minComponents &&
+    w.offset + (n - 1) * w.stride + minComponents <= w.data.length
+  );
+}
+
+function matchesInterleaved16Window(
+  w: KernelMeshAttributeWindowLike | undefined,
+  verts: Float32Array,
+  offset: number,
+): boolean {
+  return w !== undefined && w.data === verts && w.stride === 16 && w.offset === offset;
+}
+
+function isCanonicalLegacyVc16(
+  mesh: MeshAsset,
+  n: number,
+  pw: KernelMeshAttributeWindowLike,
+  nw: KernelMeshAttributeWindowLike | undefined,
+  uw: KernelMeshAttributeWindowLike | undefined,
+  cw: KernelMeshAttributeWindowLike | undefined,
+): boolean {
+  const verts = mesh.vertices;
+  if (verts.length < n * 16 || cw?.components !== 4) return false;
+  return (
+    matchesInterleaved16Window(pw, verts, 0) &&
+    matchesInterleaved16Window(nw, verts, 3) &&
+    matchesInterleaved16Window(uw, verts, 6) &&
+    matchesInterleaved16Window(cw, verts, 12)
+  );
+}
+
+function encodeLegacyVcAlpha(a: number): number {
+  const af = Math.fround(a);
+  return 3.0 + (af < 0 ? 0 : af > 1 ? 1 : af);
+}
+
+function packLegacyVcCanonical16Direct(srcF: Float32Array, split: Float32Array, n: number): void {
+  const srcU = new Uint32Array(srcF.buffer, srcF.byteOffset, srcF.length);
+  const dstU = new Uint32Array(split.buffer, split.byteOffset, n * 12);
+  const ntB = n * 3;
+  const uvB = n * 10;
+  for (let v = 0; v < n; v++) {
+    const s = v * 16;
+    const p = v * 3;
+    const nt = ntB + v * 7;
+    const uv = uvB + v * 2;
+    dstU[p] = srcU[s] as number;
+    dstU[p + 1] = srcU[s + 1] as number;
+    dstU[p + 2] = srcU[s + 2] as number;
+    dstU[nt] = srcU[s + 3] as number;
+    dstU[nt + 1] = srcU[s + 4] as number;
+    dstU[nt + 2] = srcU[s + 5] as number;
+    dstU[nt + 3] = srcU[s + 12] as number;
+    dstU[nt + 4] = srcU[s + 13] as number;
+    dstU[nt + 5] = srcU[s + 14] as number;
+    const a = srcF[s + 15] as number;
+    split[nt + 6] = 3.0 + (a < 0 ? 0 : a > 1 ? 1 : a);
+    dstU[uv] = srcU[s + 6] as number;
+    dstU[uv + 1] = srcU[s + 7] as number;
+  }
+}
+
+function packLegacyVcPositions(
+  split: Float32Array,
+  n: number,
+  pw: KernelMeshAttributeWindowLike,
+): void {
+  if (pw.data instanceof Float32Array && pw.stride === 3) {
+    split.set(pw.data.subarray(pw.offset, pw.offset + n * 3), 0);
+    return;
+  }
+  const { data, offset, stride } = pw;
+  for (let v = 0; v < n; v++) {
+    const s = offset + v * stride;
+    const p = v * 3;
+    split[p] = data[s] as number;
+    split[p + 1] = data[s + 1] as number;
+    split[p + 2] = data[s + 2] as number;
+  }
+}
+
+function packLegacyVcUvs(
+  split: Float32Array,
+  n: number,
+  uvB: number,
+  uw: KernelMeshAttributeWindowLike | undefined,
+): void {
+  if (uw === undefined) return;
+  if (uw.data instanceof Float32Array && uw.stride === 2) {
+    split.set(uw.data.subarray(uw.offset, uw.offset + n * 2), uvB);
+    return;
+  }
+  const { data, offset, stride } = uw;
+  for (let v = 0; v < n; v++) {
+    const s = offset + v * stride;
+    const d = uvB + v * 2;
+    split[d] = data[s] as number;
+    split[d + 1] = data[s + 1] as number;
+  }
+}
+
+function writeLegacyVcNormals(
+  split: Float32Array,
+  n: number,
+  ntB: number,
+  nw: KernelMeshAttributeWindowLike | undefined,
+): void {
+  if (nw === undefined) {
+    for (let v = 0; v < n; v++) split[ntB + v * 7 + 1] = 1;
+    return;
+  }
+  const { data, offset, stride } = nw;
+  for (let v = 0; v < n; v++) {
+    const ns = offset + v * stride;
+    const nt = ntB + v * 7;
+    split[nt] = data[ns] as number;
+    split[nt + 1] = data[ns + 1] as number;
+    split[nt + 2] = data[ns + 2] as number;
+  }
+}
+
+function writeLegacyVcWhiteFallback(split: Float32Array, n: number, ntB: number): void {
+  // UE 5.9 GNullColorVertexBuffer semantics: missing color buffer defaults to opaque white RGBA(1,1,1,1).
+  for (let v = 0; v < n; v++) {
+    const nt = ntB + v * 7;
+    split[nt + 3] = 1;
+    split[nt + 4] = 1;
+    split[nt + 5] = 1;
+    split[nt + 6] = 4.0;
+  }
+}
+
+function writeLegacyVcColors(
+  split: Float32Array,
+  n: number,
+  ntB: number,
+  cw: KernelMeshAttributeWindowLike,
+  srgb: boolean,
+): void {
+  const { data, offset, stride, components } = cw;
+  const sc = colorComponentScale(data);
+  const hasAlpha = components >= 4;
+  for (let v = 0; v < n; v++) {
+    const cs = offset + v * stride;
+    const nt = ntB + v * 7;
+    const r = (data[cs] as number) * sc;
+    const g = (data[cs + 1] as number) * sc;
+    const b = (data[cs + 2] as number) * sc;
+    const a = hasAlpha ? (data[cs + 3] as number) * sc : 1;
+    split[nt + 3] = srgb ? srgbToLin(r) : r;
+    split[nt + 4] = srgb ? srgbToLin(g) : g;
+    split[nt + 5] = srgb ? srgbToLin(b) : b;
+    split[nt + 6] = encodeLegacyVcAlpha(a);
+  }
+}
+
+function packLegacyVcGeneralDirect(
+  split: Float32Array,
+  n: number,
+  pw: KernelMeshAttributeWindowLike,
+  nw: KernelMeshAttributeWindowLike | undefined,
+  uw: KernelMeshAttributeWindowLike | undefined,
+  cw: KernelMeshAttributeWindowLike | undefined,
+  srgb: boolean,
+): void {
+  const ntB = n * 3;
+  const uvB = n * 10;
+  packLegacyVcPositions(split, n, pw);
+  packLegacyVcUvs(split, n, uvB, uw);
+  writeLegacyVcNormals(split, n, ntB, nw);
+  if (cw === undefined) writeLegacyVcWhiteFallback(split, n, ntB);
+  else writeLegacyVcColors(split, n, ntB, cw, srgb);
+}
+
+function resolveOptionalLegacyVcWindow(
+  win: KernelMeshAttributeWindowLike | undefined,
+  n: number,
+  minComponents: number,
+): KernelMeshAttributeWindowLike | null | undefined {
+  if (win === undefined || win.count === 0) return undefined;
+  return hasCompleteWindow(win, n, minComponents) ? win : null;
+}
+
+/**
+ * Single-pass direct packer for static split `legacyvc` meshes (pos / normal+encodedColor / uv [+ extra UVs]).
+ * Matches UE 5.9 `InitFromDynamicVertex` single-pass stream transcoding and `GNullColorVertexBuffer`
+ * white fallback when color is absent, while falling back to the legacy path on indexed strips,
+ * `tangentFrame`-encoded normals, or truncated attribute windows.
+ */
+export function packLegacyVcSplitDirect(
+  mesh: MeshAsset,
+  getWin: (k: string) => KernelMeshAttributeWindowLike | undefined,
+): PackedLegacyVcSplitPayload | undefined {
+  const firstTopo = mesh.submeshes?.[0]?.topology;
+  if (mesh.indices?.length && (firstTopo === 'triangle-strip' || firstTopo === 'line-strip')) {
+    return undefined;
+  }
+  if (mesh.attributes?.tangentFrame !== undefined || getWin('tangentFrame') !== undefined) {
+    return undefined;
+  }
+  const pw = getWin('position');
+  if (!pw || !hasCompleteWindow(pw, pw.count, 3)) return undefined;
+  const n = pw.count;
+  const validNorm = resolveOptionalLegacyVcWindow(getWin('normal'), n, 3);
+  const validUv = resolveOptionalLegacyVcWindow(getWin('uv'), n, 2);
+  const rawColor = getWin('color');
+  const colorMinComps = rawColor !== undefined && rawColor.components >= 4 ? 4 : 3;
+  const validColor = resolveOptionalLegacyVcWindow(rawColor, n, colorMinComps);
+  if (validNorm === null || validUv === null || validColor === null) return undefined;
+  const srgb =
+    validColor !== undefined &&
+    ((mesh as { readonly colorColorSpace?: string }).colorColorSpace === 'srgb' ||
+      validColor.data instanceof Uint8Array ||
+      validColor.data instanceof Uint8ClampedArray);
+  const bf = n * 12;
+  const uvs = packExtraUvStream(getWin, n, bf * 4);
+  const split = new Float32Array(bf + (uvs ? uvs.bytes.byteLength >> 2 : 0));
+  if (!srgb && isCanonicalLegacyVc16(mesh, n, pw, validNorm, validUv, validColor)) {
+    packLegacyVcCanonical16Direct(mesh.vertices, split, n);
+  } else {
+    packLegacyVcGeneralDirect(split, n, pw, validNorm, validUv, validColor, srgb);
+  }
+  if (uvs) new Uint8Array(split.buffer, bf * 4, uvs.bytes.byteLength).set(uvs.bytes);
+  return {
+    vertexCount: n,
+    splitVertexData: split,
+    vertexStreams: buildLegacyVcStreams(n, uvs?.stream),
+  };
+}
+
+export function buildLegacyVertexColorCompanionMesh(
+  vcMeshKey: import('@forgeax/engine-shader/kernel-srp').KernelResourceKey,
+  meshInput: import('@forgeax/engine-shader/kernel-srp').KernelStandardMeshInput & {
+    readonly vertexLayoutId?: number;
+    readonly vertexBufferUsage?: number;
+  },
+  getWin?: (k: string) => KernelMeshAttributeWindowLike | undefined,
+): import('@forgeax/engine-shader/kernel-srp').KernelStandardMeshInput {
+  const base12 = meshInput.vertices;
+  const n = Math.floor(base12.length / 12);
+  const bf = n * 12;
+  const uvs = getWin ? packExtraUvStream(getWin, n, bf * 4) : undefined;
+  const split = new Float32Array(bf + (uvs ? uvs.bytes.byteLength >> 2 : 0));
+  writeStaticSplitStreams(base12, split, n);
+  if (uvs) new Uint8Array(split.buffer, bf * 4, uvs.bytes.byteLength).set(uvs.bytes);
+  const streams = buildLegacyVcStreams(n, uvs?.stream);
   const { vertexLayoutId: _vl, vertexBufferUsage: _vu, ...rest } = meshInput;
   return {
     ...rest,
@@ -635,4 +943,28 @@ export function patchLegacyVertexColorInterleavedAll(
     cw.data instanceof Uint8ClampedArray;
   const colors = extractLinearColors(cw, srgb, n);
   if (colors) writeLinearColorsToBase12(dstBase12, n, colors);
+}
+
+/** Reuse the validated skin proof. Keep the twelve surface words bit-exact,
+ * including any vertex-color payload. Never interpret the joint bytes as a float. */
+export function packUniformSingleWeight(
+  vertices: Float32Array,
+  singleJointMax: number | undefined,
+): Float32Array | undefined {
+  if (
+    singleJointMax === undefined ||
+    singleJointMax >= SKIN_UNIFORM_TASK_MAX_JOINTS ||
+    vertices.length === 0 ||
+    vertices.length % 20 !== 0
+  )
+    return undefined;
+  const src = new Uint32Array(vertices.buffer, vertices.byteOffset, vertices.length);
+  const stride = SINGLE_WEIGHT_VERTEX_BYTES / 4;
+  const out = new Uint32Array((vertices.length / 20) * stride);
+  const bytes = new Uint8Array(out.buffer);
+  for (let i = 0, j = 0; i < vertices.length; i += 20, j += stride) {
+    for (let k = 0; k < 12; k++) out[j + k] = src[i + k] as number;
+    for (let k = 0; k < 4; k++) bytes[(j + 12) * 4 + k] = vertices[i + 12 + k] as number;
+  }
+  return new Float32Array(out.buffer);
 }

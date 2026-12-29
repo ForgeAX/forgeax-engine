@@ -1,39 +1,31 @@
 #!/usr/bin/env bash
-# packages/render-wasm/build.sh — wasm-pack build entry (plan-strategy D-P1 + D-P3 +
-# research F-4 wasm-pack --target web + F-5 Vite ?url consumption).
+# packages/render-wasm/build.sh — wasm-pack build entry for full + modular WASM variants.
 #
 # Production-form contract:
 # - --target web outputs an ES module + manual instantiation glue + the
-#   `pkg/render_wasm.js` default `init(input?)` export. The TS shim layer
-#   (src/index.ts ensureReady singleton wrapper, w3) consumes this via Vite ?url.
-# - --release is the wasm-pack default; the [profile.release] in Cargo.toml
-#   (opt-level=3 + lto=fat + codegen-units=1 + strip=debuginfo + wasm-opt -Oz
-#   override) is the size-budget knob honoured here.
-# - pkg/ output is NOT committed to git (ufbx-style release; see .gitignore).
-#   wasm-bindgen emits pkg/ as an inseparable .wasm + .js glue + .d.ts set, so
-#   committing "just the text" reintroduced .d.ts-vs-rhi.rs drift. Instead the
-#   whole pkg/ is published to the `wasm-artifacts` GitHub Release (content-keyed,
-#   see scripts/content-key.mjs) by the publish-render-wasm-release CI job, and
-#   no-Rust consumers hydrate pkg/ via `pnpm -F @forgeax/engine-render-wasm
-#   fetch-wasm` (scripts/fetch-wasm.mjs; also run non-fatally by root postinstall).
-#
-# Outputs to ./pkg/ (.wasm + .d.ts + .js glue + package.json).
-#
-# When to re-run: only when packages/render-wasm/src or Cargo.toml has been modified.
+#   `render_wasm.js` default `init(input?)` export.
+# - Emits:
+#     * ./pkg/           (full compatibility bundle: webgpu + webgl2 + shader-composer)
+#     * ./pkg/webgpu/    (lean WebGPU-only runtime: no WebGL2/glow/wgpu-core, no Naga/naga_oil)
+#     * ./pkg/webgl2/    (WebGL2 fallback runtime: no Naga/naga_oil composition)
+#     * ./pkg/composer/  (Naga + naga_oil shader composer: no wgpu/kernel runtime)
+#     * ./pkg/wechat/    (linked WeChat carrier built by scripts/build-wechat.mjs)
+# - Runs system binaryen wasm-opt -Oz --strip-debug --strip-producers when available
+#   so custom (name) and producers sections drop to 0 B in production WASM artifacts.
+# - pkg/ output is NOT committed to git (see .gitignore). CI publishes the whole pkg/
+#   as one content-keyed tarball to the `wasm-artifacts` GitHub Release.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# Surface explicit failure when toolchain is missing (charter proposition 4).
 if ! command -v rustc >/dev/null 2>&1; then
   echo "[render-wasm] rustc not found on PATH." >&2
   echo "  install: see https://rustup.rs" >&2
   exit 1
 fi
 
-# Assert rustc >= 1.93 (plan-strategy D-P3: wgpu 30 requires rust-version 1.93).
 RUSTC_VERSION="$(rustc --version | awk '{print $2}')"
 RUSTC_MAJOR="$(echo "$RUSTC_VERSION" | cut -d. -f1)"
 RUSTC_MINOR="$(echo "$RUSTC_VERSION" | cut -d. -f2)"
@@ -58,34 +50,51 @@ if ! rustup target list --installed 2>/dev/null | grep -q '^wasm32-unknown-unkno
   exit 1
 fi
 
-# wasm-pack build defaults to the release profile; --target web aligns with
-# the production lazy-import shape consumed by the TS shim ensureReady wrapper.
-CARGO_ENCODED_RUSTFLAGS="$(node "$SCRIPT_DIR/../../scripts/lib/rust-build-paths.mjs" "$SCRIPT_DIR/../..")" \
-  wasm-pack build --target web --out-dir "$SCRIPT_DIR/pkg" --release
+RUSTFLAGS_ENV="$(node "$SCRIPT_DIR/../../scripts/lib/rust-build-paths.mjs" "$SCRIPT_DIR/../..")"
+WASM_OPT_MODE="${FORGEAX_RENDER_WASM_OPT_MODE:-${FORGEAX_WGPU_WASM_OPT_MODE:-auto}}"
+if [ "$WASM_OPT_MODE" != "auto" ] && [ "$WASM_OPT_MODE" != "disabled" ]; then
+  echo "[render-wasm] unsupported FORGEAX_RENDER_WASM_OPT_MODE=$WASM_OPT_MODE (expected auto or disabled)" >&2
+  exit 1
+fi
+
+optimize_and_verify() {
+  local wasm_file="$1"
+  if [ "$WASM_OPT_MODE" = "disabled" ]; then
+    echo "[render-wasm] wasm-opt disabled by the canonical source-build contract ($wasm_file)"
+  elif command -v wasm-opt >/dev/null 2>&1; then
+    echo "[render-wasm] running system wasm-opt -Oz --strip-debug --strip-producers on $wasm_file ..."
+    wasm-opt -Oz --strip-debug --strip-producers \
+      --enable-bulk-memory --enable-multivalue --enable-reference-types \
+      "$wasm_file" -o "$wasm_file"
+    echo "[render-wasm] wasm-opt done: $wasm_file"
+  else
+    echo "[render-wasm] wasm-opt not found on PATH, skipping post-optimisation (dev build only)"
+  fi
+  node --input-type=module -e \
+    'import { readFileSync } from "node:fs"; import { assertPortableRustArtifact } from "../../scripts/lib/rust-build-paths.mjs"; assertPortableRustArtifact(readFileSync(process.argv[1]));' \
+    "$wasm_file"
+}
+
+build_variant() {
+  local label="$1"
+  local out_dir="$2"
+  shift 2
+  echo "[render-wasm] building variant '$label' -> $out_dir"
+  CARGO_ENCODED_RUSTFLAGS="$RUSTFLAGS_ENV" \
+    wasm-pack build --target web --out-dir "$out_dir" --release -- "$@"
+  optimize_and_verify "$out_dir/render_wasm_bg.wasm"
+}
+
+# Build the full compatibility bundle first, then modular split variants.
+# Preserve pkg/wechat/ across the root wasm-pack out-dir step (build-wechat runs after).
+build_variant "full" "$SCRIPT_DIR/pkg" --features full
 cp "$SCRIPT_DIR/README.md" "$SCRIPT_DIR/pkg/README.md"
 cp "$SCRIPT_DIR/README.zh-CN.md" "$SCRIPT_DIR/pkg/README.zh-CN.md"
 
-# Post-optimise with system binaryen wasm-opt if available (bug-20260512):
-# wasm-pack's bundled binaryen is too old for wgpu multi-table WASM output, so
-# Cargo.toml sets wasm-opt=false; CI installs binaryen (>= 116) via apt before this
-# script runs, giving the extra -Oz pass. Local builds without binaryen skip silently.
-WASM_FILE="$SCRIPT_DIR/pkg/render_wasm_bg.wasm"
-WASM_OPT_MODE="${FORGEAX_RENDER_WASM_OPT_MODE:-${FORGEAX_WGPU_WASM_OPT_MODE:-auto}}"
-if [ "$WASM_OPT_MODE" = "disabled" ]; then
-  echo "[render-wasm] wasm-opt disabled by the canonical source-build contract"
-elif [ "$WASM_OPT_MODE" != "auto" ]; then
-  echo "[render-wasm] unsupported FORGEAX_RENDER_WASM_OPT_MODE=$WASM_OPT_MODE (expected auto or disabled)" >&2
-  exit 1
-elif command -v wasm-opt >/dev/null 2>&1; then
-  echo "[render-wasm] running system wasm-opt -Oz ..."
-  wasm-opt -Oz --enable-bulk-memory --enable-multivalue --enable-reference-types \
-    "$WASM_FILE" -o "$WASM_FILE"
-  echo "[render-wasm] wasm-opt done"
-else
-  echo "[render-wasm] wasm-opt not found on PATH, skipping post-optimisation (dev build only)"
-fi
+build_variant "webgpu" "$SCRIPT_DIR/pkg/webgpu" --no-default-features --features webgpu
+build_variant "webgl2" "$SCRIPT_DIR/pkg/webgl2" --no-default-features --features webgl2
+build_variant "composer" "$SCRIPT_DIR/pkg/composer" --no-default-features --features shader-composer
 
-# Publish the generated bytes and glue as one immutable, content-keyed receipt.
-node --input-type=module -e 'import { readFileSync } from "node:fs"; import { assertPortableRustArtifact } from "../../scripts/lib/rust-build-paths.mjs"; assertPortableRustArtifact(readFileSync("pkg/render_wasm_bg.wasm"));'
+# Build the linked WeChat carrier and emit verified provenance for every bundle.
 node "$SCRIPT_DIR/scripts/build-wechat.mjs"
 node "$SCRIPT_DIR/scripts/provenance.mjs"

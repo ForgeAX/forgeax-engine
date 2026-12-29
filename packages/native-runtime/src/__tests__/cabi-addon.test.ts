@@ -792,4 +792,46 @@ describe('createCabiNativeAddon', () => {
     expect(calls.find((c) => c.name === 'kernelEnablePassTiming')?.args.slice(1)).toEqual([128, 4]);
     k.dispose();
   });
+
+  it('fast-paths empty resource_requests, resource_errors, and boolean is_compositor_active after flushing mutations', () => {
+    const { host, calls } = createMockCAbiHost();
+    let reqJson = '[]';
+    let errJson = '[]';
+    let compJson = 'true';
+    const addon = createCabiNativeAddon({
+      ...host,
+      uiQueryJson: (d, op, argsJson) => {
+        calls.push({ name: 'uiQueryJson', args: [d, op, argsJson] });
+        if (op === 'resource_requests') return reqJson;
+        if (op === 'resource_errors') return errJson;
+        if (op === 'is_compositor_active') return compJson;
+        return 'null';
+      },
+    });
+    const doc = new addon.NativeUiDocument('<div/>', 320, 240, 1, new Uint8Array(0));
+    doc.set_style(1n, 'opacity', '1', '');
+    const reqEmpty = doc.resource_requests();
+    const errEmpty = doc.resource_errors();
+    expect(reqEmpty).toBeInstanceOf(Uint32Array);
+    expect(reqEmpty.length).toBe(0);
+    expect(errEmpty).toEqual([]);
+    expect(doc.is_compositor_active?.()).toBe(true);
+    const flushIdx = calls.findIndex((c) => c.name === 'uiApplyMutations');
+    const queryIdx = calls.findIndex((c) => c.name === 'uiQueryJson');
+    expect(flushIdx).toBeGreaterThanOrEqual(0);
+    expect(flushIdx).toBeLessThan(queryIdx);
+
+    reqJson = '[7, 9]';
+    errJson = '["https://example.com/a.png","404"]';
+    compJson = 'false';
+    const reqNonEmpty = doc.resource_requests();
+    const errNonEmpty = doc.resource_errors();
+    expect(Array.from(reqNonEmpty)).toEqual([7, 9]);
+    expect(errNonEmpty).toEqual(['https://example.com/a.png', '404']);
+    expect(doc.is_compositor_active?.()).toBe(false);
+    // Returned arrays remain independently owned.
+    errEmpty.push('mutated');
+    expect(doc.resource_errors()).toEqual(['https://example.com/a.png', '404']);
+    doc.free();
+  });
 });

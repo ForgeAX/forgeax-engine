@@ -10,6 +10,7 @@ export function HeaderPersistentStatusTooltip({
   action,
   statusAriaLabel,
   resetKey,
+  defaultOpen = true,
   children,
 }: {
   title: ReactNode;
@@ -18,14 +19,26 @@ export function HeaderPersistentStatusTooltip({
   statusAriaLabel: string;
   /** When this value changes, the banner opens again. */
   resetKey?: string;
+  /** Set false when another surface (e.g. Scene overlay) owns the expanded error presentation. */
+  defaultOpen?: boolean;
   children: ReactNode;
 }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(defaultOpen);
 
   useEffect(() => {
-    setOpen(true);
-  }, [resetKey]);
+    setOpen(defaultOpen);
+  }, [resetKey, defaultOpen]);
+
+  useEffect(() => {
+    const root = globalThis.document?.documentElement;
+    if (!root || !open) return undefined;
+    // Keep top-right error notices stacked below an open persistent header banner.
+    root.style.setProperty('--fx-error-notice-top', '184px');
+    return () => {
+      root.style.removeProperty('--fx-error-notice-top');
+    };
+  }, [open]);
 
   if (!open) {
     return (

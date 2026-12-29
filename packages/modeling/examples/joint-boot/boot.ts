@@ -1,5 +1,5 @@
 import type { MeshJob } from '@forgeax/engine-modeling/tools';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import type { SessionFactory } from '../case/record.ts';
 import { MECH } from '../mech-gt/proportions.ts';
 

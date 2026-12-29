@@ -1,5 +1,6 @@
 import { type BakeSettings, proceduralMaterials, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling/bake';
-import { type DomainRegion, type Model, model, type Point2, sel, type SurfacePatch, type Tuple3 } from '@forgeax/engine-modeling';
+import { type DomainRegion, type Model, model, type Point2, sel, type SurfacePatch } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { nurbs } from '@forgeax/engine-modeling/surface';
 import { cutPanelLine, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { MeshLodLevel } from '@forgeax/engine-types';

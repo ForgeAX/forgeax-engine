@@ -6,6 +6,7 @@ pub mod interference;
 pub mod motion_space;
 pub mod quality_report;
 pub mod shut_lines;
+pub mod solid_queries;
 pub mod tri_bvh;
 pub mod validate_core;
 pub mod visibility;

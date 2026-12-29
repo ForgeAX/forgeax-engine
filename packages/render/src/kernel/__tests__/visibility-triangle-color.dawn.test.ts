@@ -1,6 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import {
@@ -15,6 +16,7 @@ import { createOwnedHeadlessKernel } from './owned-kernel.fixture';
 it('preserves local triangle colors when removing a different draw compacts the hit rows', async () => {
   const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba8unorm',
   }).unwrap();
@@ -148,6 +150,7 @@ function createHouseScene() {
 it('tracks emitted triangles across material slices and traversal modes', async () => {
   const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba8unorm',
   }).unwrap();
@@ -286,6 +289,7 @@ it('tracks emitted triangles across material slices and traversal modes', async 
 it('does not project hidden cluster IDs onto a nearer ordinary visibility winner', async () => {
   const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba8unorm',
   }).unwrap();

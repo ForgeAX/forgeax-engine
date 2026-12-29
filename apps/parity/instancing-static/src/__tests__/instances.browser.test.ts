@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import testQuality from '../../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { World } from '@forgeax/engine-ecs';
@@ -147,7 +148,7 @@ describe('parity-instancing-static Browser WebGPU population acceptance', () => 
       canvas.style.display = 'block';
       document.body.append(canvas);
 
-      const created = await createKernelCompatRenderer(canvas, {
+      const created = await createKernelCompatRenderer(canvas, { renderPlugins: [standard3dBrowserPlugin()],
         bundler: { shaderManifestUrl: '/shaders/manifest.json' },
       });
       expect(created.ok).toBe(true);

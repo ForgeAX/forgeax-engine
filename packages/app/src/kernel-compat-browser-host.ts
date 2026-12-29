@@ -33,6 +33,10 @@ export async function constructKernelBrowserRendererHost(
   >['gpuDeviceObserver'],
   water?: CreateKernelSurfaceSubsystem,
   assetDecoderContributions?: readonly AssetDecoderContributionRef[],
+  renderPlugins?: NonNullable<Parameters<typeof createKernelCompatRenderer>[1]>['renderPlugins'],
+  targetCapabilities?: NonNullable<
+    Parameters<typeof createKernelCompatRenderer>[1]
+  >['targetCapabilities'],
 ): Promise<Result<KernelCompatBrowserRendererHost, EngineEnvironmentError>> {
   try {
     const compat = await createKernelCompatRenderer(canvas, {
@@ -40,6 +44,8 @@ export async function constructKernelBrowserRendererHost(
       ...buildKernelCompatOptions(canvas, rendererOpts, bundler),
       ...(assets === undefined ? {} : { assets }),
       ...(assetDecoderContributions === undefined ? {} : { assetDecoderContributions }),
+      ...(renderPlugins === undefined ? {} : { renderPlugins }),
+      ...(targetCapabilities === undefined ? {} : { targetCapabilities }),
       ...(gpuDeviceObserver === undefined ? {} : { gpuDeviceObserver }),
       pickViewportHit: pickViewportHitEntity,
     });

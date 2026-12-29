@@ -133,3 +133,24 @@ export * from './reimport-reuse-meta.js';
 export * from './source-key.js';
 // Node transform decomposer (w11).
 export * from './transform.js';
+
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+
+/** Descriptor plugin for glTF 2.0 / GLB decoding and asset-pack conversion. */
+export function gltfDecoderPlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.gltf.decoder',
+      displayName: 'glTF 2.0 Decoder',
+      realm: 'shared',
+      origin: 'engine',
+      summary: 'glTF 2.0 and GLB container decoding, Draco support, and asset-pack bridging.',
+    },
+    {
+      name: 'gltf-decoder',
+      apply() {
+        // Pure decoder library; zero startup work.
+      },
+    },
+  );
+}

@@ -10,15 +10,15 @@ import type {
   CloudParameterValue,
 } from './cloud-contracts.js';
 
-interface CloudOptions {
-  readonly model: CloudMaterialSource['model'];
+type CloudOptions = Omit<CloudMaterialSource, 'version' | 'parameters'> & {
   readonly parameters?: CloudMaterialSource['parameters'];
-}
-export function cloud({ model, parameters = {} }: CloudOptions) {
+};
+
+export function cloud({ source, parameters = {}, settings }: CloudOptions) {
   return {
     kind: 'cloud-material',
     execution: 'cooked',
-    source: { version: 1, model, parameters },
+    source: { version: 2, source, parameters, ...(settings === undefined ? {} : { settings }) },
   } as const;
 }
 
@@ -42,7 +42,7 @@ export function cloudInstance<TParameters extends Readonly<Record<string, CloudP
     kind: 'cloud-material-instance',
     execution: 'cooked',
     source: {
-      version: 1,
+      version: 2,
       material,
       parameters,
       overrides: (overrides ?? {}) as Readonly<Record<string, CloudParameterValue>>,

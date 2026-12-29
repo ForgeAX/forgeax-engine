@@ -323,3 +323,101 @@ it('addresses changed presentation matrices in query order across unavailable po
     await ctx.fiber.dispose();
   }
 });
+
+it('handles pre-tick plus fixed-tick overlap and resets stopped entities outside frameArena', async () => {
+  const world = new World();
+  const ctx = await createWorldContext(world, [scenePlugin()]);
+  const entity = world
+    .spawn(
+      { component: Transform, data: { pos: [0, 0, 0] } },
+      { component: TransformInterpolation, data: {} },
+    )
+    .unwrap();
+  let fixedPos = 0;
+  let active = true;
+  world
+    .addSystem(
+      FixedUpdate,
+      defineSystem({
+        name: 'overlap-fixed-move',
+        queries: [],
+        fn: () => {
+          if (!active) return;
+          fixedPos += 2;
+          world.set(entity, Transform, { pos: [fixedPos, 0, 0] }).unwrap();
+        },
+      }),
+    )
+    .unwrap();
+  try {
+    world.update(2 / 60).unwrap();
+    // Pre-tick author discontinuity followed by a fixed-tick write on the same entity.
+    world.set(entity, Transform, { pos: [10, 0, 0] }).unwrap();
+    world.update(1 / 60).unwrap();
+    // One step behind simulation: pre-tick captured 10, fixed tick wrote 6, overstep is 0.
+    expect(x(world, entity)).toBeCloseTo(10, 5);
+    world.update(1 / 120).unwrap();
+    const mid = x(world, entity);
+    expect(mid).toBeCloseTo(8, 5);
+    // Stop moving; presentation must settle back to the simulation world pose.
+    active = false;
+    world.update(1 / 60).unwrap();
+    expect(x(world, entity)).toBeCloseTo(6, 5);
+    expect(world.get(entity, GlobalTransform).unwrap().presentation[12]).toBeCloseTo(6, 5);
+    // Direct publishPresentationTransforms call outside frameArena also succeeds.
+    const { publishPresentationTransforms } = await import('../presentation');
+    publishPresentationTransforms(world);
+    expect(x(world, entity)).toBeCloseTo(6, 5);
+  } finally {
+    await ctx.fiber.dispose();
+  }
+});
+
+it('normalizes equal non-unit and slightly-off-unit rotations during interpolation', async () => {
+  const world = new World();
+  const ctx = await createWorldContext(world, [scenePlugin()]);
+  const entity = world
+    .spawn(
+      { component: Transform, data: { pos: [0, 0, 0], quat: [0, 2, 0, 0] } },
+      { component: TransformInterpolation, data: {} },
+    )
+    .unwrap();
+  const nearUnit = world
+    .spawn(
+      { component: Transform, data: { pos: [0, 0, 0], quat: [0, 1.0000004, 0, 0] } },
+      { component: TransformInterpolation, data: {} },
+    )
+    .unwrap();
+  let step = 0;
+  world
+    .addSystem(
+      FixedUpdate,
+      defineSystem({
+        name: 'non-unit-rot-move',
+        queries: [],
+        fn: () => {
+          step += 1;
+          world.set(entity, Transform, { pos: [step, 0, 0] }).unwrap();
+          world.set(nearUnit, Transform, { pos: [step, 0, 0] }).unwrap();
+        },
+      }),
+    )
+    .unwrap();
+  try {
+    world.update(2 / 60).unwrap();
+    world.update(1 / 120).unwrap();
+    const matrix = readPresentationWorldMatrix(world, entity);
+    expect(matrix).toBeDefined();
+    // Normalized [0, 2, 0, 0] is a 180-degree Y rotation: diag(-1, 1, -1).
+    expect(matrix?.[0]).toBeCloseTo(-1, 5);
+    expect(matrix?.[5]).toBeCloseTo(1, 5);
+    expect(matrix?.[10]).toBeCloseTo(-1, 5);
+    const nearMatrix = readPresentationWorldMatrix(world, nearUnit);
+    expect(nearMatrix).toBeDefined();
+    // Equal slightly-off-unit quaternions still go through quat.slerp/nlerp normalization.
+    expect(nearMatrix?.[0]).toBe(-1);
+    expect(nearMatrix?.[10]).toBe(-1);
+  } finally {
+    await ctx.fiber.dispose();
+  }
+});

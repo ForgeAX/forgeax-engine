@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
-import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir, totalmem } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -16,7 +16,11 @@ import { sha256 } from '@forgeax/engine-types';
 import type { JSHandle } from 'playwright';
 import { WebSocket, WebSocketServer } from 'ws';
 import { animationPlayback, environmentAnimationPlayback } from './animation-playback.js';
-import type { BrowserCapture, BrowserCaptureSession } from './browser-capture.js';
+import type {
+  BrowserCapture,
+  BrowserCaptureSession,
+  BrowserExecutionTarget,
+} from './browser-capture.js';
 import { captureRenderFailure, type LatchedShaderError } from './capture-render-failure.js';
 import { backendHeapEnv, stopChildProcess } from './child-process.js';
 import { liveDevBrowserHeadless } from './chromium-sandbox.js';
@@ -39,6 +43,7 @@ import {
   commandError,
   createLiveDevClient,
   currentLiveDevBuild,
+  isReadOnlyLibraryFailure,
   LIVE_DEV_POLL_INTERVAL_MS,
   LIVE_READY_WAIT_MS,
   type LiveDevBackend,
@@ -89,7 +94,11 @@ import {
   parseLookRequest,
   resolveLookStartupWaitMs,
 } from './live-look.js';
-import { liveProjectReadyLogLine, readLiveProjectInputs } from './live-project-inputs.js';
+import {
+  createFastImmutableRunSnapshot,
+  liveProjectReadyLogLine,
+  readLiveProjectInputs,
+} from './live-project-inputs.js';
 import { probeLoopbackPort, readLoopbackJson, writeLoopbackJson } from './loopback.js';
 import type { LuminanceObservation } from './luminance-heatmap.js';
 import type { PlayOptions } from './play.js';
@@ -104,12 +113,6 @@ import {
 } from './startup-budget.js';
 import { logLiveInputTiming, traceDevStartup } from './startup-timing.js';
 import { TargetRequests } from './target-requests.js';
-import type {
-  BrowserCarrierAdapter,
-  BrowserCarrierRunIdentity,
-  BrowserCarrierTarget,
-  BrowserExecutionTarget,
-} from './tools/display-carrier.js';
 import type { CommandError } from './types.js';
 import { completeCommand, rejectCommand } from './types.js';
 
@@ -142,9 +145,7 @@ export interface LiveDevStatus {
   readonly backendRequested: LiveDevBackend;
   readonly backend: 'hardware' | 'software' | 'unknown';
   readonly fallbackReason: string | undefined;
-  readonly carrier: 'private-browser' | 'borrowed';
-  readonly carrierTarget: BrowserCarrierTarget | undefined;
-  readonly carrierFallbackReason: string | undefined;
+  readonly carrier: 'private-browser';
   readonly headless: boolean;
   readonly bridgeConnected: boolean;
   /**
@@ -158,11 +159,6 @@ export interface LiveDevStatus {
   readonly errorDetail?: ProjectChildStructuredError | undefined;
 }
 
-/**
- * Optional process-local carrier injection for an embedding Engine owner.
- * Detached CLI calls cannot serialize a browser adapter. An embedding owner
- * uses startLiveDev({ inProcess }) to retain the actual Page in its process.
- */
 export interface LiveDevDaemonOptions {
   /** Pin inputs and use detached Engine-owned resources, independent of presentation. */
   readonly snapshot?: boolean;
@@ -174,8 +170,6 @@ export interface LiveDevDaemonOptions {
   readonly animation?: AnimationPlaybackOptions;
   readonly rhiCapture?: boolean;
   readonly port?: number;
-  readonly carrier?: BrowserCarrierAdapter;
-  readonly carrierRun?: BrowserCarrierRunIdentity;
   /**
    * True when running inside the dedicated `--__forgeax-live-daemon` process.
    * Allows hosting the project Vite + Pack server directly in-process without
@@ -252,6 +246,8 @@ interface LiveDevDaemonState {
   readonly controlToken: string | undefined;
   executionRoot: string;
   inputSnapshot: Awaited<ReturnType<typeof createRunSnapshot>> | undefined;
+  readonly snapshotAbort: AbortController;
+  snapshotInFlight: Promise<unknown> | undefined;
   observation:
     | {
         capturedAt: string;
@@ -276,8 +272,6 @@ interface LiveDevDaemonState {
   readonly sessionPath: string;
   browser: BrowserCapture | undefined;
   pendingBrowserClose?: Promise<void> | undefined;
-  readonly carrier: BrowserCarrierAdapter | undefined;
-  readonly carrierRun: BrowserCarrierRunIdentity | undefined;
   readonly requestedWorkers: ExecutionWorkersOptions | undefined;
   readonly animation: AnimationPlaybackOptions;
   /** Attach the existing RHI recorder to the live App when explicitly requested. */
@@ -645,9 +639,7 @@ function rhiCaptureScript(runId: string): string {
   return `return (async () => {
     if (rhiCapture === undefined) return { ok: false, error: { code: 'capture-unavailable', hint: 'Start dev with RHI diagnostics enabled.' } };
     // Software WebGPU can need more than the recorder's 30 s default to
-    // snapshot a full live resource set. Keep this a bounded diagnostic wait,
-    // but align it with the route's 120 s bridge deadline rather than failing
-    // a valid capture midway through readback.
+    // snapshot a full live resource set.
     const captured = await rhiCapture.captureFrame({ snapshotTimeoutMs: 120_000 });
     if (!captured.ok) return { ok: false, error: captured.error };
     // Resumable chunked upload: renderer memory stays bounded to a few chunks.
@@ -971,7 +963,15 @@ function failedOwnerBridgeError(state: LiveDevDaemonState) {
   }
   const rootCause = extractRootCause(state.status.errorDetail ?? state.status.error);
   const baseHint = state.status.error ?? 'Project startup failed.';
-  const hint = formatLiveNotReadyHint(rootCause, baseHint, state.status.phase);
+  const suppressEditHint =
+    state.snapshot ||
+    isReadOnlyLibraryFailure(state.status.errorDetail) ||
+    isReadOnlyLibraryFailure(state.status.error);
+  const hint = formatLiveNotReadyHint(
+    rootCause,
+    baseHint,
+    suppressEditHint ? undefined : state.status.phase,
+  );
   const compactErrorDetail =
     state.status.errorDetail === undefined
       ? undefined
@@ -1609,13 +1609,6 @@ async function openOrReloadBrowserSession(
       ...ciCaptureViewport(),
       outputDir: liveArtifactDirectory(revision),
       ...(nextPageUrl === undefined ? {} : { serverUrl: nextPageUrl }),
-      ...(state.carrier === undefined
-        ? {}
-        : {
-            carrier: state.carrier,
-            carrierGeneration: state.status.generation,
-            ...(state.carrierRun === undefined ? {} : { carrierRun: state.carrierRun }),
-          }),
     }),
   );
   return false;
@@ -1648,8 +1641,6 @@ function applyBrowserReportToStatus(
     backend: browserReport.backend,
     fallbackReason: browserReport.fallbackReason,
     carrier: browserReport.carrier,
-    carrierTarget: browserReport.carrierTarget,
-    carrierFallbackReason: browserReport.carrierFallbackReason,
   };
 }
 
@@ -1687,8 +1678,6 @@ async function openSession(
     backend: 'unknown',
     fallbackReason: undefined,
     carrier: 'private-browser',
-    carrierTarget: undefined,
-    carrierFallbackReason: undefined,
     shaderError: undefined,
     errorDetail: undefined,
     // Keep a superseded predecessor's cause visible until this generation is ready.
@@ -1706,7 +1695,7 @@ async function openSession(
       if (state.browser !== undefined || aborted()) return;
       await ensureSessionBrowserCapture(state, aborted);
       if (aborted()) return;
-      if (state.carrier === undefined && state.status.headless) {
+      if (state.status.headless) {
         await traceDevStartup(
           'browser-warmup',
           () =>
@@ -1751,11 +1740,7 @@ async function openSession(
       attachSnapshotSessionListeners(state, activeSession, stopped);
     }
     applyBrowserReportToStatus(state, activeSession);
-    // A display host carrier owns the user's visible workspace and may be backgrounded
-    // while the CLI keeps running. Only the private-browser fallback is safe
-    // to foreground because it is Engine-owned for this run.
-    if (!state.status.headless && state.status.carrier === 'private-browser')
-      await activeSession.page.bringToFront();
+    if (!state.status.headless) await activeSession.page.bringToFront();
     const startupPolicy = await readStartupBudget(state.executionRoot, DEV_EXECUTION_TIMEOUT_MS);
     if (!startupPolicy.ok) throw startupPolicy.error;
     setStartupStage(state, 'waiting-first-frame');
@@ -1919,12 +1904,7 @@ function canReuseBrowserSessionForReload(
   keepProject: boolean,
   tryInPlace: boolean,
 ): boolean {
-  return (
-    (keepProject || tryInPlace) &&
-    !state.snapshot &&
-    state.carrier === undefined &&
-    isWarmSessionOpen(state.session)
-  );
+  return (keepProject || tryInPlace) && !state.snapshot && isWarmSessionOpen(state.session);
 }
 
 async function teardownPreviousReloadState(
@@ -3082,7 +3062,9 @@ async function runLiveOperation(
     const target = await currentCaptureTarget();
     if (target === undefined || !(await beginEvaluation(busyHint))) return;
     const { status: before } = target;
-    const captured = await bridgeEval(state, rhiCaptureScript(`live-rhi-${randomUUID()}`), 120_000);
+    // Allow generous upload headroom beyond the 120 s GPU snapshot budget so large
+    // multi-hundred-megabyte tapes complete chunked loopback transfer cleanly.
+    const captured = await bridgeEval(state, rhiCaptureScript(`live-rhi-${randomUUID()}`), 240_000);
     if (captured === null || typeof captured !== 'object' || Reflect.get(captured, 'ok') !== true)
       return replyFailure(
         409,
@@ -3109,7 +3091,7 @@ async function runLiveOperation(
       const output = resolve(state.root, input.output);
       registerCaptureOutputPath(state, output);
       await mkdir(dirname(output), { recursive: true });
-      await writeFile(output, await readFile(artifact.path));
+      await copyFile(artifact.path, output);
       artifact.path = output;
     }
     const { submittedFrame, ...tape } = artifact;
@@ -3255,13 +3237,11 @@ async function runLiveOperation(
   }
 
   async function playInPage(): Promise<void> {
-    if (state.snapshot || state.carrier !== undefined)
+    if (state.snapshot)
       return fail(
         409,
         'live-play-unavailable',
-        state.snapshot
-          ? 'A sealed run snapshot cannot host a play; use `forgeax dev start`.'
-          : 'A borrowed display carrier cannot host a play; rerun without --session.',
+        'A sealed run snapshot cannot host a play; use `forgeax dev start`.',
       );
     if (
       !requireCaptureAvailable('Wait for the current capture or play.') ||
@@ -3706,6 +3686,7 @@ function pollRunObservation(state: LiveDevDaemonState): void {
 function stopLiveDaemon(state: LiveDevDaemonState): Promise<void> {
   if (state.stopPromise !== undefined) return state.stopPromise;
   state.stopPromise = (async () => {
+    state.snapshotAbort.abort(new Error('Live daemon stopped'));
     if (state.observationTimer !== undefined) clearTimeout(state.observationTimer);
     if (state.inputTimer !== undefined) clearTimeout(state.inputTimer);
     state.inputTimer = undefined;
@@ -3743,7 +3724,11 @@ function stopLiveDaemon(state: LiveDevDaemonState): Promise<void> {
     if (state.inputTimer !== undefined) clearTimeout(state.inputTimer);
     await release(() => state.browser?.close());
     await release(() => state.pendingBrowserClose);
-    await release(() => state.server?.close());
+    await release(() => state.snapshotInFlight?.catch(() => {}));
+    await release(() => {
+      state.server?.close();
+      state.server?.closeIdleConnections?.();
+    });
     await release(() => state.inputSnapshot?.dispose());
     if (state.ownerClaimed) {
       await release(() => unlink(resolve(runStateDirectory(state.root), 'owner.json')));
@@ -3774,17 +3759,8 @@ export async function runLiveDevDaemon(
   options: LiveDevDaemonOptions = {},
 ): Promise<void> {
   options.signal?.throwIfAborted();
-  if (options.snapshot && options.carrier)
-    throw new Error('Independent runs require an Engine-owned browser.');
   const root = resolve(rootInput);
   void pruneCompileCache(process.env.NODE_COMPILE_CACHE).catch(() => undefined);
-  const carrierRun =
-    options.carrier === undefined
-      ? undefined
-      : (options.carrierRun ?? {
-          serviceId: `live-dev-service-${randomUUID()}`,
-          runId: `live-dev-run-${randomUUID()}`,
-        });
   const rhiCapture = options.rhiCapture ?? process.env.FORGEAX_DEV_RHI_CAPTURE === '1';
   const requestedPort = resolveRequestedLiveDevPort(options.port);
   const state: LiveDevDaemonState = {
@@ -3795,6 +3771,8 @@ export async function runLiveDevDaemon(
     controlToken: options.snapshot ? randomUUID() : undefined,
     executionRoot: root,
     inputSnapshot: undefined,
+    snapshotAbort: new AbortController(),
+    snapshotInFlight: undefined,
     observation: undefined,
     observationTimer: undefined,
     observationInFlight: undefined,
@@ -3803,8 +3781,6 @@ export async function runLiveDevDaemon(
     captureRunning: false,
     sessionPath: sessionFile ?? sessionPath(root, options.snapshot),
     browser: undefined,
-    carrier: options.carrier,
-    carrierRun,
     requestedWorkers: options.workers ?? environmentExecutionWorkers(),
     animation:
       options.animation === undefined
@@ -3839,9 +3815,7 @@ export async function runLiveDevDaemon(
       backend: 'unknown',
       fallbackReason: undefined,
       carrier: 'private-browser',
-      carrierTarget: undefined,
-      carrierFallbackReason: undefined,
-      headless: liveDevBrowserHeadless(options.headless, options.carrier !== undefined),
+      headless: liveDevBrowserHeadless(options.headless),
       bridgeConnected: false,
       rhiCapture,
       error: undefined,
@@ -3891,10 +3865,16 @@ export async function runLiveDevDaemon(
     else {
       if (state.snapshot) {
         try {
-          state.inputSnapshot = await createRunSnapshot(
-            root,
-            resolve(runStateDirectory(root), `inputs-${state.status.runId}`),
-          );
+          const snapshotDir = resolve(runStateDirectory(root), `inputs-${state.status.runId}`);
+          const snapshotTask = (async () =>
+            (await createFastImmutableRunSnapshot(root, snapshotDir, state.snapshotAbort.signal)) ??
+            (await createRunSnapshot(root, snapshotDir, state.snapshotAbort.signal)))();
+          state.snapshotInFlight = snapshotTask;
+          try {
+            state.inputSnapshot = await snapshotTask;
+          } finally {
+            if (state.snapshotInFlight === snapshotTask) state.snapshotInFlight = undefined;
+          }
           if (isStopped(state)) {
             await state.inputSnapshot.dispose();
             return;

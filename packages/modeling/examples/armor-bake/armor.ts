@@ -1,5 +1,5 @@
 import { type BakeResult, type BakeSettings, bakeMaps } from '@forgeax/engine-modeling/bake';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { cutPanelLine } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 

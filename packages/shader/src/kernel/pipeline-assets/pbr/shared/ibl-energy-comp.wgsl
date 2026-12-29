@@ -2,6 +2,8 @@ __FX_TPL_0__
 
 __FX_TPL_1__
 
+__FX_TPL_2__
+
 fn env_approximate_dfg(roughness: f32, ndotv: f32) -> vec2<f32> {
   return approximateDirectDfg(roughness, ndotv);
 }
@@ -115,9 +117,14 @@ fn eval_ibl_multiscatter_dfg(
   let multi_m = environmentMultiScattering(single_m, ems, metallic_f0);
   let single = mix(single_d, single_m, metallic);
   let multi = mix(multi_d, multi_m, metallic);
-  let spec_ao = saturate(pow(max(ndotv + ao, 0.0), r2) - 1.0 + ao);
-  let ibl_spec = env_rad * single * spec_ao + env_irr * multi * ao;
   let kd = max(vec3<f32>(1.0) - single_d - multi_d, vec3<f32>(0.0)) * (1.0 - metallic);
-  let ibl_diff = base_diff * kd * diffuse_irr * kernel_ao_multi_bounce(ao, base_diff);
-  return KernelIblLighting(ibl_diff, ibl_spec);
+  let diffuse = base_diff * kd * diffuse_irr;
+  let specular = env_rad * single;
+  let scattered = env_irr * multi;
+  // At unit visibility both specular occlusion and diffuse multi-bounce are one.
+  if (__FX_IBL_UNOCCLUDED__) {
+    return KernelIblLighting(diffuse, specular + scattered);
+  }
+  let spec_ao = saturate(pow(max(ndotv + ao, 0.0), r2) - 1.0 + ao);
+  return KernelIblLighting(diffuse * kernel_ao_multi_bounce(ao, base_diff), specular * spec_ao + scattered * ao);
 }

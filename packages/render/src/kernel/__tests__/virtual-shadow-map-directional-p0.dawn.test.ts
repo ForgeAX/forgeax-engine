@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 // Real Dawn WebGPU + RHI Debug verification for VSM directional cache-key strictness (P0, R0-02, R0-03):
 // - 0.02 deg single turn invalidates old directional depth (hitPages = 0, oldProjectionValidHits = 0)
 //   and matches cold-start 0.02 deg reference pixel-for-pixel
@@ -417,12 +418,14 @@ describe.skipIf(SKIP_DAWN)('VSM Directional Cache Key Strictness & R0-02/R0-03 [
       },
     });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
       shadowMapSize: 1024,
     }).unwrap();
     const refKernel = await createOwnedHeadlessKernelWithDevice();
     const refHost = KernelRenderHost.create(refKernel.kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
       shadowMapSize: 1024,
@@ -662,6 +665,7 @@ describe.skipIf(SKIP_DAWN)('VSM Directional Cache Key Strictness & R0-02/R0-03 [
       }) => {
         const freshK = await createOwnedHeadlessKernelWithDevice();
         const freshH = KernelRenderHost.create(freshK.kernel, {
+          renderPlugins: [standard3dBrowserPlugin()],
           headless: true,
           outputFormat: 'rgba8unorm',
           shadowMapSize: 1024,
@@ -921,6 +925,7 @@ describe.skipIf(SKIP_DAWN)('VSM Directional Cache Key Strictness & R0-02/R0-03 [
       },
     });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
       shadowMapSize: 1024,

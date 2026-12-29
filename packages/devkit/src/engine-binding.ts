@@ -60,8 +60,9 @@ export async function runtimeDependencyEntries(manifest: string): Promise<string
         if ((cause as NodeJS.ErrnoException).code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw cause;
       }
     }
-    const children = Object.keys(dependencies).filter((dependency) =>
-      dependency.startsWith('@forgeax/engine-'),
+    const children = Object.keys(dependencies).filter(
+      (dependency) =>
+        dependency.startsWith('@forgeax/engine-') || dependency === '@forgeax/modeling-kernel',
     );
     await Promise.all(
       children.map((dependency) =>

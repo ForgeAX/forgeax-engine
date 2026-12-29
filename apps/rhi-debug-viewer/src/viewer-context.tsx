@@ -1,6 +1,7 @@
 import {
   createRhiDebugError,
   encodeTape,
+  type FrameTiming,
   type InspectField,
   openReplay,
   type ReadbackSubresource,
@@ -17,10 +18,32 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { createContext, useContext } from 'react';
 import type { InspectWork, ViewerArtifactRef, ViewerModel } from './viewer-model';
 
+export interface ViewerGpuTimingState {
+  readonly status: 'idle' | 'measuring' | 'ready' | 'unavailable' | 'error';
+  readonly tapeHasTimestamps: boolean;
+  readonly timing: FrameTiming | null;
+  readonly error: string | null;
+}
+
+export function tapeContainsTimestamps(tape: Tape | null): boolean {
+  if (tape === null) return false;
+  for (const event of tape.events) {
+    if (event.kind === 'beginRenderPass' || event.kind === 'beginComputePass') {
+      if (event.timestampQuerySetHandleId !== undefined) return true;
+      const desc = event.desc as { readonly timestampWrites?: unknown } | undefined;
+      if (desc?.timestampWrites !== undefined && desc.timestampWrites !== null) return true;
+    } else if (event.kind === 'resolveQuerySet') {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface ViewerReplay {
   readonly session: ReplaySession | null;
   readonly inspectWork: InspectWork;
   readonly readResource: ReadResource;
+  readonly timePasses?: (signal?: AbortSignal) => Promise<Result<FrameTiming, RhiDebugError>>;
   readonly capability: ViewerShellCapability;
   readonly error: RhiDebugError | null;
   readonly dispose: () => Promise<void>;
@@ -44,6 +67,8 @@ export interface ViewerContextValue {
   readonly inspectWork: InspectWork;
   readonly readResource: ReadResource;
   readonly capability?: ViewerShellCapability;
+  readonly gpuTiming?: ViewerGpuTimingState;
+  readonly measureGpuTiming?: () => void;
 }
 
 export interface ViewerSelectionSnapshot {
@@ -123,6 +148,7 @@ function activeReplay(session: ReplaySession, releaseBackend: () => void): Viewe
     },
     readResource: (resourceId, subresource, signal) =>
       session.readResource(resourceId, subresource, signal),
+    timePasses: (signal) => session.timePasses(signal),
     dispose: () =>
       (disposal ??= (async () => {
         try {

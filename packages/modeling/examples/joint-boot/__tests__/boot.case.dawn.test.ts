@@ -2,7 +2,7 @@ import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EDGE_SHARP, EditMesh, encodeSnapshot } from '@forgeax/engine-modeling/recipes';
-import { type FaceSelector, type Model, model, type OpReport, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, model, type OpReport, sel } from '@forgeax/engine-modeling/edit';
 import { createModelingTools } from '@forgeax/engine-modeling/tools';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { PNG } from 'pngjs';

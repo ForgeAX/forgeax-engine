@@ -1,12 +1,5 @@
-import {
-  type DesignedContact,
-  type Model,
-  model,
-  path,
-  type Point2,
-  sel,
-  type Tuple3,
-} from '@forgeax/engine-modeling';
+import { type DesignedContact, type Model, model, path, type Point2, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { arrayGeometry, rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 

@@ -1,3 +1,4 @@
+import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
 import { createInstance, type i18n, type TFunction } from 'i18next';
 import type { UiAsset, UiInstance } from '../asset.js';
 import { type UiResult, uiError } from '../errors.js';
@@ -79,3 +80,38 @@ export function bindUiLocalization(
   }
   return dispose;
 }
+
+/** Service exposed by {@link uiLocalizationPlugin} for i18next-backed string tables. */
+export interface UiLocalizationService {
+  readonly create: typeof createUiLocalization;
+  readonly refresh: typeof refreshUiLocalization;
+  readonly bind: typeof bindUiLocalization;
+}
+
+declare module '@forgeax/engine-plugin/core' {
+  interface CoreContextServices {
+    uiLocalization?: UiLocalizationService;
+  }
+}
+
+/** Fine-grained plugin providing i18next string tables and locale switching. */
+export const uiLocalizationPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(
+  {
+    id: 'forgeax.ui.localization',
+    displayName: 'UI Localization',
+    realm: 'shared',
+    origin: 'engine',
+    summary: 'i18next-backed UI string tables and locale switching.',
+  },
+  {
+    name: 'forgeax.ui.localization',
+    provide: 'uiLocalization',
+    apply(ctx) {
+      ctx.provide('uiLocalization', {
+        create: createUiLocalization,
+        refresh: refreshUiLocalization,
+        bind: bindUiLocalization,
+      });
+    },
+  },
+);

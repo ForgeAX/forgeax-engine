@@ -1,4 +1,4 @@
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { buildFeatureBracket } from '../../../../examples/feature-bracket/body';
 import { cross, dot } from '../../../geom';
 import { rotateMatrix } from '../../../recipes/index';

@@ -1,4 +1,5 @@
-import { RENDER_WGSL_ASSETS, VERTEX_DISPLACEMENT_WGSL } from '@forgeax/engine-shader';
+import { VERTEX_DISPLACEMENT_WGSL } from '@forgeax/engine-shader';
+import { RENDER_CORE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-core';
 import { kernelLightWalkOpen } from '@forgeax/engine-shader/kernel-srp';
 import { type MaterialAsset, type MaterialValue, RenderQueue } from '@forgeax/engine-types';
 import {
@@ -975,6 +976,7 @@ export class EcsMaterialVariantsSync {
       fragmentEntryPoint: isPrepass ? 'fs_depth_masked' : 'fs_shadow',
       ...(isSkinned ? { skinned: true } : {}),
       colorFormats: [],
+      lazy: true,
       customMaterialLayout: VERTEX_DISP_LAYOUT,
       depthStencil: isPrepass
         ? { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' }
@@ -1007,6 +1009,7 @@ export class EcsMaterialVariantsSync {
             vertexEntryPoint: 'vs_scene_index',
             fragmentEntryPoint: FORWARD_SHADOW_COLOR_ENTRY,
             layoutFamilyId: LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW,
+            lazy: true,
             customMaterialLayout: VERTEX_DISP_LAYOUT,
             depthStencil: {
               format: 'depth32float',
@@ -1019,6 +1022,7 @@ export class EcsMaterialVariantsSync {
             fragmentEntryPoint: 'fs_gbuffer',
             ...(isSkinned ? { skinned: true } : {}),
             colorFormats: ['rgba16float', 'rg32uint', 'r32uint', 'r32uint', 'r32uint', 'rg32uint'],
+            lazy: true,
             customMaterialLayout: VERTEX_DISP_LAYOUT,
           },
     );
@@ -1379,6 +1383,7 @@ export class EcsMaterialVariantsSync {
         fragmentEntryPoint: 'fs_depth_masked',
         ...(isSkinned ? { skinned: true } : {}),
         colorFormats: [],
+        lazy: true,
         customMaterialLayout: VERTEX_DISP_LAYOUT,
         depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
       });
@@ -1397,6 +1402,7 @@ export class EcsMaterialVariantsSync {
         vertexEntryPoint: 'vs_scene_index',
         fragmentEntryPoint: FORWARD_SHADOW_COLOR_ENTRY,
         layoutFamilyId: LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW,
+        lazy: true,
         customMaterialLayout: VERTEX_DISP_LAYOUT,
         depthStencil: {
           format: 'depth32float',
@@ -1420,6 +1426,7 @@ export class EcsMaterialVariantsSync {
         fragmentEntryPoint: 'fs_gbuffer',
         ...(isSkinned ? { skinned: true } : {}),
         colorFormats: ['rgba16float', 'rg32uint', 'r32uint', 'r32uint', 'r32uint', 'rg32uint'],
+        lazy: true,
         customMaterialLayout: VERTEX_DISP_LAYOUT,
       });
       if (!res.ok) return undefined;
@@ -1474,6 +1481,7 @@ export class EcsMaterialVariantsSync {
         fragmentEntryPoint: 'fs_shadow',
         ...(isSkinned ? { skinned: true } : {}),
         colorFormats: [],
+        lazy: true,
         customMaterialLayout: VERTEX_DISP_LAYOUT,
         depthStencil: {
           format: 'depth32float',

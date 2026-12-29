@@ -1,9 +1,7 @@
-import {
-  isStandardMaterialRecord,
-  type MaterialCookProgram,
-} from '@forgeax/engine-pack/material-cook';
+import type { MaterialCookProgram } from '@forgeax/engine-pack/material-cook';
 import type { MaterialSurfaceDeclaration, StandardLayerPlan } from '@forgeax/engine-types';
 import { deriveStandardLayerPlan } from '@forgeax/engine-types';
+import { isStandardMaterialRecord } from './cook-helpers.js';
 import type { MaterialLoadError, MaterialReady } from './loader.js';
 
 /** JSON-safe Standard projection carried by the runtime material inspection. */

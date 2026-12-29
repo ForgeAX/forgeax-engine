@@ -13,7 +13,7 @@
 #import forgeax_standard::cluster::{forwardShadowVisibility, get_ssao_intensity}
 #endif
 #ifdef TRANSMISSION_AVAILABLE
-#import forgeax_pbr::standard_lighting::{standardRefraction, standardTransmissionThickness, standardBeerAttenuation, sampleStandardTransmissionBackdrop}
+#import forgeax_pbr::standard_lighting::{standardRefraction, standardTransmissionThickness, standardBeerAttenuation, sampleStandardTransmissionBackdrop, sampleStandardTransmissionDispersive}
 #endif
 #import forgeax_pbr::sky_sh_polynomial::{SkyShPolynomial}
 #ifndef SKINNING_ENABLED
@@ -74,9 +74,9 @@ enable primitive_index;
 #endif
 #import forgeax_pbr::temporal::{applyPbrTemporalCoverage, packStandardTemporalCoverage}
 #import forgeax_pbr::brdf::{setSubsurfaceMaterial, standardOpaqueF0FromDielectric, standardDielectricF0, v_smith, d_ggx}
-#import forgeax_pbr::ibl_shared::{standardSpecularOcclusion, standardAoMultiBounce}
+#import forgeax_pbr::ibl_shared::{standardSpecularOcclusion, standardHorizonSpecularOcclusion, standardAoMultiBounce}
 #import forgeax_pbr::specular_aa::{geometricNormalSpread, shadingNormalSpread, specularAntiAliasedRoughness}
-#import forgeax_pbr::ibl_sampling::{projectSpecularRadiance, environmentDfg}
+#import forgeax_pbr::ibl_sampling::{projectSpecularRadiance, environmentDfg, environmentReflectionDirection}
 #ifdef CLEARCOAT_AVAILABLE
 #import forgeax_pbr::clearcoat::{ClearcoatLayer, clearcoatIblFresnel, evaluateClearcoatLayer, evaluateClearcoatFresnel}
 #endif
@@ -87,7 +87,7 @@ enable primitive_index;
 #import forgeax_pbr::sheen::{evaluateSheenLayer}
 #endif
 #ifdef IRIDESCENCE_AVAILABLE
-#import forgeax_pbr::iridescence::{evaluateIridescenceFresnel}
+#import forgeax_pbr::iridescence::{evaluateIridescenceFresnel, evaluateIridescenceLayer, evaluateIridescenceIblF0}
 #endif
 #import forgeax_pbr::lighting_directional::{evalDirectionalNoShadow, evalDirectionalShadowFactorAtPixel}
 #import forgeax_view::atmosphere::{view_apply_direct_solar}
@@ -1537,16 +1537,12 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   var f0 = mix(surfaceSpecular.rgb, albedo, metallic);
 #ifdef IRIDESCENCE_AVAILABLE
   let iridescence = evaluateStandardIridescence(physicalUvs);
-  f0 = evaluateIridescenceFresnel(
-    f0,
-    iridescence.x,
-    iridescence.y,
-    iridescence.z,
-  );
-  dielectricSpecular = vec4<f32>(evaluateIridescenceFresnel(dielectricSpecular.rgb,
-    iridescence.x, iridescence.y, iridescence.z), dielectricSpecular.a);
-  metallicF0 = evaluateIridescenceFresnel(metallicF0,
-    iridescence.x, iridescence.y, iridescence.z);
+  let iridNdotV = max(dot(n, v), 0.001);
+  dielectricSpecular = vec4<f32>(evaluateIridescenceIblF0(dielectricSpecular.rgb,
+    dielectricSpecular.a, iridescence.x, iridescence.y, iridescence.z, iridNdotV), dielectricSpecular.a);
+  metallicF0 = evaluateIridescenceIblF0(metallicF0,
+    1.0, iridescence.x, iridescence.y, iridescence.z, iridNdotV);
+  f0 = mix(dielectricSpecular.rgb, metallicF0, metallic);
 #endif
 #ifdef SUBSURFACE_SHADING_MODEL
   setSubsurfaceMaterial(material.subsurfaceColor * surface.subsurface.rgb, material.subsurfaceOpacity * surface.subsurface.a, surface.occlusion,
@@ -1560,12 +1556,12 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   var diffuseAlbedo = albedo;
 #ifdef TRANSMISSION_AVAILABLE
   let transmission = evaluateStandardTransmission(physicalUvs);
-  let ray = standardRefraction(n, v, finiteScalar(dot(n, v), 0.0), safeIor, dielectricF0, iblRoughness, transmission.factor, metallic,
+  let ray = standardRefraction(n, v, safeIor, dielectricSpecular.rgb, dielectricSpecular.a, iblRoughness, transmission.factor, metallic,
 #ifdef ENV_BRDF_LUT
     brdfLut, viewLinearSampler,
 #endif
   );
-  diffuseAlbedo = albedo * (1.0 - ray.energy);
+  diffuseAlbedo = albedo * (vec3<f32>(1.0) - ray.energy);
 #endif
   // KHR_materials_diffuse_transmission: the dt fraction of the diffuse lobe
   // leaves through the opposite hemisphere. Specular transmission above
@@ -1576,7 +1572,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   // The lobe evaluators do not apply (1 - metallic) to this albedo.
   transmissionAlbedo = diffuseTransmission.w * (1.0 - metallic) * diffuseTransmission.rgb;
 #ifdef TRANSMISSION_AVAILABLE
-  transmissionAlbedo = transmissionAlbedo * (1.0 - ray.energy);
+  transmissionAlbedo = transmissionAlbedo * (vec3<f32>(1.0) - ray.energy);
 #endif
 #ifndef TWO_SIDED_FOLIAGE
   diffuseAlbedo = diffuseAlbedo * (1.0 - diffuseTransmission.w);
@@ -1621,8 +1617,12 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
 #endif
   let ao = surface.occlusion;
   let combinedAo = min(ao, screenAo);
-  let specularAo = standardSpecularOcclusion(max(dot(n, v), 0.0), combinedAo, iblRoughness);
-  let materialSpecularAo = standardSpecularOcclusion(max(dot(n, v), 0.0), ao, iblRoughness);
+  let specularHorizonAo = standardHorizonSpecularOcclusion(
+    environmentReflectionDirection(reflectionNormal, v, iblRoughness),
+    geometricNormal,
+  );
+  let specularAo = standardSpecularOcclusion(max(dot(n, v), 0.0), combinedAo, iblRoughness) * specularHorizonAo;
+  let materialSpecularAo = standardSpecularOcclusion(max(dot(n, v), 0.0), ao, iblRoughness) * specularHorizonAo;
   let diffuseAo = standardAoMultiBounce(combinedAo, diffuseAlbedo);
   let envDiffuse = environment.diffuse * diffuseAo;
   let envSpecular = environment.specular * specularAo;
@@ -1664,8 +1664,11 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   let backdropMipCount = textureNumLevels(transmissionBackdropTexture);
   let backdropMaxLod = max(f32(backdropMipCount) - 1.0, 0.0);
 #endif
-  let transmittedBackdrop = sampleStandardTransmissionBackdrop(transmissionBackdropTexture, viewLinearSampler,
-    screenUv, standardPositionWS, view.worldViewProj, ray, worldThickness, iblRoughness, backdropMaxLod);
+  let transmittedBackdrop = sampleStandardTransmissionDispersive(transmissionBackdropTexture, viewLinearSampler,
+    screenUv, standardPositionWS, view.worldViewProj, standardObjectToWorld(in), n, v, ray,
+    transmission.thickness, transmission.thicknessSample, worldThickness,
+    saturate(finiteScalar(surface.roughness, 0.5)), safeIor,
+    transmission.dispersion, backdropMaxLod);
   let beerAttenuation = standardBeerAttenuation(transmission.attenuationColor, transmission.attenuationDistance, worldThickness);
   transmittedCoefficient=ray.energy*albedo*beerAttenuation;
   transmittedContribution=finiteColor(transmittedBackdrop,vec3<f32>(0.0))*transmittedCoefficient;
@@ -1737,8 +1740,13 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
     brdfLut, viewLinearSampler,
 #endif
   );
+  let clearcoatHorizonAo = standardHorizonSpecularOcclusion(
+    environmentReflectionDirection(clearcoatNormalValue, v, clearcoatRoughnessValue),
+    geometricNormal,
+  );
   let clearcoatEnvironment = clearcoatIbl *
-    standardSpecularOcclusion(clearcoatNoV, combinedAo, clearcoatRoughnessValue);
+    standardSpecularOcclusion(clearcoatNoV, combinedAo, clearcoatRoughnessValue) *
+    clearcoatHorizonAo;
   // Apply roughness-integrated DFG topcoat attenuation to lower IBL, transmission & emissive.
   let baseAttenuation = 1.0 - clearcoatIblFresnel(clearcoatDfg, clearcoatFactor);
 #ifdef TRANSMISSION_AVAILABLE
@@ -1753,7 +1761,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
 #ifdef ENV_BRDF_LUT
     brdfLut, viewLinearSampler,
 #endif
-  ) * standardSpecularOcclusion(clearcoatNoV, ao, clearcoatRoughnessValue);
+  ) * standardSpecularOcclusion(clearcoatNoV, ao, clearcoatRoughnessValue) * clearcoatHorizonAo;
   reflectionResponse = reflectionResponse * baseAttenuation + coatResponse * clearcoatFactor;
 #endif
 #else

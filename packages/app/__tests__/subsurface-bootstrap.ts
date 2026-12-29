@@ -1,6 +1,8 @@
 import type { ExecutionBootstrapEntry } from '@forgeax/engine-app';
 import { createPlaneGeometry, packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
 import { Camera, DirectionalLight, Materials, MeshFilter, MeshRenderer, type RenderFeature } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
+import { installRhiDebugHostHooks } from '@forgeax/engine-rhi-debug';
 import { Transform } from '@forgeax/engine-scene';
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import { ok, type MaterialAsset, type TextureAsset } from '@forgeax/engine-types';
@@ -27,7 +29,9 @@ const entry: ExecutionBootstrapEntry = (mode) => {
     },
   };
   return {
+    installRhiDebug: installRhiDebugHostHooks,
     features: [feature],
+    renderPlugins: [standard3dBrowserPlugin()],
     configureRenderer(renderer) {
       const result = renderer.setProfile({ ...renderer.inspect().profile, renderPath: 'deferred', subsurfaceQuality: testQuality.subsurfaceQuality as 'low' | 'high' });
       if (!result.ok) throw result.error;

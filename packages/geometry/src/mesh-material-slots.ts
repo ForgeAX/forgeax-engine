@@ -1,4 +1,3 @@
-import { AssetGuid } from '@forgeax/engine-pack/guid';
 import {
   type MeshAsset,
   type MeshMaterialSlot,
@@ -6,12 +5,13 @@ import {
   type MeshMaterialSlotTopologyEntry,
   resolveMeshMaterialSlotDefaultGuid,
 } from '@forgeax/engine-types';
+import { formatAssetGuid, parseAssetGuid } from '@forgeax/engine-types/internal/asset-guid-codec';
 
 function runtimeSlot(
   slot: MeshMaterialSlotTopologyEntry,
   guid: string | undefined,
 ): MeshMaterialSlot {
-  const parsed = guid === undefined ? undefined : AssetGuid.parse(guid);
+  const parsed = guid === undefined ? undefined : parseAssetGuid(guid);
   return {
     slotName: slot.slotName,
     ...(slot.sourceKey === undefined ? {} : { sourceKey: slot.sourceKey }),
@@ -29,7 +29,7 @@ export function meshMaterialSlotsFromTopology(
 function sourceMaterialGuid(reference: NonNullable<MeshMaterialSlot['defaultMaterial']>): string {
   if (typeof reference === 'number')
     throw new TypeError('Pack Mesh references require source GUIDs');
-  return AssetGuid.format(reference);
+  return formatAssetGuid(reference);
 }
 
 export function meshMaterialSlotsToTopology(

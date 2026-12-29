@@ -7,6 +7,7 @@ import { createPlaneGeometry, packInterleavedVertexAttributes } from '@forgeax/e
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import { quat } from '@forgeax/engine-math';
 import { Materials } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, MaterialAsset, MeshAsset, SkeletonAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -250,6 +251,7 @@ describe('Surface v1 custom vertex deformation motion [dawn-metal-gpu]', () => {
   it('writes exact decoded motion vectors for sideways-moving vertices and zero motion for static vertices on the same stationary draw (forward & deferred)', async () => {
     const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
       shadowMapSize: 256,
@@ -371,6 +373,7 @@ describe('Surface v1 custom vertex deformation motion [dawn-metal-gpu]', () => {
   it('synchronizes color, depth, shadow map, and TAA output as a stationary branch sways over time', async () => {
     const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
       shadowMapSize: 256,
@@ -530,6 +533,7 @@ describe('Surface v1 custom vertex deformation motion [dawn-metal-gpu]', () => {
   it('supports stateful deform_vertex_previous, moving objects, skinned meshes, camera cuts, skipped submissions, resize, and material replacement', async () => {
     const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
@@ -802,6 +806,7 @@ describe('Surface v1 custom vertex deformation motion [dawn-metal-gpu]', () => {
   it('compiles and executes deferred temporal GBuffer (with custom previous-time deformation) cleanly', async () => {
     const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();

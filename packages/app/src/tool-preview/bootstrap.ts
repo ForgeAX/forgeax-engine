@@ -1,13 +1,5 @@
-import { createProfiler } from '@forgeax/engine-profiler';
-import {
-  buildTapeIndex,
-  decodeTape,
-  decodeToRgba8,
-  openReplay,
-  type RecorderAttachment,
-  requestReplayBackend,
-  type Tape,
-} from '@forgeax/engine-rhi-debug';
+import type { RecorderSession } from '@forgeax/engine-profiler';
+import type { RecorderAttachment, Tape } from '@forgeax/engine-rhi-debug';
 import {
   type ArtifactRef,
   createPreviewArtifactManifest,
@@ -16,9 +8,9 @@ import {
   type ToolTiming,
 } from '@forgeax/engine-tool-runtime';
 import { encodeBase64, err, ok, type Result, sha256Async } from '@forgeax/engine-types';
+import { getRhiDebugHostHooks } from '@forgeax/engine-types/internal/domain-hooks';
 import { createRandomUuid } from '@forgeax/engine-types/internal/random-uuid';
 import { createApp } from '../browser';
-import { attachBrowserGpuDeviceRecorder } from '../host-adapter';
 import type { App, BundlerOptions, CreateAppOptions } from '../types';
 import {
   createToolPreviewRecipe,
@@ -107,6 +99,7 @@ export interface ToolPreviewRunResult
     ToolPreviewCaptureResult,
     'trace' | 'captureId' | 'actionTrace' | 'tape' | 'profile' | 'capturePng' | 'resource'
   > {
+  readonly appErrors?: readonly unknown[];
   readonly drawCalls: number;
   readonly committedDrawIndex: number;
   readonly nonBlackPixels: number;
@@ -149,13 +142,21 @@ const dataUriBytes = (uri: string): Uint8Array =>
   Uint8Array.from(atob(uri.slice(uri.indexOf(',') + 1)), (char) => char.charCodeAt(0));
 const RENDER_DRAW_KINDS = new Set(['draw', 'drawIndexed', 'drawIndirect', 'drawIndexedIndirect']);
 const isRenderDraw = (kind: string): boolean => RENDER_DRAW_KINDS.has(kind);
-const countDrawCalls = (tape: Tape): number =>
-  buildTapeIndex(tape).works.filter((work) => isRenderDraw(work.kind)).length;
-const lastRenderDrawIndex = (tape: Tape): number =>
-  buildTapeIndex(tape).works.reduce(
+const countDrawCalls = (tape: Tape): number => {
+  const indexFn = getRhiDebugHostHooks()?.buildTapeIndex;
+  if (indexFn === undefined) return 0;
+  return (indexFn(tape) as { works: readonly { kind: string }[] }).works.filter((work) =>
+    isRenderDraw(work.kind),
+  ).length;
+};
+const lastRenderDrawIndex = (tape: Tape): number => {
+  const indexFn = getRhiDebugHostHooks()?.buildTapeIndex;
+  if (indexFn === undefined) return -1;
+  return (indexFn(tape) as { works: readonly { kind: string; workIndex: number }[] }).works.reduce(
     (last, work) => (isRenderDraw(work.kind) ? work.workIndex : last),
     -1,
   );
+};
 
 function resourceSubjectDigest(resource: ToolPreviewResourceFacts | undefined): string | undefined {
   if (resource === undefined) return undefined;
@@ -261,6 +262,73 @@ function countNonBlackPixels(ctx: CanvasRenderingContext2D, width: number, heigh
   return count;
 }
 
+function resolveReplayHooks() {
+  const rhiHooks = getRhiDebugHostHooks();
+  if (rhiHooks?.requestReplayBackend === undefined || rhiHooks.openReplay === undefined) {
+    return capabilityFail(
+      'replay-runtime',
+      'installed RHI Debug replay hooks (rhiDebugPlugin)',
+      'call installRhiDebugHostHooks() or install rhiDebugPlugin() before running tool preview replay',
+    );
+  }
+  return ok(
+    rhiHooks as Required<Pick<typeof rhiHooks, 'requestReplayBackend' | 'openReplay'>> &
+      typeof rhiHooks,
+  );
+}
+
+function decodeReplayRgbaPixels(
+  decodeRgba:
+    | ((
+        bytes: Uint8Array,
+        format: string,
+        width: number,
+        height: number,
+      ) => Uint8ClampedArray | Uint8Array | undefined)
+    | undefined,
+  bytes: Uint8Array,
+  format: string | undefined,
+  width: number,
+  height: number,
+): Uint8ClampedArray<ArrayBuffer> | undefined {
+  const rgba =
+    format === undefined || decodeRgba === undefined
+      ? undefined
+      : decodeRgba(bytes, format, width, height);
+  if (!rgba || width <= 0 || height <= 0) return undefined;
+  return rgba instanceof Uint8ClampedArray && rgba.buffer instanceof ArrayBuffer
+    ? (rgba as Uint8ClampedArray<ArrayBuffer>)
+    : new Uint8ClampedArray(rgba);
+}
+
+function startOptionalProfileSession(
+  profiler: NonNullable<ToolPreviewHostOptions['app']>['profiler'],
+  frames: number,
+) {
+  if (profiler === undefined) return ok(undefined);
+  return profiler.startCapture({ frameLimit: frames, eventLimit: 1024 });
+}
+
+function finishOptionalProfile(
+  session: RecorderSession | undefined,
+  runId: string,
+): Result<{ readonly captureId: string; readonly bytes: Uint8Array }, ToolPreviewHostError> {
+  if (session === undefined) return ok({ captureId: runId, bytes: new Uint8Array() });
+  const finished = session.finish();
+  if (!finished.ok) {
+    return bootstrapFail(
+      'profiler-finish',
+      'the bounded App profiler to finish with ProfileCapture',
+      finished.error.hint,
+      finished.error,
+    );
+  }
+  return ok({
+    captureId: finished.value.captureId,
+    bytes: new TextEncoder().encode(JSON.stringify(finished.value)),
+  });
+}
+
 async function replayAndEncodeFrame(
   parsed: { readonly value: Tape },
   drawCalls: number,
@@ -278,8 +346,14 @@ async function replayAndEncodeFrame(
       'a fresh browser WebGPU runtime for offline replay',
       'Run replay in an isolated browser process; do not reuse the capture device.',
     );
+  const resolvedHooks = resolveReplayHooks();
+  if (!resolvedHooks.ok) return resolvedHooks;
+  const rhiHooks = resolvedHooks.value;
   // The device is requested with the features and limits the tape recorded.
-  const backend = await requestReplayBackend(parsed.value, gpu);
+  const backend = (await rhiHooks.requestReplayBackend(parsed.value, gpu)) as Result<
+    { dispose(): void },
+    unknown
+  >;
   if (!backend.ok)
     return capabilityFail(
       'replay-device',
@@ -287,7 +361,28 @@ async function replayAndEncodeFrame(
       'the capture device cannot be reused as a substitute for fresh-device replay',
       backend.error,
     );
-  const replayResult = await openReplay(parsed.value, backend.value);
+  const replayResult = (await rhiHooks.openReplay(parsed.value, backend.value)) as Result<
+    {
+      inspectWork(
+        index: number,
+        fields: readonly string[],
+      ): Promise<
+        Result<
+          {
+            attachment?: {
+              width?: number;
+              height?: number;
+              format?: string;
+              bytes: Uint8Array;
+            };
+          },
+          { hint: string }
+        >
+      >;
+      dispose(): void;
+    },
+    { hint: string }
+  >;
   if (!replayResult.ok) backend.value.dispose();
   if (!replayResult.ok)
     return bootstrapFail(
@@ -327,8 +422,8 @@ async function replayAndEncodeFrame(
         committed.ok ? undefined : committed.error,
       );
     const { width = 0, height = 0, format, bytes } = committed.value.attachment;
-    const rgba = format === undefined ? undefined : decodeToRgba8(bytes, format, width, height);
-    if (!rgba || width <= 0 || height <= 0)
+    const pixels = decodeReplayRgbaPixels(rhiHooks.decodeToRgba8, bytes, format, width, height);
+    if (!pixels)
       return bootstrapFail(
         'png-readback',
         'the replayed color attachment to have a supported display format',
@@ -346,7 +441,7 @@ async function replayAndEncodeFrame(
         'enable the browser canvas 2D context before running the preview host',
       );
     outputContext = ctx;
-    outputContext.putImageData(new ImageData(rgba, width, height), 0, 0);
+    outputContext.putImageData(new ImageData(pixels, width, height), 0, 0);
   } finally {
     await replay.dispose();
     backend.value.dispose();
@@ -370,7 +465,14 @@ export async function replayToolPreviewCapture(
 ): Promise<Result<ToolPreviewRunResult, ToolPreviewHostError>> {
   const analyzeStartedAtMs = performance.now();
   const tapeBytes = dataUriBytes(capture.tape.jsonUri);
-  const parsed = decodeTape(tapeBytes);
+  const decodeFn = getRhiDebugHostHooks()?.decodeTape;
+  if (decodeFn === undefined)
+    return capabilityFail(
+      'replay-runtime',
+      'installed RHI Debug decodeTape hook (rhiDebugPlugin)',
+      'call installRhiDebugHostHooks() or install rhiDebugPlugin() before running tool preview replay',
+    );
+  const parsed = decodeFn(tapeBytes) as Result<Tape, { hint: string }>;
   if (!parsed.ok)
     return bootstrapFail(
       'tape-parse',
@@ -505,6 +607,7 @@ export async function replayToolPreviewCapture(
     tape: capture.tape,
     profile: capture.profile,
     capturePng: capture.capturePng,
+    appErrors: capture.appErrors,
     png: { uri: pngUri, width: outputCanvas.width, height: outputCanvas.height },
     manifest,
     artifacts: manifest.artifacts.flatMap((a) =>
@@ -605,13 +708,14 @@ export async function createToolPreviewHost(
   // The App's kernel creates the WebGPU device; the recorder attaches to it there. App owns
   // the attachment and releases it with the renderer.
   let recorder: RecorderAttachment | undefined;
-  const profiler = createProfiler();
+  const profiler = options.app?.profiler;
   const appResult = await createApp(
     canvas,
-    { ...(options.app ?? {}), profiler },
+    { ...(options.app ?? {}), ...(profiler === undefined ? {} : { profiler }) },
     {
       ...(options.bundler ?? {}),
       attachGpuDeviceRecorder: async (device, surface) => {
+        const { attachBrowserGpuDeviceRecorder } = await import('../host-adapter');
         recorder = await attachBrowserGpuDeviceRecorder(device, surface);
         return recorder;
       },
@@ -680,7 +784,7 @@ export async function createToolPreviewHost(
       attached.error,
     );
   }
-  const profileSession = profiler.startCapture({ frameLimit: recipe.frames, eventLimit: 1024 });
+  const profileSession = startOptionalProfileSession(profiler, recipe.frames);
   if (!profileSession.ok) {
     await rollbackStartup();
     return bootstrapFail(
@@ -778,14 +882,8 @@ export async function createToolPreviewHost(
       events: [...trace.events, 'world-updated', 'draw-submitted', 'validation-complete'],
     };
     const captureStartedAtMs = performance.now();
-    const profile = profileSession.value.finish();
-    if (!profile.ok)
-      return bootstrapFail(
-        'profiler-finish',
-        'the bounded App profiler to finish with ProfileCapture',
-        profile.error.hint,
-        profile.error,
-      );
+    const profileResult = finishOptionalProfile(profileSession.value, runId);
+    if (!profileResult.ok) return profileResult;
     if (encodedCapture === undefined)
       return bootstrapFail(
         'rhi-capture',
@@ -802,13 +900,13 @@ export async function createToolPreviewHost(
       );
     const captureDurationMs = performance.now() - captureStartedAtMs;
     const tapeBytes = tape.value.bytes;
-    const profileBytes = new TextEncoder().encode(JSON.stringify(profile.value));
+    const profileBytes = profileResult.value.bytes;
     const browserJsHeapBytes = readUsedJsHeapBytes();
     return ok({
       recipe,
       snapshot: options.snapshot,
       trace: finalTrace,
-      captureId: profile.value.captureId,
+      captureId: profileResult.value.captureId,
       actionTrace,
       tape: {
         runId,
@@ -817,7 +915,7 @@ export async function createToolPreviewHost(
         byteLength: tapeBytes.byteLength,
       },
       profile: {
-        captureId: profile.value.captureId,
+        captureId: profileResult.value.captureId,
         uri: bytesToDataUri(profileBytes, 'application/json'),
       },
       capturePng: {

@@ -30,17 +30,22 @@ const waterSurfaceWgsl = readFileSync(
   'utf8',
 );
 
-const beachContactStart = waterSurfaceWgsl.indexOf('    let contactDepthFade = select(');
-const beachContactEnd = waterSurfaceWgsl.indexOf('    // BeachFoam Exp[18,', beachContactStart);
-const simContactStart = waterSurfaceWgsl.indexOf('    let simContactFade = select(');
+const beachContactStart = waterSurfaceWgsl.indexOf('    let contactDepthFade = clamp(');
+const beachContactEnd = waterSurfaceWgsl.indexOf(';', beachContactStart) + 1;
+const simContactStart = waterSurfaceWgsl.indexOf('    let simContactFade = clamp(');
 const simContactEnd = waterSurfaceWgsl.indexOf('    let simDetect =', simContactStart);
-if (beachContactStart < 0 || beachContactEnd < 0 || simContactStart < 0 || simContactEnd < 0) {
+if (
+  beachContactStart < 0 ||
+  beachContactEnd <= beachContactStart ||
+  simContactStart < 0 ||
+  simContactEnd < 0
+) {
   throw new Error('Missing production BeachFoam / SampleFluidSimulation contact depth fade block');
 }
 
 it('reconstructs perspective and orthographic scene depth via waterConvertFromDeviceZ and attenuates foam across foreground, contact, and two-sided faces', async () => {
   const adapter = await navigator.gpu.requestAdapter();
-  if (!adapter) throw new Error('Scene-depth foam requires a Dawn adapter');
+  if (!adapter) throw new Error('Scene-depth foam requires a WebGPU adapter');
   const device = await adapter.requestDevice();
   const errors: string[] = [];
   device.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
@@ -143,12 +148,8 @@ ${waterSurfaceWgsl.slice(simContactStart, simContactEnd)}
       const sample = requiredFixtureValue(cases[index % cases.length]);
       const expectedSceneDepth = sample.scene === 0 ? 100 : sample.scene;
       const thickness = expectedSceneDepth - sample.water;
-      const expectedSimFade = sample.front
-        ? Math.max(0, Math.min(1, thickness / simDepthMinM))
-        : 1.0;
-      const expectedBeachFade = sample.front
-        ? Math.max(0, Math.min(1, thickness / beachDepthMinM))
-        : 1.0;
+      const expectedSimFade = Math.max(0, Math.min(1, thickness / simDepthMinM));
+      const expectedBeachFade = Math.max(0, Math.min(1, thickness / beachDepthMinM));
       expect(actual[index * 4]).toBeCloseTo(expectedSceneDepth, 4);
       expect(actual[index * 4 + 1]).toBeCloseTo(expectedSimFade, 3);
       expect(actual[index * 4 + 2]).toBeCloseTo(expectedBeachFade, 3);

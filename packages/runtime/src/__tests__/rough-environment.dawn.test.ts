@@ -10,6 +10,7 @@ import {
   Skylight,
   TONEMAP_LINEAR,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -100,7 +101,11 @@ for (const path of ['forward', 'deferred'] as const)
     timeout: 300_000,
   }, async () => {
     const target = offscreenCanvas(RESPONSE_SIZE);
-    const host = unwrap(await createKernelCompatRenderer(target.canvas));
+    const host = unwrap(
+      await createKernelCompatRenderer(target.canvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
+      }),
+    );
     try {
       const front = center(await renderWorldResponse(host.renderer, planeWorld(0), path));
       const grazing = center(
@@ -129,7 +134,11 @@ for (const path of ['forward', 'deferred'] as const)
     timeout: 300_000,
   }, async () => {
     const target = offscreenCanvas(RESPONSE_SIZE);
-    const host = unwrap(await createKernelCompatRenderer(target.canvas));
+    const host = unwrap(
+      await createKernelCompatRenderer(target.canvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
+      }),
+    );
     try {
       // Switching managed source identities and resource scopes must replace
       // image radiance; returning to solid must not retain a prior image.
@@ -161,7 +170,9 @@ it('keeps independent skybox and Skylight images in the same frame', {
   timeout: 300_000,
 }, async () => {
   const target = offscreenCanvas(RESPONSE_SIZE);
-  const host = unwrap(await createKernelCompatRenderer(target.canvas));
+  const host = unwrap(
+    await createKernelCompatRenderer(target.canvas, { renderPlugins: [standard3dBrowserPlugin()] }),
+  );
   try {
     const world = planeWorld(0);
     world

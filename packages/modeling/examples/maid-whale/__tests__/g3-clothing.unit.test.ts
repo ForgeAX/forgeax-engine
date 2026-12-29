@@ -1,4 +1,4 @@
-import { sel } from '@forgeax/engine-modeling';
+import { sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { cuffGap, cuffLength, ruffleStandOff, ruffleSteps, sleeveOuter, sockInShoe } from '../garment-metrics.ts';
 import { buildDressed, G3_GARMENT_TAGS } from '../garments.ts';

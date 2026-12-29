@@ -64,7 +64,11 @@ std::unique_ptr<v8::Platform> CreateV8Platform() {
     std::thread creator;
     try {
       creator = std::thread([&platform] {
-        if (setpriority(PRIO_PROCESS, 0, 0) == 0) {
+        // Android's background nice value. Keep the normal-priority fallback
+        // when a host cannot apply the background policy.
+        constexpr int kBackgroundNice = 10;
+        if (setpriority(PRIO_PROCESS, 0, kBackgroundNice) == 0 ||
+            setpriority(PRIO_PROCESS, 0, 0) == 0) {
           platform = v8::platform::NewDefaultPlatform();
         }
       });
@@ -3721,22 +3725,25 @@ void V8Host::FireDueTimers(PumpTraceSample* trace) {
   }
 }
 
+std::optional<double> V8Host::FallbackFrameDeadlineMs() const {
+  // Once the OS owns the cadence, even a paused surface has no synthetic deadline.
+  if (raf_callbacks_.empty() || has_os_vsync_.load(std::memory_order_acquire)) {
+    return std::nullopt;
+  }
+  constexpr double kFallbackFrameIntervalMs = 1000.0 / 60.0;
+  return last_raf_fire_ms_ == 0.0 ? 0.0 : last_raf_fire_ms_ + kFallbackFrameIntervalMs;
+}
+
 void V8Host::FireVsyncCallbacks(PumpTraceSample* trace) {
   if (raf_callbacks_.empty()) {
     vsync_pending_.store(false, std::memory_order_release);
     return;
   }
   const double now = MonotonicNowMs();
-  bool should_fire = vsync_pending_.exchange(false, std::memory_order_acq_rel);
-  if (!should_fire && !has_os_vsync_.load(std::memory_order_acquire)) {
-    // Desktop / headless fallback cadence phase-locked to 60 Hz (16.6667 ms) when no OS
-    // Choreographer/CADisplayLink drives VSync, avoiding beat-frequency skips against 60fps caps.
-    constexpr double kFallbackFrameIntervalMs = 1000.0 / 60.0;
-    if (last_raf_fire_ms_ == 0.0 || (now - last_raf_fire_ms_) >= kFallbackFrameIntervalMs) {
-      should_fire = true;
-    }
+  if (!vsync_pending_.exchange(false, std::memory_order_acq_rel)) {
+    const auto deadline = FallbackFrameDeadlineMs();
+    if (!deadline || now < *deadline) return;
   }
-  if (!should_fire) return;
   last_raf_fire_ms_ = now;
 
   std::vector<std::pair<uint64_t, v8::Global<v8::Function>>> batch;
@@ -3954,18 +3961,8 @@ void V8Host::PumpOnce(bool wait_if_idle, int max_wait_ms) {
     }
     wait_exact_ms = std::min(wait_exact_ms, delta);
   }
-  if (!raf_callbacks_.empty() && !vsync_pending_.load(std::memory_order_acquire)) {
-    // Phase-lock desktop fallback sleep to the remaining interval until next 60 Hz deadline
-    // rather than sleeping a flat 16ms after frame work finishes.
-    constexpr double kFallbackFrameIntervalMs = 1000.0 / 60.0;
-    const double remaining = last_raf_fire_ms_ == 0.0
-        ? 0.0
-        : (last_raf_fire_ms_ + kFallbackFrameIntervalMs) - MonotonicNowMs();
-    if (remaining <= 0.0) {
-      finish_trace();
-      return;
-    }
-    wait_exact_ms = std::min(wait_exact_ms, remaining);
+  if (const auto deadline = FallbackFrameDeadlineMs()) {
+    wait_exact_ms = std::min(wait_exact_ms, *deadline - MonotonicNowMs());
   }
   if (wait_exact_ms <= 0.0) {
     finish_trace();

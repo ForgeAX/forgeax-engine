@@ -1,1 +1,1 @@
-export * from '../cloud/component';
+export { VolumetricCloudLayer, VolumetricCloudRendering } from '../cloud/component';

@@ -80,6 +80,35 @@ export interface NativeInputDevices {
     | null;
 }
 
+const ALL_FALSE_BUTTONS: readonly [boolean, boolean, boolean] = Object.freeze([
+  false,
+  false,
+  false,
+]);
+const EMPTY_GAMEPADS: readonly GamepadSlotSample[] = Object.freeze([]);
+const CAPS_WITH_GAMEPAD = Object.freeze({ gamepad: true, pointer: false });
+const CAPS_WITHOUT_GAMEPAD = Object.freeze({ gamepad: false, pointer: false });
+const UI_NAV_CODES = new Set([
+  'Tab',
+  'Enter',
+  'Escape',
+  'Space',
+  'ArrowLeft',
+  'ArrowRight',
+  'ArrowUp',
+  'ArrowDown',
+]);
+
+function hasHeldLogicalKey(
+  codes: ReadonlyMap<string, string | undefined>,
+  target: string,
+): boolean {
+  for (const value of codes.values()) {
+    if (value === target) return true;
+  }
+  return false;
+}
+
 /**
  * Input backend fed by window events. UI gets first refusal on pointer, touch, wheel and
  * key events; pointer lock, IME generations and gamepad edges are tracked here.
@@ -100,13 +129,19 @@ export function createNativeInput(
   let focused = true;
   let focusReset = false;
   const codes = new Map<string, string | undefined>();
-  let pressed = new Set<string>();
-  let released = new Set<string>();
-  let pressedKeys = new Set<string>();
-  let releasedKeys = new Set<string>();
-  let buttons: [boolean, boolean, boolean] = [false, false, false];
-  let pressedButtons: [boolean, boolean, boolean] = [false, false, false];
-  let releasedButtons: [boolean, boolean, boolean] = [false, false, false];
+  let pressed: Set<string> | undefined;
+  let released: Set<string> | undefined;
+  let pressedKeys: Set<string> | undefined;
+  let releasedKeys: Set<string> | undefined;
+  let btn0 = false;
+  let btn1 = false;
+  let btn2 = false;
+  let pressedBtn0 = false;
+  let pressedBtn1 = false;
+  let pressedBtn2 = false;
+  let releasedBtn0 = false;
+  let releasedBtn1 = false;
+  let releasedBtn2 = false;
   let pointer: { x: number; y: number } | undefined;
   let movementX = 0;
   let movementY = 0;
@@ -117,6 +152,7 @@ export function createNativeInput(
   let imeGeneration: number | undefined;
   let previousGamepads = new Map<number, GamepadSlotSample>();
   let gamepadBaseline = true;
+  const capabilities = devices.gamepads !== undefined ? CAPS_WITH_GAMEPAD : CAPS_WITHOUT_GAMEPAD;
   const modeListeners = new Set<() => void>();
   const notifyControlMode = () => {
     for (const listener of modeListeners) listener();
@@ -147,10 +183,10 @@ export function createNativeInput(
   };
   const clearKeys = () => {
     codes.clear();
-    pressed.clear();
-    released.clear();
-    pressedKeys.clear();
-    releasedKeys.clear();
+    pressed = undefined;
+    released = undefined;
+    pressedKeys = undefined;
+    releasedKeys = undefined;
   };
   const stopFocus = ui.subscribeFocus?.(() => {
     if (imeGeneration !== undefined) {
@@ -167,30 +203,51 @@ export function createNativeInput(
     changeLock(false);
     wheelDelta = 0;
     clearKeys();
-    previousGamepads.clear();
+    if (previousGamepads.size > 0) previousGamepads.clear();
     gamepadBaseline = true;
-    buttons = [false, false, false];
-    pressedButtons = [false, false, false];
-    releasedButtons = [false, false, false];
+    btn0 = btn1 = btn2 = false;
+    pressedBtn0 = pressedBtn1 = pressedBtn2 = false;
+    releasedBtn0 = releasedBtn1 = releasedBtn2 = false;
     pointer = undefined;
     movementX = movementY = 0;
     focusReset = true;
     ui.cancel();
     refreshImeArea();
   };
+  const setButtonDown = (slot: 0 | 1 | 2): void => {
+    if (slot === 0) {
+      if (!btn0) pressedBtn0 = true;
+      btn0 = true;
+      if (lockAllowed) changeLock(true);
+    } else if (slot === 1) {
+      if (!btn1) pressedBtn1 = true;
+      btn1 = true;
+    } else {
+      if (!btn2) pressedBtn2 = true;
+      btn2 = true;
+    }
+  };
+  const setButtonUp = (slot: 0 | 1 | 2): void => {
+    if (slot === 0 && btn0) {
+      btn0 = false;
+      releasedBtn0 = true;
+    } else if (slot === 1 && btn1) {
+      btn1 = false;
+      releasedBtn1 = true;
+    } else if (slot === 2 && btn2) {
+      btn2 = false;
+      releasedBtn2 = true;
+    }
+  };
   const acceptButton = (
     event: Extract<NativeWindowInputEvent, { readonly kind: 'pointer-down' | 'pointer-up' }>,
     consumed: boolean,
   ): void => {
-    const slot = event.button === 'left' ? 0 : event.button === 'middle' ? 1 : 2;
+    const slot: 0 | 1 | 2 = event.button === 'left' ? 0 : event.button === 'middle' ? 1 : 2;
     if (event.kind === 'pointer-down') {
-      if (consumed) return;
-      pressedButtons[slot] = !buttons[slot];
-      buttons[slot] = true;
-      if (slot === 0 && lockAllowed) changeLock(true);
-    } else if (buttons[slot]) {
-      buttons[slot] = false;
-      releasedButtons[slot] = true;
+      if (!consumed) setButtonDown(slot);
+    } else {
+      setButtonUp(slot);
     }
   };
   const acceptPointer = (
@@ -240,15 +297,22 @@ export function createNativeInput(
   const releaseKey = (code: string) => {
     const held = codes.get(code);
     if (!codes.delete(code)) return;
+    released ??= new Set();
     released.add(code);
-    if (held !== undefined && !Array.from(codes.values()).includes(held)) releasedKeys.add(held);
+    if (held !== undefined && !hasHeldLogicalKey(codes, held)) {
+      releasedKeys ??= new Set();
+      releasedKeys.add(held);
+    }
   };
   const recordKeyDown = (code: string, key: string | undefined) => {
     if (codes.has(code)) return;
+    pressed ??= new Set();
     pressed.add(code);
     const logical = key === 'Unidentified' ? undefined : key;
-    if (logical !== undefined && !Array.from(codes.values()).includes(logical))
+    if (logical !== undefined && !hasHeldLogicalKey(codes, logical)) {
+      pressedKeys ??= new Set();
       pressedKeys.add(logical);
+    }
     codes.set(code, logical);
   };
   const acceptKey = (
@@ -278,17 +342,7 @@ export function createNativeInput(
       code === undefined ||
       editing ||
       imeGeneration !== undefined ||
-      (handled &&
-        [
-          'Tab',
-          'Enter',
-          'Escape',
-          'Space',
-          'ArrowLeft',
-          'ArrowRight',
-          'ArrowUp',
-          'ArrowDown',
-        ].includes(code))
+      (handled && UI_NAV_CODES.has(code))
     )
       return;
     recordKeyDown(code, key);
@@ -324,19 +378,24 @@ export function createNativeInput(
   const leavePointer = () => {
     if (pointerLocked) return;
     pointer = undefined;
-    for (const slot of [0, 1, 2] as const) {
-      if (buttons[slot]) releasedButtons[slot] = true;
-      buttons[slot] = false;
-    }
+    if (btn0) releasedBtn0 = true;
+    if (btn1) releasedBtn1 = true;
+    if (btn2) releasedBtn2 = true;
+    btn0 = btn1 = btn2 = false;
     ui.cancel({ preserveFocus: true });
   };
-  const sampleGamepads = () => {
+  const sampleGamepads = (): readonly GamepadSlotSample[] => {
+    if (devices.gamepads === undefined) return EMPTY_GAMEPADS;
     if (!allowed || !focused || imeGeneration !== undefined) {
-      previousGamepads.clear();
+      if (previousGamepads.size > 0) previousGamepads.clear();
       gamepadBaseline = true;
-      return [];
+      return EMPTY_GAMEPADS;
     }
-    const current = devices.gamepads?.() ?? [];
+    const current = devices.gamepads() ?? [];
+    if (current.length === 0 && previousGamepads.size === 0) {
+      gamepadBaseline = false;
+      return EMPTY_GAMEPADS;
+    }
     let slots = diffGamepadFrame(
       previousGamepads,
       current.map(({ index, buttons, axes }) => ({
@@ -409,36 +468,71 @@ export function createNativeInput(
       }
     },
     sample() {
-      const sample: InputBackendSample = {
-        downKeys: new Set([...codes.values()].filter((key) => key !== undefined)),
-        upKeys: releasedKeys,
-        pressedKeys,
-        downCodes: new Set(codes.keys()),
-        pressedCodes: pressed,
-        upCodes: released,
-        buttons: [...buttons],
-        pressedButtons,
-        releasedButtons,
+      const downKeys = new Set<string>();
+      const downCodes = new Set<string>();
+      for (const [code, key] of codes) {
+        downCodes.add(code);
+        if (key !== undefined) downKeys.add(key);
+      }
+      const out: {
+        downKeys: ReadonlySet<string>;
+        upKeys: ReadonlySet<string>;
+        pressedKeys: ReadonlySet<string>;
+        downCodes: ReadonlySet<string>;
+        pressedCodes: ReadonlySet<string>;
+        upCodes: ReadonlySet<string>;
+        buttons: readonly boolean[];
+        pressedButtons: readonly boolean[];
+        releasedButtons: readonly boolean[];
+        movementX: number;
+        movementY: number;
+        mouseX?: number;
+        mouseY?: number;
+        wheelDelta: number;
+        focused: boolean;
+        focusReset: boolean;
+        pointerLocked: boolean;
+        gamepads: readonly GamepadSlotSample[];
+        capabilities: typeof capabilities;
+      } = {
+        downKeys,
+        upKeys: releasedKeys ?? new Set<string>(),
+        pressedKeys: pressedKeys ?? new Set<string>(),
+        downCodes,
+        pressedCodes: pressed ?? new Set<string>(),
+        upCodes: released ?? new Set<string>(),
+        buttons: btn0 || btn1 || btn2 ? [btn0, btn1, btn2] : ALL_FALSE_BUTTONS,
+        pressedButtons:
+          pressedBtn0 || pressedBtn1 || pressedBtn2
+            ? [pressedBtn0, pressedBtn1, pressedBtn2]
+            : ALL_FALSE_BUTTONS,
+        releasedButtons:
+          releasedBtn0 || releasedBtn1 || releasedBtn2
+            ? [releasedBtn0, releasedBtn1, releasedBtn2]
+            : ALL_FALSE_BUTTONS,
         movementX,
         movementY,
-        ...(pointer === undefined ? {} : { mouseX: pointer.x, mouseY: pointer.y }),
         wheelDelta,
         focused: allowed && focused,
         focusReset,
         pointerLocked,
         gamepads: sampleGamepads(),
-        capabilities: { gamepad: devices.gamepads !== undefined, pointer: false },
+        capabilities,
       };
-      pressed = new Set();
-      released = new Set();
-      pressedKeys = new Set();
-      releasedKeys = new Set();
-      pressedButtons = [false, false, false];
-      releasedButtons = [false, false, false];
+      if (pointer !== undefined) {
+        out.mouseX = pointer.x;
+        out.mouseY = pointer.y;
+      }
+      pressed = undefined;
+      released = undefined;
+      pressedKeys = undefined;
+      releasedKeys = undefined;
+      pressedBtn0 = pressedBtn1 = pressedBtn2 = false;
+      releasedBtn0 = releasedBtn1 = releasedBtn2 = false;
       movementX = movementY = 0;
       wheelDelta = 0;
       focusReset = false;
-      return sample;
+      return out as InputBackendSample;
     },
     setInputAllowed(value) {
       if (allowed && !value) clear();

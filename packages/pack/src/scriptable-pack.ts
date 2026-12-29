@@ -104,3 +104,25 @@ export function gpuTextureOutputs(
   ]) as Readonly<Record<string, Asset>>;
 }
 export * from './pack-authoring-draft.js';
+
+import { attachPackPluginDescriptor } from './plugin-descriptor.js';
+
+/** Descriptor plugin for authoring-time Scriptable Pack source compilation. */
+export function packSourceCompilerPlugin() {
+  return attachPackPluginDescriptor(
+    {
+      id: 'forgeax.pack.source-compiler',
+      displayName: 'Pack Source Compiler',
+      realm: 'host',
+      capabilities: ['native-fs'],
+      origin: 'engine',
+      summary: 'Authoring-time Scriptable Pack vocabulary and source compilation.',
+    },
+    {
+      name: 'pack-source-compiler',
+      apply() {
+        // Source-authoring contract only; zero runtime work.
+      },
+    },
+  );
+}

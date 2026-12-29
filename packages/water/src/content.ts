@@ -215,7 +215,7 @@ export function buildUnderwaterPostProcessMaterialAsset(): MaterialAsset {
           bindings: 'post-process',
           sceneDepth: 'before-pass',
           postProcess: {
-            placement: 'after-transparent',
+            placement: 'after-tonemap',
             input: 'current-output',
             output: 'current-output',
           },

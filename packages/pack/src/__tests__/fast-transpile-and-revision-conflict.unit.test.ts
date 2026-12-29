@@ -147,7 +147,7 @@ export default {
     });
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error('expected failure');
-    expect(result.error.code).toBe('pack-parameter-invalid');
+    expect(result.error.code).toBe('pack-source-syntax-error');
     expect(String(result.error.detail.diagnostic)).toContain(packPath);
     expect(String(result.error.detail.diagnostic)).toMatch(/:2:\d+:/);
     expect(String(result.error.detail.diagnostic)).toContain('TypeScript transpile failed');

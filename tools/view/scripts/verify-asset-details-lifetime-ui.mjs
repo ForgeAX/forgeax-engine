@@ -13,7 +13,7 @@ const checks = [], errors = [];
 let browser, server, page;
 try {
   await mkdir(output, { recursive: true });
-  await build({ absWorkingDir: root, entryPoints: ['test/fixtures/asset-details-lifetime-ui.tsx'], outfile: resolve(temporary, 'ui.js'),
+  await build({ absWorkingDir: root, entryPoints: ['__tests__/fixtures/asset-details-lifetime-ui.tsx'], outfile: resolve(temporary, 'ui.js'),
     bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
   server = createServer(async (request, response) => {
     if (request.url === '/') {

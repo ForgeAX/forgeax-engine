@@ -16,7 +16,7 @@ fn finalize_forward_output(
   let eff_alpha = select(1.0, alpha_in, is_transparent || is_a2c || is_no_blending);
   let direct_flags = u32(max(u_view.direct_output_params.w, 0.0) + 0.5);
   let skip_tm = (mat_flags & 262144u) != 0u && u_view.direct_output_params.x >= 0.5 && (direct_flags & 8u) != 0u;
-  let unscaled_hdr = select(hdr_raw, hdr_raw / max(u_view.camera_pos_exposure.w, 1e-4), skip_tm);
+  let unscaled_hdr = select(hdr_raw, hdr_raw / select(1.0, u_view.camera_pos_exposure.w, u_view.camera_pos_exposure.w > 0.0), skip_tm);
   var air = unscaled_hdr;
   if (is_transparent) {
     air = apply_transparent_aerial(unscaled_hdr, world_pos, is_additive);

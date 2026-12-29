@@ -1,6 +1,7 @@
 import type { Result } from '@forgeax/engine-types';
 import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
-import { type ModelingError, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Point2, sel } from '@forgeax/engine-modeling/edit';
+import type { ModelingError, Tuple3 } from '@forgeax/engine-modeling';
 import { localHydraulicCylinder } from '../local-hardware.ts';
 import type { StencilSpec } from './s6b-paint.ts';
 import { airfoil, by, chaikin, type DetailPart, detailSession, edgeDistance2, ellipse, finishDetail, hexCells, inside2, inset2, ranged, ring, roundedRect, spanAt, stencilOn } from './s6c-kit.ts';

@@ -25,14 +25,13 @@ function checkout() {
   return { base, commonDir, root };
 }
 
-test('prefers the root checkout, then module directories, then the View clone', () => {
+test('prefers the root checkout, then module directories', () => {
   const commonDir = '/repo/.git';
-  assert.deepEqual(submoduleReferences('tools/view', { commonDir }), [
-    { reference: '/repo/tools/view', marker: '/repo/tools/view/.git' },
-    { reference: '/repo/.git/modules/tools/view', marker: '/repo/.git/modules/tools/view/HEAD' },
+  assert.deepEqual(submoduleReferences('third_party/wgpu', { commonDir }), [
+    { reference: '/repo/third_party/wgpu', marker: '/repo/third_party/wgpu/.git' },
     {
-      reference: '/forgeax-view',
-      marker: '/forgeax-view/.git',
+      reference: '/repo/.git/modules/third_party/wgpu',
+      marker: '/repo/.git/modules/third_party/wgpu/HEAD',
     },
   ]);
 });
@@ -49,8 +48,7 @@ test('leaves initialized submodules alone', () => {
 });
 
 test('initializes each missing submodule from a local reference', () => {
-  const { base, root, commonDir } = checkout();
-  mkdirSync(join(base, 'forgeax-view/.git'), { recursive: true });
+  const { root, commonDir } = checkout();
   const calls = [];
   const spawn = (command, args) => {
     calls.push([command, ...args]);
@@ -63,7 +61,6 @@ test('initializes each missing submodule from a local reference', () => {
     call.includes('--reference') ? call[call.indexOf('--reference') + 1] : null,
   ]);
   assert.deepEqual(references, [
-    ['tools/view', join(base, 'forgeax-view')],
     ['third_party/wgpu', join(commonDir, 'worktrees/runner/modules/third_party/wgpu')],
     // No local copy anywhere: initialize without a reference.
     ['third_party/blitz', null],

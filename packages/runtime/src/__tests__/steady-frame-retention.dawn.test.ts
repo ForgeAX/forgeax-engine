@@ -10,6 +10,7 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
@@ -86,7 +87,13 @@ it('keeps steady frames free of prepared-plan, batch and shadow rebuilds', async
       )
       .unwrap();
   const canvas = null;
-  const renderer = (await createRenderer(canvas, {}, { shaderManifestUrl: manifestUrl })).unwrap();
+  const renderer = (
+    await createRenderer(
+      canvas,
+      { renderPlugins: [standard3dBrowserPlugin()] },
+      { shaderManifestUrl: manifestUrl },
+    )
+  ).unwrap();
   try {
     const lease = renderer.attach(world).unwrap();
     const frame = async () => {

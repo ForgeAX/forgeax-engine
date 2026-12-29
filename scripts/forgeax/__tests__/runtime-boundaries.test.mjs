@@ -643,11 +643,23 @@ test('enforces standalone engine-agnostic boundary on @forgeax/modeling-kernel',
 });
 
 test('enforces zero WASM references in @forgeax/engine-geometry and @forgeax/modeling-kernel/geometry', async () => {
-  assert.ok(
-    codes('import { accumulateTriangleTangents } from "@forgeax/modeling-kernel";', {
-      file: 'packages/geometry/src/tangent.ts',
-    }).includes('geometry-modeling-kernel-root-import'),
-  );
+  for (const forbiddenImport of [
+    '@forgeax/modeling-kernel',
+    '@forgeax/modeling-kernel/poly',
+    '@forgeax/modeling-kernel/core',
+    '@forgeax/modeling-kernel/offline',
+    '@forgeax/modeling-kernel/solid',
+    '@forgeax/engine-modeling',
+    '@forgeax/engine-modeling/edit',
+    '@forgeax/engine/modeling',
+  ]) {
+    assert.ok(
+      codes(`import { x } from "${forbiddenImport}";`, {
+        file: 'packages/geometry/src/tangent.ts',
+      }).includes('geometry-modeling-kernel-root-import'),
+      `expected ${forbiddenImport} to be rejected in packages/geometry`,
+    );
+  }
   assert.deepEqual(
     codes('import { accumulateTriangleTangents } from "@forgeax/modeling-kernel/geometry";', {
       file: 'packages/geometry/src/tangent.ts',
@@ -660,18 +672,35 @@ test('enforces zero WASM references in @forgeax/engine-geometry and @forgeax/mod
     'packages/modeling-kernel/src/geometry.ts',
     'packages/modeling-kernel/dist/geometry.mjs',
   ]) {
-    assert.ok(
-      codes('export const wasmUrl = new URL("./modeling_kernel.wasm", import.meta.url);', {
-        file,
-        mode: file.includes('/dist/') ? 'dist' : 'source',
-      }).includes('geometry-wasm-reference'),
-    );
-    assert.ok(
-      codes('import { loadModelingKernel } from "@forgeax/modeling-kernel/wasm";', {
-        file,
-        mode: file.includes('/dist/') ? 'dist' : 'source',
-      }).includes('geometry-wasm-reference'),
-    );
+    const mode = file.includes('/dist/') ? 'dist' : 'source';
+    for (const wasmName of [
+      'modeling_kernel.wasm',
+      'modeling_kernel_poly.wasm',
+      'modeling_kernel_core.wasm',
+      'modeling_kernel_offline.wasm',
+    ]) {
+      assert.ok(
+        codes(`export const wasmUrl = new URL("./${wasmName}", import.meta.url);`, {
+          file,
+          mode,
+        }).includes('geometry-wasm-reference'),
+        `expected ${wasmName} to be rejected in ${file}`,
+      );
+    }
+    for (const wasmSpecifier of [
+      '@forgeax/modeling-kernel/wasm',
+      '@forgeax/modeling-kernel/wasm/poly',
+      '@forgeax/modeling-kernel/wasm/solid',
+      '@forgeax/modeling-kernel/wasm/offline',
+    ]) {
+      assert.ok(
+        codes(`import { load } from "${wasmSpecifier}";`, {
+          file,
+          mode,
+        }).includes('geometry-wasm-reference'),
+        `expected ${wasmSpecifier} to be rejected in ${file}`,
+      );
+    }
   }
 });
 
@@ -701,5 +730,38 @@ test('enforces zero full-WASM references in @forgeax/modeling-kernel/wasm/poly',
         mode,
       }).includes('poly-wasm-full-reference'),
     );
+  }
+});
+
+test('enforces core-tier isolation in @forgeax/modeling-kernel/wasm/solid', async () => {
+  for (const file of [
+    'packages/modeling-kernel/src/wasm-solid.ts',
+    'packages/modeling-kernel/wasm-solid-node.mjs',
+    'packages/modeling-kernel/dist/wasm-solid.mjs',
+  ]) {
+    const mode = file.includes('/dist/') ? 'dist' : 'source';
+    assert.deepEqual(
+      codes(
+        'import { x } from "@forgeax/modeling-kernel/wasm/solid"; export const coreUrl = new URL("./modeling_kernel_core.wasm", import.meta.url); export const gz = "modeling_kernel_core.wasm.gz";',
+        { file, mode },
+      ),
+      [],
+    );
+    for (const forbidden of [
+      'export const fullUrl = new URL("./modeling_kernel.wasm", import.meta.url);',
+      'export const fullGz = "modeling_kernel.wasm.gz";',
+      'export const polyUrl = new URL("./modeling_kernel_poly.wasm", import.meta.url);',
+      'export const offlineUrl = new URL("./modeling_kernel_offline.wasm", import.meta.url);',
+      'export const fullNamed = new URL("./modeling_kernel_full.wasm", import.meta.url);',
+      'import { loadModelingKernel } from "@forgeax/modeling-kernel/wasm";',
+      'import { loadModelingKernelPoly } from "@forgeax/modeling-kernel/wasm/poly";',
+      'import { loadOffline } from "@forgeax/modeling-kernel/wasm/offline";',
+      'import { loadAuto } from "@forgeax/modeling-kernel/wasm/auto";',
+    ]) {
+      assert.ok(
+        codes(forbidden, { file, mode }).includes('core-wasm-other-tier-reference'),
+        `expected ${forbidden} to be rejected in ${file}`,
+      );
+    }
   }
 });

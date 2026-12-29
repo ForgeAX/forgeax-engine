@@ -1,5 +1,5 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
-import { loadModelingKernelPoly, sel } from '@forgeax/engine/modeling';
+import { loadModelingKernelPoly, sel } from '@forgeax/engine/modeling/edit';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine/render';
 import type { MeshAsset } from '@forgeax/engine/types';
 // Case C-001 (Modeling Studio) is the acceptance asset; the Lab renders the same recipe.

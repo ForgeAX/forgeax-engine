@@ -1232,6 +1232,19 @@ pub(crate) struct WpoBlasSubKey {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct CachedWpoBindGroup {
+    pub(crate) mesh_version: u64,
+    pub(crate) mat_param_gen: u64,
+    pub(crate) wpo_params_ver: u64,
+    pub(crate) param_slot_index: u32,
+    pub(crate) ext_buf_id: Option<u32>,
+    pub(crate) ext_vb_gen: u64,
+    pub(crate) shader_id: u32,
+    pub(crate) shader_revision: u64,
+    pub(crate) bg: wgpu::BindGroup,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct WpoDeformEntry {
     pub(crate) deformed_vb: wgpu::Buffer,
     pub(crate) deformed_vb_bytes: u64,
@@ -1247,7 +1260,7 @@ pub(crate) struct WpoDeformEntry {
     /// Consecutive frames this dirty WPO entry was deferred by `max_dynamic_blas_updates_per_frame`.
     pub(crate) frames_since_last_update: u32,
     pub(crate) submesh_blases: HashMap<(u32, bool), SkinnedSubmeshBlas>,
-    pub(crate) cached_wpo_bg: Option<(u64, u64, u64, Option<u32>, u64, u32, wgpu::BindGroup)>,
+    pub(crate) cached_wpo_bg: Option<CachedWpoBindGroup>,
     pub(crate) cached_tri_bg: Option<(u64, u64, u64, wgpu::BindGroup)>,
 }
 
@@ -1298,7 +1311,8 @@ pub(crate) struct PendingWpoTriDispatch {
 }
 
 /// Telemetry snapshot for GPU dynamic RT geometry (skinning, morph/cloth, dynamic VB, WPO, BLAS refit).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SkinnedRtStats {
     pub active_pose_count: u32,
     pub skinned_vb_bytes: u64,
@@ -2142,6 +2156,7 @@ mod tests {
                 submeshes: Vec::new(),
                 vertex_streams: Vec::new(),
                 label: Some("skinned-quad".to_owned()),
+                ..Default::default()
             },
             &vbytes,
             Some(&ibytes),
@@ -2454,6 +2469,7 @@ fn cs_probe() {
                     submeshes: Vec::new(),
                     vertex_streams: Vec::new(),
                     label: Some(label.to_owned()),
+                    ..Default::default()
                 },
                 &base_vb,
                 Some(&ibytes),

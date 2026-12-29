@@ -86,7 +86,7 @@ async function assemble(
   const render = {
     materialSampledTextureBudget: () => undefined,
     setLightFunctionAtlasSettings: vi.fn(),
-    TONEMAP_REINHARD_EXTENDED: 1,
+    TONEMAP_REINHARD_EXTENDED: 18,
     LIGHT_FUNCTION_UV_MODE_VALUE: { repeat: 0, clamp: 1 },
     Materials: {
       lightFunctionPreview: (opts?: {

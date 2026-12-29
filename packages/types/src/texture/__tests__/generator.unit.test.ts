@@ -148,3 +148,35 @@ it('admits Gaussian and bounded sharpening only on generated textures', () => {
   expect(validateTextureGenerator(withFilter({ kind: 'sharpen', strength: 11 })).ok).toBe(false);
   expect(validateTextureGenerator(withFilter({ kind: 'sharpen', strength: 2.5 })).ok).toBe(false);
 });
+
+it('admits alphaCoverageThreshold on generated 2D RGBA outputs and rejects invalid thresholds/formats', () => {
+  const withMips = (patch: object) => ({
+    ...recipe(),
+    outputs: { color: { ...output, ...patch } },
+  });
+  expect(
+    validateTextureGenerator(withMips({ mips: { kind: 'generate', alphaCoverageThreshold: 0.42 } }))
+      .ok,
+  ).toBe(true);
+  expect(
+    validateTextureGenerator(
+      withMips({
+        format: 'rgba8unorm-srgb',
+        colorSpace: 'srgb',
+        mips: { kind: 'generate', alphaCoverageThreshold: 0.5 },
+      }),
+    ).ok,
+  ).toBe(true);
+  for (const bad of [0, 1, -0.2, 1.5, Number.NaN]) {
+    expect(
+      validateTextureGenerator(
+        withMips({ mips: { kind: 'generate', alphaCoverageThreshold: bad } }),
+      ).ok,
+    ).toBe(false);
+  }
+  expect(
+    validateTextureGenerator(
+      withMips({ format: 'r8unorm', mips: { kind: 'generate', alphaCoverageThreshold: 0.42 } }),
+    ).ok,
+  ).toBe(false);
+});

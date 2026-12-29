@@ -1,18 +1,28 @@
-import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { buildGlyphMeshAsset, layoutGlyphText } from '@forgeax/engine-font';
-import { type FontAsset, type MeshAsset, TextError } from '@forgeax/engine-types';
-import { GlyphText } from './components/glyph-text';
+import type { MeshAsset } from '@forgeax/engine-types';
+
+export type GlyphTextGeometryResolver = (
+  world: World,
+  entity: EntityHandle,
+) => MeshAsset | undefined;
+
+const GLYPH_RESOLVER_KEY = Symbol.for('forgeax.render.glyphTextGeometryResolver');
+
+/** Register the optional `@forgeax/engine-render/glyph` geometry builder (no static font import in core). */
+export function registerGlyphTextGeometryResolver(
+  resolver: GlyphTextGeometryResolver | undefined,
+): () => void {
+  const host = globalThis as Record<symbol, GlyphTextGeometryResolver | undefined>;
+  const prev = host[GLYPH_RESOLVER_KEY];
+  host[GLYPH_RESOLVER_KEY] = resolver;
+  return () => {
+    if (host[GLYPH_RESOLVER_KEY] === resolver) host[GLYPH_RESOLVER_KEY] = prev;
+  };
+}
+
+/** Resolve glyph mesh geometry when `glyphGeometryPlugin` is installed; otherwise `undefined`. */
 export function glyphTextGeometry(world: World, entity: EntityHandle): MeshAsset | undefined {
-  const glyph = world.get(entity, GlyphText);
-  if (!glyph.ok || glyph.value.fontHandle === 0 || glyph.value.text.length === 0) return undefined;
-  if (!Number.isFinite(glyph.value.fontSize) || glyph.value.fontSize <= 0)
-    throw new TextError({
-      code: 'glyph-layout-failed',
-      expected: 'a positive finite fontSize',
-      hint: 'repair the GlyphText size before querying',
-    });
-  const font = runtimeAssets(world.assets).resolveAsset<FontAsset>(glyph.value.fontHandle);
-  if (!font.ok || font.value.kind !== 'font') return undefined;
-  return buildGlyphMeshAsset(layoutGlyphText(font.value, glyph.value.text, glyph.value.fontSize));
+  return (globalThis as Record<symbol, GlyphTextGeometryResolver | undefined>)[
+    GLYPH_RESOLVER_KEY
+  ]?.(world, entity);
 }

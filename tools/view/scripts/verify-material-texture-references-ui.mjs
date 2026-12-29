@@ -12,7 +12,7 @@ const temporary = await mkdtemp(resolve(tmpdir(), 'view-material-textures-'));
 let browser, server, page;
 try {
   await mkdir(output, { recursive: true });
-  await build({ absWorkingDir: root, entryPoints: ['test/fixtures/material-texture-references-ui.tsx'], outfile: resolve(temporary, 'ui.js'),
+  await build({ absWorkingDir: root, entryPoints: ['__tests__/fixtures/material-texture-references-ui.tsx'], outfile: resolve(temporary, 'ui.js'),
     bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
   server = createServer(async (request, response) => {
     if (request.url === '/') { response.setHeader('content-type', 'text/html'); response.end('<!doctype html><html lang="en" data-theme="light"><meta charset="utf-8"><link rel="icon" href="data:,"><link rel="stylesheet" href="/ui.css"><style>body{margin:0}#app{width:360px;height:900px}</style><div id="app"></div><script type="module" src="/ui.js"></script></html>'); return; }

@@ -12,7 +12,7 @@ const temporary = await mkdtemp(resolve(tmpdir(), 'view-cloud-inspection-'));
 let browser, server, page;
 try {
   await mkdir(output, { recursive: true });
-  await build({ absWorkingDir: root, entryPoints: ['test/fixtures/volumetric-cloud-inspection-ui.tsx'], outfile: resolve(temporary, 'ui.js'),
+  await build({ absWorkingDir: root, entryPoints: ['__tests__/fixtures/volumetric-cloud-inspection-ui.tsx'], outfile: resolve(temporary, 'ui.js'),
     bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
   server = createServer(async (request, response) => {
     if (request.url === '/') {
@@ -62,11 +62,11 @@ try {
   assert.equal(await page.getByTestId('insp-group-all').getAttribute('aria-checked'), 'true');
   assert.equal(await page.getByTestId('insp-section-Transform').count(), 1);
   await section('layer').getByRole('button', { name: '云层', exact: true }).waitFor();
-  await section('advanced').getByRole('button', { name: '渲染与高级（ForgeaX 扩展）', exact: true }).click();
+  await section('advanced').getByRole('button', { name: '渲染与高级（ForgeAX 扩展）', exact: true }).click();
   await field('viewSampleCountScale').scrollIntoViewIfNeeded();
   await page.locator('#app').screenshot({ path: resolve(output, 'zh-advanced.png') });
-  await section('overrides').getByRole('button', { name: '材质覆盖（ForgeaX 扩展）', exact: true }).click();
-  await section('overrides').getByRole('button', { name: '材质覆盖（ForgeaX 扩展）', exact: true }).click();
+  await section('overrides').getByRole('button', { name: '材质覆盖（ForgeAX 扩展）', exact: true }).click();
+  await section('overrides').getByRole('button', { name: '材质覆盖（ForgeAX 扩展）', exact: true }).click();
   await field('extinctionOverridePerMeter').getByRole('button', { name: '复制值', exact: true }).click();
   assert.equal(await page.evaluate(() => globalThis.cloudInspectionFixture.clipboard.at(-1)), '-1');
   await field('material').getByTestId('asset-reference-open').click();

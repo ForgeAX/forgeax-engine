@@ -2,6 +2,7 @@
 // Little-endian, 4-byte aligned records matching fxp1-native-physics-contract.md.
 
 import { PhysicsError } from '@forgeax/engine-types';
+import { readF32Le, readU16Le, readU32Le } from './fxp1/little-endian.js';
 import type { Fxp1StepCounters } from './fxp1-host.js';
 
 export const FXP1_MAGIC = 0x31505846; // "FXP1" LE
@@ -331,13 +332,25 @@ export class Fxp1StreamEncoder {
   }
 }
 
+const EMPTY_FXPR_BUF = new ArrayBuffer(0);
+const EMPTY_FXPR_VIEW = new DataView(EMPTY_FXPR_BUF);
+const EMPTY_FXPR_U32 = new Uint32Array(EMPTY_FXPR_BUF);
+const EMPTY_FXPR_F32 = new Float32Array(EMPTY_FXPR_BUF);
+const EMPTY_FXPR_BYTES = new Uint8Array(EMPTY_FXPR_BUF);
+const FXPR_SMALL_SCRATCH_CAP = 256;
+
 export class FxprResponseReader {
-  private alignedScratch = new ArrayBuffer(256);
+  private alignedScratch = new ArrayBuffer(FXPR_SMALL_SCRATCH_CAP);
   private alignedU8 = new Uint8Array(this.alignedScratch);
-  view: DataView = new DataView(this.alignedScratch);
-  u32: Uint32Array = new Uint32Array(this.alignedScratch);
-  f32: Float32Array = new Float32Array(this.alignedScratch);
-  bytes: Uint8Array = this.alignedU8;
+  private alignedU32 = new Uint32Array(this.alignedScratch);
+  private alignedF32 = new Float32Array(this.alignedScratch);
+  private packetByteLength = 0;
+  view: DataView = EMPTY_FXPR_VIEW;
+  u32: Uint32Array = EMPTY_FXPR_U32;
+  f32: Float32Array = EMPTY_FXPR_F32;
+  bytes: Uint8Array = EMPTY_FXPR_BYTES;
+  hasU32View = false;
+  hasF32View = false;
 
   activePoseCount = 0;
   eventCount = 0;
@@ -354,13 +367,233 @@ export class FxprResponseReader {
   countersWordOffset = 0;
   manifoldsByteOffset = 0;
 
-  read(raw: Uint8Array): void {
+  /** @internal Clear packet view/buffer references so prior large responses cannot remain retained. */
+  _clearPacket(): void {
+    this.view = EMPTY_FXPR_VIEW;
+    this.u32 = EMPTY_FXPR_U32;
+    this.f32 = EMPTY_FXPR_F32;
+    this.bytes = EMPTY_FXPR_BYTES;
+    this.packetByteLength = 0;
+    this.hasU32View = false;
+    this.hasF32View = false;
+    this.activePoseCount = 0;
+    this.eventCount = 0;
+    this.softBodyBlockCount = 0;
+    this.sleepTransitionCount = 0;
+    this.sectionMask = 0;
+    this.awakeDynamicBodyCount = 0;
+    this.posesWordOffset = 0;
+    this.velocitiesWordOffset = 0;
+    this.sleepTransitionsWordOffset = 0;
+    this.eventsWordOffset = 0;
+    this.softVerticesByteOffset = 0;
+    this.countersWordOffset = 0;
+    this.manifoldsByteOffset = 0;
+  }
+
+  private validateHeader(raw: Uint8Array): void {
     if (raw.byteLength < FXPR_HEADER_BYTES) {
+      this._clearPacket();
       throw PhysicsError.fromDetail(
         'valid 32-byte FXPR response header from physics_exec_batch_fxp1',
         { code: 'wasm-load-failed', reason: `FXPR truncated (${raw.byteLength} bytes)` },
       );
     }
+    const magic = readU32Le(raw, 0);
+    if (magic !== FXPR_MAGIC) {
+      this._clearPacket();
+      throw PhysicsError.fromDetail('FXPR response magic 0x52505846', {
+        code: 'wasm-load-failed',
+        reason: `Unexpected FXPR magic 0x${magic.toString(16)}`,
+      });
+    }
+    const errorCode = readU16Le(raw, 6);
+    if (errorCode === 0) return;
+    const jsonText = textDecoder.decode(raw.subarray(FXPR_HEADER_BYTES));
+    let parsed: { code?: string; message?: string; detail?: unknown } = {};
+    try {
+      parsed = JSON.parse(jsonText) as typeof parsed;
+    } catch {
+      parsed = { message: jsonText };
+    }
+    this._clearPacket();
+    throw PhysicsError.fromDetail(parsed.message ?? `Native physics FXP1 error (${errorCode})`, {
+      code: 'invalid-body-config',
+      field: typeof parsed.detail === 'string' ? parsed.detail : 'fxp1',
+      value: parsed.code ?? errorCode,
+    });
+  }
+
+  private rejectPacket(reason: string): never {
+    this._clearPacket();
+    throw new RangeError(reason);
+  }
+
+  private validateSectionMask(
+    activePoseCount: number,
+    eventCount: number,
+    softBodyBlockCount: number,
+    sleepTransitionCount: number,
+    sectionMask: number,
+  ): void {
+    const hasPoses = (sectionMask & FXPR_SECTION.POSES) !== 0;
+    const hasSoft = (sectionMask & FXPR_SECTION.SOFT_VERTICES) !== 0;
+    if (activePoseCount > 0 && !hasPoses) {
+      this.rejectPacket('FXPR activePoseCount requires FXPR_SECTION.POSES');
+    }
+    if ((sectionMask & FXPR_SECTION.VELOCITIES) !== 0 && !hasPoses) {
+      this.rejectPacket('FXPR_SECTION.VELOCITIES requires FXPR_SECTION.POSES');
+    }
+    if (sleepTransitionCount > 0 && (sectionMask & FXPR_SECTION.SLEEP_TRANSITIONS) === 0) {
+      this.rejectPacket('FXPR sleepTransitionCount requires FXPR_SECTION.SLEEP_TRANSITIONS');
+    }
+    if (eventCount > 0 && (sectionMask & FXPR_SECTION.EVENTS) === 0) {
+      this.rejectPacket('FXPR eventCount requires FXPR_SECTION.EVENTS');
+    }
+    if (softBodyBlockCount > 0 && !hasSoft) {
+      this.rejectPacket('FXPR softBodyBlockCount requires FXPR_SECTION.SOFT_VERTICES');
+    }
+    if ((sectionMask & FXPR_SECTION.SOFT_VELOCITIES) !== 0 && !hasSoft) {
+      this.rejectPacket('FXPR_SECTION.SOFT_VELOCITIES requires FXPR_SECTION.SOFT_VERTICES');
+    }
+  }
+
+  private measureSoftVerticesEnd(
+    raw: Uint8Array,
+    startBytes: number,
+    softBodyBlockCount: number,
+    hasSoftVel: boolean,
+  ): number {
+    const len = raw.byteLength;
+    const perVertBytes = hasSoftVel ? 24 : 12;
+    let cursorBytes = startBytes;
+    for (let b = 0; b < softBodyBlockCount; b++) {
+      if (len - cursorBytes < 8) {
+        this.rejectPacket('Offset is outside the bounds of the FXPR buffer (SOFT_VERTICES header)');
+      }
+      const vCount = readU32Le(raw, cursorBytes + 4);
+      cursorBytes += 8;
+      const blockBytes = vCount * perVertBytes;
+      if (blockBytes > len - cursorBytes) {
+        this.rejectPacket('Offset is outside the bounds of the FXPR buffer (SOFT_VERTICES)');
+      }
+      cursorBytes += blockBytes;
+    }
+    return cursorBytes;
+  }
+
+  private validateAndComputeLayout(
+    raw: Uint8Array,
+    activePoseCount: number,
+    eventCount: number,
+    softBodyBlockCount: number,
+    sleepTransitionCount: number,
+    sectionMask: number,
+    enforceCountersBounds: boolean,
+  ): void {
+    this.validateSectionMask(
+      activePoseCount,
+      eventCount,
+      softBodyBlockCount,
+      sleepTransitionCount,
+      sectionMask,
+    );
+    const len = raw.byteLength;
+    let cursorBytes = FXPR_HEADER_BYTES;
+    const posesWordOffset = cursorBytes >>> 2;
+    if ((sectionMask & FXPR_SECTION.POSES) !== 0) {
+      const posesBytes = activePoseCount * 32;
+      if (posesBytes > len - cursorBytes) {
+        this.rejectPacket('Offset is outside the bounds of the FXPR buffer (POSES)');
+      }
+      cursorBytes += posesBytes;
+    }
+    const velocitiesWordOffset = cursorBytes >>> 2;
+    if ((sectionMask & FXPR_SECTION.VELOCITIES) !== 0) {
+      const velBytes = activePoseCount * 24;
+      if (velBytes > len - cursorBytes) {
+        this.rejectPacket('Offset is outside the bounds of the FXPR buffer (VELOCITIES)');
+      }
+      cursorBytes += velBytes;
+    }
+    const sleepTransitionsWordOffset = cursorBytes >>> 2;
+    if ((sectionMask & FXPR_SECTION.SLEEP_TRANSITIONS) !== 0) {
+      const sleepBytes = sleepTransitionCount * 8;
+      if (sleepBytes > len - cursorBytes) {
+        this.rejectPacket('Offset is outside the bounds of the FXPR buffer (SLEEP_TRANSITIONS)');
+      }
+      cursorBytes += sleepBytes;
+    }
+    const eventsWordOffset = cursorBytes >>> 2;
+    if ((sectionMask & FXPR_SECTION.EVENTS) !== 0) {
+      const eventBytes = eventCount * 32;
+      if (eventBytes > len - cursorBytes) {
+        this.rejectPacket('Offset is outside the bounds of the FXPR buffer (EVENTS)');
+      }
+      cursorBytes += eventBytes;
+    }
+    const softVerticesByteOffset = cursorBytes;
+    if ((sectionMask & FXPR_SECTION.SOFT_VERTICES) !== 0) {
+      cursorBytes = this.measureSoftVerticesEnd(
+        raw,
+        cursorBytes,
+        softBodyBlockCount,
+        (sectionMask & FXPR_SECTION.SOFT_VELOCITIES) !== 0,
+      );
+    }
+    const countersWordOffset = cursorBytes >>> 2;
+    if ((sectionMask & FXPR_SECTION.COUNTERS) !== 0) {
+      if (enforceCountersBounds && len - cursorBytes < 32) {
+        this.rejectPacket('Offset is outside the bounds of the FXPR buffer (COUNTERS)');
+      }
+      cursorBytes += 32;
+    }
+
+    this.activePoseCount = activePoseCount;
+    this.eventCount = eventCount;
+    this.softBodyBlockCount = softBodyBlockCount;
+    this.sleepTransitionCount = sleepTransitionCount;
+    this.sectionMask = sectionMask;
+    this.posesWordOffset = posesWordOffset;
+    this.velocitiesWordOffset = velocitiesWordOffset;
+    this.sleepTransitionsWordOffset = sleepTransitionsWordOffset;
+    this.eventsWordOffset = eventsWordOffset;
+    this.softVerticesByteOffset = softVerticesByteOffset;
+    this.countersWordOffset = countersWordOffset;
+    this.manifoldsByteOffset = cursorBytes;
+  }
+
+  private readEmptyAck(raw: Uint8Array, allocateViews: boolean): void {
+    this.packetByteLength = raw.byteLength;
+    this.u32 = EMPTY_FXPR_U32;
+    this.hasU32View = false;
+    if ((this.sectionMask & FXPR_SECTION.COUNTERS) !== 0) {
+      if (allocateViews) {
+        this.view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+        this.bytes = raw;
+        this.f32 = EMPTY_FXPR_F32;
+        this.hasF32View = false;
+      } else if (raw.byteLength <= FXPR_SMALL_SCRATCH_CAP) {
+        this.alignedU8.set(raw);
+        this.view = EMPTY_FXPR_VIEW;
+        this.bytes = this.alignedU8;
+        this.f32 = this.alignedF32;
+        this.hasF32View = true;
+      } else {
+        this.view = EMPTY_FXPR_VIEW;
+        this.bytes = raw;
+        this.f32 = EMPTY_FXPR_F32;
+        this.hasF32View = false;
+      }
+    } else {
+      this.view = EMPTY_FXPR_VIEW;
+      this.f32 = EMPTY_FXPR_F32;
+      this.bytes = allocateViews ? raw : EMPTY_FXPR_BYTES;
+      this.hasF32View = false;
+    }
+  }
+
+  private prepareAlignedViews(raw: Uint8Array): void {
     let backingBuf: ArrayBufferLike;
     let byteOffset: number;
     const wordAlignedLen = raw.byteLength & ~3;
@@ -369,94 +602,167 @@ export class FxprResponseReader {
       byteOffset = raw.byteOffset;
       this.bytes = raw;
     } else {
-      if (this.alignedScratch.byteLength < align4(raw.byteLength)) {
+      const needed = align4(raw.byteLength);
+      if (this.alignedScratch.byteLength < needed) {
         let cap = this.alignedScratch.byteLength * 2;
-        while (cap < align4(raw.byteLength)) cap *= 2;
+        while (cap < needed) cap *= 2;
         this.alignedScratch = new ArrayBuffer(cap);
         this.alignedU8 = new Uint8Array(this.alignedScratch);
+        this.alignedU32 = new Uint32Array(this.alignedScratch);
+        this.alignedF32 = new Float32Array(this.alignedScratch);
       }
       this.alignedU8.set(raw);
       backingBuf = this.alignedScratch;
       byteOffset = 0;
       this.bytes = this.alignedU8.subarray(0, raw.byteLength);
     }
+    this.packetByteLength = raw.byteLength;
     this.view = new DataView(backingBuf, byteOffset, raw.byteLength);
-    const magic = this.view.getUint32(0, true);
-    if (magic !== FXPR_MAGIC) {
-      throw PhysicsError.fromDetail('FXPR response magic 0x52505846', {
-        code: 'wasm-load-failed',
-        reason: `Unexpected FXPR magic 0x${magic.toString(16)}`,
-      });
-    }
-    const errorCode = this.view.getUint16(6, true);
-    if (errorCode !== 0) {
-      const jsonText = textDecoder.decode(raw.subarray(FXPR_HEADER_BYTES));
-      let parsed: { code?: string; message?: string; detail?: unknown } = {};
-      try {
-        parsed = JSON.parse(jsonText) as typeof parsed;
-      } catch {
-        parsed = { message: jsonText };
-      }
-      throw PhysicsError.fromDetail(parsed.message ?? `Native physics FXP1 error (${errorCode})`, {
-        code: 'invalid-body-config',
-        field: typeof parsed.detail === 'string' ? parsed.detail : 'fxp1',
-        value: parsed.code ?? errorCode,
-      });
-    }
     const wordCount = wordAlignedLen >>> 2;
     this.u32 = new Uint32Array(backingBuf, byteOffset, wordCount);
     this.f32 = new Float32Array(backingBuf, byteOffset, wordCount);
+    this.hasU32View = true;
+    this.hasF32View = true;
+  }
 
-    this.activePoseCount = this.view.getUint32(8, true);
-    this.eventCount = this.view.getUint32(12, true);
-    this.softBodyBlockCount = this.view.getUint32(16, true);
-    this.sleepTransitionCount = this.view.getUint32(20, true);
-    this.sectionMask = this.view.getUint32(24, true);
-    this.awakeDynamicBodyCount = this.view.getUint32(28, true);
+  read(raw: Uint8Array): void {
+    this.validateHeader(raw);
+    const activePoseCount = readU32Le(raw, 8);
+    const eventCount = readU32Le(raw, 12);
+    const softBodyBlockCount = readU32Le(raw, 16);
+    const sleepTransitionCount = readU32Le(raw, 20);
+    const sectionMask = readU32Le(raw, 24);
+    const awakeDynamicBodyCount = readU32Le(raw, 28);
 
-    let cursorBytes = FXPR_HEADER_BYTES;
-    this.posesWordOffset = cursorBytes >>> 2;
-    if (this.sectionMask & FXPR_SECTION.POSES) {
-      cursorBytes += this.activePoseCount * 32;
+    // Avoid allocating DataView/Uint32Array/Float32Array wrappers on empty or counters-only acks.
+    const needsTypedArrays =
+      activePoseCount > 0 || eventCount > 0 || softBodyBlockCount > 0 || sleepTransitionCount > 0;
+    this.validateAndComputeLayout(
+      raw,
+      activePoseCount,
+      eventCount,
+      softBodyBlockCount,
+      sleepTransitionCount,
+      sectionMask,
+      needsTypedArrays,
+    );
+    this.awakeDynamicBodyCount = awakeDynamicBodyCount;
+    if (!needsTypedArrays) {
+      this.readEmptyAck(raw, true);
+      return;
     }
-    this.velocitiesWordOffset = cursorBytes >>> 2;
-    if (this.sectionMask & FXPR_SECTION.VELOCITIES) {
-      cursorBytes += this.activePoseCount * 24;
+    this.prepareAlignedViews(raw);
+  }
+
+  /** @internal Read FXPR avoiding DataView/Uint32Array allocations on the hot step path; reuses the reader's alignedScratch when <= 256 bytes, or creates only a single Float32Array view when aligned and larger. Validates section masks and bounds before mutating reader state or scratch, and clears stale fields on every path. */
+  _readInternal(raw: Uint8Array, requireTypedViews = false): void {
+    this.validateHeader(raw);
+    const activePoseCount = readU32Le(raw, 8);
+    const eventCount = readU32Le(raw, 12);
+    const softBodyBlockCount = readU32Le(raw, 16);
+    const sleepTransitionCount = readU32Le(raw, 20);
+    const sectionMask = readU32Le(raw, 24);
+    const awakeDynamicBodyCount = readU32Le(raw, 28);
+
+    this.validateAndComputeLayout(
+      raw,
+      activePoseCount,
+      eventCount,
+      softBodyBlockCount,
+      sleepTransitionCount,
+      sectionMask,
+      true,
+    );
+    this.awakeDynamicBodyCount = awakeDynamicBodyCount;
+
+    const anyPayload =
+      activePoseCount > 0 || eventCount > 0 || softBodyBlockCount > 0 || sleepTransitionCount > 0;
+    if (!anyPayload) {
+      this.readEmptyAck(raw, false);
+      return;
     }
-    this.sleepTransitionsWordOffset = cursorBytes >>> 2;
-    if (this.sectionMask & FXPR_SECTION.SLEEP_TRANSITIONS) {
-      cursorBytes += this.sleepTransitionCount * 8;
+    const hasSoftVertices = (sectionMask & FXPR_SECTION.SOFT_VERTICES) !== 0;
+    if (requireTypedViews || hasSoftVertices) {
+      this.prepareAlignedViews(raw);
+      return;
     }
-    this.eventsWordOffset = cursorBytes >>> 2;
-    if (this.sectionMask & FXPR_SECTION.EVENTS) {
-      cursorBytes += this.eventCount * 32;
+    if (raw.byteLength <= FXPR_SMALL_SCRATCH_CAP) {
+      this.alignedU8.set(raw);
+      this.packetByteLength = raw.byteLength;
+      this.view = EMPTY_FXPR_VIEW;
+      this.bytes = this.alignedU8;
+      this.u32 = this.alignedU32;
+      this.f32 = this.alignedF32;
+      this.hasU32View = true;
+      this.hasF32View = true;
+      return;
     }
-    this.softVerticesByteOffset = cursorBytes;
-    if (this.sectionMask & FXPR_SECTION.SOFT_VERTICES) {
-      const perVertBytes = (this.sectionMask & FXPR_SECTION.SOFT_VELOCITIES) !== 0 ? 24 : 12;
-      for (let b = 0; b < this.softBodyBlockCount; b++) {
-        const vCount = this.view.getUint32(cursorBytes + 4, true);
-        cursorBytes += 8 + align4(vCount * perVertBytes);
-      }
+    if ((raw.byteOffset & 3) === 0) {
+      this.packetByteLength = raw.byteLength;
+      this.view = EMPTY_FXPR_VIEW;
+      this.u32 = EMPTY_FXPR_U32;
+      this.bytes = raw;
+      this.f32 = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2);
+      this.hasU32View = false;
+      this.hasF32View = true;
+      return;
     }
-    this.countersWordOffset = cursorBytes >>> 2;
-    if (this.sectionMask & FXPR_SECTION.COUNTERS) {
-      cursorBytes += 32;
-    }
-    this.manifoldsByteOffset = cursorBytes;
+    this.prepareAlignedViews(raw);
   }
 
   readCountersInto(out: Fxp1StepCounters): boolean {
     if ((this.sectionMask & FXPR_SECTION.COUNTERS) === 0) return false;
-    const base = this.countersWordOffset;
-    out.stepTotalMs = this.f32[base] as number;
-    out.broadPhaseMs = this.f32[base + 1] as number;
-    out.narrowPhaseMs = this.f32[base + 2] as number;
-    out.islandMs = this.f32[base + 3] as number;
-    out.solverMs = this.f32[base + 4] as number;
-    out.ccdMs = this.f32[base + 5] as number;
-    out.userSyncMs = this.f32[base + 6] as number;
-    out.usedParallel = (this.f32[base + 7] as number) >= 0.5;
+    const baseBytes = this.countersWordOffset << 2;
+    if (baseBytes + 32 > this.packetByteLength) {
+      throw new RangeError('Offset is outside the bounds of the FXPR buffer');
+    }
+    if (this.hasF32View && !this.hasU32View) {
+      const f = this.f32;
+      const w = this.countersWordOffset;
+      out.stepTotalMs = f[w] as number;
+      out.broadPhaseMs = f[w + 1] as number;
+      out.narrowPhaseMs = f[w + 2] as number;
+      out.islandMs = f[w + 3] as number;
+      out.solverMs = f[w + 4] as number;
+      out.ccdMs = f[w + 5] as number;
+      out.userSyncMs = f[w + 6] as number;
+      out.usedParallel = (f[w + 7] as number) >= 0.5;
+      return true;
+    }
+    if (!this.hasF32View) {
+      const b = this.bytes;
+      out.stepTotalMs = readF32Le(b, baseBytes);
+      out.broadPhaseMs = readF32Le(b, baseBytes + 4);
+      out.narrowPhaseMs = readF32Le(b, baseBytes + 8);
+      out.islandMs = readF32Le(b, baseBytes + 12);
+      out.solverMs = readF32Le(b, baseBytes + 16);
+      out.ccdMs = readF32Le(b, baseBytes + 20);
+      out.userSyncMs = readF32Le(b, baseBytes + 24);
+      out.usedParallel = readF32Le(b, baseBytes + 28) >= 0.5;
+      return true;
+    }
+    const v = this.view;
+    if (v === EMPTY_FXPR_VIEW) {
+      const f = this.f32;
+      const w = this.countersWordOffset;
+      out.stepTotalMs = f[w] as number;
+      out.broadPhaseMs = f[w + 1] as number;
+      out.narrowPhaseMs = f[w + 2] as number;
+      out.islandMs = f[w + 3] as number;
+      out.solverMs = f[w + 4] as number;
+      out.ccdMs = f[w + 5] as number;
+      out.userSyncMs = f[w + 6] as number;
+      out.usedParallel = (f[w + 7] as number) >= 0.5;
+      return true;
+    }
+    out.stepTotalMs = v.getFloat32(baseBytes, true);
+    out.broadPhaseMs = v.getFloat32(baseBytes + 4, true);
+    out.narrowPhaseMs = v.getFloat32(baseBytes + 8, true);
+    out.islandMs = v.getFloat32(baseBytes + 12, true);
+    out.solverMs = v.getFloat32(baseBytes + 16, true);
+    out.ccdMs = v.getFloat32(baseBytes + 20, true);
+    out.userSyncMs = v.getFloat32(baseBytes + 24, true);
+    out.usedParallel = v.getFloat32(baseBytes + 28, true) >= 0.5;
     return true;
   }
 }

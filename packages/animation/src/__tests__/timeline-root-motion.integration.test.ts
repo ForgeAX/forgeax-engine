@@ -215,6 +215,33 @@ describe('timeline and root motion use the real default World schedule', () => {
       error: { code: 'system-failed', detail: { cause: { code: 'animation-timeline-overflow' } } },
     });
   });
+  it.each([
+    0, 1,
+  ])('mixes a timeline in slot %i with an eventless clip without root motion', async (slot) => {
+    const { world, player } = await fixture();
+    world.removeComponent(player, AnimationRootMotion).unwrap();
+    const keyed = world.get(player, AnimationPlayer).unwrap().clips[0];
+    if (keyed === undefined) throw new Error('Fixture requires a keyed clip');
+    const quiet = runtimeAssetRegistry(world.assets)
+      .create({ ...clip, channels: [], events: [] })
+      .unwrap();
+    world
+      .set(player, AnimationPlayer, {
+        clips: slot === 0 ? [keyed, quiet] : [quiet, keyed],
+        times: [0, 0],
+        weights: [1, 1],
+        speeds: [1, 1],
+      })
+      .unwrap();
+    world.update(0.375).unwrap();
+    expect(drainAnimationEvents(world, player)).toMatchObject([{ slot, time: 0.25 }]);
+    expect(Array.from(world.get(player, AnimationPlayer).unwrap().times)).toEqual([0.375, 0.375]);
+    world.set(player, AnimationPlayer, { speeds: [-1, -1] }).unwrap();
+    world.update(0.25).unwrap();
+    expect(drainAnimationEvents(world, player)).toMatchObject([
+      { slot, time: 0.25, direction: -1 },
+    ]);
+  });
   it('weights motion including a stationary slot, and honors root masks', async () => {
     const { world, player } = await fixture({ ...clip, events: [] });
     const moving = world.get(player, AnimationPlayer).unwrap().clips[0];

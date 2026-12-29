@@ -1,4 +1,5 @@
-import { type Model, model, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, type Point2, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { BODY_NOSE, BODY_TAIL, bodyPoint, NOSE, planHalf } from './s3-rough.ts';
 

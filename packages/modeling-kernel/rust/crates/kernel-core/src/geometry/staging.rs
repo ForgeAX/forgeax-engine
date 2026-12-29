@@ -91,6 +91,7 @@ pub struct BuiltMesh {
     pub channels: Vec<ChannelBuffer>,
     pub indices: IndexOutput,
     pub submeshes: Vec<SubmeshOutput>,
+    pub material_slots: Vec<String>,
     pub aabb: [f32; 6],
 }
 
@@ -602,6 +603,7 @@ pub fn build_from_channels(
         channels: retained_channels,
         indices: index_output,
         submeshes,
+        material_slots: Vec::new(),
         aabb,
     })
 }

@@ -11,7 +11,7 @@ let directory = '';
 
 const PACK = (tracePath: string) => `import { appendFile } from 'node:fs/promises';
 import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 let builds = 0;
 export default definePack({
   schemaVersion: '2.0.0',

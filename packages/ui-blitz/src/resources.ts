@@ -46,17 +46,19 @@ export class BlitzResources {
 
   start(onError: (error: unknown) => void): void {
     if (this.loading || this.lifetime.signal.aborted) return;
-    let batch: ResourceBatch;
+    let requests: Uint32Array;
+    let errors: string[];
     try {
-      batch = this.nextBatch();
+      requests = this.core.resource_requests();
+      errors = this.core.resource_errors();
     } catch (cause) {
       void Promise.resolve().then(() => {
         if (!this.lifetime.signal.aborted) onError(cause);
       });
       return;
     }
-    if (batch.requests.length === 0 && batch.errors.length === 0) return;
-    void this.begin(batch).catch((cause) => {
+    if (requests.length === 0 && errors.length === 0) return;
+    void this.begin({ requests, errors }).catch((cause) => {
       if (!this.lifetime.signal.aborted) onError(cause);
     });
   }

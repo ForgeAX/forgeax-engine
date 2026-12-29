@@ -8,10 +8,16 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  ATMOSPHERE_CLOUD_AERIAL_CORE_WGSL,
+  ATMOSPHERE_FOG_SEGMENT_WGSL,
+  ATMOSPHERE_SAMPLING_CORE_WGSL,
+} from '../atmosphere-source.js';
+import {
   AUTO_EXPOSURE_FRAGMENT_WGSL,
   AUTO_EXPOSURE_METER_WGSL,
   buildVolumeComposite3dWgsl,
   buildVolumeScatterTemporal3dWgsl,
+  preprocessWgslDefines,
   VOLUME_INJECT_3D_WGSL,
   VOLUME_INTEGRATE_3D_WGSL,
 } from '../embedded-wgsl.js';
@@ -22,7 +28,12 @@ import {
   KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
   KERNEL_STANDARD_MATERIAL_UNIFORM,
   KERNEL_STANDARD_VIEW_UNIFORM,
+  WGSL_KERNEL_BLOOM_BLUR_H,
+  WGSL_KERNEL_BLOOM_BLUR_V,
+  WGSL_KERNEL_BLOOM_EXTRACT_H,
 } from '../kernel/index.js';
+import { gaussianBloomKernel } from '../kernel-srp/bloom-kernels.js';
+import { RENDER_WGSL_ASSETS } from '../render-wgsl-assets.js';
 import {
   TSR_ANALYZE_FRAGMENT_WGSL,
   TSR_ANALYZE_WGSL,
@@ -219,12 +230,34 @@ const depthLayouts = [
 const shadowStages = depthLayouts.map(buildKernel4BglCustomShadowCasterWgsl);
 const prepassStages = depthLayouts.map(buildForwardDepthPrepassCustomWgsl);
 
+// Cloud lighting borrows the atmosphere and fog structs. Only the aerial view
+// extends the lighting uniform with the sky occlusion map and factor.
+function cloudLightingStage(aerial: boolean): string {
+  const optics = aerial ? ATMOSPHERE_CLOUD_AERIAL_CORE_WGSL : ATMOSPHERE_SAMPLING_CORE_WGSL;
+  const flags = new Set(aerial ? ['CLOUD_AP_ONLY'] : []);
+  const lighting = preprocessWgslDefines(
+    RENDER_WGSL_ASSETS['cloud/kernel/kernel-real-atmosphere'],
+    flags,
+  );
+  return `${optics}\n${lighting}`;
+}
+
 const composedStages: Readonly<Record<string, readonly string[]>> = {
+  'kernel/pipeline-assets/core/passes/bloom-extract-h.wgsl': [WGSL_KERNEL_BLOOM_EXTRACT_H],
+  'kernel/pipeline-assets/core/passes/bloom-blur-h.wgsl': [WGSL_KERNEL_BLOOM_BLUR_H],
+  'kernel/pipeline-assets/core/passes/bloom-blur-v.wgsl': [WGSL_KERNEL_BLOOM_BLUR_V],
   'kernel/pipeline-assets/pbr/shared/deform-block.wgsl': shadowStages,
   'kernel/pipeline-assets/shadows/forward-screen/vs-deform.wgsl': prepassStages,
   'kernel/pipeline-assets/ao/hdrp/fs-ssao-upsample.wgsl': [buildScaledForwardSsaoResolveWgsl()],
   'auto-exposure-fragment.wgsl': [AUTO_EXPOSURE_FRAGMENT_WGSL],
   'auto-exposure-meter.wgsl': [AUTO_EXPOSURE_METER_WGSL],
+  'render-assets/cloud/kernel/kernel-real-atmosphere.wgsl': [
+    cloudLightingStage(false),
+    cloudLightingStage(true),
+  ],
+  'render-assets/cloud/kernel/probe-atmo-bindings.wgsl': [
+    `${ATMOSPHERE_FOG_SEGMENT_WGSL}\n${RENDER_WGSL_ASSETS['cloud/kernel/probe-atmo-bindings']}`,
+  ],
   'volume/volume-inject-3d.wgsl': [VOLUME_INJECT_3D_WGSL],
   'volume/volume-scatter-temporal-3d.wgsl': [buildVolumeScatterTemporal3dWgsl()],
   'volume/volume-integrate-3d.wgsl': [VOLUME_INTEGRATE_3D_WGSL],
@@ -303,6 +336,19 @@ describe('built-in shaders on WebGL2', () => {
     }
   });
 
+  it('matches both composed bloom kernels to their uploaded uniform spans', () => {
+    const kernel = gaussianBloomKernel(1280, 0, 2);
+    for (const [stage, bytes] of [
+      [WGSL_KERNEL_BLOOM_BLUR_H, kernel.horizontal],
+      [WGSL_KERNEL_BLOOM_BLUR_V, kernel.vertical],
+    ] as const) {
+      expect(stage).not.toMatch(/__FX_\w+__/);
+      const type = /var<uniform>\s+kernel\s*:\s*([^;]+);/.exec(stripNonCode(stage))?.[1];
+      expect(type).toBeDefined();
+      expect(createLayouter(stage, new Map())(type ?? '').size).toBe(bytes.byteLength);
+    }
+  });
+
   it('sizes duplicate type names in their defining module and follows explicit imports', () => {
     const shared = '#define_import_path fixture::shared\nstruct Params { value: vec4<f32> }';
     const unrelated =
@@ -356,8 +402,12 @@ describe('built-in shaders on WebGL2', () => {
         for (const match of stripNonCode(source).matchAll(/var<uniform>\s+(\w+)\s*:\s*([^;]+);/g)) {
           const binding = `${name}[${variant}] ${match[1]}`;
           bindings.push(binding);
-          const { size } = layout(match[2] ?? '');
-          if (size % 16 !== 0) unaligned.push(`${binding}: ${match[2]} = ${size} bytes`);
+          try {
+            const { size } = layout(match[2] ?? '');
+            if (size % 16 !== 0) unaligned.push(`${binding}: ${match[2]} = ${size} bytes`);
+          } catch (cause) {
+            throw new Error(`Cannot size ${binding}: ${match[2]}`, { cause });
+          }
         }
       }
     });

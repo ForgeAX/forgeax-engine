@@ -1,8 +1,8 @@
 import { customSelector } from '@forgeax/engine-modeling/recipes';
 import type { BakeSlot } from '@forgeax/engine-modeling/bake';
-import type { Model, NormalMode, OpReport } from '@forgeax/engine-modeling';
+import type { Model, NormalMode, OpReport } from '@forgeax/engine-modeling/edit';
 import { buildLowpoly } from '@forgeax/engine-modeling/recipes';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { check } from './kit.ts';
 import { BARREL_X } from './proportions.ts';
 import { buildTurret, TURRET_DEFAULTS } from './turret.ts';

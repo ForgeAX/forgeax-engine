@@ -276,10 +276,21 @@ export function supportsStandardGBuffer(
   layerBits: number,
   textureMask: number,
 ): boolean {
+  // Compact and Full GBuffer customData slots are shared between clearcoat, foliage,
+  // and subsurface data. Route combinations with clearcoat to Forward-in-Deferred so
+  // the clearcoat layer is never silently discarded.
+  const hasClearcoatConflict =
+    (layerBits & Layer.clearcoat) !== 0 &&
+    (model === 'subsurface' ||
+      model === 'preintegrated-skin' ||
+      model === 'subsurface-profile' ||
+      model === 'two-sided-foliage' ||
+      (layerBits & (64 | 128)) !== 0);
   return (
     DEFERRED_ELIGIBLE_MODELS.has(model) &&
     (layerBits & FORWARD_ONLY_LAYERS) === 0 &&
-    (textureMask & FORWARD_ONLY_TEXTURES) === 0
+    (textureMask & FORWARD_ONLY_TEXTURES) === 0 &&
+    !hasClearcoatConflict
   );
 }
 

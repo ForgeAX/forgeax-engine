@@ -6,7 +6,7 @@ import { DIRECT_DFG_LUT_SIZE, directDfgLutBytes } from '../direct-dfg-lut-data.j
 import {
   stripUnsupportedForwardExtrasWgsl,
   stripUnsupportedPointShadowCubeArrayWgsl,
-} from '../kernel/index.js';
+} from '../kernel/core-pipeline-wgsl.js';
 import type { KernelSamplerDesc } from './kernel-interfaces.js';
 import type {
   KernelError,
@@ -233,6 +233,7 @@ function ensureWaveEShaderBundle(
   const pre = bundleOpts.needDepthPrepass
     ? regPass('pre', programs.get('depth-prepass'), {
         colorFormats: [],
+        lazy: true,
         prewarmDepthOnly: prewarmInterleavedDepth,
       })
     : undefined;
@@ -242,6 +243,7 @@ function ensureWaveEShaderBundle(
     : undefined;
   const shd = regPass('shd', shadowProg, {
     colorFormats: [],
+    lazy: true,
     prewarmDepthOnly: prewarmInterleavedDepth,
     ...(bundleOpts.shadowCullMode !== undefined ? { cullMode: bundleOpts.shadowCullMode } : {}),
   });
@@ -386,13 +388,19 @@ export function prepareWaveEMaterialInput(
 
 export interface CustomCardCaptureQueueEntry {
   readonly queue: number;
-  readonly shaderId: ShaderProgramId;
+  readonly shaderKey?: KernelResourceKey | undefined;
+  readonly shaderId?: ShaderProgramId | undefined;
 }
 
 export function assignCustomCardCaptureQueueEntry(
   list: readonly CustomCardCaptureQueueEntry[],
   existingQueue: number | undefined,
-  shaderId: ShaderProgramId,
+  shaderDesc:
+    | ShaderProgramId
+    | {
+        readonly key: KernelResourceKey;
+        readonly compiledShaderId?: ShaderProgramId | undefined;
+      },
   allocQueue: () => number | undefined,
 ): {
   readonly queue: number | undefined;
@@ -400,23 +408,50 @@ export function assignCustomCardCaptureQueueEntry(
 } {
   const q = existingQueue ?? allocQueue();
   if (q === undefined) return { queue: existingQueue, list: [...list] };
-  if (list.some((e) => e.queue === q && e.shaderId === shaderId)) {
+  if (typeof shaderDesc === 'number') {
+    if (list.some((e) => e.queue === q && e.shaderKey === undefined && e.shaderId === shaderDesc)) {
+      return { queue: q, list: [...list] };
+    }
+    return {
+      queue: q,
+      list: [...list.filter((e) => e.queue !== q), { queue: q, shaderId: shaderDesc }],
+    };
+  }
+  const { key, compiledShaderId } = shaderDesc;
+  if (list.some((e) => e.queue === q && e.shaderKey === key)) {
     return { queue: q, list: [...list] };
   }
+  const entry: CustomCardCaptureQueueEntry = {
+    queue: q,
+    shaderKey: key,
+    ...(compiledShaderId !== undefined && compiledShaderId !== 0
+      ? { shaderId: compiledShaderId }
+      : {}),
+  };
   return {
     queue: q,
-    list: [...list.filter((e) => e.queue !== q), { queue: q, shaderId }],
+    list: [...list.filter((e) => e.queue !== q), entry],
   };
 }
 
 export function collectRetiredShaderQueues(
   retired: Set<number>,
-  list: readonly { readonly queue: number; readonly shaderId: ShaderProgramId }[],
+  list: readonly CustomCardCaptureQueueEntry[],
   compiledId: ShaderProgramId | undefined,
+  key?: KernelResourceKey,
 ): void {
-  if (compiledId === undefined) return;
   for (const entry of list) {
-    if (entry.shaderId === compiledId) retired.add(entry.queue);
+    if (key !== undefined && entry.shaderKey === key) {
+      retired.add(entry.queue);
+      continue;
+    }
+    if (
+      compiledId !== undefined &&
+      entry.shaderKey === undefined &&
+      entry.shaderId === compiledId
+    ) {
+      retired.add(entry.queue);
+    }
   }
 }
 

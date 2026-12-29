@@ -77,7 +77,14 @@ falloff and atmosphere-driven source color.
 | Sun | Slightly warm linear RGB `(1,0.95,0.87)`, intensity 12 lux | A creative showcase key within the current HDR working range; this is not a measured daylight calibration |
 | Shadows | 56 m cascade distance | Spend near-field shadow resolution on the character and sphere |
 | ReflectionProbe | 128 px, local to the sphere, on-change updates | Reflect the real lit ground into the metal rather than leaving its underside at sky-only black |
-| Camera | ACES, FXAA, neutral fixed exposure (Engine default `1.0`), Bloom off | Keep brightness stable as the camera or background changes |
+| Camera | Fixed global exposure (`1.0`), Bloom off, inherited `LocalExposure` contrast scales | Keep global gain fixed and recover contrast in mixed lighting |
+
+On supported desktop HDR views, High, Epic and Cinematic `shading` use local exposure
+with highlight and shadow contrast scales of `0.8`. Low, Medium and mobile leave it off.
+Change the `shading` group through project quality settings or `app.configuration.setQuality`.
+Edit either contrast scale independently. Use `1` for neutral and `LOCAL_EXPOSURE_INHERIT`
+to resume following the group. Higher tiers can also use a wider horizontal blur pass.
+Remove `LocalExposure` from the main camera in `assets/scene.pack.ts` to keep it off at every tier.
 
 Engine light APIs retain lux/candela meanings. The starter's creative intensity
 is not a redefinition of those units. Raising it to real daylight values requires

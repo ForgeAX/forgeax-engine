@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { it } from 'vitest';
 import { commands, page } from 'vitest/browser';
@@ -35,6 +36,7 @@ it.each([
       surfaceAlphaMode: 'premultiplied',
       width: SKIN_PICK_SIZE,
       height: SKIN_PICK_SIZE,
+      renderPlugins: [standard3dBrowserPlugin()],
       // Functional pixel/picking/replay checks do not consume GPU timestamps.
       ...(measurePerformance ? { gpuPassTiming: {} } : {}),
     }),

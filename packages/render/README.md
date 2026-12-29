@@ -10,7 +10,7 @@ Start with the owning per-feature docs (registered in [schemas/engine-features.j
 - [Cluster LOD and streamed geometry](features/cluster-lod.md) (`rendering.cluster-lod`)
 - [Direct Lights & Cascaded Shadows](features/cascaded-shadows.md) (`rendering.lighting.shadows`)
 - [Physical Atmosphere & Skylight IBL](features/atmosphere-sky.md) (`rendering.lighting.atmosphere`)
-- [Volumetric Clouds](features/volumetric-clouds.md) (`rendering.render.lighting.volumetric-clouds`) covers `Materials.volume.cloud`, the WGSL medium interface, layer geometry, volumetrics quality, view budgets and trace resolution.
+- [Volumetric Clouds](features/volumetric-clouds.md) (`rendering.render.lighting.volumetric-clouds`) covers `Materials.volume.cloud`, the WGSL Volume interface, layer geometry, rendering policy and per-view diagnostics.
 - [Height Fog & Volumetric Fog](features/fog-and-volumetric-fog.md) (`rendering.lighting.fog`)
 - [Planar Reflections](features/planar-reflection.md) (`rendering.reflections.planar`)
 - [Screen-Space Reflections (SSR)](features/screen-space-reflection.md) (`rendering.reflections.ssr`)
@@ -21,7 +21,7 @@ Start with the owning per-feature docs (registered in [schemas/engine-features.j
 
 ## Package Responsibility
 
-- Owns public ECS rendering components (`Camera`, `MeshFilter`, `MeshRenderer`, `DirectionalLight`, `PointLight`, `SpotLight`, `Atmosphere`, `Skylight`, `SkyboxBackground`, `Fog`, `VolumetricFog`, `VolumetricCloudLayer`, `PlanarReflection`, `ScreenSpaceReflection`, `ReflectionProbe`, `AmbientOcclusion`, `Instances`), `Materials` factories, and `KernelRenderHost`.
+- Owns public ECS rendering components (`Camera`, `MeshFilter`, `MeshRenderer`, `DirectionalLight`, `PointLight`, `SpotLight`, `Atmosphere`, `Skylight`, `SkyboxBackground`, `Fog`, `VolumetricFog`, `VolumetricCloudLayer`, `VolumetricCloudRendering`, `PlanarReflection`, `ScreenSpaceReflection`, `ReflectionProbe`, `AmbientOcclusion`, `Instances`), `Materials` factories, and `KernelRenderHost`.
 - Unused features add zero startup or per-frame GPU passes; all scene lighting runs in linear HDR with Reverse-Z depth.
 
 ## Spot shadows in linked fog
@@ -83,8 +83,25 @@ On split-stream devices, a static colored triangle list drawn only by a packed-c
 
 - Experimental `occludeStaticInstanceDepth: true` requires `cullInstanceDepth: true`, Deferred and an active `clusterLod.twoPassOcclusion` view. It partitions eligible rigid opaque streams against prior depth and retests deferred members against current early depth before velocity. Moving streams, unavailable history, unsupported materials, streams above 4096 visible rows and draws outside the 4 MiB scratch budget keep the regular path. The option defaults to off. Measure both depth phases and the effect on cluster recovery.
 
+### Rigid parts on a skeleton
+
+For a part that moves with one joint per vertex, author a linear skin with
+unit weight in the first slot and zero in the other three. A single mesh can
+carry many such parts. Uniform Forward can then select a single-matrix
+vertex program automatically. Blended joints and dual-quaternion bindings
+keep the general path, including a dual-quaternion pose that temporarily
+requires matrices. No material flag or device profile is required.
+For eligible Uniform triangle meshes, the renderer also packs the fixed
+weights and joint data into four bytes. This saves 28 bytes per vertex
+without changing the asset, its shading attributes or its animation.
+
+### Uniform draw transforms
+
+A moving rigid mesh with one retained draw can publish its matrix through the existing scene transform batch. The bridge resolves parent motion and the camera origin before submission. Winding changes, a missing or retired draw, multiple rows, instancing, skinning, deformation and LOD selection retain full row preparation. A late material override replaces an earlier pose update for that row. Scene bindings continue to use slab propagation. The batch belongs to the bridge, grows with the peak number of moving rows and is released on disposal.
+
 ### Skin palettes
 
+- Scene synchronization consumes each changed global transform once. CPU skinning borrows contiguous transform columns only for ranges with live joints. The same changed identities still drive ordinary mesh updates, winding and LOD checks. The bridge retains no borrowed views after synchronization.
 - GPU skinning reads published joint-matrix palettes via scene/skin contracts; `@forgeax/engine-render` has no direct dependency on `@forgeax/engine-animation`.
 
 ### GPU-driven PBR / Shadow / Skin navigation
@@ -245,3 +262,7 @@ The renderer selects the read operation when building the shader. Four raw depth
 ## Camera selection outlines
 
 Add `Outline` to a camera with the selected mesh entity handles. Choose `OutlineOcclusionValue.visible` for a depth-tested silhouette or `OutlineOcclusionValue.all` to show hidden edges in `hiddenColor` as well. An empty selection disables the pass. The runtime transports camera selections with the scene and remaps the entity handles on the receiving side.
+
+## GPU Procedural Texture Graphs (`GpuTextures`)
+
+`GpuTextures.createGraph(assets, recipe)`, `GpuTextures.bakePbr(assets, spec)`, and `GpuTextures.pbrBindings(set, options?)` build and bind runtime `TextureGeneratorAsset` and `GpuTextureAsset` handle groups without CPU pixel loops or Pack cooking. `GpuTextures.pbrBindings` returns `{ roughness: 1, metallic: 1, baseColorTexture, normalTexture, metallicRoughnessTexture, occlusionTexture }` (with optional shared `sampler`, UV `set`/`scale`/`offset`/`rotation`, `normalScale`, and `occlusionStrength`) for direct spread into `Materials.standard` or `Materials.surface`. `GpuTextures.bakePbr` runs a height-first GPU raster pipeline (`rgba16float` height/mask pass -> optional `forgeax::proc-slope-blur` and `forgeax::proc-blur` -> 3x3 Scharr `forgeax::proc-height-to-normal` -> 8-direction horizon `forgeax::proc-height-to-ao` -> multi-scale `forgeax::proc-normal-to-curvature` -> sRGB `albedo` + linear `orm` MRT) and emits GPU Toksvig/LEADR co-mipmaps (`forgeax::proc-toksvig-mip`) by default so sub-texel normal variance widens GGX roughness across mip levels on WebGPU, Dawn, and WebGL2. Runtime generators receive an engine-owned UUID, replicate through `AssetClosure` across Worker realms, support live parameter re-baking via `assets.update(set.generator, { values })`, and release cleanly through `set.dispose()`.

@@ -1,5 +1,5 @@
 import { bakeMaps } from '@forgeax/engine-modeling/bake';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { COUNTS, HIGH, LOW, resetCounts } from '../kit';
 import { GROUPS } from '../mech';

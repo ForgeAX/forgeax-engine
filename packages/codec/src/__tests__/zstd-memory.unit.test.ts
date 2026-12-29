@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { Zstd } from '@hpcc-js/wasm-zstd';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
 import { _setZstdImporter, decompressZstd } from '../zstd.js';
+import { enableWasmZstdDecoder } from '../zstd-wasm.js';
 
 function repeatedFrame(): Uint8Array {
   // Known 20 MiB content, a 1 MiB window, and 160 full-sized RLE blocks.
@@ -11,6 +12,10 @@ function repeatedFrame(): Uint8Array {
   }
   return Uint8Array.from(header);
 }
+
+beforeEach(() => {
+  enableWasmZstdDecoder();
+});
 
 afterEach(() => {
   _setZstdImporter();

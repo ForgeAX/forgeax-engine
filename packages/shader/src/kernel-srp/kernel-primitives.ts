@@ -407,7 +407,8 @@ export const VERTEX_LAYOUT_ID_SKINNED_PACKED_U16_40 = 6;
 export const VERTEX_LAYOUT_ID_DEPTH_POS_12 = 7;
 export const VERTEX_LAYOUT_ID_DEPTH_MASKED_20 = 8;
 export const VERTEX_LAYOUT_ID_SKINNED_DEPTH_24 = 9;
-export const VERTEX_LAYOUT_ID_DYNAMIC_FIRST = 10;
+export const VERTEX_LAYOUT_ID_UNIFORM_SINGLE_WEIGHT_52 = 10;
+export const VERTEX_LAYOUT_ID_DYNAMIC_FIRST = 11;
 
 export const CANONICAL_VERTEX_LAYOUT_SIGNATURES: readonly (readonly [number, string])[] = [
   [
@@ -439,6 +440,10 @@ export const CANONICAL_VERTEX_LAYOUT_SIGNATURES: readonly (readonly [number, str
   [
     VERTEX_LAYOUT_ID_SKINNED_DEPTH_24,
     'skinned-depth-24:24:0@0:float32x3,4@12:uint16x4,5@20:unorm8x4',
+  ],
+  [
+    VERTEX_LAYOUT_ID_UNIFORM_SINGLE_WEIGHT_52,
+    'uniform-single-weight-52:52:0@0:float32x3,1@12:float32x3,2@24:float32x2,3@32:float32x4,4@48:uint8x4',
   ],
 ];
 

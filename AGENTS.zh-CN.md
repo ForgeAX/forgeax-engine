@@ -62,6 +62,6 @@ ForgeAX 是面向 AI Agent 的 TypeScript 3D 游戏引擎。减少局部改动�
 | 资产创作与发布 | [资产权威 schema](schemas/asset-authority.schema.json)、Pack README 和[Pack 与 AssetRegistry 特性文档](packages/pack/features/pack-pipeline.md) |
 | Engine 打包与 npm 发布 | [发布契约](packages/engine/RELEASING.md)。晋升只消费已封存的 Candidate 字节，保留原始版本和来源 |
 | 公开 Engine 源码 | 带有 `.forgeax-public-distribution` 的源码不依赖私有资产或子模块。保留已检入的 WASM 载荷和 `pnpm build:engine` 构建路径。见[源码构建](README.zh-CN.md#get-started) |
-| View 与工具集成 | [View 源码准备](scripts/ci/prepare-view-checkout.mjs)使用固定的 gitlink。运行时包不依赖 View 或 React |
+| View 与工具集成 | `tools/view` 直接位于主仓内。运行时包不依赖 View 或 React |
 | 游戏与 CLI 工作 | [DevKit CLI 特性文档](packages/devkit/features/devkit-cli-workflow.md)；`forgeax` 是公开入口，必需模板以 Engine 安装目录之外的目录为目标 |
 | 构建设置、命令与测试命名 | [快速开始](README.zh-CN.md#get-started)、[工作区命令](package.json)、[测试布局](scripts/check-test-layout.mjs)和 [CI 指南](scripts/ci/README.md) |

@@ -1,4 +1,4 @@
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { decodeSnapshot } from '@forgeax/engine-modeling/recipes';
 import { FROZEN_STATES } from './frozen-states.ts';
 

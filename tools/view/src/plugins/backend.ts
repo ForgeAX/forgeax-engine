@@ -4,10 +4,8 @@ import type { HostAssembly } from '@forgeax/engine-devkit/host/protocol';
 import type { DevKitWorkspacePluginOptions } from '@forgeax/engine/devkit';
 import type { ViewBackendProductConfig } from '@forgeax/view-viewer/catalog/shared';
 import type { ViewFrontendConfig } from '@forgeax/view-viewer/config';
-import type { ViewPlatform } from '@forgeax/view-plugin-display/carrier-contract';
 import { workspaceDiagnosticRecord } from '@forgeax/view-workspace-core/command-error';
 export type ViewBackendOptions = ViewBackendProductConfig & {
-  platform?: ViewPlatform & { start?: () => void | Promise<void> };
   frontendConfig?: ViewFrontendConfig; disabledPages?: readonly string[];
   engineHost?: BackendHost; workspacePlugin?: Plugin<DevKitWorkspacePluginOptions>;
   workspaceOptions?: Omit<DevKitWorkspacePluginOptions, 'hostBinding' | 'provider'>;
@@ -23,21 +21,9 @@ import { createViewProductPlan, viewFrontendRoot, VIEW_FRONTEND_MODULE } from '@
 import { listPackSources } from '@forgeax/engine-pack/build';
 import { VIEW_PRODUCT_BACKEND_CATALOG } from '@forgeax/view-viewer/catalog/backend';
 import { startViewHostServer } from '@forgeax/view-workspace-core/resident';
+import { fileURLToPath } from 'node:url';
 import { installedEngineRoot, installedEngineVersion } from '../engine-root.ts';
-
-export function createViewPlatformBinding(platform: ViewPlatform) {
-  if (!platform || typeof platform.createPage !== 'function') {
-    throw new TypeError('View platform binding requires platform.createPage');
-  }
-  let disposal: Promise<void> | undefined;
-  return {
-    createPage: platform.createPage.bind(platform),
-    ...(typeof platform.getCapabilities === 'function'
-      ? { getCapabilities: platform.getCapabilities.bind(platform) }
-      : {}),
-    ...(typeof platform.dispose === 'function' ? { dispose: () => disposal ??= Promise.resolve().then(() => platform.dispose?.()) } : {}),
-  };
-}
+import { attachSameOriginEngineProxy, createBrokerUpstreamResolver } from '../same-origin-proxy.ts';
 
 export function createViewHostBinding({ backendHost, frontendAssembly }: { backendHost?: BackendHost; frontendAssembly?: HostAssembly } = {}) {
   if (!backendHost || !frontendAssembly) {
@@ -52,34 +38,30 @@ export function createViewHostBinding({ backendHost, frontendAssembly }: { backe
 }
 
 /** The embedding helper owns View Fibers; a supplied BackendHost remains borrowed. */
-export async function createViewBackend({ platform, capabilities, frontendConfig, disabledPages, workspaceEngine, workspaceAccessToken, workspaceAuthorize, engineHost, workspacePlugin, workspaceOptions, onActivationReport, workspaceServer = true, workspaceHost = '127.0.0.1', workspacePort = 0, workspacePath, staticRoot, workspaceFrontendSourceId }: ViewBackendOptions = {}) {
-  const platformBinding = platform ? createViewPlatformBinding(platform) : undefined;
-  let platformStarted = false;
+export async function createViewBackend({ frontendConfig, disabledPages, workspaceEngine, workspaceAccessToken, workspaceAuthorize, engineHost, workspacePlugin, workspaceOptions, onActivationReport, workspaceServer = true, workspaceHost = '127.0.0.1', workspacePort = 0, workspacePath, staticRoot, workspaceFrontendSourceId }: ViewBackendOptions = {}) {
   let backendHost: BackendHost | undefined;
   let workspaceFiber: Fiber | undefined;
   let resident: Awaited<ReturnType<typeof startViewHostServer>> | undefined;
+  let detachProxy: (() => void) | undefined;
   const fibers: Fiber[] = [];
   let disposal: Promise<void> | undefined;
   const dispose = () => disposal ??= (async () => {
     const failures: unknown[] = [];
     for (const release of [
+      () => { detachProxy?.(); detachProxy = undefined; },
       () => resident?.close(), ...fibers.toReversed().map(fiber => () => fiber.dispose()),
       () => workspaceFiber?.dispose(), () => !engineHost && backendHost?.dispose(),
-      () => platformStarted && platformBinding?.dispose?.(),
     ]) {
       try { await release(); } catch (error) { failures.push(error); }
     }
     if (failures.length) throw new AggregateError(failures, 'View cleanup failed');
   })();
   try {
-    platformStarted = platform !== undefined;
-    await platform?.start?.();
   const token = workspaceAccessToken ?? randomUUID();
   const engineVersion = installedEngineVersion();
   const config = {
     ...(frontendConfig ?? {}),
     ...(engineVersion === undefined ? {} : { engineVersion }),
-    displayCarrier: platform !== undefined,
     workspace: {
       ...(frontendConfig?.workspace ?? {}),
       clientId: frontendConfig?.workspace?.clientId ?? 'view-frontend',
@@ -88,8 +70,6 @@ export async function createViewBackend({ platform, capabilities, frontendConfig
   };
   const plan = createViewProductPlan({
     backendConfig: {
-      ...(platform ? { platform: platformBinding } : {}),
-      capabilities: capabilities ?? platform?.getCapabilities?.(),
       workspaceEngine,
       workspaceAccessToken: token,
       workspaceAuthorize,
@@ -134,6 +114,12 @@ export async function createViewBackend({ platform, capabilities, frontendConfig
     const workspaceCore = backendHost.context.get('viewWorkspaceCore');
     if (!workspaceCore) throw new Error('View backend did not activate workspace core');
     if (workspaceServer) {
+      const engineRoot = staticRoot === undefined ? undefined : installedEngineRoot();
+      const staticRootPath = staticRoot === undefined
+        ? undefined
+        : typeof staticRoot === 'string'
+          ? staticRoot
+          : fileURLToPath(staticRoot);
       resident = await startViewHostServer({
         backendHost,
         accessToken: backendHost.context.get('viewWorkspaceAccessToken'),
@@ -146,17 +132,24 @@ export async function createViewBackend({ platform, capabilities, frontendConfig
         },
         onClientDisconnect: (caller) => workspaceCore.revokeConnection(caller.connectionId),
         ...(workspacePath === undefined ? {} : { path: workspacePath }),
-        ...(staticRoot === undefined ? {} : { staticRoot, engineRoot: installedEngineRoot() }),
+        ...(staticRoot === undefined ? {} : { staticRoot, engineRoot }),
         frontendConfig: {
           ...(config.layout === undefined ? {} : { layout: config.layout }),
           ...(engineVersion === undefined ? {} : { engineVersion }),
         },
       });
+      const selfHost = resident.host === '0.0.0.0' ? '127.0.0.1' : resident.host;
+      const selfOrigin = `http://${selfHost}:${resident.port}`;
+      detachProxy = attachSameOriginEngineProxy(resident.server, {
+        resolveUpstream: createBrokerUpstreamResolver(() => workspaceCore, { selfOrigin: () => selfOrigin }),
+        staticRoot: staticRootPath,
+        engineRoot,
+        selfOrigin: () => selfOrigin,
+        workspaceWsPath: resident.path,
+      });
     }
     return Object.freeze({
       backendHost,
-      broker: backendHost.context.get('viewBroker', false),
-      carrier: backendHost.context.get('viewCarrier', false),
       workspaceCore,
       workspaceAccessToken: backendHost.context.get('viewWorkspaceAccessToken'),
       ...(resident === undefined ? {} : {

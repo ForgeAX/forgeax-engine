@@ -450,7 +450,11 @@ export function rewriteInlineImports(
   return result;
 }
 
-const generatedModules = new Set(['forgeax_material::parameters', 'forgeax_material::surface_v1']);
+const generatedModules = new Set([
+  'forgeax_material::parameters',
+  'forgeax_material::surface_v1',
+  'forgeax_material::procedural_v1',
+]);
 
 function stripImportPath(source: string): string {
   return source.replace(/^[^\S\r\n]*#define_import_path[^\r\n]*(?:\r?\n|$)/m, '');

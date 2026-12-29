@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "ForgeaX View product plugin: Read-only AI run observation and explicit borrowed-carrier support.",
+  "description": "ForgeAX View product plugin: Read-only AI run observation.",
   "exports": {
     ".": "./src/index.ts",
     "./backend": "./src/backend.ts",
@@ -12,11 +12,7 @@
     "./identity": "./src/identity.ts",
     "./api": "./src/api.ts",
     "./i18n": "./src/i18n/index.ts",
-    "./schema": "./src/schema.ts",
-    "./carrier": "./src/carrier-adapter.ts",
-    "./carrier-contract": "./src/carrier-contract.ts",
-    "./effects": "./src/effects.ts",
-    "./page-broker": "./src/page-broker.ts"
+    "./schema": "./src/schema.ts"
   },
   "dependencies": {
     "@forgeax/view-workspace-core": "workspace:*",
@@ -47,8 +43,5 @@
         "reason": "Product build and interaction evidence is collected by Engine test:view."
       }
     }
-  },
-  "devDependencies": {
-    "playwright": "1.63.0"
   }
 }

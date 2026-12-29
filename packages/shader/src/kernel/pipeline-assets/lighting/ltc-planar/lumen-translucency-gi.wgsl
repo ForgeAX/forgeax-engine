@@ -42,16 +42,19 @@ fn kernel_sample_lumen_translucency_gi(
     distance(world_pos, cam_pos),
     u_view.ssr_proj_meta.z >= 0.5,
   );
-  // Matches UE GetTranslucencyGridZParams (SI meters: logZScale=1.0, logZOffset=1.0, endDist=80m, gridZ=32).
-  let z_slice = log2(max(view_z, 0.0) + 1.0) * 5.04743757;
+  let gi_ext = kernel_lumen_translucency_gi_extent(dims);
+  let gi_w = gi_ext.x;
+  let gi_h = gi_ext.y;
+  // Matches UE GetTranslucencyGridZParams (dynamic zScale encoded at dir pixel (gi_w/2, 0).a,
+  // falling back to default 32 / log2(81.0) = 5.04743757 when unset).
+  let encoded_z_scale = textureLoad(t_ssao_mask, vec2<i32>(i32(gi_w * 0.5), 0), 0).a;
+  let z_scale = select(5.04743757, encoded_z_scale, encoded_z_scale > 0.5 && encoded_z_scale < 64.0);
+  let z_slice = log2(max(view_z, 0.0) + 1.0) * z_scale;
   let norm_z = z_slice * (1.0 / 32.0);
   if (norm_z >= 1.0) {
     return vec4<f32>(0.0);
   }
 
-  let gi_ext = kernel_lumen_translucency_gi_extent(dims);
-  let gi_w = gi_ext.x;
-  let gi_h = gi_ext.y;
   let gi_uv_scale = vec2<f32>(gi_w, gi_h) / dims;
   let grid_xy = vec2<f32>(gi_w * (1.0 / 16.0), gi_h * 0.25);
   let half_cell = vec2<f32>(0.5) / max(grid_xy, vec2<f32>(1.0));
@@ -76,12 +79,17 @@ fn kernel_sample_lumen_translucency_gi(
   );
 
   // Decode UE FTwoBandSHVectorRGB (TranslucencyVolumeEncoding.ush:25-37).
-  let amb_rgb = max(amb.rgb, vec3<f32>(0.0));
+  // UE 5.9.0 BasePassPixelShader.usf:448-489: un-premultiply by amb.a so HZB-culled froxels
+  // behind walls never dim adjacent valid froxels, and compute coverage strictly from far-Z fade
+  // (never amb.a * fade) so indoor wall edges never blend in unoccluded outdoor SkyLight.
+  let inv_valid = select(0.0, 1.0 / max(amb.a, 1e-4), amb.a > 1e-4);
+  let amb_rgb = max(amb.rgb, vec3<f32>(0.0)) * inv_valid;
+  let dir_unpremult = dir_l1 * inv_valid;
   let amb_lum = dot(amb_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
   let norm_amb = amb_rgb / (amb_lum + 1e-5);
-  let sh_r = vec4<f32>(amb_rgb.r, dir_l1 * norm_amb.r);
-  let sh_g = vec4<f32>(amb_rgb.g, dir_l1 * norm_amb.g);
-  let sh_b = vec4<f32>(amb_rgb.b, dir_l1 * norm_amb.b);
+  let sh_r = vec4<f32>(amb_rgb.r, dir_unpremult * norm_amb.r);
+  let sh_g = vec4<f32>(amb_rgb.g, dir_unpremult * norm_amb.g);
+  let sh_b = vec4<f32>(amb_rgb.b, dir_unpremult * norm_amb.b);
 
   // Evaluate DotSH(TranslucencyGISH, CalcDiffuseTransferSH(world_normal, 1)) / PI.
   let n_len = length(world_normal);
@@ -94,5 +102,5 @@ fn kernel_sample_lumen_translucency_gi(
   );
   let irr = max(vec3<f32>(dot(sh_r, transfer), dot(sh_g, transfer), dot(sh_b, transfer)), vec3<f32>(0.0));
   let fade = saturate((1.0 - norm_z) * 16.0);
-  return vec4<f32>(irr, saturate(amb.a * fade));
+  return vec4<f32>(irr, fade);
 }

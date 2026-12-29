@@ -10,6 +10,7 @@ import {
 } from '@forgeax/engine-ecs';
 import { createStateProjection } from '@forgeax/engine-ecs/projection';
 import type { Plugin } from '@forgeax/engine-plugin';
+import { definePlugin } from '@forgeax/engine-plugin/core';
 import { GlobalTransform, PropagateTransforms } from '@forgeax/engine-scene';
 import { AudioError } from '@forgeax/engine-types';
 import {
@@ -291,13 +292,22 @@ export function acquireAudioPlaybackRate(backend: AudioBackend, scale = 1): Audi
 export const AudioTickOrder = /* @__PURE__ */ defineSystemSet({ name: 'audio-tick' });
 
 export function audioBackendPlugin(backend: AudioBackend): Plugin {
-  return {
-    name: 'audio-backend',
-    provide: 'audio',
-    apply(ctx) {
-      ctx.provide('audio', backend);
+  return definePlugin(
+    {
+      id: 'forgeax:audio-backend',
+      displayName: 'Audio Backend',
+      realm: 'host',
+      origin: 'engine',
+      summary: 'Provides the active AudioBackend service to audio ECS systems.',
     },
-  };
+    {
+      name: 'audio-backend',
+      provide: 'audio',
+      apply(ctx) {
+        ctx.provide('audio', backend);
+      },
+    },
+  );
 }
 
 const AUDIO_COMPONENTS: readonly Component[] = [AudioSource, AudioListener];
@@ -310,55 +320,65 @@ function registerAudioComponents(world: World): () => void {
 }
 
 export function audioPlugin(): Plugin {
-  return {
-    name: 'audio',
-    inject: ['world', 'audio'],
-    apply(ctx) {
-      const world = ctx.world;
-      const backend = ctx.audio;
-      if (backend === undefined) throw new Error('Cordis activated audio without its provider');
-      ctx.effect(() => registerAudioComponents(world), 'audio/components');
-      ctx.effect(() => {
-        world.insertResource(AUDIO_ENGINE_RESOURCE_KEY, backend);
-        return () => {
-          world.removeResource(AUDIO_ENGINE_RESOURCE_KEY);
-        };
-      }, 'audio/resource');
-      ctx.effect(() => {
-        const systemToken1 = defineSystem({
-          sets: [AudioTickOrder],
-          name: 'audio-tick',
-          after: [PropagateTransforms],
-          queries: [],
-          fn: () => {
-            audioTickSystem(world, backend);
-          },
-        });
-        world.addSystem(Update, systemToken1).unwrap();
-        return () => {
-          world.removeSystem(Update, systemToken1);
-        };
-      }, 'audio/tick');
-      ctx.effect(() => {
-        const systemToken2 = defineSystem({
-          name: 'audio-listener-sync',
-          after: [PropagateTransforms],
-          queries: [],
-          fn: () => {
-            const listeners = world.query({ read: [GlobalTransform], with: [AudioListener] });
-            if (!listeners.ok) return;
-            for (const span of listeners.value.spans().unwrap()) {
-              if (span.length === 0) continue;
-              const matrix = span.get(GlobalTransform).world.subarray(0, 16);
-              const pose = listenerPoseFromWorldMatrix(matrix);
-              backend.setListenerPose(pose);
-              return;
-            }
-          },
-        });
-        world.addSystem(Update, systemToken2).unwrap();
-        return () => world.removeSystem(Update, systemToken2);
-      }, 'audio/listener-sync');
+  return definePlugin(
+    {
+      id: 'forgeax:audio',
+      displayName: 'Audio',
+      realm: 'world',
+      dependsOn: ['forgeax:audio-backend'],
+      origin: 'engine',
+      summary: 'Registers audio ECS components, resource key, and transform-synced audio tick.',
     },
-  };
+    {
+      name: 'audio',
+      inject: ['world', 'audio'],
+      apply(ctx) {
+        const world = ctx.world;
+        const backend = ctx.audio;
+        if (backend === undefined) throw new Error('Cordis activated audio without its provider');
+        ctx.effect(() => registerAudioComponents(world), 'audio/components');
+        ctx.effect(() => {
+          world.insertResource(AUDIO_ENGINE_RESOURCE_KEY, backend);
+          return () => {
+            world.removeResource(AUDIO_ENGINE_RESOURCE_KEY);
+          };
+        }, 'audio/resource');
+        ctx.effect(() => {
+          const systemToken1 = defineSystem({
+            sets: [AudioTickOrder],
+            name: 'audio-tick',
+            after: [PropagateTransforms],
+            queries: [],
+            fn: () => {
+              audioTickSystem(world, backend);
+            },
+          });
+          world.addSystem(Update, systemToken1).unwrap();
+          return () => {
+            world.removeSystem(Update, systemToken1);
+          };
+        }, 'audio/tick');
+        ctx.effect(() => {
+          const systemToken2 = defineSystem({
+            name: 'audio-listener-sync',
+            after: [PropagateTransforms],
+            queries: [],
+            fn: () => {
+              const listeners = world.query({ read: [GlobalTransform], with: [AudioListener] });
+              if (!listeners.ok) return;
+              for (const span of listeners.value.spans().unwrap()) {
+                if (span.length === 0) continue;
+                const matrix = span.get(GlobalTransform).world.subarray(0, 16);
+                const pose = listenerPoseFromWorldMatrix(matrix);
+                backend.setListenerPose(pose);
+                return;
+              }
+            },
+          });
+          world.addSystem(Update, systemToken2).unwrap();
+          return () => world.removeSystem(Update, systemToken2);
+        }, 'audio/listener-sync');
+      },
+    },
+  );
 }

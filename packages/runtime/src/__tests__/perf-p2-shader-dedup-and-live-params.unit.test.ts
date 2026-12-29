@@ -18,6 +18,7 @@ import {
 } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import {
+  createBuiltinMaterialAsset,
   type MaterialShaderSelection,
   publishShaderProgramTemplates,
   ShaderRegistry,
@@ -44,10 +45,17 @@ const WEBGL2_DEVICE = renderMaterialContext({
   storageBuffer: false,
 }).materialContext;
 
+const WEBGPU_DEVICE = renderMaterialContext({
+  backendKind: 'webgpu',
+  compute: true,
+  storageBuffer: true,
+}).materialContext;
+
 const RUSTED_GUID = '01900000-0000-7000-8000-000000000101';
 const ANIMATED_GUID = '01900000-0000-7000-8000-000000000102';
 const CLEARCOAT_GUID = '01900000-0000-7000-8000-000000000103';
 const ALPHA_CLIP_GUID = '01900000-0000-7000-8000-000000000104';
+const UNLIT_GUID = '01900000-0000-7000-8000-000000000105';
 
 const RUSTED_SURFACE_WGSL = `#define_import_path game_test::rusted_surface
 #import forgeax_material::surface_v1::{SurfaceData, SurfaceInput}
@@ -145,11 +153,17 @@ beforeAll(async () => {
     },
   });
 
+  const unlitSource: MaterialAsset = {
+    ...createBuiltinMaterialAsset('unlit'),
+    values: { baseColor: [1, 0, 0, 1] },
+  };
+
   for (const item of [
     { guid: RUSTED_GUID, source: rustedSource, sourcePath: rustedPath },
     { guid: ANIMATED_GUID, source: animatedSource, sourcePath: animatedPath },
     { guid: CLEARCOAT_GUID, source: clearcoatSource, sourcePath: rustedPath },
     { guid: ALPHA_CLIP_GUID, source: alphaClipSource, sourcePath: rustedPath },
+    { guid: UNLIT_GUID, source: unlitSource, sourcePath: rustedPath },
   ]) {
     const draft = await cooker.cook({
       guid: item.guid,
@@ -582,5 +596,48 @@ describe('Perf Stream P2 — 4x->1x compose_shader dedup & syncCustomMaterialLiv
       publisher.dispose();
       assets.dispose();
     }
+  });
+
+  it('1e: WebGPU 4BGL records sourceMaterialCompiles.direct.completed > 0 for source-only built-in Pack materials while skipping redundant naga_oil compiles for custom surface_v1 templates', async () => {
+    const programCompiler = (await prepareShaderProgramCompiler()).unwrap();
+    const shaders = new ShaderRegistry({
+      manifestUrl: undefined,
+      programCompiler,
+      variantCache: false,
+    });
+    const assets = new AssetRegistry({ shaderRegistry: shaders });
+    installTemplateCatalog(assets);
+
+    const unlitHandle = (await assets.load(UNLIT_GUID, 'material')).unwrap();
+    const unlitProj = assets.getMaterialProjection(unlitHandle).unwrap();
+    expect(unlitProj?.sourceTemplate).toBeDefined();
+    expect((unlitProj?.passes ?? []).some(({ programs }) => programs.length !== 0)).toBe(false);
+
+    const rustedHandle = (await assets.load(RUSTED_GUID, 'material')).unwrap();
+    expect(assets.getMaterialProjection(rustedHandle).unwrap()?.sourceTemplate).toBeDefined();
+
+    const world = new World({ assets });
+    const mock = createMockKernelSource();
+    const sync = new EcsAssetSync(mock.source, undefined, undefined, WEBGPU_DEVICE);
+
+    // 1. Source-only built-in unlit Pack material on WebGPU 4BGL:
+    // Admission defers compilation; active slot validation compiles the direct pass once and never compiles scene-index.
+    sync.ensureMaterial(world, unlitHandle);
+    expect(shaders.programTemplateInspection().sourceMaterialCompiles).toEqual({});
+    expect(sync.getMaterialSlotFailure(world, Number(unlitHandle), 11, false)).toBeUndefined();
+    const afterUnlit = shaders.programTemplateInspection().sourceMaterialCompiles;
+    expect(afterUnlit.direct?.completed ?? 0).toBe(1);
+    expect(afterUnlit['scene-index']?.completed ?? 0).toBe(0);
+
+    // 2. Custom surface_v1 sourceTemplate material on WebGPU 4BGL:
+    // CustomSurfaceSync lowers the native 4BGL shader directly (with lazy companions) and slot validation skips naga_oil.
+    sync.ensureMaterial(world, rustedHandle);
+    expect(mock.materials.get(Number(rustedHandle))?.customShaderKey).toBeDefined();
+    expect(sync.getMaterialSlotFailure(world, Number(rustedHandle), 12, false)).toBeUndefined();
+    const afterRusted = shaders.programTemplateInspection().sourceMaterialCompiles;
+    expect(afterRusted.direct?.completed ?? 0).toBe(1);
+    expect(afterRusted['scene-index']?.completed ?? 0).toBe(0);
+
+    assets.dispose();
   });
 });

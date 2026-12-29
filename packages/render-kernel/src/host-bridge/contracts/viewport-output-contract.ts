@@ -20,6 +20,8 @@ export const VIEWPORT_OUTPUT_MODES = [
   'radiance-cache',
   'radiance-cache-surface',
   'radiance-cache-atlas',
+  'lumen-overview',
+  'lumen-performance-overview',
   'surface-cache',
   'surface-cache-direct',
   'surface-cache-indirect',

@@ -9,6 +9,7 @@ import {
   MeshRenderer,
   Skylight,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -30,7 +31,9 @@ it.each([
   canvas.width = size;
   canvas.height = size;
   document.body.append(canvas);
-  const host = await createKernelCompatRenderer(canvas);
+  const host = await createKernelCompatRenderer(canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
+  });
   if (!host.ok) throw host.error;
   const { renderer, assets } = host.value;
   const errors: string[] = [];

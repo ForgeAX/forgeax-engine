@@ -1,7 +1,7 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { defineSystem, FixedUpdate, type SystemToken, type World } from '@forgeax/engine-ecs';
-import { PhysicsSimulation, PhysicsSync } from '@forgeax/engine-physics';
 import { type AssetHandle, err, ok, type Result } from '@forgeax/engine-types';
+import { getPhysicsDomainHooks } from '@forgeax/engine-types/internal/domain-hooks';
 import type { App } from '../types';
 import {
   createLevelCandidate,
@@ -14,7 +14,9 @@ import {
 import type { CandidateRenderHost, LevelRenderSelection } from './candidate-render-source';
 import { AppLevelService, type LevelExchangeMembers, type LevelTarget } from './level-service';
 
-export const DEFAULT_LEVEL_WORK_SLICE_MS = 2;
+export { DEFAULT_LEVEL_WORK_SLICE_MS } from '../execution/level-work-constants';
+
+import { DEFAULT_LEVEL_WORK_SLICE_MS } from '../execution/level-work-constants';
 
 type ObserveCandidate = (status: Result<LevelCandidateStatus, LevelCandidateError>) => void;
 interface Entry {
@@ -119,11 +121,16 @@ export class AppLevelOwner {
     if (this.closed || assets === undefined || render === undefined || !render.current())
       return err(new LevelCandidateError({ reason: 'render-unavailable', phase: 'capture-begin' }));
     if (this.boundary === undefined) {
+      const physicsHooks = getPhysicsDomainHooks();
       const boundary = defineSystem({
         name: 'level-participation',
         queries: [],
-        after: [PhysicsSync],
-        before: [PhysicsSimulation],
+        ...(physicsHooks?.physicsSyncSystem !== undefined
+          ? { after: [physicsHooks.physicsSyncSystem as SystemToken] }
+          : {}),
+        ...(physicsHooks?.physicsSimulationSystem !== undefined
+          ? { before: [physicsHooks.physicsSimulationSystem as SystemToken] }
+          : {}),
         fn: () => this.acceptBoundary(),
       });
       world.addSystem(FixedUpdate, boundary).unwrap();

@@ -112,6 +112,18 @@ describe('forgeax api inspector', () => {
     expect(fogVal.matches[0]?.declaration).toContain('extinction');
     expect(fogVal.matches[0]?.declaration).toContain('anisotropy');
 
+    const terrainWgsl = await apiInspectCommand({
+      root: REPO_ROOT,
+      wgsl: 'TerrainSurfaceInput,TerrainSurface,terrainLayerWeight',
+    });
+    expect(terrainWgsl.ok).toBe(true);
+    if (!terrainWgsl.ok) return;
+    const terrainWgslBlob = JSON.stringify(terrainWgsl.value);
+    expect(terrainWgslBlob).toContain('forgeax_material::terrain_surface_v1');
+    expect(terrainWgslBlob).toContain('worldPos: vec3<f32>');
+    expect(terrainWgslBlob).toContain('baseColor: vec3<f32>');
+    expect(terrainWgslBlob).toContain('fn terrainLayerWeight');
+
     const water = await apiInspectCommand({ root: REPO_ROOT, query: 'WaterZoneSourceInput' });
     expect(water.ok).toBe(true);
     if (!water.ok) return;
@@ -936,8 +948,11 @@ describe('forgeax api inspector', () => {
     expect(text).toContain(
       'readonly [number, number, number, number]): [number, number, number, number]',
     );
+    expect(text).toMatch(
+      /export declare function srgbToLinear[^\n]*\balpha: number\): \[number, number, number, number\]/,
+    );
     expect(text).toMatch(/export declare function srgbToLinear[^\n]*\bstring\b/);
-    expect(text.match(/export declare function srgbToLinear\b/g)?.length).toBe(3);
+    expect(text.match(/export declare function srgbToLinear\b/g)?.length).toBe(4);
 
     // Also verify overloaded class methods in a synthetic facade.
     const projRoot = mkdtempSync(join(tmpdir(), 'forgeax-api-overloads-'));
@@ -1227,5 +1242,103 @@ describe('forgeax api inspector', () => {
     expect(text).toContain('export interface PrimaryOptsC');
     expect(text).not.toContain('export interface SecondaryAuxA');
     expect(text).not.toContain('export interface SecondaryAuxB');
+  }, 30_000);
+
+  it('indexes WGSL proc* helpers in --search with module, signature, and import path when --facade is unset', async () => {
+    const weave = await apiInspectCommand({ root: REPO_ROOT, search: 'procWeave' });
+    expect(weave.ok).toBe(true);
+    if (!weave.ok) return;
+    const weaveVal = weave.value as {
+      totalMatches: number;
+      matches: readonly {
+        facade: string;
+        name: string;
+        kind: string;
+        importPath: string;
+        modulePath?: string;
+        signature?: string;
+      }[];
+    };
+    expect(weaveVal.totalMatches).toBeGreaterThanOrEqual(1);
+    const first = weaveVal.matches[0];
+    expect(first).toMatchObject({
+      facade: 'wgsl',
+      name: 'procWeave',
+      kind: 'wgsl-fn',
+      modulePath: 'forgeax_material::procedural_v1',
+    });
+    expect(first?.importPath).toContain('#import forgeax_material::procedural_v1::{procWeave}');
+    expect(first?.signature).toContain('fn procWeave(');
+    const weaveText = formatApiInspectOutput(weaveVal);
+    expect(weaveText).toContain('forgeax_material::procedural_v1');
+    expect(weaveText).toContain('fn procWeave(');
+
+    const fbm = await apiInspectCommand({ root: REPO_ROOT, search: 'procFbm2Tile' });
+    expect(fbm.ok).toBe(true);
+    if (!fbm.ok) return;
+    const fbmVal = fbm.value as {
+      totalMatches: number;
+      matches: readonly { name: string; modulePath?: string; signature?: string }[];
+    };
+    expect(fbmVal.totalMatches).toBeGreaterThanOrEqual(1);
+    expect(fbmVal.matches[0]).toMatchObject({
+      name: 'procFbm2Tile',
+      modulePath: 'forgeax_material::procedural_v1',
+    });
+    expect(fbmVal.matches[0]?.signature).toContain('fn procFbm2Tile(');
+
+    const fbmPrefix = await apiInspectCommand({ root: REPO_ROOT, search: 'procFbm' });
+    expect(fbmPrefix.ok).toBe(true);
+    if (fbmPrefix.ok) {
+      const names = (fbmPrefix.value as { matches: readonly { name: string }[] }).matches.map(
+        (m) => m.name,
+      );
+      expect(names).toContain('procFbm2Tile');
+      expect(names).toContain('procFbm3');
+    }
+
+    // Explicit --facade scopes search strictly to that TS facade without merging WGSL contracts.
+    const scoped = await apiInspectCommand({
+      root: REPO_ROOT,
+      search: 'procWeave',
+      facade: 'render',
+    });
+    expect(scoped.ok).toBe(true);
+    if (scoped.ok) {
+      expect((scoped.value as { totalMatches: number }).totalMatches).toBe(0);
+    }
+  }, 30_000);
+
+  it('resolves unqualified object-const members (bakeStudioEnvironment) and suggests Owner.member on partial misses', async () => {
+    const exact = await apiInspectCommand({ root: REPO_ROOT, query: 'bakeStudioEnvironment' });
+    expect(exact.ok).toBe(true);
+    if (exact.ok) {
+      const val = exact.value as {
+        matchCount: number;
+        matches: readonly {
+          name: string;
+          member?: string;
+          importPath: string;
+          declaration: string;
+        }[];
+      };
+      expect(val.matchCount).toBe(1);
+      expect(val.matches[0]).toMatchObject({
+        name: 'GpuTextures',
+        member: 'bakeStudioEnvironment',
+        importPath: '@forgeax/engine/render',
+      });
+      expect(val.matches[0]?.declaration).toContain('GpuTextures.bakeStudioEnvironment');
+      expect(formatApiInspectOutput(val)).toContain('GpuStudioEnvironmentOptions');
+    }
+
+    const partial = await apiInspectCommand({ root: REPO_ROOT, query: 'bakeStudioEnv' });
+    expect(partial.ok).toBe(false);
+    if (!partial.ok) {
+      expect(partial.error.code).toBe('api-symbol-not-found');
+      expect(partial.error.hint).toContain('render:GpuTextures.bakeStudioEnvironment');
+      const detail = partial.error.detail as { readonly suggestions?: readonly string[] };
+      expect(detail.suggestions).toContain('render:GpuTextures.bakeStudioEnvironment');
+    }
   }, 30_000);
 });

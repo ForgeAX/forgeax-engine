@@ -197,4 +197,50 @@ describe('Mobility', () => {
     world.update(1 / 60).unwrap();
     expect(received.map((d) => d.code)).toEqual(['mobility-static-moved']);
   });
+
+  it('distinguishes moved static entities from 1 or 2 newly declared entities in the same frame', async () => {
+    const world = await sceneWorld();
+    const moved = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: Mobility, data: { kind: MobilityKindValue.static } },
+      )
+      .unwrap();
+    world.update(1 / 60).unwrap();
+
+    // One newly placed static entity alongside one moved static entity.
+    world
+      .spawn(
+        { component: Transform, data: { pos: [1, 0, 0] } },
+        { component: Mobility, data: { kind: MobilityKindValue.static } },
+      )
+      .unwrap();
+    world.set(moved, Transform, { pos: [3, 0, 0] }).unwrap();
+    world.update(1 / 60).unwrap();
+    expect(received.map((d) => d.detail.entity)).toEqual([moved]);
+
+    // Two newly placed static entities alongside another moved static entity.
+    const movedTwo = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: Mobility, data: { kind: MobilityKindValue.static } },
+      )
+      .unwrap();
+    world.update(1 / 60).unwrap();
+    world
+      .spawn(
+        { component: Transform, data: { pos: [2, 0, 0] } },
+        { component: Mobility, data: { kind: MobilityKindValue.static } },
+      )
+      .unwrap();
+    world
+      .spawn(
+        { component: Transform, data: { pos: [3, 0, 0] } },
+        { component: Mobility, data: { kind: MobilityKindValue.static } },
+      )
+      .unwrap();
+    world.set(movedTwo, Transform, { pos: [4, 0, 0] }).unwrap();
+    world.update(1 / 60).unwrap();
+    expect(received.map((d) => d.detail.entity)).toEqual([moved, movedTwo]);
+  });
 });

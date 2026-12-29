@@ -20,3 +20,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   }
   return vec4<f32>(bloomAttachmentColor(color, u_params.packed > 0.5), 1.0);
 }
+
+@group(0) @binding(4) var<uniform> kernel: GaussianBloomKernel;
+@fragment
+fn fs_gaussian(in: VsOut) -> @location(0) vec4<f32> {
+  let step = vec2<f32>(0.0, 1.0 / f32(textureDimensions(t_src).y));
+  var sum = bloomWeightedSum(t_src, s_src, in.uv, step, kernel) * kernel.tint;
+  if (kernel.additive > 0.0) {
+    sum += bloomBorder(t_coarser, s_src, in.uv);
+  }
+  return vec4<f32>(sum, 1.0);
+}

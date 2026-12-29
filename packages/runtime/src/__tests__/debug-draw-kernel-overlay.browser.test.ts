@@ -9,6 +9,7 @@ import {
   MeshRenderer,
 } from '@forgeax/engine-render';
 import { createDebugDrawSource, type DebugDrawSource } from '@forgeax/engine-render/debug-draw';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -28,6 +29,7 @@ async function overlayScene(
   depthMode: 'less-equal' | 'always' = 'less-equal',
 ) {
   const created = await createKernelCompatRenderer(null, {
+    renderPlugins: [standard3dBrowserPlugin()],
     deviceOwner: 'kernel',
     width: SIZE,
     height: SIZE,

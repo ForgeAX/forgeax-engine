@@ -71,6 +71,11 @@ world.addComponent(medium, { component: Fog, data: {} }).unwrap();
 | `Fog.mode` | `FogModeValue.exp` | `linear`, `exp`, `exp2` |
 | `Fog.color` | `[0, 0, 0]` | Scene-linear HDR inscattering color |
 | `Fog.density` / `heightFalloff` | `0.002 * Math.LN2 ** 2` / `0.02 * Math.LN2` | Natural extinction and vertical exponential falloff per meter |
+| `Fog.directionalInscatteringExponent` | `4` | Cosine lobe exponent of exponential height fog. The renderer clamps it to 0.000001–1000. |
+| `Fog.directionalInscatteringStartDistance` | `100` | Distance in metres before directional inscattering begins. Independent of the ambient opacity cap. |
+| `Fog.sunScatter` | `0` | Additional authored directional radiance per unit of ground illuminance. Physical atmosphere supplies its own isotropic contribution at zero. |
+| `Atmosphere.heightFogContribution` | `1` | Scale sky ambient and the physical directional term in height fog. The profile's `skyAtmosphereAffectsHeightFog` flag gates both. |
+| `Fog.cutoffDistance` | `0` | Height fog stops beyond this distance in metres. Zero disables the cut. |
 | `Fog.maxOpacity` / `skyOpacity` | `1` / `1` | Caps geometry fog opacity and background sky fog blending. Setting `Fog.skyOpacity < 1.0` scales fog on sky pixels only and creates a horizon opacity step against distant ocean/terrain (default `1.0` keeps the horizon continuous). |
 | `VolumetricFog.boundsMin` / `boundsMax` | `[0,0,0]` / `[0,0,0]` | World-space AABB in meters; when `boundsMax <= boundsMin`, treated as unbounded camera-centered fog up to `maxDistance` |
 | `VolumetricFog.sampling` | `0` | Use `VolumetricFogSamplingValue.uniform` without bounds for an exponential height volume. |

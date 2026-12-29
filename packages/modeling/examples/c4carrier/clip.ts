@@ -1,4 +1,4 @@
-import type { PosePath } from '@forgeax/engine-modeling';
+import type { PosePath } from '@forgeax/engine-modeling/edit';
 import { RECOIL } from './proportions.ts';
 
 /**

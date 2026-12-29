@@ -1,4 +1,4 @@
-# ForgeaX View
+# ForgeAX View
 
 English | [简体中文](README.zh-CN.md)
 
@@ -312,27 +312,22 @@ recovery. Plugins use native Cordis ownership for registration, mounts and dispo
 
 ## Development and verification
 
-Initialize Engine's pinned View, then use its single workspace:
+View lives directly in the Engine monorepo under `tools/view` and shares the root workspace:
 
 ```sh
-git submodule update --init tools/view
 pnpm install --frozen-lockfile
 pnpm build:engine
 pnpm build:tools
+pnpm --dir tools/view check:architecture
 pnpm --dir tools/view check:packages
 pnpm --dir tools/view test:view
 pnpm test:view -- --candidate
 ```
 
-A dependency change requires an Engine lockfile change and paired review. There is no
-View workspace/lockfile or independent release workflow. View CI selects an explicit
-Engine candidate commit and overlays the proposed View source. Engine's required
-`view-integration` lane tests the pinned consumer; `primary-pnpm` retains main ancestry
-verification. A candidate pass does not authorize an unmerged final gitlink.
-
-The workflow's `FORGEAX_ENGINE_COMMIT` is the paired Engine candidate authority.
-The current pair includes Pack source drafts, live field bindings and source-error
-recovery; View parameter tests must exercise those Engine capabilities.
+Dependency changes update the root Engine lockfiles (`pnpm-lock.yaml` and `bun.lock`) in the same
+PR. There is no separate View workspace, lockfile, or independent release workflow. Engine CI runs
+View architecture, typecheck, unit tests, and the paired `view-integration` browser shards in one
+monorepo PR.
 CI checks Engine out at the workspace root and overlays View at `tools/view`, so
 Engine's composite build actions resolve their nested actions and source paths.
 Node and pnpm versions come from Engine's `.nvmrc` and `.pnpm-version`. Build and

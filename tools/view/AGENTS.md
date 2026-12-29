@@ -1,4 +1,4 @@
-# ForgeaX View
+# ForgeAX View
 
 [Simplified Chinese](AGENTS.zh-CN.md)
 
@@ -262,12 +262,11 @@ Host/catalog closure checks. Do not copy owner types or suppress strict errors.
 - Keep code and product-facing documentation in English. Design and knowledge
   prose may use Chinese. `CLAUDE.md` only includes this file.
 - Architecture gate: `pnpm check:architecture` checks source and manifest
-  boundaries independently of the required CI build. The final `bootstrap` gate
-  requires architecture, build and all four browser shards to succeed before
+  boundaries independently of the required CI build. Engine CI runs View
+  architecture, package typecheck, unit tests and all browser shards before
   delivery. Keep its rejecting counterexamples current;
   never add broad suppressions to make a feature pass. Host/core/bootstrap
-  changes need the public-seam and plugin-absent evidence above, using the
-  [PR checklist](.github/pull_request_template.md). See the
+  changes need the public-seam and plugin-absent evidence above. See the
   [gate's scope and limits](README.md#architecture-gate).
 - Bootstrap checks: `pnpm test`, Harness `--verify`, KB lint, and `git diff --check`.
   Future runtime work must add real integration checks for its changed behavior.

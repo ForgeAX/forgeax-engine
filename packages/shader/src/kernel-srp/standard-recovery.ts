@@ -10,12 +10,14 @@ import type {
   KernelStandardMaterialInput,
   KernelStandardMeshInput,
   KernelStandardTextureInput,
+  KernelTextureRegionUpdateInput,
 } from './pipeline-types.js';
 
 export interface RetainedCustomShader {
   readonly source?: SceneShaderSource;
   readonly code: string;
   readonly options: KernelStandardCustomShaderOptions;
+  readonly derivedLazy?: boolean | undefined;
 }
 
 export interface RetainedMaterial {
@@ -52,6 +54,17 @@ export interface RecoveryReplayTarget {
   setDebugLines(vertices: Float32Array | null): Result<void, KernelError>;
 }
 
+function cloneArrayBufferView<T extends ArrayBufferView>(view: T): T {
+  const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice();
+  if (view instanceof Uint8Array) return bytes as unknown as T;
+  const bpe = (view as { readonly BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT;
+  if (typeof bpe === 'number' && bpe > 0 && bytes.byteLength % bpe === 0) {
+    const Ctor = view.constructor as new (buf: ArrayBuffer, offset: number, length: number) => T;
+    return new Ctor(bytes.buffer, 0, bytes.byteLength / bpe);
+  }
+  return bytes as unknown as T;
+}
+
 export class KernelStandardRecoveryStore {
   readonly enabled: boolean;
   readonly meshes = new Map<KernelResourceKey, KernelStandardMeshInput>();
@@ -66,7 +79,15 @@ export class KernelStandardRecoveryStore {
   }
 
   saveMesh(input: KernelStandardMeshInput): void {
-    if (this.enabled) this.meshes.set(input.key, input);
+    if (!this.enabled) return;
+    this.meshes.set(input.key, {
+      ...input,
+      vertices: input.vertices.length > 0 ? input.vertices.slice() : input.vertices,
+      ...(input.splitVertexData !== undefined
+        ? { splitVertexData: input.splitVertexData.slice() }
+        : {}),
+      ...(input.indices !== undefined ? { indices: input.indices.slice() } : {}),
+    });
   }
 
   deleteMesh(key: KernelResourceKey): void {
@@ -74,11 +95,63 @@ export class KernelStandardRecoveryStore {
   }
 
   saveTexture(input: KernelStandardTextureInput): void {
-    if (this.enabled) this.textures.set(input.key, input);
+    if (!this.enabled) return;
+    this.textures.set(input.key, {
+      ...input,
+      ...(input.rgbaBytes !== undefined ? { rgbaBytes: input.rgbaBytes.slice() } : {}),
+      ...(input.data !== undefined ? { data: cloneArrayBufferView(input.data) } : {}),
+    });
   }
 
   deleteTexture(key: KernelResourceKey): void {
     if (this.enabled) this.textures.delete(key);
+  }
+
+  patchTextureRegion(
+    key: KernelResourceKey,
+    region: KernelTextureRegionUpdateInput,
+    dstBytesPerRow: number,
+    dstRowsPerImage: number,
+    bytesPerBlock: number,
+    blockWidth: number,
+    blockHeight: number,
+  ): void {
+    if (!this.enabled) return;
+    const saved = this.textures.get(key);
+    if (saved === undefined) return;
+    const dstView = saved.data ?? saved.rgbaBytes;
+    if (dstView === undefined) return;
+    const dstRaw =
+      dstView instanceof Uint8Array
+        ? dstView
+        : new Uint8Array(dstView.buffer, dstView.byteOffset, dstView.byteLength);
+    const [ox, oy, oz] = region.origin;
+    const [w, h, d] = region.size;
+    if (w <= 0 || h <= 0 || d <= 0) return;
+    const copyRowBytes = Math.ceil(w / blockWidth) * bytesPerBlock;
+    const copyBlockRows = Math.ceil(h / blockHeight);
+    const srcOffset = region.offset ?? 0;
+    const srcRowStride = region.bytesPerRow;
+    const srcImageStride = srcRowStride * (region.rowsPerImage ?? copyBlockRows);
+    const dstLayerStride = dstBytesPerRow * dstRowsPerImage;
+    const dstColByte = Math.floor(ox / blockWidth) * bytesPerBlock;
+    const dstStartRow = Math.floor(oy / blockHeight);
+    for (let layer = 0; layer < d; layer++) {
+      const dstLayerBase = (oz + layer) * dstLayerStride;
+      const srcLayerBase = srcOffset + layer * srcImageStride;
+      for (let row = 0; row < copyBlockRows; row++) {
+        const dstPos = dstLayerBase + (dstStartRow + row) * dstBytesPerRow + dstColByte;
+        const srcPos = srcLayerBase + row * srcRowStride;
+        if (
+          srcPos >= 0 &&
+          srcPos + copyRowBytes <= region.data.byteLength &&
+          dstPos >= 0 &&
+          dstPos + copyRowBytes <= dstRaw.byteLength
+        ) {
+          dstRaw.set(region.data.subarray(srcPos, srcPos + copyRowBytes), dstPos);
+        }
+      }
+    }
   }
 
   saveSampler(key: KernelResourceKey, desc: KernelSamplerDesc): void {
@@ -139,6 +212,7 @@ export class KernelStandardRecoveryStore {
     uiOverlayActive: boolean,
   ): Result<void, KernelError> {
     for (const [key, cs] of customShaders) {
+      if (cs.derivedLazy === true) continue;
       const r = target.registerCustomShader(key, cs.source ?? cs.code, cs.options);
       if (!r.ok) return r;
     }

@@ -1,5 +1,5 @@
 import { decodeSnapshot, exportMesh } from '@forgeax/engine-modeling/recipes';
-import type { ExportOptions, Model } from '@forgeax/engine-modeling';
+import type { ExportOptions, Model } from '@forgeax/engine-modeling/edit';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { APRON_RECT, emblemOutline, FACE_RECT, faceLayers } from './decals.ts';
 

@@ -24,7 +24,6 @@ import {
 } from './contract.ts';
 import { reportWorkspaceCommandError } from './command-error.ts';
 import { createRequestSharing } from './request-sharing.ts';
-const VIEW_INSPECTOR_TOPIC = 'forgeax.view.inspector.changed';
 
 export function workspaceBrowserEndpoint(endpoint: string, token: string, baseHref?: string, role?: string, frontendTicket?: string) {
   requireWorkspaceString(endpoint, 'endpoint');
@@ -101,21 +100,6 @@ export class ViewWorkspaceClient {
         if (reportError !== false) reportWorkspaceCommandError(decoded, { operation, signal });
         throw decoded;
       });
-  }
-
-  sources<T = unknown>(options: WorkspaceOptions = {}) {
-    return this.call<T>('plugins.sources', {}, options);
-  }
-
-  inspectPlugins<T = unknown>(options: WorkspaceOptions = {}) {
-    // generation identifies the inspected source, not the workspace transport service.
-    const { signal, requestId, ...args } = options;
-    return this.call<T>('plugins.inspect', args, { signal, requestId });
-  }
-
-  watchPlugins<T = unknown>(options: WorkspaceOptions = {}) {
-    const { signal, requestId, ...args } = options;
-    return this.call<T>('plugins.watch', args, { signal, requestId });
   }
 
   capabilities(options: WorkspaceOptions = {}) {
@@ -385,10 +369,6 @@ export class ViewWorkspaceClient {
   subscribe(listener: (state: WorkspaceState) => void) {
     if (typeof this.transport.subscribe !== 'function') return () => {};
     return this.transport.subscribe(VIEW_WORKSPACE_STATE_TOPIC, listener);
-  }
-
-  subscribeInspector(listener: (value: unknown) => void) {
-    return this.transport.subscribe?.(VIEW_INSPECTOR_TOPIC, listener) ?? (() => {});
   }
 
   onDisconnect(listener: Parameters<HostTransportClient['onDisconnect']>[0]) {

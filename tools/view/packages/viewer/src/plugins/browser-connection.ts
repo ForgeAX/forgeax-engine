@@ -26,12 +26,18 @@ export function createBrowserConnection<TSession extends BrowserSession>({ conne
       let timer: ReturnType<typeof setTimeout> | undefined;
       let abort: AbortController | undefined;
       let retries = 0;
-      const publish = (value: BrowserConnectionUpdate<TSession>) => { if (!disposed) onChange({ ...value, onReconnect: reconnect }); };
+      let lastPhase: HostConnection['phase'] = 'connecting';
+      const publish = (value: BrowserConnectionUpdate<TSession>) => {
+        if (!disposed) {
+          lastPhase = value.phase;
+          onChange({ ...value, onReconnect: reconnect });
+        }
+      };
       const retry = (error: unknown) => {
         const preparing = Boolean(error && typeof error === 'object' && 'forgeaxPreparing' in error && error.forgeaxPreparing === true);
         const retrying = !terminal(error) && (preparing || retries < delays.length);
         const detail = error instanceof Error ? error.message : typeof error === 'object' ? JSON.stringify(error) : String(error);
-        if (!preparing) console.error('ForgeaX Host connection failed:', detail);
+        if (!preparing) console.error('ForgeAX Host connection failed:', detail);
         publish({ phase: preparing ? 'connecting' : 'disconnected', detail, reconnectBusy: retrying });
         if (retrying) {
           const delayIndex = Math.min(retries, delays.length - 1);
@@ -78,12 +84,29 @@ export function createBrowserConnection<TSession extends BrowserSession>({ conne
         }
       };
       reconnect = () => { retries = 0; void attempt(); };
+      const win = typeof globalThis.addEventListener === 'function' ? globalThis : undefined;
+      const onOffline = () => {
+        if (disposed) return;
+        clearTimeout(timer);
+        timer = undefined;
+        publish({ phase: 'disconnected', detail: 'Browser network is offline', reconnectBusy: false, session });
+      };
+      const onOnline = () => {
+        if (disposed) return;
+        if (lastPhase === 'disconnected' || !session || session.transport.connected === false) {
+          reconnect?.();
+        }
+      };
+      win?.addEventListener('offline', onOffline);
+      win?.addEventListener('online', onOnline);
       ctx.effect(() => () => {
         disposed = true;
         generation++;
         clearTimeout(timer);
         abort?.abort();
         removeDisconnect?.();
+        win?.removeEventListener('offline', onOffline);
+        win?.removeEventListener('online', onOnline);
         return session?.dispose('View browser owner disposed');
       });
       reconnect();

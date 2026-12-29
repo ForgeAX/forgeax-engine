@@ -32,7 +32,7 @@ export interface GltfMetaJson {
     readonly diagnostics: Pick<
       GltfDiagnosticsIr,
       'nodeNames' | 'unsupportedExtensions' | 'matrixTrsCoexistNodes'
-    >;
+    > & { readonly hasMorphTargets?: true };
   };
 }
 

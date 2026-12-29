@@ -230,4 +230,30 @@ describe('offline card layout', () => {
     expect((await buildMeshCardLayout(p, [99, 1, 2])).ok).toBe(false);
     expect((await buildMeshCardLayout(p, [0, 0, 0])).ok).toBe(false);
   });
+
+  it('emits mostlyTwoSided when at least one quarter of triangles are two-sided', async () => {
+    // 4 triangles forming two separated quads so we can flip 0/4, 1/4, and 4/4 sidedness cleanly.
+    const p = [-3, -1, 0, -1, -1, 0, -3, 1, 0, -1, 1, 0, 1, -1, 0, 3, -1, 0, 1, 1, 0, 3, 1, 0];
+    const ix = [0, 1, 2, 1, 3, 2, 4, 5, 6, 5, 7, 6];
+    const singleSided = (await buildMeshCardLayout(p, ix, { resolution: 8 })).unwrap();
+    expect(singleSided.mostlyTwoSided).toBe(false);
+
+    const quarterTwoSided = (
+      await buildMeshCardLayout(p, ix, { resolution: 8, triangleSidedness: [1, 0, 0, 0] })
+    ).unwrap();
+    expect(quarterTwoSided.mostlyTwoSided).toBe(true);
+
+    const allTwoSided = (
+      await buildMeshCardLayout(p, ix, { resolution: 8, triangleSidedness: [1, 1, 1, 1] })
+    ).unwrap();
+    expect(allTwoSided.mostlyTwoSided).toBe(true);
+
+    // 5 triangles with only 1 two-sided (20% < 25%) stays false.
+    const p5 = [...p, 4, -1, 0, 6, -1, 0, 4, 1, 0];
+    const ix5 = [...ix, 8, 9, 10];
+    const belowQuarter = (
+      await buildMeshCardLayout(p5, ix5, { resolution: 8, triangleSidedness: [1, 0, 0, 0, 0] })
+    ).unwrap();
+    expect(belowQuarter.mostlyTwoSided).toBe(false);
+  });
 });

@@ -119,7 +119,7 @@ describe('observation pixels', () => {
       enabled: false,
       threshold: -1,
       smoothWidth: 0.01,
-      intensity: 0.5,
+      intensity: 0.09,
     });
     expect(bloomSettingsFromCamera({ bloom: 1, bloomThreshold: 0.8 }).threshold).toBe(0.8);
   });

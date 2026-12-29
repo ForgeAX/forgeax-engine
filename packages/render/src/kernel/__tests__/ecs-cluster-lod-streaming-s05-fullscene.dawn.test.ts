@@ -16,6 +16,7 @@ import {
   decodeGeometryRoutingPixelReadback,
   validateSceneGeometryInventory,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Name, propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import type { ClusterLodDualViewSpec } from '@forgeax/engine-shader/kernel-srp';
 import type { AssetHandle, MeshAsset } from '@forgeax/engine-types';
@@ -248,6 +249,7 @@ describe.skipIf(SKIP_DAWN)(
     it('proves deduplicated over-budget F > B, main + shadow view LRU eviction & revisit recovery, separated GPU vs CPU demand, zero hidden CPU fallback on GPU request disconnect, Tier-2 unmet-group non-completion, moving train identity invariance, and 3-bad-sample detection', async () => {
       const { kernel, native } = await createOwnedHeadlessKernelWithDevice();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 512,

@@ -2005,6 +2005,57 @@ fn set_edge_flags(mesh: &mut EditMesh, a: i32, b: i32, flags: u8) {
     }
 }
 
+fn has_export_safe_triangulation(pts: &[Vec3]) -> bool {
+    if pts.len() < 3 {
+        return false;
+    }
+    let fnrm = normalize(newell(pts));
+    let Some(tris) = triangulate_loop(pts) else {
+        return false;
+    };
+    let mut reach = 0.0f64;
+    for p in pts {
+        for &c in p {
+            reach = reach.max(c.abs());
+        }
+    }
+    // Match export_mesh::drop_slivers_and_check_inversions so bevel never leaves f32-inverted faces.
+    let sliver_alt = 4.0 * reach * (f32::EPSILON as f64);
+    for tri in tris.chunks_exact(3) {
+        let a = [
+            pts[tri[0]][0] as f32 as f64,
+            pts[tri[0]][1] as f32 as f64,
+            pts[tri[0]][2] as f32 as f64,
+        ];
+        let b = [
+            pts[tri[1]][0] as f32 as f64,
+            pts[tri[1]][1] as f32 as f64,
+            pts[tri[1]][2] as f32 as f64,
+        ];
+        let c = [
+            pts[tri[2]][0] as f32 as f64,
+            pts[tri[2]][1] as f32 as f64,
+            pts[tri[2]][2] as f32 as f64,
+        ];
+        if dot(cross(sub(b, a), sub(c, a)), fnrm) > 0.0 {
+            continue;
+        }
+        let exact = [pts[tri[0]], pts[tri[1]], pts[tri[2]]];
+        let longest = length(sub(exact[1], exact[0]))
+            .max(length(sub(exact[2], exact[1])))
+            .max(length(sub(exact[0], exact[2])));
+        let alt = if longest > 0.0 {
+            length(cross(sub(exact[1], exact[0]), sub(exact[2], exact[0]))) / longest
+        } else {
+            0.0
+        };
+        if alt > sliver_alt {
+            return false;
+        }
+    }
+    true
+}
+
 /// Full-contract manifold bevel matching `bevel.ts`.
 pub fn bevel_full(
     mesh: &mut EditMesh,
@@ -2975,7 +3026,7 @@ pub fn bevel_full(
             }
         }
 
-        // Postconditions: simple polygons + crossings
+        // Postconditions: simple polygons + export-safe triangulation + crossings
         let broken: Vec<i32> = owners
             .keys()
             .copied()
@@ -2985,7 +3036,7 @@ pub fn bevel_full(
                     .into_iter()
                     .map(|v| mesh.position(v))
                     .collect();
-                !is_simple_poly(&pts, tolerance)
+                !is_simple_poly(&pts, tolerance) || !has_export_safe_triangulation(&pts)
             })
             .collect();
         if !broken.is_empty() {

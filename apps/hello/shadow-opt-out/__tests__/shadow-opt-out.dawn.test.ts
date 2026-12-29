@@ -9,6 +9,7 @@
 //
 // Structural-only smoke: 1 frame render, shadow factor sampling confirms
 // semantic expectations.
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 
 import { readShaderManifestText } from '../../../../scripts/lib/shader-manifest.mjs';
 import { resolve } from 'node:path';
@@ -174,7 +175,7 @@ describe('shadow-opt-out AC-17 dawn (ShadowParticipation + cutout)', () => {
         return;
       }
       const canvas = createMockCanvas(WIDTH, HEIGHT);
-      const created = await createKernelCompatRenderer(canvas, {
+      const created = await createKernelCompatRenderer(canvas, { renderPlugins: [standard3dBrowserPlugin()],
         outputFormat: 'rgba8unorm',
         bundler: { shaderManifestUrl: manifestUrl },
       });

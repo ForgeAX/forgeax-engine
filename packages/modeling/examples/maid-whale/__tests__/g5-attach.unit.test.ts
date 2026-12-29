@@ -1,4 +1,5 @@
-import { sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { describe, expect, it } from 'vitest';
 import { extentAlong, lobeSection, partPoints, ringRadius, SEATS, seatGap } from '../attach-metrics.ts';
 import { attachmentContacts, FLUKE, TAIL } from '../attachments.ts';

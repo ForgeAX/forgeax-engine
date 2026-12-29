@@ -15,13 +15,15 @@ import {
   perspective,
   Skylight,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
-describe('createKernelCompatRenderer (Wave 2 View/App compat adapter on Dawn WebGPU)', () => {
+describe('createKernelCompatRenderer (Wave 2 View/App compat adapter on Dawn WebGPU, { renderPlugins: [standard3dBrowserPlugin()] })', () => {
   it('submits frames with frozen displayMapping camera mapping, final-display observation readback, viewport hit picking, and kernel inspection', async () => {
     const compatRes = await createKernelCompatRenderer(null, {
+      renderPlugins: [standard3dBrowserPlugin()],
       width: 128,
       height: 128,
       pickViewportHit: (world, req, mapping) => {

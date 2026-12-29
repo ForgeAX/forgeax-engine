@@ -49,10 +49,7 @@ import { type Plugin, build as viteBuild } from 'vite';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { readShaderManifestPublication } from '../../../shader/src/manifest-publication.js';
 import { loadEngineImportsMap } from '../engine-imports-map.js';
-import {
-  loadCloudDensityModules,
-  loadEngineShaderEntries,
-} from '../engine-inputs/load-engine-shader-entries.js';
+import { loadEngineShaderEntries } from '../engine-inputs/load-engine-shader-entries.js';
 import { buildEngineShaderManifest, forgeaxShader, isSupportedVariantDefines } from '../index.js';
 import * as manifestPublication from '../manifest-publication.js';
 import { publishShaderManifest } from '../manifest-publication.js';
@@ -1480,32 +1477,6 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
     return viteEngineManifestPromise;
   }
 
-  async function expectCloudShaderRoster(manifest: ViteEngineManifest): Promise<readonly string[]> {
-    const { identity } = await loadCloudDensityModules();
-    const ids = [
-      'forgeax::cloud-analytic-view',
-      'forgeax::cloud-mode0-compose',
-      'forgeax::cloud-mode0-reconstruct',
-      `forgeax::cloud-sampled-view-${identity}-0`,
-      `forgeax::cloud-sampled-view-${identity}-1`,
-      'forgeax::cloud-shadow-filter',
-    ];
-    // Reserved engine programs need a compiled entry and a named lookup row.
-    // These shader rows do not publish authored MaterialAssets.
-    for (const identifier of ids) {
-      expect(manifest.entries.filter((entry) => entry.identifier === identifier)).toHaveLength(1);
-      expect(
-        manifest.materialShaders.filter((entry) => entry.identifier === identifier),
-      ).toHaveLength(1);
-    }
-    expect(
-      [...manifest.entries, ...manifest.materialShaders].some((entry) =>
-        entry.identifier?.startsWith('forgeax::cloud-atmosphere-'),
-      ),
-    ).toBe(false);
-    return ids;
-  }
-
   function expectEngineMaterialParameterSchemas(
     materialShaders: readonly MaterialShaderManifestEntry[],
   ): void {
@@ -1606,10 +1577,8 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
         ),
         'material shader source identities must be checkout-independent in shipped manifests',
       ).toBe(true);
-      expect(
-        manifest.materialShaders.length,
-        'materialShaders[] must contain exactly 46 named engine shader entries',
-      ).toBe(46);
+      // Volume programs belong to their cooked material, never the global shader roster below.
+      expect(manifest.entries.filter((entry) => entry.identifier?.startsWith('forgeax::cloud-'))).toEqual([]);
 
       const diffusion = manifest.materialShaders.find(
         (entry) => entry.identifier === 'forgeax::engine-subsurface-diffusion',
@@ -1695,10 +1664,8 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
       expect(pointParticle?.composedWgsl).toContain('evalPointShadowed');
 
       const ids = manifest.materialShaders.map((ms) => ms.identifier).sort();
-      const cloudIds = await expectCloudShaderRoster(manifest);
       expect(ids).toEqual([
         'forgeax::analytic-fog',
-        ...cloudIds,
         'forgeax::default-shadow-caster',
         'forgeax::default-standard-pbr',
         'forgeax::default-unlit',
@@ -1803,10 +1770,8 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
         expect(manifest.entries.length).toBeGreaterThanOrEqual(4);
 
         const ids = manifest.materialShaders.map((ms) => ms.identifier).sort();
-        const cloudIds = await expectCloudShaderRoster(manifest);
         expect(ids).toEqual([
           'forgeax::analytic-fog',
-          ...cloudIds,
           'forgeax::default-shadow-caster',
           'forgeax::default-standard-pbr',
           'forgeax::default-unlit',

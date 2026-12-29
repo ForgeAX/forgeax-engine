@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
-const compiled = await build({ entryPoints: ['test/fixtures/panel-observation.mjs'], bundle: true,
+const compiled = await build({ entryPoints: ['__tests__/fixtures/panel-observation.mjs'], bundle: true,
   write: false, outdir: '/tmp/forgeax-panel-observation', format: 'esm', platform: 'browser' });
 const code = compiled.outputFiles.find(file => file.path.endsWith('.js')).text;
 const css = compiled.outputFiles.find(file => file.path.endsWith('.css'))?.text ?? '';

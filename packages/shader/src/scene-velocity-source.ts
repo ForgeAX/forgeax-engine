@@ -41,8 +41,10 @@ export const TAA_SCENE_VELOCITY_WGSL = [
           let pSize = vec2<i32>(textureDimensions(postOpaqueDepth));
           let vCoord = clamp(pixel, vec2<i32>(0), vSize - vec2<i32>(1));
           let pCoord = clamp(pixel, vec2<i32>(0), pSize - vec2<i32>(1));
-          var opaqueMaxZ = textureLoad(velocityDepth, vCoord, 0);
-          var postZ = textureLoad(postOpaqueDepth, pCoord, 0);
+          let centerZ = textureLoad(velocityDepth, vCoord, 0);
+          var opaqueMaxZ = centerZ;
+          let postCenterZ = textureLoad(postOpaqueDepth, pCoord, 0);
+          var postZ = postCenterZ;
           var postMinZ = postZ;
           var postNearest = pCoord;
           for (var dy = -1; dy <= 1; dy++) {
@@ -78,7 +80,13 @@ export const TAA_SCENE_VELOCITY_WGSL = [
           if (opaqueMaxZ <= 0.0) {
             return TaaCurrentTemporal(taaSkyTemporal(vCoord, vSize, velocityView), false);
           }
-          return TaaCurrentTemporal(closest.packed, closest.depthEdge);
+          // TemporalAA.usf AA_CROSS dilates motion at silhouettes. A neighbouring
+          // velocity must not turn an uncovered pixel into geometry in depth history.
+          var receiver = closest.packed;
+          if (centerZ <= 0.0 && postCenterZ <= 0.0 && velocityView.temporalProjection.z < 0.5) {
+            receiver.z = SKY_TEMPORAL_DEPTH;
+          }
+          return TaaCurrentTemporal(receiver, closest.depthEdge);
         }`,
     )
     .replace(
@@ -156,7 +164,8 @@ struct SceneVelocityDrawParams {
   uvXform0 : vec4<f32>,
   // x: uvOffset.x, y: uvOffset.y, z: surfaceMipBias, w: baseColorAlpha
   uvXform1 : vec4<f32>,
-  // x: flipY (1 or 0), y: hasAlphaTex (1 or 0), z: alphaChannel (0..3), w: hasPixelAnimation (1 or 0)
+  // x: flipY, y: hasAlphaTex, z: alphaChannel (bits 0-1), materialClass (2-4), skinInLocalSpace (5),
+  // w: hasPixelAnimation
   maskFlags : vec4<f32>,
 ${skinned ? '  skinBase : vec4<f32>,' : ''}
 };
@@ -236,7 +245,7 @@ fn fs_temporal_depth(in : VelocityVsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_scene_material_class(in : VelocityVsOut) -> @location(0) vec4<f32> {
   let keep = (in.position.z + in.clipDelta.x) * 0.0;
-  let matClass = u32(u_vel.maskFlags.z + 0.5) >> 2u;
+  let matClass = (u32(u_vel.maskFlags.z + 0.5) >> 2u) & 7u;
   return vec4<f32>(
     f32(matClass) * (1.0 / 255.0),
     select(0.0, 1.0, matClass > 0u),
@@ -361,10 +370,20 @@ ${skinDualQuaternionWgsl(
 )}
   var ${frame}Skin = u_vel.${frame}Model;
   if (hasWeights) {
-    let affine = mat4x4<f32>(
-      vec4<f32>(${blend}[0].xyz, 0.0), vec4<f32>(${blend}[1].xyz, 0.0),
-      vec4<f32>(${blend}[2].xyz, 0.0), vec4<f32>(${blend}[3].xyz, 1.0));
-    ${frame}Skin = u_vel.${frame}Model * affine;
+    // Use the same operation order as pbr/shared/skin-matrix.wgsl for invariant depth.
+    if ((u32(u_vel.maskFlags.z + 0.5) & 32u) != 0u) {
+      let affine = mat4x4<f32>(
+        vec4<f32>(${blend}[0].xyz, 0.0), vec4<f32>(${blend}[1].xyz, 0.0),
+        vec4<f32>(${blend}[2].xyz, 0.0), vec4<f32>(${blend}[3].xyz, 1.0));
+      ${frame}Skin = u_vel.${frame}Model * affine;
+    } else {
+      let translation = u_vel.${frame}Model[3].xyz;
+      ${frame}Skin = mat4x4<f32>(
+        vec4<f32>(${blend}[0].xyz - translation * ${blend}[0].w, 0.0),
+        vec4<f32>(${blend}[1].xyz - translation * ${blend}[1].w, 0.0),
+        vec4<f32>(${blend}[2].xyz - translation * ${blend}[2].w, 0.0),
+        vec4<f32>(${blend}[3].xyz + translation * (1.0 - ${blend}[3].w), 1.0));
+    }
   }
   let ${frame}World = ${frame}Skin * ${position};
 `;
@@ -516,7 +535,7 @@ fn fs_scene_material_class_masked(in : VelocityMaskedVsOut) -> @location(0) vec4
     discard;
   }
   let keep = (in.position.z + in.clipDelta.x) * 0.0;
-  let matClass = u32(u_vel.maskFlags.z + 0.5) >> 2u;
+  let matClass = (u32(u_vel.maskFlags.z + 0.5) >> 2u) & 7u;
   return vec4<f32>(
     f32(matClass) * (1.0 / 255.0),
     select(0.0, 1.0, matClass > 0u),

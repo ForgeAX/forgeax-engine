@@ -1,4 +1,4 @@
-import { sel } from '@forgeax/engine-modeling';
+import { sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { buildBody } from '../body.ts';
 import { bodyMetrics } from '../body-metrics.ts';

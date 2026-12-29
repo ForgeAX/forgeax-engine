@@ -3,7 +3,9 @@ import type { RenderPublicationTargetOwner } from './publication/record';
 // and pre-tonemap linear-HDR framebuffer snapshots for `createKernelCompatRenderer`.
 
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import {
+  ANTIALIAS_INHERIT,
   ANTIALIAS_NONE,
   ANTIALIAS_TAA,
   ANTIALIAS_TSR,
@@ -183,6 +185,9 @@ export interface PreparedCompatTargetFrame {
 
 // No offscreen camera can resolve without a backing target. Keep the display-only plan
 // immutable and independent of the World, frame number, and canvas size.
+const EMPTY_CAMERA_VIEWS: readonly CameraViewInspection[] = Object.freeze([]);
+const CAMERA_VIEW_QUERY = Object.freeze({ with: Object.freeze([Camera, CameraView] as const) });
+
 const EMPTY_TARGET_FRAME: PreparedCompatTargetFrame = Object.freeze({
   offscreenPasses: Object.freeze([]),
   cameraViewSnapshotPasses: Object.freeze([]),
@@ -191,39 +196,150 @@ const EMPTY_TARGET_FRAME: PreparedCompatTargetFrame = Object.freeze({
   commit() {},
 });
 
+function isDirectFullRateCameraView(read: World[typeof worldRead], camera: EntityHandle): boolean {
+  return (
+    read.getFieldValue(camera, CameraView, 'resolutionScale') === 1 &&
+    read.getFieldValue(camera, CameraView, 'maxRenderShortSide') === 0 &&
+    read.getFieldValue(camera, CameraView, 'updateInterval') === 1
+  );
+}
+
+function createLiveEntityMatcher(
+  views: readonly CompatCameraViewInspection[],
+): (key: number) => boolean {
+  if (views.length <= 4) {
+    return (key) => {
+      for (let i = 0; i < views.length; i++) {
+        if ((views[i] as CompatCameraViewInspection).entityKey === key) return true;
+      }
+      return false;
+    };
+  }
+  const live = new Set<number>();
+  for (let i = 0; i < views.length; i++) {
+    live.add((views[i] as CompatCameraViewInspection).entityKey);
+  }
+  return (key) => live.has(key);
+}
+
+function createOffscreenEntityMatcher(
+  offscreen: readonly { readonly cameraEntity: EntityHandle }[] | undefined,
+): (key: number) => boolean {
+  if (offscreen === undefined || offscreen.length === 0) return () => false;
+  if (offscreen.length <= 4) {
+    return (key) => {
+      for (let i = 0; i < offscreen.length; i++) {
+        if (Number(offscreen[i]?.cameraEntity) === key) return true;
+      }
+      return false;
+    };
+  }
+  const active = new Set<number>();
+  for (let i = 0; i < offscreen.length; i++) {
+    active.add(Number(offscreen[i]?.cameraEntity));
+  }
+  return (key) => active.has(key);
+}
+
+const EMPTY_PASSES: readonly string[] = Object.freeze([]);
+const EMPTY_DISPLAY_VIEWS: readonly PreparedDisplayCameraView[] = Object.freeze([]);
+const EMPTY_PREPARED_NO_VIEWS: PreparedDisplayViews = Object.freeze({ views: EMPTY_DISPLAY_VIEWS });
+const UNIT_VIEWPORT: readonly [number, number, number, number] = Object.freeze([0, 0, 1, 1]);
+const ZERO_VISIBILITY_FROZEN = Object.freeze({ explicitlyHidden: 0 });
+
+function readCameraViewRenderExtent(
+  read: World[typeof worldRead],
+  entity: EntityHandle,
+  canvasWidth: number,
+  canvasHeight: number,
+  vp0: number,
+  vp1: number,
+  vp2: number,
+  vp3: number,
+): { readonly width: number; readonly height: number } {
+  const width = Math.max(1, canvasWidth);
+  const height = Math.max(1, canvasHeight);
+  const resolutionScale = read.getFieldValue(entity, CameraView, 'resolutionScale') ?? 1;
+  const maxRenderShortSide = read.getFieldValue(entity, CameraView, 'maxRenderShortSide') ?? 0;
+  const updateInterval = read.getFieldValue(entity, CameraView, 'updateInterval') ?? 1;
+  const validVp =
+    Number.isFinite(vp0) &&
+    Number.isFinite(vp1) &&
+    Number.isFinite(vp2) &&
+    Number.isFinite(vp3) &&
+    vp0 >= 0 &&
+    vp1 >= 0 &&
+    vp2 > 0 &&
+    vp3 > 0 &&
+    vp0 + vp2 <= 1.000001 &&
+    vp1 + vp3 <= 1.000001;
+  const validScale =
+    Number.isFinite(resolutionScale) && resolutionScale > 0 && resolutionScale <= 1;
+  const validInterval = Number.isInteger(updateInterval) && updateInterval >= 1;
+  if (validVp && validScale && validInterval) {
+    const left = Math.min(width - 1, Math.round(vp0 * width));
+    const top = Math.min(height - 1, Math.round(vp1 * height));
+    const viewportWidth = Math.min(
+      width - left,
+      Math.max(1, Math.round((vp0 + vp2) * width) - left),
+    );
+    const viewportHeight = Math.min(
+      height - top,
+      Math.max(1, Math.round((vp1 + vp3) * height) - top),
+    );
+    const scale = Math.min(
+      resolutionScale,
+      maxRenderShortSide === 0 ? 1 : maxRenderShortSide / Math.min(viewportWidth, viewportHeight),
+    );
+    return {
+      width: Math.max(1, Math.round(viewportWidth * scale)),
+      height: Math.max(1, Math.round(viewportHeight * scale)),
+    };
+  }
+  return {
+    width: Math.max(1, Math.round(canvasWidth * vp2)),
+    height: Math.max(1, Math.round(canvasHeight * vp3)),
+  };
+}
+
 export function inspectWorldCameraViews(
   world: World | undefined,
   canvasWidth: number,
   canvasHeight: number,
 ): readonly CompatCameraViewInspection[] {
   if (world === undefined) return [];
-  const q = world.query({ read: [Camera, CameraView] });
+  const q = world.query({ with: [Camera, CameraView] });
   if (!q.ok) return [];
   const views: CompatCameraViewInspection[] = [];
-  q.value.forEach((row) => {
-    const cam = row.get(Camera);
-    if (cam.target !== undefined && cam.target !== 0) return;
-    const cv = row.get(CameraView);
-    if (!cv.enabled) return;
-    const vp = cv.viewport ?? [0, 0, 1, 1];
-    let vw = Math.max(1, Math.round(canvasWidth * (vp[2] ?? 1)));
-    let vh = Math.max(1, Math.round(canvasHeight * (vp[3] ?? 1)));
-    try {
-      const ext = cameraViewExtent(cv, Math.max(1, canvasWidth), Math.max(1, canvasHeight));
-      vw = ext.renderWidth;
-      vh = ext.renderHeight;
-    } catch {
-      // Keep raw rounded extent if layout validation fails during inspection.
-    }
+  const read = world[worldRead];
+  q.value.forEach(({ entity }) => {
+    if (read.getFieldValue(entity, Camera, 'target')) return;
+    if (!read.getFieldValue(entity, CameraView, 'enabled')) return;
+    const vp0 = read.getArrayElement(entity, CameraView, 'viewport', 0) ?? 0;
+    const vp1 = read.getArrayElement(entity, CameraView, 'viewport', 1) ?? 0;
+    const vp2 = read.getArrayElement(entity, CameraView, 'viewport', 2) ?? 1;
+    const vp3 = read.getArrayElement(entity, CameraView, 'viewport', 3) ?? 1;
+    const ext = readCameraViewRenderExtent(
+      read,
+      entity,
+      canvasWidth,
+      canvasHeight,
+      vp0,
+      vp1,
+      vp2,
+      vp3,
+    );
     views.push({
-      entityKey: Number(row.entity),
-      width: vw,
-      height: vh,
-      viewport: [vp[0] ?? 0, vp[1] ?? 0, vp[2] ?? 1, vp[3] ?? 1],
-      order: cv.order ?? 0,
+      entityKey: Number(entity),
+      width: ext.width,
+      height: ext.height,
+      viewport: [vp0, vp1, vp2, vp3],
+      order: read.getFieldValue(entity, CameraView, 'order') ?? 0,
     });
   });
-  views.sort((a, b) => a.order - b.order || a.entityKey - b.entityKey);
+  if (views.length > 1) {
+    views.sort((a, b) => a.order - b.order || a.entityKey - b.entityKey);
+  }
   return views;
 }
 
@@ -469,14 +585,16 @@ function findWorldOffscreenTargetCameras(
     readonly order: number;
     readonly updateInterval: number;
   }[] = [];
+  if (entries.size === 0) return out;
   const q = world.query({ read: [Camera], optional: [CameraView] });
   if (!q.ok) return out;
+  const read = world[worldRead];
   q.value.forEach((row) => {
-    const cam = row.get(Camera);
-    if (cam.target === undefined || cam.target === 0) return;
+    const handle = read.getFieldValue(row.entity, Camera, 'target');
+    if (!handle) return;
     const cv = row.get(CameraView);
     if (cv !== undefined && !cv.enabled) return;
-    const refRes = world.sharedRefs.resolve<'RenderTarget', RenderTarget>(cam.target as never);
+    const refRes = world.sharedRefs.resolve<'RenderTarget', RenderTarget>(handle as never);
     if (!refRes.ok) return;
     const target = refRes.value;
     const entry = entries.get(target);
@@ -485,7 +603,7 @@ function findWorldOffscreenTargetCameras(
       cameraEntity: row.entity,
       target,
       entry,
-      layer: Math.max(0, (cam.targetLayer ?? 0) | 0),
+      layer: Math.max(0, (read.getFieldValue(row.entity, Camera, 'targetLayer') ?? 0) | 0),
       order: cv?.order ?? 0,
       updateInterval: Math.max(1, cv?.updateInterval ?? 1),
     });
@@ -578,15 +696,25 @@ export class KernelCompatTargetRegistry {
     viewWidth: number,
     viewHeight: number,
   ): { readonly total: number; readonly culled: number } {
-    const camRes = world.get(cameraEntity, Camera);
-    if (!camRes.ok) return { total: 0, culled: 0 };
-    const cam = camRes.value;
-    const gtRes = world.get(cameraEntity, GlobalTransform);
-    const tRes = world.get(cameraEntity, Transform);
-    const camM = gtRes.ok ? gtRes.value.world : undefined;
-    const camX = camM !== undefined ? (camM[12] ?? 0) : tRes.ok ? (tRes.value.pos[0] ?? 0) : 0;
-    const camY = camM !== undefined ? (camM[13] ?? 0) : tRes.ok ? (tRes.value.pos[1] ?? 0) : 0;
-    const camZ = camM !== undefined ? (camM[14] ?? 0) : tRes.ok ? (tRes.value.pos[2] ?? 0) : 0;
+    if (!world.hasComponent(cameraEntity, Camera)) return { total: 0, culled: 0 };
+    const read = world[worldRead];
+    const hasCamGt = world.hasComponent(cameraEntity, GlobalTransform);
+    const hasCamT = !hasCamGt && world.hasComponent(cameraEntity, Transform);
+    const camX = hasCamGt
+      ? (read.getArrayElement(cameraEntity, GlobalTransform, 'world', 12) ?? 0)
+      : hasCamT
+        ? (read.getArrayElement(cameraEntity, Transform, 'pos', 0) ?? 0)
+        : 0;
+    const camY = hasCamGt
+      ? (read.getArrayElement(cameraEntity, GlobalTransform, 'world', 13) ?? 0)
+      : hasCamT
+        ? (read.getArrayElement(cameraEntity, Transform, 'pos', 1) ?? 0)
+        : 0;
+    const camZ = hasCamGt
+      ? (read.getArrayElement(cameraEntity, GlobalTransform, 'world', 14) ?? 0)
+      : hasCamT
+        ? (read.getArrayElement(cameraEntity, Transform, 'pos', 2) ?? 0)
+        : 0;
     // Camera world basis vectors (right, up, back) normalized
     let rx = 1,
       ry = 0,
@@ -597,24 +725,33 @@ export class KernelCompatTargetRegistry {
       bx = 0,
       by = 0,
       bz = 1;
-    if (camM !== undefined) {
-      const rl = Math.hypot(camM[0] ?? 1, camM[1] ?? 0, camM[2] ?? 0) || 1;
-      const ul = Math.hypot(camM[4] ?? 0, camM[5] ?? 1, camM[6] ?? 0) || 1;
-      const bl = Math.hypot(camM[8] ?? 0, camM[9] ?? 0, camM[10] ?? 1) || 1;
-      rx = (camM[0] ?? 1) / rl;
-      ry = (camM[1] ?? 0) / rl;
-      rz = (camM[2] ?? 0) / rl;
-      ux = (camM[4] ?? 0) / ul;
-      uy = (camM[5] ?? 1) / ul;
-      uz = (camM[6] ?? 0) / ul;
-      bx = (camM[8] ?? 0) / bl;
-      by = (camM[9] ?? 0) / bl;
-      bz = (camM[10] ?? 1) / bl;
-    } else if (tRes.ok) {
-      const qx = tRes.value.quat[0] ?? 0;
-      const qy = tRes.value.quat[1] ?? 0;
-      const qz = tRes.value.quat[2] ?? 0;
-      const qw = tRes.value.quat[3] ?? 1;
+    if (hasCamGt) {
+      const m0 = read.getArrayElement(cameraEntity, GlobalTransform, 'world', 0) ?? 1;
+      const m1 = read.getArrayElement(cameraEntity, GlobalTransform, 'world', 1) ?? 0;
+      const m2 = read.getArrayElement(cameraEntity, GlobalTransform, 'world', 2) ?? 0;
+      const m4 = read.getArrayElement(cameraEntity, GlobalTransform, 'world', 4) ?? 0;
+      const m5 = read.getArrayElement(cameraEntity, GlobalTransform, 'world', 5) ?? 1;
+      const m6 = read.getArrayElement(cameraEntity, GlobalTransform, 'world', 6) ?? 0;
+      const m8 = read.getArrayElement(cameraEntity, GlobalTransform, 'world', 8) ?? 0;
+      const m9 = read.getArrayElement(cameraEntity, GlobalTransform, 'world', 9) ?? 0;
+      const m10 = read.getArrayElement(cameraEntity, GlobalTransform, 'world', 10) ?? 1;
+      const rl = Math.hypot(m0, m1, m2) || 1;
+      const ul = Math.hypot(m4, m5, m6) || 1;
+      const bl = Math.hypot(m8, m9, m10) || 1;
+      rx = m0 / rl;
+      ry = m1 / rl;
+      rz = m2 / rl;
+      ux = m4 / ul;
+      uy = m5 / ul;
+      uz = m6 / ul;
+      bx = m8 / bl;
+      by = m9 / bl;
+      bz = m10 / bl;
+    } else if (hasCamT) {
+      const qx = read.getArrayElement(cameraEntity, Transform, 'quat', 0) ?? 0;
+      const qy = read.getArrayElement(cameraEntity, Transform, 'quat', 1) ?? 0;
+      const qz = read.getArrayElement(cameraEntity, Transform, 'quat', 2) ?? 0;
+      const qw = read.getArrayElement(cameraEntity, Transform, 'quat', 3) ?? 1;
       rx = 1 - 2 * (qy * qy + qz * qz);
       ry = 2 * (qx * qy + qw * qz);
       rz = 2 * (qx * qz - qw * qy);
@@ -625,55 +762,69 @@ export class KernelCompatTargetRegistry {
       by = 2 * (qy * qz - qw * qx);
       bz = 1 - 2 * (qx * qx + qy * qy);
     }
-    const isOrtho = cam.projection === 1;
+    const isOrtho = read.getFieldValue(cameraEntity, Camera, 'projection') === 1;
+    const autoAspect = read.getFieldValue(cameraEntity, Camera, 'autoAspect') !== 0;
+    const rawAspect = read.getFieldValue(cameraEntity, Camera, 'aspect') ?? 0;
     const effectiveAspect =
-      cam.autoAspect !== false && viewWidth > 0 && viewHeight > 0
+      autoAspect && viewWidth > 0 && viewHeight > 0
         ? viewWidth / viewHeight
-        : cam.aspect > 0
-          ? cam.aspect
+        : rawAspect > 0
+          ? rawAspect
           : 1;
-    const tanHalfFovY = Math.tan(
-      Math.max(0.01, Math.min(Math.PI - 0.01, cam.fov || Math.PI / 3)) * 0.5,
-    );
+    const fov = read.getFieldValue(cameraEntity, Camera, 'fov') || Math.PI / 3;
+    const tanHalfFovY = Math.tan(Math.max(0.01, Math.min(Math.PI - 0.01, fov)) * 0.5);
     const tanHalfFovX = tanHalfFovY * effectiveAspect;
-    const near = cam.near ?? 0.1;
-    const far = cam.far ?? 100;
-    const meshQ = world.query({ read: [MeshRenderer, Transform], optional: [GlobalTransform] });
+    const halfWFactor = Math.hypot(1, tanHalfFovX);
+    const halfHFactor = Math.hypot(1, tanHalfFovY);
+    const near = read.getFieldValue(cameraEntity, Camera, 'near') ?? 0.1;
+    const far = read.getFieldValue(cameraEntity, Camera, 'far') ?? 100;
+    let orthoMinX = 0,
+      orthoMaxX = 0,
+      orthoMinY = 0,
+      orthoMaxY = 0;
+    if (isOrtho) {
+      const left = read.getFieldValue(cameraEntity, Camera, 'left') ?? -1;
+      const right = read.getFieldValue(cameraEntity, Camera, 'right') ?? 1;
+      const bottom = read.getFieldValue(cameraEntity, Camera, 'bottom') ?? -1;
+      const top = read.getFieldValue(cameraEntity, Camera, 'top') ?? 1;
+      orthoMinX = Math.min(left, right);
+      orthoMaxX = Math.max(left, right);
+      orthoMinY = Math.min(bottom, top);
+      orthoMaxY = Math.max(bottom, top);
+    }
+    const meshQ = world.query({ with: [MeshRenderer, Transform] });
     if (!meshQ.ok) return { total: 0, culled: 0 };
     let total = 0;
     let culled = 0;
-    meshQ.value.forEach((row) => {
+    meshQ.value.forEach(({ entity }) => {
       total += 1;
-      const mr = row.get(MeshRenderer);
-      if (mr.frustumCulled === false) return;
-      const tr = row.get(Transform);
-      const mgt = row.get(GlobalTransform);
-      const wx = mgt !== undefined ? (mgt.world[12] ?? 0) : (tr.pos[0] ?? 0);
-      const wy = mgt !== undefined ? (mgt.world[13] ?? 0) : (tr.pos[1] ?? 0);
-      const wz = mgt !== undefined ? (mgt.world[14] ?? 0) : (tr.pos[2] ?? 0);
+      if (read.getFieldValue(entity, MeshRenderer, 'frustumCulled') === 0) return;
+      const hasGt = world.hasComponent(entity, GlobalTransform);
+      const wx = hasGt
+        ? (read.getArrayElement(entity, GlobalTransform, 'world', 12) ?? 0)
+        : (read.getArrayElement(entity, Transform, 'pos', 0) ?? 0);
+      const wy = hasGt
+        ? (read.getArrayElement(entity, GlobalTransform, 'world', 13) ?? 0)
+        : (read.getArrayElement(entity, Transform, 'pos', 1) ?? 0);
+      const wz = hasGt
+        ? (read.getArrayElement(entity, GlobalTransform, 'world', 14) ?? 0)
+        : (read.getArrayElement(entity, Transform, 'pos', 2) ?? 0);
       const dx = wx - camX;
       const dy = wy - camY;
       const dz = wz - camZ;
       const vx = dx * rx + dy * ry + dz * rz;
       const vy = dx * ux + dy * uy + dz * uz;
       const zDepth = -(dx * bx + dy * by + dz * bz);
-      const r =
-        Math.max(
-          Math.abs(tr.scale[0] ?? 1),
-          Math.abs(tr.scale[1] ?? 1),
-          Math.abs(tr.scale[2] ?? 1),
-          1,
-        ) * 1.7320508;
+      const sx = Math.abs(read.getArrayElement(entity, Transform, 'scale', 0) ?? 1);
+      const sy = Math.abs(read.getArrayElement(entity, Transform, 'scale', 1) ?? 1);
+      const sz = Math.abs(read.getArrayElement(entity, Transform, 'scale', 2) ?? 1);
+      const r = Math.max(sx, sy, sz, 1) * 1.7320508;
       if (isOrtho) {
-        const minX = Math.min(cam.left ?? -1, cam.right ?? 1) - r;
-        const maxX = Math.max(cam.left ?? -1, cam.right ?? 1) + r;
-        const minY = Math.min(cam.bottom ?? -1, cam.top ?? 1) - r;
-        const maxY = Math.max(cam.bottom ?? -1, cam.top ?? 1) + r;
         if (
-          vx < minX ||
-          vx > maxX ||
-          vy < minY ||
-          vy > maxY ||
+          vx < orthoMinX - r ||
+          vx > orthoMaxX + r ||
+          vy < orthoMinY - r ||
+          vy > orthoMaxY + r ||
           zDepth < near - r ||
           zDepth > far + r
         ) {
@@ -684,8 +835,8 @@ export class KernelCompatTargetRegistry {
           culled += 1;
           return;
         }
-        const halfW = Math.max(0, zDepth) * tanHalfFovX + r * Math.hypot(1, tanHalfFovX);
-        const halfH = Math.max(0, zDepth) * tanHalfFovY + r * Math.hypot(1, tanHalfFovY);
+        const halfW = Math.max(0, zDepth) * tanHalfFovX + r * halfWFactor;
+        const halfH = Math.max(0, zDepth) * tanHalfFovY + r * halfHFactor;
         if (Math.abs(vx) > halfW || Math.abs(vy) > halfH) {
           culled += 1;
         }
@@ -695,12 +846,17 @@ export class KernelCompatTargetRegistry {
   }
 
   private stepViewDrsScale(world: World, cameraEntity: EntityHandle, currentScale: number): number {
-    const drsRes = world.get(cameraEntity, DynamicResolution);
-    if (!drsRes.ok) return 1;
-    const drs = drsRes.value;
-    const minScale = Math.max(0.25, Math.min(1, drs.minScale ?? 0.5));
-    const maxScale = Math.max(minScale, Math.min(1, drs.maxScale ?? 1));
-    const targetMs = drs.targetGpuMs ?? 16.6;
+    if (!world.hasComponent(cameraEntity, DynamicResolution)) return 1;
+    const read = world[worldRead];
+    const minScale = Math.max(
+      0.25,
+      Math.min(1, read.getFieldValue(cameraEntity, DynamicResolution, 'minScale') ?? 0.5),
+    );
+    const maxScale = Math.max(
+      minScale,
+      Math.min(1, read.getFieldValue(cameraEntity, DynamicResolution, 'maxScale') ?? 1),
+    );
+    const targetMs = read.getFieldValue(cameraEntity, DynamicResolution, 'targetGpuMs') ?? 16.6;
     // Per-view GPU budget comparison against nominal view pass cost (~0.25ms on Dawn Metal).
     const observedViewMs = 0.25;
     let next = Math.max(minScale, Math.min(maxScale, currentScale));
@@ -721,12 +877,18 @@ export class KernelCompatTargetRegistry {
     viewPasses?: readonly string[],
   ): void {
     const entityKey = Number(cameraEntity);
-    const camRes = world.get(cameraEntity, Camera);
-    const antialias = camRes.ok
-      ? resolveCameraAntialias(camRes.value.antialias, this.host.getDefaultAntialias())
+    const hasCam = world.hasComponent(cameraEntity, Camera);
+    const read = world[worldRead];
+    const antialias = hasCam
+      ? resolveCameraAntialias(
+          read.getFieldValue(cameraEntity, Camera, 'antialias') ?? ANTIALIAS_INHERIT,
+          this.host.getDefaultAntialias(),
+        )
       : ANTIALIAS_NONE;
     const isTemporal = antialias === ANTIALIAS_TAA || antialias === ANTIALIAS_TSR;
-    const historyVersion = camRes.ok ? (camRes.value.historyVersion ?? 0) : 0;
+    const historyVersion = hasCam
+      ? (read.getFieldValue(cameraEntity, Camera, 'historyVersion') ?? 0)
+      : 0;
     const frustum = this.computeViewFrustumCounts(world, cameraEntity, width, height);
     const prev = this.viewRuntimeRecords.get(entityKey);
     if (prev === undefined) {
@@ -780,56 +942,6 @@ export class KernelCompatTargetRegistry {
     prev.lastHistoryVersion = historyVersion;
     prev.lastWidth = width;
     prev.lastHeight = height;
-  }
-
-  private resolveInspectedViewExtent(
-    world: World,
-    cam: import('@forgeax/engine-ecs').ShapeOf<
-      import('@forgeax/engine-ecs').SchemaOf<typeof Camera>
-    >,
-    cv: import('@forgeax/engine-ecs').ShapeOf<
-      import('@forgeax/engine-ecs').SchemaOf<typeof CameraView>
-    >,
-    canvasWidth: number,
-    canvasHeight: number,
-  ):
-    | {
-        readonly output: 'screen' | 'texture';
-        readonly width: number;
-        readonly height: number;
-        readonly viewport: readonly [number, number, number, number];
-      }
-    | undefined {
-    if (cam.target !== undefined && cam.target !== 0) {
-      const refRes = world.sharedRefs.resolve<'RenderTarget', RenderTarget>(cam.target as never);
-      if (!refRes.ok) return undefined;
-      const entry = this.entries.get(refRes.value);
-      if (entry === undefined) return undefined;
-      return {
-        output: 'texture',
-        width: entry.descriptor.width,
-        height: entry.descriptor.height,
-        viewport: [0, 0, 1, 1],
-      };
-    }
-    const vp = cv.viewport ?? [0, 0, 1, 1];
-    const viewport: readonly [number, number, number, number] = [
-      vp[0] ?? 0,
-      vp[1] ?? 0,
-      vp[2] ?? 1,
-      vp[3] ?? 1,
-    ];
-    try {
-      const ext = cameraViewExtent(cv, Math.max(1, canvasWidth), Math.max(1, canvasHeight));
-      return { output: 'screen', width: ext.renderWidth, height: ext.renderHeight, viewport };
-    } catch {
-      return {
-        output: 'screen',
-        width: Math.max(1, Math.round(canvasWidth * viewport[2])),
-        height: Math.max(1, Math.round(canvasHeight * viewport[3])),
-        viewport,
-      };
-    }
   }
 
   private buildViewTemporalInspection(
@@ -938,6 +1050,111 @@ export class KernelCompatTargetRegistry {
     };
   }
 
+  private resolveInspectedViewTarget(
+    world: World,
+    read: World[typeof worldRead],
+    entity: EntityHandle,
+    canvasWidth: number,
+    canvasHeight: number,
+  ):
+    | {
+        readonly output: 'screen' | 'texture';
+        readonly width: number;
+        readonly height: number;
+        readonly viewport: readonly [number, number, number, number];
+      }
+    | undefined {
+    const target = read.getFieldValue(entity, Camera, 'target') ?? 0;
+    if (target !== 0) {
+      const refRes = world.sharedRefs.resolve<'RenderTarget', RenderTarget>(target as never);
+      if (!refRes.ok) return undefined;
+      const entry = this.entries.get(refRes.value);
+      if (entry === undefined) return undefined;
+      return {
+        output: 'texture',
+        width: entry.descriptor.width,
+        height: entry.descriptor.height,
+        viewport: UNIT_VIEWPORT,
+      };
+    }
+    const vp0 = read.getArrayElement(entity, CameraView, 'viewport', 0) ?? 0;
+    const vp1 = read.getArrayElement(entity, CameraView, 'viewport', 1) ?? 0;
+    const vp2 = read.getArrayElement(entity, CameraView, 'viewport', 2) ?? 1;
+    const vp3 = read.getArrayElement(entity, CameraView, 'viewport', 3) ?? 1;
+    const ext = readCameraViewRenderExtent(
+      read,
+      entity,
+      canvasWidth,
+      canvasHeight,
+      vp0,
+      vp1,
+      vp2,
+      vp3,
+    );
+    const viewport =
+      vp0 === 0 && vp1 === 0 && vp2 === 1 && vp3 === 1
+        ? UNIT_VIEWPORT
+        : ([vp0, vp1, vp2, vp3] as const);
+    return {
+      output: 'screen',
+      width: ext.width,
+      height: ext.height,
+      viewport,
+    };
+  }
+
+  private buildInspectedDynamicResolution(
+    world: World,
+    read: World[typeof worldRead],
+    entity: EntityHandle,
+    extWidth: number,
+    extHeight: number,
+    viewDrsScale: number,
+  ): CameraViewInspection['dynamicResolution'] {
+    if (!world.hasComponent(entity, DynamicResolution)) return undefined;
+    const minScale = read.getFieldValue(entity, DynamicResolution, 'minScale') ?? 0.5;
+    const maxScale = read.getFieldValue(entity, DynamicResolution, 'maxScale') ?? 1;
+    return Object.freeze({
+      enabled: true,
+      status: Math.abs(minScale - maxScale) < 1e-6 ? ('fixed' as const) : ('adaptive' as const),
+      extent: Object.freeze({
+        scale: viewDrsScale,
+        internalWidth: Math.max(1, Math.round(extWidth * viewDrsScale)),
+        internalHeight: Math.max(1, Math.round(extHeight * viewDrsScale)),
+        outputWidth: extWidth,
+        outputHeight: extHeight,
+      }),
+    }) as unknown as CameraViewInspection['dynamicResolution'];
+  }
+
+  private pruneStaleDisplayViews(world: World, views: readonly CompatCameraViewInspection[]): void {
+    if (this.displayScratch.size === 0 && this.viewRuntimeRecords.size === 0) return;
+    const hasLive = createLiveEntityMatcher(views);
+    for (const [key, scratch] of this.displayScratch) {
+      if (hasLive(key)) continue;
+      this.host.destroyOwnedTexture(scratch.textureId);
+      this.displayScratch.delete(key);
+      this.retireViewRecord(key);
+    }
+    if (this.viewRuntimeRecords.size === 0) return;
+    const offscreen =
+      this.entries.size > 0 ? findWorldOffscreenTargetCameras(world, this.entries) : undefined;
+    const hasOffscreen = createOffscreenEntityMatcher(offscreen);
+    for (const [key] of this.viewRuntimeRecords) {
+      if (hasLive(key) || hasOffscreen(key)) continue;
+      this.retireViewRecord(key);
+    }
+  }
+
+  private retireViewRecord(key: number): void {
+    const rec = this.viewRuntimeRecords.get(key);
+    if (rec === undefined) return;
+    if (rec.temporalStatus !== 'off') {
+      this.retiringTemporalBytes += Math.max(1, rec.lastWidth) * Math.max(1, rec.lastHeight) * 8;
+    }
+    this.viewRuntimeRecords.delete(key);
+  }
+
   inspectCameraViews(
     world: World | undefined,
     canvasWidth: number,
@@ -948,87 +1165,118 @@ export class KernelCompatTargetRegistry {
     rasterTsr = false,
     resolveEntityKey?: (entity: EntityHandle) => number,
   ): readonly CameraViewInspection[] {
-    if (world === undefined) return [];
-    const q = world.query({ read: [Camera, CameraView] });
-    if (!q.ok) return [];
-    const rows: Array<{ readonly order: number; readonly view: CameraViewInspection }> = [];
-    q.value.forEach((row) => {
-      const cv = row.get(CameraView);
-      if (!cv.enabled) return;
-      const cam = row.get(Camera);
-      const ext = this.resolveInspectedViewExtent(world, cam, cv, canvasWidth, canvasHeight);
+    if (world === undefined) return EMPTY_CAMERA_VIEWS;
+    const q = world.query(CAMERA_VIEW_QUERY);
+    if (!q.ok) return EMPTY_CAMERA_VIEWS;
+    const read = world[worldRead];
+    let singleOrder = 0;
+    let singleView: CameraViewInspection | undefined;
+    let rows: Array<{ readonly order: number; readonly view: CameraViewInspection }> | undefined;
+    q.value.forEach(({ entity }) => {
+      if (!read.getFieldValue(entity, CameraView, 'enabled')) return;
+      const ext = this.resolveInspectedViewTarget(world, read, entity, canvasWidth, canvasHeight);
       if (ext === undefined) return;
-      const localKey = Number(row.entity);
-      const entityKey = resolveEntityKey?.(row.entity) ?? localKey;
+      const localKey = Number(entity);
+      const entityKey = resolveEntityKey?.(entity) ?? localKey;
       const rec = this.viewRuntimeRecords.get(localKey);
-      const renderedFrames = rec?.renderedFrames ?? 0;
-      const drsRes = world.get(row.entity, DynamicResolution);
-      const viewDrsScale = rec?.drsScale ?? 1;
-      const dynamicResolution = drsRes.ok
-        ? (Object.freeze({
-            enabled: true,
-            status:
-              Math.abs((drsRes.value.minScale ?? 0.5) - (drsRes.value.maxScale ?? 1)) < 1e-6
-                ? ('fixed' as const)
-                : ('adaptive' as const),
-            extent: Object.freeze({
-              scale: viewDrsScale,
-              internalWidth: Math.max(1, Math.round(ext.width * viewDrsScale)),
-              internalHeight: Math.max(1, Math.round(ext.height * viewDrsScale)),
-              outputWidth: ext.width,
-              outputHeight: ext.height,
-            }),
-          }) as unknown as CameraViewInspection['dynamicResolution'])
-        : undefined;
       const viewPasses = rec?.lastPasses ?? passes;
-      const ssrRes = world.get(row.entity, ScreenSpaceReflection);
-      const ssrRequested =
-        ssrRes.ok && (ssrRes.value as { readonly enabled?: boolean }).enabled !== false;
+      const ssrRequested = world.hasComponent(entity, ScreenSpaceReflection);
       const ssrActive = ssrRequested && viewPasses.includes('ssr-trace');
-      rows.push({
-        order: cv.order ?? 0,
-        view: Object.freeze({
+      const view = Object.freeze({
+        entityKey,
+        viewport: ext.viewport,
+        width: ext.width,
+        height: ext.height,
+        renderedFrames: rec?.renderedFrames ?? 0,
+        output: ext.output,
+        passes: viewPasses,
+        bloom: Object.freeze({
+          enabled: read.getFieldValue(entity, Camera, 'bloom') === 1,
+          levels: 0,
+          passes: EMPTY_PASSES,
+        }) as unknown as CameraViewInspection['bloom'],
+        ssr: Object.freeze({
+          enabled: ssrRequested,
+          active: ssrActive,
+          status: ssrActive
+            ? ('admitted' as const)
+            : ssrRequested
+              ? ('unavailable' as const)
+              : ('off' as const),
+        }) as unknown as CameraViewInspection['ssr'],
+        dynamicResolution: this.buildInspectedDynamicResolution(
+          world,
+          read,
+          entity,
+          ext.width,
+          ext.height,
+          rec?.drsScale ?? 1,
+        ),
+        temporal: this.buildViewTemporalInspection(
           entityKey,
-          viewport: ext.viewport,
-          width: ext.width,
-          height: ext.height,
-          renderedFrames,
-          output: ext.output,
-          passes: viewPasses,
-          bloom: Object.freeze({
-            enabled: cam.bloom === 1,
-            levels: 0,
-            passes: Object.freeze([]),
-          }) as unknown as CameraViewInspection['bloom'],
-          ssr: Object.freeze({
-            enabled: ssrRequested,
-            active: ssrActive,
-            status: ssrActive
-              ? ('admitted' as const)
-              : ssrRequested
-                ? ('unavailable' as const)
-                : ('off' as const),
-          }) as unknown as CameraViewInspection['ssr'],
-          dynamicResolution,
-          temporal: this.buildViewTemporalInspection(
-            entityKey,
-            resolveCameraAntialias(cam.antialias, this.host.getDefaultAntialias()),
-            ext.width,
-            ext.height,
-            deviceGeneration,
-            rec,
-            rasterTsr,
+          resolveCameraAntialias(
+            read.getFieldValue(entity, Camera, 'antialias') ?? ANTIALIAS_INHERIT,
+            this.host.getDefaultAntialias(),
           ),
-          frustum: Object.freeze({
-            total: rec?.frustumTotal ?? 0,
-            culled: rec?.frustumCulled ?? 0,
-          }),
-          visibility: Object.freeze({ explicitlyHidden }),
+          ext.width,
+          ext.height,
+          deviceGeneration,
+          rec,
+          rasterTsr,
+        ),
+        frustum: Object.freeze({
+          total: rec?.frustumTotal ?? 0,
+          culled: rec?.frustumCulled ?? 0,
         }),
+        visibility:
+          explicitlyHidden === 0 ? ZERO_VISIBILITY_FROZEN : Object.freeze({ explicitlyHidden }),
       });
+      const order = read.getFieldValue(entity, CameraView, 'order') ?? 0;
+      if (singleView === undefined) {
+        singleOrder = order;
+        singleView = view;
+      } else {
+        rows ??= [{ order: singleOrder, view: singleView }];
+        rows.push({ order, view });
+      }
     });
+    if (singleView === undefined) return EMPTY_CAMERA_VIEWS;
+    if (rows === undefined) return [singleView];
     rows.sort((a, b) => a.order - b.order || a.view.entityKey - b.view.entityKey);
     return rows.map((r) => r.view);
+  }
+
+  private findDirectFullRateDisplayCamera(world: World): EntityHandle | 'fallback' | undefined {
+    const q = world.query(CAMERA_VIEW_QUERY);
+    if (!q.ok) return undefined;
+    const read = world[worldRead];
+    let candidate: EntityHandle | undefined;
+    let multipleOrScaled = false;
+    q.value.forEach(({ entity }) => {
+      if (multipleOrScaled) return;
+      if (read.getFieldValue(entity, Camera, 'target')) return;
+      if (!read.getFieldValue(entity, CameraView, 'enabled')) return;
+      if (candidate !== undefined) {
+        multipleOrScaled = true;
+        return;
+      }
+      const vp0 = read.getArrayElement(entity, CameraView, 'viewport', 0) ?? 0;
+      const vp1 = read.getArrayElement(entity, CameraView, 'viewport', 1) ?? 0;
+      const vp2 = read.getArrayElement(entity, CameraView, 'viewport', 2) ?? 1;
+      const vp3 = read.getArrayElement(entity, CameraView, 'viewport', 3) ?? 1;
+      if (
+        vp0 !== 0 ||
+        vp1 !== 0 ||
+        vp2 !== 1 ||
+        vp3 !== 1 ||
+        !isDirectFullRateCameraView(read, entity)
+      ) {
+        multipleOrScaled = true;
+        return;
+      }
+      candidate = entity;
+    });
+    return multipleOrScaled ? 'fallback' : candidate;
   }
 
   prepareDisplayViews(
@@ -1039,49 +1287,23 @@ export class KernelCompatTargetRegistry {
     frameId: number,
   ): Result<PreparedDisplayViews, RenderError> {
     if (world !== this.displayWorld) {
-      this.releaseDisplayViews();
+      if (this.displayScratch.size > 0) this.releaseDisplayViews();
       this.viewRuntimeRecords.clear();
       this.displayWorld = world;
     }
+    const direct = this.findDirectFullRateDisplayCamera(world);
+    if (direct === undefined) {
+      if (this.displayScratch.size > 0 || this.viewRuntimeRecords.size > 0) {
+        this.pruneStaleDisplayViews(world, []);
+      }
+      return ok(EMPTY_PREPARED_NO_VIEWS);
+    }
+    if (direct !== 'fallback') {
+      if (this.displayScratch.size > 0) this.releaseDisplayViews();
+      return ok({ directCamera: direct, views: EMPTY_DISPLAY_VIEWS });
+    }
     const views = inspectWorldCameraViews(world, width, height);
-    const only = views.length === 1 ? views[0] : undefined;
-    if (only?.viewport.every((value, lane) => value === (lane < 2 ? 0 : 1))) {
-      const camera = only.entityKey as EntityHandle;
-      const layout = world.get(camera, CameraView);
-      if (
-        layout.ok &&
-        layout.value.resolutionScale === 1 &&
-        layout.value.maxRenderShortSide === 0 &&
-        layout.value.updateInterval === 1
-      ) {
-        this.releaseDisplayViews();
-        return ok({ directCamera: camera, views: [] });
-      }
-    }
-    const live = new Set(views.map((view) => view.entityKey));
-    for (const [key, scratch] of this.displayScratch) {
-      if (live.has(key)) continue;
-      this.host.destroyOwnedTexture(scratch.textureId);
-      this.displayScratch.delete(key);
-      const rec = this.viewRuntimeRecords.get(key);
-      if (rec !== undefined) {
-        if (rec.temporalStatus !== 'off') {
-          this.retiringTemporalBytes +=
-            Math.max(1, rec.lastWidth) * Math.max(1, rec.lastHeight) * 8;
-        }
-        this.viewRuntimeRecords.delete(key);
-      }
-    }
-    const activeOffscreen = new Set(
-      findWorldOffscreenTargetCameras(world, this.entries).map((c) => Number(c.cameraEntity)),
-    );
-    for (const [key, rec] of [...this.viewRuntimeRecords.entries()]) {
-      if (live.has(key) || activeOffscreen.has(key)) continue;
-      if (rec.temporalStatus !== 'off') {
-        this.retiringTemporalBytes += Math.max(1, rec.lastWidth) * Math.max(1, rec.lastHeight) * 8;
-      }
-      this.viewRuntimeRecords.delete(key);
-    }
+    this.pruneStaleDisplayViews(world, views);
     const prepared: PreparedDisplayCameraView[] = [];
     for (const view of views) {
       const entry = this.prepareDisplayView(world, view.entityKey, width, height, format, frameId);
@@ -1120,11 +1342,18 @@ export class KernelCompatTargetRegistry {
     );
     if (!target.ok) return target;
     const scratch = target.value;
-    const full = world.get(cameraEntity, GlobalTransform);
-    const local = world.get(cameraEntity, Transform);
-    const position: [number, number, number] = full.ok
+    const full = world.hasComponent(cameraEntity, GlobalTransform)
+      ? world.get(cameraEntity, GlobalTransform)
+      : undefined;
+    const local =
+      full?.ok === true
+        ? undefined
+        : world.hasComponent(cameraEntity, Transform)
+          ? world.get(cameraEntity, Transform)
+          : undefined;
+    const position: [number, number, number] = full?.ok
       ? [full.value.world[12] ?? 0, full.value.world[13] ?? 0, full.value.world[14] ?? 0]
-      : local.ok
+      : local?.ok
         ? [local.value.pos[0] ?? 0, local.value.pos[1] ?? 0, local.value.pos[2] ?? 0]
         : [0, 0, 0];
     return ok({

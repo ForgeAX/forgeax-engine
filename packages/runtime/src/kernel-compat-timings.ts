@@ -8,7 +8,7 @@ import type {
 } from '@forgeax/engine-render';
 import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
 import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
-import type { KernelRuntimeRenderer } from './createKernelRenderer';
+import { type KernelRuntimeRenderer, normalizeTimingPoolLimits } from './createKernelRenderer';
 import type { createSubmissionCompletion } from './kernel-compat-helpers';
 import {
   buildTimingObservationFromData,
@@ -16,7 +16,6 @@ import {
   makeTimingUnavailable,
   type RetainedTimingCapture,
   type RetainedTimingPart,
-  validateCompatGpuPassTimingOptions,
 } from './kernel-compat-inspection';
 
 export interface CompatTimingRetentionContext {
@@ -29,7 +28,6 @@ export interface CompatTimingRetentionContext {
 }
 
 export interface CompatTimingRetentionController {
-  readonly isActive: () => boolean;
   readonly captureDisplayViewPart: () => void;
   readonly clearPendingDisplayParts: () => void;
   readonly clearAll: () => void;
@@ -43,7 +41,7 @@ export interface CompatTimingRetentionController {
 export function createCompatTimingRetentionController(
   ctx: CompatTimingRetentionContext,
 ): CompatTimingRetentionController {
-  const timingConfig = validateCompatGpuPassTimingOptions(ctx.gpuPassTiming);
+  const timingConfig = normalizeTimingPoolLimits(ctx.gpuPassTiming);
   const retainedTimings = new Map<number, RetainedTimingCapture>();
   let latestKnownGoodTiming: GpuPassTimingRef | undefined;
   const pendingDisplayTimingParts: RetainedTimingPart[] = [];
@@ -116,11 +114,8 @@ export function createCompatTimingRetentionController(
     return pending;
   };
 
-  const isActive = (): boolean =>
-    timingConfig !== undefined && timingConfig.invalidReason === undefined;
-
   const captureDisplayViewPart = (): void => {
-    if (!isActive()) return;
+    if (!timingConfig?.ok) return;
     const viewHandle = ctx.getKernelRenderer().consumeLastFrameTimingHandle?.();
     if (viewHandle !== undefined) {
       pendingDisplayTimingParts.push({
@@ -138,7 +133,7 @@ export function createCompatTimingRetentionController(
     submittedFrameId: number,
     completed: ReturnType<typeof createSubmissionCompletion>,
   ): void => {
-    if (timingConfig === undefined || timingConfig.invalidReason !== undefined) {
+    if (!timingConfig?.ok) {
       clearPendingDisplayParts();
       return;
     }
@@ -182,31 +177,16 @@ export function createCompatTimingRetentionController(
         }
       });
     }
-    while (retainedTimings.size > timingConfig.retentionFrames) {
+    // The kernel bounds live tickets. Only expire receipts outside the requested history.
+    while (retainedTimings.size > timingConfig.value.retentionFrames) {
       const oldestKey = retainedTimings.keys().next().value;
       if (oldestKey === undefined) break;
       const evicted = retainedTimings.get(oldestKey);
-      evicted?.handle?.release();
-      retainedTimings.delete(oldestKey);
-    }
-    const maxActiveHandles = Math.max(1, timingConfig.maxFramesInFlight - 1);
-    let activeHandles = 0;
-    for (const candidate of retainedTimings.values()) {
-      if (candidate.handle !== undefined && candidate.resolved === undefined) activeHandles += 1;
-    }
-    if (activeHandles > maxActiveHandles) {
-      for (const candidate of retainedTimings.values()) {
-        if (activeHandles <= maxActiveHandles) break;
-        if (
-          candidate.handle !== undefined &&
-          candidate.resolved === undefined &&
-          candidate.resolving === undefined
-        ) {
-          candidate.handle.release();
-          candidate.handle = undefined;
-          activeHandles -= 1;
-        }
+      if (evicted?.handle !== undefined) {
+        evicted.handle.release();
+        evicted.handle = undefined;
       }
+      retainedTimings.delete(oldestKey);
     }
   };
 
@@ -220,10 +200,10 @@ export function createCompatTimingRetentionController(
         caps,
       );
     }
-    if (timingConfig.invalidReason !== undefined) {
+    if (!timingConfig.ok) {
       return {
         status: 'unavailable',
-        reason: timingConfig.invalidReason,
+        reason: timingConfig.error,
         capability: {
           timestampQuery: caps?.timestampQuery === true,
           timestampPeriodNanoseconds: caps?.timestampPeriodNanoseconds ?? null,
@@ -274,7 +254,6 @@ export function createCompatTimingRetentionController(
   };
 
   return {
-    isActive,
     captureDisplayViewPart,
     clearPendingDisplayParts,
     clearAll,

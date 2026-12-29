@@ -25,6 +25,7 @@ export {
   hasNativeBasisTranscoder,
   initBasisTranscoder,
   inspectBasisSource,
+  ktx2BasisDecoderPlugin,
   packTranscodedTexture,
   registerNativeBasisTranscoder,
   textureTranscodeTask,
@@ -47,6 +48,7 @@ export {
   ktx2Bc5SourceMismatch,
   ktx2ChannelLanes,
   ktx2ColorSpace,
+  ktx2ContainerPlugin,
   ktx2IsNative,
   ktx2LevelsToRGBA,
   ktx2NativeFormat,
@@ -87,4 +89,5 @@ export {
   decompressZstd,
   prepareRetainedZstdDecoder,
   retainedZstdBytes,
+  zstdDecoderPlugin,
 } from './zstd.js';

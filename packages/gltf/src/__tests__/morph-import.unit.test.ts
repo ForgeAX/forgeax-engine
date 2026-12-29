@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
-import { parseGltf } from '../parse-gltf.js';
+import { parseGltf, toAssetPack } from '../parse-gltf.js';
 import { unwrapMeshAsset as meshIrToMeshAsset } from './bridge-test-helpers.js';
 
 function documentWithMorph(targetAccessor: number | object = 1) {
@@ -48,6 +48,25 @@ describe('glTF morph target import', () => {
     };
     expect(morphMesh.morphTargets?.[0]?.position?.[3]).toBeCloseTo(1.25);
     expect(Array.from(morphMesh.morphWeights ?? [])).toEqual([0.25]);
+  });
+
+  it('publishes morph demand in metadata and clears it after a static reimport', async () => {
+    const parsed = await parseGltf(documentWithMorph(), async () => new ArrayBuffer(0), 'a.gltf');
+    if (!parsed.ok) throw parsed.error;
+    const first = toAssetPack(parsed.value, undefined, 'a.gltf');
+    if (!first.ok) throw first.error;
+    expect(first.value.meta.importSettings.diagnostics).toHaveProperty('hasMorphTargets', true);
+
+    const doc = documentWithMorph();
+    doc.meshes = doc.meshes.map(({ primitives }) => ({
+      weights: [],
+      primitives: primitives.map(({ attributes }) => ({ attributes, targets: [] })),
+    }));
+    const updated = await parseGltf(doc, async () => new ArrayBuffer(0), 'a.gltf');
+    if (!updated.ok) throw updated.error;
+    const second = toAssetPack(updated.value, first.value.meta, 'a.gltf');
+    if (!second.ok) throw second.error;
+    expect(second.value.meta.importSettings.diagnostics).not.toHaveProperty('hasMorphTargets');
   });
 
   it('returns a structured morph error for a missing target accessor', async () => {

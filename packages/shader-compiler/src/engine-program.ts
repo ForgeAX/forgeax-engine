@@ -119,6 +119,7 @@ export function engineMaterialParamSchema(identifier: string): readonly ParamSch
 function engineSurfaceImportIds(file: EngineShaderSource): readonly string[] {
   return [
     'forgeax_material::surface_v1',
+    'forgeax_material::procedural_v1',
     'forgeax_material::surface_sampling',
     'forgeax_material::texture_coordinates',
     'forgeax_material::default_standard_surface',

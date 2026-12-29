@@ -10,13 +10,18 @@ ForgeAX Layer 1 unified Rust native aggregation runtime (`packages/native-runtim
 
 ## Android V8 scheduling
 
-The display-priority game thread initializes V8 once. On Android, a temporary
-normal-priority thread constructs the default V8 platform so that background
-compilation does not inherit display priority. It joins before V8 initialization.
-The game and render threads keep their scheduling policy. Hosts already at
-normal or lower priority use the direct path, as do hosts that cannot create
-or reprioritize the temporary thread. The V8 pool size and JavaScript Worker
-limit are unchanged.
+When an Android game thread with elevated priority initializes V8, a
+short-lived thread creates the default platform at background priority
+(nice +10). Its worker pool inherits that priority. If that request fails,
+the creator tries normal priority (nice 0). It joins before V8 initialization.
+Hosts already at normal or lower priority and hosts unable to create or
+reprioritize the creator use the direct path. Game and render thread policy,
+CPU affinity, V8 pool size and JavaScript Worker limits stay unchanged.
+
+Animation callbacks use the same deadline to dispatch a frame and to wait for
+one. Before the first OS signal, the host supplies a 60 Hz fallback. After the
+first signal, a pending animation waits for the OS, including while the surface
+is paused. Timers and posted tasks still wake the event loop independently.
 
 ## Display frame receipts
 

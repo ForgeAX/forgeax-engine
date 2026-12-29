@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import { useImportedAssetSource } from '../../../shared/scripts/source-publication.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 // hello-fbx-skin dawn smoke (M4 / T18): structural gate + multi-frame skin
 // animation proof (the FBX skinning chain animates, not a frozen T-pose).
 //
@@ -275,7 +278,7 @@ try {
 
 let assets;
 try {
-  const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: MANIFEST_URL ? { shaderManifestUrl: MANIFEST_URL } : {} });
+  const constructed = await createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()], bundler: MANIFEST_URL ? { shaderManifestUrl: MANIFEST_URL } : {} });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

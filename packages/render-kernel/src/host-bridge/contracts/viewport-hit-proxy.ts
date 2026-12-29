@@ -42,7 +42,7 @@ export const createRenderUiCompositor = (
     createContractError: (d: string) => new RendererContractFailureError('draw', `UI raster: ${d}`),
   });
 const RENDER_PROFILE_KEYS = new Set(
-  'quality,configurationRevision,atmosphereLutModel,cloudMode0Model,realtimeSkyCapture,outputContract,forwardPrepass,directOutput,featureReadOnlyDepthBatching,roughRefraction,featureReadOnlyDepthBatchDiagnostic,pipelineId,lightCount,renderPath,gbufferFormat,atmosphere,deferredDirectionalShadowReceiver,forwardDirectionalShadowReceiver,forwardShadowViewFade,forwardShadowSpotFilter,subsurfaceQuality,defaultAntialias,visibleSurface,visibilityBuffer,clusterLod,virtualShadowMap,gi,pbr,contactShadows,ibl,ambientOcclusion,volumetricFog,lightShafts,gpuOcclusion,gbufferBatchOrderDiagnostic,postStages'.split(
+  'quality,configurationRevision,atmosphereLutModel,outputContract,forwardPrepass,directOutput,featureReadOnlyDepthBatching,roughRefraction,featureReadOnlyDepthBatchDiagnostic,pipelineId,lightCount,renderPath,gbufferFormat,atmosphere,deferredDirectionalShadowReceiver,forwardDirectionalShadowReceiver,forwardShadowViewFade,forwardShadowSpotFilter,subsurfaceQuality,defaultAntialias,visibleSurface,visibilityBuffer,clusterLod,virtualShadowMap,gi,pbr,contactShadows,ibl,ambientOcclusion,volumetricFog,lightShafts,gpuOcclusion,gbufferBatchOrderDiagnostic,postStages'.split(
     ',',
   ),
 );
@@ -80,7 +80,7 @@ export function validateRenderProfile(profile: RenderProfile): string | undefine
     return validateRenderProfile({ ...profile, renderPath: 'deferred' });
   const validators: readonly (() => string | undefined)[] = [
     () => validateProfileFields(profile),
-    () => validateCloudProfile(profile),
+    () => validateAtmosphereLutModel(profile),
     () => validateConfigurationProfile(profile),
     () => validateStandardPipelineSelection(profile),
     () => validateAtmosphereProfile(profile.atmosphere),
@@ -109,17 +109,13 @@ export function validateRenderProfile(profile: RenderProfile): string | undefine
   }
   return undefined;
 }
-function validateCloudProfile(profile: RenderProfile): string | undefined {
-  return profile.cloudMode0Model !== undefined && profile.cloudMode0Model !== 'ue5-desktop'
-    ? 'RenderProfile.cloudMode0Model requires ue5-desktop'
-    : profile.atmosphereLutModel !== undefined && profile.atmosphereLutModel !== 'ue5-desktop'
-      ? 'RenderProfile.atmosphereLutModel requires ue5-desktop'
-      : profile.atmosphereLutModel === 'ue5-desktop' && profile.renderPath !== 'forward'
-        ? 'The UE5 atmosphere profile requires Standard Forward'
-        : profile.realtimeSkyCapture !== undefined &&
-            typeof profile.realtimeSkyCapture !== 'boolean'
-          ? 'RenderProfile.realtimeSkyCapture must be boolean'
-          : undefined;
+function validateAtmosphereLutModel(profile: RenderProfile): string | undefined {
+  if (profile.atmosphereLutModel === undefined) return;
+  if (profile.atmosphereLutModel !== 'ue5-desktop')
+    return 'RenderProfile.atmosphereLutModel requires ue5-desktop';
+  return profile.renderPath !== 'forward'
+    ? 'The UE5 atmosphere profile requires Standard Forward'
+    : undefined;
 }
 function validatePostStageOrder(profile: RenderProfile): string | undefined {
   const stages = STANDARD_POST_STAGE_NAMES;
@@ -364,7 +360,7 @@ function validateGbufferBatchOrderDiagnostic(
       : undefined;
 }
 const LUMEN_GI_KEYS = new Set(
-  'mode,gather,lightingMode,surfaceCacheAtlasSize,surfaceCacheMaxCapturesPerFrame,surfaceCacheMaxLightsPerTile,radiosityEnabled,radiosityUpdateFactor,rcTraceBudget,reflectionsEnabled,secondaryReflectionsAllowed,reflectionsDownsampleFactor,spDownsampleFactor,spTracingOctahedronResolution,spNumAdaptiveProbes,rcProbeResolution,cardTexelDensityScale,cardMinResolution,cardMaxResolution,cardClipSphereRadius,directLightingUpdateFactor,radiosityProbeSpacing,radiosityHemisphereProbeResolution,shortRangeAoDownsampleFactor,shortRangeAoSliceCount,shortRangeAoBentNormal,tvGridPixelSize,tvSpatialFilter,reflMaxRoughnessForFoliage,reflFrontLayerEnable,tlasBuildMode,skeletalMeshCards,rtSkinningEnabled,maxDynamicBlasUpdatesPerFrame,giIntensity,reflectionsIntensity,raysPerProbe,maxDistance,maxReflectionRoughness,maxReflectionBounces,temporalAlpha,bounceFill,aoRadius,aoIntensity,skyColor,skyIntensity,farFieldEnabled,farFieldOcclusionOnly,farFieldMaxTraceDistance,farFieldBias,farFieldDitherScale,nearFieldSceneRadius'.split(
+  'mode,gather,lightingMode,surfaceCacheAtlasSize,surfaceCacheMaxCapturesPerFrame,surfaceCacheMaxLightsPerTile,radiosityEnabled,radiosityUpdateFactor,rcTraceBudget,reflectionsEnabled,secondaryReflectionsAllowed,reflectionsDownsampleFactor,spDownsampleFactor,spTracingOctahedronResolution,spNumAdaptiveProbes,rcProbeResolution,cardTexelDensityScale,cardMinResolution,cardMaxResolution,cardClipSphereRadius,directLightingUpdateFactor,radiosityProbeSpacing,radiosityHemisphereProbeResolution,shortRangeAoDownsampleFactor,shortRangeAoSliceCount,shortRangeAoBentNormal,shortRangeAoHardwareRayTracing,tvGridPixelSize,tvSpatialFilter,tvTraceFromVolume,tvRcGridRes,tvRcProbeResolution,tvRcTraceBudget,tvTracingOctRes,reflMaxRoughnessForFoliage,reflFrontLayerEnable,tlasBuildMode,skeletalMeshCards,rtSkinningEnabled,maxDynamicBlasUpdatesPerFrame,giIntensity,reflectionsIntensity,raysPerProbe,maxDistance,maxReflectionRoughness,maxReflectionBounces,cachedLightingPreExposureEv,temporalAlpha,bounceFill,aoRadius,aoIntensity,skyColor,skyIntensity,farFieldEnabled,farFieldOcclusionOnly,farFieldMaxTraceDistance,farFieldBias,farFieldDitherScale,nearFieldSceneRadius'.split(
     ',',
   ),
 );
@@ -390,7 +386,9 @@ function validLumenGiScalarRange(key: string, value: unknown): boolean | undefin
                   ? isFiniteInRange(value, 0, 1_000)
                   : key === 'nearFieldSceneRadius'
                     ? isFiniteInRange(value, 1, 100_000)
-                    : undefined;
+                    : key === 'cachedLightingPreExposureEv'
+                      ? isFiniteInRange(value, -16, 16)
+                      : undefined;
 }
 function isValidSurfaceCacheAtlasSize(value: unknown): boolean {
   return (
@@ -445,7 +443,23 @@ function validLumenSurfaceScalabilityOption(key: string, value: unknown): boolea
     case 'radiosityHemisphereProbeResolution':
       return value === 3 || value === 4;
     case 'tvGridPixelSize':
-      return value === 32 || value === 64;
+      return value === 32 || value === 64 || value === 128;
+    default:
+      return undefined;
+  }
+}
+function validLumenTranslucencyScalabilityOption(key: string, value: unknown): boolean | undefined {
+  switch (key) {
+    case 'tvTraceFromVolume':
+      return typeof value === 'boolean';
+    case 'tvRcGridRes':
+      return value === 12 || value === 24;
+    case 'tvRcProbeResolution':
+      return value === 8 || value === 16;
+    case 'tvRcTraceBudget':
+      return typeof value === 'number' && Number.isInteger(value) && value >= 8 && value <= 1024;
+    case 'tvTracingOctRes':
+      return value === 3 || value === 4;
     default:
       return undefined;
   }
@@ -467,6 +481,7 @@ function validLumenReflAndRtScalabilityOption(key: string, value: unknown): bool
     case 'secondaryReflectionsAllowed':
     case 'rtSkinningEnabled':
     case 'shortRangeAoBentNormal':
+    case 'shortRangeAoHardwareRayTracing':
     case 'tvSpatialFilter':
     case 'reflFrontLayerEnable':
     case 'skeletalMeshCards':
@@ -479,6 +494,7 @@ function validLumenScalabilityOption(key: string, value: unknown): boolean | und
   return (
     validLumenGatherScalabilityOption(key, value) ??
     validLumenSurfaceScalabilityOption(key, value) ??
+    validLumenTranslucencyScalabilityOption(key, value) ??
     validLumenReflAndRtScalabilityOption(key, value)
   );
 }
@@ -504,29 +520,30 @@ function validLumenSurfaceCacheOption(key: string, value: unknown): boolean | un
       return undefined;
   }
 }
+function isValidMaxReflectionBounces(value: unknown): boolean {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 64;
+}
 function validLumenGiOption(key: string, value: unknown): boolean {
   if (value === undefined) return true;
   const scalarOk = validLumenGiScalarRange(key, value);
   if (scalarOk !== undefined) return scalarOk;
   const scOk = validLumenSurfaceCacheOption(key, value) ?? validLumenScalabilityOption(key, value);
   if (scOk !== undefined) return scOk;
-  return scalarOk !== undefined
-    ? scalarOk
-    : key === 'mode'
-      ? value === 'lumen-hwrt'
-      : key === 'gather'
-        ? value === 'screen-probe' || value === 'irradiance-field'
-        : key === 'reflectionsEnabled'
-          ? typeof value === 'boolean'
-          : key === 'raysPerProbe'
-            ? value === 1 || value === 2 || value === 3 || value === 4
-            : key === 'maxReflectionBounces'
-              ? value === 1 || value === 2
-              : key === 'skyColor'
-                ? Array.isArray(value) &&
-                  value.length === 3 &&
-                  value.every((c) => isFiniteInRange(c, 0, 1000))
-                : false;
+  return key === 'mode'
+    ? value === 'lumen-hwrt'
+    : key === 'gather'
+      ? value === 'screen-probe' || value === 'irradiance-field'
+      : key === 'reflectionsEnabled'
+        ? typeof value === 'boolean'
+        : key === 'raysPerProbe'
+          ? value === 1 || value === 2 || value === 3 || value === 4
+          : key === 'maxReflectionBounces'
+            ? isValidMaxReflectionBounces(value)
+            : key === 'skyColor'
+              ? Array.isArray(value) &&
+                value.length === 3 &&
+                value.every((c) => isFiniteInRange(c, 0, 1000))
+              : false;
 }
 function validateGiProfile(gi: RenderProfile['gi']): string | undefined {
   if (gi === undefined) return undefined;

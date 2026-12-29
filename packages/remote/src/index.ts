@@ -16,3 +16,4 @@
 // command channel.
 
 export { RemoteError, type RemoteErrorCode } from './errors';
+export { remoteExecutePlugin, remoteServerPlugin } from './plugin.js';

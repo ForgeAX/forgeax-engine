@@ -307,6 +307,9 @@ const adapterFacts = {
 const { World } = await import('@forgeax/engine-ecs');
 await import('@forgeax/engine-runtime');
 const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 const assets = await import('@forgeax/engine-assets-runtime');
 const render = await import('@forgeax/engine-render');
 const scene = await import('@forgeax/engine-scene');
@@ -704,6 +707,7 @@ async function runDawnFeatureWorkload(kind) {
   const originalFetch = installFixtureFetch();
 
   const hostResult = await createKernelCompatRenderer(shim.mockCanvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     ...(timingCaptureEnabled
       ? { gpuPassTiming: { maxPassesPerFrame: 64, maxFramesInFlight: 8, retentionFrames: 8 } }
       : {}),
@@ -854,7 +858,7 @@ if (workloadKind !== 'none') {
 }
 
 const { renderer, assets: sceneAssets, errors } = await bootRenderer({
-  createRenderer: (canvas, opts, bundler) => createKernelCompatRenderer(canvas, { ...opts, bundler }),
+  createRenderer: (canvas, opts, bundler) => createKernelCompatRenderer(canvas, { ...opts, bundler, renderPlugins: [standard3dBrowserPlugin()] }),
   mockCanvas: shim.mockCanvas,
   shaderManifestUrl,
 });

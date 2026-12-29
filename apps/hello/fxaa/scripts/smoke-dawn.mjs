@@ -43,6 +43,9 @@ import { createDarkGradientTexture, darkGradientQuad } from './dark-gradient-sce
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { readShaderManifestText } from '../../../../scripts/lib/shader-manifest.mjs';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 const BUILTIN_QUAD = createPrimitiveMesh('quad').unwrap();
 
 
@@ -173,7 +176,7 @@ process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 let renderer;
 let assets;
 try {
-  const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: { shaderManifestUrl: MANIFEST_URL } });
+  const constructed = await createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()], bundler: { shaderManifestUrl: MANIFEST_URL } });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { generateMeshLods } from '@forgeax/engine-import/mesh-lod-generator';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { lodTopologyReport } from '@forgeax/engine-modeling/recipes';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 

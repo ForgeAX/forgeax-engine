@@ -165,6 +165,20 @@ export class EcsChunkedFloat32Slab {
     return chunk.subarray(off, off + this.strideFloats);
   }
 
+  copyInto(slot: number, out: Float32Array, dstOffset = 0): boolean {
+    if (!this.isAlive(slot)) return false;
+    const stride = this.strideFloats;
+    if (dstOffset < 0 || dstOffset + stride > out.length) return false;
+    const ci = Math.floor(slot / this.slotsPerChunk);
+    const chunk = this.chunks[ci];
+    if (chunk === undefined) return false;
+    const off = (slot - ci * this.slotsPerChunk) * stride;
+    for (let i = 0; i < stride; i += 1) {
+      out[dstOffset + i] = chunk[off + i] as number;
+    }
+    return true;
+  }
+
   drainDirty(fn: (slot: number, chunk: Float32Array, floatOffset: number) => void): number {
     let drained = 0;
     const spc = this.slotsPerChunk;

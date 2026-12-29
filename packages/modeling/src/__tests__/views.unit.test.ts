@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { model } from '../edit/index';
 import { cross } from '../geom';
-import { model } from '../index';
 import {
   type CurveSpec,
   captureModels,

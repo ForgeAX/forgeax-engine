@@ -133,11 +133,24 @@ export function kernelErrorToModelingError(error: KernelError): ModelingError {
     'kernel-op-no-effect': 'model-op-no-effect',
   };
   const code = codeMap[error.code] ?? 'model-internal';
-  return modelingError(code, error.reason, {
-    field: error.field,
-    kernelCode: error.code,
-    ...error.detail,
-  });
+  const hint =
+    code === 'model-capability-unavailable' && error.field === 'wasm'
+      ? 'call await loadModelingKernel() (full modeling ops including bevel, shell, loft, UV unwrap/auto, bake) or await loadModelingKernelPoly() (lightweight polyhedral/boolean ops) before running modeling operations in browser or Worker code'
+      : code === 'model-capability-unavailable' &&
+          error.field === 'method' &&
+          error.reason.includes('loadModelingKernel()')
+        ? 'switch initialization from loadModelingKernelPoly() to await loadModelingKernel() before starting modeling sessions that use bevel, shell, loft, NURBS, UV unwrap/auto, or bake'
+        : undefined;
+  return modelingError(
+    code,
+    error.reason,
+    {
+      field: error.field,
+      kernelCode: error.code,
+      ...error.detail,
+    },
+    hint,
+  );
 }
 
 /**

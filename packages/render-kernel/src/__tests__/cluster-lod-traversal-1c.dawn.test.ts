@@ -18,7 +18,10 @@ import {
 } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
-import { createSceneVelocityKernelFeature, KernelStandardSceneRenderer } from '../index.js';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
+import { KernelStandardSceneRenderer } from '../index.js';
+import { createSceneVelocityKernelFeature } from '../pipeline/features/scene-velocity-feature.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const U = {
@@ -293,6 +296,7 @@ describe('Stage 1C GPU traversal (T04), two-pass Reverse-Z HZB (T05), and direct
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const activePq = buildAdversarialPqAsset(false);
       const disabledPq = buildAdversarialPqAsset(true);
@@ -1263,6 +1267,7 @@ async function verifySubmittedDepth(deferredPath: boolean) {
     headless: true,
     outputFormat: 'rgba8unorm',
   }).unwrap();
+  mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
   if (!kernel.assets) throw new Error('Missing native asset API');
   const velocity = createSceneVelocityKernelFeature(kernel.assets).unwrap();
   const errors: string[] = [];
@@ -1303,6 +1308,45 @@ async function verifySubmittedDepth(deferredPath: boolean) {
     let historyVersion = 0;
     let outputCapacityOverride: number | undefined;
     type Mode = 'lookUp' | 'reactive' | 'animated' | 'invalid' | 'moving';
+    const assertSlotPasses = (
+      passes: readonly string[],
+      slots: ReadonlyArray<{
+        readonly selectedIndexCount: number;
+        readonly selectedInstanceCount: number;
+        readonly fallbackTriangles: number;
+        readonly fallbackIndexCount: number;
+        readonly mainDraw?: {
+          readonly selectedPasses: readonly string[];
+          readonly fallbackPasses: readonly string[];
+          readonly outputCapacity: number;
+          readonly fallbackRangeIndexCount: number;
+        };
+      }>,
+      enabled: boolean,
+      move: boolean,
+      mode: Mode | undefined,
+    ) => {
+      const expectsDepthOrVelocity =
+        !deferredPath || enabled || move || (mode !== undefined && mode !== 'lookUp');
+      if (!expectsDepthOrVelocity) expect(passes).not.toContain('standard-depth-prepass');
+      for (const slot of slots) {
+        const route = slot.mainDraw;
+        if (!route) throw new Error('Missing cluster draw attribution');
+        for (const encoded of [route.selectedPasses, route.fallbackPasses]) {
+          if (deferredPath) expect(encoded).not.toContain('forward');
+          else expect(encoded).toContain('forward');
+          expect(encoded).toContain('gbuffer');
+          expect(encoded.some((p) => p === 'depth' || p === 'velocity')).toBe(
+            expectsDepthOrVelocity,
+          );
+        }
+        expect(slot.selectedIndexCount * slot.selectedInstanceCount).toBeLessThanOrEqual(
+          route.outputCapacity,
+        );
+        if (slot.fallbackTriangles > 0)
+          expect(slot.fallbackIndexCount).toBe(route.fallbackRangeIndexCount);
+      }
+    };
     const sample = async (
       wall: boolean,
       key = 'a',
@@ -1409,21 +1453,7 @@ async function verifySubmittedDepth(deferredPath: boolean) {
       expectPooledRanges(main.batches);
       expect(passes).toContain('standard-gbuffer');
       if (deferredPath) expect(passes).toContain('standard-deferred-lighting');
-      for (const slot of slots) {
-        const route = slot.mainDraw;
-        if (!route) throw new Error('Missing cluster draw attribution');
-        for (const encoded of [route.selectedPasses, route.fallbackPasses]) {
-          if (deferredPath) expect(encoded).not.toContain('forward');
-          else expect(encoded).toContain('forward');
-          expect(encoded).toContain('gbuffer');
-          expect(encoded.some((p) => p === 'depth' || p === 'velocity')).toBe(true);
-        }
-        expect(slot.selectedIndexCount * slot.selectedInstanceCount).toBeLessThanOrEqual(
-          route.outputCapacity,
-        );
-        if (slot.fallbackTriangles > 0)
-          expect(slot.fallbackIndexCount).toBe(route.fallbackRangeIndexCount);
-      }
+      assertSlotPasses(passes, slots, enabled, move, mode);
       expect(errors).toEqual([]);
       return {
         pooled: slots.some((s) => s.mainDraw?.pooledIndexCapacity !== undefined),

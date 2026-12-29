@@ -33,6 +33,7 @@ export {
 export { shaderCheckCommand } from './shader-check.js';
 export { skillInstallCommand, skillVerifyCommand } from './skill-install.js';
 
+import type { AnalyzeProjectOptions, ModularityMriReport } from './analyze/types.js';
 import type {
   BuildOptions,
   CommandResult,
@@ -47,6 +48,13 @@ export async function buildCommand(
   initialSources?: PluginSourceInventory,
 ): Promise<CommandResult<unknown>> {
   return buildProject(options, initialSources);
+}
+
+export async function analyzeCommand(
+  options: AnalyzeProjectOptions = {},
+): Promise<CommandResult<ModularityMriReport>> {
+  const { analyzeProject } = await import('./analyze/index.js');
+  return analyzeProject(options);
 }
 
 function releaseSlug(name: string): string {

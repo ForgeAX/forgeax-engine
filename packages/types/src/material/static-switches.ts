@@ -50,10 +50,18 @@ export const MATERIAL_STATIC_SWITCH_NAMES = [
 const STANDARD_MATERIAL_STATIC_SWITCH_SET: ReadonlySet<string> = new Set(
   STANDARD_MATERIAL_STATIC_SWITCH_NAMES,
 );
+const WATER_MATERIAL_STATIC_SWITCH_SET: ReadonlySet<string> = new Set(
+  WATER_MATERIAL_STATIC_SWITCH_NAMES,
+);
 
 /** Whether a static switch belongs to the built-in Standard surface contract. */
 export function isStandardStaticSwitchName(name: string): boolean {
   return STANDARD_MATERIAL_STATIC_SWITCH_SET.has(name);
+}
+
+/** Whether a static switch belongs to the built-in Single-Layer Water surface contract. */
+export function isWaterStaticSwitchName(name: string): boolean {
+  return WATER_MATERIAL_STATIC_SWITCH_SET.has(name);
 }
 
 export type MaterialStaticSwitchName = (typeof MATERIAL_STATIC_SWITCH_NAMES)[number];
@@ -93,7 +101,7 @@ const BUILTIN_STANDARD_SURFACE_MODULES: ReadonlySet<string> = new Set([
 
 export type BuiltinStandardSurfaceCandidate = {
   readonly domain?: string;
-  readonly surface?: { readonly module?: string };
+  readonly surface?: { readonly model?: string; readonly module?: string };
   readonly passes?: readonly {
     readonly program: {
       readonly module: string;
@@ -146,6 +154,26 @@ export function isBuiltinStandardRuntimeSurface(
   return asset.passes.some((pass) => isStandardRootModule(pass.program.module));
 }
 
+/**
+ * Whether an authored material targets the built-in Single-Layer Water surface
+ * (`forgeax::single-layer-water` + `forgeax_material::water_surface`), whose
+ * runtime surface-model provider compiles its static-switch variants on demand.
+ */
+export function isBuiltinWaterRuntimeSurface(
+  asset: BuiltinStandardSurfaceCandidate | undefined,
+): boolean {
+  if (asset?.domain !== 'surface' || !Array.isArray(asset.passes) || asset.passes.length === 0) {
+    return false;
+  }
+  if (
+    asset.surface?.model !== 'single-layer-water' ||
+    asset.surface?.module !== 'forgeax_material::water_surface'
+  ) {
+    return false;
+  }
+  return asset.passes.some((pass) => pass.program.module === 'forgeax::single-layer-water');
+}
+
 /** Resolve choices after inheritance; runtime weights never select a layer. */
 export function standardMaterialStaticSwitches(
   authored?: MaterialStaticSwitches,
@@ -171,6 +199,7 @@ const DISABLE_BY_NAMES: readonly (readonly [MaterialStaticSwitchName, readonly s
       'transmissionTexture',
       'thickness',
       'thicknessTexture',
+      'dispersion',
       'attenuationColor',
       'attenuationDistance',
     ],

@@ -15,19 +15,21 @@ export class KeyLatch {
   }
 
   clearFrame(): void {
-    this.pressed.clear();
-    this.released.clear();
+    if (this.pressed.size > 0) this.pressed.clear();
+    if (this.released.size > 0) this.released.clear();
   }
 
   clear(): void {
     this.clearFrame();
-    this.held.clear();
+    if (this.held.size > 0) this.held.clear();
   }
 
   releaseAll(): void {
     this.clearFrame();
-    for (const key of this.held) this.released.add(key);
-    this.held.clear();
+    if (this.held.size > 0) {
+      for (const key of this.held) this.released.add(key);
+      this.held.clear();
+    }
   }
 }
 

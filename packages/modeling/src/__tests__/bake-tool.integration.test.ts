@@ -13,7 +13,7 @@ let source = '';
 // Session 0: the low sphere with uv0; session 1: the dense sphere; session 2: a plane
 // with a hard edge across a continuous uv0 (a V1 finding).
 const PACK = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000b20b'),

@@ -16,9 +16,20 @@ const generatedSource = 'forgeax-generated://canonical-kit/sky.hdr';
 const digest = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 const stableJson = (value) => `${JSON.stringify(value, null, 2)}\n`;
 
+function encodeConstantChannelRuns(width, value) {
+  const bytes = [];
+  let remaining = width;
+  while (remaining > 0) {
+    const run = Math.min(127, remaining);
+    bytes.push(128 + run, value);
+    remaining -= run;
+  }
+  return bytes;
+}
+
 function generatedHdr() {
-  const width = 64;
-  const height = 32;
+  const width = 512;
+  const height = 256;
   const header = Buffer.from(
     `#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${height} +X ${width}\n`,
     'ascii',
@@ -28,16 +39,27 @@ function generatedHdr() {
   const zenith = [0.35, 0.45, 0.65];
   const ground = [0.12, 0.1, 0.08];
   for (let y = 0; y < height; y++) {
-    const elevation = Math.cos(Math.PI * (y + 0.5) / height);
+    const elevation = Math.cos((Math.PI * (y + 0.5)) / height);
     const weight = Math.abs(elevation) ** 0.6;
     const pole = elevation >= 0 ? zenith : ground;
     const rgb = horizon.map((value, channel) => value + (pole[channel] - value) * weight);
     const exponent = Math.floor(Math.log2(Math.max(...rgb))) + 1;
     const scale = 256 / 2 ** exponent;
-    const rgbe = [...rgb.map((value) => Math.floor(value * scale)), exponent + 128];
+    const rgbe = [
+      ...rgb.map((value) => Math.max(0, Math.min(255, Math.floor(value * scale)))),
+      exponent + 128,
+    ];
     // Each latitude is constant around the horizon. Radiance new-RLE stores
-    // one width-pixel run for each channel without a bitmap dependency.
-    scanlines.push(Buffer.from([2, 2, 0, width, ...rgbe.flatMap((value) => [128 + width, value])]));
+    // chunked <=127-pixel runs for each channel without a bitmap dependency.
+    scanlines.push(
+      Buffer.from([
+        2,
+        2,
+        (width >> 8) & 0xff,
+        width & 0xff,
+        ...rgbe.flatMap((value) => encodeConstantChannelRuns(width, value)),
+      ]),
+    );
   }
   return Buffer.concat([header, ...scanlines]);
 }

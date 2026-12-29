@@ -36,6 +36,7 @@ import {
   evaluateClusterLodCutCpu,
   projectLodSphere,
 } from '../../../pack/src/cluster-lod-contract.js';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   type KernelStandardFrameInput,
   KernelStandardSceneRenderer,
@@ -43,6 +44,7 @@ import {
   kernelMat4Multiply,
   kernelMat4Perspective,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 
 const SKIP_DAWN = process.env.FORGEAX_SKIP_DAWN === '1';
 
@@ -1941,6 +1943,7 @@ describe.skipIf(SKIP_DAWN)(
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
       try {
         expect(liveDevice).toBeDefined();
@@ -2636,6 +2639,7 @@ async function verifyIntegratedRendererClusterLodIfWired(
 
   try {
     const recorder = attached?.unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     if (recorder === undefined || kernelDevice === undefined) return;
 
     const fullHierarchyVertices = new Float32Array(
@@ -2778,6 +2782,7 @@ async function verifyTenSpanFleetRhiDispatchReduction(
     headless: true,
     outputFormat: 'rgba8unorm',
   }).unwrap();
+  mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
   try {
     const recorder = attached?.unwrap();

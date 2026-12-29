@@ -210,10 +210,10 @@ export function bloomSettingsFromCamera(camera: Record<string, unknown>): BloomS
     return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
   };
   return {
-    enabled: number('bloom', 0) !== 0,
+    enabled: number('bloom', 0) === 1,
     threshold: number('bloomThreshold', -1),
     smoothWidth: number('bloomSmoothWidth', 0.01),
-    intensity: number('bloomIntensity', 0.5),
+    intensity: number('bloomIntensity', 0.09),
   };
 }
 

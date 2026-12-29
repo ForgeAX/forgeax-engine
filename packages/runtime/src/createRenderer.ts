@@ -108,9 +108,12 @@ function positiveCanvasDimension(value: number | undefined): number | undefined 
   return typeof value === 'number' && value > 0 ? value : undefined;
 }
 
+type CreateRendererOptions = RendererOptions &
+  Pick<CreateKernelCompatRendererOptions, 'renderPlugins' | 'targetCapabilities'>;
+
 export function buildKernelCompatOptions(
   canvas: RhiCanvasTarget,
-  options: RendererOptions | undefined,
+  options: CreateRendererOptions | undefined,
   bundler: BundlerOptions | undefined,
 ): CreateKernelCompatRendererOptions {
   const sized = canvas as { readonly width?: number; readonly height?: number } | null | undefined;
@@ -145,6 +148,10 @@ export function buildKernelCompatOptions(
     ...(options?.surfaceAlphaMode === undefined
       ? {}
       : { surfaceAlphaMode: options.surfaceAlphaMode }),
+    ...(options?.renderPlugins === undefined ? {} : { renderPlugins: options.renderPlugins }),
+    ...(options?.targetCapabilities === undefined
+      ? {}
+      : { targetCapabilities: options.targetCapabilities }),
     ...buildDiagnosticCompatOptions(options),
     ...(width === undefined ? {} : { width }),
     ...(height === undefined ? {} : { height }),
@@ -154,7 +161,7 @@ export function buildKernelCompatOptions(
 
 async function createKernelDefaultRenderer(
   canvas: RhiCanvasTarget,
-  options: RendererOptions | undefined,
+  options: CreateRendererOptions | undefined,
   bundler: BundlerOptions | undefined,
 ): Promise<Result<Renderer, EngineEnvironmentError | RenderError>> {
   const compat = await createKernelCompatRenderer(
@@ -189,7 +196,7 @@ async function createKernelDefaultRenderer(
  */
 export async function createRenderer(
   canvas: RhiCanvasTarget,
-  options?: RendererOptions,
+  options?: CreateRendererOptions,
   bundler?: BundlerOptions,
 ): Promise<Result<Renderer, EngineEnvironmentError | RenderError>> {
   try {

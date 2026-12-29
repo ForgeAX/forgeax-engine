@@ -1,3 +1,4 @@
+import type { Plugin, TargetCapability } from '@forgeax/engine-plugin/core';
 import type {
   AndroidBackendPolicy,
   FrameReceipt,
@@ -68,6 +69,11 @@ export interface WebGPURendererParameters extends Omit<UpstreamParameters, 'canv
         readonly createCanvasTarget: (() => DirectCanvasTarget) | undefined;
         readonly kernel: RK.RenderKernelExecutionTarget | undefined;
         readonly kernelFeatures: readonly KFeat[] | undefined;
+        readonly renderPlugins: readonly Plugin[] | undefined;
+        readonly targetCapabilities:
+          | ReadonlySet<TargetCapability>
+          | readonly TargetCapability[]
+          | undefined;
         readonly prepareDisplayFrame: (() => void) | undefined;
         readonly headless: boolean | undefined;
         readonly outputFormat: GPUTextureFormat | undefined;

@@ -960,7 +960,7 @@ export function ContentBrowserPanel({
 
   return (
     <div className="cb-root" data-testid="panel-content-browser">
-      {client && project && runtimeOpen ? <RuntimePacksPanel client={client} /> : null}
+      {client && project && runtimeOpen ? <RuntimePacksPanel client={client} onClose={() => setRuntimeOpen(false)} /> : null}
       <div
         className="cb-split"
         ref={splitRef}
@@ -1008,7 +1008,21 @@ export function ContentBrowserPanel({
                   <div className="cb-source-group-body">
                     {libraryFolders.length
                       ? visibleCatalogFolders(libraryFolders, collapsed).map((entry) => renderTreeRow(entry.path, entry.name, folderDepthOf(entry)))
-                      : <div className="cb-source-empty">{t('contentBrowser.noVisibleLibraries')}</div>}
+                      : !showEngineContent ? (
+                        <div className="cb-source-empty cb-source-empty--hidden-engine">
+                          <span>{t('contentBrowser.engineContentHidden')}</span>
+                          <Button
+                            size="compact"
+                            variant="quiet"
+                            className="cb-source-empty__action"
+                            data-testid="cb-show-engine-content"
+                            data-action={CONTENT_BROWSER_ACTIONS.toggleEngineContent}
+                            onClick={() => toggleShowEngineContent(true)}
+                          >
+                            {t('contentBrowser.actions.showEngineContent')}
+                          </Button>
+                        </div>
+                      ) : <div className="cb-source-empty">{t('contentBrowser.noVisibleLibraries')}</div>}
                   </div>
                 ) : null}
               </section>
@@ -1093,7 +1107,26 @@ export function ContentBrowserPanel({
               ) : !project ? (
                 <EmptyState className="cb-empty" title={t('contentBrowser.noProject')} description={t('contentBrowser.openProjectHint')} icon={<FolderOpen size={28} />} />
               ) : viewItems.length === 0 ? (
-                <EmptyState className="cb-empty" title={t('contentBrowser.emptyTitle')} description={t('contentBrowser.emptyDescription')} icon={<FolderOpen size={28} />} />
+                folder === LIBRARIES_ROOT_PATH && hasMountedLibraries && !showEngineContent ? (
+                  <EmptyState
+                    className="cb-empty"
+                    title={t('contentBrowser.engineContentHidden')}
+                    description={t('contentBrowser.engineContentHiddenDescription')}
+                    icon={<Package size={28} />}
+                    action={(
+                      <Button
+                        size="compact"
+                        variant="secondary"
+                        data-action={CONTENT_BROWSER_ACTIONS.toggleEngineContent}
+                        onClick={() => toggleShowEngineContent(true)}
+                      >
+                        {t('contentBrowser.actions.showEngineContent')}
+                      </Button>
+                    )}
+                  />
+                ) : (
+                  <EmptyState className="cb-empty" title={t('contentBrowser.emptyTitle')} description={t('contentBrowser.emptyDescription')} icon={<FolderOpen size={28} />} />
+                )
               ) : layout === 'column' ? (
                 <CBDetailsList
                   items={viewItems}
@@ -1300,11 +1333,15 @@ export function ContentBrowserPanel({
             layout="row"
             className="cb-settings-switch-row"
             label={t('contentBrowser.actions.detailPanel')}
-            checked={detailPanelOpen}
+            checked={detailPanelOpen && detailPanelExpanded}
             data-action={CONTENT_BROWSER_ACTIONS.toggleDetailPanel}
             onCheckedChange={(checked) => {
-              setDetailPanelOpen(checked);
-              setDetailPanelExpanded(false);
+              if (checked) {
+                setDetailPanelOpen(true);
+                setDetailPanelExpanded(true);
+              } else {
+                setDetailPanelExpanded(false);
+              }
             }}
           />
           <Switch
@@ -1315,11 +1352,19 @@ export function ContentBrowserPanel({
             data-action={CONTENT_BROWSER_ACTIONS.toggleEngineContent}
             onCheckedChange={toggleShowEngineContent}
           />
-          {client && project ? <Button variant="quiet" size="compact" aria-expanded={runtimeOpen} onClick={() => {
-            setRuntimeOpen(!runtimeOpen);
-            setMenu(null);
-            if (!runtimeOpen) void revealPanel?.().catch((error: unknown) => setActionError(error instanceof Error ? error.message : String(error)));
-          }}>{t('contentBrowser.runtimeTools')}</Button> : null}
+          {client && project ? (
+            <Switch
+              layout="row"
+              className="cb-settings-switch-row"
+              label={t('contentBrowser.runtimeTools')}
+              checked={runtimeOpen}
+              onCheckedChange={(checked) => {
+                setRuntimeOpen(checked);
+                setMenu(null);
+                if (checked) void revealPanel?.().catch((error: unknown) => setActionError(error instanceof Error ? error.message : String(error)));
+              }}
+            />
+          ) : null}
         </div>
       </FloatingMenu>
 

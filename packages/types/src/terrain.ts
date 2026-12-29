@@ -10,6 +10,24 @@ interface TerrainLayerSurface {
    * per subsection. Layers of an ID-encoded Terrain share one period.
    */
   readonly period?: number;
+  /**
+   * Texture projection mode for this layer (GPU terrain path on WebGPU and WebGL2, with
+   * slope-aware axis fallback on ultra-low-end CPU portable fallback). Default `'planar'`
+   * (top-down XZ metres). `'triplanar'` blends X/Y/Z projections by geometric normal sharpness
+   * to prevent texture stretching on steep cliffs. ID-encoded Terrains support per-layer
+   * triplanar opt-in with one shared `triplanarSharpness`.
+   */
+  readonly projection?: 'planar' | 'triplanar';
+  /** Triplanar axis blend sharpness exponent in `[1, 16]` when `projection === 'triplanar'`. Default `4`. */
+  readonly triplanarSharpness?: number;
+  /**
+   * Optional coarser macro detail repeat period in metres. Samples the baked color/normal
+   * layer arrays at low frequency to break up mid/far tiling with zero extra bindings.
+   * ID-encoded Terrains support per-layer macro opt-in with one shared `(macroPeriod, macroVariation)`.
+   */
+  readonly macroPeriod?: number;
+  /** Blend weight in `[0, 1]` for macro detail variation; requires `macroPeriod` when `> 0`. Default `0`. */
+  readonly macroVariation?: number;
 }
 
 /** Ordered Landscape layer semantics; alpha layers composite after the weight group. */
@@ -31,7 +49,7 @@ export interface TerrainSource {
   /** Sample-major, one linear weight per ordered layer. */
   readonly weights: Float32Array;
   readonly layers: readonly TerrainLayer[];
-  /** Linear RGBA bias, indexed by author layer, for up to four weight-blended layers. */
+  /** Linear RGBA bias, indexed by author layer, for up to four weight- or height-blended layers. */
   readonly weightDetail?: {
     readonly texture: TerrainReference<'texture' | 'gpu-texture'>;
     /** Texture repeat period in Terrain-local metres. */
@@ -39,6 +57,19 @@ export interface TerrainSource {
     /** Maximum absolute bias in log2 weight units, from zero to four. */
     readonly strength: number;
   };
+  /**
+   * Optional terrain-level WGSL surface modifier evaluated after layer blending and before
+   * Standard PBR lighting on the GPU terrain path (both WebGPU and WebGL2).
+   * Must declare `fn evaluate_terrain_surface(in: TerrainSurfaceInput, base: TerrainSurface) -> TerrainSurface`.
+   * Omitted terrains pay zero custom shader compilation or per-fragment overhead.
+   */
+  readonly surfaceWgsl?: string;
+  /**
+   * Optional 4-float user parameters exposed as `in.params: vec4<f32>` to `surfaceWgsl`
+   * (defaults to `[0, 0, 0, 0]`). Updating only `surfaceParams` updates uniforms without
+   * rebuilding meshes, rebaking layer arrays, or recompiling shaders.
+   */
+  readonly surfaceParams?: readonly [number, number, number, number];
 }
 
 /** Cooked subsection. Edge values are derived from the same source coordinates. */

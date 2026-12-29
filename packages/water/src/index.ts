@@ -1,9 +1,4 @@
-import { waterAssetDecoderContributions as rawWaterAssetDecoderContributions } from './asset-decoder.js';
-import { withWaterAssetExtensions } from './asset-registration.js';
-
-export const waterAssetDecoderContributions = withWaterAssetExtensions(
-  rawWaterAssetDecoderContributions,
-);
+export { waterAssetDecoderContributions } from './asset-decoder.js';
 export {
   buildWaterBodyGeometry,
   type GeneralPolygon2D,

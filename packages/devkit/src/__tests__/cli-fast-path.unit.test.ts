@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { collectFacades, loadOrBuildApiIndex } from '../api-inspect/index-cache.js';
 import { apiInspectCommand, formatApiInspectOutput } from '../api-inspect.js';
 import {
+  coerceSchemaArgs,
   detectFastPathCommand,
   detectFastPathHelp,
   parseFastPathArgs,
@@ -284,5 +285,46 @@ describe('api-inspect content-keyed shared cache & warm query speed', () => {
       if (prevCacheDir === undefined) delete process.env.FORGEAX_API_CACHE_DIR;
       else process.env.FORGEAX_API_CACHE_DIR = prevCacheDir;
     }
+  });
+
+  it('routes rhi capture, profile capture, and backend help leaves through static fast-path', async () => {
+    expect(detectFastPathHelp(['help', 'rhi', 'capture'])).toBe('rhi capture');
+    expect(detectFastPathHelp(['help', 'profile', 'capture'])).toBe('profile capture');
+    expect(detectFastPathHelp(['help', 'backend', 'status'])).toBe('backend status');
+    expect(detectFastPathHelp(['help', 'project', 'view'])).toBe('project view');
+
+    const rhiHelp = await runFastPathCli(['help', 'rhi', 'capture', '--json']);
+    expect(rhiHelp).toMatchObject({
+      ok: true,
+      command: 'rhi capture',
+      value: { path: 'rhi capture' },
+    });
+    const profileHelp = await runFastPathCli(['help', 'profile', 'capture', '--json']);
+    expect(profileHelp).toMatchObject({
+      ok: true,
+      command: 'profile capture',
+      value: { path: 'profile capture' },
+    });
+  });
+
+  it('passes named flags through open object schemas without properties (e.g. live backend view.start --project) while rejecting unknown flags on closed schemas', () => {
+    expect(coerceSchemaArgs({ project: '/tmp/game' }, { type: 'object' })).toEqual({
+      project: '/tmp/game',
+    });
+    expect(
+      coerceSchemaArgs(
+        { project: '/tmp/game', headless: 'true' },
+        {
+          type: 'object',
+          properties: { project: { type: 'string' }, headless: { type: 'boolean' } },
+        },
+      ),
+    ).toEqual({ project: '/tmp/game', headless: true });
+    expect(() =>
+      coerceSchemaArgs(
+        { bogusFlag: '1' },
+        { type: 'object', properties: { project: { type: 'string' } } },
+      ),
+    ).toThrow(/unknown command flag --bogus-flag/);
   });
 });

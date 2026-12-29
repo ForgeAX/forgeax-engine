@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 //  Grid2D_OceanPatch spectral ocean field on a real Dawn GPU device:
 // verifies forward-difference Y-up normals against its spatial height field, periodic tiling,
 // wind-direction anisotropy, deterministic time evolution, pause/external-noise reseed, and cleanup.
@@ -55,6 +56,7 @@ async function createScene() {
   const fft = createdFft.unwrap();
   let setEnabled: (enabled: boolean) => void = () => {};
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba8unorm',
     water: (subHost) => {

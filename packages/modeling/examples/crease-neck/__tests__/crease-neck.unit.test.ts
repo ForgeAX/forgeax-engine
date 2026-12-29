@@ -1,4 +1,4 @@
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { scaleMatrix } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { recordingSessions } from '../../case/record';
@@ -14,7 +14,13 @@ describe('C-126 crease neck', () => {
     const m = buildCreaseNeck(CREASE_NECK, recording.session);
     expect(recording.steps.length).toBeGreaterThanOrEqual(3);
     expect(m.validate({ minThickness: 0.002 }).pass).toBe(true);
-    expect(recording.steps.map((s) => s.entry.op)).toContain('markCrease');
+    expect(
+      recording.steps.some((s) => {
+        if (s.entry.op !== 'attributes') return false;
+        const changes = (s.entry.args as { readonly changes?: Record<string, unknown> }).changes;
+        return changes !== undefined && 'crease' in changes;
+      }),
+    ).toBe(true);
     expect(recording.steps.map((s) => s.entry.op)).toContain('snapToLimit');
   });
 

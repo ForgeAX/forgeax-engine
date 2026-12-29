@@ -9,6 +9,7 @@ import {
   isShaderReflection,
   type MaterialProgramAbi,
   type MaterialRasterSourceRecipe,
+  type ShaderCompilerProfile,
   type ShaderEntryPointReads,
   ShaderSource,
 } from '@forgeax/engine-types';
@@ -415,6 +416,12 @@ export interface ShaderRegistryOptions {
   /** The host initializes the portable compiler only for a template publication. */
   readonly prepareProgramCompiler?: () => Promise<ShaderResult<ShaderProgramCompiler, ShaderError>>;
   /**
+   * Optional pure-JS compiler profile probe allowing `loadManifest()` to validate
+   * `compilerProfile` eagerly while deferring `prepareProgramCompiler()` (e.g. composer WASM)
+   * until an unprepared template actually needs runtime compilation.
+   */
+  readonly readCompilerProfile?: () => Promise<ShaderResult<ShaderCompilerProfile, ShaderError>>;
+  /**
    * URL the registry fetches `manifest.json` from. `undefined` puts the
    * registry into the **zero-entry** mode: `loadManifest()` resolves
    * `Result.ok(undefined)` without issuing a fetch and `entries()` returns
@@ -508,12 +515,15 @@ interface MaterialAddressCompilation {
 export class ShaderRegistry {
   readonly #device: ShaderRegistryDevice | undefined;
   #programCompiler: ShaderProgramCompiler | undefined;
+  #admittedCompilerProfile: ShaderCompilerProfile | undefined;
   #initializingProgramCompiler:
     | Promise<ShaderResult<ShaderProgramCompiler, ShaderError>>
     | undefined;
   readonly #prepareProgramCompiler: ShaderRegistryOptions['prepareProgramCompiler'];
+  readonly #readCompilerProfile: ShaderRegistryOptions['readCompilerProfile'];
   readonly #templates = new Map<string, AdmittedShaderProgramTemplate>();
   readonly #admittedMaterialSources = new Map<string, string>();
+  #libraryEngineModules: Map<string, string> | undefined;
   #templatePrograms = new Map<string, ResolvedShaderTemplateProgram>();
   #templatePreparations = new Map<string, TemplatePreparation>();
   readonly #pendingMaterialSources = new Set<Promise<ShaderResult<void, ShaderError>>>();
@@ -543,6 +553,7 @@ export class ShaderRegistry {
     this.#device = opts.device;
     this.#programCompiler = opts.programCompiler;
     this.#prepareProgramCompiler = opts.prepareProgramCompiler;
+    this.#readCompilerProfile = opts.readCompilerProfile;
     this.#manifestUrl = opts.manifestUrl;
     this.#readText = opts.readText;
     if (opts.variantCache === false || opts.programCompiler?.sourceOnly === true) {
@@ -577,10 +588,14 @@ export class ShaderRegistry {
       ...(this.#prepareProgramCompiler === undefined
         ? {}
         : { prepareProgramCompiler: this.#prepareProgramCompiler }),
+      ...(this.#readCompilerProfile === undefined
+        ? {}
+        : { readCompilerProfile: this.#readCompilerProfile }),
       manifestUrl: this.#manifestUrl,
       ...(this.#readText === undefined ? {} : { readText: this.#readText }),
       variantCache: this.#variantCache ?? false,
     });
+    candidate.#admittedCompilerProfile = this.#admittedCompilerProfile;
     candidate.#templatePrograms = this.#templatePrograms;
     candidate.#templatePreparations = this.#templatePreparations;
     for (const [id, template] of this.#templates) candidate.#templates.set(id, template);
@@ -603,6 +618,58 @@ export class ShaderRegistry {
   /** Paired immutable Engine source modules shared with the Material Pack. */
   shaderTemplateSources(): Readonly<Record<string, string>> | undefined {
     return this.#admitted?.template?.wire.library.sources;
+  }
+
+  /** Lazily index engine WGSL modules by `#define_import_path` and template import keys. */
+  #collectLibraryEngineModules(): ReadonlyMap<string, string> {
+    if (this.#libraryEngineModules !== undefined) return this.#libraryEngineModules;
+    const modules = new Map<string, string>();
+    const templateManifest = this.#admitted?.template;
+    if (templateManifest !== undefined) {
+      for (const admittedProgram of templateManifest.programs.values()) {
+        for (const [moduleId, source] of Object.entries(admittedProgram.template.imports)) {
+          if (typeof source === 'string' && source.length > 0 && !modules.has(moduleId)) {
+            modules.set(moduleId, source);
+          }
+        }
+      }
+      for (const source of Object.values(templateManifest.wire.library.sources)) {
+        if (typeof source !== 'string' || source.length === 0) continue;
+        const match = /^\s*#define_import_path\s+([^\s;]+)/m.exec(source);
+        const moduleId = match?.[1];
+        if (moduleId !== undefined && !modules.has(moduleId)) {
+          modules.set(moduleId, source);
+        }
+      }
+    }
+    this.#libraryEngineModules = modules;
+    return modules;
+  }
+
+  #augmentMaterialTemplateEngineSources(template: MaterialShaderTemplate): MaterialShaderTemplate {
+    const libraryModules = this.#collectLibraryEngineModules();
+    if (libraryModules.size === 0) return template;
+    const existingEngine = template.sources?.engine;
+    const existingProject = template.sources?.project;
+    let mergedEngine: Record<string, string> | undefined;
+    for (const [moduleId, source] of libraryModules) {
+      if (
+        (existingEngine !== undefined && Object.hasOwn(existingEngine, moduleId)) ||
+        (existingProject !== undefined && Object.hasOwn(existingProject, moduleId))
+      ) {
+        continue;
+      }
+      mergedEngine ??= { ...(existingEngine ?? {}) };
+      mergedEngine[moduleId] = source;
+    }
+    if (mergedEngine === undefined) return template;
+    return {
+      ...template,
+      sources: {
+        ...template.sources,
+        engine: mergedEngine,
+      },
+    };
   }
 
   /** Looks up an authored material source module admitted via `prepareMaterialTemplate`. */
@@ -735,7 +802,8 @@ export class ShaderRegistry {
           hint: 'use the material compiler supplied by the current runtime host',
         }),
       );
-    const prepared = this.#programCompiler.prepareMaterial(template);
+    const effectiveTemplate = this.#augmentMaterialTemplateEngineSources(template);
+    const prepared = this.#programCompiler.prepareMaterial(effectiveTemplate);
     if (prepared.ok) {
       if (template.sources?.project !== undefined) {
         for (const [mod, src] of Object.entries(template.sources.project)) {
@@ -764,7 +832,7 @@ export class ShaderRegistry {
         ? undefined
         : {
             engineShaderCacheVersion: cache.cacheVersionFor(this.#programCompiler.profile),
-            templateContentHash: computeMaterialTemplateContentHash(template),
+            templateContentHash: computeMaterialTemplateContentHash(effectiveTemplate),
           };
     return ok({
       select: prepared.value.select.bind(prepared.value),
@@ -828,18 +896,30 @@ export class ShaderRegistry {
     });
   }
 
+  async #resolveManifestCompilerProfile(
+    allowDeferredCompiler: boolean,
+  ): Promise<ShaderResult<ShaderCompilerProfile, ShaderError>> {
+    if (this.#programCompiler !== undefined) return ok(this.#programCompiler.profile);
+    if (allowDeferredCompiler && this.#readCompilerProfile !== undefined) {
+      const profile = await this.#readCompilerProfile();
+      if (profile.ok) this.#admittedCompilerProfile = profile.value;
+      return profile;
+    }
+    const compiler = await this.#initializeProgramCompiler();
+    return compiler.ok ? ok(compiler.value.profile) : compiler;
+  }
+
   async #admitTemplateManifest(
     parsed: unknown,
   ): Promise<ShaderResult<AdmittedShaderTemplateManifest, ShaderError>> {
     const declaration = await admitOwnedShaderTemplateManifest(parsed);
     if (!declaration.ok) return declaration;
-    const compiler = await this.#initializeProgramCompiler();
-    if (!compiler.ok) return compiler;
+    const profile = await this.#resolveManifestCompilerProfile(
+      declaration.value.preparedPrograms.size > 0,
+    );
+    if (!profile.ok) return profile;
     if (
-      !shaderCompilerProfilesEqual(
-        compiler.value.profile,
-        declaration.value.wire.library.compilerProfile,
-      )
+      !shaderCompilerProfilesEqual(profile.value, declaration.value.wire.library.compilerProfile)
     ) {
       return err(
         manifestMalformed({
@@ -946,6 +1026,7 @@ export class ShaderRegistry {
 
   #publishManifest(url: string, manifest: RegistryManifest): ShaderResult<void, ShaderError> {
     this.#admitted = manifest;
+    this.#libraryEngineModules = undefined;
     this.#materialVariantFamilies.clear();
     this.#manifestLoaded = true;
     markShaderManifestStage('shader-manifest-validated', {
@@ -1231,9 +1312,10 @@ export class ShaderRegistry {
     const selected = selectShaderProgramDefines(admitted, selection);
     if (!selected.ok) return selected;
     const compiler = this.#programCompiler;
+    const profile = compiler?.profile ?? this.#admittedCompilerProfile;
     if (
-      compiler === undefined ||
-      !shaderCompilerProfilesEqual(compiler.profile, admitted.template.compilerProfile)
+      profile === undefined ||
+      !shaderCompilerProfilesEqual(profile, admitted.template.compilerProfile)
     ) {
       return err(
         manifestMalformed({
@@ -1282,7 +1364,6 @@ export class ShaderRegistry {
     );
     if (!request.ok) return request;
     const { admitted, compiler, selected, key } = request.value;
-    const compile = compiler.compileAsync;
     if (
       this.#templatePrograms.has(key) ||
       this.#admitted?.template?.preparedPrograms.has(key) === true
@@ -1299,16 +1380,28 @@ export class ShaderRegistry {
       this.#storeTemplateProgram(key, persisted.programCompilation);
       return ok(true);
     }
-    if (compile === undefined) return ok(true);
+    const compile = compiler?.compileAsync;
+    if (compiler !== undefined && compile === undefined) return ok(true);
+    if (compiler === undefined && this.#prepareProgramCompiler === undefined) return ok(true);
     const existing = this.#templatePreparations.get(key);
     if (existing !== undefined) {
       if (existing.error !== undefined) return err(existing.error);
       onPending?.(existing.completion);
       return ok(false);
     }
-    // Start the worker request now so it can overlap the rest of this frame's
-    // preparation. Normalizing through an async function also catches a host throw.
-    const submit = async () => compile.call(compiler, admitted.template, selected.defines);
+    // Start compilation (and lazy composer WASM init if deferred) now so it can
+    // overlap the rest of this frame's preparation.
+    const submit = async () => {
+      if (compiler !== undefined && compile !== undefined) {
+        return compile.call(compiler, admitted.template, selected.defines);
+      }
+      const initialized = await this.#initializeProgramCompiler();
+      if (!initialized.ok) return initialized;
+      const ready = initialized.value;
+      return ready.compileAsync === undefined
+        ? ready.compile(admitted.template, selected.defines)
+        : ready.compileAsync.call(ready, admitted.template, selected.defines);
+    };
     const preparation: TemplatePreparation = {
       completion: submit()
         .then((result): ShaderResult<void, ShaderError> => {
@@ -1400,6 +1493,14 @@ export class ShaderRegistry {
       this.#templateCacheHits++;
       return ok(this.#storeTemplateProgram(key, persisted.programCompilation));
     }
+    if (compiler === undefined) {
+      return err(
+        manifestMalformed({
+          message: `Shader template compiler is unavailable or mismatched: ${identifier}`,
+          hint: 'initialize the matching portable program compiler in the runtime host before source selection',
+        }),
+      );
+    }
     const started = nowMs();
     const compiled = compiler.compile(admitted.template, selected.defines);
     this.#templateCompileMs += nowMs() - started;
@@ -1415,10 +1516,11 @@ export class ShaderRegistry {
 
   #programTemplateVariantCacheKey(
     admitted: AdmittedShaderProgramTemplate,
-    compiler: ShaderProgramCompiler,
+    compiler: ShaderProgramCompiler | undefined,
     defines: Readonly<Record<string, boolean>>,
     key: string,
   ): ComposedVariantCacheKey | undefined {
+    if (compiler === undefined) return undefined;
     const cache = compiler.sourceOnly === true ? undefined : this.#variantCache;
     if (cache === undefined) return undefined;
     return {

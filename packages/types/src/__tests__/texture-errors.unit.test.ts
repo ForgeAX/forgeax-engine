@@ -106,4 +106,62 @@ describe('texture rejection matrix', () => {
         });
     }
   });
+
+  it('validates alphaCoverageThreshold bounds, formats, and view dimensions on generate mips', () => {
+    const shape2d = { viewDimension: '2d', extent: { width: 64, height: 64 } } as const;
+    const shapeArray = {
+      viewDimension: '2d-array',
+      extent: { width: 64, height: 64, layers: 2 },
+    } as const;
+    const shapeCube = {
+      viewDimension: 'cube',
+      extent: { width: 64, height: 64, layers: 6 },
+    } as const;
+
+    for (const fmt of [
+      'rgba8unorm',
+      'rgba8unorm-srgb',
+      'bgra8unorm',
+      'bgra8unorm-srgb',
+      'rgba16float',
+    ] as const) {
+      const mips = { kind: 'generate', alphaCoverageThreshold: 0.42 } as const;
+      expect(validateTextureShape(shape2d, mips, fmt).ok).toBe(true);
+      expect(validateTextureLayout({ shape: shape2d, mips, format: fmt }).ok).toBe(true);
+    }
+    expect(
+      validateTextureShape(
+        shapeArray,
+        { kind: 'generate', alphaCoverageThreshold: 0.5 },
+        'rgba8unorm',
+      ).ok,
+    ).toBe(true);
+
+    for (const bad of [0, 1, -0.1, 1.2, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        validateTextureShape(
+          shape2d,
+          { kind: 'generate', alphaCoverageThreshold: bad },
+          'rgba8unorm-srgb',
+        ),
+      ).toMatchObject({ ok: false, error: { code: 'texture-mip-policy-invalid' } });
+    }
+    expect(
+      validateTextureShape(
+        shapeCube,
+        { kind: 'generate', alphaCoverageThreshold: 0.42 },
+        'rgba8unorm-srgb',
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'texture-mip-policy-invalid' } });
+    expect(
+      validateTextureShape(shape2d, { kind: 'generate', alphaCoverageThreshold: 0.42 }, 'r8unorm'),
+    ).toMatchObject({ ok: false, error: { code: 'texture-mip-policy-invalid' } });
+    expect(
+      validateTextureShape(
+        shape2d,
+        { kind: 'generate', alphaCoverageThreshold: 0.42 },
+        'bc1-rgba-unorm',
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'texture-mip-policy-invalid' } });
+  });
 });

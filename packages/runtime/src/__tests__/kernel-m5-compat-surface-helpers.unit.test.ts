@@ -1,8 +1,13 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import { DEFAULT_STANDARD_PROFILE, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { Transform } from '@forgeax/engine-scene';
+import {
+  DEFAULT_STANDARD_PROFILE,
+  Instances,
+  MeshFilter,
+  MeshRenderer,
+} from '@forgeax/engine-render';
+import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it, vi } from 'vitest';
 import {
   applyStandardCompatOutputPolicy,
@@ -17,6 +22,7 @@ import {
 } from '../kernel-compat-helpers';
 import { buildTimingObservationFromData } from '../kernel-compat-inspection';
 import {
+  computeEntityWorldBounds,
   createKernelDynamicGeometryController,
   freezeDisplayCamera,
   inspectCanvasExtentForDraw,
@@ -416,5 +422,99 @@ describe('kernel compat surface helpers', () => {
     // Resetting to DEFAULT_STANDARD_PROFILE.ambientOcclusion or enabled: false clears it.
     updateExplicitProfileAoState(gtaoState, DEFAULT_STANDARD_PROFILE.ambientOcclusion, currentAo);
     expect(gtaoState.explicitProfileAo).toBe(false);
+  });
+
+  it('computes entity world bounds from mesh.aabb, bounded vertex count, and Instances transforms', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    // 1) Explicit mesh.aabb Float32Array[6] with elevated Y + world GlobalTransform (no CPU vertices required)
+    const elevated = createPrimitiveMesh('cube').unwrap();
+    const handleAabb = assets.create(elevated).unwrap();
+    const explicitRegistry = {
+      read: () => ({
+        ok: true as const,
+        value: {
+          kind: 'mesh' as const,
+          aabb: new Float32Array([10, 20, 30, 12, 24, 32]),
+        },
+      }),
+    } as unknown as AssetRegistry;
+    const entityAabb = world
+      .spawn(
+        { component: Transform, data: { pos: [5, 0, -5] } },
+        {
+          component: GlobalTransform,
+          data: {
+            world: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, -5, 1]),
+          },
+        },
+        { component: MeshFilter, data: { assetHandle: handleAabb } },
+      )
+      .unwrap();
+    const worldWithoutAssets = {
+      get: world.get.bind(world),
+      assets: undefined,
+    } as unknown as World;
+    const boundsAabb = computeEntityWorldBounds(worldWithoutAssets, entityAabb, explicitRegistry);
+    expect(boundsAabb).toBeDefined();
+    expect(boundsAabb?.min[0]).toBeCloseTo(15);
+    expect(boundsAabb?.min[1]).toBeCloseTo(20);
+    expect(boundsAabb?.min[2]).toBeCloseTo(25);
+    expect(boundsAabb?.max[0]).toBeCloseTo(17);
+    expect(boundsAabb?.max[1]).toBeCloseTo(24);
+    expect(boundsAabb?.max[2]).toBeCloseTo(27);
+
+    // 2) Static-streams mesh: normals/UVs follow positions in shared vertices buffer;
+    //    computeMeshLocalBounds must bound by win.count so normals never drag AABB to (0,-1,0)
+    const staticStreamsVertices = new Float32Array([
+      10, 10, 10, 12, 12, 12, 14, 14, 14, 0, -1, 0, 0, -1, 0, 0, -1, 0,
+    ]);
+    const paddedRegistry = {
+      read: () => ({
+        ok: true as const,
+        value: {
+          kind: 'mesh' as const,
+          attributeStorage: 'static-streams' as const,
+          vertices: staticStreamsVertices,
+          attributes: {
+            position: 'float32x3' as const,
+            normal: 'float32x3' as const,
+          },
+          indices: new Uint16Array([0, 1, 2]),
+        },
+      }),
+    } as unknown as AssetRegistry;
+    const entityPadded = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: handleAabb } },
+      )
+      .unwrap();
+    const boundsPadded = computeEntityWorldBounds(worldWithoutAssets, entityPadded, paddedRegistry);
+    expect(boundsPadded).toBeDefined();
+    expect(boundsPadded?.min[0]).toBeCloseTo(10);
+    expect(boundsPadded?.min[1]).toBeCloseTo(10);
+    expect(boundsPadded?.min[2]).toBeCloseTo(10);
+    expect(boundsPadded?.max[0]).toBeCloseTo(14);
+
+    // 3) Instanced entity unions world AABB across Instances.transforms
+    const instTransforms = new Float32Array([
+      1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 100, 5, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 200, 15,
+      0, 1,
+    ]);
+    const instEntity = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: handleAabb } },
+        { component: Instances, data: { transforms: instTransforms } },
+      )
+      .unwrap();
+    const boundsInst = computeEntityWorldBounds(worldWithoutAssets, instEntity, paddedRegistry);
+    expect(boundsInst).toBeDefined();
+    expect(boundsInst?.min[0]).toBeCloseTo(110);
+    expect(boundsInst?.max[0]).toBeCloseTo(214);
+    expect(boundsInst?.min[1]).toBeCloseTo(15);
+    expect(boundsInst?.max[1]).toBeCloseTo(29);
+    assets.dispose();
   });
 });

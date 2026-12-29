@@ -127,13 +127,23 @@ fn pack_u32x4(words: [u32; 4]) -> [u8; 16] {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn pack_u32x8(words: [u32; 8]) -> [u8; GPU_PAGE_STATE_STRIDE_BYTES] {
+    let mut out = [0u8; GPU_PAGE_STATE_STRIDE_BYTES];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn encode_gpu_stamp_slots(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     dst: &wgpu::Buffer,
-    slots: &[(u32, [u32; 4])],
+    slots: &[(u32, [u32; 8])],
 ) -> (wgpu::CommandBuffer, wgpu::Buffer) {
-    let byte_len = (slots.len() * 16).max(16) as u64;
+    let stride = GPU_PAGE_STATE_STRIDE_BYTES;
+    let byte_len = (slots.len() * stride).max(stride) as u64;
     let src = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("test.sc.gpu_stamp_src"),
         size: byte_len,
@@ -142,7 +152,7 @@ fn encode_gpu_stamp_slots(
     });
     let mut bytes = Vec::with_capacity(byte_len as usize);
     for &(_, w) in slots {
-        bytes.extend_from_slice(&pack_u32x4(w));
+        bytes.extend_from_slice(&pack_u32x8(w));
     }
     if !bytes.is_empty() {
         queue.write_buffer(&src, 0, &bytes);
@@ -151,7 +161,13 @@ fn encode_gpu_stamp_slots(
         label: Some("test.sc.gpu_stamp_enc"),
     });
     for (idx, &(slot, _)) in slots.iter().enumerate() {
-        enc.copy_buffer_to_buffer(&src, (idx * 16) as u64, dst, u64::from(slot) * 16, 16);
+        enc.copy_buffer_to_buffer(
+            &src,
+            (idx * stride) as u64,
+            dst,
+            u64::from(slot) * (stride as u64),
+            stride as u64,
+        );
     }
     (enc.finish(), src)
 }
@@ -421,16 +437,31 @@ fn page_state_grow_outside_batch_preserves_data_without_validation_error() {
     let keep_slot = exec.surface_cache.resident_by_object[&single_owner(1)].cards[0].pages[0].state_slot;
     let recycle_slot = exec.surface_cache.resident_by_object[&single_owner(2)].cards[0].pages[0].state_slot;
 
-    // Stamp sentinel GPU values into both slots before growth.
-    let sentinel: [u32; 4] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDEAD_BEEF];
+    // Stamp sentinel GPU values into both halves of both 32-byte slots before growth:
+    // vec4 #0 = frame/epoch metadata, vec4 #1 = [direct_temporal_index, indirect_temporal_index, 0, 0].
+    let sentinel: [u32; 8] = [
+        0x1122_3344,
+        0x5566_7788,
+        0x99AA_BBCC,
+        0xDEAD_BEEF,
+        0x0000_002A,
+        0x0000_0099,
+        0xCAFE_1234,
+        0x5678_F00D,
+    ];
     let old_buf = exec
         .surface_cache
         .page_state_buffer()
         .expect("page_state_buf created");
+    assert_eq!(old_buf.size(), 64 * GPU_PAGE_STATE_STRIDE_BYTES as u64);
+    let stride = GPU_PAGE_STATE_STRIDE_BYTES as u64;
     exec.queue
-        .write_buffer(old_buf, u64::from(keep_slot) * 16, &pack_u32x4(sentinel));
-    exec.queue
-        .write_buffer(old_buf, u64::from(recycle_slot) * 16, &pack_u32x4(sentinel));
+        .write_buffer(old_buf, u64::from(keep_slot) * stride, &pack_u32x8(sentinel));
+    exec.queue.write_buffer(
+        old_buf,
+        u64::from(recycle_slot) * stride,
+        &pack_u32x8(sentinel),
+    );
     exec.queue.submit(std::iter::empty());
     exec.poll_device_sync();
 
@@ -479,23 +510,27 @@ fn page_state_grow_outside_batch_preserves_data_without_validation_error() {
         .surface_cache
         .page_state_buffer()
         .expect("grown page_state_buf");
-    let words = readback_u32_words(&exec.device, &exec.queue, new_buf, 128 * 4);
-    let k = (keep_slot as usize) * 4;
-    let r = (recycle_slot as usize) * 4;
     assert_eq!(
-        &words[k..k + 4],
+        new_buf.size(),
+        u64::from(exec.surface_cache.page_state_capacity) * stride
+    );
+    let words = readback_u32_words(&exec.device, &exec.queue, new_buf, 128 * 8);
+    let k = (keep_slot as usize) * 8;
+    let r = (recycle_slot as usize) * 8;
+    assert_eq!(
+        &words[k..k + 8],
         &sentinel,
-        "live slot must survive growth copy"
+        "live 32-byte slot (including temporal indices) must survive growth copy"
     );
     assert_eq!(
-        &words[r..r + 4],
-        &[0, 0, 0, 0],
-        "recycled dirty slot must be zeroed after growth copy"
+        &words[r..r + 8],
+        &[0u32; 8],
+        "recycled dirty 32-byte slot must be completely zeroed after growth copy"
     );
     assert_eq!(
-        &words[64 * 4..64 * 4 + 4],
-        &[0, 0, 0, 0],
-        "newly grown slots must be zeroed"
+        &words[64 * 8..64 * 8 + 8],
+        &[0u32; 8],
+        "newly grown 32-byte slots must be zeroed"
     );
 }
 
@@ -538,7 +573,16 @@ fn page_state_grow_inside_batch_preserves_prior_subframe_writes_and_defers_destr
     exec.begin_frame_batch();
 
     // Sub-frame 1: record an UNSUBMITTED GPU write into `old_buf` (`keep_slot` and `recycle_slot`).
-    let subframe1_sentinel: [u32; 4] = [0xA1B2_C3D4, 0x1357_2468, 0xCAFE_BABE, 0x0BAD_F00D];
+    let subframe1_sentinel: [u32; 8] = [
+        0xA1B2_C3D4,
+        0x1357_2468,
+        0xCAFE_BABE,
+        0x0BAD_F00D,
+        7,
+        13,
+        0xAAAA_BBBB,
+        0xCCCC_DDDD,
+    ];
     let old_buf_ref = exec
         .surface_cache
         .page_state_buffer()
@@ -610,18 +654,18 @@ fn page_state_grow_inside_batch_preserves_prior_subframe_writes_and_defers_destr
         .surface_cache
         .page_state_buffer()
         .expect("grown page_state_buf");
-    let words = readback_u32_words(&exec.device, &exec.queue, new_buf, 128 * 4);
-    let k = (keep_slot as usize) * 4;
-    let r = (recycle_slot as usize) * 4;
+    let words = readback_u32_words(&exec.device, &exec.queue, new_buf, 128 * 8);
+    let k = (keep_slot as usize) * 8;
+    let r = (recycle_slot as usize) * 8;
     assert_eq!(
-        &words[k..k + 4],
+        &words[k..k + 8],
         &subframe1_sentinel,
         "Sub-frame 1 GPU writes to old_buf must execute BEFORE in-batch growth copy"
     );
     assert_eq!(
-        &words[r..r + 4],
-        &[0, 0, 0, 0],
-        "Recycled dirty slot must be zeroed AFTER in-batch growth copy"
+        &words[r..r + 8],
+        &[0u32; 8],
+        "Recycled dirty 32-byte slot must be zeroed AFTER in-batch growth copy"
     );
 }
 
@@ -658,7 +702,16 @@ fn page_state_dirty_slot_clear_inside_batch_orders_after_prior_subframe() {
     let recycle_slot = exec.surface_cache.resident_by_object[&single_owner(2)].cards[0].pages[0].state_slot;
 
     exec.begin_frame_batch();
-    let sentinel: [u32; 4] = [0x4242_4242, 0x1111_2222, 0x3333_4444, 0x5555_6666];
+    let sentinel: [u32; 8] = [
+        0x4242_4242,
+        0x1111_2222,
+        0x3333_4444,
+        0x5555_6666,
+        19,
+        37,
+        0x7777_8888,
+        0x9999_AAAA,
+    ];
     let buf_ref = exec.surface_cache.page_state_buffer().unwrap();
     let (sub1_cb, src_buf) = encode_gpu_stamp_slots(
         &exec.device,
@@ -713,15 +766,15 @@ fn page_state_dirty_slot_clear_inside_batch_orders_after_prior_subframe() {
         &exec.device,
         &exec.queue,
         exec.surface_cache.page_state_buffer().unwrap(),
-        64 * 4,
+        64 * 8,
     );
-    let k = (keep_slot as usize) * 4;
-    let r = (recycle_slot as usize) * 4;
-    assert_eq!(&words[k..k + 4], &sentinel);
+    let k = (keep_slot as usize) * 8;
+    let r = (recycle_slot as usize) * 8;
+    assert_eq!(&words[k..k + 8], &sentinel);
     assert_eq!(
-        &words[r..r + 4],
-        &[0, 0, 0, 0],
-        "in-batch dirty slot clear must run AFTER sub-frame 1 write, not before via queue.write_buffer"
+        &words[r..r + 8],
+        &[0u32; 8],
+        "in-batch dirty 32-byte slot clear must run AFTER sub-frame 1 write, not before via queue.write_buffer"
     );
 }
 
@@ -1495,6 +1548,8 @@ fn ue59_feedback_readback_ring_upgrades_card_without_stalling() {
         0.0, 0.0, 1.0, 0.0,
         0.0, 0.0, 25.0, 1.0,
     ]);
+    // UE `SurfaceCacheResolution` scaling caps a 1024 atlas to 128x128 (`res_level = 7`);
+    // this test verifies low-res -> `initial_res + 2` (<= 7) upgrade and culling.
     let req = SurfaceCachePrepareRequest {
         atlas_size: 1024,
         default_card_shader_id: 1,
@@ -1829,8 +1884,10 @@ fn p0b_dual_mip_sparse_hires_preserves_local_page_xy_and_resample_sources() {
         0.0, 0.0, 1.0, 0.0,
         0.0, 0.0, 25.0, 1.0,
     ]);
+    // UE `SurfaceCacheResolution` scaling caps a 1024 atlas to 128x128 (`res_level = 7`);
+    // use a 2048 atlas (`res_scale = 0.5`, max card res 256 = `res_level = 8`) to test 2x2 sparse quadrants.
     let req = SurfaceCachePrepareRequest {
-        atlas_size: 1024,
+        atlas_size: 2048,
         default_card_shader_id: 1,
         camera_pos: [0.0, 0.0, 0.0],
         cached_pre_exposure: 1.0,
@@ -2439,6 +2496,10 @@ fn two_sided_foliage_uses_six_card_bounds_fallback_and_min_size_culls_slivers() 
             rt_triangles: None,
             submesh_local_bounds: None,
             submesh_card_templates: Some(single_sided),
+            has_cooked_card_templates: false,
+            is_dynamic_geometry: false,
+            split_layout_id: 0,
+            split_stream_ranges: Vec::new(),
         },
     );
 
@@ -2485,4 +2546,1089 @@ fn two_sided_foliage_uses_six_card_bounds_fallback_and_min_size_culls_slivers() 
         6,
         "TwoSidedFoliage material must fall back to 6 clean bounds cards instead of 12 depth-peeled cards"
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn p0_09_depth_atlas_uses_r16unorm_when_supported_and_falls_back_to_r16float() {
+    let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let meshes = SlotVec::new();
+    let scene = RetainedRenderScene::new();
+    let req = SurfaceCachePrepareRequest {
+        atlas_size: 256,
+        default_card_shader_id: 1,
+        camera_pos: [0.0; 3],
+        cached_pre_exposure: 1.0,
+        max_captures_per_frame: 64,
+        custom_shader_by_queue: HashMap::new(),
+        custom_wpo_shader_by_material: HashMap::new(),
+    };
+
+    // 1. Native device caps: R16Unorm when TEXTURE_FORMAT_16BIT_NORM is supported, R16Float otherwise.
+    let device_caps = exec.surface_cache_format_caps();
+    let scope_unorm = exec.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        device_caps,
+        &mut exec.frame_batch,
+    );
+    let expected_fmt = if device_caps.r16unorm_depth
+        && exec
+            .device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        wgpu::TextureFormat::R16Unorm
+    } else {
+        wgpu::TextureFormat::R16Float
+    };
+    assert_eq!(exec.surface_cache.depth_format(), Some(expected_fmt));
+
+    // Readback texel (0, 0) via texture_2d<f32> compute shader to verify initial clear value == 1.0
+    // (>= SC_DEPTH_INVALID = 0.9995) AND verify high-precision 16-bit UNORM depth quantization on
+    // the back half of a card (0.876543 -> |err| < 2e-5 on R16Unorm vs ~5e-4 on R16Float).
+    let read_depth = |device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureView| -> f32 {
+        let wgsl = r#"
+@group(0) @binding(0) var t_depth: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> out_val: array<f32, 1>;
+@compute @workgroup_size(1, 1, 1)
+fn main() {
+  out_val[0] = textureLoad(t_depth, vec2<i32>(0, 0), 0).r;
+}
+"#;
+        let sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test.p0_09.read_depth"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        let pso = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("test.p0_09.read_depth.pso"),
+            layout: None,
+            module: &sm,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test.p0_09.out"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test.p0_09.staging"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test.p0_09.bg"),
+            layout: &pso.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            cp.set_pipeline(&pso);
+            cp.set_bind_group(0, &bg, &[]);
+            cp.dispatch_workgroups(1, 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, 16);
+        queue.submit(std::iter::once(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let val = f32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        drop(data);
+        staging.unmap();
+        staging.destroy();
+        out_buf.destroy();
+        val
+    };
+
+    let initial_depth = read_depth(
+        &exec.device,
+        &exec.queue,
+        exec.surface_cache.depth_view().expect("depth_view"),
+    );
+    assert!(
+        initial_depth >= 0.9995,
+        "initial cleared depth must be 1.0 (>= SC_DEPTH_INVALID 0.9995), got {initial_depth}"
+    );
+
+    if expected_fmt == wgpu::TextureFormat::R16Unorm {
+        // Render-pass clear to a high-precision back-half depth value and verify 16-bit UNORM precision.
+        let target_depth = 0.876_543_2f64;
+        let mut enc = exec
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test.p0_09.write_back_half"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: exec.surface_cache.depth_view().unwrap(),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: target_depth,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        exec.queue.submit(std::iter::once(enc.finish()));
+        let back_half = read_depth(
+            &exec.device,
+            &exec.queue,
+            exec.surface_cache.depth_view().unwrap(),
+        );
+        let err = (f64::from(back_half) - target_depth).abs();
+        assert!(
+            err < 2e-5,
+            "R16Unorm must preserve 16-bit uniform precision (~1.5e-5) on back half of card; got {back_half} (err={err})"
+        );
+    }
+    exec.poll_device_sync();
+    assert!(
+        pollster::block_on(scope_unorm.pop()).is_none(),
+        "R16Unorm Surface Cache depth atlas must produce zero wgpu validation errors"
+    );
+
+    // 2. Explicit fallback to R16Float (simulating WebGPU/browser without TEXTURE_FORMAT_16BIT_NORM).
+    let fallback_caps = SurfaceCacheFormatCaps {
+        r16unorm_depth: false,
+        ..SurfaceCacheFormatCaps::uncompressed(true)
+    };
+    let scope_f16 = exec.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let reallocated = exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        fallback_caps,
+        &mut exec.frame_batch,
+    );
+    exec.poll_device_sync();
+    assert!(
+        pollster::block_on(scope_f16.pop()).is_none(),
+        "R16Float fallback must produce zero wgpu validation errors"
+    );
+    if expected_fmt == wgpu::TextureFormat::R16Unorm {
+        assert!(reallocated, "changing depth format must reallocate atlases");
+    }
+    assert_eq!(
+        exec.surface_cache.depth_format(),
+        Some(wgpu::TextureFormat::R16Float)
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn p0_12_cooked_mesh_card_layout_bypasses_sync_readback_and_voxel_build() {
+    use crate::types::{
+        NativeMeshCardBounds, NativeMeshCardLayout, NativeMeshCardProjection, NativeMeshDesc,
+        NativeMeshVertexStreamDesc, NativeVertexAttribute,
+    };
+    use forgeax_render_kernel_core::planner::{cmd_header, PHYS_PREPARE_SURFACE_CACHE};
+
+    let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+
+    // Build a minimal 1-triangle VB (would yield only 2 faces in runtime voxel-DDA, NOT 8 cards!).
+    let tri_verts: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
+    let vb_bytes: Vec<u8> = tri_verts.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+    // Cooked layout with 8 cards (6 outer + 2 interior split cards on +Z and -Z).
+    let cooked_cards = vec![
+        NativeMeshCardProjection {
+            origin: [-1.0, -1.0, -1.0],
+            u: [0.0, 0.0, 1.0],
+            v: [0.0, 1.0, 0.0],
+            n: [-1.0, 0.0, 0.0],
+            width: 2.0,
+            height: 2.0,
+            depth: 2.0,
+            is_split_layer: None,
+        },
+        NativeMeshCardProjection {
+            origin: [1.0, -1.0, 1.0],
+            u: [0.0, 0.0, -1.0],
+            v: [0.0, 1.0, 0.0],
+            n: [1.0, 0.0, 0.0],
+            width: 2.0,
+            height: 2.0,
+            depth: 2.0,
+            is_split_layer: None,
+        },
+        NativeMeshCardProjection {
+            origin: [-1.0, -1.0, -1.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            n: [0.0, -1.0, 0.0],
+            width: 2.0,
+            height: 2.0,
+            depth: 2.0,
+            is_split_layer: None,
+        },
+        NativeMeshCardProjection {
+            origin: [-1.0, 1.0, 1.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 0.0, -1.0],
+            n: [0.0, 1.0, 0.0],
+            width: 2.0,
+            height: 2.0,
+            depth: 2.0,
+            is_split_layer: None,
+        },
+        NativeMeshCardProjection {
+            origin: [1.0, -1.0, -1.0],
+            u: [-1.0, 0.0, 0.0],
+            v: [0.0, 1.0, 0.0],
+            n: [0.0, 0.0, -1.0],
+            width: 2.0,
+            height: 2.0,
+            depth: 2.0,
+            is_split_layer: None,
+        },
+        NativeMeshCardProjection {
+            origin: [-1.0, -1.0, 1.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 1.0, 0.0],
+            n: [0.0, 0.0, 1.0],
+            width: 2.0,
+            height: 2.0,
+            depth: 2.0,
+            is_split_layer: None,
+        },
+        // Split interior +Z card covering Z in [-0.5, 0.25]
+        NativeMeshCardProjection {
+            origin: [-1.0, -1.0, 0.25],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 1.0, 0.0],
+            n: [0.0, 0.0, 1.0],
+            width: 2.0,
+            height: 2.0,
+            depth: 0.75,
+            is_split_layer: None,
+        },
+        // Split interior -Z card covering Z in [-0.25, 0.5]
+        NativeMeshCardProjection {
+            origin: [1.0, -1.0, -0.25],
+            u: [-1.0, 0.0, 0.0],
+            v: [0.0, 1.0, 0.0],
+            n: [0.0, 0.0, -1.0],
+            width: 2.0,
+            height: 2.0,
+            depth: 0.75,
+            is_split_layer: None,
+        },
+    ];
+    let cooked_mesh_id = 501u32;
+    let cooked_desc = NativeMeshDesc {
+        vertex_layout_id: 1,
+        vertex_count: 3,
+        index_count: 0,
+        is_uint32_index: false,
+        topology: 0,
+        submeshes: Vec::new(),
+        vertex_streams: Vec::new(),
+        label: Some("test.cooked.mesh".to_owned()),
+        card_layout: Some(NativeMeshCardLayout {
+            bounds: NativeMeshCardBounds {
+                min: [-1.0, -1.0, -1.0],
+                max: [1.0, 1.0, 1.0],
+            },
+            cards: cooked_cards,
+            mostly_two_sided: false,
+        }),
+    };
+    exec.create_mesh(cooked_mesh_id, &cooked_desc, &vb_bytes, None);
+    // Registering split vertex stream descriptors right after create_mesh must preserve cooked cards.
+    exec.set_mesh_vertex_streams(
+        cooked_mesh_id,
+        vec![NativeMeshVertexStreamDesc {
+            offset: 0,
+            size: vb_bytes.len() as u64,
+            array_stride: 12,
+            attributes: vec![NativeVertexAttribute {
+                format: "float32x3".to_owned(),
+                offset: 0,
+                shader_location: 0,
+            }],
+        }],
+    );
+
+    // Also register a cooked mostly_two_sided mesh (e.g. foliage).
+    let foliage_mesh_id = 502u32;
+    let foliage_desc = NativeMeshDesc {
+        vertex_layout_id: 1,
+        vertex_count: 3,
+        index_count: 0,
+        is_uint32_index: false,
+        topology: 0,
+        submeshes: Vec::new(),
+        vertex_streams: Vec::new(),
+        label: Some("test.cooked.foliage".to_owned()),
+        card_layout: Some(NativeMeshCardLayout {
+            bounds: NativeMeshCardBounds {
+                min: [-1.5, -1.5, -1.5],
+                max: [1.5, 1.5, 1.5],
+            },
+            cards: Vec::new(),
+            mostly_two_sided: true,
+        }),
+    };
+    exec.create_mesh(foliage_mesh_id, &foliage_desc, &vb_bytes, None);
+
+    let mut scene = build_test_scene_range(1..3, 0.0);
+    scene.mesh_ids[0] = cooked_mesh_id;
+    scene.submesh_count[0] = 0;
+    scene.mesh_ids[1] = foliage_mesh_id;
+    scene.submesh_count[1] = 0;
+
+    let sc_cmd = [
+        cmd_header(PHYS_PREPARE_SURFACE_CACHE, 8),
+        1024u32,
+        1u32,
+        0.0f32.to_bits(),
+        0.0f32.to_bits(),
+        4.0f32.to_bits(),
+        1.0f32.to_bits(),
+        64u32,
+    ];
+    exec.prepare_scene_acceleration(&scene, &sc_cmd, 1)
+        .expect("prepare_scene_acceleration cooked");
+
+    assert_eq!(
+        exec.rt_sync_readbacks(),
+        0,
+        "cooked MeshCardLayout must NOT trigger synchronous GPU VB/IB readbacks"
+    );
+    assert_eq!(
+        exec.runtime_card_template_builds(),
+        0,
+        "cooked MeshCardLayout must bypass runtime voxel-DDA card builder"
+    );
+    let rmc = &exec.surface_cache.resident_by_object[&single_owner(1)];
+    assert!(rmc.used_card_template);
+    assert!(!rmc.mostly_two_sided);
+    assert_eq!(
+        rmc.cards.len(),
+        8,
+        "cooked mesh must register all 8 cooked cards directly"
+    );
+    let count_dir = |d: u32| rmc.cards.iter().filter(|c| c.dir_index == d).count();
+    assert_eq!(count_dir(4), 2, "expected 2 cooked -Z cards");
+    assert_eq!(count_dir(5), 2, "expected 2 cooked +Z cards");
+
+    let foliage_rmc = &exec.surface_cache.resident_by_object[&single_owner(2)];
+    assert!(
+        foliage_rmc.mostly_two_sided,
+        "cooked mostlyTwoSided flag must propagate to ResidentMeshCards"
+    );
+    assert_eq!(
+        foliage_rmc.cards.len(),
+        6,
+        "cooked mostlyTwoSided mesh must emit 6 clean bounding-box cards"
+    );
+
+    // Uncooked procedural mesh fallback: only runs when ray_query_supported() (VB has COPY_SRC).
+    if exec.ray_query_supported() {
+        let raw_mesh_id = 503u32;
+        let raw_desc = NativeMeshDesc {
+            vertex_layout_id: 1,
+            vertex_count: 3,
+            index_count: 0,
+            is_uint32_index: false,
+            topology: 0,
+            submeshes: Vec::new(),
+            vertex_streams: Vec::new(),
+            label: Some("test.uncooked.tri".to_owned()),
+            card_layout: None,
+        };
+        exec.create_mesh(raw_mesh_id, &raw_desc, &vb_bytes, None);
+        let mut raw_scene = build_test_scene_range(3..4, 8.0);
+        raw_scene.mesh_ids[0] = raw_mesh_id;
+        raw_scene.submesh_count[0] = 0;
+        exec.prepare_scene_acceleration(&raw_scene, &sc_cmd, 1)
+            .expect("prepare_scene_acceleration uncooked fallback");
+        assert_eq!(
+            exec.runtime_card_template_builds(),
+            1,
+            "uncooked procedural mesh must still fall back to runtime voxel-DDA builder"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn p0_19_surface_cache_stats_reports_occupancy_and_oversubscription_flag() {
+    let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let meshes = SlotVec::new();
+
+    // 1. Ample atlas (1024x1024) with 1 object -> low occupancy, not oversubscribed.
+    let small_scene = build_test_scene_range(1..2, 0.0);
+    let ample_req = SurfaceCachePrepareRequest {
+        atlas_size: 1024,
+        default_card_shader_id: 1,
+        camera_pos: [0.0, 0.0, 6.0],
+        cached_pre_exposure: 1.0,
+        max_captures_per_frame: 64,
+        custom_shader_by_queue: HashMap::new(),
+        custom_wpo_shader_by_material: HashMap::new(),
+    };
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &small_scene,
+        &ample_req,
+        1,
+        SurfaceCacheFormatCaps::uncompressed(true),
+        &mut exec.frame_batch,
+    );
+    let ok_stats = exec.surface_cache.stats();
+    assert!(ok_stats.total_texels > 0);
+    assert!(ok_stats.atlas_occupancy > 0.0 && ok_stats.atlas_occupancy < 0.5);
+    assert!(!ok_stats.oversubscribed);
+
+    // 2. Tiny 128x128 atlas (1 full page = 16,384 texels) with 12 nearby large boxes ([-4, 4]^3)
+    //    -> downgrades/evictions/OOM saturation must set `oversubscribed = true`.
+    let mut crowded_scene = build_test_scene_range(1..13, 0.0);
+    for i in 0..crowded_scene.object_ids.len() {
+        crowded_scene.local_aabb_min[i] = [-4.0, -4.0, -4.0];
+        crowded_scene.local_aabb_max[i] = [4.0, 4.0, 4.0];
+    }
+    let tiny_req = SurfaceCachePrepareRequest {
+        atlas_size: 128,
+        default_card_shader_id: 1,
+        camera_pos: [6.0, 0.0, 2.0],
+        cached_pre_exposure: 1.0,
+        max_captures_per_frame: 128,
+        custom_shader_by_queue: HashMap::new(),
+        custom_wpo_shader_by_material: HashMap::new(),
+    };
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &crowded_scene,
+        &tiny_req,
+        1,
+        SurfaceCacheFormatCaps::uncompressed(true),
+        &mut exec.frame_batch,
+    );
+    let full_stats = exec.surface_cache.stats();
+    assert!(
+        full_stats.oversubscribed,
+        "saturated 128x128 atlas must report oversubscribed=true (occ={}, downgraded={}, evicted={})",
+        full_stats.atlas_occupancy,
+        full_stats.downgraded_cards,
+        full_stats.evicted_pages
+    );
+
+    // 3. Verify camelCase JSON serialization of SurfaceCacheStats & SkinnedRtStats.
+    let sc_json = serde_json::to_value(&full_stats).expect("serialize SurfaceCacheStats");
+    assert_eq!(sc_json["atlasSize"], 128);
+    assert_eq!(sc_json["oversubscribed"], true);
+    assert!(sc_json["atlasOccupancy"].is_number());
+    assert!(sc_json["estimatedAtlasVramBytes"].is_number());
+
+    let sk_json =
+        serde_json::to_value(&crate::rt_skinning::SkinnedRtStats::default()).expect("serialize");
+    assert_eq!(sk_json["activePoseCount"], 0);
+    assert_eq!(sk_json["totalBlasRefits"], 0);
+    assert_eq!(sk_json["totalDynamicPrimitivesSkipped"], 0);
+}
+
+#[test]
+fn h8_parse_prepare_surface_cache_merges_carrier_and_real_commands() {
+    use forgeax_render_kernel_core::planner::{cmd_header, PHYS_PREPARE_SURFACE_CACHE};
+
+    let make_sc_cmd = |atlas: u32,
+                       shader: u32,
+                       cam: [f32; 3],
+                       pre_exp: f32,
+                       max_caps: u32,
+                       pairs: &[(u32, u32)]|
+     -> Vec<u32> {
+        let word_len = (8 + pairs.len() * 2) as u16;
+        let flags = (pairs.len() as u32 & 0xFFFF) | ((max_caps & 0xFFFF) << 16);
+        let mut out = vec![
+            cmd_header(PHYS_PREPARE_SURFACE_CACHE, word_len),
+            atlas,
+            shader,
+            cam[0].to_bits(),
+            cam[1].to_bits(),
+            cam[2].to_bits(),
+            pre_exp.to_bits(),
+            flags,
+        ];
+        for &(k, v) in pairs {
+            out.push(k);
+            out.push(v);
+        }
+        out
+    };
+
+    // 1. Leading carrier-only (`atlas_size == 0`) with RT-cull reserved tag + WPO entry,
+    //    followed by real SC command (`atlas_size == 2048`) with queue custom shader.
+    let mut stream = make_sc_cmd(
+        0,
+        0,
+        [1.0, 2.0, 3.0],
+        1.0,
+        0,
+        &[
+            (0xC000_0001, 250.0f32.to_bits()),
+            (SC_CUSTOM_ENTRY_WPO_FLAG | 42, 700),
+            (2500, 800),
+        ],
+    );
+    stream.extend(make_sc_cmd(
+        2048,
+        99,
+        [10.0, 20.0, 30.0],
+        2.5,
+        128,
+        &[(2600, 801), (SC_CUSTOM_ENTRY_WPO_FLAG | 43, 701)],
+    ));
+
+    let req = parse_prepare_surface_cache_request(&stream).expect("merged request");
+    assert_eq!(req.atlas_size, 2048);
+    assert_eq!(req.default_card_shader_id, 99);
+    assert_eq!(req.camera_pos, [10.0, 20.0, 30.0]);
+    assert!((req.cached_pre_exposure - 2.5).abs() < 1e-6);
+    assert_eq!(req.max_captures_per_frame, 128);
+    assert_eq!(req.custom_shader_by_queue.get(&2500).copied(), Some(800));
+    assert_eq!(req.custom_shader_by_queue.get(&2600).copied(), Some(801));
+    assert_eq!(req.custom_wpo_shader_by_material.get(&42).copied(), Some(700));
+    assert_eq!(req.custom_wpo_shader_by_material.get(&43).copied(), Some(701));
+    assert!(!req.custom_wpo_shader_by_material.contains_key(&(0xC000_0001 & !SC_CUSTOM_ENTRY_WPO_FLAG)));
+
+    // 2. Trailing carrier-only (`atlas_size == 0`) must NOT clobber the real SC header,
+    //    and its custom/WPO mappings still merge in.
+    stream.extend(make_sc_cmd(
+        0,
+        0,
+        [0.0; 3],
+        1.0,
+        0,
+        &[(SC_CUSTOM_ENTRY_WPO_FLAG | 44, 702)],
+    ));
+    let req2 = parse_prepare_surface_cache_request(&stream).expect("trailing carrier merged");
+    assert_eq!(req2.atlas_size, 2048);
+    assert_eq!(req2.default_card_shader_id, 99);
+    assert_eq!(req2.custom_wpo_shader_by_material.get(&44).copied(), Some(702));
+
+    // 3. Second real command (`atlas_size == 4096`) overrides header and colliding keys.
+    stream.extend(make_sc_cmd(
+        4096,
+        101,
+        [4.0, 5.0, 6.0],
+        1.5,
+        256,
+        &[(2500, 809)],
+    ));
+    let req3 = parse_prepare_surface_cache_request(&stream).expect("last real wins");
+    assert_eq!(req3.atlas_size, 4096);
+    assert_eq!(req3.default_card_shader_id, 101);
+    assert_eq!(req3.custom_shader_by_queue.get(&2500).copied(), Some(809));
+    assert_eq!(req3.custom_shader_by_queue.get(&2600).copied(), Some(801));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn h9_feedback_non_pow2_max_res_card_reduction_and_capture_cleanup() {
+    let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let meshes = SlotVec::<NativeMesh>::new();
+    let mut scene = build_test_scene_range(1..2, 0.0);
+    scene.transforms[0][14] = 25.0; // z = 25m so initial locked mip is low-res
+    scene.submesh_count[0] = 0;
+
+    // Non-pow2 card_max_resolution = 300: trailing_zeros() would yield 2 -> 8x8 (broken!),
+    // whereas floor(log2(300)) = 8 -> 256x256 allows res_level = 7 upgrades cleanly!
+    exec.surface_cache
+        .set_scalability_config(SurfaceCacheScalabilityConfig {
+            card_max_resolution: 300,
+            ..SurfaceCacheScalabilityConfig::default()
+        });
+    let req = SurfaceCachePrepareRequest {
+        atlas_size: 4096,
+        default_card_shader_id: 1,
+        camera_pos: [0.0, 0.0, 0.0],
+        cached_pre_exposure: 1.0,
+        max_captures_per_frame: 300,
+        custom_shader_by_queue: HashMap::new(),
+        custom_wpo_shader_by_material: HashMap::new(),
+    };
+    let caps = SurfaceCacheFormatCaps::uncompressed(true);
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    exec.surface_cache.clear_pending_captures();
+
+    // Emit TWO conflicting feedback entries for card 0 in the same frame:
+    //   entry 0: desired_res = 6 with 120 hits
+    //   entry 1: desired_res = 7 with 40 hits
+    // Reduction must pick max desired_res = 7 once without thrashing!
+    let mut words = [0u32; 6];
+    words[0] = 2; // unique count
+    words[1] = 160; // raw total hits
+    words[2] = 6u32 << 24; // card 0, desired_res = 6
+    words[3] = 120u32 << 16; // px=0, py=0, hits=120
+    words[4] = 7u32 << 24; // card 0, desired_res = 7
+    words[5] = 40u32 << 16; // px=0, py=0, hits=40
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    exec.queue.write_buffer(
+        exec.surface_cache.feedback_compacted_buffer().unwrap(),
+        0,
+        &bytes,
+    );
+    let mut enc = exec
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test.sc.h9_fb"),
+        });
+    exec.surface_cache.encode_feedback_readback(&mut enc);
+    exec.queue.submit([enc.finish()]);
+    exec.surface_cache.after_feedback_submit();
+    exec.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    let st = exec.surface_cache.stats();
+    assert_eq!(st.feedback_requests_received, 1);
+    assert_eq!(st.feedback_hires_upgrades, 1);
+    let card0 = &exec.surface_cache.resident_by_object[&single_owner(1)].cards[0];
+    assert_eq!(
+        card0.hires_res_level, 7,
+        "non-pow2 card_max_resolution=300 must allow res_level=7 and reduce mixed 6/7 to max 7"
+    );
+
+    // Verify `free_card_hires_pages` frees `pending_capture_rect` from `capture_allocator`
+    // and tuple allocation failure never leaks physical atlas pages.
+    let mut sc = SurfaceCacheState::new();
+    let cap_rect = sc.capture_allocator.alloc(64, 64).expect("cap rect");
+    let phys_rect = sc.allocator.alloc(64, 64).expect("phys rect");
+    let slot = sc.alloc_page_state_slot();
+    let mut dummy_card = ResidentCard {
+        dir_index: 0,
+        packed_axes: 0,
+        mc_origin: [0.0; 3],
+        mc_extent: [1.0; 3],
+        local_extent: [1.0; 3],
+        raw_max_extent: 1.0,
+        world_origin: [0.0; 3],
+        world_axis_x: [1.0, 0.0, 0.0],
+        world_axis_y: [0.0, 1.0, 0.0],
+        world_axis_z: [0.0, 0.0, 1.0],
+        res_level_bias_x: 0,
+        res_level_bias_y: 0,
+        size_in_pages_x: 0,
+        size_in_pages_y: 0,
+        page_table_offset: 0,
+        is_visible: true,
+        desired_locked_res_level_on_last_alloc: 4,
+        allocated_res_level: 4,
+        hires_res_level: 6,
+        hires_size_in_pages_x: 1,
+        hires_size_in_pages_y: 1,
+        hires_page_table_offset: 0,
+        card_viewer_dist: 5.0,
+        pages: Vec::new(),
+        hires_pages: vec![ResidentPage {
+            rect: phys_rect,
+            card_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            local_page_x: 0,
+            local_page_y: 0,
+            res_level_x: 6,
+            res_level_y: 6,
+            needs_capture: false,
+            has_valid_capture: true,
+            pending_capture_rect: Some(cap_rect),
+            pending_is_recapture: false,
+            pending_resample_sources: Vec::new(),
+            last_used_frame: 1,
+            gpu_page_index: 0,
+            state_slot: slot,
+        }],
+    };
+    assert!(sc.capture_allocator.occupied_texels() > 0);
+    assert!(sc.allocator.occupied_texels() > 0);
+    sc.free_card_hires_pages(&mut dummy_card);
+    assert_eq!(
+        sc.capture_allocator.occupied_texels(),
+        0,
+        "free_card_hires_pages must release pending_capture_rect from capture_allocator"
+    );
+    assert_eq!(sc.allocator.occupied_texels(), 0);
+
+    // Verify `alloc_sparse_hires_page` and `alloc_locked_card_mip` leave zero leaked physical
+    // pages when `capture_allocator` cannot satisfy a request.
+    let mut cap_rects = Vec::new();
+    while let Some(r) = sc.capture_allocator.alloc(128, 128) {
+        cap_rects.push(r);
+    }
+    let owner = single_owner(99);
+    sc.resident_by_object.insert(
+        owner,
+        ResidentMeshCards {
+            scene_epoch: 1,
+            submesh_range: (0, 0),
+            scene_row: 0,
+            mesh_id: 1,
+            mesh_version: 1,
+            skin_slot: 0,
+            material_id: 1,
+            material_struct_sig: 0,
+            material_param_sig: 0,
+            world_matrix: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            world_origin: [0.0; 3],
+            basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            mostly_two_sided: false,
+            is_emissive_light_source: false,
+            is_far_field: false,
+            neg_det: false,
+            lighting_channels: 1,
+            cards: vec![dummy_card],
+            card_lookup: [0; 6],
+            last_seen_frame: 1,
+            viewer_dist: 5.0,
+            used_tight_bounds: false,
+            used_card_template: false,
+            gpu_mesh_cards_index: 0,
+        },
+    );
+    let mut evicted = 0u32;
+    let mut downgraded = 0u32;
+    let mut scheduled = 0u32;
+    let mut oom = false;
+    assert!(!sc.alloc_sparse_hires_page(owner, 0, 7, 0, 0, 2, &mut evicted));
+    assert_eq!(sc.allocator.occupied_texels(), 0);
+    sc.alloc_locked_card_mip(
+        SurfaceCacheRequest {
+            oid: owner,
+            card_local_idx: 0,
+            res_level: 8,
+            local_page_xy: None,
+            distance_bin: 0,
+            req_distance_m: 1.0,
+            is_recapture: false,
+            is_hires_feedback: false,
+        },
+        2,
+        &mut evicted,
+        &mut downgraded,
+        &mut scheduled,
+        &mut oom,
+    );
+    assert_eq!(
+        sc.allocator.occupied_texels(),
+        0,
+        "failed capture-atlas allocation must never leak physical atlas rects"
+    );
+    assert_eq!(scheduled, 0);
+    for r in cap_rects {
+        sc.capture_allocator.free(r);
+    }
+    assert_eq!(sc.capture_allocator.occupied_texels(), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn h10_abort_pending_feedback_copies_resets_copied_slots_and_gates_non_sc_streams() {
+    let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let meshes = SlotVec::<NativeMesh>::new();
+    let scene = build_test_scene_range(1..2, 0.0);
+    let req = SurfaceCachePrepareRequest {
+        atlas_size: 512,
+        default_card_shader_id: 1,
+        camera_pos: [0.0, 0.0, 5.0],
+        cached_pre_exposure: 1.0,
+        max_captures_per_frame: 64,
+        custom_shader_by_queue: HashMap::new(),
+        custom_wpo_shader_by_material: HashMap::new(),
+    };
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        SurfaceCacheFormatCaps::uncompressed(true),
+        &mut exec.frame_batch,
+    );
+    assert!(!exec.surface_cache.pending_captures().is_empty());
+
+    // 1. Executing a non-SC stream (empty command buffer) MUST NOT consume a feedback ring slot.
+    exec.begin_frame_batch();
+    let _ = exec.execute_scoped_stream(&[], &[], None, None, None);
+    let copied_after_non_sc = exec
+        .surface_cache
+        .feedback_readback_ring
+        .iter()
+        .filter(|s| matches!(s.state, FeedbackReadbackSlotState::Copied))
+        .count();
+    assert_eq!(
+        copied_after_non_sc, 0,
+        "non-SC command stream must not copy into feedback_readback_ring"
+    );
+    exec.abort_frame_batch();
+
+    // 2. Simulate 6 consecutive aborted batches that encoded feedback readbacks (> 4 ring slots).
+    //    `abort_frame_batch()` must call `abort_pending_feedback_copies()` so slots return to Free.
+    for _ in 0..6 {
+        exec.begin_frame_batch();
+        let mut enc = exec
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test.sc.h10_abort"),
+            });
+        exec.surface_cache.encode_feedback_readback(&mut enc);
+        assert_eq!(
+            exec.surface_cache
+                .feedback_readback_ring
+                .iter()
+                .filter(|s| matches!(s.state, FeedbackReadbackSlotState::Copied))
+                .count(),
+            1
+        );
+        drop(enc);
+        exec.abort_frame_batch();
+        assert_eq!(
+            exec.surface_cache
+                .feedback_readback_ring
+                .iter()
+                .filter(|s| matches!(s.state, FeedbackReadbackSlotState::Copied))
+                .count(),
+            0,
+            "abort_frame_batch must reset Copied feedback slots back to Free"
+        );
+        assert!(exec.surface_cache.pending_captures().is_empty());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn m8_l1_residency_clamp_state_slot_matching_and_multi_submesh_guard() {
+    // L1: non-pow2 card_max_resolution = 300 must clamp next_power_of_two() so res_level <= 8 (256).
+    let cfg = SurfaceCacheScalabilityConfig {
+        card_max_resolution: 300,
+        ..SurfaceCacheScalabilityConfig::default()
+    };
+    let (vis, res_lvl) =
+        evaluate_card_visibility_and_res_level_scaled(30.0, 1.0, 4096, false, cfg, false, 0);
+    assert!(vis);
+    assert_eq!(
+        res_lvl, 8,
+        "trunc_res.next_power_of_two() must be clamped to max_card_res=300 (res_level 8, not 9)"
+    );
+
+    let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+
+    // M8a: same-grid locked mip reallocation must preserve state_slot without duplicating
+    // `evictable_page_heap` entries.
+    let meshes = SlotVec::<NativeMesh>::new();
+    let scene = build_test_scene_range(1..2, 0.0);
+    let req_far = SurfaceCachePrepareRequest {
+        atlas_size: 512,
+        default_card_shader_id: 1,
+        camera_pos: [0.0, 0.0, 9.0],
+        cached_pre_exposure: 1.0,
+        max_captures_per_frame: 64,
+        custom_shader_by_queue: HashMap::new(),
+        custom_wpo_shader_by_material: HashMap::new(),
+    };
+    let caps = SurfaceCacheFormatCaps::uncompressed(true);
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req_far,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    let heap_len_after_f1 = exec.surface_cache.evictable_page_heap.len();
+    let slot_f1 = exec.surface_cache.resident_by_object[&single_owner(1)].cards[0].pages[0].state_slot;
+
+    let req_near = SurfaceCachePrepareRequest {
+        camera_pos: [0.0, 0.0, 1.5],
+        ..req_far
+    };
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req_near,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    let slot_f2 = exec.surface_cache.resident_by_object[&single_owner(1)].cards[0].pages[0].state_slot;
+    assert_eq!(slot_f2, slot_f1);
+    assert_eq!(
+        exec.surface_cache.evictable_page_heap.len(),
+        heap_len_after_f1,
+        "reused state_slot must not push duplicate entries into evictable_page_heap"
+    );
+
+    // M8b: multi-submesh mesh (`submeshes.len() == 2`) with a 1-element whole-mesh cooked template
+    // must NOT assign the whole-mesh template to `sm_start == 0, sm_count == 1`.
+    let mut multi_scene = build_test_scene_range(10..12, 0.0);
+    multi_scene.mesh_ids[0] = 88;
+    multi_scene.submesh_start[0] = 0;
+    multi_scene.submesh_count[0] = 1;
+    multi_scene.mesh_ids[1] = 88;
+    multi_scene.submesh_start[1] = 1;
+    multi_scene.submesh_count[1] = 1;
+    let dummy_vb = exec.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test.m8.multi_submesh.vb"),
+        size: 16,
+        usage: wgpu::BufferUsages::VERTEX,
+        mapped_at_creation: false,
+    });
+    let whole_mesh_tpl = crate::surface_cache_card_build::MeshCardBuildTemplate {
+        local_bounds: ([-5.0, -5.0, -5.0], [5.0, 5.0, 5.0]),
+        cards: vec![crate::surface_cache_card_build::CardTemplateEntry {
+            dir_index: 0,
+            local_min: [-5.0; 3],
+            local_max: [5.0; 3],
+            is_split_layer: false,
+        }],
+        has_geometry: true,
+        mostly_two_sided: false,
+    };
+    let mut multi_meshes = SlotVec::<NativeMesh>::new();
+    multi_meshes.insert(
+        88,
+        NativeMesh {
+            vb: dummy_vb,
+            ib: None,
+            vertex_count: 3,
+            vertex_pos_offset: 0,
+            vertex_stride: 12,
+            raw_vertex_stride: 12,
+            index_count: 0,
+            is_uint32_index: false,
+            topology: 0,
+            version: 1,
+            rt_indices: None,
+            rt_triangles: None,
+            submesh_local_bounds: Some(vec![
+                ([-2.0, -1.0, -1.0], [0.0, 1.0, 1.0]),
+                ([0.0, -1.0, -1.0], [2.0, 1.0, 1.0]),
+            ]),
+            submesh_card_templates: Some(vec![whole_mesh_tpl]),
+            has_cooked_card_templates: true,
+            is_dynamic_geometry: false,
+            split_layout_id: 0,
+            split_stream_ranges: Vec::new(),
+        },
+    );
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &multi_meshes,
+        &multi_scene,
+        &req_near,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    let rmc0 = &exec.surface_cache.resident_by_object[&single_owner(10)];
+    let rmc1 = &exec.surface_cache.resident_by_object[&single_owner(11)];
+    assert!(
+        !rmc0.used_card_template && !rmc1.used_card_template,
+        "partial submesh draws on a multi-submesh mesh must not bind a 1-element whole-mesh template"
+    );
+    assert_eq!(rmc0.cards.len(), 6);
+    assert_eq!(rmc1.cards.len(), 6);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn m6_skinned_card_shaders_use_monotonic_ids_and_clean_up_by_base() {
+    let mut sc = SurfaceCacheState::new();
+    sc.skinned_card_shaders.insert((10, 0), 0x00FE_0000);
+    sc.skinned_card_shader_hashes.insert((10, 0), 111);
+    sc.skinned_card_shaders.insert((20, 0), 0x00FE_0001);
+    sc.skinned_card_shader_hashes.insert((20, 0), 222);
+    sc.next_skinned_card_shader_seq = 2;
+
+    let removed = sc.clear_skinned_card_shaders_for(10);
+    assert_eq!(removed, vec![0x00FE_0000]);
+    assert!(!sc.skinned_card_shaders.contains_key(&(10, 0)));
+    assert!(!sc.skinned_card_shader_hashes.contains_key(&(10, 0)));
+    assert_eq!(sc.skinned_card_shaders.get(&(20, 0)).copied(), Some(0x00FE_0001));
+    assert_eq!(
+        sc.next_skinned_card_shader_seq, 2,
+        "monotonic sequence must not regress after clearing an entry"
+    );
+
+    let drained = sc.drain_skinned_card_shader_ids();
+    assert_eq!(drained, vec![0x00FE_0001]);
+    assert!(sc.skinned_card_shaders.is_empty());
+    assert!(sc.skinned_card_shader_hashes.is_empty());
 }

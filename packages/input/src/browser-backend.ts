@@ -19,6 +19,10 @@
 // protocol. The browser-mode coverage of this file is the M2b layer
 // (plan-strategy section 5.4 reason for the 70% floor).
 
+import {
+  type GamepadControllerDbApi,
+  getGamepadControllerDbLoader,
+} from '@forgeax/engine-types/internal/domain-hooks';
 import { attachBrowserGamepadFeedback } from './browser-gamepad-feedback';
 import type { ControllerDb, MappingTokens } from './controller-db';
 import { ButtonLatch, KeyLatch } from './digital-input';
@@ -232,38 +236,34 @@ export function attachBrowserInputBackend(
   // M3 D-13: the DB parser + GUID helpers live in the pure controller-db
   // module. They are dynamic-imported alongside the data so neither the
   // parser nor the 554KB vendored text enters the main-entry bundle.
-  let controllerDbApi:
-    | {
-        parseControllerDb: (txt: string) => ControllerDb;
-        extractGuidFromGamepadId: (id: string) => string | undefined;
-        selectBestMappingEntry: (
-          db: ControllerDb,
-          guid: string,
-          platform: string | undefined,
-        ) => { readonly tokens: MappingTokens } | undefined;
-        platformFromUserAgent: (ua: string) => string | undefined;
-      }
-    | undefined;
+  let controllerDbApi: GamepadControllerDbApi | undefined;
 
   function kickOffDbLoad(): void {
     if (dbLoadStarted) return;
+    const registeredLoader = getGamepadControllerDbLoader();
+    if (!options.loadControllerDb && !registeredLoader) return;
     dbLoadStarted = true;
     const loadApi = controllerDbApi
       ? Promise.resolve(controllerDbApi)
-      : import('@forgeax/engine-input/controller-db').then((m) => {
-          controllerDbApi = m;
-          return m;
-        });
+      : registeredLoader
+        ? registeredLoader.loadApi().then((api) => {
+            controllerDbApi = api;
+            return api;
+          })
+        : Promise.resolve(undefined);
     const loadText = options.loadControllerDb
       ? options.loadControllerDb()
-      : import('@forgeax/engine-input/controller-db-data').then((m) => m.loadBundledControllerDb());
+      : registeredLoader
+        ? registeredLoader.loadText()
+        : Promise.resolve('');
     Promise.all([loadApi, loadText])
       .then(([api, txt]) => {
-        controllerDb = api.parseControllerDb(txt);
+        if (!api) return;
+        controllerDb = api.parseControllerDb(txt) as ControllerDb;
       })
       .catch(() => {
-        // Load failed (offline chunk / bad text): keep the Feat1 empty
-        // signal. Reset so a later frame may retry.
+        // Load failed (offline chunk / bad text): keep the empty signal.
+        // Reset so a later frame may retry.
         dbLoadStarted = false;
       });
   }
@@ -283,7 +283,7 @@ export function attachBrowserInputBackend(
       typeof globalThis.navigator?.userAgent === 'string' ? globalThis.navigator.userAgent : '';
     const platform = controllerDbApi.platformFromUserAgent(ua);
     const entry = controllerDbApi.selectBestMappingEntry(controllerDb, guid, platform);
-    return entry ? entry.tokens : null;
+    return entry ? (entry.tokens as MappingTokens) : null;
   }
 
   // w15: pointer map (pointerId → live position), phase queue (one-frame lifecycle),

@@ -64,6 +64,28 @@ export interface KernelMeshVertexStreamDesc {
   readonly attributes: readonly GPUVertexAttribute[];
 }
 
+export interface KernelMeshCardBoundsDesc {
+  readonly min: readonly [number, number, number];
+  readonly max: readonly [number, number, number];
+}
+
+export interface KernelMeshCardProjectionDesc {
+  readonly origin: readonly [number, number, number];
+  readonly u: readonly [number, number, number];
+  readonly v: readonly [number, number, number];
+  readonly n: readonly [number, number, number];
+  readonly width: number;
+  readonly height: number;
+  readonly depth: number;
+  readonly isSplitLayer?: boolean | undefined;
+}
+
+export interface KernelMeshCardLayoutDesc {
+  readonly bounds: KernelMeshCardBoundsDesc;
+  readonly cards: readonly KernelMeshCardProjectionDesc[];
+  readonly mostlyTwoSided?: boolean | undefined;
+}
+
 export interface KernelMeshDesc {
   readonly vertexLayoutId: number;
   readonly vertexCount: number;
@@ -73,7 +95,90 @@ export interface KernelMeshDesc {
   readonly submeshes?: readonly KernelSubmeshDesc[];
   /** Optional split vertex stream descriptors packed contiguously in a dedicated vertex buffer. */
   readonly vertexStreams?: readonly KernelMeshVertexStreamDesc[];
+  /** Optional cooked offline MeshCardLayout artifact (bypasses runtime GPU VB/IB readback & voxel build). */
+  readonly cardLayout?: KernelMeshCardLayoutDesc | undefined;
   readonly label?: string;
+}
+
+function isFiniteVec3(v: readonly number[] | undefined): v is readonly [number, number, number] {
+  return (
+    v !== undefined &&
+    v.length === 3 &&
+    Number.isFinite(v[0]) &&
+    Number.isFinite(v[1]) &&
+    Number.isFinite(v[2])
+  );
+}
+
+function isFinitePositive(v: number): boolean {
+  return v > 0 && Number.isFinite(v);
+}
+
+function normalizeKernelMeshCardProjection(
+  c: KernelMeshCardProjectionDesc,
+): KernelMeshCardProjectionDesc | undefined {
+  if (
+    !isFiniteVec3(c.origin) ||
+    !isFiniteVec3(c.u) ||
+    !isFiniteVec3(c.v) ||
+    !isFiniteVec3(c.n) ||
+    !isFinitePositive(c.width) ||
+    !isFinitePositive(c.height) ||
+    !isFinitePositive(c.depth)
+  ) {
+    return undefined;
+  }
+  return {
+    origin: [c.origin[0], c.origin[1], c.origin[2]],
+    u: [c.u[0], c.u[1], c.u[2]],
+    v: [c.v[0], c.v[1], c.v[2]],
+    n: [c.n[0], c.n[1], c.n[2]],
+    width: c.width,
+    height: c.height,
+    depth: c.depth,
+    ...(c.isSplitLayer !== undefined ? { isSplitLayer: c.isSplitLayer } : {}),
+  };
+}
+
+/**
+ * Normalizes a cooked `MeshCardLayout` artifact into the compact wire shape consumed by
+ * `kernel-wgpu` (`NativeMeshCardLayout`). Returns `undefined` if bounds are invalid or no valid
+ * cards are present (unless `mostlyTwoSided` is set), allowing clean runtime fallback.
+ */
+export function toKernelMeshCardLayoutDesc(
+  layout:
+    | {
+        readonly bounds?: {
+          readonly min?: readonly number[];
+          readonly max?: readonly number[];
+        };
+        readonly cards?: readonly KernelMeshCardProjectionDesc[];
+        readonly mostlyTwoSided?: boolean | undefined;
+      }
+    | undefined,
+  mostlyTwoSided?: boolean,
+): KernelMeshCardLayoutDesc | undefined {
+  const min = layout?.bounds?.min;
+  const max = layout?.bounds?.max;
+  if (!isFiniteVec3(min) || !isFiniteVec3(max)) return undefined;
+  if (min[0] > max[0] || min[1] > max[1] || min[2] > max[2]) return undefined;
+  const rawCards = Array.isArray(layout?.cards) ? layout.cards : [];
+  const cards: KernelMeshCardProjectionDesc[] = [];
+  for (const c of rawCards) {
+    if (cards.length >= 32) break;
+    const normalized = normalizeKernelMeshCardProjection(c);
+    if (normalized !== undefined) cards.push(normalized);
+  }
+  const twoSided = mostlyTwoSided ?? layout?.mostlyTwoSided === true;
+  if (cards.length === 0 && !twoSided) return undefined;
+  return {
+    bounds: {
+      min: [min[0], min[1], min[2]],
+      max: [max[0], max[1], max[2]],
+    },
+    cards,
+    ...(twoSided ? { mostlyTwoSided: true } : {}),
+  };
 }
 
 /** Native-only storage image. R64Uint has no portable GPUTextureFormat equivalent. */
@@ -732,12 +837,22 @@ export interface RenderKernelExecutionTarget {
   readonly supportsUniformShadowGather?: boolean;
   /** The current device enabled WGSL shader-f16. */
   readonly supportsShaderF16?: boolean;
+  /** Enabled device features; adapter support alone is insufficient. */
+  readonly textureCompressionBc?: boolean;
+  readonly textureCompressionEtc2?: boolean;
+  readonly textureCompressionAstc?: boolean;
+  readonly float32Filterable?: boolean;
+  timestampPeriodNanoseconds?(): number | undefined;
   /** False only for known empty scene probe and planar bindings. Unknown keeps the full path. */
   readonly hasSceneReflectionBindings?: boolean | undefined;
   /** Whether this backend carries forward-extras bindings (`17..=21`: HZB, SSR history, SSAO mask, probes). */
   readonly supportsForwardExtras?: boolean | (() => boolean);
   /** Whether this backend carries extended-lighting bindings (`8..=13, 15`: light functions, cookies, IES, cloud shadow). */
   readonly supportsExtendedLighting?: boolean | (() => boolean);
+  /** Enabled typed reads and writes for single-sample 16-bit float storage textures. */
+  readonly supportsR16FloatStorageLoad?: boolean | (() => boolean);
+  readonly supportsRg16FloatStorageLoad?: boolean | (() => boolean);
+  readonly supportsRgba16FloatStorageLoad?: boolean | (() => boolean);
   readonly supportsDepth32FloatStencil8?: boolean | (() => boolean);
   readonly supportsRg11b10ufloatRenderable?: boolean | (() => boolean);
   /** Whether the adapter supports `texture_depth_cube_array` (`@binding(23)` point shadows). */
@@ -759,6 +874,8 @@ export interface RenderKernelExecutionTarget {
   readonly supportsSceneAccel?: boolean | (() => boolean);
   /** Updates runtime camera-centered TLAS culling policy for hardware ray tracing. */
   setRtCullConfig?(config: KernelRtCullConfig | undefined): void;
+  /** Latest native Lumen HWRT, Surface Cache, and Skinned RT runtime telemetry snapshot. */
+  getLumenRuntimeStats?(): KernelLumenRuntimeStats | undefined;
   /** Binds Group 2 typed shadow arrays (`@binding(2)` CSM, `@binding(22)` Spot, `@binding(23)` Point); 0 restores fallback. */
   setSceneShadowArrays?(
     csmTexId: TextureId | 0,
@@ -847,6 +964,137 @@ export interface RenderKernelExecutionTarget {
   beginObserverFrame?(): void;
   /** Ends an observer frame scope and fires `frameSubmitted` once if any GPU work submitted. */
   endObserverFrame?(): void;
+}
+
+/** UE 5.9.0-aligned Surface Cache telemetry snapshot (15 core fields + occupancy & oversubscription). */
+export interface KernelSurfaceCacheStats {
+  readonly atlasSize: number;
+  readonly meshCardsCount: number;
+  readonly cardsCount: number;
+  readonly pagesCount: number;
+  readonly capturedThisFrame: number;
+  readonly culledCards: number;
+  readonly downgradedCards: number;
+  readonly evictedPages: number;
+  readonly feedbackRequestsReceived: number;
+  readonly feedbackHiresUpgrades: number;
+  readonly feedbackHiresDowngrades: number;
+  readonly exposureEpochRecaches: number;
+  readonly occupiedTexels: number;
+  readonly totalTexels: number;
+  readonly estimatedAtlasVramBytes: number;
+  readonly atlasOccupancy: number;
+  readonly oversubscribed: boolean;
+}
+
+/** Dynamic RT geometry & skeletal skinning telemetry snapshot (11 fields matching Rust `SkinnedRtStats`). */
+export interface KernelSkinnedRtStats {
+  readonly activePoseCount: number;
+  readonly skinnedVbBytes: number;
+  readonly totalVertexDispatches: number;
+  readonly totalTriangleDispatches: number;
+  readonly totalDynamicBlasBuilds: number;
+  readonly totalBlasRefits: number;
+  readonly totalPeriodicRebuilds: number;
+  readonly totalRawTriDispatches: number;
+  readonly totalWpoDispatches: number;
+  readonly totalDynamicBlasSkipped: number;
+  readonly totalDynamicPrimitivesSkipped: number;
+}
+
+/** GPU-written 64-byte `rc_stats` counters (`setup-indirect.wgsl`, 15 active u32 words). */
+export interface KernelRadianceCacheStats {
+  readonly frameIndex: number;
+  readonly maxProbes: number;
+  readonly activeProbes: number;
+  readonly freeProbes: number;
+  readonly allocatedThisFrame: number;
+  readonly freedThisFrame: number;
+  readonly tracedThisFrame: number;
+  readonly overflowCount: number;
+  readonly bucket0Count: number;
+  readonly bucket0Downsample: number;
+  readonly allocPtr: number;
+  readonly freeTop: number;
+  readonly maxUpdateBucket: number;
+  readonly maxTraceCostFromMaxBucket: number;
+  readonly octRes: number;
+}
+
+/** Unified kernel-side Lumen HWRT + Surface Cache + Skinned RT telemetry snapshot. */
+export interface KernelLumenRuntimeStats {
+  readonly rayQuery: boolean;
+  readonly rtBlasCount: number;
+  readonly rtCompactedBlasCount: number;
+  readonly rtTlasInstanceCount: number;
+  readonly rtFarFieldInstanceCount: number;
+  readonly rtTriangleCount: number;
+  readonly surfaceCache: KernelSurfaceCacheStats;
+  readonly skinnedRt: KernelSkinnedRtStats;
+}
+
+export const EMPTY_KERNEL_SURFACE_CACHE_STATS: KernelSurfaceCacheStats = Object.freeze({
+  atlasSize: 0,
+  meshCardsCount: 0,
+  cardsCount: 0,
+  pagesCount: 0,
+  capturedThisFrame: 0,
+  culledCards: 0,
+  downgradedCards: 0,
+  evictedPages: 0,
+  feedbackRequestsReceived: 0,
+  feedbackHiresUpgrades: 0,
+  feedbackHiresDowngrades: 0,
+  exposureEpochRecaches: 0,
+  occupiedTexels: 0,
+  totalTexels: 0,
+  estimatedAtlasVramBytes: 0,
+  atlasOccupancy: 0,
+  oversubscribed: false,
+});
+
+export const EMPTY_KERNEL_SKINNED_RT_STATS: KernelSkinnedRtStats = Object.freeze({
+  activePoseCount: 0,
+  skinnedVbBytes: 0,
+  totalVertexDispatches: 0,
+  totalTriangleDispatches: 0,
+  totalDynamicBlasBuilds: 0,
+  totalBlasRefits: 0,
+  totalPeriodicRebuilds: 0,
+  totalRawTriDispatches: 0,
+  totalWpoDispatches: 0,
+  totalDynamicBlasSkipped: 0,
+  totalDynamicPrimitivesSkipped: 0,
+});
+
+/** Returns true when Surface Cache atlas occupancy exceeds 95% or OOM downgrades/evictions occurred. */
+export function isSurfaceCacheAtlasOversubscribed(
+  stats: Pick<KernelSurfaceCacheStats, 'atlasOccupancy' | 'downgradedCards' | 'evictedPages'>,
+): boolean {
+  return stats.atlasOccupancy > 0.95 || stats.downgradedCards > 0 || stats.evictedPages > 0;
+}
+
+/** Decodes the 64-byte GPU `rc_stats` readback buffer emitted by `setup-indirect.wgsl`. */
+export function decodeRadianceCacheStats(bytes: Uint8Array): KernelRadianceCacheStats | undefined {
+  if (bytes.byteLength < 60) return undefined;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    frameIndex: view.getUint32(0, true),
+    maxProbes: view.getUint32(4, true),
+    activeProbes: view.getUint32(8, true),
+    freeProbes: view.getUint32(12, true),
+    allocatedThisFrame: view.getUint32(16, true),
+    freedThisFrame: view.getUint32(20, true),
+    tracedThisFrame: view.getUint32(24, true),
+    overflowCount: view.getUint32(28, true),
+    bucket0Count: view.getUint32(32, true),
+    bucket0Downsample: view.getUint32(36, true),
+    allocPtr: view.getUint32(40, true),
+    freeTop: view.getUint32(44, true),
+    maxUpdateBucket: view.getUint32(48, true),
+    maxTraceCostFromMaxBucket: view.getUint32(52, true),
+    octRes: view.getUint32(56, true),
+  };
 }
 
 /** UE 5.9.0 `RayTracing::ECullingMode` (`r.RayTracing.Culling`). */

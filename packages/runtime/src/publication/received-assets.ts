@@ -13,7 +13,7 @@ import {
   type PublishedAssetPatch,
   prepareAssetPatch,
 } from './asset-patch';
-import { RenderPublicationError } from './record';
+import { materialReferenceFields, RenderPublicationError } from './record';
 
 type LocalHandles = { get(sourceHandle: number): pkg0.AssetHandle | undefined };
 export type ReceivedTargetSources = (key: string) => unknown | undefined;
@@ -27,20 +27,10 @@ function targetSourceKey(value: Record<string, unknown>): string | undefined {
 export function receivedAssetRank(value: pkg0.Asset): number {
   const kind = (value as { readonly kind?: string }).kind;
   if (kind === 'terrain') return 4;
-  if (kind === 'mesh') return 3;
-  if (kind === 'material' || kind === 'font') return 2;
+  // Bind texture GUIDs before their volume material, and the material before any instance.
+  if (kind === 'mesh' || kind === 'cloud-material-instance') return 3;
+  if (kind === 'material' || kind === 'font' || kind === 'cloud-material') return 2;
   return kind === 'texture' || kind === 'texture-generator' ? 0 : 1;
-}
-function materialReferenceFields(assets: AssetRegistry, material: pkg0.MaterialAsset): Set<string> {
-  const fields = new Set<string>();
-  for (const pass of material.passes ?? [])
-    for (const name of assets.materialShaderTextureFieldNames(pass.program.module) ?? [])
-      fields.add(name);
-  for (const parameter of material.parameters ?? []) {
-    if (pkg0.isMaterialTextureParameterType(parameter.type)) fields.add(parameter.name);
-    else fields.delete(parameter.name);
-  }
-  return fields;
 }
 function localReference(
   value: unknown,

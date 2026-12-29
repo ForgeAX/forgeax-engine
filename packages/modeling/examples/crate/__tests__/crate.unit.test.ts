@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { definePackageId, executePackBuild } from '@forgeax/engine-pack/source';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { triangleSet } from '../../../src/__tests__/contract';
 import { buildCrate, CRATE_DEFAULTS } from '../crate';

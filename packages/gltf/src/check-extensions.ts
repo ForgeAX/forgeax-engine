@@ -39,6 +39,7 @@ export const EXTENSION_ALLOWLIST: readonly string[] = [
   'KHR_materials_transmission',
   'KHR_materials_ior',
   'KHR_materials_volume',
+  'KHR_materials_dispersion',
   'KHR_materials_clearcoat',
   'KHR_materials_anisotropy',
   'KHR_materials_sheen',

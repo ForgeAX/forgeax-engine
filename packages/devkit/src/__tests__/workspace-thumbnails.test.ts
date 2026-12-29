@@ -261,3 +261,61 @@ it('admits only bounded unique GUID batches through the advertised tool schema',
   expect(parse({ projectId: 'p', guids: [...guids, '32'] }).ok).toBe(false);
   expect(parse({ projectId: 'p', guids: ['first', 'first'] }).ok).toBe(false);
 });
+
+it('starts scanning once project transitions from starting to running', async () => {
+  const f = await fixture();
+  const runningStatus = f.runtime.project.status;
+  Object.assign(f.runtime.project, {
+    status: {
+      phase: 'starting' as const,
+      sessionId: 'thumbnail-session',
+      generation: 1,
+      browserGeneration: 1,
+      document: runningStatus.document,
+    },
+  });
+  const owner = f.make();
+  owner.refresh();
+  expect((await owner.read(['first'])).thumbnails[0]?.state).toBe('unsupported');
+  expect(f.readInputs).not.toHaveBeenCalled();
+
+  Object.assign(f.runtime.project, { status: runningStatus });
+  const initialRead = await owner.read(['first']);
+  expect(initialRead.thumbnails[0]?.state).not.toBe('unsupported');
+  await vi.waitFor(async () =>
+    expect((await owner.read(['first'])).thumbnails[0]?.state).toBe('ready'),
+  );
+});
+
+it('stays lazy until a consumer requests thumbnails and pauses background drain during Play', async () => {
+  const f = await fixture();
+  const runtimeWithPlay: Parameters<typeof createWorkspaceThumbnails>[0] & {
+    play?: Parameters<typeof createWorkspaceThumbnails>[0]['play'];
+  } = { project: f.runtime.project };
+  const owner = createWorkspaceThumbnails(runtimeWithPlay, f.changed, {
+    readInputs: f.readInputs,
+    createBatch: f.createBatch,
+  });
+
+  // Without a prior read, refreshIfRequested must not eagerly spawn background scanning/capture.
+  expect(owner.refreshIfRequested()).toBe(false);
+  expect(f.readInputs).not.toHaveBeenCalled();
+  expect(f.createBatch).not.toHaveBeenCalled();
+
+  // While Play is active, read() queues work without spawning the background thumbnail Chromium.
+  runtimeWithPlay.play = {
+    phase: 'running',
+  } as NonNullable<Parameters<typeof createWorkspaceThumbnails>[0]['play']>;
+  expect((await owner.read(['first'])).thumbnails[0]?.state).toBe('queued');
+  await vi.waitFor(() => expect(f.readInputs).toHaveBeenCalledTimes(1));
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  expect(f.createBatch).not.toHaveBeenCalled();
+
+  // Stopping Play and resuming drain completes the queued thumbnail cleanly.
+  runtimeWithPlay.play = undefined;
+  owner.resumeDrain();
+  await vi.waitFor(async () =>
+    expect((await owner.read(['first'])).thumbnails[0]?.state).toBe('ready'),
+  );
+  expect(f.createBatch).toHaveBeenCalledTimes(1);
+});

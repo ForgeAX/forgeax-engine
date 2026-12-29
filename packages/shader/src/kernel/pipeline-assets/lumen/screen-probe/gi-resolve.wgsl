@@ -53,7 +53,7 @@ const FAST_UPDATE_INV_FRACTION: f32 = 10.0;
 const MAX_FAST_UPDATE_MODE: f32 = 0.9;
 const FULL_RES_JITTER_WIDTH: f32 = 1.0;
 const SHORT_AO_MIN_VIS: f32 = 0.03;
-const SP_MAX_ADAPTIVE_SLOTS_PER_TILE: u32 = 4u;
+const SP_MAX_ADAPTIVE_SLOTS_PER_TILE: u32 = 16u;
 
 const TILE_FLAG_HAS_OPAQUE: u32 = 1u;
 const TILE_FLAG_HAS_COMPLEX_MAT: u32 = 2u;
@@ -91,6 +91,30 @@ struct SpSh3Rgb {
 fn sp_tile_jitter(frame_u: u32, tile_size: i32) -> vec2<i32> {
   let s = lumen_sobol8(frame_u);
   return clamp(vec2<i32>(floor(s * f32(tile_size))), vec2<i32>(0), vec2<i32>(tile_size - 1));
+}
+
+// UE 5.9.0 StochasticLightingTileClassification.usf:813: exact previous-frame camera distance
+// from 3D velocity (previous DeviceZ in t_scene_velocity.y + prev_inv_view_proj), eliminating the
+// 3x depth-threshold hack for moving objects.
+fn sp_expected_prev_dist(
+  uv: vec2<f32>,
+  prev_uv: vec2<f32>,
+  curr_wp: vec3<f32>,
+  has_obj_vel: bool,
+) -> f32 {
+  var prev_wp = curr_wp;
+  if (has_obj_vel) {
+    let v_dims = vec2<i32>(textureDimensions(t_scene_velocity, 0));
+    let vp = clamp(vec2<i32>(uv * vec2<f32>(v_dims)), vec2<i32>(0), v_dims - vec2<i32>(1));
+    let vel_y = textureLoad(t_scene_velocity, vp, 0).y;
+    if (vel_y != 0u && vel_y != SCENE_VELOCITY_INVALID_DEPTH) {
+      let prev_z = lumen_decode_scene_velocity_prev_depth(vel_y);
+      if (prev_z > 0.0 && prev_z <= 1.0) {
+        prev_wp = lumen_reconstruct_world(prev_uv, prev_z, u_lumen.prev_inv_view_proj);
+      }
+    }
+  }
+  return max(length(prev_wp - u_lumen.prev_cam_pos.xyz), 0.1);
 }
 
 fn zero_sp_sh3() -> SpSh3Rgb {
@@ -293,20 +317,23 @@ fn eval_irradiance_field_sample(
     let v_local = vec3<f32>(dot(view_dir, onb[0]), dot(view_dir, onb[1]), max(ndv, 0.01));
     let r_eff = select(max(roughness, 0.20), max(roughness, 0.12), is_clearcoat);
     let a2 = r_eff * r_eff;
+    // Each of the 4 GGX VNDF samples covers a sub-cone of the lobe; using the full-lobe
+    // atan(3 * a2) on top of 4-tap VNDF double-convolves rough specular into mip 2.
+    let cone_half_angle = atan(a2 * 0.5);
     let frame_u = u32(u_lumen.screen_frame.z);
     let bn_base = lumen_upsample_blue_noise(px + vec2<i32>(37, 13), frame_u);
     var spec_tm = vec3<f32>(0.0);
     for (var s_i = 0u; s_i < 4u; s_i = s_i + 1u) {
       let h2 = fract(bn_base + lumen_hammersley(s_i, 4u));
       let h_loc = sample_ggx_vndf(v_local, a2, vec2<f32>(h2.x * 0.9, h2.y));
-      let h_w = normalize(onb * h_loc);
+      let h_w = lumen_safe_normalize(onb * h_loc, wn);
       var rd_s = reflect(-view_dir, h_w);
       if (dot(rd_s, wn) <= 0.02) {
-        rd_s = normalize(mix(reflect(-view_dir, wn), wn, 0.25));
+        rd_s = lumen_safe_normalize(mix(reflect(-view_dir, wn), wn, 0.25), wn);
       }
-      rd_s = normalize(rd_s);
+      rd_s = lumen_safe_normalize(rd_s, wn);
       let stoch_s = vec3<f32>(h2.x, h2.y, fract(h2.x * 1.6180339 + h2.y * 2.7182818));
-      let rc_s = sample_rc_radiance_parallax(wp, wn, rd_s, stoch_s, u_lumen);
+      let rc_s = sample_rc_radiance_parallax_cone(wp, wn, rd_s, stoch_s, cone_half_angle, u_lumen);
       let tap_rad = select(curr_irr, rc_s.rgb * pre_exp, rc_s.a > 0.0005);
       spec_tm += lumen_tonemap_lighting(tap_rad);
     }
@@ -351,11 +378,15 @@ fn resolve_probe_corner(
     nearest_mov = best_mov;
   }
 
-  if (best_w < 0.005) {
+  if (best_w < 0.01) {
     let num_adapt = min(sp_adaptive_header[tidx], SP_MAX_ADAPTIVE_SLOTS_PER_TILE);
+    let max_probes = arrayLength(&sp_probe_hdr1);
     for (var a = 0u; a < num_adapt; a = a + 1u) {
       let a_idx = sp_adaptive_indices[tidx * SP_MAX_ADAPTIVE_SLOTS_PER_TILE + a];
       let g_idx = uniform_count + a_idx;
+      if (g_idx >= max_probes) {
+        continue;
+      }
       let ah1 = sp_probe_hdr1[g_idx];
       if (ah1.w < 0.5) {
         continue;
@@ -387,9 +418,15 @@ fn resolve_probe_corner(
   return GiProbeCorner(best_pc, best_w, best_fb, best_mov, nearest_pc, nearest_mov, nearest_rel_pd);
 }
 
+// UE 5.9.0 LumenScreenProbeGather.usf:885-928 InterpolateFromScreenProbes:
+// Blends ALL valid corner/adaptive probes weighted by cand_cw when !stochastic_interp (Epic/Cine),
+// or evaluates the single stochastically-selected probe when stochastic_interp (High tier).
 fn eval_sp_rough_spec(
   px: vec2<i32>,
-  picked_pc: vec2<i32>,
+  cand_pc: array<vec2<i32>, 4>,
+  cand_cw: array<f32, 4>,
+  stochastic_interp: bool,
+  pick_idx: i32,
   wn: vec3<f32>,
   view_dir: vec3<f32>,
   ndv: f32,
@@ -408,13 +445,28 @@ fn eval_sp_rough_spec(
   for (var s_i = 0u; s_i < 4u; s_i = s_i + 1u) {
     let h2 = fract(bn_base + lumen_hammersley(s_i, 4u));
     let h_loc = sample_ggx_vndf(v_local, a2, vec2<f32>(h2.x * 0.9, h2.y));
-    let h_w = normalize(onb * h_loc);
+    let h_w = lumen_safe_normalize(onb * h_loc, wn);
     var rd_s = reflect(-view_dir, h_w);
     if (dot(rd_s, wn) <= 0.02) {
-      rd_s = normalize(mix(reflect(-view_dir, wn), wn, 0.25));
+      rd_s = lumen_safe_normalize(mix(reflect(-view_dir, wn), wn, 0.25), wn);
     }
-    rd_s = normalize(rd_s);
-    let tap_rad = sample_sp_oct_mip(picked_pc, rd_s, spec_mip, atlas_f);
+    rd_s = lumen_safe_normalize(rd_s, wn);
+    var tap_rad = vec3<f32>(0.0);
+    if (stochastic_interp) {
+      tap_rad = sample_sp_oct_mip(cand_pc[pick_idx], rd_s, spec_mip, atlas_f);
+    } else {
+      var w_acc = 0.0;
+      for (var c = 0; c < 4; c = c + 1) {
+        let cw = cand_cw[c];
+        if (cw > 1e-4) {
+          tap_rad += sample_sp_oct_mip(cand_pc[c], rd_s, spec_mip, atlas_f) * cw;
+          w_acc += cw;
+        }
+      }
+      if (w_acc > 1e-4) {
+        tap_rad = tap_rad / w_acc;
+      }
+    }
     spec_tm += lumen_tonemap_lighting(tap_rad);
   }
   return lumen_inverse_tonemap_lighting(spec_tm * 0.25);
@@ -513,7 +565,7 @@ fn eval_screen_probe_sample(
     }
   }
 
-  let use_strict = w_sum >= 0.005;
+  let use_strict = w_sum >= 0.01;
   let total_w = select(fb_w_sum, w_sum, use_strict);
   var curr_irr = vec3<f32>(0.0);
   var curr_bf = vec3<f32>(0.0);
@@ -521,22 +573,61 @@ fn eval_screen_probe_sample(
   var lighting_is_moving = 0.0;
   var lighting_valid = true;
 
-  if (total_w > 0.005) {
+  if (total_w > 0.01) {
     let inv_tw = 1.0 / total_w;
-    var picked_pc = cand_pc[0];
-    var best_cw = -1.0;
-    if (use_sh3) {
+    let norm_w = array<f32, 4>(
+      select(cand_fb_w[0], cand_w[0], use_strict) * inv_tw,
+      select(cand_fb_w[1], cand_w[1], use_strict) * inv_tw,
+      select(cand_fb_w[2], cand_w[2], use_strict) * inv_tw,
+      select(cand_fb_w[3], cand_w[3], use_strict) * inv_tw,
+    );
+    // UE 5.9.0 LumenScreenProbeGather.usf:920-928,1278-1315 STOCHASTIC_PROBE_INTERPOLATION:
+    // Bit 3 of u_lumen.refl_extra.w enables stochastic 1-probe selection at High tier (spDownsampleFactor >= 32).
+    // Epic/Cine blends ALL valid corner/adaptive probes for BOTH diffuse and rough specular (no argmax seams).
+    let stochastic_interp = (u32(u_lumen.refl_extra.w) & 8u) != 0u;
+    var pick_idx = 0;
+
+    if (stochastic_interp) {
+      let rand_s = min(lumen_upsample_blue_noise(px + vec2<i32>(19, 43), frame_u).x, 0.999);
+      if (rand_s >= norm_w[0] + norm_w[1] + norm_w[2]) {
+        pick_idx = 3;
+      } else if (rand_s >= norm_w[0] + norm_w[1]) {
+        pick_idx = 2;
+      } else if (rand_s >= norm_w[0]) {
+        pick_idx = 1;
+      } else {
+        pick_idx = 0;
+      }
+      if (norm_w[pick_idx] <= 1e-5) {
+        for (var c = 0; c < 4; c = c + 1) {
+          if (norm_w[c] > 1e-5) {
+            pick_idx = c;
+            break;
+          }
+        }
+      }
+      let picked_pc = cand_pc[pick_idx];
+      lighting_is_moving = cand_mov[pick_idx];
+      if (use_sh3) {
+        let picked_sh = load_sp_sh3(picked_pc);
+        curr_irr = evaluate_sp_sh3_irradiance(wn, 1.0, picked_sh);
+        if (!tile_simple_diffuse && has_backface_diffuse) {
+          curr_bf = evaluate_sp_sh3_irradiance(-wn, 1.0, picked_sh);
+        }
+      } else {
+        curr_irr = sample_sp_irradiance_6x6(picked_pc, wn, irr_dims);
+        if (!tile_simple_diffuse && has_backface_diffuse) {
+          curr_bf = sample_sp_irradiance_6x6(picked_pc, -wn, irr_dims);
+        }
+      }
+    } else if (use_sh3) {
       // UE 5.9.0 IrradianceFormat == 0 (SH3): linearly blend 4 probes' SH3 vectors, then evaluate once.
       var blended_sh = zero_sp_sh3();
       for (var c = 0; c < 4; c = c + 1) {
-        let cw = select(cand_fb_w[c], cand_w[c], use_strict) * inv_tw;
+        let cw = norm_w[c];
         if (cw > 1e-4) {
           blended_sh = add_sp_sh3_weighted(blended_sh, load_sp_sh3(cand_pc[c]), cw);
           lighting_is_moving += cand_mov[c] * cw;
-          if (cw > best_cw) {
-            best_cw = cw;
-            picked_pc = cand_pc[c];
-          }
         }
       }
       curr_irr = evaluate_sp_sh3_irradiance(wn, 1.0, blended_sh);
@@ -546,7 +637,7 @@ fn eval_screen_probe_sample(
     } else {
       // UE 5.9.0 IrradianceFormat == 1 (Oct 6x6+2): bilinearly sample octahedral irradiance atlas.
       for (var c = 0; c < 4; c = c + 1) {
-        let cw = select(cand_fb_w[c], cand_w[c], use_strict) * inv_tw;
+        let cw = norm_w[c];
         if (cw > 1e-4) {
           curr_irr += sample_sp_irradiance_6x6(cand_pc[c], wn, irr_dims) * cw;
           if (!tile_simple_diffuse && has_backface_diffuse) {
@@ -554,15 +645,14 @@ fn eval_screen_probe_sample(
             curr_bf += sample_sp_irradiance_6x6(cand_pc[c], -wn, irr_dims) * cw;
           }
           lighting_is_moving += cand_mov[c] * cw;
-          if (cw > best_cw) {
-            best_cw = cw;
-            picked_pc = cand_pc[c];
-          }
         }
       }
     }
     if (!tile_simple_diffuse && want_rough_spec) {
-      curr_rough_spec = eval_sp_rough_spec(px, picked_pc, wn, view_dir, ndv, roughness, is_clearcoat, atlas_f, frame_u);
+      curr_rough_spec = eval_sp_rough_spec(
+        px, cand_pc, norm_w, stochastic_interp, pick_idx,
+        wn, view_dir, ndv, roughness, is_clearcoat, atlas_f, frame_u,
+      );
     } else {
       curr_rough_spec = curr_irr;
     }
@@ -604,7 +694,13 @@ fn cs_main(
   let in_bounds = px.x < out_dims.x && px.y < out_dims.y;
   let mode_code = u32(u_lumen.gi_params.z + 0.5);
   let refl_on = u_lumen.refl_params.z > 0.5;
-  let refl_hist_valid = u_lumen.refl_params.z > 1.5;
+  let rough_spec_out_dims = vec2<i32>(textureDimensions(out_rough_spec));
+  let write_rough_spec = rough_spec_out_dims.x >= out_dims.x && rough_spec_out_dims.y >= out_dims.y;
+  let rough_spec_hist_dims = vec2<i32>(textureDimensions(t_rough_spec_hist, 0));
+  // Rough specular is produced whenever GI is active (regardless of dedicated reflectionsEnabled),
+  // so toggling reflectionsEnabled false -> true retains full rough-spec history without a 1-frame drop.
+  let rough_spec_hist_valid =
+    rough_spec_hist_dims.x == out_dims.x && rough_spec_hist_dims.y == out_dims.y;
 
   let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
   let n_dims = vec2<i32>(textureDimensions(t_normal, 0));
@@ -625,19 +721,19 @@ fn cs_main(
 
   if (in_bounds) {
     if (mode_code == 0u) {
-      store_empty_gi(px, refl_on);
+      store_empty_gi(px, write_rough_spec);
     } else {
       uv = (vec2<f32>(px) + vec2<f32>(0.5)) / max(vec2<f32>(out_dims), vec2<f32>(1.0));
       dp = clamp(vec2<i32>(uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
       depth = textureLoad(t_depth, dp, 0);
       if (depth <= 0.0) {
-        store_empty_gi(px, refl_on);
+        store_empty_gi(px, write_rough_spec);
       } else {
         let np = clamp(vec2<i32>(uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
         let raw_n4 = textureLoad(t_normal, np, 0);
         raw_n = raw_n4.xyz;
         if (dot(raw_n, raw_n) < 1e-4) {
-          store_empty_gi(px, refl_on);
+          store_empty_gi(px, write_rough_spec);
         } else {
           pixel_valid = true;
           shading_model = u32(max(raw_n4.w, 0.0) + 0.5);
@@ -647,10 +743,13 @@ fn cs_main(
           has_backface_diffuse = lumen_has_backface_diffuse(shading_model);
           let mrp = clamp(vec2<i32>(uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
           roughness = clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0);
-          // UE 5.9.0 P0-A #6: Force rough specular for ClearCoat so smooth bottom layers never get flat diffuse irradiance.
-          want_rough_spec =
-            refl_on &&
+          // UE 5.9.0 P0-A #6 + P0-03: Force rough specular for ClearCoat, and evaluate rough specular
+          // for all glossy/metallic surfaces (< 0.85) when GI=ON / Reflections=OFF so metals never turn black.
+          let want_rough_spec_refl =
             (is_clearcoat || (roughness < 0.85 && roughness > max(max_rough - 0.12, 0.04)));
+          want_rough_spec =
+            write_rough_spec &&
+            select(is_clearcoat || roughness < 0.85, want_rough_spec_refl, refl_on);
 
           let is_complex = is_clearcoat || is_foliage || has_backface_diffuse || want_rough_spec;
           let pflags = TILE_FLAG_HAS_OPAQUE | select(0u, TILE_FLAG_HAS_COMPLEX_MAT, is_complex);
@@ -674,7 +773,7 @@ fn cs_main(
   let depth_uv = (vec2<f32>(dp) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
   let wp = lumen_reconstruct_world(depth_uv, depth, u_lumen.inv_view_proj);
   let cam_dist_now = length(wp - u_lumen.cam_pos_maxdist.xyz);
-  let view_dir = normalize(u_lumen.cam_pos_maxdist.xyz - wp);
+  let view_dir = lumen_safe_normalize(u_lumen.cam_pos_maxdist.xyz - wp, wn);
   let ndv = clamp(dot(wn, view_dir), 0.0, 1.0);
 
   // UE 5.9.0 LumenScreenSpaceBentNormal.cpp:137-143 (r.Lumen.ScreenProbeGather.ShortRangeAO.ApplyDuringIntegration = 0):
@@ -702,10 +801,18 @@ fn cs_main(
     );
   }
 
-  var out_irr = sample_gi.irr;
-  var out_bf_irr = sample_gi.backface_irr;
-  var out_bn_occ = curr_bn_occ;
-  var out_spec = sample_gi.rough_spec;
+  let curr_irr_safe = lumen_sanitize_rgb(sample_gi.irr);
+  let curr_bf_safe = lumen_sanitize_rgb(sample_gi.backface_irr);
+  let curr_spec_safe = lumen_sanitize_rgb(sample_gi.rough_spec);
+  let curr_bn_safe = vec3<f32>(
+    lumen_sanitize_f32(curr_bn_occ.x, -1.0, 1.0, wn.x),
+    lumen_sanitize_f32(curr_bn_occ.y, -1.0, 1.0, wn.y),
+    lumen_sanitize_f32(curr_bn_occ.z, -1.0, 1.0, wn.z),
+  );
+  var out_irr = curr_irr_safe;
+  var out_bf_irr = curr_bf_safe;
+  var out_bn_occ = curr_bn_safe;
+  var out_spec = curr_spec_safe;
 
   // UE 5.9.0 LumenScreenProbeGatherTemporal.usf:488-489: FastUpdateMode deadzone (x - 0.2) / 0.8.
   let raw_fast = clamp(sample_gi.lighting_is_moving * FAST_UPDATE_INV_FRACTION, 0.0, 1.0);
@@ -724,11 +831,10 @@ fn cs_main(
   if (u_lumen.refl_params.w > 0.5 && !global_reset) {
     let reproj = lumen_reproject_pixel(depth_uv, depth, t_scene_velocity, u_lumen);
     if (reproj.valid) {
-      let expected_prev_dist = max(length(wp - u_lumen.prev_cam_pos.xyz), 0.1);
+      let expected_prev_dist = sp_expected_prev_dist(depth_uv, reproj.prev_uv, wp, reproj.has_obj_vel);
       // UE 5.9.0 LumenScreenProbeGather.cpp:175-186: 0.01 default, 0.03 for foliage/subsurface.
       let dist_frac = select(0.01, 0.03, is_foliage);
-      let base_thresh = max(expected_prev_dist * dist_frac / max(mix(0.1, 1.0, ndv), 0.1), 0.02);
-      let depth_thresh = select(base_thresh, base_thresh * 3.0, reproj.has_obj_vel);
+      let depth_thresh = max(expected_prev_dist * dist_frac / max(mix(0.1, 1.0, ndv), 0.1), 0.02);
       let hf = reproj.prev_uv * vec2<f32>(out_dims) - vec2<f32>(0.5);
       let hbase = vec2<i32>(floor(hf));
       let hfrac = clamp(fract(hf), vec2<f32>(0.0), vec2<f32>(1.0));
@@ -739,7 +845,7 @@ fn cs_main(
       var h_frames = 0.0;
       var h_fast_sum = 0.0;
       var h_w_sum = 0.0;
-      let load_spec_hist = !tile_simple_diffuse && refl_hist_valid;
+      let load_spec_hist = !tile_simple_diffuse && rough_spec_hist_valid;
       let load_bf_hist = !tile_simple_diffuse && has_backface_diffuse;
       for (var hy = 0; hy <= 1; hy = hy + 1) {
         let wy = select(1.0 - hfrac.y, hfrac.y, hy == 1);
@@ -751,24 +857,26 @@ fn cs_main(
           }
           let hp = clamp(hbase + vec2<i32>(hx, hy), vec2<i32>(0), out_dims - vec2<i32>(1));
           let pg = textureLoad(t_gi_geom_hist, hp, 0);
-          if (pg.z <= 1e-3 || abs(pg.z - expected_prev_dist) >= depth_thresh) {
+          let pg_z = lumen_sanitize_f32(pg.z, 0.0, 1e7, 0.0);
+          if (pg_z <= 1e-3 || abs(pg_z - expected_prev_dist) >= depth_thresh) {
             continue;
           }
           let h_gi_raw = textureLoad(t_gi_hist, hp, 0);
-          h_irr_sum += min(h_gi_raw.rgb * prev_pre_exp_corr, vec3<f32>(65000.0)) * bilin_w;
+          h_irr_sum += lumen_sanitize_rgb(h_gi_raw.rgb * prev_pre_exp_corr) * bilin_w;
           let h_sao = textureLoad(t_short_ao_hist, hp, 0);
-          let h_sao_ao = clamp(h_sao.z, SHORT_AO_MIN_VIS, 1.0);
+          let h_sao_ao = lumen_sanitize_f32(h_sao.z, SHORT_AO_MIN_VIS, 1.0, 1.0);
           h_bn_sum += (oct_decode(h_sao.xy) * h_sao_ao) * bilin_w;
           if (load_bf_hist) {
             let h_bf_raw = textureLoad(t_backface_gi_hist, hp, 0).rgb;
-            h_bf_sum += min(h_bf_raw * prev_pre_exp_corr, vec3<f32>(65000.0)) * bilin_w;
+            h_bf_sum += lumen_sanitize_rgb(h_bf_raw * prev_pre_exp_corr) * bilin_w;
           }
           if (load_spec_hist) {
             let h_spec_raw = textureLoad(t_rough_spec_hist, hp, 0).rgb;
-            h_spec_sum += min(h_spec_raw * prev_pre_exp_corr, vec3<f32>(65000.0)) * bilin_w;
+            h_spec_sum += lumen_sanitize_rgb(h_spec_raw * prev_pre_exp_corr) * bilin_w;
           }
-          h_frames += lumen_unpack_gi_frames(pg.w) * bilin_w;
-          h_fast_sum += lumen_unpack_gi_fast(pg.w) * bilin_w;
+          let pg_w = lumen_sanitize_f32(pg.w, 0.0, 65000.0, 0.0);
+          h_frames += lumen_unpack_gi_frames(pg_w) * bilin_w;
+          h_fast_sum += lumen_unpack_gi_fast(pg_w) * bilin_w;
           h_w_sum += bilin_w;
         }
       }
@@ -778,21 +886,28 @@ fn cs_main(
         let fast_update_mode_amount = max(max(curr_fast_update, h_prev_fast), max(global_fast, local_fast));
         new_num_frames = min(h_frames * inv_hw + 1.0, GI_MAX_FRAMES_ACCUMULATED);
         new_num_frames = min(new_num_frames, (1.0 - fast_update_mode_amount) * GI_MAX_FRAMES_ACCUMULATED);
-        let alpha = select(
-          1.0 / (1.0 + new_num_frames),
-          1.0 / (1.0 + 4.0 * new_num_frames),
-          !sample_gi.lighting_valid && new_num_frames >= 1.0,
+        let alpha = clamp(
+          select(
+            1.0 / (1.0 + new_num_frames),
+            1.0 / (1.0 + 4.0 * new_num_frames),
+            !sample_gi.lighting_valid && new_num_frames >= 1.0,
+          ),
+          0.0,
+          1.0,
         );
-        out_irr = mix(h_irr_sum * inv_hw, sample_gi.irr, alpha);
+        let h_irr = lumen_sanitize_rgb(h_irr_sum * inv_hw);
+        out_irr = select(mix(h_irr, curr_irr_safe, alpha), curr_irr_safe, alpha >= 0.9999);
         // UE 5.9.0 LumenScreenProbeGatherTemporal.usf:511-534: single full-res ShortRangeAO + BentNormal EMA.
-        let clamped_hist_bn = clamp_short_ao_history(depth_uv, cam_dist_now, wn, curr_bn_occ, h_bn_sum * inv_hw);
-        out_bn_occ = mix(clamped_hist_bn, curr_bn_occ, alpha);
+        let clamped_hist_bn = clamp_short_ao_history(depth_uv, cam_dist_now, wn, curr_bn_safe, h_bn_sum * inv_hw);
+        out_bn_occ = select(mix(clamped_hist_bn, curr_bn_safe, alpha), curr_bn_safe, alpha >= 0.9999);
         if (load_bf_hist) {
-          out_bf_irr = mix(h_bf_sum * inv_hw, sample_gi.backface_irr, alpha);
+          let h_bf = lumen_sanitize_rgb(h_bf_sum * inv_hw);
+          out_bf_irr = select(mix(h_bf, curr_bf_safe, alpha), curr_bf_safe, alpha >= 0.9999);
         }
         if (load_spec_hist) {
-          out_spec = mix(h_spec_sum * inv_hw, sample_gi.rough_spec, alpha);
-        } else {
+          let h_spec = lumen_sanitize_rgb(h_spec_sum * inv_hw);
+          out_spec = select(mix(h_spec, curr_spec_safe, alpha), curr_spec_safe, alpha >= 0.9999);
+        } else if (!want_rough_spec) {
           out_spec = out_irr;
         }
       }
@@ -807,7 +922,7 @@ fn cs_main(
   textureStore(out_gi_geom, px, vec4<f32>(oct_encode(wn), cam_dist_now, lumen_pack_gi_frames_fast(new_num_frames, curr_fast_update)));
   textureStore(out_short_ao, px, vec4<f32>(oct_encode(out_bn_unit), out_ao, cam_dist_now));
   textureStore(out_backface_gi, px, vec4<f32>(lumen_quantize_fp16(out_bf_irr, q_rnd), select(0.0, 1.0, !tile_simple_diffuse && has_backface_diffuse)));
-  if (refl_on) {
+  if (write_rough_spec) {
     textureStore(out_rough_spec, px, vec4<f32>(lumen_quantize_fp16(out_spec, q_rnd), 1.0));
   }
 }

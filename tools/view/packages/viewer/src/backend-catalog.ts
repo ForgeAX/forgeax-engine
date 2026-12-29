@@ -1,6 +1,5 @@
 import type { Plugin } from '@forgeax/engine-plugin';
 import * as displayIdentity from '@forgeax/view-plugin-display/identity';
-import * as pluginsIdentity from '@forgeax/view-plugin-plugins/identity';
 
 import {
   VIEW_PLUGIN_VERSION,
@@ -11,7 +10,6 @@ import {
 const loaders = new Map<string, () => Promise<{ default: Plugin }>>([
   [VIEW_WORKSPACE_CORE.BACKEND_MODULE, () => import('@forgeax/view-workspace-core/backend')],
   [displayIdentity.BACKEND_MODULE, () => import('@forgeax/view-plugin-display/backend')],
-  [pluginsIdentity.BACKEND_MODULE, () => import('@forgeax/view-plugin-plugins/backend')],
 ]);
 
 export const VIEW_PRODUCT_BACKEND_CATALOG = new Map<string, { realm: 'host'; version: string; load: () => Promise<{ default: Plugin }> }>(

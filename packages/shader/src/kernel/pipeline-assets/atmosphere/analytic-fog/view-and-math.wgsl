@@ -17,7 +17,7 @@ struct AnalyticFogView {
   _pad_atmo: array<vec4<f32>, 7>,
   fogSky: vec4<f32>,
   // Dedicated fullscreen fog view tail (float offsets 324..327):
-  // x = Fog.sunScatter, y/z = reserved, w = frame PreExposure.
+  // x = Fog.sunScatter, y = directional exponent, z = Fog.cutoffDistance in metres, w = frame PreExposure.
   fogScatterExposure: vec4<f32>,
   _pad_tail: array<vec4<f32>, 5>,
   surfaceMipBias: vec4<f32>,
@@ -26,24 +26,6 @@ struct AnalyticFogView {
 struct FullscreenOutput {
   @builtin(position) position: vec4<f32>,
   @location(0) uv: vec2<f32>,
-};
-
-struct FogViewParams {
-  color: vec3<f32>,
-  density: f32,
-  heightFalloff: f32,
-  maxOpacity: f32,
-};
-
-struct FogRay {
-  origin: vec3<f32>,
-  direction: vec3<f32>,
-  distance: f32,
-};
-
-struct FogSample {
-  inscatter: vec3<f32>,
-  transmittance: f32,
 };
 
 __FX_TPL_0__
@@ -55,20 +37,6 @@ fn fullscreen_triangle(index: u32) -> FullscreenOutput {
   out.position = vec4<f32>(x, y, 0.0, 1.0);
   out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
   return out;
-}
-
-fn fogHeightIntegral(t: f32) -> f32 {
-  var integral = 1.0 - t * 0.5 + t * t / 6.0;
-  if abs(t) >= 0.001 {
-    integral = (1.0 - exp(-t)) / t;
-  }
-  return integral;
-}
-
-fn fogOpticalDepth(params: FogViewParams, ray: FogRay) -> f32 {
-  let rho = params.density * exp(clamp(-params.heightFalloff * ray.origin.y, -60.0, 60.0));
-  let t = clamp(params.heightFalloff * ray.direction.y * ray.distance, -60.0, 60.0);
-  return clamp(rho * ray.distance * fogHeightIntegral(t), 0.0, 80.0);
 }
 
 fn view_fog_starts_at_mirror(v: AnalyticFogView) -> bool {
@@ -119,14 +87,12 @@ fn height_fog_with_source(v: AnalyticFogView, worldPos: vec3<f32>, source: vec3<
     let opacity = three_fog_opacity(v, worldPos, distance);
     return FogSample(source * opacity, 1.0 - opacity);
   }
-  let params = FogViewParams(
-    v.fogColorDensity.xyz,
-    v.fogColorDensity.w,
-    v.fogHeightOpacity.x,
-    v.fogHeightOpacity.y,
-  );
-  let opacity = params.maxOpacity * (1.0 - exp(-fogOpticalDepth(params, FogRay(origin, delta / distance, distance))));
-  return FogSample(source * opacity, 1.0 - opacity);
+  if v.fogScatterExposure.z > 0.0 && distance > v.fogScatterExposure.z { return FogSample(vec3f(0),1.0); }
+  let density = height_fog_density(v.fogColorDensity.w,-v.fogHeightOpacity.x*origin.y);
+  let integral = density * fogHeightIntegral(v.fogHeightOpacity.x * delta.y);
+  let lights = HeightFogLights(vec4f(-v.lightDir,v.fogScatterExposure.x),vec4f(v.lightColor,0),
+    vec4f(0,0,0,v.fogScatterExposure.y),vec4f(0,0,0,v.fogSky.w));
+  return height_fog_integrate(source,v.fogHeightOpacity.y,integral,distance,delta / distance,lights);
 }
 
 fn height_fog(v: AnalyticFogView, worldPos: vec3<f32>) -> FogSample {
@@ -135,7 +101,7 @@ fn height_fog(v: AnalyticFogView, worldPos: vec3<f32>) -> FogSample {
   }
   var source = v.fogColorDensity.xyz;
   let strength = max(v.fogScatterExposure.x, 0.0);
-  if strength > 0.0 {
+  if strength > 0.0 && (v.fogHeightOpacity.y < 0.0 || v.fogColorDensity.w < 0.0) {
     let towards = worldPos - v.cameraPos;
     var ray = towards / max(length(towards), 0.00001);
     if v.temporalProjection.z > 0.5 {

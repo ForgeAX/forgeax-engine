@@ -1,4 +1,5 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { testAssets } from './helpers/runtime-assets';
 // Real Dawn regression for MaterialPass depthCompare 'always' in a late queue.
 //
@@ -138,7 +139,9 @@ async function renderCenter(xray: boolean): Promise<{ rgb: number[]; errors: unk
   let renderer: Renderer | undefined;
   const errors: unknown[] = [];
   try {
-    const host = await createKernelCompatRenderer(canvas);
+    const host = await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
+    });
     if (!host.ok) throw host.error;
     renderer = host.value.renderer;
     renderer.subscribe((event) => {

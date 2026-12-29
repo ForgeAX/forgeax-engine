@@ -16,12 +16,13 @@ import { PIPELINE_WGSL_ASSETS } from '../kernel/pipeline-wgsl-assets.js';
 import { KERNEL_VIEW_FLAG_IS_ORTHO } from '../kernel/shared-pbr-wgsl.js';
 import { SubmittedSkyIrradiance } from '../kernel-srp/features/atmosphere-sky-feature.js';
 import type { KernelGraphTextureHandle } from '../kernel-srp/kernel-interfaces.js';
-import type { BufferId } from '../kernel-srp/kernel-primitives.js';
+import type { BufferId, TextureId } from '../kernel-srp/kernel-primitives.js';
 
 import { KernelViewUniform, writeKernelMaterialUniform } from '../kernel-srp/shared-shaders.js';
 import {
   FALLBACK_SCENE_PCSS_OFFSET,
   FALLBACK_SCENE_UBO_FLOATS,
+  fallbackUsesPrefilteredPerspective,
   packFallbackSceneUniform,
 } from '../kernel-srp/standard-fallback-uniforms.js';
 import { resolveUniformPbrFeatureFlags } from '../kernel-srp/standard-graph-passes.js';
@@ -112,7 +113,11 @@ describe('Forward surface inputs', () => {
     packMaterialParams({ ...common, customStandardPbrOnly: true }, out);
     expect(out.slice(68, 72)).toEqual(stock.slice(68, 72));
     packMaterialParams(common, out);
-    expect(out.slice(68, 72)).toEqual(new Float32Array([0, 0, 1, 1]));
+    expect(out.slice(68, 72)).toEqual(new Float32Array([0, 0, 1, 0]));
+    packMaterialParams({ ...common, transmission: 0.9, dispersion: 0.08 }, out);
+    expect(out[71]).toBeCloseTo(0.08, 6);
+    packMaterialParams({ ...common, transmission: 0.9, dispersion: -0.5 }, out);
+    expect(out[71]).toBe(0);
   });
   it('prepares the dielectric endpoints without overwriting layered surface data', () => {
     const out = new Float32Array(80);
@@ -246,6 +251,105 @@ describe('Forward surface inputs', () => {
         }
         expect(source(direct)).toContain('kernel_encode_direct_output_rgba(');
       }
+    }
+  });
+
+  it('normalizes only directional rows in the private uniform table', () => {
+    const out = new Float32Array(FALLBACK_SCENE_UBO_FLOATS);
+    const light = { color: [1, 1, 1], intensity: 2 } as const;
+    const dir = [0, 3, 4] as const;
+    packFallbackSceneUniform(
+      out,
+      {
+        width: 1280,
+        height: 720,
+        camera: { position: [0, 0, 0], viewProj: new Float32Array(16) },
+        lights: [
+          { ...light, id: 0, kind: 'spot', direction: dir },
+          { ...light, id: 1, kind: 'directional', direction: dir },
+          { ...light, id: 2, kind: 'directional', direction: [0, 0, 0] },
+          { ...light, id: 3, kind: 'directional', direction: [0.000001, 0, 0] },
+        ],
+      },
+      undefined,
+    );
+    const row = (n: number) => out.slice(140 + n * 16, 144 + n * 16);
+    expect(row(0)).toEqual(new Float32Array([0, 0.6, 0.8, 2]));
+    expect(row(1)).toEqual(new Float32Array([0, -1, 0, 2]));
+    expect(row(2)).toEqual(row(1));
+    expect(row(3)).toEqual(new Float32Array([0, 3, 4, 2]));
+    expect(dir).toEqual([0, 3, 4]);
+  });
+
+  it('specializes only a proven perspective view with prefiltered reflections', () => {
+    const out = new Float32Array(FALLBACK_SCENE_UBO_FLOATS);
+    const viewProj = new Float32Array(16);
+    const frame = {} as KernelStandardPipelineFrame;
+    const pack = (prefiltered: boolean, hasCube = true) => {
+      packFallbackSceneUniform(
+        out,
+        {
+          width: 1280,
+          height: 720,
+          camera: { position: [0, 0, 0], viewProj },
+          lights: [],
+          envCubeTextureId: hasCube ? (1 as TextureId) : undefined,
+          envCubePrefiltered: prefiltered,
+        },
+        undefined,
+      );
+      return fallbackUsesPrefilteredPerspective(out);
+    };
+    viewProj[15] = 1;
+    expect(pack(true)).toBe(false);
+    viewProj[11] = -1;
+    viewProj[15] = 0;
+    expect(pack(false)).toBe(false);
+    expect(pack(true, false)).toBe(false);
+    expect(pack(true)).toBe(true);
+    const fast = { ...frame, uniformPrefilteredPerspective: true };
+    const common = resolveUniformPbrFeatureFlags(frame, false);
+    const special = resolveUniformPbrFeatureFlags(fast, false);
+    expect(common).not.toBe(special);
+    expect(resolveUniformPbrFeatureFlags(fast, true)).toBe(
+      resolveUniformPbrFeatureFlags(frame, true),
+    );
+    expect(getCachedUniformPbrBgl('standard', true, common)).toBe(
+      getCachedUniformPbrBgl('standard', true, special),
+    );
+    viewProj[11] = 0.0001;
+    expect(pack(true)).toBe(false);
+    viewProj[11] = 0;
+    viewProj[7] = 1;
+    expect(pack(true)).toBe(true);
+  });
+
+  it('uses the opaque fog owner for the program only and keeps transparent fog local', () => {
+    const scene = { uniformSceneColorOnly: true } as KernelStandardPipelineFrame;
+    const flags = (externalOpaqueFog?: boolean, transparent = false) =>
+      resolveUniformPbrFeatureFlags({ ...scene, externalOpaqueFog }, transparent);
+    const inline = flags(false);
+    const external = flags(true);
+    expect(external).not.toBe(inline);
+    expect(flags()).toBe(inline);
+    expect(flags(true, true)).toBe(flags(false, true));
+    for (const mode of ['standard', 'skinned', 'instanced'] as const) {
+      const layout = (features: number) => getCachedUniformPbrBgl(mode, true, features);
+      expect(layout(external)).toBe(layout(inline));
+      const source = (featureFlags: number, defaultOpaque = true) =>
+        buildKernelUniformPbrWgsl({
+          ...opaque,
+          skinned: mode === 'skinned',
+          instanced: mode === 'instanced',
+          flatShading: false,
+          defaultOpaque,
+          featureFlags,
+        });
+      expect(source(inline)).toContain('fb_apply_fog(lit_raw,');
+      expect(source(external)).not.toMatch(/fb_apply_fog|external_opaque_fog/);
+      expect(source(external)).toContain('kernel_sanitize_hdr(');
+      expect(source(external, false)).toContain('fb_apply_fog(lit_air,');
+      expect(source(flags(true, true), false)).toBe(source(flags(false, true), false));
     }
   });
 
@@ -670,4 +774,44 @@ it('keeps a single submitted sky read, rejects late or malformed data and reuses
   expect(sample('c')).toBeUndefined();
   expect(sample('c')).toBeUndefined();
   expect(reads).toBe(3);
+});
+
+it('retries a rejected SH copy and malformed results without changing the submitted sky', () => {
+  const capture = new SubmittedSkyIrradiance();
+  let attempts = 0;
+  const values = new Float32Array(28).fill(0.625);
+  const invalid = values.slice();
+  invalid[27] = Number.POSITIVE_INFINITY;
+  let result: Uint8Array | undefined;
+  const polled: number[] = [];
+  const assets = {
+    beginReadBuffer: (_id: BufferId, size: number) => {
+      expect(size).toBe(values.byteLength);
+      attempts++;
+      return attempts === 1 ? undefined : attempts;
+    },
+    pollReadBuffer: (ticket: number) => {
+      polled.push(ticket);
+      return result;
+    },
+  };
+  const sample = () => capture.resolve(assets, 1 as BufferId, 'still');
+  expect(sample()).toBeUndefined(); // rejected by the device
+  expect(sample()).toBeUndefined(); // same signature, new ticket
+  expect(sample()).toBeUndefined(); // pending; no duplicate request
+  expect(attempts).toBe(2);
+  for (const bytes of [new Uint8Array(108), new Uint8Array(invalid.buffer)]) {
+    result = bytes;
+    expect(sample()).toBeUndefined();
+    expect(capture.getCached('still')).toBeUndefined();
+    result = undefined;
+    expect(sample()).toBeUndefined();
+  }
+  expect(attempts).toBe(4);
+  result = new Uint8Array(values.buffer);
+  const accepted = sample();
+  expect(accepted).toEqual(values);
+  expect(sample()).toBe(accepted);
+  expect(polled).toEqual([2, 2, 3, 4]);
+  expect(attempts).toBe(4);
 });

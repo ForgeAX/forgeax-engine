@@ -203,6 +203,14 @@ export function styleConflictGroup(prop: string): string | null {
   return null;
 }
 
+export function needsLowerCase(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if ((c >= 65 && c <= 90) || c >= 128) return true;
+  }
+  return false;
+}
+
 export class UiStyleDeclaration {
   readonly #el: UiElement;
 
@@ -238,20 +246,21 @@ export class UiStyleDeclaration {
 
   getPropertyValue(name: string): string {
     const raw = String(name);
-    const propKey = raw.startsWith('--') ? raw : raw.toLowerCase();
+    const propKey = raw.startsWith('--') || !needsLowerCase(raw) ? raw : raw.toLowerCase();
     return this.#el.getStyleFast(propKey);
   }
 
   getPropertyPriority(name: string): string {
     const raw = String(name);
-    const propKey = raw.startsWith('--') ? raw : raw.toLowerCase();
+    const propKey = raw.startsWith('--') || !needsLowerCase(raw) ? raw : raw.toLowerCase();
     return this.#el.getStylePriority(propKey);
   }
 
   setProperty(name: string, value: string | null, priority = ''): void {
     const raw = String(name);
-    const propKey = raw.startsWith('--') ? raw : raw.toLowerCase();
-    const normPriority = priority ? String(priority).toLowerCase() : '';
+    const propKey = raw.startsWith('--') || !needsLowerCase(raw) ? raw : raw.toLowerCase();
+    const rawPriority = priority ? String(priority) : '';
+    const normPriority = needsLowerCase(rawPriority) ? rawPriority.toLowerCase() : rawPriority;
     if (normPriority !== '' && normPriority !== 'important') return;
     const isCustom = propKey.startsWith('--');
     const epochKind: 0 | 1 | 2 = isCustom
@@ -268,7 +277,7 @@ export class UiStyleDeclaration {
 
   removeProperty(name: string): string {
     const raw = String(name);
-    const propKey = raw.startsWith('--') ? raw : raw.toLowerCase();
+    const propKey = raw.startsWith('--') || !needsLowerCase(raw) ? raw : raw.toLowerCase();
     const el = this.#el;
     const isShorthand = !propKey.startsWith('--') && SHORTHAND_STYLE_PROPS.has(propKey);
     if (!isShorthand && el.styleCache?.get(propKey) === '') {

@@ -548,6 +548,16 @@ function inlineGeometryBytes(
   return toUint8View(new Float32Array(data));
 }
 
+function isResourceRetained(
+  key: string,
+  activeScopedNames: ReadonlySet<string> | undefined,
+  retainScopes: ReadonlySet<string> | undefined,
+): boolean {
+  return (
+    activeScopedNames?.has(key) === true || retainScopes?.has(scopeOfResourceKey(key)) === true
+  );
+}
+
 /**
  * Owns persistent `KernelAssetApi` resources across frames for a general `RenderFeature` plan.
  */
@@ -917,40 +927,105 @@ export class FeatureBridgeResourceRegistry {
     }
   }
 
-  sync(workItems: readonly RenderFeatureWork[], opts: FeatureBridgeResourceSyncOptions): boolean {
-    let topologyChanged = false;
-    const activeScopedNames = new Set<string>();
-    const activeSceneNames = new Set<string>();
+  private hasAnyTrackedResources(): boolean {
+    return (
+      this.buffers.size > 0 ||
+      this.textures.size > 0 ||
+      this.samplers.size > 0 ||
+      this.computePrograms.size > 0 ||
+      this.graphicsPrograms.size > 0 ||
+      this.geometryBuffers.size > 0 ||
+      this.sceneSdf.entries.size > 0 ||
+      this.sceneDepth.entries.size > 0
+    );
+  }
 
-    this.textureAliases.clear();
-    for (const work of workItems) {
+  private collectActiveScopedNames(
+    workItems: readonly RenderFeatureWork[],
+  ): Set<string> | undefined {
+    let scoped: Set<string> | undefined;
+    for (let wi = 0; wi < workItems.length; wi += 1) {
+      const work = workItems[wi];
+      if (work === undefined || work.resources.length === 0) continue;
       const scopeKey = workScopeKey(work.scope);
-      for (const r of work.resources) {
-        activeScopedNames.add(scopedResourceKey(scopeKey, r.name));
-        if (r.kind === 'scene-sdf' || r.kind === 'scene-depth') {
-          activeSceneNames.add(r.name);
+      for (let ri = 0; ri < work.resources.length; ri += 1) {
+        const r = work.resources[ri];
+        if (r === undefined) continue;
+        scoped ??= new Set<string>();
+        scoped.add(scopedResourceKey(scopeKey, r.name));
+      }
+    }
+    return scoped;
+  }
+
+  private collectActiveSceneNames(
+    workItems: readonly RenderFeatureWork[],
+  ): Set<string> | undefined {
+    if (this.sceneSdf.entries.size === 0 && this.sceneDepth.entries.size === 0) return undefined;
+    let scene: Set<string> | undefined;
+    for (let wi = 0; wi < workItems.length; wi += 1) {
+      const work = workItems[wi];
+      if (work === undefined || work.resources.length === 0) continue;
+      for (let ri = 0; ri < work.resources.length; ri += 1) {
+        const r = work.resources[ri];
+        if (r !== undefined && (r.kind === 'scene-sdf' || r.kind === 'scene-depth')) {
+          scene ??= new Set<string>();
+          scene.add(r.name);
         }
       }
     }
+    return scene;
+  }
 
-    for (const work of workItems) {
+  private syncActiveResources(
+    workItems: readonly RenderFeatureWork[],
+    opts: FeatureBridgeResourceSyncOptions,
+  ): boolean {
+    let changed = false;
+    let hasInlineGeom = false;
+    for (let wi = 0; wi < workItems.length; wi += 1) {
+      const work = workItems[wi];
+      if (work === undefined || work.resources.length === 0) continue;
       const scopeKey = workScopeKey(work.scope);
-      for (const r of work.resources) {
-        if (this.syncSingleResource(r, scopeKey, opts)) topologyChanged = true;
-      }
-    }
-    for (const work of workItems) {
-      const scopeKey = workScopeKey(work.scope);
-      for (const r of work.resources) {
+      for (let ri = 0; ri < work.resources.length; ri += 1) {
+        const r = work.resources[ri];
+        if (r === undefined) continue;
         if (r.kind === 'vertex-data' || r.kind === 'index-data') {
-          if (this.syncGeometryBuffer(r, scopeKey, opts.featureIdentity)) topologyChanged = true;
+          hasInlineGeom = true;
+          continue;
+        }
+        if (this.syncSingleResource(r, scopeKey, opts)) changed = true;
+      }
+    }
+    if (!hasInlineGeom) return changed;
+    for (let wi = 0; wi < workItems.length; wi += 1) {
+      const work = workItems[wi];
+      if (work === undefined || work.resources.length === 0) continue;
+      const scopeKey = workScopeKey(work.scope);
+      for (let ri = 0; ri < work.resources.length; ri += 1) {
+        const r = work.resources[ri];
+        if (
+          r !== undefined &&
+          (r.kind === 'vertex-data' || r.kind === 'index-data') &&
+          this.syncGeometryBuffer(r, scopeKey, opts.featureIdentity)
+        ) {
+          changed = true;
         }
       }
     }
-    if (this.pruneRemoved(activeScopedNames, activeSceneNames, opts.retainScopes)) {
-      topologyChanged = true;
-    }
-    return topologyChanged;
+    return changed;
+  }
+
+  sync(workItems: readonly RenderFeatureWork[], opts: FeatureBridgeResourceSyncOptions): boolean {
+    if (this.textureAliases.size > 0) this.textureAliases.clear();
+    const hadTracked = this.hasAnyTrackedResources();
+    const activeScoped = hadTracked ? this.collectActiveScopedNames(workItems) : undefined;
+    const activeScene = hadTracked ? this.collectActiveSceneNames(workItems) : undefined;
+    const synced = workItems.length > 0 && this.syncActiveResources(workItems, opts);
+    const pruned = hadTracked
+      ? this.pruneRemoved(activeScoped, activeScene, opts.retainScopes)
+      : false;
+    return synced || pruned;
   }
 
   private syncBuffer(
@@ -1318,61 +1393,86 @@ export class FeatureBridgeResourceRegistry {
     return true;
   }
 
-  private pruneRemoved(
-    activeScopedNames: ReadonlySet<string>,
-    activeSceneNames: ReadonlySet<string>,
+  private pruneCoreResources(
+    activeScopedNames?: ReadonlySet<string>,
     retainScopes?: ReadonlySet<string>,
   ): boolean {
     let changed = false;
-    const isRetained = (key: string): boolean =>
-      activeScopedNames.has(key) || retainScopes?.has(scopeOfResourceKey(key)) === true;
-    for (const [key, rec] of this.buffers) {
-      if (!isRetained(key)) {
-        if (rec.borrowed !== true) {
-          this.assets.destroyBuffer(rec.id);
+    if (this.buffers.size > 0) {
+      for (const [key, rec] of this.buffers) {
+        if (!isResourceRetained(key, activeScopedNames, retainScopes)) {
+          if (rec.borrowed !== true) this.assets.destroyBuffer(rec.id);
+          this.buffers.delete(key);
+          changed = true;
         }
-        this.buffers.delete(key);
-        changed = true;
       }
     }
-    for (const [key, rec] of this.textures) {
-      if (!isRetained(key)) {
-        this.assets.destroyTexture(rec.id);
-        this.textures.delete(key);
-        changed = true;
+    if (this.textures.size > 0) {
+      for (const [key, rec] of this.textures) {
+        if (!isResourceRetained(key, activeScopedNames, retainScopes)) {
+          this.assets.destroyTexture(rec.id);
+          this.textures.delete(key);
+          changed = true;
+        }
       }
     }
-    for (const [key, rec] of this.samplers) {
-      if (!isRetained(key)) {
-        this.assets.destroySampler(rec.id);
-        this.samplers.delete(key);
-        changed = true;
-      }
-    }
-    for (const [key, rec] of this.computePrograms) {
-      if (!isRetained(key)) {
-        for (const sid of rec.entryShaders.values()) this.assets.destroyShaderProgram(sid);
-        this.computePrograms.delete(key);
-        changed = true;
-      }
-    }
-    for (const [key, rec] of this.graphicsPrograms) {
-      if (!isRetained(key)) {
-        this.assets.destroyShaderProgram(rec.shaderId);
-        this.graphicsPrograms.delete(key);
-        changed = true;
-      }
-    }
-    if (this.sceneSdf.pruneRemoved(activeSceneNames)) changed = true;
-    if (this.sceneDepth.pruneRemoved(activeSceneNames)) changed = true;
-    for (const [key, rec] of this.geometryBuffers) {
-      if (!isRetained(key)) {
-        if (rec.owned) this.assets.destroyBuffer(rec.bufferId);
-        this.geometryBuffers.delete(key);
-        changed = true;
+    if (this.samplers.size > 0) {
+      for (const [key, rec] of this.samplers) {
+        if (!isResourceRetained(key, activeScopedNames, retainScopes)) {
+          this.assets.destroySampler(rec.id);
+          this.samplers.delete(key);
+          changed = true;
+        }
       }
     }
     return changed;
+  }
+
+  private pruneProgramAndGeometryResources(
+    activeScopedNames?: ReadonlySet<string>,
+    retainScopes?: ReadonlySet<string>,
+  ): boolean {
+    let changed = false;
+    if (this.computePrograms.size > 0) {
+      for (const [key, rec] of this.computePrograms) {
+        if (!isResourceRetained(key, activeScopedNames, retainScopes)) {
+          for (const sid of rec.entryShaders.values()) this.assets.destroyShaderProgram(sid);
+          this.computePrograms.delete(key);
+          changed = true;
+        }
+      }
+    }
+    if (this.graphicsPrograms.size > 0) {
+      for (const [key, rec] of this.graphicsPrograms) {
+        if (!isResourceRetained(key, activeScopedNames, retainScopes)) {
+          this.assets.destroyShaderProgram(rec.shaderId);
+          this.graphicsPrograms.delete(key);
+          changed = true;
+        }
+      }
+    }
+    if (this.geometryBuffers.size > 0) {
+      for (const [key, rec] of this.geometryBuffers) {
+        if (!isResourceRetained(key, activeScopedNames, retainScopes)) {
+          if (rec.owned) this.assets.destroyBuffer(rec.bufferId);
+          this.geometryBuffers.delete(key);
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  private pruneRemoved(
+    activeScopedNames?: ReadonlySet<string>,
+    activeSceneNames?: ReadonlySet<string>,
+    retainScopes?: ReadonlySet<string>,
+  ): boolean {
+    const core = this.pruneCoreResources(activeScopedNames, retainScopes);
+    const progs = this.pruneProgramAndGeometryResources(activeScopedNames, retainScopes);
+    const sdf = this.sceneSdf.pruneRemoved(activeSceneNames);
+    const depth = this.sceneDepth.pruneRemoved(activeSceneNames);
+    return core || progs || sdf || depth;
   }
 
   resolveComputeShader(

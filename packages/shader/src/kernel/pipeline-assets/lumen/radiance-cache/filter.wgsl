@@ -36,9 +36,10 @@ fn load_raw_oct_bilinear(probe_idx: u32, dir: vec3<f32>, oct_res: i32) -> vec4<f
       let w = wx * wy;
       let oc = oct_wrap_n(obase + vec2<i32>(ox, oy), oct_res);
       let s = textureLoad(t_rc_raw_rad, pool_base + oc, 0);
-      if (s.a > 0.0005) {
-        rad_sum += s.rgb * w;
-        d_sum += s.a * w;
+      let s_d = lumen_sanitize_f32(s.a, -65000.0, 65000.0, 0.0);
+      if (s_d > 0.0005) {
+        rad_sum += lumen_sanitize_rgb(s.rgb) * w;
+        d_sum += s_d * w;
         w_sum += w;
       }
     }
@@ -78,9 +79,10 @@ fn cs_main(
   let temp_base = rc_pool_coord(temp_slot, u_rc.params4.y, u_rc.params4.z) * oct_res;
 
   let c = textureLoad(t_rc_raw_rad, pool_base + oct_coord, 0);
+  let c_d = lumen_sanitize_f32(c.a, -65000.0, 65000.0, 0.0);
   // Preserve backface (negative alpha) and untraced (zero alpha) verbatim for rc-finalize ProbeValid.
-  if (c.a <= 0.0005) {
-    textureStore(out_rc_temp_rad, temp_base + oct_coord, c);
+  if (c_d <= 0.0005) {
+    textureStore(out_rc_temp_rad, temp_base + oct_coord, vec4<f32>(0.0, 0.0, 0.0, c_d));
     return;
   }
 
@@ -93,12 +95,12 @@ fn cs_main(
   let max_probes = u_rc.params0.z;
 
   let rd = rc_equi_area_decode((vec2<f32>(oct_coord) + vec2<f32>(0.5)) / f32(oct_res));
-  let c_hit_t = c.a;
+  let c_hit_t = c_d;
   let c_hit_pos = probe_pos + rd * c_hit_t;
   let max_dist = min(max(u_lumen.cam_pos_maxdist.w, spacing * 24.0), 250.0);
   let is_sky = c_hit_t >= 50000.0 || c_hit_t >= max_dist * 0.92;
 
-  var rad_sum = c.rgb;
+  var rad_sum = lumen_sanitize_rgb(c.rgb);
   var w_sum = 1.0;
 
   let offsets = array<vec3<i32>, 6>(
@@ -148,8 +150,9 @@ fn cs_main(
     if (is_sky) {
       let n_base = rc_pool_coord(n_idx, u_rc.params2.z, u_rc.params2.w) * oct_res;
       let ns = textureLoad(t_rc_raw_rad, n_base + oct_coord, 0);
-      if (ns.a >= 50000.0 || ns.a >= max_dist * 0.85) {
-        rad_sum += ns.rgb * 0.5;
+      let ns_d = lumen_sanitize_f32(ns.a, -65000.0, 65000.0, 0.0);
+      if (ns_d >= 50000.0 || ns_d >= max_dist * 0.85) {
+        rad_sum += lumen_sanitize_rgb(ns.rgb) * 0.5;
         w_sum += 0.5;
       }
     } else {
@@ -172,13 +175,13 @@ fn cs_main(
       }
       let ang_w = saturate((cos_ang - 0.9063) / (1.0 - 0.9063));
       let w = 0.5 * ang_w;
-      rad_sum += ns.rgb * w;
+      rad_sum += lumen_sanitize_rgb(ns.rgb) * w;
       w_sum += w;
     }
   }
 
-  var final_rad = rad_sum / w_sum;
-  var final_hit_t = c_hit_t;
+  var final_rad = lumen_sanitize_rgb(rad_sum / w_sum);
+  var final_hit_t = lumen_sanitize_f32(c_hit_t, 0.0, 65000.0, 0.0);
   // UE 5.9.0 LumenRadianceCache.usf:1026-1035: Sparse Radiance Cache temporal accumulation
   // (MaxFramesAccumulated = 4 for opaque RC, 1 for dedicated TV RC to avoid double temporal lag).
   let raw_max_frames = (u_rc.params4.w >> 8u) & 0xffu;
@@ -187,14 +190,28 @@ fn cs_main(
   let stale_epoch = (rc_epoch != 0u) && (rc_meta[probe_idx].reserved.y != rc_epoch);
   let accum_cnt = select(rc_meta[probe_idx].reserved.x, 0u, stale_epoch);
   if (accum_cnt > 0u && max_frames_u > 1u) {
-    let final_oct_res = i32(round(u_rc.params3.y)); // octRes + 2 border (10 / 18 / 34)
+    let max_mip = (u_rc.params4.w >> 16u) & 0xfu;
+    let final_oct_res = select(i32(round(u_rc.params3.y)), oct_res + 2, max_mip == 0u);
+    let rad_border = max((final_oct_res - oct_res) / 2, 1);
     let prev_base = rc_pool_coord(probe_idx, u_rc.params2.z, u_rc.params2.w) * final_oct_res;
-    let prev_s = textureLoad(t_rc_final_rad_prev, prev_base + oct_coord + vec2<i32>(1, 1), 0);
-    if (prev_s.a > 0.0005) {
-      let alpha = 1.0 / min(f32(accum_cnt) + 1.0, f32(max_frames_u));
-      final_rad = mix(max(prev_s.rgb, vec3<f32>(0.0)), final_rad, alpha);
-      final_hit_t = mix(prev_s.a, final_hit_t, alpha);
+    let prev_s = textureLoad(t_rc_final_rad_prev, prev_base + oct_coord + vec2<i32>(rad_border, rad_border), 0);
+    let prev_finite = (prev_s.a > 0.0005) && all((prev_s >= vec4<f32>(-1e30)) & (prev_s <= vec4<f32>(1e30)));
+    if (prev_finite) {
+      let prev_d = min(prev_s.a, 65000.0);
+      let cur_d = final_hit_t;
+      let prev_is_sky = prev_d >= 50000.0;
+      let cur_is_sky = cur_d >= 50000.0;
+      let sky_mismatch = prev_is_sky != cur_is_sky;
+      let depth_jump = !prev_is_sky && !cur_is_sky && (abs(prev_d - cur_d) > max(spacing, min(prev_d, cur_d) * 0.5));
+      if (!sky_mismatch && !depth_jump) {
+        let alpha = clamp(1.0 / min(f32(accum_cnt) + 1.0, f32(max_frames_u)), 0.0, 1.0);
+        let prev_rgb = lumen_sanitize_rgb(prev_s.rgb);
+        final_rad = select(mix(prev_rgb, final_rad, alpha), final_rad, alpha >= 0.9999);
+        if (!cur_is_sky) {
+          final_hit_t = select(mix(prev_d, cur_d, alpha), cur_d, alpha >= 0.9999);
+        }
+      }
     }
   }
-  textureStore(out_rc_temp_rad, temp_base + oct_coord, vec4<f32>(final_rad, final_hit_t));
+  textureStore(out_rc_temp_rad, temp_base + oct_coord, vec4<f32>(lumen_sanitize_rgb(final_rad), final_hit_t));
 }

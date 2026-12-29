@@ -45,15 +45,20 @@ struct ReflHistorySample {
   valid: bool,
 };
 
+fn refl_tap_valid_finite(v: vec4<f32>) -> bool {
+  return (v.r >= 0.0) && all((v >= vec4<f32>(-1e30)) & (v <= vec4<f32>(1e30)));
+}
+
 fn refl_pre_exp_correct_tap(h_tap: vec4<f32>, prev_pre_exp_corr: f32, pre_exp_changed: bool) -> vec4<f32> {
-  let h_rgb_corr = min(max(h_tap.rgb, vec3<f32>(0.0)) * prev_pre_exp_corr, vec3<f32>(65000.0));
+  let h_rgb_clean = lumen_sanitize_rgb(h_tap.rgb);
+  let h_rgb_corr = lumen_sanitize_rgb(h_rgb_clean * prev_pre_exp_corr);
   let h_ds_corr = refl_rgb_to_ds(h_rgb_corr);
-  var h_m2_corr = h_tap.a;
+  var h_m2_corr = lumen_sanitize_f32(h_tap.a, 0.0, 65000.0, 0.0);
   if (pre_exp_changed) {
-    let old_l = max(lumen_luma(refl_rgb_to_ds(max(h_tap.rgb, vec3<f32>(0.0)))), 1e-4);
+    let old_l = max(lumen_luma(refl_rgb_to_ds(h_rgb_clean)), 1e-4);
     let new_l = lumen_luma(h_ds_corr);
     let ratio = new_l / old_l;
-    h_m2_corr = h_tap.a * (ratio * ratio);
+    h_m2_corr = lumen_sanitize_f32(h_m2_corr * (ratio * ratio), 0.0, 65000.0, 0.0);
   }
   return vec4<f32>(h_ds_corr, h_m2_corr);
 }
@@ -79,7 +84,7 @@ fn refl_sample_roughness_normal(uv: vec2<f32>, has_mr: bool) -> vec4<f32> {
     }
   }
   let wn = select(
-    normalize(select(vec3<f32>(0.0, 1.0, 0.0), raw_n4.xyz, dot(raw_n4.xyz, raw_n4.xyz) > 1e-4)),
+    lumen_safe_normalize(raw_n4.xyz, vec3<f32>(0.0, 1.0, 0.0)),
     lumen_decode_normal(raw_n4.xyz, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view),
     has_mr,
   );
@@ -153,7 +158,7 @@ fn fetch_surface_refl_history(
   if (!reproj.valid) {
     return ReflHistorySample(vec4<f32>(0.0), 0.0, hit_dist, false);
   }
-  let surf_depth_thresh = select(base_surf_thresh, base_surf_thresh * 3.0, reproj.has_obj_vel);
+  let surf_depth_thresh = select(base_surf_thresh, base_surf_thresh * 1.5, reproj.has_obj_vel);
   let hf = reproj.prev_uv * vec2<f32>(dims) - vec2<f32>(0.5);
   let hbase = vec2<i32>(floor(hf));
   let hfrac = saturate(fract(hf));
@@ -174,16 +179,19 @@ fn fetch_surface_refl_history(
       if (h_tap.r < 0.0) {
         continue;
       }
+      if (!refl_tap_valid_finite(h_tap)) {
+        continue;
+      }
       let hp_uv = (vec2<f32>(hp) + vec2<f32>(0.5)) / max(vec2<f32>(dims), vec2<f32>(1.0));
       let g_hp = clamp(vec2<i32>(hp_uv * vec2<f32>(geom_dims)), vec2<i32>(0), geom_dims - vec2<i32>(1));
       let pg = textureLoad(t_gi_geom_hist, g_hp, 0);
       let meta_tap = textureLoad(t_meta_hist, hp, 0);
-      let prev_dist = select(meta_tap.z, pg.z, has_mr);
+      let prev_dist = lumen_sanitize_f32(select(meta_tap.z, pg.z, has_mr), 0.0, 1e7, 0.0);
       if (prev_dist <= 1e-3) {
         continue;
       }
       let prev_n = select(
-        normalize(select(vec3<f32>(0.0, 1.0, 0.0), pg.xyz, dot(pg.xyz, pg.xyz) > 1e-4)),
+        lumen_safe_normalize(pg.xyz, vec3<f32>(0.0, 1.0, 0.0)),
         oct_decode(pg.xy),
         has_mr,
       );
@@ -192,8 +200,8 @@ fn fetch_surface_refl_history(
       }
       let h_corr = refl_pre_exp_correct_tap(h_tap, prev_pre_exp_corr, pre_exp_changed);
       h_sum += h_corr * bw;
-      f_sum += meta_tap.x * bw;
-      hd_sum += meta_tap.y * bw;
+      f_sum += lumen_sanitize_f32(meta_tap.x, 0.0, 64.0, 0.0) * bw;
+      hd_sum += lumen_sanitize_f32(meta_tap.y, 0.0, 65000.0, hit_dist) * bw;
       hw_sum += bw;
     }
   }
@@ -231,7 +239,10 @@ fn fetch_hit_refl_history(
       if (h_tap.r < 0.0) {
         continue;
       }
-      let m_tap = textureLoad(t_meta_hist, hp, 0).x;
+      if (!refl_tap_valid_finite(h_tap)) {
+        continue;
+      }
+      let m_tap = lumen_sanitize_f32(textureLoad(t_meta_hist, hp, 0).x, 0.0, 64.0, 0.0);
       let h_corr = refl_pre_exp_correct_tap(h_tap, prev_pre_exp_corr, pre_exp_changed);
       h_sum += h_corr * bw;
       f_sum += m_tap * bw;
@@ -282,8 +293,8 @@ fn refl_denoise_tile(tile_coord: vec2<i32>, lid: vec2<u32>) {
       let sp = tile_origin + vec2<i32>(lx, ly);
       if (sp.x >= 0 && sp.y >= 0 && sp.x < dims.x && sp.y < dims.y) {
         let tap = textureLoad(t_curr, sp, 0);
-        if (tap.r >= 0.0) {
-          let ycc = refl_rgb_to_ycocg(refl_rgb_to_ds(tap.rgb));
+        if (refl_tap_valid_finite(tap)) {
+          let ycc = refl_rgb_to_ycocg(refl_rgb_to_ds(lumen_sanitize_rgb(tap.rgb)));
           packed_val = vec4<f32>(ycc, 1.0);
         }
       }
@@ -306,10 +317,15 @@ fn refl_denoise_tile(tile_coord: vec2<i32>, lid: vec2<u32>) {
   }
 
   let center_raw = textureLoad(t_curr, p, 0);
-  let curr_ds = refl_ycocg_to_rgb(center_ycc_w.xyz);
-  let curr_rgb = max(center_raw.rgb, vec3<f32>(0.0));
+  if (!refl_tap_valid_finite(center_raw)) {
+    textureStore(out_refl_hist, p, vec4<f32>(-1.0, -1.0, -1.0, 0.0));
+    textureStore(out_refl_meta, p, vec4<f32>(0.0));
+    return;
+  }
+  let curr_ds = lumen_sanitize_rgb(refl_ycocg_to_rgb(center_ycc_w.xyz));
+  let curr_rgb = lumen_sanitize_rgb(center_raw.rgb);
   let curr_ds_luma = lumen_luma(curr_ds);
-  let curr_m2 = curr_ds_luma * curr_ds_luma;
+  let curr_m2 = lumen_sanitize_f32(curr_ds_luma * curr_ds_luma, 0.0, 65000.0, 0.0);
   // Support full hit distances including FarField & Sky (bounded to FP16 finite range).
   let hit_dist = clamp(center_raw.a, 0.0, 65000.0);
 
@@ -352,15 +368,21 @@ fn refl_denoise_tile(tile_coord: vec2<i32>, lid: vec2<u32>) {
   let extent = std_ycc * REFL_NEIGHBORHOOD_CLAMP_SCALE * select(1.0, 2.0, b_reconstructed) + vec3<f32>(0.01);
 
   let ndv = saturate(dot(wn, -view_out));
-  let expected_prev_dist = max(length(wp - u_lumen.prev_cam_pos.xyz), 0.1);
+  // Fetch 1: Surface-reprojected history via SceneVelocity + unjittered ClipToPrevClip,
+  // using 3D velocity world-position reconstruction for moving-object depth rejection.
+  let reproj = refl_reproject_surface(depth_uv, depth, has_mr);
+  let prev_wp = select(
+    wp,
+    lumen_reconstruct_prev_world_3d(depth_uv, reproj.prev_uv, wp, t_scene_velocity, t_gi_geom_hist, u_lumen),
+    reproj.valid && reproj.has_obj_vel && has_mr,
+  );
+  let expected_prev_dist = max(length(prev_wp - u_lumen.prev_cam_pos.xyz), 0.1);
   let dither = lumen_ign(vec2<f32>(p), u_lumen.screen_frame.z);
   let base_surf_thresh = expected_prev_dist * 0.03 * mix(0.5, 1.5, dither) / clamp(ndv, 0.1, 1.0);
   let geom_dims = vec2<i32>(textureDimensions(t_gi_geom_hist, 0));
   let prev_pre_exp_corr = lumen_prev_pre_exp_corr(u_lumen);
   let pre_exp_changed = abs(prev_pre_exp_corr - 1.0) > 1e-4;
 
-  // Fetch 1: Surface-reprojected history via SceneVelocity + unjittered ClipToPrevClip.
-  let reproj = refl_reproject_surface(depth_uv, depth, has_mr);
   let surf = fetch_surface_refl_history(
     reproj, dims, geom_dims, wn, expected_prev_dist, base_surf_thresh, hit_dist, has_mr, prev_pre_exp_corr, pre_exp_changed,
   );
@@ -381,8 +403,8 @@ fn refl_denoise_tile(tile_coord: vec2<i32>, lid: vec2<u32>) {
   }
 
   // UE 5.9.0 DenoiserTemporal.usf:492-515: clamp Hit and Surface histories SEPARATELY before mixing.
-  let surf_ycc = refl_rgb_to_ycocg(surf.hist.rgb);
-  let hit_ycc = refl_rgb_to_ycocg(hit_sample.hist.rgb);
+  let surf_ycc = refl_rgb_to_ycocg(lumen_sanitize_rgb(surf.hist.rgb));
+  let hit_ycc = refl_rgb_to_ycocg(lumen_sanitize_rgb(hit_sample.hist.rgb));
   let surf_ycc_clamped = clamp(surf_ycc, mean_ycc - extent, mean_ycc + extent);
   let hit_ycc_clamped = clamp(hit_ycc, mean_ycc - extent, mean_ycc + extent);
 
@@ -396,9 +418,23 @@ fn refl_denoise_tile(tile_coord: vec2<i32>, lid: vec2<u32>) {
   }
   surf_alpha = select(1.0, surf_alpha, hit_sample.valid);
 
-  let hist_ycc_unclamped = mix(hit_ycc, surf_ycc, surf_alpha);
-  let hist_ycc_clamped = mix(hit_ycc_clamped, surf_ycc_clamped, surf_alpha);
-  let hist_m2 = mix(hit_sample.hist.a, surf.hist.a, surf_alpha);
+  let hist_ycc_unclamped = select(
+    select(mix(hit_ycc, surf_ycc, surf_alpha), surf_ycc, surf_alpha >= 0.9999),
+    hit_ycc,
+    surf_alpha <= 1e-6,
+  );
+  let hist_ycc_clamped = select(
+    select(mix(hit_ycc_clamped, surf_ycc_clamped, surf_alpha), surf_ycc_clamped, surf_alpha >= 0.9999),
+    hit_ycc_clamped,
+    surf_alpha <= 1e-6,
+  );
+  let safe_hit_m2 = lumen_sanitize_f32(hit_sample.hist.a, 0.0, 65000.0, curr_m2);
+  let safe_surf_m2 = lumen_sanitize_f32(surf.hist.a, 0.0, 65000.0, curr_m2);
+  let hist_m2 = select(
+    select(mix(safe_hit_m2, safe_surf_m2, surf_alpha), safe_surf_m2, surf_alpha >= 0.9999),
+    safe_hit_m2,
+    surf_alpha <= 1e-6,
+  );
   let hist_frames = select(hit_sample.frames, surf.frames, surf_alpha > 0.5);
 
   let norm_dist = length(abs(hist_ycc_clamped - hist_ycc_unclamped) / max(extent, vec3<f32>(0.1)));
@@ -406,11 +442,13 @@ fn refl_denoise_tile(tile_coord: vec2<i32>, lid: vec2<u32>) {
   // UE 5.9.0 LumenReflectionDenoiserTemporal.usf:415-419: gate fast mirror accumulation strictly on 1x1 full-res tracing.
   let max_frames = select(12.0, mix(2.0, 12.0, saturate(roughness / 0.05)), downsample_factor == 1u);
   let num_frames = min(hist_frames * confidence + 1.0, max_frames);
-  let alpha = 1.0 / (num_frames + select(0.0, 4.0, b_reconstructed));
-  let out_ds = mix(refl_ycocg_to_rgb(hist_ycc_clamped), curr_ds, alpha);
-  let out_rgb = refl_ds_to_rgb(out_ds);
-  let out_m2 = mix(hist_m2, curr_m2, alpha);
-  let out_hit_d = select(hit_dist, mix(surf.hit_d, hit_dist, alpha), surf.valid);
+  let alpha = clamp(1.0 / (num_frames + select(0.0, 4.0, b_reconstructed)), 0.0, 1.0);
+  let hist_ds = lumen_sanitize_rgb(refl_ycocg_to_rgb(hist_ycc_clamped));
+  let out_ds = select(mix(hist_ds, curr_ds, alpha), curr_ds, alpha >= 0.9999);
+  let out_rgb = lumen_sanitize_rgb(refl_ds_to_rgb(out_ds));
+  let out_m2 = lumen_sanitize_f32(select(mix(hist_m2, curr_m2, alpha), curr_m2, alpha >= 0.9999), 0.0, 65000.0, curr_m2);
+  let safe_surf_hd = lumen_sanitize_f32(surf.hit_d, 0.0, 65000.0, hit_dist);
+  let out_hit_d = select(hit_dist, select(mix(safe_surf_hd, hit_dist, alpha), hit_dist, alpha >= 0.9999), surf.valid);
 
   textureStore(out_refl_hist, p, vec4<f32>(out_rgb, out_m2));
   textureStore(out_refl_meta, p, vec4<f32>(num_frames, out_hit_d, cam_dist, 1.0));

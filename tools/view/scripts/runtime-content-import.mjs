@@ -18,5 +18,5 @@ export async function saveRuntimeContent(page, panel, options = {}) {
 /** Open the optional runtime tools through the Content Browser menu. */
 export async function openRuntimeContent(page) {
   await page.getByRole('button', { name: 'Content Browser settings', exact: true }).click();
-  await page.getByRole('button', { name: 'Runtime asset tools', exact: true }).click();
+  await page.getByRole('switch', { name: 'Runtime asset tools', exact: true }).click();
 }

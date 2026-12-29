@@ -13,13 +13,28 @@
   ],
   "references": [
     {
+      "path": "../codec"
+    },
+    {
       "path": "../ecs"
     },
     {
-      "path": "../types"
+      "path": "../geometry"
     },
     {
-      "path": "../geometry"
+      "path": "../pack"
+    },
+    {
+      "path": "../plugin"
+    },
+    {
+      "path": "../render-kernel"
+    },
+    {
+      "path": "../scene"
+    },
+    {
+      "path": "../types"
     }
   ]
 }

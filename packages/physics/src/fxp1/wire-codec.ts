@@ -39,8 +39,29 @@ import type {
   Fxp1Vec3,
   Fxp1Voxels,
 } from './shapes-and-descs.js';
-import { normUnitQuat } from './shapes-and-descs.js';
 import type { Fxp1SoftBodyDesc, Fxp1SoftBodyMaterial } from './soft-body.js';
+
+function putNormalizedQuat(
+  enc: Fxp1StreamEncoder,
+  r: { x: number; y: number; z: number; w: number } | number | undefined,
+): void {
+  if (typeof r === 'number') {
+    const half = r * 0.5;
+    enc.putF32x4(0, 0, Math.sin(half), Math.cos(half));
+    return;
+  }
+  const x = r?.x ?? 0;
+  const y = r?.y ?? 0;
+  const z = r?.z ?? 0;
+  const w = r?.w ?? 1;
+  const n2 = x * x + y * y + z * z + w * w;
+  if (!(n2 > 1e-12) || !Number.isFinite(n2)) {
+    enc.putF32x4(0, 0, 0, 1);
+    return;
+  }
+  const inv = 1 / Math.sqrt(n2);
+  enc.putF32x4(x * inv, y * inv, z * inv, w * inv);
+}
 
 export const WIRE_SHAPE = {
   CUBOID: 0,
@@ -159,9 +180,8 @@ function encodeGridOrCompoundShapePayload(
       enc.putU32(n >>> 0);
       for (let i = 0; i < n; i++) {
         const pos = s.positions[i] ?? { x: 0, y: 0, z: 0 };
-        const q = normUnitQuat(s.rotations[i]);
         enc.putF32x3(pos.x, pos.y, pos.z);
-        enc.putF32x4(q.x, q.y, q.z, q.w);
+        putNormalizedQuat(enc, s.rotations[i]);
         encodeShapePayload(enc, s.shapes[i] as Fxp1AnyShape, dim);
       }
       return;
@@ -360,11 +380,10 @@ function encodeRigidBodyExtendedMassProps(
   const mp = desc.additionalMassProps;
   const com = mp?.centerOfMass ?? { x: 0, y: 0, z: 0 };
   const iner = mp?.principalAngularInertia ?? { x: 0, y: 0, z: 0 };
-  const fr = normUnitQuat(mp?.angularInertiaLocalFrame);
   enc.putU32(extMode >>> 0);
   enc.putF32x3(com.x, com.y, com.z);
   enc.putF32x3(iner.x, iner.y, iner.z);
-  enc.putF32x4(fr.x, fr.y, fr.z, fr.w);
+  putNormalizedQuat(enc, mp?.angularInertiaLocalFrame);
 }
 
 export function encodeUpsertRigidBody(
@@ -397,8 +416,7 @@ export function encodeUpsertRigidBody(
   enc.putU8(computeRigidBodyAxesMask(desc));
   enc.putI8(Math.max(-127, Math.min(127, desc.dominanceGroup | 0)));
   enc.putF32x3(desc.translation.x, desc.translation.y, desc.translation.z);
-  const q = normUnitQuat(desc.rotation);
-  enc.putF32x4(q.x, q.y, q.z, q.w);
+  putNormalizedQuat(enc, desc.rotation);
   enc.putF32x3(desc.linvel.x, desc.linvel.y, desc.linvel.z);
   enc.putF32x3(desc.angvel.x, desc.angvel.y, desc.angvel.z);
   enc.putF32(Math.max(0, finiteF32(desc.linearDamping, 0)));
@@ -561,8 +579,7 @@ export function encodeUpsertCollider(
   enc.putU16(desc.activeCollisionTypes & 0xffff);
   enc.putU16(0);
   enc.putF32x3(desc.translation.x, desc.translation.y, desc.translation.z);
-  const q = normUnitQuat(desc.rotation);
-  enc.putF32x4(q.x, q.y, q.z, q.w);
+  putNormalizedQuat(enc, desc.rotation);
   if (useShared) {
     const sh = desc.shape as Fxp1SharedShape;
     enc.putF32x3(sh.scale.x, sh.scale.y, sh.scale.z);
@@ -585,8 +602,7 @@ export function encodeUpsertCollider(
   if (fullExplicitProps) {
     enc.putF32x3(desc.explicitCom.x, desc.explicitCom.y, desc.explicitCom.z);
     enc.putF32x3(desc.explicitInertia.x, desc.explicitInertia.y, desc.explicitInertia.z);
-    const fq = normUnitQuat(desc.explicitInertiaFrame);
-    enc.putF32x4(fq.x, fq.y, fq.z, fq.w);
+    putNormalizedQuat(enc, desc.explicitInertiaFrame);
   }
   enc.endRecord(hdr);
 }
@@ -644,10 +660,8 @@ export function encodeUpsertJoint(
   enc.putU8(0);
   enc.putF32x3(data.anchor1.x, data.anchor1.y, data.anchor1.z);
   enc.putF32x3(data.anchor2.x, data.anchor2.y, data.anchor2.z);
-  const f1 = normUnitQuat(data.frame1);
-  const f2 = normUnitQuat(data.frame2);
-  enc.putF32x4(f1.x, f1.y, f1.z, f1.w);
-  enc.putF32x4(f2.x, f2.y, f2.z, f2.w);
+  putNormalizedQuat(enc, data.frame1);
+  putNormalizedQuat(enc, data.frame2);
   const ax1 = data.axis1 ?? data.axis;
   enc.putF32x3(ax1.x, ax1.y, ax1.z);
   const ax2 = data.axis2 ?? ax1;
@@ -1219,6 +1233,7 @@ export function encodeQueryFilterWire(
   rapierFilterFlags: number | undefined,
   filterGroups: number | undefined,
   excludeBodyHandles?: readonly number[],
+  singleExcludedBody = -1,
 ): void {
   const rf = rapierFilterFlags ?? 0;
   const includeSensors = (rf & Fxp1QueryFilterFlags.EXCLUDE_SENSORS) === 0;
@@ -1232,14 +1247,25 @@ export function encodeQueryFilterWire(
     (excludeDynamic ? 4 : 0) |
     (excludeKinematic ? 8 : 0) |
     (hasGroups ? 16 : 0);
-  const excl = excludeBodyHandles ?? [];
   enc.putU32(wireFlags >>> 0);
   enc.putU32((filterGroups ?? 0xffffffff) >>> 0);
-  enc.putU32(excl.length >>> 0);
-  enc.putU32(0);
-  for (let i = 0; i < excl.length; i++) {
-    enc.putU32((excl[i] as number) >>> 0);
+  const exclLen = excludeBodyHandles !== undefined ? excludeBodyHandles.length : 0;
+  if (exclLen > 0 && excludeBodyHandles !== undefined) {
+    enc.putU32(exclLen >>> 0);
+    enc.putU32(0);
+    for (let i = 0; i < exclLen; i++) {
+      enc.putU32((excludeBodyHandles[i] as number) >>> 0);
+    }
+    return;
   }
+  if (singleExcludedBody !== -1) {
+    enc.putU32(1);
+    enc.putU32(0);
+    enc.putU32(singleExcludedBody >>> 0);
+    return;
+  }
+  enc.putU32(0);
+  enc.putU32(0);
 }
 
 export function encodeQueryRaycast(
@@ -1256,13 +1282,20 @@ export function encodeQueryRaycast(
   rapierFilterFlags?: number,
   filterGroups?: number,
   excludeBodyHandles?: readonly number[],
+  singleExcludedBody = -1,
 ): void {
   const hdr = enc.beginRecord(all ? FXPQ_OP.RAYCAST_ALL : FXPQ_OP.RAYCAST);
   enc.putF32x3(ox, oy, oz);
   enc.putF32x3(dx, dy, dz);
   enc.putF32(Math.max(0, finiteF32(maxDist, MAX_FINITE_F32)));
   enc.putU32(solid ? 1 : 0);
-  encodeQueryFilterWire(enc, rapierFilterFlags, filterGroups, excludeBodyHandles);
+  encodeQueryFilterWire(
+    enc,
+    rapierFilterFlags,
+    filterGroups,
+    excludeBodyHandles,
+    singleExcludedBody,
+  );
   enc.endRecord(hdr);
 }
 
@@ -1281,8 +1314,7 @@ export function encodeQueryCastShape(
 ): void {
   const hdr = enc.beginRecord(FXPQ_OP.CAST_SHAPE);
   enc.putF32x3(pos.x, pos.y, pos.z);
-  const q = normUnitQuat(rot);
-  enc.putF32x4(q.x, q.y, q.z, q.w);
+  putNormalizedQuat(enc, rot);
   enc.putF32x3(vel.x, vel.y, vel.z);
   enc.putF32(Math.max(0, finiteF32(maxDist, MAX_FINITE_F32)));
   enc.putU32(stopAtPenetration ? 1 : 0);
@@ -1303,8 +1335,7 @@ export function encodeQueryOverlapShape(
 ): void {
   const hdr = enc.beginRecord(FXPQ_OP.OVERLAP_SHAPE);
   enc.putF32x3(pos.x, pos.y, pos.z);
-  const q = normUnitQuat(rot);
-  enc.putF32x4(q.x, q.y, q.z, q.w);
+  putNormalizedQuat(enc, rot);
   encodeQueryFilterWire(enc, rapierFilterFlags, filterGroups, excludeBodyHandles);
   encodeShapePayload(enc, shape, dim);
   enc.endRecord(hdr);
@@ -1417,6 +1448,7 @@ export function encodeQueryKccMove(
   filterGroups?: number,
   excludeBodyHandles?: readonly number[],
   explicitColliderHandle?: number,
+  singleExcludedBody = -1,
 ): void {
   const hdr = enc.beginRecord(FXPQ_OP.KCC_MOVE_AND_SLIDE);
   enc.putU32(entityBodyHandle >>> 0);
@@ -1425,7 +1457,8 @@ export function encodeQueryKccMove(
   const hasCustomFilter =
     rapierFilterFlags !== undefined ||
     filterGroups !== undefined ||
-    (excludeBodyHandles !== undefined && excludeBodyHandles.length > 0);
+    (excludeBodyHandles !== undefined && excludeBodyHandles.length > 0) ||
+    singleExcludedBody !== -1;
   const hasExplicitCol = explicitColliderHandle !== undefined;
   const moveFlags =
     (autoCommit ? 1 : 0) |
@@ -1436,7 +1469,13 @@ export function encodeQueryKccMove(
     (hasExplicitCol ? 32 : 0);
   enc.putU32(moveFlags >>> 0);
   if (hasCustomFilter) {
-    encodeQueryFilterWire(enc, rapierFilterFlags, filterGroups, excludeBodyHandles);
+    encodeQueryFilterWire(
+      enc,
+      rapierFilterFlags,
+      filterGroups,
+      excludeBodyHandles,
+      singleExcludedBody,
+    );
   }
   if (hasExplicitCol) {
     enc.putU32(explicitColliderHandle >>> 0);

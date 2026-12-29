@@ -29,6 +29,20 @@ import {
 
 if (parentPort === null) throw new Error('ScriptablePack worker requires a parent port');
 
+// Suppress Node's per-worker ExperimentalWarning for stripTypeScriptTypes while preserving all other warnings.
+const originalProcessEmit = process.emit.bind(process);
+process.emit = ((event: string | symbol, ...args: unknown[]) => {
+  if (
+    event === 'warning' &&
+    args[0] instanceof Error &&
+    args[0].name === 'ExperimentalWarning' &&
+    args[0].message.includes('stripTypeScriptTypes')
+  ) {
+    return false;
+  }
+  return originalProcessEmit(event as never, ...(args as never[]));
+}) as typeof process.emit;
+
 const { createRequire, isBuiltin } = nodeModule;
 const flushCompileCache = (
   nodeModule as typeof nodeModule & { readonly flushCompileCache?: () => void }
@@ -645,7 +659,35 @@ function analyzeJsModule(source: string, checkBindings: boolean): AnalyzedJsModu
   };
 }
 
-function formatAcornSyntaxError(path: string, error: unknown): Error {
+function createSyntaxAuthoringError(
+  path: string,
+  diagnosticMessage: string,
+  line: number | undefined,
+  column: number | undefined,
+  formattedDiagnostic?: string,
+): PackAuthoringError {
+  const location = line !== undefined && column !== undefined ? `${path}:${line}:${column}` : path;
+  const diagnostic =
+    formattedDiagnostic ??
+    `ScriptablePack TypeScript transpile failed for ${path}: ${location}: ${diagnosticMessage}`;
+  return {
+    code: 'pack-source-syntax-error',
+    expected: 'valid TypeScript syntax in Pack source module',
+    hint: `fix the TypeScript syntax error at ${location}, then retry`,
+    detail: {
+      filePath: path,
+      sourcePath: path,
+      phase: 'module-load',
+      reason: 'syntax-error',
+      ...(line !== undefined ? { line } : {}),
+      ...(column !== undefined ? { column } : {}),
+      diagnostic,
+      diagnosticMessage,
+    },
+  };
+}
+
+function formatAcornSyntaxError(path: string, error: unknown): PackAuthoringError {
   const syntax = error as {
     readonly message?: unknown;
     readonly loc?: { readonly line?: unknown; readonly column?: unknown };
@@ -653,10 +695,7 @@ function formatAcornSyntaxError(path: string, error: unknown): Error {
   const message = typeof syntax?.message === 'string' ? syntax.message : String(error);
   const line = typeof syntax?.loc?.line === 'number' ? syntax.loc.line : undefined;
   const column = typeof syntax?.loc?.column === 'number' ? syntax.loc.column + 1 : undefined;
-  const location = line !== undefined && column !== undefined ? `${path}:${line}:${column}` : path;
-  return new Error(
-    `ScriptablePack TypeScript transpile failed for ${path}: ${location}: ${message}`,
-  );
+  return createSyntaxAuthoringError(path, message, line, column);
 }
 
 async function transpileWithTypeScript(path: string, source: string): Promise<string> {
@@ -677,18 +716,23 @@ async function transpileWithTypeScript(path: string, source: string): Promise<st
       (diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error,
     ) ?? [];
   if (errors.length > 0) {
-    throw new Error(
-      `ScriptablePack TypeScript transpile failed for ${path}: ${errors
-        .map((diagnostic) => {
-          const position = diagnostic.file?.getLineAndCharacterOfPosition(diagnostic.start ?? 0);
-          const location =
-            position === undefined
-              ? path
-              : `${path}:${position.line + 1}:${position.character + 1}`;
-          return `${location}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')}`;
-        })
-        .join('; ')}`,
-    );
+    const first = errors[0];
+    const firstPos = first?.file?.getLineAndCharacterOfPosition(first.start ?? 0);
+    const firstLine = firstPos === undefined ? undefined : firstPos.line + 1;
+    const firstColumn = firstPos === undefined ? undefined : firstPos.character + 1;
+    const firstMessage =
+      first === undefined
+        ? 'TypeScript syntax error'
+        : ts.flattenDiagnosticMessageText(first.messageText, '\n');
+    const formatted = `ScriptablePack TypeScript transpile failed for ${path}: ${errors
+      .map((diagnostic) => {
+        const position = diagnostic.file?.getLineAndCharacterOfPosition(diagnostic.start ?? 0);
+        const location =
+          position === undefined ? path : `${path}:${position.line + 1}:${position.character + 1}`;
+        return `${location}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')}`;
+      })
+      .join('; ')}`;
+    throw createSyntaxAuthoringError(path, firstMessage, firstLine, firstColumn, formatted);
   }
   return transpiled.outputText;
 }

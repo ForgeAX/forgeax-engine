@@ -10,6 +10,7 @@ declare module 'css-tree/dist/csstree.esm' {
     children?: Iterable<CssNode> & {
       readonly first: CssNode | null;
       readonly isEmpty: boolean;
+      forEach(callback: (node: CssNode) => void): void;
       some(predicate: (node: CssNode) => boolean): boolean;
     };
     prelude?: CssNode | null;
@@ -49,7 +50,7 @@ declare module 'css-tree/dist/csstree.esm' {
   }
   export const lexer: {
     getProperty(name: string): unknown;
-    matchProperty(name: string, value: CssNode): MatchResult;
+    matchProperty(name: string, value: CssNode | string): MatchResult;
     matchAtruleDescriptor(atrule: string, name: string, value: CssNode): MatchResult;
     matchAtrulePrelude(name: string, value: CssNode | null): MatchResult;
   };

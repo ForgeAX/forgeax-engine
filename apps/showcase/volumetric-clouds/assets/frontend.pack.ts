@@ -330,10 +330,13 @@ export const cloudShowcaseFrontend: Plugin.Object<Record<string, never>> = {
       btnWindPause.addEventListener('click', () => {
         send({ type: 'windPause', paused: !(latestState?.windPaused ?? false) });
       });
+      const renderer = host.renderer ?? ('renderer' in host.app ? host.app.renderer : undefined);
+      let showTrace = false;
+      btnDiag.textContent = 'Trace details';
       btnDiag.addEventListener('click', () => {
-        const cur = latestState?.diagnosticMode ?? 0;
-        const next: 0 | 3 | 4 = cur === 0 ? 3 : cur === 3 ? 4 : 0;
-        send({ type: 'diagnostic', mode: next });
+        showTrace = !showTrace;
+        btnDiag.classList.toggle('active', showTrace);
+        if (latestState) renderState(latestState);
       });
 
       const renderState = (s: CloudShowcaseState) => {
@@ -353,14 +356,21 @@ export const cloudShowcaseFrontend: Plugin.Object<Record<string, never>> = {
         btnDetail.classList.toggle('active', s.useDetail);
         btnWindPause.textContent = s.windPaused ? 'Wind: Paused' : 'Wind: Live';
         btnWindPause.classList.toggle('active', !s.windPaused);
-        const diagNames = { 0: 'View: Lit HDR', 3: 'View: Transmittance', 4: 'View: Contour' };
-        btnDiag.textContent = diagNames[s.diagnosticMode];
-        btnDiag.classList.toggle('active', s.diagnosticMode !== 0);
-
+        const views = renderer?.inspect({ fields: ['cloudLayer'] }).cloudLayer;
+        const view = Object.values(views ?? {}).find(v => v.materialGuid === s.materialGuid &&
+          v.materialValues.useDetail === s.useDetail && s.textureGuids.every(guid => v.textures.some(t => t.guid === guid)));
+        meta.dataset.material = view?.materialGuid ?? '';
+        meta.dataset.viewFrame = view ? String(view.frame) : '';
         meta.textContent = [
           `Alt: ${s.cameraPos[1]} m  Yaw: ${s.cameraYawDeg}°  Pitch: ${s.cameraPitchDeg}°`,
-          `Backend: ${s.backendKind}  Active: ${s.cloudActive ? 'YES' : 'WAIT'}`,
-          `Self-Shadow: ${s.cloudShadowMode}`,
+          view ? `${view.path} · view ${view.viewId} #${view.frame} · ${view.traceSize.join('×')}`
+            : renderer ? 'Waiting for matching cloud view' : 'Renderer inspection unavailable',
+          ...(showTrace && view ? [
+            `View samples ≤ ${view.sampleCountMax} · shadow ≤ ${view.shadowSampleCountMax}`,
+            `History: ${view.historyUsed ? 'reused' : 'new'} · ${view.resetReasons.join(', ')}`,
+            `Textures: ${view.textures.map(texture => texture.id).join(', ')}`,
+            view.rasterReason ?? '',
+          ] : []),
         ].join('\n');
       };
 

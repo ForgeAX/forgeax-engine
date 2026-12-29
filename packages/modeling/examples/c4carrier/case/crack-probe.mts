@@ -3,7 +3,7 @@
 import { execSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 import { LOW_NORMALS } from '../asset.ts';
 
 const outDir = process.argv[2] ?? '/tmp/c4-turret-asset/out';

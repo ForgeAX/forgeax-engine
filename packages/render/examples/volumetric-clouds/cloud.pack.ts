@@ -15,18 +15,14 @@ export const cloudGuids = {
 };
 
 function instance(overrides: { density: number; detail: boolean }) {
-  return {
-    kind: 'cloud-material-instance',
-    execution: 'cooked',
-    source: { version: 1, material: cloudGuids.material, parameters, overrides },
-  } as const;
+  return Materials.volume.cloudInstance({ material: cloudGuids.material, parameters, overrides });
 }
 
 export default definePack({
   schemaVersion: '2.0.0',
   packageId,
   build: () => ok({
-    cloud: Materials.volume.cloud({ model: { kind: 'program', source: 'cloud.wgsl' }, parameters }),
+    cloud: Materials.volume.cloud({ source: 'cloud.wgsl', parameters }),
     light: instance({ density: 0.00022, detail: false }),
     dense: instance({ density: 0.0012, detail: true }),
   }),

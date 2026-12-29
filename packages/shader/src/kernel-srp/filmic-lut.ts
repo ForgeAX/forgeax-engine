@@ -1,6 +1,7 @@
 import { TONEMAP_SHADER_MODE } from '../tonemap.js';
 import type { KernelAssetApi } from './kernel-interfaces.js';
 import {
+  TEXTURE_FORMAT_RGB10A2_UNORM,
   TEXTURE_FORMAT_RGBA8_UNORM,
   type TextureFormatCode,
   type TextureId,
@@ -9,9 +10,11 @@ import { type DirectOutputViewControl, encodeDirectOutputColor } from './output-
 
 export const FILMIC_LUT_SIZE = 32;
 
-// Inverse of the shader's six-stop log shaper on [0, 1]. Red varies fastest.
-// Only the neutral transform is baked. Exposure and dither remain per view.
-export function bakeFilmicLut(): Uint8Array {
+type Transfer = 'srgb' | 'gamma22';
+
+// Exposure, white balance, lens attenuation and dither stay per view. The explicit
+// gamma volume uses the 14-stop log encoding from GammaCorrectionCommon.ush.
+export function bakeFilmicLut(transfer: Transfer = 'srgb'): Uint8Array {
   const control: DirectOutputViewControl = {
     tonemapMode: TONEMAP_SHADER_MODE.filmic,
     exposure: 1,
@@ -19,13 +22,25 @@ export function bakeFilmicLut(): Uint8Array {
     outputGamut: 0,
   };
   const n = FILMIC_LUT_SIZE;
-  const samples = Array.from({ length: n }, (_, i) => (2 ** ((6 * i) / (n - 1)) - 1) / 63);
+  const hdr = transfer === 'gamma22';
+  const black = 0.18 * 2 ** ((-14 * 444) / 1023);
+  const samples = Array.from({ length: n }, (_, i) =>
+    hdr ? black * (2 ** ((14 * i) / (n - 1)) - 1) : (2 ** ((6 * i) / (n - 1)) - 1) / 63,
+  );
   const data = new Uint8Array(n * n * n * 4);
+  const packed = hdr ? new Uint32Array(data.buffer) : undefined;
+  const encode = (linear: number) => Math.round(1023 * linear ** (1 / 2.2));
+  const options = { encodeSrgb: !hdr };
   let offset = 0;
   for (const b of samples) {
     for (const g of samples) {
       for (const r of samples) {
-        const color = encodeDirectOutputColor([r, g, b, 1], control);
+        const color = encodeDirectOutputColor([r, g, b, 1], control, options);
+        if (packed) {
+          packed[offset++] =
+            encode(color[0]) | (encode(color[1]) << 10) | (encode(color[2]) << 20) | (3 << 30);
+          continue;
+        }
         data[offset++] = Math.round(color[0] * 255);
         data[offset++] = Math.round(color[1] * 255);
         data[offset++] = Math.round(color[2] * 255);
@@ -36,33 +51,37 @@ export function bakeFilmicLut(): Uint8Array {
   return data;
 }
 
-// Resolve on first use, before encoding. Never change pipelines midway through
-// a stable view, retry a rejected upload each frame, or retain the staging bytes.
 export function createFilmicLut(assets: Pick<KernelAssetApi, 'createTexture' | 'destroyTexture'>) {
-  let texture: TextureId | undefined;
-  let attempted = false;
+  // Two bounded, independent opt-in textures. A failed upload stays on the
+  // analytic curve for this device, including across camera switches.
+  const textures: Partial<Record<Transfer, TextureId | null>> = {};
+  let disposed = false;
   return {
-    get(): TextureId | undefined {
-      if (attempted) return texture;
-      attempted = true;
+    get(transfer: Transfer = 'srgb'): TextureId | undefined {
+      if (disposed) return undefined;
+      const existing = textures[transfer];
+      if (existing !== undefined) return existing ?? undefined;
       const result = assets.createTexture(
         {
           width: FILMIC_LUT_SIZE,
           height: FILMIC_LUT_SIZE,
           arrayLayerCount: FILMIC_LUT_SIZE,
           dimension: '3d',
-          format: TEXTURE_FORMAT_RGBA8_UNORM as TextureFormatCode,
-          label: 'standard.filmic-srgb-lut',
+          format: (transfer === 'srgb'
+            ? TEXTURE_FORMAT_RGBA8_UNORM
+            : TEXTURE_FORMAT_RGB10A2_UNORM) as TextureFormatCode,
+          label: `standard.filmic-${transfer}-lut`,
         },
-        bakeFilmicLut(),
+        bakeFilmicLut(transfer),
       );
-      if (result.ok && result.value !== 0) texture = result.value;
-      return texture;
+      const texture = result.ok && result.value !== 0 ? result.value : null;
+      textures[transfer] = texture;
+      return texture ?? undefined;
     },
     dispose(): void {
-      attempted = true;
-      if (texture) assets.destroyTexture(texture);
-      texture = undefined;
+      if (disposed) return;
+      disposed = true;
+      for (const texture of Object.values(textures)) if (texture) assets.destroyTexture(texture);
     },
   };
 }

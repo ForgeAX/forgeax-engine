@@ -8,6 +8,7 @@ import { expect, it } from 'vitest';
 import { KernelCustomSurfaceSync } from '../custom-surface-sync.js';
 import {
   buildTrackedMeshSignature,
+  classifyMeshDelta,
   type MeshRangeLayoutHooks,
   patchTrackedMeshVertexRanges,
 } from '../mesh-ranges.js';
@@ -101,7 +102,10 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
   expect(sync.meshUvMask(base)).toBe(0);
 });
 
-it('appends UVs after all skin rows and patches them without corrupting joints or weights', () => {
+it.each([
+  true,
+  false,
+])('appends and patches UVs and positions without corrupting the skin (single weight %s)', (one) => {
   const uv1 = new Float32Array([2, 6, 1, 3]);
   const data: Record<string, Float32Array> = {
     position: new Float32Array([0, 0, 0, 1, 1, 1]),
@@ -109,7 +113,7 @@ it('appends UVs after all skin rows and patches them without corrupting joints o
     uv: new Float32Array([0, 0, 1, 1]),
     uv1,
     skinIndex: new Float32Array([2, 0, 0, 0, 3, 0, 0, 0]),
-    skinWeight: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0]),
+    skinWeight: new Float32Array([1, 0, 0, 0, one ? 1 : 0.75, one ? 0 : 0.25, 0, 0]),
   };
   const win = (key: string) => {
     const values = data[key];
@@ -126,46 +130,85 @@ it('appends UVs after all skin rows and patches them without corrupting joints o
   const mesh = { attributes: data, vertices: new Float32Array(16) } as unknown as MeshAsset;
   const packed = packKernelMeshFromAttributeWindows(mesh, win, (k) => data[k]);
   expect(packed.vertices).toHaveLength(40);
-  const target = packed.splitVertexData;
-  if (!target) throw Error('Missing split data');
-  expect(
-    buildAssetBridgeMeshInput(1, mesh, packed, false, true).meshInput.uniformUvTail?.data,
-  ).toBe(target);
-  expect(target.slice(0, 40)).toEqual(packed.vertices);
-  expect(packed.vertexStreams?.[1]?.offset).toBe(160);
+  const input = buildAssetBridgeMeshInput(1, mesh, packed, false, true).meshInput;
+  const tail = input.uniformUvTail;
+  if (!tail) throw Error('Missing UV stream');
+  const target = tail.data;
+  const baseWords = one ? 26 : 40;
+  if (one) expect(input.vertices.buffer).toBe(target.buffer);
+  else expect(target).toBe(packed.splitVertexData);
+  const originalPrefix = input.vertices.slice();
+  expect(tail.stream.offset).toBe(baseWords * 4);
+  expect(target.slice(0, baseWords)).toEqual(input.vertices);
+  expect(target.slice(baseWords)).toEqual(uv1);
   expect(meshStreamUvMask(packed.vertexStreams)).toBe(2);
-  expect(target.slice(40)).toEqual(uv1);
+  expect(packed.vertexStreams?.[1]?.offset).toBe(160);
   const hooks: MeshRangeLayoutHooks = {
     getAttributeWindow: (_, k) => win(k),
-    deriveVertexLayout: () => ({ arrayStride: 32, attributes: [] }),
+    deriveVertexLayout: () => ({
+      arrayStride: 52,
+      attributes: [
+        { key: 'position', offset: 0, byteLength: 12 },
+        { key: 'skinIndex', offset: 12, byteLength: 16 },
+        { key: 'skinWeight', offset: 28, byteLength: 16 },
+        { key: 'uv1', offset: 44, byteLength: 8 },
+      ],
+    }),
     decodeTangentFrame32() {},
   };
   const signature = buildTrackedMeshSignature(mesh, hooks, {
+    vertexStrideFloats: input.vertexStrideFloats,
     skinned: true,
     hasVertexColors: false,
-    topology: 'triangle-list',
+    topology: undefined,
     useSplitStreams: false,
     preferTangentFrame32: false,
     canonicalInterleavedAlias: false,
   });
   if (!signature) throw Error('Missing tracked signature');
+  const state = {
+    signature,
+    uploadVertices: target,
+    vertexStreams: [tail.stream],
+    localAabb: new Float32Array(6),
+  };
+  for (const key of ['skinIndex', 'skinWeight']) {
+    const decision = classifyMeshDelta(
+      mesh,
+      {
+        handle: 1,
+        revision: 2,
+        removed: false,
+        fields: [],
+        ranges: [{ path: ['attributes', key], byteOffset: 0, byteLength: 16 }],
+      },
+      signature,
+      undefined,
+      hooks,
+    );
+    if (one) expect(decision).toEqual({ ok: false, reason: 'topology-or-layout-change' });
+    else expect(decision.ok).toBe(true);
+  }
   uv1[2] = 7;
   const patch = patchTrackedMeshVertexRanges(
-    {
-      signature,
-      uploadVertices: target,
-      vertexStreams: packed.vertexStreams,
-      localAabb: new Float32Array(6),
-    },
+    state,
     mesh,
     new Map([['uv1', [{ first: 1, end: 2 }]]]),
     hooks,
   );
+  const start = baseWords * 4 + 8;
   expect(
-    patch.dirtyByteRanges.some((r) => r.byteOffset <= 168 && r.byteOffset + r.byteLength >= 176),
+    patch.dirtyByteRanges.some(
+      (r) => r.byteOffset <= start && r.byteOffset + r.byteLength >= start + 8,
+    ),
   ).toBe(true);
-  expect(target.slice(0, 40)).toEqual(packed.vertices);
-  expect(target.slice(40)).toEqual(uv1);
+  expect(target.slice(0, baseWords)).toEqual(originalPrefix);
+  expect(target.slice(baseWords)).toEqual(uv1);
+  const expected = target.slice();
+  expected[baseWords / 2] = 9;
+  (data.position as Float32Array)[3] = 9;
+  patchTrackedMeshVertexRanges(state, mesh, new Map([['position', [{ first: 1, end: 2 }]]]), hooks);
+  expect(new Uint8Array(target.buffer)).toEqual(new Uint8Array(expected.buffer));
 });
 
 it('preserves each rigid lane when splitting positions, frames and texture coordinates', () => {

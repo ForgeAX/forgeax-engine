@@ -36,7 +36,7 @@ export function ErrorBanner({ error }: ErrorBannerProps) {
       </p>
       <p className="text-caption">{error.hint}</p>
       <p className="text-caption">{detailLabel}</p>
-      {detail !== undefined && <pre className="whitespace-pre-wrap text-code">{detail}</pre>}
+      {detail !== undefined && <pre className="forgeax-error-detail text-code">{detail}</pre>}
     </div>
   );
 }

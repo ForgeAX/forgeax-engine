@@ -6,9 +6,20 @@
 .insp-entity-body .insp-header-identity { flex: 1; min-width: 0; }
 .insp-entity-body .insp-header-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .insp-entity-body .insp-header-end { flex: 0 0 auto; gap: var(--fx-ref-space-2); }
-.insp-entity-body .badge { white-space: nowrap; max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
+.insp-focus-btn-wrap { display: inline-flex; align-items: center; }
+.insp-entity-body .badge { white-space: nowrap; max-width: 140px; overflow: hidden; text-overflow: ellipsis; }
 .insp-entity-body .insp-header-copy { min-width: 0; display: flex; flex-direction: column; }
 .insp-selection-count { font-size: var(--fx-type-caption-font-size); }
+.insp-copy-feedback {
+  display: flex;
+  align-items: center;
+  gap: var(--fx-ref-space-6);
+  padding: var(--fx-ref-space-4) var(--fx-ref-space-8);
+  border-bottom: var(--fx-border-width) solid var(--insp-line);
+  background: var(--fx-color-status-success-bg, var(--fx-color-surface-raised));
+  color: var(--fx-color-status-success-fg, var(--fx-color-text-primary));
+  font-size: var(--fx-type-caption-font-size);
+}
 .insp-components-card {
   display: flex;
   flex: 0 1 auto;

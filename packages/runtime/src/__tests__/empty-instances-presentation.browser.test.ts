@@ -9,6 +9,7 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it, vi } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -26,6 +27,7 @@ it('presents empty, populated, then empty instance holders across completed fram
     .mockImplementation((...args) => errors.push(args));
   try {
     const host = await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       bundler: { shaderManifestUrl: '/shaders/manifest.json' },
     });
     if (!host.ok) throw host.error;

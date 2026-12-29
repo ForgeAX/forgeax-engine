@@ -310,3 +310,81 @@ it('discovers a later matching table after a borrowed traversal with no matches'
   collect();
   expect(seen).toEqual([7, 11]);
 });
+
+describe('temporal candidate iteration guards', () => {
+  const Value = defineComponent('TemporalGuardValue', { x: 'f32' });
+  const Extra = defineComponent('TemporalGuardExtra', { y: 'f32' });
+
+  it('rejects reentry, rechecks callback writes, and releases on throw without advancing observation', () => {
+    const world = new World();
+    const first = world.spawn({ component: Value, data: { x: 1 } }).unwrap();
+    // Put `second` in a distinct archetype/table so span iteration yields two spans
+    // and can verify rechecking `second` after mutating it inside the first callback.
+    const second = world
+      .spawn({ component: Value, data: { x: 2 } }, { component: Extra, data: { y: 0 } })
+      .unwrap();
+    const rowQuery = world.query({ read: [Value], changed: [Value] }).unwrap();
+    const spanQuery = world.query({ read: [Value], changed: [Value] }).unwrap();
+
+    // Exception during temporal forEach releases the active lock without advancing observation.
+    expect(() =>
+      rowQuery.forEach(() => {
+        expect(() => rowQuery.forEach(() => {})).toThrow(QueryIterationActiveError);
+        throw new Error('row abort');
+      }),
+    ).toThrow('row abort');
+    const seenRows: number[] = [];
+    rowQuery.forEach((row) => {
+      seenRows.push(row.entity);
+    });
+    expect(seenRows).toEqual([first, second]);
+    // Subsequent idle read sees nothing.
+    expect(Array.from(rowQuery)).toHaveLength(0);
+
+    // Exception during `for..of` over temporal spans invokes `return()`, releasing
+    // the active lock without advancing observation.
+    world.set(first, Value, { x: 10 }).unwrap();
+    world.set(second, Value, { x: 20 }).unwrap();
+    const abortedSpans: number[] = [];
+    expect(() => {
+      for (const span of spanQuery.spans().unwrap()) {
+        expect(() => spanQuery.spans().unwrap()[Symbol.iterator]()).toThrow(
+          QueryIterationActiveError,
+        );
+        abortedSpans.push(...Array.from(span.entities));
+        throw new Error('span abort');
+      }
+    }).toThrow('span abort');
+    expect(abortedSpans).toHaveLength(1);
+    // Writing a later candidate inside a temporal SpanIterator loop keeps the
+    // iteration readable and rechecks that later candidate against the snapshot bound.
+    const recheckedSpans: number[] = [];
+    let mutatedSecond = false;
+    for (const span of spanQuery.spans().unwrap()) {
+      for (let i = 0; i < span.length; i++) recheckedSpans.push(span.entities[i] as number);
+      if (!mutatedSecond && span.entities[0] === first) {
+        world.set(second, Value, { x: 99 }).unwrap();
+        mutatedSecond = true;
+      }
+    }
+    expect(mutatedSecond).toBe(true);
+    // Because `second` was rewritten after the snapshot upper bound, recheck skips it.
+    expect(recheckedSpans).toEqual([first]);
+    // Observation advanced past the snapshot; `second`'s new write remains visible next read.
+    expect(Array.from(spanQuery.spans().unwrap(), (span) => Array.from(span.entities))).toEqual([
+      [second],
+    ]);
+    expect(Array.from(spanQuery.spans().unwrap())).toHaveLength(0);
+
+    // Structural mutation inside a temporal span callback invalidates and releases cleanly.
+    world.set(first, Value, { x: 11 }).unwrap();
+    const iter = spanQuery.spans().unwrap()[Symbol.iterator]();
+    const step1 = iter.next();
+    expect(step1.done).toBe(false);
+    world.spawn({ component: Extra, data: { y: 1 } }).unwrap();
+    expect(() => iter.next()).toThrow(
+      expect.objectContaining({ code: 'query-iteration-invalidated' }),
+    );
+    expect(Array.from(spanQuery.spans().unwrap())[0]?.entities[0]).toBe(first);
+  });
+});

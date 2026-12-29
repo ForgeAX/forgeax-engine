@@ -23,8 +23,8 @@ import {
   type MeshDeliveryPartInput,
   model,
   path,
-  type Tuple3,
-} from '../index';
+} from '../edit/index';
+import type { Tuple3 } from '../index';
 import type { Point2 } from '../primitives';
 
 const WIDTH = 512;

@@ -454,6 +454,8 @@ export class TemporalHistoryPool {
   }
 
   advanceFrame(filter?: TemporalHistoryBatchFilter): void {
+    const hasHooks = this.commitHooks.size > 0;
+    if (this.entries.size === 0 && !hasHooks) return;
     const { epochSet, viewSet, unscoped } = TemporalHistoryPool.resolveFilterSets(filter);
     if (
       (epochSet !== undefined && epochSet.size === 0) ||
@@ -461,8 +463,12 @@ export class TemporalHistoryPool {
     ) {
       return;
     }
-    const committedEpochs = new Set<number>(epochSet);
-    const committedViews = new Set<string>(viewSet);
+    let committedEpochs: Set<number> | undefined;
+    let committedViews: Set<string> | undefined;
+    if (hasHooks) {
+      committedEpochs = new Set<number>(epochSet);
+      committedViews = new Set<string>(viewSet);
+    }
     for (const entry of this.entries.values()) {
       if (!entry.touchedThisFrame) {
         if (
@@ -479,16 +485,17 @@ export class TemporalHistoryPool {
         continue;
       }
       if (!TemporalHistoryPool.entryMatchesFilter(entry, epochSet, viewSet)) continue;
-      committedEpochs.add(entry.touchedEpoch);
-      committedViews.add(entry.viewKey);
+      committedEpochs?.add(entry.touchedEpoch);
+      committedViews?.add(entry.viewKey);
       this.promotePendingResize(entry);
       entry.valid = true;
       entry.touchedThisFrame = false;
       entry.touchedEpoch = 0;
     }
+    if (!hasHooks) return;
     const ctx: TemporalHistoryCommitContext = {
-      epochs: committedEpochs,
-      viewKeys: committedViews,
+      epochs: committedEpochs as Set<number>,
+      viewKeys: committedViews as Set<string>,
       unscoped,
     };
     for (const onCommit of this.commitHooks.values()) {

@@ -33,34 +33,53 @@
 import { ButtonLatch, KeyLatch } from './digital-input';
 import type { InputBackend, InputBackendSample } from './input-snapshot';
 
+const ALL_FALSE_BUTTONS: readonly [boolean, boolean, boolean] = Object.freeze([
+  false,
+  false,
+  false,
+]);
+
 function mergeKeyState(
   base: ReadonlySet<string> | undefined,
   injected: ReadonlySet<string>,
-  humanOwns: (key: string) => boolean,
+  humanOwns: ((key: string) => boolean) | undefined,
 ): Set<string> {
-  const merged = new Set(base);
-  for (const key of injected) if (!humanOwns(key)) merged.add(key);
+  // Always return a fresh Set so neither reused backends nor Set.prototype.add.call
+  // can contaminate later frames or other CompositeInputBackend instances.
+  const merged = base === undefined || base.size === 0 ? new Set<string>() : new Set(base);
+  if (injected.size > 0) {
+    for (const key of injected) if (!humanOwns?.(key)) merged.add(key);
+  }
   return merged;
 }
 
 const mergeOptKeys = (
   base: ReadonlySet<string> | undefined,
   injected: ReadonlySet<string>,
-  owns: (k: string) => boolean,
+  owns: ((k: string) => boolean) | undefined,
 ): Set<string> | undefined =>
   base === undefined && injected.size === 0 ? undefined : mergeKeyState(base, injected, owns);
+
+const mergeButtons = (
+  base: readonly [boolean, boolean, boolean],
+  injected: readonly [boolean, boolean, boolean],
+): readonly [boolean, boolean, boolean] => {
+  const b0 = base[0] || injected[0];
+  const b1 = base[1] || injected[1];
+  const b2 = base[2] || injected[2];
+  // Isolate from user backends that reuse mutable button tuples across sample() calls.
+  return !b0 && !b1 && !b2 ? ALL_FALSE_BUTTONS : [b0, b1, b2];
+};
 
 const mergeOptButtons = (
   base: readonly [boolean, boolean, boolean] | undefined,
   injected: readonly [boolean, boolean, boolean],
 ): readonly [boolean, boolean, boolean] | undefined =>
-  base === undefined && !injected.some(Boolean)
-    ? undefined
-    : [
-        (base?.[0] ?? false) || injected[0],
-        (base?.[1] ?? false) || injected[1],
-        (base?.[2] ?? false) || injected[2],
-      ];
+  base === undefined
+    ? injected[0] || injected[1] || injected[2]
+      ? [injected[0], injected[1], injected[2]]
+      : undefined
+    : mergeButtons(base, injected);
 
 /** Options controlling the composite merge policy. */
 export interface CompositeBackendOptions {
@@ -212,9 +231,15 @@ export function makeCompositeBackend(
       upCodeEdges.size > 0 ||
       pressedKeys.size > 0 ||
       pressedCodes.size > 0 ||
-      buttons.some((b) => b) ||
-      pressedButtons.some((b) => b) ||
-      releasedButtons.some((b) => b)
+      buttons[0] ||
+      buttons[1] ||
+      buttons[2] ||
+      pressedButtons[0] ||
+      pressedButtons[1] ||
+      pressedButtons[2] ||
+      releasedButtons[0] ||
+      releasedButtons[1] ||
+      releasedButtons[2]
     );
   }
 
@@ -235,17 +260,23 @@ export function makeCompositeBackend(
         upCodes: new Set(),
         pressedKeys: new Set(),
         pressedCodes: new Set(),
-        buttons: [false, false, false],
-        pressedButtons: [false, false, false],
-        releasedButtons: [false, false, false],
+        buttons: ALL_FALSE_BUTTONS,
+        pressedButtons: ALL_FALSE_BUTTONS,
+        releasedButtons: ALL_FALSE_BUTTONS,
         movementX: 0,
         movementY: 0,
         wheelDelta: 0,
         pointerLocked: false,
       };
     }
-    const ownsKey = (key: string) => humanOwns(base, key, codeForKey(key));
-    const ownsCode = (code: string) => humanOwns(base, keyForCode(code), code);
+    const ownsKey =
+      heldKeys.size > 0 || upEdges.size > 0 || pressedKeys.size > 0
+        ? (key: string) => humanOwns(base, key, codeForKey(key))
+        : undefined;
+    const ownsCode =
+      heldCodes.size > 0 || upCodeEdges.size > 0 || pressedCodes.size > 0
+        ? (code: string) => humanOwns(base, keyForCode(code), code)
+        : undefined;
     const downCodes = mergeOptKeys(base.downCodes, heldCodes, ownsCode);
     const upCodes = mergeOptKeys(base.upCodes, upCodeEdges, ownsCode);
     const pressedKeysOut = mergeOptKeys(base.pressedKeys, pressedKeys, ownsKey);
@@ -260,11 +291,7 @@ export function makeCompositeBackend(
       ...(upCodes ? { upCodes } : {}),
       ...(pressedKeysOut ? { pressedKeys: pressedKeysOut } : {}),
       ...(pressedCodesOut ? { pressedCodes: pressedCodesOut } : {}),
-      buttons: [
-        base.buttons[0] || buttons[0],
-        base.buttons[1] || buttons[1],
-        base.buttons[2] || buttons[2],
-      ],
+      buttons: mergeButtons(base.buttons, buttons),
       ...(pressedButtonsOut ? { pressedButtons: pressedButtonsOut } : {}),
       ...(releasedButtonsOut ? { releasedButtons: releasedButtonsOut } : {}),
       movementX: base.movementX + mvx,

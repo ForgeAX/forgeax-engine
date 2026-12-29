@@ -1475,6 +1475,14 @@ export interface KernelRenderFeature<Frame> {
   readonly needsOutputDepth?: boolean | undefined;
   /** Whether this feature requires a separate 1x depth texture for a multisampled view. */
   readonly needsResolvedDepth?: boolean | undefined;
+  /** Request the current standard light grid in sampled form for a pass that owns its bind group. */
+  readonly requiresLightGridTexture?: (() => boolean) | undefined;
+  /** Prepare before SLW and return the scene draw. Only intersecting views also need refraction. */
+  installBeforeWater?(
+    builder: KernelRenderGraphBuilderLike<Frame>,
+    targets: KernelPipelineTargets,
+    backdrop?: KernelGraphTextureHandle,
+  ): Result<() => Result<void, KernelError>, KernelError>;
   /**
    * True when the feature only samples `targets.sceneColor` and writes its own attachment
    * (handed on through `setCurrentColor`). Such a feature never renders into `sceneColor`,

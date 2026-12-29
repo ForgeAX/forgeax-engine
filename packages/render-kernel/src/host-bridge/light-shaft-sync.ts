@@ -1,13 +1,22 @@
-import {
-  DEFAULT_LIGHT_SHAFTS_PROFILE,
-  type KernelStandardCameraInput,
-  type KernelStandardFogInput,
-  type KernelStandardLightInput,
-  type LightShaftBloomLight,
-  type LightShaftBloomRuntimeParams,
-  type LightShaftOcclusionRuntimeParams,
-  MAX_LIGHT_SHAFT_BLOOM_LIGHTS,
+import type { KernelStandardLightShaftsProfile } from '@forgeax/engine-shader/kernel-srp';
+import type {
+  KernelStandardCameraInput,
+  KernelStandardFogInput,
+  KernelStandardLightInput,
+  LightShaftBloomLight,
+  LightShaftBloomRuntimeParams,
+  LightShaftOcclusionRuntimeParams,
 } from '../core-index.js';
+
+const MAX_LIGHT_SHAFT_BLOOM_LIGHTS = 4;
+const DEFAULT_LIGHT_SHAFTS_PROFILE: KernelStandardLightShaftsProfile = Object.freeze({
+  enabled: true,
+  downSampleFactor: 2,
+  blurPasses: 3,
+  numSamples: 12,
+  firstPassDistance: 0.1,
+});
+
 import type { KernelAutowireHostAdapter } from './autowire-sync.js';
 import {
   type LightShaftsInvalidParameterError,

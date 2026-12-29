@@ -798,12 +798,14 @@ impl EditMesh {
         let mut color_bytes: Vec<u8> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
         let mut submeshes: Vec<SubmeshInput> = Vec::new();
+        let mut slot_names: Vec<String> = Vec::new();
         let mut vertex_count: u32 = 0;
 
         for (slot_idx, slot_faces) in by_slot.iter().enumerate() {
             if slot_faces.is_empty() {
                 continue;
             }
+            let compact_slot = slot_names.len() as u32;
             let index_offset = indices.len() as u32;
             let mut slot_vert_count: u32 = 0;
             for &f in slot_faces {
@@ -852,8 +854,14 @@ impl EditMesh {
                     index_count: Some(index_count),
                     vertex_count: Some(slot_vert_count),
                     topology: PrimitiveTopology::TriangleList,
-                    material_slot: Some(slot_idx as u32),
+                    material_slot: Some(compact_slot),
                 });
+                slot_names.push(
+                    self.material_names
+                        .get(slot_idx)
+                        .cloned()
+                        .unwrap_or_else(|| "Default".to_string()),
+                );
             }
         }
 
@@ -884,14 +892,19 @@ impl EditMesh {
             });
         }
 
-        let built = build_from_channels(
+        let mut built = build_from_channels(
             vertex_count,
             &channels,
             &indices,
             &submeshes,
-            slot_count as u32,
+            slot_names.len().max(1) as u32,
             mode,
         )?;
+        built.material_slots = if slot_names.is_empty() {
+            vec!["Default".to_string()]
+        } else {
+            slot_names
+        };
         self.last_built = Some(built);
         Ok(self.last_built.as_ref().unwrap())
     }

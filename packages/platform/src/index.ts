@@ -77,3 +77,25 @@ export interface Platform extends PlatformClock {
   /** Release this platform's native listeners and pending callbacks. */
   dispose(): void;
 }
+
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+
+/** Descriptor plugin for the browser DOM platform adapter. */
+export function browserPlatformPlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.platform.browser',
+      displayName: 'Browser Platform',
+      realm: 'host',
+      capabilities: ['dom'],
+      origin: 'engine',
+      summary: 'Browser lifecycle, clock, display facts, storage, and task-pool adapters.',
+    },
+    {
+      name: 'platform-browser',
+      apply() {
+        // Adapter instances are constructed explicitly by the host bootstrap.
+      },
+    },
+  );
+}

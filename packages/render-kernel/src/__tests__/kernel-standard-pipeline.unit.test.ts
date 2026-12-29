@@ -25,6 +25,7 @@ import {
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
+  mountRenderPluginsSync,
   ok,
   packKernelMeshVertices,
 } from '../index.js';
@@ -33,6 +34,9 @@ import {
   computeShadowAtlasLayout,
   resolveEffectiveShadowTileDim,
 } from '../pipeline/standard-renderer-resources.js';
+import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
+import { hzbPlugin } from '../plugins/hzb.js';
+import { physicalMaterialExtensionsPlugin } from '../plugins/physical-material-extensions.js';
 import type { WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
@@ -1119,6 +1123,12 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       outputFormat: 'bgra8unorm',
     }).unwrap();
+    // Mount the shader owners before exercising lazy registration and disposal.
+    mountRenderPluginsSync(renderer.slots, [
+      deferredPipelinePlugin,
+      hzbPlugin,
+      physicalMaterialExtensionsPlugin,
+    ]);
     // Only minimal core shaders are registered eagerly; deferred and WebGL2 fallback shaders stay lazy.
     expect(registered.map((r) => r.label)).toEqual([
       'standard.present-blit',
@@ -1469,6 +1479,7 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
     expect(internal.resources.shaders.depthResolveMsaa).toBeGreaterThan(0);
     expect(internal.resources.shaders.depthResolveMsaaSurface).toBeGreaterThan(0);
     expect(internal.resources.shaders.hzbSeedMsaa).toBeGreaterThan(0);
+    expect(registered.filter((r) => r.label === 'standard.hzb-seed-msaa')).toHaveLength(1);
     expect(internal.resources.shaders.deferredGbufferCompact).toBeGreaterThan(0);
     expect(internal.resources.shaders.deferredGbufferCompactChannels).toBeGreaterThan(0);
 

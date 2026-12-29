@@ -2,7 +2,7 @@ import type { AssetEnvelopeV2 } from './asset.js';
 import type { AssetError } from './asset-error-contracts.js';
 import type { AssetLoadError } from './asset-errors.js';
 import type { AssetHandle } from './asset-handle.js';
-import type { ArtifactDescriptor, Asset } from './index.js';
+import type { ArtifactDescriptor, Asset, SampledTextureAsset } from './index.js';
 import type { Result } from './result.js';
 
 /** The built-in kind vocabulary is derived from the authoritative Asset union. */
@@ -107,6 +107,10 @@ export interface AssetPreparationContext {
     value: string | AssetHandle<K>,
     kind: K,
   ): Result<AssetHandle<K>, AssetError>;
+  /** Validate sampler contracts without copying pixel bytes or generator programs. */
+  textureDescriptor(
+    handle: AssetHandle<'texture' | 'gpu-texture'>,
+  ): Result<Pick<SampledTextureAsset, 'shape' | 'format' | 'colorSpace' | 'mips'>, AssetError>;
   /** An explicit detached read; it cannot mutate the candidate dependency. */
   read<K extends string, P>(handle: AssetHandle<K, P>): Result<P, AssetError>;
 }

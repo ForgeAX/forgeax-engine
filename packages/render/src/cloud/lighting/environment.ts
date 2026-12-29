@@ -1,52 +1,12 @@
-import { CloudLayerInvalidParameterError, halfToFloat32 } from '@forgeax/engine-render-kernel';
-import type { CloudRgb } from '../contracts';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import type { KernelStandardLightInput } from '@forgeax/engine-render-kernel';
 import {
-  type AtmosphereOptics as AtmosphereParameters,
   groundSolarTransmittance,
-} from './ground-solar';
+  resolveAtmosphereSunLightIndex,
+} from '@forgeax/engine-shader/kernel-srp';
+import { Atmosphere, DirectionalLight, Skylight } from '../../components/index';
 
-export const CLOUD_ATMOSPHERE_TARGETS = {
-  transmittance: 'cloud-atmosphere-transmittance',
-  distantSkyLight: 'cloud-atmosphere-distant-sky',
-} as const;
-
-export interface CloudLightingEnvironment {
-  readonly groundSolarTransmittance?: CloudRgb;
-  readonly atmosphereAvailable: boolean;
-  readonly skyLuminance: CloudRgb;
-  readonly skySource: 'none' | 'atmosphere' | 'skylight' | 'unavailable-image';
-}
-
-export interface EquirectSkyLuminanceInput {
-  readonly width: number;
-  readonly height: number;
-  readonly format: string;
-  readonly colorSpace?: 'linear' | 'srgb' | undefined;
-  readonly data: Uint8Array;
-}
-
-export interface SkylightLuminanceInput {
-  readonly equirectHandle?: number | undefined;
-  /** Pre-integrated solid-angle-weighted spherical average linear RGB luminance of the equirect. */
-  readonly equirectSkyLuminance?: CloudRgb | undefined;
-  /** Optional packed L2 `SkyShPolynomial` (28 floats) matching UE 5.9 `SkyIrradianceEnvironmentMap`. */
-  readonly envSkySh?: ArrayLike<number> | undefined;
-  readonly color: ArrayLike<number>;
-  readonly intensity: number;
-}
-
-let srgbToLinearLut: Float32Array | undefined;
-
-function getSrgbToLinearLut(): Float32Array {
-  if (srgbToLinearLut !== undefined) return srgbToLinearLut;
-  const lut = new Float32Array(256);
-  for (let i = 0; i < 256; i++) {
-    const c = i / 255;
-    lut[i] = c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-  }
-  srgbToLinearLut = lut;
-  return lut;
-}
+export type CloudRgb = readonly [number, number, number];
 
 /**
  * Extracts rotation-invariant isotropic L0 DC linear sky radiance (`c0 * L0 = (1/4pi) * integral L dOmega`)
@@ -65,166 +25,175 @@ export function extractSkyShDcLuminance(
   return [Math.max(0, r), Math.max(0, g), Math.max(0, b)];
 }
 
-function accumulateFloatEquirectLuminance(
-  view: Uint16Array | Float32Array,
-  isF16: boolean,
-  width: number,
-  height: number,
-): CloudRgb | undefined {
-  let sumR = 0;
-  let sumG = 0;
-  let sumB = 0;
-  let weightSum = 0;
-  const pixelCount = Math.min(width * height, view.length >>> 2);
-  for (let y = 0; y < height; y++) {
-    const rowStart = y * width;
-    if (rowStart >= pixelCount) break;
-    const rowEnd = Math.min(rowStart + width, pixelCount);
-    const sinTheta = Math.sin((Math.PI * (y + 0.5)) / height);
-    let rowR = 0;
-    let rowG = 0;
-    let rowB = 0;
-    let valid = 0;
-    for (let i = rowStart; i < rowEnd; i++) {
-      const base = i * 4;
-      const r = isF16 ? halfToFloat32(view[base] as number) : (view[base] as number);
-      const g = isF16 ? halfToFloat32(view[base + 1] as number) : (view[base + 1] as number);
-      const b = isF16 ? halfToFloat32(view[base + 2] as number) : (view[base + 2] as number);
-      if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) continue;
-      rowR += Math.max(0, r);
-      rowG += Math.max(0, g);
-      rowB += Math.max(0, b);
-      valid += 1;
-    }
-    if (valid > 0) {
-      sumR += rowR * sinTheta;
-      sumG += rowG * sinTheta;
-      sumB += rowB * sinTheta;
-      weightSum += valid * sinTheta;
-    }
-  }
-  return weightSum > 0 ? [sumR / weightSum, sumG / weightSum, sumB / weightSum] : undefined;
+export interface CloudMapSettings {
+  readonly extentMeters: number;
+  readonly resolution: number;
+  readonly strength: number;
+  readonly sampleScale: number;
+  readonly biasMeters: number;
+  readonly surfaceStrength: number;
+  readonly atmosphereStrength: number;
+  readonly aperture: number;
 }
 
-function accumulateUnorm8EquirectLuminance(
-  bytes: Uint8Array,
-  width: number,
-  height: number,
-  srgb: boolean,
-): CloudRgb | undefined {
-  const lut = srgb ? getSrgbToLinearLut() : undefined;
-  const inv255 = 1 / 255;
-  let sumR = 0;
-  let sumG = 0;
-  let sumB = 0;
-  let weightSum = 0;
-  const pixelCount = Math.min(width * height, bytes.byteLength >>> 2);
-  for (let y = 0; y < height; y++) {
-    const rowStart = y * width;
-    if (rowStart >= pixelCount) break;
-    const rowEnd = Math.min(rowStart + width, pixelCount);
-    const sinTheta = Math.sin((Math.PI * (y + 0.5)) / height);
-    let rowR = 0;
-    let rowG = 0;
-    let rowB = 0;
-    for (let i = rowStart; i < rowEnd; i++) {
-      const base = i * 4;
-      const r8 = (bytes[base] ?? 0) & 0xff;
-      const g8 = (bytes[base + 1] ?? 0) & 0xff;
-      const b8 = (bytes[base + 2] ?? 0) & 0xff;
-      rowR += lut !== undefined ? (lut[r8] as number) : r8 * inv255;
-      rowG += lut !== undefined ? (lut[g8] as number) : g8 * inv255;
-      rowB += lut !== undefined ? (lut[b8] as number) : b8 * inv255;
-    }
-    const count = rowEnd - rowStart;
-    sumR += rowR * sinTheta;
-    sumG += rowG * sinTheta;
-    sumB += rowB * sinTheta;
-    weightSum += count * sinTheta;
-  }
-  return weightSum > 0 ? [sumR / weightSum, sumG / weightSum, sumB / weightSum] : undefined;
+export interface CloudSun {
+  readonly index: 0 | 1;
+  readonly direction: CloudRgb;
+  readonly outer: CloudRgb;
+  readonly ground: CloudRgb;
+  readonly scattered: CloudRgb;
+  readonly shadow: CloudMapSettings | undefined;
+  readonly opaqueShadow: boolean;
+  readonly atmosphereShadowLightIndex?: number | undefined;
 }
 
-/**
- * Integrates the solid-angle-weighted (`sin(theta)`) spherical average linear RGB radiance
- * of an equirectangular sky texture (`(1 / 4pi) * integral L(theta, phi) sin(theta) dtheta dphi`),
- * matching the isotropic L0 DC diffuse irradiance term (`E_avg / pi`) used by UE 5.9 volumetric clouds.
- */
-export function integrateEquirectSkyLuminance(
-  asset: EquirectSkyLuminanceInput | undefined,
-): CloudRgb | undefined {
-  if (asset === undefined) return undefined;
-  const width = Math.floor(asset.width);
-  const height = Math.floor(asset.height);
-  if (width <= 0 || height <= 0 || asset.data.byteLength === 0) return undefined;
-  const bytes = asset.data;
-  if (asset.format === 'rgba16float') {
-    const view = new Uint16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 1);
-    return accumulateFloatEquirectLuminance(view, true, width, height);
-  }
-  if (asset.format === 'rgba32float') {
-    const view = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2);
-    return accumulateFloatEquirectLuminance(view, false, width, height);
-  }
-  const srgb = asset.colorSpace === 'srgb' || asset.format.endsWith('-srgb');
-  return accumulateUnorm8EquirectLuminance(bytes, width, height, srgb);
+export interface CloudLightingInput {
+  readonly planetRadiusMeters: number | undefined;
+  readonly atmosphereHeightMeters: number;
+  readonly aerialStartMeters: number;
+  readonly skyRadiance: CloudRgb;
+  readonly lights: readonly KernelStandardLightInput[];
+  readonly skyViewSamples: readonly [number, number];
+  readonly atmosphereSamples: CloudRgb;
+  readonly skyLuminanceFactor: CloudRgb;
+  readonly sun: readonly [CloudSun | undefined, CloudSun | undefined];
+  readonly ambientOcclusion: CloudMapSettings | undefined;
 }
 
-function validateCloudSkyLuminance(luminance: readonly number[]): CloudRgb {
-  if (!luminance.every((value) => Number.isFinite(value) && value >= 0))
-    throw new CloudLayerInvalidParameterError(
-      'skyLuminance',
-      luminance,
-      'finite nonnegative selected Skylight luminance',
-    );
-  return [luminance[0] ?? 0, luminance[1] ?? 0, luminance[2] ?? 0];
+const WHITE = [1, 1, 1] as const;
+const BLACK = [0, 0, 0] as const;
+function rgb(value: ArrayLike<number>): CloudRgb {
+  return [value[0] ?? 0, value[1] ?? 0, value[2] ?? 0];
 }
 
-/** Project the already selected environment, never choose a second atmosphere. */
-export function selectCloudLightingEnvironment(
-  atmosphereAvailable: boolean,
-  sky: SkylightLuminanceInput | undefined,
-  solar?: {
-    readonly atmosphere: AtmosphereParameters;
-    readonly directionToLight: ArrayLike<number>;
-  },
-): CloudLightingEnvironment {
-  if (atmosphereAvailable)
-    return {
-      atmosphereAvailable: true,
-      skyLuminance: [0, 0, 0],
-      skySource: 'atmosphere',
-      ...(solar === undefined
-        ? {}
-        : {
-            groundSolarTransmittance: groundSolarTransmittance(
-              solar.atmosphere,
-              solar.directionToLight,
-            ),
-          }),
+function readOptics(world: World) {
+  const query = world.query({ read: [Atmosphere] });
+  if (!query.ok) return;
+  let optics:
+    | (Parameters<typeof groundSolarTransmittance>[0] & {
+        start: number;
+        samples: readonly [number, number];
+        march: CloudRgb;
+        factor: CloudRgb;
+      })
+    | undefined;
+  query.value.forEach((row) => {
+    if (optics) return;
+    const a = row.get(Atmosphere);
+    optics = {
+      planetRadius: a.planetRadius,
+      atmosphereHeight: a.atmosphereHeight,
+      rayleighScattering: rgb(a.rayleighScattering),
+      rayleighScaleHeight: a.rayleighScaleHeight,
+      mieScattering: a.mieScattering,
+      mieAbsorption: a.mieAbsorption,
+      mieScaleHeight: a.mieScaleHeight,
+      absorption: rgb(a.absorption),
+      absorptionPeakHeight: a.absorptionPeakHeight,
+      absorptionHalfWidth: a.absorptionHalfWidth,
+      transmittanceMinLightElevationDegrees: a.transmittanceMinLightElevationDegrees,
+      start: a.aerialPerspectiveStart,
+      samples: [a.skyViewSampleCountMin, a.skyViewSampleCountMax],
+      march: [
+        Math.max(1, a.rayMarchSampleCountMin),
+        Math.max(1, a.rayMarchSampleCountMin, Math.min(32, a.rayMarchSampleCountMax)),
+        Math.max(0.0001, a.rayMarchDistanceToMaxSamplesMeters * 0.001),
+      ],
+      factor: rgb(a.skyLuminanceFactor),
     };
-  if (!sky) return { atmosphereAvailable: false, skyLuminance: [0, 0, 0], skySource: 'none' };
-  if ((sky.equirectHandle ?? 0) > 0) {
-    const equirectBase = sky.equirectSkyLuminance ?? extractSkyShDcLuminance(sky.envSkySh);
-    if (equirectBase === undefined) {
-      return {
-        atmosphereAvailable: false,
-        skyLuminance: [0, 0, 0],
-        skySource: 'unavailable-image',
-      };
-    }
-    const base = validateCloudSkyLuminance(equirectBase);
-    const luminance = base.map((value, i) => value * (sky.color[i] ?? 1) * sky.intensity);
+  });
+  return optics;
+}
+
+// VolumetricCloudRendering.cpp: GetVolumetricCloudShadowmapResolution and SkyAO setup.
+function mapSize(scale: number): number {
+  return Math.max(1, Math.min(2048, Math.floor(512 * scale)));
+}
+
+function readSkyAO(world: World): CloudMapSettings | undefined {
+  const query = world.query({ read: [Skylight] });
+  if (!query.ok) return;
+  let selected = false;
+  let result: CloudMapSettings | undefined;
+  query.value.forEach((row) => {
+    if (selected) return;
+    selected = true;
+    const sky = row.get(Skylight);
+    if (
+      !sky.cloudAmbientOcclusion ||
+      !(sky.cloudAmbientOcclusionStrength > 0) ||
+      !(sky.cloudAmbientOcclusionExtentMeters > 0)
+    )
+      return;
+    result = {
+      extentMeters: sky.cloudAmbientOcclusionExtentMeters,
+      resolution: mapSize(sky.cloudAmbientOcclusionMapResolutionScale),
+      strength: sky.cloudAmbientOcclusionStrength,
+      aperture: Math.max(0, Math.min(1, sky.cloudAmbientOcclusionApertureScale)),
+      sampleScale: 1,
+      biasMeters: 0,
+      surfaceStrength: 0,
+      atmosphereStrength: 0,
+    };
+  });
+  return result;
+}
+
+export function extractCloudLighting(
+  world: World,
+  lights: readonly KernelStandardLightInput[],
+  skyRadiance: CloudRgb | undefined,
+): CloudLightingInput {
+  const optics = readOptics(world);
+  function sun(index: 0 | 1): CloudSun | undefined {
+    const row = resolveAtmosphereSunLightIndex(lights, undefined, index);
+    const light = lights[row];
+    if (!light?.direction || !(light.intensity > 0)) return;
+    const record =
+      light.lightEntityId === undefined
+        ? undefined
+        : world.get(light.lightEntityId as EntityHandle, DirectionalLight);
+    const dl = record?.ok ? record.value : undefined;
+    const [x, y, z] = light.direction;
+    const norm = Math.hypot(x, y, z);
+    if (!(norm > 0)) return;
+    const direction: CloudRgb = [-x / norm, -y / norm, -z / norm];
+    const trans = optics ? groundSolarTransmittance(optics, direction) : WHITE;
+    const [r, g, b] = light.color;
+    const outer: CloudRgb = [r * light.intensity, g * light.intensity, b * light.intensity];
     return {
-      atmosphereAvailable: false,
-      skyLuminance: validateCloudSkyLuminance(luminance),
-      skySource: 'skylight',
+      index,
+      direction,
+      outer,
+      ground: [outer[0] * trans[0], outer[1] * trans[1], outer[2] * trans[2]],
+      scattered: dl ? rgb(dl.cloudScatteredLuminanceScale) : WHITE,
+      atmosphereShadowLightIndex: dl?.castShadowsOnAtmosphere && light.castShadow ? row : undefined,
+      opaqueShadow: index === 0 && dl?.castShadowsOnClouds === true && light.castShadow === true,
+      shadow:
+        dl?.castCloudShadows && dl.cloudShadowStrength > 0 && dl.cloudShadowExtentMeters > 0
+          ? {
+              extentMeters: dl.cloudShadowExtentMeters,
+              resolution: mapSize(dl.cloudShadowMapResolutionScale),
+              strength: dl.cloudShadowStrength,
+              biasMeters: dl.cloudShadowDepthBiasMeters,
+              surfaceStrength: dl.cloudShadowOnSurfaceStrength,
+              atmosphereStrength: dl.cloudShadowOnAtmosphereStrength,
+              sampleScale: dl.cloudShadowRaySampleCountScale,
+              aperture: 0,
+            }
+          : undefined,
     };
   }
-  const luminance = [0, 1, 2].map((i) => (sky.color[i] ?? 0) * sky.intensity);
   return {
-    atmosphereAvailable: false,
-    skyLuminance: validateCloudSkyLuminance(luminance),
-    skySource: 'skylight',
+    planetRadiusMeters: optics?.planetRadius,
+    atmosphereHeightMeters: optics?.atmosphereHeight ?? 0,
+    aerialStartMeters: Math.max(0, optics?.start ?? 0),
+    skyRadiance: skyRadiance ?? BLACK,
+    lights,
+    skyViewSamples: optics?.samples ?? [4, 32],
+    atmosphereSamples: optics?.march ?? [2, 32, 150],
+    skyLuminanceFactor: optics?.factor ?? WHITE,
+    sun: [sun(0), sun(1)],
+    ambientOcclusion: readSkyAO(world),
   };
 }

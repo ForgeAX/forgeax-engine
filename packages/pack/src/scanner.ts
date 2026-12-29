@@ -634,6 +634,34 @@ function isRevisionConflictError(value: unknown): value is PackAuthoringError {
   );
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function makeSyntaxLoadError(sourcePath: string, error: PackAuthoringError): PackError {
+  const filePath = nonEmptyString(error.detail.filePath) ?? sourcePath;
+  const line = typeof error.detail.line === 'number' ? error.detail.line : undefined;
+  const column = typeof error.detail.column === 'number' ? error.detail.column : undefined;
+  const diagnostic = nonEmptyString(error.detail.diagnostic) ?? error.hint;
+  const diagnosticMessage = nonEmptyString(error.detail.diagnosticMessage);
+  return new PackError({
+    code: 'pack-source-syntax-error',
+    expected: error.expected,
+    hint: error.hint,
+    detail: {
+      code: 'pack-source-syntax-error',
+      path: sourcePath,
+      filePath,
+      sourcePath,
+      ...(line !== undefined ? { line } : {}),
+      ...(column !== undefined ? { column } : {}),
+      diagnostic,
+      ...(diagnosticMessage !== undefined ? { diagnosticMessage } : {}),
+    },
+    cause: error,
+  });
+}
+
 function scriptableLoadError(sourcePath: string, error: PackAuthoringError): PackError {
   if (error.code === 'pack-source-revision-conflict')
     return makeRevisionConflictError(error, sourcePath);
@@ -661,20 +689,22 @@ function scriptableLoadError(sourcePath: string, error: PackAuthoringError): Pac
       },
       cause: error,
     });
-  const diagnostic = error.detail.diagnostic;
-  return makePackError(
-    'pack-malformed-meta',
-    {
+  if (error.code === 'pack-source-syntax-error') return makeSyntaxLoadError(sourcePath, error);
+  const diagnostic = nonEmptyString(error.detail.diagnostic) ?? error.hint;
+  const reason = typeof error.detail.reason === 'string' ? error.detail.reason : undefined;
+  return new PackError({
+    code: 'pack-source-load-failed',
+    expected: error.expected,
+    hint: error.hint,
+    detail: {
+      code: 'pack-source-load-failed',
       path: sourcePath,
-      ajvErrors: [
-        {
-          instancePath: '',
-          message: typeof diagnostic === 'string' ? `${error.code}: ${diagnostic}` : error.code,
-        },
-      ],
+      sourcePath,
+      ...(reason !== undefined ? { reason } : {}),
+      diagnostic,
     },
-    error,
-  );
+    cause: error,
+  });
 }
 
 async function loadScriptableSource(
@@ -688,7 +718,20 @@ async function loadScriptableSource(
   } catch (cause) {
     if (isRevisionConflictError(cause))
       return packErr(makeRevisionConflictError(cause, sourcePath));
-    return packErr(packErrorAt('pack-malformed-meta', sourcePath, '', 'Pack source read failed'));
+    return packErr(
+      new PackError({
+        code: 'pack-source-load-failed',
+        expected: 'a readable Pack source file',
+        hint: `ensure ${sourcePath} is readable, then retry`,
+        detail: {
+          code: 'pack-source-load-failed',
+          path: sourcePath,
+          sourcePath,
+          reason: 'source-read',
+          diagnostic: cause instanceof Error ? cause.message : String(cause),
+        },
+      }),
+    );
   }
   const loaded = await loadScriptablePack(sourcePath, loaderOptions);
   if (!loaded.ok) return packErr(scriptableLoadError(sourcePath, loaded.error));
@@ -704,7 +747,18 @@ async function loadScriptableSource(
     if (isRevisionConflictError(cause))
       return packErr(makeRevisionConflictError(cause, sourcePath));
     return packErr(
-      packErrorAt('pack-malformed-meta', sourcePath, '', 'Pack source closure read failed'),
+      new PackError({
+        code: 'pack-source-load-failed',
+        expected: 'a readable Pack source import closure',
+        hint: `ensure all imports of ${sourcePath} are readable, then retry`,
+        detail: {
+          code: 'pack-source-load-failed',
+          path: sourcePath,
+          sourcePath,
+          reason: 'closure-read',
+          diagnostic: cause instanceof Error ? cause.message : String(cause),
+        },
+      }),
     );
   }
   return ok({

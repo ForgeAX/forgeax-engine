@@ -2,7 +2,7 @@ import {
   VFX_BILLBOARD_VB_WGSL,
   VFX_BILLBOARD_WGSL,
   VFX_SIMULATE_WGSL,
-} from '../../kernel/index.js';
+} from '../../kernel/features-wgsl/vfx.js';
 // GPU-Driven / CPU-Fallback Particle VFX KernelRenderFeature on KernelRenderGraph:
 //   - Compute path (`supportsCompute: true`):
 //       Pass 1 (Compute): Simulates particle velocity, gravity, drag, and age in a storage buffer

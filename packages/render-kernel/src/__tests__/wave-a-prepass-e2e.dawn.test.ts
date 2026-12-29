@@ -8,9 +8,8 @@
 
 import { buildFrameModel, decodeTape, kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
-  createTaaKernelFeature,
-  haltonJitterNdc,
   type KernelAssetApi,
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
@@ -25,6 +24,8 @@ import {
   type SceneVelocityDrawItem,
 } from '../pipeline/features/scene-velocity-feature.js';
 import { createSubsurfaceScatterKernelFeature } from '../pipeline/features/subsurface-scatter-feature.js';
+import { createTaaKernelFeature, haltonJitterNdc } from '../pipeline/features/taa-feature.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 interface CapturedBeginRenderPass {
@@ -173,6 +174,7 @@ describe('Wave A End-to-End Dawn GPU Acceptance', () => {
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const errors: string[] = [];
     const stop = kernel.onDeviceError((msg) => errors.push(msg));
     try {
@@ -247,6 +249,7 @@ describe('Wave A End-to-End Dawn GPU Acceptance', () => {
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const vel = createSceneVelocityKernelFeature(assets).unwrap();
     const taa = createTaaKernelFeature(assets, { blendFactor: 0.8 }).unwrap();
     const quad = makeQuadMesh(0.45, 0.45);
@@ -418,6 +421,7 @@ describe('Wave A End-to-End Dawn GPU Acceptance', () => {
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const taa = createTaaKernelFeature(assets, { blendFactor: 0.0 }).unwrap();
     try {
       const quad = makeQuadMesh(1.0, 1.0);
@@ -588,6 +592,7 @@ describe('Wave A End-to-End Dawn GPU Acceptance', () => {
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const quad = makeQuadMesh(0.8, 0.8);
       renderer.ensureMesh({ key: 'quad', vertices: quad.vertices, indices: quad.indices }).unwrap();
@@ -742,6 +747,7 @@ describe('Wave A End-to-End Dawn GPU Acceptance', () => {
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const sss = createSubsurfaceScatterKernelFeature(assets, { hdrFormat: 'rgba16float' }).unwrap();
     try {
       const quad = makeQuadMesh(0.9, 0.9);
@@ -849,6 +855,7 @@ describe('Wave A End-to-End Dawn GPU Acceptance', () => {
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     // Distinct colors so any fallback is immediately caught:
     // - envCubeTextureId (6-layer cubemap): solid RED (255, 12, 12)

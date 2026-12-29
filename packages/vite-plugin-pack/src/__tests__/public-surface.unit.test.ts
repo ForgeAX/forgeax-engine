@@ -7,10 +7,15 @@ const packageManifest = JSON.parse(
 ) as { readonly exports: { readonly '.': { readonly browser: null } } };
 
 describe('vite-plugin-pack public surface', () => {
-  test('exposes only the two root runtime values', () => {
-    expect(Object.keys(publicSurface).sort()).toEqual(['pluginPack', 'reloadAssetHost']);
+  test('exposes only the root runtime values and plugin descriptor', () => {
+    expect(Object.keys(publicSurface).sort()).toEqual([
+      'pluginPack',
+      'reloadAssetHost',
+      'vitePackPlugin',
+    ]);
     expect(typeof publicSurface.pluginPack).toBe('function');
     expect(typeof publicSurface.reloadAssetHost).toBe('function');
+    expect(typeof publicSurface.vitePackPlugin).toBe('function');
   });
 
   test('exposes the build and serve hooks through the public factory', () => {

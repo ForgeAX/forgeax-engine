@@ -1,4 +1,4 @@
-import { buildTaaResolveWgsl } from '../../kernel/index.js';
+import { buildTaaResolveWgsl } from '../../kernel/features-wgsl/taa.js';
 import { getRegisteredSceneVelocitySource } from './scene-velocity-feature';
 // Temporal Anti-Aliasing (TAA) KernelRenderFeature on KernelRenderGraph:
 //   - Halton(2, 3) sub-pixel jitter sequence helper for camera projection jitter
@@ -24,7 +24,7 @@ import {
   TEXTURE_FORMAT_RGBA8_UNORM,
   TEXTURE_FORMAT_RGBA16_FLOAT,
 } from '../kernel-primitives.js';
-import { kernelMat4Invert } from '../math.js';
+import { kernelMat4Invert, projectionFar } from '../math.js';
 import { TemporalHistoryPool, type TemporalHistorySlot } from '../temporal-history.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
 import {
@@ -128,7 +128,7 @@ export function deriveTemporalViewEvaluationInput(
     historyVersion: cam.historyVersion ?? 0,
     projection: isOrtho ? 'orthographic' : 'perspective',
     near: cam.near ?? 0.1,
-    far: cam.far ?? 1000,
+    far: projectionFar(cam) ?? 1000,
     width,
     height,
     discontinuity: cam.skipTemporal === true || cam.hasLodTransition === true,
@@ -818,7 +818,7 @@ export function createTaaKernelFeature(
               ? 1.0
               : 0.0;
           const rawNear = frame.camera.near ?? 0.1;
-          const rawFar = frame.camera.far ?? 1000;
+          const rawFar = projectionFar(frame.camera) ?? 1000;
           uboF32[32] = blendFactor;
           uboF32[33] = varianceGamma;
           uboF32[34] = historyValid ? 1.0 : 0.0;

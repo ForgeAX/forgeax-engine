@@ -1,3 +1,4 @@
+import { installAudioHostHooks } from '@forgeax/engine-audio/webaudio';
 import { type Renderer, RendererOperationError, type RendererState } from '@forgeax/engine-render';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { executionBootstrapHostPlugin } from '../execution/bootstrap-entry';
@@ -83,6 +84,7 @@ describe('M4 / m4_t1 — Engine Worker frame admission fences device loss', () =
   let sourceLease: ReturnType<typeof mocks.renderer.attach>['value'];
 
   beforeAll(async () => {
+    installAudioHostHooks();
     globalThis.postMessage = vi.fn();
     await import('../execution/engine-worker-runtime');
     receive = globalThis.onmessage as unknown as (event: MessageEvent<unknown>) => void;

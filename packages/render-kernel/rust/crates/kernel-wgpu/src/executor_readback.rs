@@ -4,6 +4,7 @@
 use super::bytes_per_pixel;
 use super::executor_types::{PendingReadback, ReadbackMapStatus};
 use super::{format_to_webgpu_str, WgpuKernelExecutor};
+use crate::hzb_occlusion::CULL_COUNTER_BYTES;
 use crate::types::NativeKernelError;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -422,5 +423,133 @@ impl WgpuKernelExecutor {
         staging.unmap();
         staging.destroy();
         Ok(Some(out))
+    }
+
+    /// Starts an asynchronous readback of the 4 atomic GPU cull counters
+    /// (`[earlyVisible, earlyCulled, lateDisoccluded, lateOccluded]`), returning a ticket id
+    /// consumed by `poll_read_buffer`.
+    pub fn begin_hzb_read_cull_counters(&mut self) -> Result<u32, NativeKernelError> {
+        let src = self
+            .hzb_occlusion
+            .as_ref()
+            .and_then(|h| h.occluded_flags_buffer())
+            .ok_or_else(|| {
+                NativeKernelError::ResourceNotFound("hzb occluded_flags buffer".to_owned())
+            })?;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kernel.hzb.counters.readback"),
+            size: CULL_COUNTER_BYTES,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kernel.hzb.counters.copy"),
+            });
+        encoder.copy_buffer_to_buffer(src, 0, &staging, 0, CULL_COUNTER_BYTES);
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let status: ReadbackMapStatus = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let status_cb = std::sync::Arc::clone(&status);
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            if let Ok(mut guard) = status_cb.lock() {
+                *guard = Some(res);
+            }
+        });
+        let mut ticket_id = 0x8000_0001u32;
+        while self.pending_readbacks.contains_key(&ticket_id) {
+            ticket_id = ticket_id.wrapping_add(1).max(0x8000_0001);
+        }
+        self.pending_readbacks.insert(
+            ticket_id,
+            PendingReadback::Buffer {
+                staging,
+                read_len: CULL_COUNTER_BYTES as usize,
+                map_status: status,
+            },
+        );
+        Ok(ticket_id)
+    }
+
+    /// Starts an asynchronous readback of a single `r32float` mip level of `prev_hzb`,
+    /// returning a ticket id consumed by `poll_readback_ticket`.
+    pub fn begin_hzb_read_prev_mip(&mut self, mip_level: u32) -> Result<u32, NativeKernelError> {
+        let (tex, info) = self
+            .hzb_occlusion
+            .as_ref()
+            .and_then(|h| h.prev_hzb_texture())
+            .ok_or_else(|| NativeKernelError::ResourceNotFound("prev_hzb pyramid".to_owned()))?;
+        if mip_level >= info.mip_count {
+            return Err(NativeKernelError::ResourceNotFound(format!(
+                "prev_hzb mip {mip_level} (mip_count={})",
+                info.mip_count
+            )));
+        }
+        let mip_w = (info.width >> mip_level).max(1);
+        let mip_h = (info.height >> mip_level).max(1);
+        let unpadded_row = mip_w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = ((unpadded_row + align - 1) / align) * align;
+        let total_bytes = u64::from(padded_row) * u64::from(mip_h);
+
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kernel.hzb.mip.readback"),
+            size: total_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kernel.hzb.mip.copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(mip_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: mip_w,
+                height: mip_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let status: ReadbackMapStatus = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let status_cb = std::sync::Arc::clone(&status);
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            if let Ok(mut guard) = status_cb.lock() {
+                *guard = Some(res);
+            }
+        });
+        let mut ticket_id = 0x8000_0001u32;
+        while self.pending_readbacks.contains_key(&ticket_id) {
+            ticket_id = ticket_id.wrapping_add(1).max(0x8000_0001);
+        }
+        self.pending_readbacks.insert(
+            ticket_id,
+            PendingReadback::Texture {
+                staging,
+                width: mip_w,
+                height: mip_h,
+                unpadded_row,
+                padded_row,
+                format: wgpu::TextureFormat::R32Float,
+                map_status: Some(status),
+            },
+        );
+        Ok(ticket_id)
     }
 }

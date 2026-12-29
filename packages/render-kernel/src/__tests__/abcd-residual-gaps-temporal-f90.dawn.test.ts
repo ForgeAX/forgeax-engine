@@ -5,8 +5,8 @@ import {
 } from '@forgeax/engine-shader';
 import { WGSL_FORWARD_SCREEN_SHADOW_RECEIVER } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
-  createTaaKernelFeature,
   type KernelAssetApi,
   type KernelRenderFeature,
   type KernelStandardLightInput,
@@ -22,8 +22,10 @@ import {
   TEXTURE_FORMAT_RG11B10_UFLOAT,
   TRANSPARENT_SORT_MODE_LAYER_Y,
 } from '../index.js';
+import { createTaaKernelFeature } from '../pipeline/features/taa-feature.js';
 import { buildKernel4BglPbrWgsl, WGSL_KERNEL_UNIFORM_PBR } from '../pipeline/shaders.js';
 import { kernelPbrDirectLighting } from '../pipeline/shared-shaders.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { KernelScenePublication, SceneDeltaWriter } from '../scene-delta.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
@@ -147,6 +149,7 @@ describe('Waves A-D Residual Gaps (GAP-1, GAP-2a/b, GAP-4a, GAP-5) Dawn GPU & Un
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const quad = makeQuadMesh(0.5, 0.5);
       renderer.ensureMesh({ key: 'q', vertices: quad.vertices, indices: quad.indices }).unwrap();
@@ -184,6 +187,7 @@ describe('Waves A-D Residual Gaps (GAP-1, GAP-2a/b, GAP-4a, GAP-5) Dawn GPU & Un
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const taa = createTaaKernelFeature(assets, { blendFactor: 0.8 }).unwrap();
     let captureTemporalTicket: number | undefined;
     const temporalTap: KernelRenderFeature<KernelStandardPipelineFrame> = {
@@ -296,6 +300,7 @@ describe('Waves A-D Residual Gaps (GAP-1, GAP-2a/b, GAP-4a, GAP-5) Dawn GPU & Un
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const taa = createTaaKernelFeature(assets, { blendFactor: 0.8 }).unwrap();
     try {
       renderer.registerFeature(taa.feature).unwrap();
@@ -437,6 +442,7 @@ describe('Waves A-D Residual Gaps (GAP-1, GAP-2a/b, GAP-4a, GAP-5) Dawn GPU & Un
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       try {
         const quad = makeQuadMesh(1.8, 3.5);
         renderer

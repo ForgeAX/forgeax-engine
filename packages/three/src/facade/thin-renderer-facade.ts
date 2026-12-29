@@ -1,5 +1,6 @@
 import type { FrameReceipt, FrameReceiptObservation } from '@forgeax/engine-render';
 import * as RK from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import type {
   CaptureFrameOptions,
   EncodedTape,
@@ -352,18 +353,18 @@ export class ThinRendererFacade {
       );
     }
     const sel = await import('@forgeax/engine-runtime/internal/backend-selection');
-    const mod = await sel.loadKernelWasmModule();
-    if (!mod.ok)
-      throw notReady(
-        'WebGPURenderer kernel',
-        `the render-wasm kernel payload could not be loaded: ${mod.reason}`,
-      );
     const backend = forceGl
       ? 'webgl2'
       : await sel.selectKernelDeviceBackend({
           renderBackend: fg?.renderer?.renderBackend,
           androidBackendPolicy: this.host?.androidBackendPolicy ?? 'permissive',
         });
+    const mod = await sel.loadKernelWasmModule(backend);
+    if (!mod.ok)
+      throw notReady(
+        'WebGPURenderer kernel',
+        `the render-wasm kernel payload could not be loaded: ${mod.reason}`,
+      );
     this.isWgpu = backend === 'webgpu';
     this.api = this.isWgpu ? 'WebGPU' : 'WebGL 2';
     type CreateOpts = NonNullable<Parameters<typeof RK.WasmWgpuRenderKernel.createForCanvas>[3]>;
@@ -589,6 +590,8 @@ export class ThinRendererFacade {
         }),
       ),
     );
+    const renderPlugins = fg?.renderPlugins ?? [standard3dBrowserPlugin(fg?.targetCapabilities)];
+    RK.mountRenderPluginsSync(sr.slots, renderPlugins, fg?.targetCapabilities);
     let mainSrc: RK.KernelSceneSource;
     try {
       mainSrc = unw(sr.createSceneSource('three'));
@@ -609,14 +612,18 @@ export class ThinRendererFacade {
     sr.setTrimHook(() => this.releaseRetainedViews());
     const ka = target.assets as KA;
     for (const f of fg?.kernelFeatures ?? []) this.registerFeature(f);
-    const vf = RK.createFroxelVolumetricFogFeature(ka, {
-      name: 'three.volumetric-fog',
-      stage: 'after-transparent',
-      hdrFormat: this.st.hdrFmt,
-      historyPool: sr.historyPool,
-      enabled: false,
-    });
-    if (vf.ok) {
+    const vfFactory = sr.slots.get('volumetric-fog');
+    const vf =
+      vfFactory === undefined
+        ? undefined
+        : vfFactory(ka, {
+            name: 'three.volumetric-fog',
+            stage: 'after-transparent',
+            hdrFormat: this.st.hdrFmt,
+            historyPool: sr.historyPool,
+            enabled: false,
+          });
+    if (vf?.ok) {
       this.st.vf = vf.value;
       sr.registerFeature(vf.value.feature);
       sr.setFeatureEnabled(vf.value.featureName, false);

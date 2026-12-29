@@ -1,5 +1,5 @@
 import type { Drawing } from '@forgeax/engine-modeling/recipes';
-import { type Model, model } from '@forgeax/engine-modeling';
+import { type Model, model } from '@forgeax/engine-modeling/edit';
 import { attachDrawing } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { LEG, type LegParameters, type LegSpec, legSpec } from './spec.ts';

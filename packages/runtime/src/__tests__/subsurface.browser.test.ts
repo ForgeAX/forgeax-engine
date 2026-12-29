@@ -1,5 +1,5 @@
-import { createRenderer } from '@forgeax/engine-runtime';
 import { expect, it, vi } from 'vitest';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 import { verifySubsurface } from './subsurface.fixture';
 
@@ -16,7 +16,7 @@ it('ordinary rigid SSS preserves emission and restores zero on Browser WebGPU', 
       ([descriptor]) => descriptor.label === 'forgeax__engine-subsurface-diffusion',
     );
   try {
-    const renderer = renderValue(await createRenderer(canvas));
+    const renderer = renderValue(await constructRuntimeRendererHost(canvas)).renderer;
     try {
       expect(diffusionModules()).toHaveLength(0);
       await verifySubsurface(renderer, 'rigid');

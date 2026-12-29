@@ -185,7 +185,8 @@ function hydrateThrownFailure(failure: StructuredFailure, message: string): Erro
 function hydrateFailure(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
   const failure = value as StructuredFailure;
-  if (failure.code === 'pack-module-not-found') return value;
+  if (failure.code === 'pack-module-not-found' || failure.code === 'pack-source-syntax-error')
+    return value;
   if (failure.name === 'AssetError' && hasErrorGuidance(failure))
     return new AssetError(failure as ConstructorParameters<typeof AssetError>[0]);
   if (failure.name === 'ImportError' && hasErrorGuidance(failure) && failure.detail !== undefined)
@@ -948,7 +949,9 @@ function isDirectAuthoringFailure(error: unknown): error is PackAuthoringError {
     error !== null &&
     typeof error === 'object' &&
     'code' in error &&
-    (error.code === 'pack-module-not-found' || error.code === 'pack-source-mutation-unsupported')
+    (error.code === 'pack-module-not-found' ||
+      error.code === 'pack-source-mutation-unsupported' ||
+      error.code === 'pack-source-syntax-error')
   );
 }
 
@@ -1060,7 +1063,23 @@ async function loadScriptablePackFresh(
     );
   } catch (error) {
     disposeReason = 'failure';
-    if (isDirectAuthoringFailure(error)) return err(error);
+    if (isDirectAuthoringFailure(error)) {
+      if (error.code === 'pack-source-syntax-error') {
+        const filePath =
+          typeof error.detail.filePath === 'string' && error.detail.filePath.length > 0
+            ? error.detail.filePath
+            : sourcePath;
+        return err({
+          ...error,
+          detail: {
+            ...error.detail,
+            filePath,
+            sourcePath,
+          },
+        });
+      }
+      return err(error);
+    }
     return scriptablePackLoadFailure(
       sourcePath,
       'module-load',

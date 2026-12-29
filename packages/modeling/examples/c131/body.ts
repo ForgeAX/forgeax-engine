@@ -1,6 +1,7 @@
 import { measureShutLines } from '@forgeax/engine-modeling/recipes';
 import { checkSurfaceQuality, type NurbsSurface, nurbs, splitAlong } from '@forgeax/engine-modeling/surface';
-import { type Model, model, rig, sel, type SurfacePatch, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, rig, sel, type SurfacePatch } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { buildPipeNetwork } from '@forgeax/engine-modeling/recipes';
 import { resolveBlends, type SurfaceBlend, type SurfaceCorner } from '../../src/blend';
 import { JOINTS } from '../../src/__tests__/weld-joints';

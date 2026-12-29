@@ -30,6 +30,54 @@ const definition = {
 } as const;
 
 describe('engine startup configuration', () => {
+  it('follows live shading changes for local exposure without changing the render path', async () => {
+    const config = { quality: { base: { kind: 'device-default' } } } as const;
+    const initial = resolveEngineStartup(config, {
+      platform: 'macos',
+      runtime: 'browser',
+    }).unwrap();
+    expect(initial.rendering.profile.quality?.postProcess?.defaultLocalExposureContrastScale).toBe(
+      0.8,
+    );
+    const values: Array<number | undefined> = [];
+    const control = createEngineConfigurationControl(config, initial, {
+      apply: async (next) => {
+        expect(next.rendering.profile.renderPath).toBe(initial.rendering.profile.renderPath);
+        values.push(next.rendering.profile.quality?.postProcess?.defaultLocalExposureContrastScale);
+        return ok(undefined);
+      },
+    });
+    for (const groups of [
+      { shadows: 'low' },
+      { shading: 'low' },
+      { shading: 'high' },
+      { shading: 'medium' },
+    ] as const) {
+      (await control.setQuality({ base: config.quality.base, groups })).unwrap();
+    }
+    expect(values).toEqual([0.8, undefined, 0.8, undefined]);
+    control.dispose();
+  });
+
+  it('keeps local exposure opt-in on mobile, WeChat and unidentified hosts at every shading level', () => {
+    for (const facts of [
+      ios,
+      { platform: 'android' },
+      { ...ios, runtime: 'wechat' },
+      { platform: 'unknown' },
+    ] as const) {
+      for (const shading of QUALITY_LEVELS) {
+        const plan = resolveEngineStartup(
+          { quality: { base: { kind: 'device-default' }, groups: { shading } } },
+          facts,
+        ).unwrap();
+        expect(
+          plan.rendering.profile.quality?.postProcess?.defaultLocalExposureContrastScale,
+        ).toBeUndefined();
+      }
+    }
+  });
+
   it('resolves the preset path before mobile defaults and does not couple it to individual groups', () => {
     const config = {
       renderPathByPreset: { low: 'forward', medium: 'forward', high: 'deferred' },
@@ -109,15 +157,13 @@ describe('engine startup configuration', () => {
     });
   });
 
-  it('projects cloud, atmosphere, subsurface, output, and volumetric fog policies from settings.rendering', () => {
+  it('projects atmosphere, subsurface, output, and volumetric fog policies from settings.rendering', () => {
     const startup = resolveEngineStartup(
       {
         settings: {
           rendering: {
             renderPath: 'forward',
-            cloudMode0Model: 'ue5-desktop',
             atmosphereLutModel: 'ue5-desktop',
-            realtimeSkyCapture: true,
             outputContract: 'standard-output-v2',
             subsurfaceQuality: 'low',
             volumetricFog: { quality: 'low', depth: 48, tileSize: 16 },
@@ -129,18 +175,16 @@ describe('engine startup configuration', () => {
     ).unwrap();
     expect(startup.rendering.profile).toMatchObject({
       renderPath: 'forward',
-      cloudMode0Model: 'ue5-desktop',
       atmosphereLutModel: 'ue5-desktop',
-      realtimeSkyCapture: true,
       outputContract: 'standard-output-v2',
       subsurfaceQuality: 'low',
       volumetricFog: { quality: 'low', depth: 48, tileSize: 16 },
     });
-    const badCloud = resolveEngineStartup(
-      { settings: { rendering: { cloudMode0Model: 'invalid' as never } } },
+    const badAtmosphere = resolveEngineStartup(
+      { settings: { rendering: { atmosphereLutModel: 'invalid' as never } } },
       ios,
     );
-    expect(badCloud.ok).toBe(false);
+    expect(badAtmosphere.ok).toBe(false);
   });
 
   it('carries the project contact-shadow switch to the runtime profile', () => {

@@ -52,7 +52,7 @@ describe('explicit narrow composition and asset decoder assembly', () => {
       expect(kinds.has('mesh')).toBe(true);
       expect(kinds.has('material')).toBe(true);
       expect(kinds.has('texture')).toBe(true);
-      expect(kinds.has('audio')).toBe(true);
+      expect(kinds.has('audio')).toBe(false);
       expect(kinds.has('navigation-mesh')).toBe(true);
       // Retired kinds must not be registered.
       expect(kinds.has('tileset')).toBe(false);
@@ -109,7 +109,7 @@ describe('explicit narrow composition and asset decoder assembly', () => {
     expect(coreNames).not.toContain('audio');
 
     expect(fullNames).toContain('scene');
-    expect(fullNames).toContain('animation');
-    expect(fullNames).toContain('animation-visibility');
+    expect(fullNames).not.toContain('animation');
+    expect(fullNames).not.toContain('animation-visibility');
   });
 });

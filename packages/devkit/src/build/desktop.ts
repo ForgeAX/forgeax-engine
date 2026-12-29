@@ -255,7 +255,7 @@ function desktopSource(
   taskWorker: string,
   versions: HostVersions,
 ): string {
-  const assembly = nativeHostSource(options, { target: 'desktop' });
+  const assembly = nativeHostSource(options, { target: 'desktop' }, facts.root);
   const desktopWidth = options.desktop?.width ?? 1280;
   const desktopHeight = options.desktop?.height ?? 720;
   const desktopFullscreen = options.desktop?.fullscreen === true;

@@ -5,6 +5,7 @@
 import {
   type BindingSetId,
   type BufferId,
+  COLOR_DOMAIN_DISPLAY_ENCODED,
   COLOR_DOMAIN_LINEAR_HDR,
   GPU_BUF_COPY_DST,
   GPU_BUF_STORAGE,
@@ -258,6 +259,81 @@ function resolveTargetHdrFormat(
   return targets.hdrFormat ?? optionHdrFormat ?? targets.sceneColor.format ?? 'rgba16float';
 }
 
+function isLinearFloatTargetFormat(format: GPUTextureFormat): boolean {
+  return format === 'rgba16float' || format === 'rg11b10ufloat' || format === 'rgba32float';
+}
+
+function resolveUnderwaterDepthBinding(
+  targets: KernelPipelineTargets,
+  configuredMsaa: boolean,
+  allowMsaaDepth: boolean,
+): {
+  readonly depthTarget: KernelGraphTextureHandle | undefined;
+  readonly boundDepthIsMsaa: boolean;
+} {
+  const sceneDepthIsMsaa = isSceneDepthMultisampled(targets, configuredMsaa);
+  if (!sceneDepthIsMsaa) {
+    return {
+      depthTarget: targets.sceneDepth ?? targets.resolvedDepth,
+      boundDepthIsMsaa: false,
+    };
+  }
+  if (allowMsaaDepth && targets.sceneDepth !== undefined) {
+    return { depthTarget: targets.sceneDepth, boundDepthIsMsaa: true };
+  }
+  return {
+    depthTarget:
+      targets.resolvedDepth ?? targets.extras?.resolvedDepth ?? targets.extras?.['opaque-depth'],
+    boundDepthIsMsaa: false,
+  };
+}
+
+function buildUnderwaterOutputTextureDesc(
+  targets: KernelPipelineTargets,
+  srcColor: KernelGraphTextureHandle | undefined,
+  optionHdrFormat: GPUTextureFormat | undefined,
+  isPostTonemapStage: boolean,
+  useSceneScaledExtent: boolean,
+): {
+  readonly colorFormat: GPUTextureFormat;
+  readonly outDesc: {
+    readonly format: GPUTextureFormat;
+    readonly colorDomain: number;
+    readonly width?: number;
+    readonly height?: number;
+    readonly scale?: number;
+  };
+} {
+  const colorFormat = isPostTonemapStage
+    ? (srcColor?.format ?? resolveTargetHdrFormat(targets, optionHdrFormat))
+    : resolveTargetHdrFormat(targets, optionHdrFormat);
+  const colorDomain =
+    !isPostTonemapStage || isLinearFloatTargetFormat(colorFormat)
+      ? COLOR_DOMAIN_LINEAR_HDR
+      : COLOR_DOMAIN_DISPLAY_ENCODED;
+  if (!useSceneScaledExtent) {
+    return { colorFormat, outDesc: { format: colorFormat, colorDomain } };
+  }
+  if (targets.sceneExtent !== undefined) {
+    return {
+      colorFormat,
+      outDesc: {
+        format: colorFormat,
+        colorDomain,
+        width: Math.max(1, targets.sceneExtent.width | 0),
+        height: Math.max(1, targets.sceneExtent.height | 0),
+      },
+    };
+  }
+  if (targets.sceneScale !== undefined && targets.sceneScale < 0.999) {
+    return {
+      colorFormat,
+      outDesc: { format: colorFormat, colorDomain, scale: targets.sceneScale },
+    };
+  }
+  return { colorFormat, outDesc: { format: colorFormat, colorDomain } };
+}
+
 function isSceneDepthMultisampled(
   targets: KernelPipelineTargets,
   configuredMsaa: boolean,
@@ -271,6 +347,26 @@ function isSceneDepthMultisampled(
     return true;
   }
   return configuredMsaa;
+}
+
+function resolveCameraViewProjMatrix(
+  camera: KernelStandardPipelineFrame['camera'],
+  useUnjittered: boolean,
+  scratch: Float32Array,
+): Float32Array {
+  if (!useUnjittered) return camera.viewProj;
+  const rawUnjittered = (camera as { readonly unjitteredViewProj?: ArrayLike<number> | undefined })
+    .unjitteredViewProj;
+  if (rawUnjittered === undefined || rawUnjittered.length < 16) {
+    return camera.viewProj;
+  }
+  if (rawUnjittered instanceof Float32Array && rawUnjittered.length === 16) {
+    return rawUnjittered;
+  }
+  for (let i = 0; i < 16; i++) {
+    scratch[i] = Number(rawUnjittered[i]) || 0;
+  }
+  return scratch;
 }
 
 function isCubeFaceCaptureFrame(
@@ -320,7 +416,12 @@ export function createWaterAdvancedKernelFeature(
   options: WaterAdvancedKernelFeatureOptions = {},
 ): Result<WaterAdvancedKernelFeatureHandle, KernelError> {
   const featureName = options.name ?? WATER_ADVANCED_KERNEL_FEATURE;
-  const stage: KernelRenderFeatureStage = options.stage ?? 'after-transparent';
+  const stage: KernelRenderFeatureStage = options.stage ?? 'after-tonemap';
+  const isPostTonemapStage =
+    stage === 'after-tonemap' ||
+    stage === 'post' ||
+    stage === 'after-post' ||
+    stage === 'before-present';
   const allowMsaaDepth = options.supportsMsaaDepth !== false;
   const configuredMsaa = options.isMsaaDepth === true;
 
@@ -335,6 +436,7 @@ export function createWaterAdvancedKernelFeature(
   let fallbackWaveBufferId: BufferId | undefined;
 
   const invViewProjScratch = new Float32Array(16);
+  const unjitteredViewProjScratch = new Float32Array(16);
   const paramsF32 = new Float32Array(WATER_UNDERWATER_UNIFORM_BYTES / 4);
   const paramsBytes = new Uint8Array(paramsF32.buffer);
   const zoneF32 = new Float32Array(WATER_ZONE_UNIFORM_BYTES / 4);
@@ -455,9 +557,16 @@ export function createWaterAdvancedKernelFeature(
   const packCameraAndViewportUniforms = (
     frame: KernelStandardPipelineFrame,
     p: WaterAdvancedRuntimeParams,
+    renderWidth: number,
+    renderHeight: number,
   ): void => {
     const defaults = UNDERWATER_POST_PROCESS_DEFAULTS;
-    if (!kernelMat4Invert(frame.camera.viewProj, invViewProjScratch)) {
+    const activeViewProj = resolveCameraViewProjMatrix(
+      frame.camera,
+      isPostTonemapStage,
+      unjitteredViewProjScratch,
+    );
+    if (!kernelMat4Invert(activeViewProj, invViewProjScratch)) {
       invViewProjScratch.fill(0);
       invViewProjScratch[0] = 1;
       invViewProjScratch[5] = 1;
@@ -470,19 +579,25 @@ export function createWaterAdvancedKernelFeature(
     paramsF32[16] = Number(camPos[0]) || 0;
     paramsF32[17] = Number(camPos[1]) || 0;
     paramsF32[18] = Number(camPos[2]) || 0;
-    paramsF32[19] = positiveOr(p.nearPlaneM ?? frame.camera.near, defaults.nearPlaneM);
+    paramsF32[19] = positiveOr(p.nearPlaneM, defaults.nearPlaneM);
 
+    const logicalW = Math.max(1, frame.width);
+    const logicalH = Math.max(1, frame.height);
+    const scaleX = renderWidth / logicalW;
+    const scaleY = renderHeight / logicalH;
     const vp = frame.camera.viewport;
     if (vp !== undefined) {
-      paramsF32[20] = Number(vp[0]) || 0;
-      paramsF32[21] = Number(vp[1]) || 0;
-      paramsF32[22] = vp[2] > 0 ? vp[2] : Math.max(1, frame.width);
-      paramsF32[23] = vp[3] > 0 ? vp[3] : Math.max(1, frame.height);
+      const vpW = vp[2] > 0 ? vp[2] : logicalW;
+      const vpH = vp[3] > 0 ? vp[3] : logicalH;
+      paramsF32[20] = (Number(vp[0]) || 0) * scaleX;
+      paramsF32[21] = (Number(vp[1]) || 0) * scaleY;
+      paramsF32[22] = Math.max(1, vpW * scaleX);
+      paramsF32[23] = Math.max(1, vpH * scaleY);
     } else {
       paramsF32[20] = 0;
       paramsF32[21] = 0;
-      paramsF32[22] = Math.max(1, frame.width);
-      paramsF32[23] = Math.max(1, frame.height);
+      paramsF32[22] = renderWidth;
+      paramsF32[23] = renderHeight;
     }
   };
 
@@ -651,7 +766,72 @@ export function createWaterAdvancedKernelFeature(
     assets.writeBuffer(fallbackBodyBufferId, 0, fallbackBodyBytes);
   };
 
-  const packUniformsForFrame = (frame: KernelStandardPipelineFrame): void => {
+  const shouldUseSceneScaledColorExtent = (
+    targets: KernelPipelineTargets,
+    srcColor: KernelGraphTextureHandle | undefined,
+  ): boolean => {
+    if (!isPostTonemapStage) return true;
+    if (
+      srcColor !== undefined &&
+      targets.sceneColor !== undefined &&
+      srcColor !== targets.sceneColor
+    ) {
+      return false;
+    }
+    if (
+      srcColor !== undefined &&
+      targets.outputTarget !== undefined &&
+      srcColor.id === targets.outputTarget.id
+    ) {
+      return false;
+    }
+    return (
+      (srcColor !== undefined &&
+        targets.sceneColor !== undefined &&
+        srcColor === targets.sceneColor) ||
+      (targets.surfaceExtent === undefined && targets.outputTarget === undefined)
+    );
+  };
+
+  const resolveTargetRenderExtent = (
+    frame: KernelStandardPipelineFrame,
+    targets: KernelPipelineTargets,
+    useSceneScaledExtent: boolean,
+  ): { readonly width: number; readonly height: number } => {
+    if (useSceneScaledExtent) {
+      if (targets.sceneExtent !== undefined) {
+        return {
+          width: Math.max(1, targets.sceneExtent.width | 0),
+          height: Math.max(1, targets.sceneExtent.height | 0),
+        };
+      }
+      if (
+        targets.sceneScale !== undefined &&
+        targets.sceneScale > 0 &&
+        targets.sceneScale < 0.999
+      ) {
+        return {
+          width: Math.max(1, Math.round(frame.width * targets.sceneScale)),
+          height: Math.max(1, Math.round(frame.height * targets.sceneScale)),
+        };
+      }
+    } else if (targets.surfaceExtent !== undefined) {
+      return {
+        width: Math.max(1, targets.surfaceExtent.width | 0),
+        height: Math.max(1, targets.surfaceExtent.height | 0),
+      };
+    }
+    return {
+      width: Math.max(1, frame.width),
+      height: Math.max(1, frame.height),
+    };
+  };
+
+  const packUniformsForFrame = (
+    frame: KernelStandardPipelineFrame,
+    renderWidth: number,
+    renderHeight: number,
+  ): void => {
     const defaults = UNDERWATER_POST_PROCESS_DEFAULTS;
     const p = currentParams;
     const baseWaterLevelM = finiteOr(p.baseWaterLevelM, 0);
@@ -663,7 +843,7 @@ export function createWaterAdvancedKernelFeature(
     );
     const timeSeconds = finiteOr(p.timeSeconds, 0);
 
-    packCameraAndViewportUniforms(frame, p);
+    packCameraAndViewportUniforms(frame, p, renderWidth, renderHeight);
     packOpticalAndLightingUniforms(
       frame,
       p,
@@ -688,60 +868,47 @@ export function createWaterAdvancedKernelFeature(
     name: featureName,
     stage,
     samplesSceneColorOnly: true,
-    after: ['kernel.oit', 'kernel.vfx'],
-    before: [
-      'kernel.volumetric-fog',
-      'kernel.depth-of-field',
-      'standard-light-shafts',
-      'kernel.debug-draw',
-    ],
+    topologyKey: () => (allowMsaaDepth ? 'msaa-depth' : 'resolved-depth'),
+    ...(isPostTonemapStage
+      ? {
+          before: [
+            'kernel.smaa',
+            'kernel.debug-draw',
+            'kernel.editor-assistance',
+            'kernel.stereo-composite',
+          ],
+        }
+      : {
+          after: ['kernel.oit', 'kernel.vfx'],
+          before: [
+            'kernel.volumetric-fog',
+            'kernel.depth-of-field',
+            'standard-light-shafts',
+            'kernel.debug-draw',
+          ],
+        }),
     install(
       builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
       targets: KernelPipelineTargets,
     ): Result<void, KernelError> {
       if (disposed) return ok(undefined);
 
-      // V6-NEW-08 & V8-403 fix:
-      // In 4x MSAA Forward rendering, targets.sceneDepth holds the post-SLW 4x water surface + scene depth
-      // whereas targets.resolvedDepth is the pre-SLW opaque prepass resolve. Always bind targets.sceneDepth
-      // with WATER_UNDERWATER_MSAA_WGSL when multisampled depth is supported, and NEVER bind a 4x depth view
-      // to the 1x single-sampled shader!
-      const sceneDepthIsMsaa = isSceneDepthMultisampled(targets, configuredMsaa);
-      let depthTarget: KernelGraphTextureHandle | undefined;
-      let boundDepthIsMsaa = false;
-
-      if (sceneDepthIsMsaa) {
-        if (allowMsaaDepth && targets.sceneDepth !== undefined) {
-          depthTarget = targets.sceneDepth;
-          boundDepthIsMsaa = true;
-        } else {
-          depthTarget =
-            targets.resolvedDepth ??
-            targets.extras?.resolvedDepth ??
-            targets.extras?.['opaque-depth'];
-          boundDepthIsMsaa = false;
-        }
-      } else {
-        depthTarget = targets.sceneDepth ?? targets.resolvedDepth;
-        boundDepthIsMsaa = false;
-      }
-
+      const { depthTarget, boundDepthIsMsaa } = resolveUnderwaterDepthBinding(
+        targets,
+        configuredMsaa,
+        allowMsaaDepth,
+      );
       if (depthTarget === undefined) return ok(undefined);
 
       const srcColor = targets.currentColor ?? targets.sceneColor;
-      const colorFormat = resolveTargetHdrFormat(targets, options.hdrFormat);
-      const outDesc = {
-        format: colorFormat,
-        colorDomain: COLOR_DOMAIN_LINEAR_HDR,
-        ...(targets.sceneExtent !== undefined
-          ? {
-              width: Math.max(1, targets.sceneExtent.width | 0),
-              height: Math.max(1, targets.sceneExtent.height | 0),
-            }
-          : targets.sceneScale !== undefined && targets.sceneScale < 0.999
-            ? { scale: targets.sceneScale }
-            : {}),
-      } as const;
+      const useSceneScaledExtent = shouldUseSceneScaledColorExtent(targets, srcColor);
+      const { colorFormat, outDesc } = buildUnderwaterOutputTextureDesc(
+        targets,
+        srcColor,
+        options.hdrFormat,
+        isPostTonemapStage,
+        useSceneScaledExtent,
+      );
 
       const outColorRes = builder.createTexture(`${WATER_UNDERWATER_PASS_NAME}-color`, outDesc);
       if (!outColorRes.ok) return outColorRes;
@@ -785,7 +952,8 @@ export function createWaterAdvancedKernelFeature(
             return;
           }
 
-          packUniformsForFrame(frame);
+          const renderExtent = resolveTargetRenderExtent(frame, targets, useSceneScaledExtent);
+          packUniformsForFrame(frame, renderExtent.width, renderExtent.height);
           const paramsSlice = res.writeUniform(paramsBytes);
           const zoneSlice = res.writeUniform(zoneBytes);
 

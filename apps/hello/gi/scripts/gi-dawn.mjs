@@ -12,6 +12,9 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { summarizeGpuPassTimingIntervals } from '@forgeax/engine-render/internal';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 export const appRoot = fileURLToPath(new URL('..', import.meta.url));
 export const monorepoRoot = resolve(appRoot, '..', '..', '..');
@@ -241,7 +244,7 @@ export async function createGiRenderer({
   const recording = capture
     ? (await import('@forgeax/engine-rhi-debug')).kernelDeviceRecorder()
     : undefined;
-  const constructed = await createKernelCompatRenderer(canvas, {
+  const constructed = await createKernelCompatRenderer(canvas, { renderPlugins: [standard3dBrowserPlugin()],
       ...(recording === undefined
         ? {}
         : {

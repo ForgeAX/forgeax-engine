@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { model } from '../edit/index';
 import { add, cross, dot, length, normalize, scale, sub, type Tuple3 } from '../geom';
-import { model } from '../index';
 import { lookupSurfaceDomain, type NurbsSurface } from '../surface/index';
 
 function lilyBasis(nRaw: Tuple3): readonly [Tuple3, Tuple3, Tuple3] {

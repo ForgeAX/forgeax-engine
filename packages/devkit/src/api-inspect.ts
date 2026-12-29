@@ -108,7 +108,13 @@ async function dispatchApiInspectQuery(
       options.docs === true,
       options.expand === true,
     );
-    const searchRes = searchIndex(searchText, facadeEntries, store, limit);
+    const searchRes = searchIndex(
+      searchText,
+      facadeEntries,
+      store,
+      limit,
+      options.facade ? undefined : enginePkgPath,
+    );
     return completeCommand({
       query: queryText,
       queryResult: queryRes.ok ? queryRes.value : { query: queryText, error: queryRes.error },
@@ -116,7 +122,13 @@ async function dispatchApiInspectQuery(
     });
   }
   if (searchText.length > 0) {
-    return searchIndex(searchText, facadeEntries, store, limit);
+    return searchIndex(
+      searchText,
+      facadeEntries,
+      store,
+      limit,
+      options.facade ? undefined : enginePkgPath,
+    );
   }
   return querySymbolsFromIndex(
     queryText,

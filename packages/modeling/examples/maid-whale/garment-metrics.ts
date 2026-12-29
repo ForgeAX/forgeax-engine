@@ -1,4 +1,4 @@
-import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling/edit';
 import { SurfaceQuery } from '@forgeax/engine-modeling/surface';
 import { CUFF_SECTION, RUFFLE } from './garments.ts';
 

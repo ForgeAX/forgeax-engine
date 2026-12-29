@@ -113,6 +113,9 @@ const { animationPlugin } = await import('@forgeax/engine-animation');
 const { renderComponentsPlugin } = await import('@forgeax/engine-render');
 const { ChildOf, scenePlugin, Transform } = await import('@forgeax/engine-scene');
 const { createKernelCompatRenderer, rootsToSceneAsset, serializeSceneAssetToPack } = await import('@forgeax/engine-runtime');
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 const { SceneInstance } = await import('@forgeax/engine-render');
 const { Skin, skinningPlugin } = await import('@forgeax/engine-geometry/skinning');
 const { AssetGuid } = await import('@forgeax/engine-pack/guid');
@@ -130,6 +133,7 @@ process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 let renderer;
 try {
   const constructed = await createKernelCompatRenderer(mockCanvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     width: WIDTH,
     height: HEIGHT,
     bundler: { shaderManifestUrl: MANIFEST_URL },

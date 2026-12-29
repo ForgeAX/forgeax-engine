@@ -171,4 +171,89 @@ describe('Engine command history', () => {
     await symlink(options.root, alias);
     expect((await createOperationHistoryStore(alias, options.directory)).root).toBe(first.root);
   });
+
+  it('persists view.workspace.preview.capture PNG as a durable history artifact and returns compact metadata by default', async () => {
+    const options = await fixture();
+    const store = await createOperationHistoryStore(options.root, options.directory);
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aMZkAAAAASUVORK5CYII=',
+      'base64',
+    );
+    const dataUrl = `data:image/png;base64,${png.toString('base64')}`;
+    const expectedDigest = `sha256:${createHash('sha256').update(png).digest('hex')}`;
+
+    const compactTerminal = await store.track(
+      'view.workspace.preview.capture',
+      { targetId: 'target-1', targetGeneration: 1 },
+      async () => ({
+        outcome: 'succeeded' as const,
+        result: {
+          targetId: 'target-1',
+          worldId: 'world-1',
+          frameId: 12,
+          width: 1576,
+          height: 1584,
+          png: dataUrl,
+        },
+        artifacts: [],
+      }),
+    );
+
+    expect(compactTerminal.outcome).toBe('succeeded');
+    if (compactTerminal.outcome !== 'succeeded') return;
+    const compactResult = compactTerminal.result as Record<string, unknown>;
+    expect('png' in compactResult).toBe(false);
+    expect(compactResult.pngOmitted).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(compactResult), 'utf8')).toBeLessThan(2048);
+    expect(compactResult.artifact).toMatchObject({
+      index: 0,
+      mediaType: 'image/png',
+      digest: expectedDigest,
+      byteLength: png.byteLength,
+      width: 1576,
+      height: 1584,
+    });
+    expect(compactTerminal.artifacts).toHaveLength(1);
+
+    const listed = await store.list({ limit: 10 });
+    expect(listed.items[0]?.artifactCount).toBe(1);
+    expect(listed.items[0]?.imageCount).toBe(1);
+    const id = listed.items[0]?.id;
+    if (!id) throw new Error('Expected recorded preview capture entry');
+    const readBack = await store.readArtifact(id, 0);
+    expect(readBack.mediaType).toBe('image/png');
+    expect(readBack.digest).toBe(expectedDigest);
+    expect(Buffer.from(readBack.data, 'base64').equals(png)).toBe(true);
+
+    // Explicit output writes the PNG to disk and explicit includeImage preserves inline base64.
+    const outputFile = join(options.root, 'shots', 'preview.png');
+    const fullTerminal = await store.track(
+      'view.workspace.preview.capture',
+      { targetId: 'target-1', includeImage: true, output: outputFile },
+      async () => ({
+        outcome: 'succeeded' as const,
+        result: {
+          targetId: 'target-1',
+          worldId: 'world-1',
+          frameId: 13,
+          width: 640,
+          height: 360,
+          png: dataUrl,
+        },
+        artifacts: [],
+      }),
+    );
+    expect(fullTerminal.outcome).toBe('succeeded');
+    if (fullTerminal.outcome !== 'succeeded') return;
+    const fullResult = fullTerminal.result as Record<string, unknown>;
+    expect(fullResult.png).toBe(dataUrl);
+    expect(fullResult.artifact).toMatchObject({
+      uri: outputFile,
+      outputPath: outputFile,
+      byteLength: png.byteLength,
+      width: 640,
+      height: 360,
+    });
+    expect((await readFile(outputFile)).equals(png)).toBe(true);
+  });
 });

@@ -22,12 +22,14 @@
 //   research Finding 3).
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, normalize, resolve, sep } from 'node:path';
 import { isStandardRootModule } from '@forgeax/engine-pack';
 import { parsePackSourceJson, projectDirectPackJson } from '@forgeax/engine-pack/source';
+import { type Plugin as CordisPlugin, definePlugin } from '@forgeax/engine-plugin/core';
 import {
   admitShaderProgramTemplate,
   admitShaderTemplateManifest,
@@ -78,6 +80,27 @@ import {
   type ShaderBuiltinRole,
 } from '@forgeax/engine-types';
 import { searchForWorkspaceRoot } from 'vite';
+
+/** Descriptor plugin identifying the Vite WGSL/material shader build plugin. */
+export function viteShaderPlugin(): CordisPlugin {
+  return definePlugin(
+    {
+      id: 'forgeax.vite-plugin-shader',
+      displayName: 'Vite Shader Plugin',
+      realm: 'host',
+      capabilities: ['native-fs'],
+      origin: 'engine',
+      summary: 'Build-time Vite plugin compiling and publishing WGSL shader manifests.',
+    },
+    {
+      name: 'vite-plugin-shader',
+      apply() {
+        // Installed into Vite config via forgeaxShader().
+      },
+    },
+  );
+}
+
 import { loadEngineImportsMap } from './engine-imports-map.js';
 import {
   compileMaterialSources,
@@ -1864,13 +1887,15 @@ type NextHandleFunction = (err?: unknown) => void;
 
 /** Subset of node http.ServerResponse used by the dev manifest middleware. */
 interface ServerResponseLike {
+  statusCode?: number;
   setHeader(name: string, value: string): void;
-  end(chunk: string): void;
+  end(chunk?: string): void;
 }
 
 /** Subset of node http.IncomingMessage used by the dev manifest middleware. */
 interface IncomingMessageLike {
   readonly url?: string | undefined;
+  readonly headers?: Readonly<Record<string, string | readonly string[] | undefined>> | undefined;
 }
 
 /** connect.js Middleware shape (req / res / next). */
@@ -2417,6 +2442,7 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
   let devManifestPrimeInFlight: Promise<void> | undefined;
   // One immutable HTTP response for the current committed shader state.
   let devManifestBody: string | undefined;
+  let devManifestEtag: string | undefined;
   const sharedEngineEntryKeys = new Set<string>();
   const sharedEngineMaterialShaders = new Set<MaterialShaderManifestEntry>();
 
@@ -3114,6 +3140,18 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
         if (devManifestBody === undefined) {
           // Publish only after complete serialization succeeds; failures are retried.
           devManifestBody = JSON.stringify(publishCurrentManifest(false));
+          devManifestEtag = `"${createHash('sha256').update(devManifestBody).digest('hex').slice(0, 16)}"`;
+        }
+        res.setHeader('Cache-Control', 'no-cache');
+        if (devManifestEtag !== undefined) {
+          res.setHeader('ETag', devManifestEtag);
+          const ifNoneMatch = req.headers?.['if-none-match'];
+          const rawMatch = Array.isArray(ifNoneMatch) ? ifNoneMatch.join(',') : (ifNoneMatch ?? '');
+          if (rawMatch.includes(devManifestEtag)) {
+            res.statusCode = 304;
+            res.end('');
+            return;
+          }
         }
         res.setHeader('Content-Type', 'application/json');
         res.end(devManifestBody);
@@ -3222,8 +3260,3 @@ export function inlineMaterialShaderComposedWgsl(
     return { ...material, composedWgsl: entryComposedWgsl, variants };
   });
 }
-
-export {
-  loadCloudDensityModules,
-  loadCloudRendererModules,
-} from './engine-inputs/load-engine-shader-entries.js';

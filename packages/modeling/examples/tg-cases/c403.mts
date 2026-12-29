@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { arrayGeometry, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
 import { PNG } from 'pngjs';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { localHexBolt, localWasher } from '../local-hardware.ts';
 import { bakeModule, type Dump, fromModel, History, merge, meshBytes, type Module, replicate, save, type Scene, translate, tris, verts, writeMaps, writeMesh } from './lib.mts';
 

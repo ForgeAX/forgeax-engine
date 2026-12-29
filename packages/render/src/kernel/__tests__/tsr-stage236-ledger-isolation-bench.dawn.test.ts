@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 // Stage 23.6 Blocks D.1–D.3 & Block E Dawn Metal GPU verification:
 // 1. Custom game velocity (`SCENE_VELOCITY_EXTRA_KEY`) & material classification
 //    (`TSR_MATERIAL_CLASS_EXTRA_KEY`) replacement across valid addressing and invalid inputs.
@@ -27,17 +28,19 @@ import {
 } from '@forgeax/engine-rhi-debug';
 import { Transform } from '@forgeax/engine-scene';
 import {
-  computeTsrHistoryBudget,
-  computeTsrPrevAtomicBufferBytes,
-  computeTsrReprojectionFieldBytes,
-  resolveEffectiveTsrHistoryColorFormat,
-  resolveTsrPresetDefaults,
   SCENE_VELOCITY_EXTRA_KEY,
   TEXTURE_FORMAT_R32_UINT,
   TEXTURE_FORMAT_RGBA8_UNORM,
   type TextureId,
   TSR_MATERIAL_CLASS_EXTRA_KEY,
 } from '@forgeax/engine-shader/kernel-srp';
+import {
+  computeTsrHistoryBudget,
+  computeTsrPrevAtomicBufferBytes,
+  computeTsrReprojectionFieldBytes,
+  resolveEffectiveTsrHistoryColorFormat,
+  resolveTsrPresetDefaults,
+} from '@forgeax/engine-shader/srp-tsr';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { captureHostGrid } from '../../__tests__/tsr-occlusion-reprojection.fixture';
@@ -131,6 +134,7 @@ describe('Stage 23.6 Blocks D & E: Custom Inputs, Complete VRAM/Format Ledger, M
       },
     });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
       autoSyncEcsFeatures: false,
@@ -473,6 +477,7 @@ describe('Stage 23.6 Blocks D & E: Custom Inputs, Complete VRAM/Format Ledger, M
     //    pre-submit staged coexistence, submit-failure abort, back-to-back replacement, commit & GPU completion.
     const { kernel, native } = await createOwnedHeadlessKernelWithDevice();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -617,6 +622,7 @@ describe('Stage 23.6 Blocks D & E: Custom Inputs, Complete VRAM/Format Ledger, M
   }, async () => {
     const { kernel, native } = await createOwnedHeadlessKernelWithDevice();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -970,6 +976,7 @@ async function renderBenchSupersampledReference(
 ): Promise<Float32Array> {
   const { kernel, native } = await createOwnedHeadlessKernelWithDevice();
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba16float',
     autoSyncEcsFeatures: false,
@@ -1091,6 +1098,7 @@ async function measureBenchVariant(
       }
     ).enablePassTiming?.(64, 4) === true;
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba16float',
     autoSyncEcsFeatures: false,

@@ -232,6 +232,20 @@ for (const backend of ['webgpu', 'webgl2'] as const) {
       world.set(fog, Fog, { sunScatter }).unwrap();
       return read();
     };
+    // HeightFogCommon.ush integrates the directional term only beyond
+    // DirectionalInscatteringStartDistance. The default is 100 m, so the
+    // 5 m receiver must not gain directional scatter even with the lobe on.
+    const atDefaultStart = await probe(black, 0);
+    const beforeStart = await probe(black, 1);
+    expect(beforeStart.mean(cone)).toBe(atDefaultStart.mean(cone));
+    // Exercise occlusion with the original from-eye, cosine-to-the-eighth lobe.
+    world
+      .set(fog, Fog, {
+        directionalInscatteringStartDistance: 0,
+        directionalInscatteringExponent: 8,
+        sunScatter: 0,
+      })
+      .unwrap();
     let previous = Infinity;
     let transmission: number[] | undefined;
     for (const darkness of [1, 0.5, 0.05]) {
@@ -286,7 +300,11 @@ for (const backend of ['webgpu', 'webgl2'] as const) {
       .set(camera, Camera, {
         exposure: daylightGain,
         ...(source === 'auto'
-          ? { exposureMode: CAMERA_EXPOSURE_MODE_AUTO, rangeEv: [-18, Math.log2(daylightGain)] }
+          ? {
+              exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
+              compensationEv: 0,
+              rangeEv: [-18, Math.log2(daylightGain)],
+            }
           : {}),
       })
       .unwrap();

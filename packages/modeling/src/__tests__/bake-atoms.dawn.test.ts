@@ -17,7 +17,7 @@ import {
   dilateAtlasWithGpu,
   evaluateBakeMapsWithGpu,
 } from '../bake/index';
-import { model, sel } from '../index';
+import { model, sel } from '../edit/index';
 
 function ensureModelingKernelWasm() {
   return (

@@ -1,4 +1,11 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import {
+  assertMaterialAsset,
+  err,
+  type MaterialParameter,
+  ok,
+  type Result,
+  validateMaterialValues,
+} from '@forgeax/engine-types';
 import type {
   AnyScriptablePackDefinition,
   PackAuthoringError,
@@ -26,17 +33,96 @@ export function packGenerationValues(
   );
 }
 
-function bindingError(parameter: PackParameterDefinition, reason: string) {
+function bindingError(
+  parameter: PackParameterDefinition,
+  reason: string,
+  options: { readonly hint?: string; readonly suggestedPath?: readonly string[] } = {},
+) {
   return err<PackAuthoringError>({
     code: 'pack-parameter-invalid',
     expected: 'one live parameter supplying an unassigned field in a generated asset',
-    hint: 'keep the containing objects in build output and remove the independent leaf assignment',
-    detail: { parameter: parameter.name, binding: parameter.apply, reason },
+    hint:
+      options.hint ??
+      'keep the containing objects in build output and remove the independent leaf assignment',
+    detail: {
+      parameter: parameter.name,
+      binding: parameter.apply,
+      reason,
+      ...(options.suggestedPath === undefined ? {} : { suggestedPath: options.suggestedPath }),
+    },
   });
 }
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !ArrayBuffer.isView(value);
+}
+
+function materialBindingValidationFailure(
+  parameter: PackParameterDefinition,
+  sourceKey: string,
+  cause: unknown,
+): Result<never, PackAuthoringError> {
+  const errObj = object(cause) ? cause : undefined;
+  const detail = object(errObj?.detail) ? errObj.detail : undefined;
+  const field = typeof detail?.field === 'string' ? detail.field : undefined;
+  const owner = typeof detail?.owner === 'string' ? detail.owner : undefined;
+  const binding = typeof parameter.apply === 'object' ? parameter.apply : undefined;
+  const message = cause instanceof Error ? cause.message : String(cause);
+  if (
+    field !== undefined &&
+    owner === 'material-runtime' &&
+    binding?.path.length === 1 &&
+    binding.path[0] === field
+  ) {
+    const suggestedPath = ['values', field] as const;
+    return bindingError(parameter, `${sourceKey}: ${message}`, {
+      hint: `bind material parameter '${field}' under ['values', '${field}'] instead of top-level ['${field}']`,
+      suggestedPath,
+    });
+  }
+  const errorHint = typeof errObj?.hint === 'string' ? errObj.hint : undefined;
+  return bindingError(parameter, `${sourceKey}: ${message}`, {
+    ...(errorHint === undefined ? {} : { hint: errorHint }),
+  });
+}
+
+function validateBoundMaterialAsset(
+  sourceKey: string,
+  asset: Record<string, unknown>,
+  parameter: PackParameterDefinition,
+): Result<true, PackAuthoringError> {
+  try {
+    assertMaterialAsset(asset, sourceKey);
+  } catch (cause) {
+    return materialBindingValidationFailure(parameter, sourceKey, cause);
+  }
+  const values = object(asset.values) && !Array.isArray(asset.values) ? asset.values : undefined;
+  if (values === undefined) return ok(true);
+  const declarations = Array.isArray(asset.parameters)
+    ? new Map(
+        (asset.parameters as readonly MaterialParameter[])
+          .filter((entry) => object(entry) && typeof entry.name === 'string')
+          .map((entry) => [entry.name, entry] as const),
+      )
+    : undefined;
+  const checked = validateMaterialValues(sourceKey, values as never, declarations);
+  if (checked.ok) return ok(true);
+  return bindingError(parameter, `${sourceKey}: ${checked.error.expected}`, {
+    hint: checked.error.hint,
+  });
+}
+
+function validateTouchedOutputs(
+  outputs: PackOutputMap,
+  touched: ReadonlyMap<string, PackParameterDefinition>,
+): Result<PackOutputMap, PackAuthoringError> {
+  for (const [sourceKey, parameter] of touched) {
+    const asset: unknown = outputs[sourceKey];
+    if (!object(asset) || asset.kind !== 'material') continue;
+    const valid = validateBoundMaterialAsset(sourceKey, asset, parameter);
+    if (!valid.ok) return valid;
+  }
+  return ok(outputs);
 }
 
 /** Copy touched paths only. Large untouched payloads retain their identity. */
@@ -46,6 +132,7 @@ export function applyPackParameterBindings(
   values: Readonly<Record<string, PackParameterValue>>,
 ): Result<PackOutputMap, PackAuthoringError> {
   let result = outputs;
+  const touched = new Map<string, PackParameterDefinition>();
   for (const parameter of parameters) {
     const binding = parameter.apply;
     if (binding === undefined || binding === 'build') continue;
@@ -75,8 +162,9 @@ export function applyPackParameterBindings(
       updated = copy;
     }
     result = updated as PackOutputMap;
+    touched.set(binding.asset, parameter);
   }
-  return ok(result);
+  return validateTouchedOutputs(result, touched);
 }
 
 export function validatePhaseOutputs(

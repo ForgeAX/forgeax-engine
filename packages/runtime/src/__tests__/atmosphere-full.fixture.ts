@@ -15,6 +15,7 @@ import {
   Skylight,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
@@ -90,6 +91,7 @@ export async function fullAtmosphereCases(
     lossErrors = 0;
   try {
     host = await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       ...recording.options,
     });
     if (!host.ok) throw host.error;
@@ -506,7 +508,69 @@ export async function fullAtmosphereCases(
           work.pipeline.shaders.some(({ entryPoint }) => entryPoint === fastEntry),
         ),
       ).toHaveLength(1);
+      if (backend === 'wgpu-webgl2') {
+        const entries = fastFrame.works.flatMap((work) =>
+          work.pipeline.shaders.map((shader) => shader.entryPoint),
+        );
+        expect(entries).toContain('atmosphere_fast_atlas_fragment');
+        expect(entries).not.toContain('atmosphere_packed_aerial_fragment');
+      }
       const fast = await sample('fast-day');
+      // A turn changes the participating volume and the lookup direction, not
+      // the sky's world-space parameterization. Compare against a fresh table
+      // built at the turned pose, including the sun and the horizon.
+      const pitch = 0.19,
+        yaw = 0.21;
+      world
+        .set(camera, Transform, {
+          quat: [
+            Math.sin(pitch) * Math.cos(yaw),
+            Math.cos(pitch) * Math.sin(yaw),
+            -Math.sin(pitch) * Math.sin(yaw),
+            Math.cos(pitch) * Math.cos(yaw),
+          ],
+        })
+        .unwrap();
+      const checkMotion = async (name: string, rebuildSky: boolean) => {
+        const frame = await capture(name);
+        const entries = frame.works.flatMap((work) =>
+          work.pipeline.shaders.map((shader) => shader.entryPoint),
+        );
+        const sky = backend === 'webgpu' ? 'atmosphere_sky_view' : 'atmosphere_sky_view_fragment';
+        const aerial =
+          backend === 'webgpu'
+            ? 'atmosphere_aerial_perspective_fast'
+            : 'atmosphere_fast_atlas_fragment';
+        expect(
+          entries.filter((entry) => entry === sky),
+          name,
+        ).toHaveLength(rebuildSky ? 1 : 0);
+        expect(
+          entries.filter((entry) => entry === aerial),
+          name,
+        ).toHaveLength(1);
+        expect(entries, name).toContain(fastEntry);
+      };
+      await checkMotion('fast-turn', false);
+      const turned = await sample('fast-turned');
+      expect(atmosphereImageError(fast, turned).changed).toBeGreaterThan(100);
+      world.set(sun, DirectionalLight, { direction: [0, -0.02, 0.99979998] }).unwrap();
+      expect(
+        atmosphereImageError(turned, await sample('fast-turned-sunset')).changed,
+      ).toBeGreaterThan(100);
+      world.set(sun, DirectionalLight, { direction: [0, -0.6, 0.8] }).unwrap();
+      expect(atmosphereImageError(turned, await sample('fast-turned-rebuilt')).max).toBe(0);
+      world.set(camera, Transform, { quat: [0, 0, 0, 1] }).unwrap();
+      expect(atmosphereImageError(fast, await sample('fast-straight')).max).toBe(0);
+
+      // Motion within the effective observer floor still changes aerial perspective.
+      world.set(camera, Transform, { pos: [0, 3, 0] }).unwrap();
+      await checkMotion('fast-ground', true);
+      world.set(camera, Transform, { pos: [1, 3.25, -1] }).unwrap();
+      await checkMotion('fast-ground-step', false);
+      world.set(camera, Transform, { pos: [0, 400, 0] }).unwrap();
+      await checkMotion('fast-climb', true);
+
       world.set(atmosphere, Atmosphere, { aerialPerspectiveDistanceScale: 0 }).unwrap();
       const fastWithoutAP = await sample('fast-no-aerial');
       assertAerialRois(backend, fast, fastWithoutAP);

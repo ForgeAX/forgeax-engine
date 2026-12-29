@@ -18,6 +18,7 @@
   var env_cc = mix(_sky_spec, _rp_cc.rgb * u_mat.normal_extra.z, _rp_cc.a);
   if (u_view.env_meta.x > 0.0) {
     let ibl_s = u_view.env_meta.x * u_mat.normal_extra.z;
+    let _env_tint = max(vec3<f32>(1.0) + u_view.surface_mip_bias.yzw, vec3<f32>(0.0));
     let is_pmrem = u_view.env_meta.z > 0.5;
     let spec_max_mip = select(u_view.env_meta.y, max(u_view.env_meta.y - 1.0, 0.0), is_pmrem);
     let r_c = saturate(roughness);
@@ -28,16 +29,16 @@
     let r_rot = r_dir + _er.w * _rt + cross(_eqi, _rt);
     let _nt = 2.0 * cross(_eqi, n);
     let n_rot = n + _er.w * _nt + cross(_eqi, _nt);
-    env_rad = textureSampleLevel(t_env_cube, s_env_cube, r_rot, spec_mip).rgb * ibl_s;
+    env_rad = textureSampleLevel(t_env_cube, s_env_cube, r_rot, spec_mip).rgb * ibl_s * _env_tint;
     if (_rp_base.a > 0.0) {
       env_rad = mix(env_rad, _rp_base.rgb * u_mat.normal_extra.z, _rp_base.a);
     }
     // UE 5.8 ReflectionEnvironmentPixelShader.usf GetSkySHDiffuse: replace fallback hemisphere ambient with SH sky irradiance + light probes (never double-count + hemi_irr).
     var _env_irr_raw: vec3<f32>;
     if (u_view.env_sky_sh[6].w > 0.5) {
-      _env_irr_raw = forward_sky_irradiance(n_rot, u_view.env_sky_sh) * ibl_s;
+      _env_irr_raw = forward_sky_irradiance(n_rot, u_view.env_sky_sh) * ibl_s * _env_tint;
     } else {
-      _env_irr_raw = textureSampleLevel(t_env_cube, s_env_cube, n_rot, u_view.env_meta.y).rgb * ibl_s;
+      _env_irr_raw = textureSampleLevel(t_env_cube, s_env_cube, n_rot, u_view.env_meta.y).rgb * ibl_s * _env_tint;
     }
     env_irr = mix(_env_irr_raw, _probe_irr, _probe_blend);
     if (clearcoat_factor > 0.0) {
@@ -45,15 +46,19 @@
       let cc_mip = clamp(cc_c * (1.7 - 0.7 * cc_c) * spec_max_mip, 0.0, spec_max_mip);
       let _cct = 2.0 * cross(_eqi, cc_r_dir);
       let cc_rot = cc_r_dir + _er.w * _cct + cross(_eqi, _cct);
-      env_cc = textureSampleLevel(t_env_cube, s_env_cube, cc_rot, cc_mip).rgb * ibl_s;
+      env_cc = textureSampleLevel(t_env_cube, s_env_cube, cc_rot, cc_mip).rgb * ibl_s * _env_tint;
       if (_rp_cc.a > 0.0) {
         env_cc = mix(env_cc, _rp_cc.rgb * u_mat.normal_extra.z, _rp_cc.a);
       }
     }
   }
-  if (_lumen_tr_gi.a > 0.0) { env_irr = mix(env_irr, _lumen_tr_gi.rgb, _lumen_tr_gi.a); }
+  if (_lumen_tr_gi.a > 0.0) {
+    env_irr = mix(env_irr, _lumen_tr_gi.rgb, _lumen_tr_gi.a);
+    env_rad = mix(env_rad, env_irr, _lumen_tr_gi.a);
+    env_cc = mix(env_cc, env_irr, _lumen_tr_gi.a);
+  }
   if (ssr_hit.a > 0.0) {
-    env_rad = mix(env_rad, ssr_hit.rgb, ssr_hit.a);
+    env_rad = mix(env_rad, ssr_hit.rgb, ssr_hit.a__FX_SSR_BASE_ATTEN__);
     env_cc = mix(env_cc, ssr_hit.rgb, ssr_hit.a);
   }
   env_rad = planar_refl.rgb + env_rad * (1.0 - planar_refl.a);

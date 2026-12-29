@@ -240,10 +240,11 @@ export class FeatureBridgeSceneSdfManager {
     return true;
   }
 
-  pruneRemoved(activeNames: ReadonlySet<string>): boolean {
+  pruneRemoved(activeNames?: ReadonlySet<string>): boolean {
+    if (this.entries.size === 0) return false;
     let changed = false;
     for (const [name, entry] of this.entries) {
-      if (!activeNames.has(name)) {
+      if (!activeNames?.has(name)) {
         this.destroyEntryBuffers(entry);
         this.entries.delete(name);
         changed = true;

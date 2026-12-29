@@ -17,7 +17,7 @@ function functionSource(source: string, name: string): string {
   return source.slice(start, end);
 }
 
-it('derives physicalIor from DielectricSpecularToF0(specular) and scopes Water_Underside extinction strictly to genuine underwater upward views', async () => {
+it('derives physicalIor from dielectric specular F0, triggers Water_Underside via two-sided sign, and applies depth opacity mask last', async () => {
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('Water refraction regression requires a Dawn adapter');
   const device = await adapter.requestDevice();
@@ -27,48 +27,50 @@ it('derives physicalIor from DielectricSpecularToF0(specular) and scopes Water_U
     new URL('../../../water/src/shaders/water-surface.wgsl', import.meta.url),
     'utf8',
   );
-  expect(source).toContain(
-    'let isUnderwaterUnderside = !input.frontFacing && (cameraPosY <= mapped.waterHeightM);',
-  );
+  expect(source).toContain('let isUnderwaterUnderside = !input.frontFacing;');
   const iorFn = functionSource(source, 'dielectricSpecularToPhysicalIor');
   const coeffStart = source.indexOf('  let safeAbsScale =');
   const coeffEnd = source.indexOf('  let phaseG =', coeffStart);
   expect(coeffStart).toBeGreaterThan(0);
   expect(coeffEnd).toBeGreaterThan(coeffStart);
 
-  // [specular, absorptionDistX, frontFacing(0/1), cameraPosY]
+  // [specular, absorptionDistX, frontFacing(0/1), mappedWaterDepthM]
   const samples = new Float32Array([
     0.25,
     0.1,
     1,
-    5.0, // 0: front-facing above water
+    2.0, // 0: front-facing above water
     0.5,
     0.125,
-    0,
-    5.0, // 1: folded wave crest back-face ABOVE water -> keeps absorption & scattering!
+    1,
+    2.0, // 1: front-facing medium specular
     0.8,
     0.25,
     1,
-    5.0, // 2: front-facing high specular
+    2.0, // 2: front-facing high specular
     0.225,
     0.1,
     0,
-    -2.0, // 3: true underwater back-face inside Snell window (nDotV=0.8) -> Water_Underside zeroes medium
+    2.0, // 3: underwater back-face inside Snell window (nDotV=0.8) -> Water_Underside zeroes medium
     0.225,
     0.1,
     0,
-    -2.0, // 4: true underwater back-face outside Snell window (nDotV=0.1, TIR) -> clear-water baseColor = 0, specular = 1
+    2.0, // 4: underwater back-face outside Snell window (nDotV=0.1, TIR) -> neutral baseColor preserved, opacity = 1, specular = 1
+    0.225,
+    0.1,
+    0,
+    0.0, // 5: shallow-shore TIR back-face (depth=0) -> final depth opacity mask zeroes opacity & specular after Water_Underside
   ]);
   const sampleBuffer = device.createBuffer({
     size: samples.byteLength,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
   const output = device.createBuffer({
-    size: 5 * 16,
+    size: 6 * 16,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
   });
   const readback = device.createBuffer({
-    size: 5 * 16,
+    size: 6 * 16,
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
   try {
@@ -87,6 +89,7 @@ struct Material {
   criticalAngleBendWidth: f32,
   refractionBottomAmount: f32,
   lipRefraction: f32,
+  waterOpacityMaskOffsetM: f32,
 }
 struct Foam { scatteringMask: f32, albedo: vec3<f32> }
 @group(0) @binding(0) var<storage, read> samples: array<vec4<f32>>;
@@ -94,19 +97,21 @@ struct Foam { scatteringMask: f32, albedo: vec3<f32> }
 ${iorFn}
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let s = samples[id.x];
-  let material = Material(8.0, vec3<f32>(s.y, 1.5, 3.5), vec3<f32>(1.0), 0.05, vec3<f32>(1.0), 0.5, 0.225, 0.01, -0.75, 1.0, 0.95);
-  let foam = Foam(0.0, vec3<f32>(0.9, 0.9, 0.9));
-  let depthOpacityMask = 1.0;
-  let maskedOpacity = 0.0;
-  let maskedSpecular = s.x;
-  let maskedRefraction = 1.15;
-  let nDotV = select(0.8, 0.1, id.x == 4u);
-  let isUnderwaterUnderside = (s.z < 0.5) && (s.w <= 0.0);
+  let material = Material(8.0, vec3<f32>(s.y, 1.5, 3.5), vec3<f32>(1.0), 0.05, vec3<f32>(1.0), 0.5, 0.225, 0.01, -0.75, 1.0, 0.95, 0.0);
+  let foam = Foam(0.0, vec3<f32>(0.85, 0.85, 0.85));
+  let inOpacity = 0.0;
+  let inSpecular = s.x;
+  let inRefraction = 1.15;
+  let mappedWaterDepthM = s.w;
+  let fluidDepthM = 0.0;
+  let isFarMesh = false;
+  let nDotV = select(0.8, 0.1, id.x >= 4u);
+  let isUnderwaterUnderside = s.z < 0.5;
 ${source.slice(coeffStart, coeffEnd)}
   result[id.x] = select(
     vec4<f32>(physicalIor, finalRefraction, finalAbsorption.x, finalScattering.x),
-    vec4<f32>(baseColor.x, finalOpacity, finalSpecular, finalAbsorption.x),
-    id.x == 4u,
+    vec4<f32>(baseColor.x, finalOpacity, finalSpecular, finalRefraction),
+    id.x >= 4u,
   );
 }`,
     });
@@ -128,9 +133,9 @@ ${source.slice(coeffStart, coeffEnd)}
     const pass = encoder.beginComputePass();
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bindings);
-    pass.dispatchWorkgroups(5);
+    pass.dispatchWorkgroups(6);
     pass.end();
-    encoder.copyBufferToBuffer(output, 0, readback, 0, 5 * 16);
+    encoder.copyBufferToBuffer(output, 0, readback, 0, 6 * 16);
     device.queue.submit([encoder.finish()]);
     await readback.mapAsync(GPUMapMode.READ);
     const values = new Float32Array(readback.getMappedRange());
@@ -138,7 +143,7 @@ ${source.slice(coeffStart, coeffEnd)}
       const f0 = Math.min(0.08 * Math.max(spec, 0), 0.99);
       return 2 / (1 - Math.sqrt(f0)) - 1;
     };
-    // Sample 3 (true underwater underside at nDotV = 0.8 > 0.225 inside Snell's window):
+    // Sample 3 (underwater underside at nDotV = 0.8 > 0.225 inside Snell's window):
     // backTir = 0, lipAlpha = 1 - clamp((0.225 - 0.8) / -0.75, 0, 1) = 1 - 0.7666667 = 0.2333333
     const lipAlpha = 1 - Math.min(1, Math.max(0, (0.225 - 0.8) / -0.75));
     const underwaterRefr = 1.15 + (0.95 - 1.15) * lipAlpha;
@@ -147,8 +152,10 @@ ${source.slice(coeffStart, coeffEnd)}
       [iorFromSpecular(0.5), 1.15, 1 / (0.125 * 8), 0.05],
       [iorFromSpecular(0.8), 1.15, 1 / (0.25 * 8), 0.05],
       [iorFromSpecular(0.225), underwaterRefr, 0, 0],
-      // Sample 4 (TIR outside Snell's window): clear-water baseColor = 0, opacity = 1, specular = 1, absorption = 0
-      [0, 1, 1, 0],
+      // Sample 4 (deep TIR outside Snell's window): neutral baseColor = 0.85, opacity = 1, specular = 1, refraction = lipRefraction (0.95)
+      [0.85, 1, 1, 0.95],
+      // Sample 5 (shallow-shore TIR at depth = 0): depthOpacityMask = 0 zeroes opacity & specular and relaxes refraction to 1.0
+      [0.85, 0, 0, 1.0],
     ];
     for (const [index, row] of expected.entries())
       for (const [axis, value] of row.entries())
@@ -176,11 +183,16 @@ it('SLW PNO slwBufferOffsetPx aligns reference normal _slw_ogn across above-wate
   });
   const slwWgsl = compileSingleLayerWaterProgramSet({ asset: oceanAsset }).forwardWgsl;
   const offsetFn = functionSource(slwWgsl, 'slwBufferOffsetPx');
+  const backStart = slwWgsl.indexOf('let _slw_underwater_back =');
+  const backEnd = slwWgsl.indexOf(';', backStart) + 1;
+  expect(backStart).toBeGreaterThan(0);
+  const backDecl = slwWgsl.slice(backStart, backEnd);
+  expect(backDecl).toBe('let _slw_underwater_back = !is_front;');
   const ognStart = slwWgsl.indexOf('let _slw_nl2 = dot(_slw_surf.normalWS, _slw_surf.normalWS);');
-  const ognEnd = slwWgsl.indexOf('let _slw_off_px =', ognStart);
+  const ognEnd = slwWgsl.indexOf('let _slw_opa =', ognStart);
   expect(ognStart).toBeGreaterThan(0);
   expect(ognEnd).toBeGreaterThan(ognStart);
-  const ognExpr = slwWgsl.slice(ognStart, ognEnd);
+  const ognExpr = `${backDecl}\n  ${slwWgsl.slice(ognStart, ognEnd)}`;
 
   const output = device.createBuffer({
     size: 8 * 16,
@@ -218,11 +230,11 @@ ${offsetFn}
     vec4<f32>(0.0, 0.0, 0.0, 1.0),
   );
   let is_front = id.x == 0u || id.x >= 3u;
-  let camY = select(5.0, -2.0, id.x == 2u);
+  let camY = select(select(5.0, 0.5, id.x == 1u), -2.0, id.x == 2u);
   u_view.camera_pos_exposure = vec4<f32>(0.0, camY, 0.0, 1.0);
   let in = In(vec3<f32>(0.0, 0.0, 0.0));
   let _slw_gn = vec3<f32>(0.0, 1.0, 0.0);
-  let flatSurfNormal = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -1.0, 0.0), id.x == 2u);
+  let flatSurfNormal = select(vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), is_front);
   let perturbedNormal = normalize(vec3<f32>(0.2, 1.0, -0.1));
   let _slw_surf = Surf(select(flatSurfNormal, perturbedNormal, id.x >= 3u));
   var n = vec3<f32>(0.0, 1.0, 0.0);
@@ -267,7 +279,7 @@ ${offsetFn}
     expect(values[0]).toBeCloseTo(0, 6);
     expect(values[1]).toBeCloseTo(0, 6);
     expect(values[2]).toBeCloseTo(1, 6);
-    // 1: flat above-water folded crest back-face -> zero offset, dot(n, _slw_ogn) == 1
+    // 1: flat underwater back-face inside elevated wave crest (camY > 0) -> _slw_ogn flips to -_slw_gn, zero offset
     expect(values[4]).toBeCloseTo(0, 6);
     expect(values[5]).toBeCloseTo(0, 6);
     expect(values[6]).toBeCloseTo(1, 6);

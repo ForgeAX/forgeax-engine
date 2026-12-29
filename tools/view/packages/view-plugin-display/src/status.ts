@@ -1,5 +1,3 @@
-import type { RunIdentity, LeaseTarget } from './carrier-contract.ts';
-
 export type RunBinding = { root: string; runId: string };
 /** Only the cached Engine observation fields presented by this product panel. */
 export type RunObservation = {
@@ -9,17 +7,16 @@ export type RunObservation = {
   logs?: readonly { sequence: number; level: string; text: string }[];
 };
 export type DisplayStatusInput = {
-  status?: string; state?: string; occupancy?: { run: RunIdentity } | null;
-  run?: RunIdentity | null; target?: LeaseTarget | null; error?: unknown;
+  status?: string; state?: string; error?: unknown;
   observation?: RunObservation | null; binding?: RunBinding | null;
 };
-export type DisplayState = Required<Pick<DisplayStatusInput, 'run' | 'target' | 'observation' | 'binding'>> & { status: string; error: string | null };
+export type DisplayState = Required<Pick<DisplayStatusInput, 'observation' | 'binding'>> & { status: string; error: string | null };
 
 export class ViewDisplayStatus {
   declare state: DisplayState;
   declare readonly listeners: Set<() => void>;
   constructor() {
-    this.state = { status: 'idle', run: null, target: null, error: null, binding: null, observation: null };
+    this.state = { status: 'idle', error: null, binding: null, observation: null };
     this.listeners = new Set();
   }
 
@@ -30,11 +27,9 @@ export class ViewDisplayStatus {
         ? 'running'
         : state === 'ready'
           ? 'idle'
-          : state ?? (snapshot.occupancy ? 'running' : 'idle');
+          : state ?? 'idle';
     this.state = {
       status,
-      run: snapshot.run ?? snapshot.occupancy?.run ?? null,
-      target: snapshot.target ?? null,
       error: snapshot.error ? String(snapshot.error) : null,
       observation: snapshot.observation ?? null,
       binding: snapshot.binding ?? null,

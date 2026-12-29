@@ -1,4 +1,4 @@
-import { type DesignedContact, type FaceSelector, type JointSpec, type Model, type PosePath, type Rig, rig, sel } from '@forgeax/engine-modeling';
+import { type DesignedContact, type FaceSelector, type JointSpec, type Model, type PosePath, type Rig, rig, sel } from '@forgeax/engine-modeling/edit';
 import parts from './parts.json' with { type: 'json' };
 import { type Angles, carFormFrames, type Mechanism, TRANSFORM } from './pose.ts';
 import { MECH } from './proportions.ts';

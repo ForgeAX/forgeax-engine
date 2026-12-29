@@ -1,7 +1,22 @@
 export type ProjectFile = { path: string; kind: string; mime: string; size: number; mtime: number; content?: string; dataUrl?: string };
 export type ProjectFileReader = (path: string, options?: { signal?: AbortSignal }) => Promise<ProjectFile | null>;
 
-const CSP = "default-src 'none'; img-src data:; font-src data:; media-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
+const CSP_WITH_SCRIPTS = "default-src 'none'; img-src data:; font-src data:; media-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
+const CSP_NO_SCRIPTS = "default-src 'none'; img-src data:; font-src data:; media-src data:; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
+
+export function hasExecutableHtmlScripts(document: Document): boolean {
+  if (document.querySelector('script') !== null) return true;
+  for (const element of document.querySelectorAll('*')) {
+    for (const attr of [...element.attributes]) {
+      if (/^on[a-z]/i.test(attr.name)) return true;
+      if (/^(?:href|src|xlink:href)$/i.test(attr.name)) {
+        const value = attr.value.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+        if (value.startsWith('javascript:')) return true;
+      }
+    }
+  }
+  return false;
+}
 
 export function resolveProjectReference(owner: string, reference: string) {
   const raw = reference.trim();
@@ -93,7 +108,7 @@ export async function resolveStandaloneHtml(html: string, path: string, read: Pr
     const file = await fetchRelative(path, companion);
     const host = document.createElement('div');
     host.dataset.forgeaxUiHost = '';
-    host.style.cssText = 'position:absolute;inset:0;pointer-events:none';
+    host.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none';
     const shadow = document.createElement('template');
     shadow.setAttribute('shadowrootmode', 'open');
     if (file?.content != null) {
@@ -102,20 +117,23 @@ export async function resolveStandaloneHtml(html: string, path: string, read: Pr
       shadow.content.append(style);
     }
     const content = document.createElement('div');
-    content.style.pointerEvents = 'none';
+    content.style.cssText = 'width:100%;height:100%;pointer-events:none';
     while (document.body.firstChild) content.append(document.body.firstChild);
     shadow.content.append(content);
     host.append(shadow);
-    document.body.style.margin = '0';
+    document.documentElement.style.width = '100%';
+    document.documentElement.style.height = '100%';
+    document.body.style.cssText = 'margin:0;width:100%;height:100%';
     document.body.append(host);
   }
+  const hasScripts = hasExecutableHtmlScripts(document);
   const policy = document.createElement('meta');
   policy.setAttribute('http-equiv', 'Content-Security-Policy');
-  policy.setAttribute('content', CSP);
+  policy.setAttribute('content', hasScripts ? CSP_WITH_SCRIPTS : CSP_NO_SCRIPTS);
   document.head.prepend(policy);
   const srcdoc = `<!doctype html>\n${document.documentElement.outerHTML}`;
   const host = document.querySelector('[data-forgeax-ui-host]');
-  if (!host) return { srcdoc, issues: [...new Set(issues)] };
+  if (!host) return { srcdoc, issues: [...new Set(issues)], hasScripts };
   host.classList.add('touch');
-  return { srcdoc, touchSrcdoc: `<!doctype html>\n${document.documentElement.outerHTML}`, issues: [...new Set(issues)] };
+  return { srcdoc, touchSrcdoc: `<!doctype html>\n${document.documentElement.outerHTML}`, issues: [...new Set(issues)], hasScripts };
 }

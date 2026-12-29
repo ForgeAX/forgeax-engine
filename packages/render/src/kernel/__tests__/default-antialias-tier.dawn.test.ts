@@ -8,6 +8,7 @@ import {
   renderProfileForQuality,
   renderProfileForRequirements,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import {
@@ -41,6 +42,7 @@ it('activates tier-driven default AA (high->TSR, medium Forward->MSAA+FXAA, low-
   const width = 64;
   const height = 64;
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     autoSyncAssets: true,
     autoSyncEcsFeatures: true,

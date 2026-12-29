@@ -156,7 +156,7 @@ pub fn evaluate_card_visibility_and_res_level_scaled(
     let max_snapped_res = if trunc_res == 0 {
         0
     } else {
-        trunc_res.next_power_of_two()
+        trunc_res.next_power_of_two().min(max_card_res)
     };
     let min_res = if is_emissive_light_source {
         1
@@ -203,6 +203,20 @@ pub fn compute_target_res_level(max_extent_m: f32, viewer_dist_m: f32, atlas_siz
         .next_power_of_two()
         .clamp(SC_MIN_CARD_RESOLUTION, max_card_res);
     (31 - snapped.leading_zeros()).clamp(SC_MIN_RES_LEVEL, SC_MAX_RES_LEVEL)
+}
+
+/// Exact UE `FLumenCard::ComputeAndSetResLevelXYBias` (`LumenMeshCards.cpp:1358-1378`).
+pub fn compute_res_level_xy_bias(extent_x: f32, extent_y: f32) -> (u32, u32) {
+    let ex = extent_x.max(1e-4);
+    let ey = extent_y.max(1e-4);
+    let aspect = ex / ey;
+    if aspect >= 1.0 {
+        let r = aspect.round().max(1.0) as u32;
+        (0, (31 - r.leading_zeros()).min(8))
+    } else {
+        let r = (1.0 / aspect).round().max(1.0) as u32;
+        ((31 - r.leading_zeros()).min(8), 0)
+    }
 }
 
 /// Exact UE `FLumenCard::GetMipMapDesc` (`LumenMeshCards.cpp:1380-1413`).

@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { pathFrames } from '../curve';
+import { type Frame, path, type SampledPath, sel } from '../edit/index';
 import type { ExportSidecar } from '../finish';
-import { type Frame, path, type SampledPath, sel, type Tuple3 } from '../index';
+import type { Tuple3 } from '../index';
 import { model } from '../model';
 import type { Point2 } from '../primitives';
 

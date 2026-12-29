@@ -59,9 +59,7 @@
     "bench:nineslice": "node ../../scripts/bench/bench-nineslice-100panel.mjs"
   },
   "dependencies": {
-    "@forgeax/engine-animation": "workspace:*",
     "@forgeax/engine-assets-runtime": "workspace:*",
-    "@forgeax/engine-audio": "workspace:*",
     "@forgeax/engine-codec": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-font": "workspace:*",
@@ -69,7 +67,6 @@
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-input": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
-    "@forgeax/engine-physics": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-pack": "workspace:^",
     "@forgeax/engine-profiler": "workspace:*",
@@ -78,16 +75,18 @@
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
-    "@forgeax/engine-types": "workspace:*",
-    "@forgeax/engine-terrain": "workspace:*",
-    "@forgeax/engine-vfx": "workspace:*"
+    "@forgeax/engine-types": "workspace:*"
   },
   "devDependencies": {
+    "@forgeax/engine-animation": "workspace:*",
+    "@forgeax/engine-audio": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-import": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
     "@forgeax/engine-physics-rapier3d": "workspace:*",
+    "@forgeax/engine-terrain": "workspace:*",
+    "@forgeax/engine-vfx": "workspace:*",
     "@forgeax/engine-vfx-compiler": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*",

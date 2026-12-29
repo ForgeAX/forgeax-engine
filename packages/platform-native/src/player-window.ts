@@ -3,6 +3,7 @@
 import type { DisplayFacts } from '@forgeax/engine-platform';
 import type { NativePlatform } from './platform.js';
 import type { NativeWindowInputEvent } from './player-input.js';
+import type { NativeHostSpi } from './spi.js';
 
 export interface NativeWindowFacts {
   readonly width: number;
@@ -126,6 +127,7 @@ export interface NativeFramePumpOptions {
   readonly poll: () => readonly NativeWindowInputEvent[];
   /** Omit on hosts that already deliver redraws on every visible poll. */
   readonly requestRedraw?: () => void;
+  readonly displayClock?: NativeHostSpi['displayClock'];
   readonly now: () => number;
   readonly fail: (error: unknown) => void;
 }
@@ -138,24 +140,45 @@ export interface NativeFramePump {
 }
 
 /**
- * Runs frames from window redraw events and keeps polling while hidden. It
- * exists until the host offers a presentation-driven frame request.
+ * The clock only wakes the poll. Visibility and redraw events still admit frames.
+ * Hidden windows keep polling even when the OS suspends display callbacks.
  */
 export function createNativeFramePump(options: NativeFramePumpOptions): NativeFramePump {
   let router: NativeWindowRouter | undefined;
   let pending: (() => void) | undefined;
   let retryRedrawAt = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let immediate = false;
+  let frameWake = false;
   let inPump = false;
   let stopped = false;
-  // A delayed poll and an immediate redraw must not both enter the next
-  // host turn. One timer owns input, visibility and pending-frame progress.
-  const schedule = (now: boolean) => {
-    if (stopped || (timer !== undefined && (!now || immediate))) return;
+  const clock = options.displayClock;
+  let tick: number | undefined;
+  const stop = () => {
+    stopped = true;
     if (timer !== undefined) clearTimeout(timer);
-    immediate = now;
-    timer = setTimeout(pumpOnce, now ? 0 : 4);
+    if (tick !== undefined) clock?.cancelAnimationFrame(tick);
+    timer = undefined;
+    tick = undefined;
+    pending = undefined;
+  };
+  const onDisplay = () => {
+    tick = undefined;
+    if (!frameWake || stopped) return;
+    clearTimeout(timer);
+    pumpOnce();
+  };
+  const schedule = (forFrame: boolean) => {
+    if (stopped || (timer !== undefined && (!forFrame || frameWake))) return;
+    if (timer !== undefined) clearTimeout(timer);
+    frameWake = forFrame;
+    if (forFrame && clock) {
+      // A pause may suppress the next display signal before we observe visibility.
+      // Keep one request across watchdog polls, even if signals stop indefinitely.
+      tick ??= clock.requestAnimationFrame(onDisplay);
+      timer = setTimeout(pumpOnce, 64);
+    } else {
+      timer = setTimeout(pumpOnce, forFrame ? 0 : 4);
+    }
   };
   const requestRedraw = () => {
     if (!options.requestRedraw) return true;
@@ -171,7 +194,7 @@ export function createNativeFramePump(options: NativeFramePumpOptions): NativeFr
     inPump = true;
     try {
       const { closed, redraw } = router.route(options.poll());
-      if (closed) return;
+      if (closed) return stop();
       const visible = router.visible();
       if (redraw || !visible) retryRedrawAt = 0;
       if (redraw && visible && pending !== undefined) {
@@ -182,7 +205,7 @@ export function createNativeFramePump(options: NativeFramePumpOptions): NativeFr
       // A compositor can coalesce a request without delivering another redraw event.
       schedule(visible && pending !== undefined && requestRedraw() && redraw);
     } catch (error) {
-      stopped = true;
+      stop();
       options.fail(error);
     } finally {
       inPump = false;
@@ -197,7 +220,7 @@ export function createNativeFramePump(options: NativeFramePumpOptions): NativeFr
           requestRedraw();
           schedule(true);
         } catch (error) {
-          stopped = true;
+          stop();
           options.fail(error);
         }
       }
@@ -208,12 +231,7 @@ export function createNativeFramePump(options: NativeFramePumpOptions): NativeFr
     start(target) {
       router = target;
       schedule(false);
-      return () => {
-        stopped = true;
-        if (timer !== undefined) clearTimeout(timer);
-        timer = undefined;
-        pending = undefined;
-      };
+      return stop;
     },
   };
 }

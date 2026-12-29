@@ -1,4 +1,5 @@
-import { type ModelingError, model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
+import type { ModelingError } from '@forgeax/engine-modeling';
 import { proceduralMaterials, studioEnvironment } from '@forgeax/engine-modeling/bake';
 import { AssetGuid, definePackageId, definePack } from '@forgeax/engine-pack/source';
 import {

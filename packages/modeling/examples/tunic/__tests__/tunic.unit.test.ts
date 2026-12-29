@@ -1,4 +1,4 @@
-import { sel } from '@forgeax/engine-modeling';
+import { sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { buildTunic, TUNIC } from '../tunic';
 
@@ -8,7 +8,7 @@ describe('C-113 tunic (artist editing tools)', () => {
     expect(m.poisoned).toBeUndefined();
     expect(m.journal.map((e) => e.op)).toEqual([
       'revolve',
-      'translate',
+      'transform',
       'layer',
       'cylinder',
       'shrinkwrap',

@@ -1,4 +1,4 @@
-import { type FaceSelector, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { APRON_UNITS, buildFaceted } from '../faceting.ts';
 import { FRILL_UNITS, ruffleTeethCount } from '../garments.ts';

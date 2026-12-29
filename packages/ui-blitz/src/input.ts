@@ -142,25 +142,68 @@ function parentElement(node: UiNode): UiElement | null {
   while (next && !(next instanceof UiElement)) next = parent(next);
   return next as UiElement | null;
 }
+class UiPointerEvent extends UiEvent {
+  readonly pointerId: number;
+  readonly pointerType: 'touch' | 'mouse' | 'pen';
+  readonly clientX: number;
+  readonly clientY: number;
+  readonly pageX: number;
+  readonly pageY: number;
+  readonly button: number;
+  readonly buttons: number;
+  readonly pressure: number;
+  readonly isPrimary: boolean;
+  readonly detail: number;
+
+  constructor(
+    type: string,
+    bubbles: boolean,
+    cancelable: boolean,
+    timeStamp: number,
+    pointerId: number,
+    pointerType: 'touch' | 'mouse' | 'pen',
+    x: number,
+    y: number,
+    button: number,
+    buttons: number,
+    pressure: number,
+    isPrimary: boolean,
+    detail = 0,
+  ) {
+    super(type);
+    (this as { bubbles: boolean }).bubbles = bubbles;
+    (this as { cancelable: boolean }).cancelable = cancelable;
+    (this as { composed: boolean }).composed = bubbles;
+    (this as { timeStamp: number }).timeStamp = timeStamp;
+    this.pointerId = pointerId;
+    this.pointerType = pointerType;
+    this.clientX = x;
+    this.clientY = y;
+    this.pageX = x;
+    this.pageY = y;
+    this.button = button;
+    this.buttons = buttons;
+    this.pressure = pressure;
+    this.isPrimary = isPrimary;
+    this.detail = detail;
+  }
+}
+
 function dispatch(
   target: UiElement,
   type: string,
-  properties: object = {},
+  properties?: object,
   cancelable = true,
   bubbles = true,
 ): boolean {
   if (target.realm.isDisposed) return false;
-  const accepted = target.dispatchEvent(
-    Object.assign(
-      new UiEvent(type, {
-        bubbles,
-        cancelable,
-        composed: bubbles,
-        timeStamp: target.realm.time,
-      }),
-      properties,
-    ),
-  );
+  const event = new UiEvent(type);
+  (event as { bubbles: boolean }).bubbles = bubbles;
+  (event as { cancelable: boolean }).cancelable = cancelable;
+  (event as { composed: boolean }).composed = bubbles;
+  (event as { timeStamp: number }).timeStamp = target.realm.time;
+  if (properties !== undefined) Object.assign(event, properties);
+  const accepted = target.dispatchEvent(event);
   return accepted && !target.realm.isDisposed;
 }
 function isButton(node: UiElement): boolean {
@@ -453,7 +496,11 @@ export class BlitzInput implements BlitzDesktopInput {
   }
   pointer(event: UiPointerInput): boolean {
     if (this.disposed) return false;
-    if (![event.x, event.y].every(Number.isFinite) || !Number.isSafeInteger(event.pointerId))
+    if (
+      !Number.isFinite(event.x) ||
+      !Number.isFinite(event.y) ||
+      !Number.isSafeInteger(event.pointerId)
+    )
       throw new TypeError('UI pointer coordinates and identity must be finite');
     const contact = this.contacts.get(event.pointerId);
     if (
@@ -468,12 +515,44 @@ export class BlitzInput implements BlitzDesktopInput {
     if (!this.syncMouseHover(event, contact, hit)) return false;
     if (event.phase === 'down') return this.pointerDown(event, hit?.isConnected ? hit : null);
     if (!contact || contact.ending) return false;
-    const properties = this.pointerProperties(event, contact);
     const activeTarget = this.resolveActiveTarget(contact);
+    if (event.phase === 'move') {
+      this.handlePointerMove(event, contact, activeTarget, hit);
+      return true;
+    }
+    const properties = this.pointerProperties(event, contact);
     if (!activeTarget.isConnected || isInert(activeTarget)) contact.cancelled = true;
-    if (event.phase === 'move') this.pointerMove(event, contact, hit, properties);
-    else this.pointerEnd(event, contact, hit, properties);
+    this.pointerEnd(event, contact, hit, properties);
     return true;
+  }
+  private handlePointerMove(
+    event: UiPointerInput,
+    contact: Contact,
+    activeTarget: UiElement,
+    hit: UiElement | null,
+  ): void {
+    if (contact.drag) {
+      if (!activeTarget.isConnected || isInert(activeTarget)) contact.cancelled = true;
+      contact.x = event.x;
+      contact.y = event.y;
+      contact.drag.move(hit, event);
+      return;
+    }
+    if (!activeTarget.isConnected) contact.cancelled = true;
+    if (contact.cancelled || contact.scrolling) {
+      contact.x = event.x;
+      contact.y = event.y;
+      if (
+        contact.rangeValue !== undefined &&
+        !contact.cancelled &&
+        !contact.target.disabled &&
+        !isInert(activeTarget)
+      ) {
+        this.rangePointer(contact.target, event.x, event.y);
+      }
+      return;
+    }
+    this.pointerMoveDirect(event, contact, activeTarget, hit);
   }
   private resolveClickCount(x: number, y: number, pointerType: 'touch' | 'mouse' | 'pen'): number {
     const last = this.lastClick;
@@ -496,6 +575,12 @@ export class BlitzInput implements BlitzDesktopInput {
     }
     return b.isConnected ? b : null;
   }
+  private hasActivePointerType(pointerType: 'touch' | 'mouse' | 'pen'): boolean {
+    for (const active of this.contacts.values()) {
+      if (active.pointerType === pointerType) return true;
+    }
+    return false;
+  }
   private pointerDown(event: UiPointerInput, hit: UiElement | null): boolean {
     if (this.contacts.has(event.pointerId)) return true;
     if (!hit) {
@@ -504,9 +589,7 @@ export class BlitzInput implements BlitzDesktopInput {
       return false;
     }
     const pointerType = event.pointerType ?? 'touch';
-    const isPrimary =
-      pointerType === 'mouse' ||
-      ![...this.contacts.values()].some((active) => active.pointerType === pointerType);
+    const isPrimary = pointerType === 'mouse' || !this.hasActivePointerType(pointerType);
     const clickCount = isPrimary ? this.resolveClickCount(event.x, event.y, pointerType) : 1;
     const contact: Contact = {
       target: hit,
@@ -574,7 +657,12 @@ export class BlitzInput implements BlitzDesktopInput {
     activeTarget: UiElement,
     hit: UiElement | null,
     event: UiPointerInput,
-    properties: object,
+    pointerId: number,
+    pointerType: 'touch' | 'mouse' | 'pen',
+    x: number,
+    y: number,
+    pressure: number,
+    isPrimary: boolean,
   ): boolean {
     const source = contact.draggable;
     delete contact.draggable;
@@ -587,7 +675,23 @@ export class BlitzInput implements BlitzDesktopInput {
     ) {
       contact.drag = drag;
       this.lastClick = null;
-      dispatch(activeTarget, 'pointercancel', properties, false);
+      dispatch(
+        activeTarget,
+        'pointercancel',
+        {
+          pointerId,
+          pointerType,
+          clientX: x,
+          clientY: y,
+          pageX: x,
+          pageY: y,
+          button: 0,
+          buttons: 1,
+          pressure,
+          isPrimary,
+        },
+        false,
+      );
       if (this.disposed || this.dom.isDisposed) return true;
       this.dom.read('input.active', (core) => core.set_active(0n));
       this.dom.bumpVisualStyleEpoch();
@@ -600,7 +704,12 @@ export class BlitzInput implements BlitzDesktopInput {
     activeTarget: UiElement,
     dx: number,
     dy: number,
-    properties: object,
+    pointerId: number,
+    pointerType: 'touch' | 'mouse' | 'pen',
+    x: number,
+    y: number,
+    pressure: number,
+    isPrimary: boolean,
   ): void {
     if (contact.panAxes === 0) return;
     const changed = this.scroll(
@@ -612,40 +721,100 @@ export class BlitzInput implements BlitzDesktopInput {
     if (changed && !contact.scrolling) {
       contact.scrolling = true;
       this.lastClick = null;
-      dispatch(activeTarget, 'pointercancel', properties, false);
+      dispatch(
+        activeTarget,
+        'pointercancel',
+        {
+          pointerId,
+          pointerType,
+          clientX: x,
+          clientY: y,
+          pageX: x,
+          pageY: y,
+          button: 0,
+          buttons: 1,
+          pressure,
+          isPrimary,
+        },
+        false,
+      );
       if (this.disposed) return;
       this.dom.read('input.active', (core) => core.set_active(0n));
       this.dom.bumpVisualStyleEpoch();
     }
   }
-  private pointerMove(
+  private pointerMoveDirect(
     event: UiPointerInput,
     contact: Contact,
+    activeTarget: UiElement,
     hit: UiElement | null,
-    properties: object,
   ): void {
-    const dx = contact.x - event.x,
-      dy = contact.y - event.y;
-    contact.x = event.x;
-    contact.y = event.y;
-    const activeTarget = this.resolveActiveTarget(contact);
-    if (contact.drag) {
-      contact.drag.move(hit, event);
-      return;
-    }
-    if (!contact.cancelled && !contact.scrolling) dispatch(activeTarget, 'pointermove', properties);
+    const pointerId = event.pointerId;
+    const x = event.x;
+    const y = event.y;
+    const dx = contact.x - x,
+      dy = contact.y - y;
+    contact.x = x;
+    contact.y = y;
+    const pointerType = contact.pointerType;
+    const pressure = event.pressure ?? 0.5;
+    const isPrimary = contact.isPrimary;
+    const moveEvent = new UiPointerEvent(
+      'pointermove',
+      true,
+      true,
+      activeTarget.realm.time,
+      pointerId,
+      pointerType,
+      x,
+      y,
+      0,
+      1,
+      pressure,
+      isPrimary,
+    );
+    const outcome = activeTarget.realm.isDisposed
+      ? 'cancelled'
+      : activeTarget.dispatchEventWithInertCheck(moveEvent);
+    if (outcome === 'inert') contact.cancelled = true;
     if (this.disposed) return;
     if (contact.rangeValue !== undefined) {
-      if (!contact.cancelled && !contact.target.disabled)
-        this.rangePointer(contact.target, event.x, event.y);
+      if (!contact.cancelled && !contact.target.disabled) this.rangePointer(contact.target, x, y);
       return;
     }
     if (contact.select || contact.numberStep || contact.capturedBy !== null) return;
-    const moveSlop = contact.pointerType === 'mouse' ? MOUSE_DRAG_DISTANCE : TOUCH_SCROLL_SLOP;
-    const moved = Math.hypot(event.x - contact.startX, event.y - contact.startY) > moveSlop;
+    const moveSlop = pointerType === 'mouse' ? MOUSE_DRAG_DISTANCE : TOUCH_SCROLL_SLOP;
+    const moved = Math.hypot(x - contact.startX, y - contact.startY) > moveSlop;
     if (contact.cancelled || !moved) return;
-    if (this.tryStartPointerDrag(contact, activeTarget, hit, event, properties)) return;
-    this.scrollContactOnMove(contact, activeTarget, dx, dy, properties);
+    if (contact.draggable) {
+      this.tryStartPointerDrag(
+        contact,
+        activeTarget,
+        hit,
+        event,
+        pointerId,
+        pointerType,
+        x,
+        y,
+        pressure,
+        isPrimary,
+      );
+      return;
+    }
+    if (contact.panAxes !== 0) {
+      this.scrollContactOnMove(
+        contact,
+        activeTarget,
+        dx,
+        dy,
+        pointerId,
+        pointerType,
+        x,
+        y,
+        pressure,
+        isPrimary,
+      );
+    }
   }
   private syncRemainingActiveState(
     endedPointerId: number,

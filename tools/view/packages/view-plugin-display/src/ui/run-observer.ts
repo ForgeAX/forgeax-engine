@@ -14,6 +14,13 @@ function failureText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const localizeRunError = (error: string | null | undefined) => {
+  if (!error) return '';
+  if (error === 'The bound run is no longer active. Connect again to view the current run.') return t('display.runInactive');
+  if (error === 'Engine run observation is unavailable.') return t('display.observationUnavailable');
+  return error;
+};
+
 export function mountRunObserver({ document, surface, status, client }: { document: Document; surface: HTMLElement; status: ViewDisplayStatus; client: ObserverClient }) {
   let live = true;
   let visible = false;
@@ -121,7 +128,7 @@ export function mountRunObserver({ document, surface, status, client }: { docume
   };
   const syncPlay = () => {
     const play = activePlay();
-    if (play && (playFrame?.targetId !== play.target.targetId || playFrame.generation !== play.target.generation)) playFrame = undefined;
+    if (play && (playFrame?.targetId !== play.target.targetId || playFrame?.generation !== play.target.generation)) playFrame = undefined;
     const key = visible && selectedSource() === 'play' && play?.phase === 'running'
       ? `${play.target.targetId}:${play.target.generation}` : '';
     if (key === playKey) return;
@@ -167,7 +174,7 @@ export function mountRunObserver({ document, surface, status, client }: { docume
     const play = activePlay();
     const observation = playMode ? null : value.observation;
     const image = playMode ? playFrame : observation?.image;
-    const error = playMode ? playFrame?.error : actionError || value.error;
+    const error = playMode ? playFrame?.error : actionError || localizeRunError(value.error);
     const phase = playMode ? play?.phase : observation?.status?.phase;
     const ended = playMode ? !play && !!playFrame : value.status === 'unavailable' && !!observation;
     const empty = playMode ? 'display.noPlay' : attemptedRoot === workspace?.project?.root ? 'display.noRun' : 'display.notConnected';
@@ -186,8 +193,16 @@ export function mountRunObserver({ document, surface, status, client }: { docume
     text(identity, playMode ? playFrame ? `Target: ${playFrame.targetId}\nGeneration: ${playFrame.generation}` : '' : value.binding ? `Project: ${value.binding.root}\nRun: ${value.binding.runId}\nInput: ${observation?.status?.inputVersion ?? ''}` : '');
     identityDetails.hidden = !identity.textContent;
   };
+  let lastBindingKey = (() => {
+    const binding = status.snapshot().binding;
+    return binding ? `${binding.root}:${binding.runId}` : '';
+  })();
   const unsubscribeObservation = status.subscribe(() => {
-    if (sourceChoice === undefined && status.snapshot().binding && !activePlay()) sourceChoice = 'run';
+    const binding = status.snapshot().binding;
+    const nextBindingKey = binding ? `${binding.root}:${binding.runId}` : '';
+    const externalBind = nextBindingKey !== '' && nextBindingKey !== lastBindingKey;
+    lastBindingKey = nextBindingKey;
+    if (externalBind || (sourceChoice === undefined && binding && !activePlay())) sourceChoice = 'run';
     syncPlay(); render();
   });
   const reader = createWorkspaceStateReader(typeof client?.subscribe === 'function' ? client as WorkspaceStateClient : undefined);

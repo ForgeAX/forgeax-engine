@@ -69,6 +69,8 @@ export const STANDARD_OUTPUT_V2_ENTRY_POINTS = {
   grade: 'fs_grade',
   gradeSrgb: 'fs_grade_srgb',
   gradeFilmicLut: 'fs_grade_filmic_lut',
+  gradeFilmicLutGamma: 'fs_grade_filmic_lut_gamma',
+  gradeFilmicLutBloom: 'fs_grade_filmic_lut_bloom',
   gradeSrgbFilmic: 'fs_grade_srgb_filmic',
   gradeBloom: 'fs_grade_bloom',
   gradeLut: 'fs_grade_lut',

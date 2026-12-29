@@ -5,6 +5,7 @@ import { buildMeshCollision, createBoxGeometry } from '@forgeax/engine-geometry'
 import {
   Collider,
   ColliderShapeValue,
+  installPhysicsDomainHooks,
   RigidBody,
   RigidBodyTypeValue,
 } from '@forgeax/engine-physics';
@@ -41,7 +42,7 @@ import {
   ok,
   type SceneAsset,
 } from '@forgeax/engine-types';
-import { afterEach, assert, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   LEVEL_STREAMING_SOURCE_COMPONENTS,
   preflightLevelRosterSteps,
@@ -221,6 +222,9 @@ function fixture(extra: SourceComponents = {}, override?: SourceComponents) {
 }
 
 describe('static level source preflight', () => {
+  beforeAll(() => {
+    installPhysicsDomainHooks();
+  });
   it('admits nested masked Mesh defaults and derives author-disabled participation after overrides', () => {
     const f = fixture({}, { Disabled: {} });
     expect(finish(preflightLevelVocabularySteps(f.world, f.lease)).ok).toBe(true);

@@ -56,7 +56,7 @@ export { physicsGroundQuery } from './ground-query';
 export { createIKSolver, type IKOptions, type IKResult, type IKSolver } from './ik';
 export type { IKJointLimit } from './ik-limits';
 export type { AnimationPlaybackOptions } from './plugin';
-export { animationPlugin } from './plugin';
+export { animationClipsPlugin, animationPlugin } from './plugin';
 export type { Pose } from './pose';
 export {
   type AnimationAssetErrorCode,

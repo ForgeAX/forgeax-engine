@@ -16,6 +16,8 @@
     "noRun": "当前项目没有独立的 Engine 运行。",
     "notConnected": "连接后可查看当前项目的独立 Engine 运行。",
     "ended": "运行已结束 · 保留最后一次截图",
+    "runInactive": "已绑定的运行不再活跃。请重新连接以查看当前运行。",
+    "observationUnavailable": "Engine 运行观察不可用。",
     "captured": "截图时间 {{time}}",
     "frame": "第 {{frame}} 帧",
     "lastImage": "最后一次截图",

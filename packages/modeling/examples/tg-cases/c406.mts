@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
-import { model, path, sel } from '@forgeax/engine-modeling';
+import { model, path, sel } from '@forgeax/engine-modeling/edit';
 import { bake, crop, type Dump, fromModel, grid, History, merge, meshBytes, type Pbr, compose, rotY, save, type Scene, seam, transform, translate, tris, wrapCylinder, writeMaps, writeMesh, grey } from './lib.mts';
 
 const [outRoot, sppArg] = process.argv.slice(2);

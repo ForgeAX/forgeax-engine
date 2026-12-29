@@ -5,7 +5,54 @@ import { Session } from 'node:inspector';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { curve3, vec3 } from '@forgeax/engine-math';
-import { createMeshBuilder, createProfileSweepGeometry } from '@forgeax/engine-geometry';
+import { createMeshBuilder, meshFromInterleaved } from '@forgeax/engine-geometry';
+
+function sweepRectBench(
+  contour: readonly { readonly x: number; readonly y: number }[],
+  path: readonly (readonly [number, number, number])[],
+) {
+  const sides = contour.length;
+  const verts = new Float32Array((path.length - 1) * sides * 4 * 8);
+  const indices = new Uint32Array((path.length - 1) * sides * 6);
+  let vo = 0;
+  let io = 0;
+  for (let i = 0; i < path.length - 1; i++) {
+    const a = path[i] as readonly [number, number, number];
+    const b = path[i + 1] as readonly [number, number, number];
+    for (let s = 0; s < sides; s++) {
+      const p0 = contour[s] as { readonly x: number; readonly y: number };
+      const p1 = contour[(s + 1) % sides] as { readonly x: number; readonly y: number };
+      const ex = p1.x - p0.x;
+      const ey = p1.y - p0.y;
+      const len = Math.hypot(ex, ey) || 1;
+      const nx = ey / len;
+      const ny = -ex / len;
+      const base = vo / 8;
+      for (const [px, py, pz, u, v] of [
+        [a[0] + p0.x, a[1] + p0.y, a[2], 0, 0],
+        [a[0] + p1.x, a[1] + p1.y, a[2], 1, 0],
+        [b[0] + p1.x, b[1] + p1.y, b[2], 1, 1],
+        [b[0] + p0.x, b[1] + p0.y, b[2], 0, 1],
+      ] as const) {
+        verts[vo++] = px;
+        verts[vo++] = py;
+        verts[vo++] = pz;
+        verts[vo++] = nx;
+        verts[vo++] = ny;
+        verts[vo++] = 0;
+        verts[vo++] = u;
+        verts[vo++] = v;
+      }
+      indices[io++] = base;
+      indices[io++] = base + 1;
+      indices[io++] = base + 2;
+      indices[io++] = base;
+      indices[io++] = base + 2;
+      indices[io++] = base + 3;
+    }
+  }
+  return meshFromInterleaved(verts, indices);
+}
 import { MeshFilter } from '@forgeax/engine-render';
 import { pickTriangle } from '../../src/picking/pick-triangle';
 import { pickVertexOnEntity } from '../../src/picking/pick-vertex';
@@ -185,11 +232,11 @@ const shape = {
 for (const count of [2, 64, 1024, 4096]) {
   const path = Array.from({ length: count }, (_, i) => [0, 0, i * 0.1] as const),
     times = [];
-  for (let i = 0; i < 5; i++) createProfileSweepGeometry(shape, path, { capped: false }).unwrap();
+  for (let i = 0; i < 5; i++) sweepRectBench(shape.contour, path).unwrap();
   let peakBytes = 0;
   for (let i = 0; i < 30; i++) {
     const start = performance.now(),
-      mesh = createProfileSweepGeometry(shape, path, { capped: false }).unwrap();
+      mesh = sweepRectBench(shape.contour, path).unwrap();
     times.push(performance.now() - start);
     peakBytes = Math.max(peakBytes, mesh.vertices.byteLength + (mesh.indices?.byteLength ?? 0));
   }

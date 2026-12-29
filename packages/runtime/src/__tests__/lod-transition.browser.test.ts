@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { LOD_SIZE, value, verifyLodTransition } from './lod-transition.fixture';
@@ -12,7 +13,9 @@ it.each([
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = LOD_SIZE;
   document.body.append(canvas);
-  const host = value(await createKernelCompatRenderer(canvas));
+  const host = value(
+    await createKernelCompatRenderer(canvas, { renderPlugins: [standard3dBrowserPlugin()] }),
+  );
   try {
     await verifyLodTransition(host as never, {
       ...options,

@@ -15,8 +15,8 @@ struct StandardOutputV2Params {
   whiteBalanceB: vec4<f32>,
   fringeLut: vec4<f32>, // red/green lens scales, start offset, LUT strength
   bloom: vec4<f32>, // intensity, radius, quantization step, premultiplied color
-  vignette: vec4<f32>, // intensity, radius, softness, reserved
-  vignetteColor: vec4<f32>,
+  vignette: vec4<f32>, // intensity, radius, softness, cosine fourth law
+  vignetteColor: vec4<f32>, // rgb lens tint, explicit display gamma (0 = sRGB)
   finish: vec4<f32>, // grain intensity, grain size, sharpen, elapsed seconds
   policy: vec4<u32>, // output gamut, linear Grade seam, dither stage, finish at encoding
 };
@@ -83,22 +83,37 @@ fn gradeToneMode() -> u32 {
   return u32(output.exposureTone.w);
 }
 
-fn gradeScene(scene: vec3<f32>, bloom: vec3<f32>) -> vec3<f32> {
-  let exposed = exposeScene(scene + bloom);
-  let balanced = vec3<f32>(
+fn gradeScene(scene: vec3<f32>) -> vec3<f32> {
+  let exposed = exposeScene(scene);
+  return vec3<f32>(
     dot(output.whiteBalanceR.xyz, exposed),
     dot(output.whiteBalanceG.xyz, exposed),
     dot(output.whiteBalanceB.xyz, exposed),
   );
-  return mapTone(balanced, output.exposureTone.y, output.exposureTone.z,
-    gradeToneMode(), output.policy.x);
 }
 
-fn gradeSource(scene: vec4<f32>, bloom: vec3<f32>) -> vec3<f32> {
-  if (output.bloom.w == 0.0) { return gradeScene(scene.rgb, bloom); }
-  let a = saturate(scene.a);
-  if (a <= 0.0) { return vec3<f32>(0.0); }
-  return gradeScene(scene.rgb / a, bloom);
+fn linearSource(scene: vec4<f32>, bloom: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+  var color = scene.rgb;
+  if (output.bloom.w != 0.0) {
+    let a = saturate(scene.a);
+    if (a <= 0.0) { return vec3<f32>(0.0); }
+    color /= a;
+  }
+  // PostProcessCommon.ush: VignetteSpace and ComputeVignetteMask. Apply the
+  // cosine-fourth falloff to both scene radiance and bloom before tone mapping.
+  if (output.vignette.w != 0.0 && output.vignette.x > 0.0) {
+    let extent = vec2<f32>(textureDimensions(source));
+    let offset = (uv * 2.0 - 1.0) * extent * output.vignette.x;
+    let cos2 = 1.0 / (1.0 + 2.0 * dot(offset, offset) / dot(extent, extent));
+    color = (color + bloom) * mix(output.vignetteColor.rgb, vec3<f32>(1.0), cos2 * cos2);
+    return gradeScene(color);
+  }
+  return gradeScene(color + bloom);
+}
+
+fn gradeSource(scene: vec4<f32>, bloom: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+  return mapTone(linearSource(scene, bloom, uv), output.exposureTone.y, output.exposureTone.z,
+    gradeToneMode(), output.policy.x);
 }
 
 fn gradeLut(color: vec3<f32>) -> vec3<f32> {
@@ -136,7 +151,7 @@ fn finishNoise(color: vec3<f32>, position: vec2<f32>) -> vec3<f32> {
 
 fn finishGrade(color: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f32> {
   var linear = color;
-  if (output.vignette.x != 0.0) {
+  if (output.vignette.x != 0.0 && output.vignette.w == 0.0) {
     let distance = length((input.uv - 0.5) * 2.0);
     let vignette = smoothstep(output.vignette.y,
       output.vignette.y + max(output.vignette.z, 0.0001), distance) * output.vignette.x;
@@ -147,13 +162,29 @@ fn finishGrade(color: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f3
 }
 
 fn ditherFilmic(encoded: vec3<f32>, alpha: f32, position: vec2<f32>) -> vec4<f32> {
+  // Never inject nonzero RGB into fully transparent black/sub-code pixels (including
+  // the strictly positive Filmic sigmoid toe at linear=0): premultiplied WebGPU canvas
+  // readback unpremultiplies (1/255, 1/255, 1/255, 0) into (255, 255, 255, 0) speckles.
+  if (alpha <= 0.0 && all(encoded < vec3<f32>(0.5 / 255.0))) {
+    return vec4<f32>(0.0);
+  }
   let u = 2.0 * ditherNoise(position) - 1.0;
   let noise = sign(u) * (1.0 - sqrt(saturate(1.0 - abs(u))));
-  return vec4<f32>(encoded + noise * output.bloom.z, alpha);
+  // Match the undithered UNORM8 alpha at half-code ties on every backend.
+  let coverage = select(alpha, floor(saturate(alpha) * 255.0 + 0.5) / 255.0, output.policy.w != 0u);
+  return vec4<f32>(encoded + noise * output.bloom.z, coverage);
 }
 
 fn encodeGrade(linear: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f32> {
-  var encoded = vec4<f32>(saturate(encodeSrgb(toOutputGamut(linear, output.policy.x))), alpha);
+  let gamut = toOutputGamut(linear, output.policy.x);
+  if (output.vignetteColor.w > 0.0) {
+    return finishGradeEncoding(pow(saturate(gamut), vec3<f32>(1.0 / output.vignetteColor.w)), alpha, input);
+  }
+  return finishGradeEncoding(saturate(encodeSrgb(gamut)), alpha, input);
+}
+
+fn finishGradeEncoding(rgb: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f32> {
+  var encoded = vec4<f32>(rgb, alpha);
   if (output.policy.z == DITHER_AT_ENCODING) {
     let dithered = ditherUnorm8(encoded.rgb, input.position.xy);
     if (output.bloom.w != 0.0) {
@@ -203,8 +234,28 @@ fn gradeSrgb(input: FullscreenOutput) -> vec4<f32> {
   return vec4<f32>(saturate(encodeSrgb(linear)), saturate(scene.a));
 }
 
-// Bounded scene-linear input only. Match the inverse lattice in bakeFilmicLut.
-// Exposure precedes the lookup. Dither stays on the output pixel grid.
+// PostProcessTonemap.usf::ColorLookupTable. The volume already includes the
+// requested display encoding, so only output quantization remains.
+fn gradeLogFilmic(input: FullscreenOutput, bloom: vec3<f32>) -> vec4<f32> {
+  let scene = sampleScene(input.uv);
+  let hdr = max(linearSource(scene, bloom, input.uv) * output.exposureTone.y, vec3<f32>(0.0));
+  let black = 0.18 * exp2(-14.0 * (444.0 / 1023.0));
+  let coord = saturate(log2(1.0 + hdr / black) / 14.0);
+  let size = f32(textureDimensions(outputLut).x);
+  let uvw = (coord * (size - 1.0) + 0.5) / size;
+  let encoded = textureSampleLevel(outputLut, outputLutSampler, uvw, 0.0).rgb;
+  return finishGradeEncoding(encoded, saturate(scene.a), input);
+}
+
+@fragment fn fs_grade_filmic_lut_bloom(input: FullscreenOutput) -> @location(0) vec4<f32> {
+  return gradeLogFilmic(input, sampleBloom(input.uv));
+}
+
+@fragment fn fs_grade_filmic_lut_gamma(input: FullscreenOutput) -> @location(0) vec4<f32> {
+  return gradeLogFilmic(input, vec3<f32>(0.0));
+}
+
+// Only the bounded sRGB lattice has six stops and an encoded UNORM8 store.
 @fragment fn fs_grade_filmic_lut(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = textureSampleLevel(source, sourceSampler, input.uv, 0.0);
   let exposed = exposeScene(scene.rgb) * output.exposureTone.y;
@@ -227,22 +278,22 @@ fn gradeSrgb(input: FullscreenOutput) -> vec4<f32> {
 
 @fragment fn fs_grade(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeSource(scene, vec3<f32>(0.0)), saturate(scene.a), input);
+  return finishGrade(gradeSource(scene, vec3<f32>(0.0), input.uv), saturate(scene.a), input);
 }
 
 @fragment fn fs_grade_lut(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeLut(gradeSource(scene, vec3<f32>(0.0))), saturate(scene.a), input);
+  return finishGrade(gradeLut(gradeSource(scene, vec3<f32>(0.0), input.uv)), saturate(scene.a), input);
 }
 
 @fragment fn fs_grade_bloom(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeSource(scene, sampleBloom(input.uv)), saturate(scene.a), input);
+  return finishGrade(gradeSource(scene, sampleBloom(input.uv), input.uv), saturate(scene.a), input);
 }
 
 @fragment fn fs_grade_lut_bloom(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeLut(gradeSource(scene, sampleBloom(input.uv))), saturate(scene.a), input);
+  return finishGrade(gradeLut(gradeSource(scene, sampleBloom(input.uv), input.uv)), saturate(scene.a), input);
 }
 
 fn filterEncoded(uv: vec2<f32>, fxaa: bool) -> vec4<f32> {

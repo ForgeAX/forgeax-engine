@@ -42,7 +42,10 @@ fn faceDirection(face: i32, uv: vec2<f32>) -> vec3<f32> {
 }
 
 fn environmentUv(direction: vec3<f32>) -> vec2<f32> {
-  return sampleSphericalMap(normalize(direction));
+  // sampleSphericalMap maps +Y zenith to uv.y = 1.0, whereas equirectangular images
+  // (and flat mode / cubemap baking) place +Y sky at row 0 (uv.y = 0.0).
+  let uv = sampleSphericalMap(normalize(direction));
+  return vec2<f32>(uv.x, 1.0 - uv.y);
 }
 
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {

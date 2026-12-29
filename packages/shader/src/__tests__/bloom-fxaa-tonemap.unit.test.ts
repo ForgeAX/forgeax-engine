@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { BLOOM_DOWNSAMPLE_4_WGSL } from '../embedded-wgsl';
+import { TONEMAP_SHADER_MODE } from '../tonemap';
 
 const shaderRoot = resolve(import.meta.dirname, '..');
 const tonemap = readFileSync(resolve(shaderRoot, 'tonemap.wgsl'), 'utf8');
@@ -56,11 +57,14 @@ describe('post shader color-domain contract', () => {
   it('maps every public mode before one shared OETF', () => {
     const code = codeOnly(tonemap);
     const body = functionBody(codeOnly(toneMapping), 'mapTone');
-    for (const mode of [1, 2, 3, 4, 5, 6, 7]) {
+    for (const mode of Object.values(TONEMAP_SHADER_MODE).filter(
+      (id) => id !== TONEMAP_SHADER_MODE.none,
+    )) {
       expect(body).toMatch(
         new RegExp(`case ${mode}u:\\s*\\{\\s*mapped\\s*=\\s*(?:toneMap|tonemap)`),
       );
     }
+    expect(body).toMatch(/case 1u:\s*\{\s*mapped\s*=\s*tonemapFilmic\(/);
     expect(body).toMatch(
       /default:\s*\{\s*mapped\s*=\s*toneMapLinearLdr\(sample, outputGamut\);\s*\}/,
     );

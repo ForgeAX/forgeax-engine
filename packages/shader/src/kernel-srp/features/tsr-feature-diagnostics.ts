@@ -1,4 +1,4 @@
-import { deriveGroup0LayoutFromWgsl } from '../../kernel/index.js';
+import { deriveGroup0LayoutFromWgsl } from '../../kernel/features-wgsl/tsr.js';
 import {
   TSR_DIAGNOSTIC_CAPTURE_NO_ATOMICS_WGSL,
   TSR_DIAGNOSTIC_CAPTURE_WGSL,
@@ -31,6 +31,8 @@ import {
 import {
   TSR_HISTORY_PEER_BYTES_PER_PIXEL,
   TSR_INPUT_BYTES_PER_PIXEL,
+  TSR_MOIRE_INPUT_BYTES_PER_PIXEL,
+  TSR_MOIRE_PEER_BYTES_PER_PIXEL,
 } from './tsr-graph-targets.js';
 import {
   clampTsrMaxHistorySamples,
@@ -273,6 +275,7 @@ export interface TsrHistoryBudgetInput {
   readonly leanTemporal: boolean;
   readonly hasTranslucentResponse: boolean;
   readonly resurrection: boolean;
+  readonly flickering?: boolean | undefined;
   readonly thinGeometryActive?: boolean | undefined;
   readonly spatialActive?: boolean | undefined;
   readonly emitHalfOutput?: boolean | undefined;
@@ -354,6 +357,7 @@ export function computeTsrHistoryBudget(
     leanTemporal: input.leanTemporal,
     hasTranslucentResponse: input.hasTranslucentResponse,
     resurrection: input.resurrection,
+    flickering: input.flickering,
     thinGeometryActive: input.thinGeometryActive,
     maxTextureDimension2D: input.maxTextureDimension2D,
     maxHistoryPersistentBytes: input.maxHistoryPersistentBytes,
@@ -370,6 +374,7 @@ export function computeTsrHistoryBudget(
     leanTemporal: input.leanTemporal,
     hasTranslucentResponse: input.hasTranslucentResponse,
     resurrection: input.resurrection,
+    flickering: input.flickering,
     thinGeometryActive: input.thinGeometryActive,
   });
   const inPx = inExt.width * inExt.height;
@@ -379,13 +384,15 @@ export function computeTsrHistoryBudget(
   // Sum descriptors before graph aliasing, including opaque luma and the optional half output.
   const inputBytesPerPixel =
     TSR_INPUT_BYTES_PER_PIXEL +
-    4 +
+    (input.flickering === false ? 0 : 4 + TSR_MOIRE_INPUT_BYTES_PER_PIXEL) +
     (input.spatialActive === false ? 0 : 4) +
     (input.leanTemporal ? 0 : 8) +
     (input.thinGeometryActive === true ? 16 : 0);
   const transientGraphBytes =
     inPx * inputBytesPerPixel +
-    (input.useCompute ? inPx : outPx) * TSR_HISTORY_PEER_BYTES_PER_PIXEL +
+    (input.useCompute ? inPx : outPx) *
+      (TSR_HISTORY_PEER_BYTES_PER_PIXEL +
+        (input.flickering === false ? 0 : TSR_MOIRE_PEER_BYTES_PER_PIXEL)) +
     (effScale === 2 ? outPx * hdrBpp : 0) +
     (input.useCompute && input.emitHalfOutput
       ? Math.round(outW / 2) * Math.round(outH / 2) * hdrBpp
@@ -1061,6 +1068,7 @@ export interface TsrInitialRuntimeConfigInput {
   readonly resurrection?: boolean | undefined;
   readonly resurrectionInterval?: number | undefined;
   readonly reprojectionField?: boolean | undefined;
+  readonly flickering?: boolean | undefined;
   readonly thinGeometryDetection?: boolean | undefined;
   readonly pixelAnimationClamping?: boolean | undefined;
   readonly qualityPreset?: TsrQualityPreset | undefined;
@@ -1075,6 +1083,7 @@ export function resolveTsrInitialRuntimeConfig(
   defaultResurrectionInterval: number,
 ) {
   const presetDefaults = resolveTsrPresetDefaults(options.qualityPreset);
+  const high = options.qualityPreset !== 'low' && options.qualityPreset !== 'medium';
   const reqScale = options.historyScale ?? presetDefaults.historyScale;
   const resolvedColorFormat = resolveEffectiveTsrHistoryColorFormat({
     requestedHdrFormat: options.hdrFormat,
@@ -1090,12 +1099,14 @@ export function resolveTsrInitialRuntimeConfig(
     renderScale: Math.max(0.5, Math.min(1.0, options.renderScale ?? 1.0)),
     historySamples: clampTsrMaxHistorySamples(options.historySamples),
     exposureHint: Math.max(0.1, options.exposureHint ?? 1.0),
-    resurrection: options.resurrection ?? true,
+    // BaseScalability.ini, AntiAliasingQuality@0..3. Individual host options win.
+    resurrection: options.resurrection ?? options.qualityPreset !== 'low',
+    flickering: options.flickering ?? high,
     resurrectionInterval: Math.max(
       2,
       Math.trunc(options.resurrectionInterval ?? defaultResurrectionInterval),
     ),
-    reprojectionField: options.reprojectionField !== false,
+    reprojectionField: options.reprojectionField ?? high,
     thinGeometry: Boolean(options.thinGeometryDetection) && useCompute,
     pixelAnimationClamp: options.pixelAnimationClamping !== false,
     historyScale: (reqScale === 2 ? 2 : 1) as 1 | 2,

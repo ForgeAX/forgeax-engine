@@ -1,3 +1,5 @@
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 // Dawn WebGPU GPU verification for complete UE 5.9 SMAA:
 //   - Diagonal step-edge smoothing (Diagonal Search + AreaTex right half + Neighborhood Blend)
 //   - Chroma-only isoluminant color edge detection (Color vs Luminance edge mode)
@@ -8,9 +10,6 @@
 import { describe, expect, it } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import {
-  createSmaaGpuResources,
-  createSmaaKernelFeature,
-  installSmaaPasses,
   KernelRenderGraphBuilder,
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
@@ -22,6 +21,11 @@ import {
   TEXTURE_FORMAT_RGBA8_UNORM,
   type TextureId,
 } from '../index.js';
+import {
+  createSmaaGpuResources,
+  createSmaaKernelFeature,
+  installSmaaPasses,
+} from '../pipeline/features/smaa-feature.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const GPU_TEX_TEXTURE_BINDING = 0x04;
@@ -308,6 +312,7 @@ describe('UE 5.9 SMAA (Dawn WebGPU)', () => {
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const smaa = createSmaaKernelFeature(kernel.assets, {
       outputFormat: 'rgba8unorm',
       quality: 'high',

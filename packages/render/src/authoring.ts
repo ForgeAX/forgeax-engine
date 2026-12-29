@@ -4,7 +4,7 @@ export type {
   CloudMaterialSource,
   CloudParameter,
   CloudParameterValue,
-  MediumSample,
+  VolumeMaterialSettings,
 } from './cloud/contracts';
 export { GlyphText } from './components/glyph-text';
 export {

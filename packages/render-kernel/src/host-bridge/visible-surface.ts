@@ -1,3 +1,4 @@
+import { projectionFar } from '@forgeax/engine-shader/kernel-srp';
 import { unpackGen, unpackSlot } from '@forgeax/engine-types';
 import {
   type KernelStandardCameraInput,
@@ -105,6 +106,13 @@ function isIdentityMat4(m: Float32Array): boolean {
 interface WorldQueryRowLike {
   readonly entity: unknown;
   get(comp: unknown): unknown;
+}
+
+function visibleMaterialHandle(
+  e: VisibleSurfaceEntityEntry,
+  sub: VisibleSurfaceSubmeshMeta,
+): number {
+  return (e.materials[sub.materialSlot] ?? e.materials[0] ?? 0) >>> 0;
 }
 
 function collectVisibleSurfaceEntries(
@@ -251,7 +259,7 @@ export class KernelVisibleSurfaceTracker {
     if (!this.hasCommittedFrame || reseeded) return false;
     for (let s = 0; s < subCount; s++) {
       const subCheck = e.submeshes[s] as VisibleSurfaceSubmeshMeta;
-      const matCheck = (e.materials[subCheck.materialSlot] ?? e.materials[0] ?? 0) >>> 0;
+      const matCheck = visibleMaterialHandle(e, subCheck);
       const priorCheck = this.committedObjectTemporal.get(`${e.entityNum}:${s}:0`);
       if (priorCheck !== undefined && priorCheck.materialHandle !== matCheck) return true;
     }
@@ -320,7 +328,7 @@ export class KernelVisibleSurfaceTracker {
 
       for (let subIdx = 0; subIdx < subCount; subIdx++) {
         const sub = e.submeshes[subIdx] as VisibleSurfaceSubmeshMeta;
-        const matHandle = (e.materials[sub.materialSlot] ?? e.materials[0] ?? 0) >>> 0;
+        const matHandle = visibleMaterialHandle(e, sub);
         for (let instOrd = 0; instOrd < e.instanceCount; instOrd++) {
           const row = baseRow + subIdx * e.instanceCount + instOrd;
           const sceneEntityId = ecsSource.resolveMemberEntityId(e.entity, subIdx, instOrd);
@@ -374,7 +382,8 @@ export class KernelVisibleSurfaceTracker {
     const isOrtho =
       proj !== undefined && Math.abs(proj[3] ?? 0) < 1e-6 && Math.abs(proj[11] ?? 0) < 1e-6;
     temporalViewF32[32] = camera.near ?? 0.1;
-    temporalViewF32[33] = camera.far ?? 100;
+    const depthFar = projectionFar(camera) ?? 100;
+    temporalViewF32[33] = Number.isFinite(depthFar) ? depthFar : 0;
     temporalViewF32[34] = isOrtho ? 1 : 0;
     temporalViewF32[35] = 0;
 

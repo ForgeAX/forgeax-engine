@@ -13,7 +13,6 @@ import {
   registerAssetReferenceCollector,
   registerPayloadPreparer,
 } from '@forgeax/engine-pack/runtime';
-import { validateTerrain } from '@forgeax/engine-terrain';
 import {
   type Asset,
   AssetError,
@@ -28,6 +27,7 @@ import {
   type Result,
   subsurfaceProfileShape,
 } from '@forgeax/engine-types';
+import { getAssetDomainHandler } from '@forgeax/engine-types/internal/domain-hooks';
 import { prepareRuntimeIesProfile } from './loaders/contributions';
 import { validateMeshPayload } from './payload-validate.js';
 import { validateMaterialPasses } from './registry/validate-material.js';
@@ -137,9 +137,12 @@ export function prepareAssetPayload(asset: Asset): Result<Asset, AssetError | Ma
         'provide an http(s) or relative video URL accepted by the video loader',
       ),
     );
-  if (asset.kind === 'terrain') {
-    const valid = validateTerrain(asset);
-    if (!valid.ok) return err(parseErr(valid.error.expected, valid.error.hint));
+  const domainHandler = getAssetDomainHandler(asset.kind);
+  if (domainHandler?.validate !== undefined) {
+    const valid = domainHandler.validate(asset);
+    if (!valid.ok && valid.error !== undefined) {
+      return err(parseErr(valid.error.expected, valid.error.hint));
+    }
   }
   const flat = rejectLegacyMaterialParent(asset);
   if (!flat.ok) return flat;

@@ -104,6 +104,7 @@ export class GroupedContactEvents {
     fixedStep: number,
     emit: (observation: PhysicsContactObservation, a: number, b: number) => void,
   ): void {
+    if (this.changes.size === 0) return;
     for (const [key, change] of this.changes) {
       const state = this.logical.get(key);
       if (state === undefined) throw new Error('Missing logical contact owner');
@@ -210,6 +211,7 @@ export class StaticContactTransitions {
     raw: World,
     restore: (a: number, b: number, first: number, second: number) => void,
   ): void {
+    if (this.stopped.size === 0) return;
     for (const [key, pair] of this.stopped) {
       const first = this.body(pair.a),
         second = this.body(pair.b);

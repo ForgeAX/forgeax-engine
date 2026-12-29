@@ -67,9 +67,11 @@ fn take_uncaptured_error() -> Option<String> {
 }
 
 /// Zero-sized owner of the web display handle that wgpu's GL backend requires on the instance.
+#[cfg(feature = "webgl2")]
 #[derive(Debug)]
 struct WebDisplay;
 
+#[cfg(feature = "webgl2")]
 impl wgpu::rwh::HasDisplayHandle for WebDisplay {
     fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
         Ok(wgpu::rwh::DisplayHandle::web())
@@ -197,8 +199,26 @@ pub async fn create_kernel_for_canvas(
     disable_indirect_first_instance: Option<bool>,
 ) -> Result<WasmWgpuRenderKernel, JsValue> {
     let backends = match backend.as_str() {
-        "webgpu" => wgpu::Backends::BROWSER_WEBGPU,
-        "webgl2" => wgpu::Backends::GL,
+        "webgpu" => {
+            #[cfg(feature = "webgpu")]
+            {
+                wgpu::Backends::BROWSER_WEBGPU
+            }
+            #[cfg(not(feature = "webgpu"))]
+            {
+                return Err(JsValue::from_str("kernel-wgpu-backend-disabled:webgpu"));
+            }
+        }
+        "webgl2" => {
+            #[cfg(feature = "webgl2")]
+            {
+                wgpu::Backends::GL
+            }
+            #[cfg(not(feature = "webgl2"))]
+            {
+                return Err(JsValue::from_str("kernel-wgpu-backend-disabled:webgl2"));
+            }
+        }
         _ => return Err(JsValue::from_str("kernel-wgpu-unknown-backend")),
     };
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -206,7 +226,10 @@ pub async fn create_kernel_for_canvas(
         flags: wgpu::InstanceFlags::default(),
         backend_options: wgpu::BackendOptions::default(),
         memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        #[cfg(feature = "webgl2")]
         display: Some(Box::new(WebDisplay)),
+        #[cfg(not(feature = "webgl2"))]
+        display: None,
     });
     use wasm_bindgen::JsCast;
     // A page presents to a canvas element; a Worker presents to a transferred OffscreenCanvas.
@@ -259,6 +282,7 @@ pub async fn create_kernel_for_canvas(
         .await
         .map_err(|e| JsValue::from_str(&format!("kernel-wgpu-adapter-unavailable:{e:?}")))?;
     let mut optional = wgpu::Features::TEXTURE_COMPRESSION_BC
+        | wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
         | wgpu::Features::TEXTURE_COMPRESSION_ETC2
         | wgpu::Features::TEXTURE_COMPRESSION_ASTC
         | wgpu::Features::FLOAT32_FILTERABLE
@@ -281,6 +305,7 @@ pub async fn create_kernel_for_canvas(
         })
         .await
         .map_err(|e| JsValue::from_str(&format!("kernel-wgpu-device-unavailable:{e}")))?;
+    #[cfg(feature = "webgpu")]
     if let Some(observe) = on_device_created.dyn_ref::<js_sys::Function>() {
         if let Some(raw) = device.as_webgpu() {
             let value: &JsValue = raw.as_ref();
@@ -291,6 +316,8 @@ pub async fn create_kernel_for_canvas(
             }
         }
     }
+    #[cfg(not(feature = "webgpu"))]
+    let _ = on_device_created;
     // The owner of the device reports its loss; nothing else observes this device.
     device.set_device_lost_callback(move |reason, message| {
         let _ = on_device_lost.call2(
@@ -339,6 +366,7 @@ pub async fn create_kernel_for_canvas(
         None
     };
     let hdr = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+    #[cfg(feature = "webgpu")]
     let (max_vertex_ssbos, max_fragment_ssbos) = device
         .as_webgpu()
         .and_then(|raw| {
@@ -359,6 +387,8 @@ pub async fn create_kernel_for_canvas(
             )
         })
         .unwrap_or((None, None));
+    #[cfg(not(feature = "webgpu"))]
+    let (max_vertex_ssbos, max_fragment_ssbos) = (None, None);
     let mut executor = WgpuKernelExecutor::from_adapter_device_and_queue_with_stage_limits(
         adapter,
         device,
@@ -450,6 +480,10 @@ impl WasmWgpuRenderKernel {
 
     pub fn supports_float16_filterable(&self) -> bool {
         self.executor.supports_float16_filterable()
+    }
+
+    pub fn float16_storage_load_mask(&self) -> u32 {
+        self.executor.float16_storage_load_mask()
     }
 
     pub fn supports_r16float_renderable(&self) -> bool {
@@ -631,26 +665,26 @@ impl WasmWgpuRenderKernel {
     /// caller creates textures on it and hands them back through `import_gpu_texture`.
     #[cfg(target_arch = "wasm32")]
     pub fn native_device(&self) -> JsValue {
-        match self.executor.device().as_webgpu() {
-            Some(device) => {
-                let value: &JsValue = device.as_ref();
-                value.clone()
-            }
-            None => JsValue::UNDEFINED,
+        #[cfg(feature = "webgpu")]
+        if let Some(device) = self.executor.device().as_webgpu() {
+            let value: &JsValue = device.as_ref();
+            return value.clone();
         }
+        JsValue::UNDEFINED
     }
 
     /// The browser `GPUBuffer` owned by kernel buffer handle `id`, or `undefined` if `id` is not
     /// live or the kernel is not running on WebGPU.
     #[cfg(target_arch = "wasm32")]
     pub fn native_buffer(&self, id: u32) -> JsValue {
-        match self.executor.buffer(id).and_then(|buffer| buffer.as_webgpu()) {
-            Some(buffer) => {
-                let value: &JsValue = buffer.as_ref();
-                value.clone()
-            }
-            None => JsValue::UNDEFINED,
+        #[cfg(feature = "webgpu")]
+        if let Some(buffer) = self.executor.buffer(id).and_then(|buffer| buffer.as_webgpu()) {
+            let value: &JsValue = buffer.as_ref();
+            return value.clone();
         }
+        #[cfg(not(feature = "webgpu"))]
+        let _ = id;
+        JsValue::UNDEFINED
     }
 
     /// Binds a `GPUExternalTexture` imported on `native_device()` under external id `id`, or
@@ -662,15 +696,23 @@ impl WasmWgpuRenderKernel {
             self.executor.set_external_texture(id, None);
             return Ok(());
         }
-        let device = self.executor.device();
-        if device.as_webgpu().is_none() {
-            return Err(JsValue::from_str("kernel-wgpu-external-texture-needs-webgpu"));
+        #[cfg(feature = "webgpu")]
+        {
+            let device = self.executor.device();
+            if device.as_webgpu().is_none() {
+                return Err(JsValue::from_str("kernel-wgpu-external-texture-needs-webgpu"));
+            }
+            let wrapped = device.create_external_texture_from_webgpu_handle(
+                wasm_bindgen::JsCast::unchecked_into::<wgpu::webgpu::GpuExternalTexture>(external),
+            );
+            self.executor.set_external_texture(id, Some(wrapped));
+            Ok(())
         }
-        let wrapped = device.create_external_texture_from_webgpu_handle(
-            wasm_bindgen::JsCast::unchecked_into::<wgpu::webgpu::GpuExternalTexture>(external),
-        );
-        self.executor.set_external_texture(id, Some(wrapped));
-        Ok(())
+        #[cfg(not(feature = "webgpu"))]
+        {
+            let _ = (id, external);
+            Err(JsValue::from_str("kernel-wgpu-external-texture-needs-webgpu"))
+        }
     }
 
     /// Binds a 2D `GPUTexture` created on `native_device()` as kernel texture `id`. The caller
@@ -709,6 +751,13 @@ impl WasmWgpuRenderKernel {
     /// Wraps a 2D `GPUTexture` of the kernel's WebGPU device; returns it with its size.
     #[cfg(target_arch = "wasm32")]
     fn wrap_gpu_texture(&self, texture: JsValue) -> Result<(wgpu::Texture, u32, u32), JsValue> {
+        #[cfg(not(feature = "webgpu"))]
+        {
+            let _ = texture;
+            Err(JsValue::from_str("kernel-wgpu-gpu-texture-import-needs-webgpu"))
+        }
+        #[cfg(feature = "webgpu")]
+        {
         use wasm_bindgen::JsCast;
         let number = |key: &str| -> Result<u32, JsValue> {
             js_sys::Reflect::get(&texture, &JsValue::from_str(key))?
@@ -743,6 +792,7 @@ impl WasmWgpuRenderKernel {
         }
         let imported = device.create_texture_from_webgpu_handle(texture.unchecked_into(), &desc, None);
         Ok((imported, width, height))
+        }
     }
 
     /// Copies a video, canvas, bitmap or image into a kernel texture.

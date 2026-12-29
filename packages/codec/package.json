@@ -11,6 +11,26 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./ktx2": {
+      "types": "./dist/ktx2.d.ts",
+      "import": "./dist/ktx2.mjs"
+    },
+    "./zstd": {
+      "types": "./dist/zstd.d.ts",
+      "import": "./dist/zstd.mjs"
+    },
+    "./zstd-wasm": {
+      "types": "./dist/zstd-wasm.d.ts",
+      "import": "./dist/zstd-wasm.mjs"
+    },
+    "./basis": {
+      "types": "./dist/basis-transcoder.d.ts",
+      "import": "./dist/basis-transcoder.mjs"
+    },
+    "./native-host": {
+      "types": "./dist/native-host.d.ts",
+      "import": "./dist/native-host.mjs"
+    },
     "./encode": {
       "types": "./dist/encode/index.d.ts",
       "import": "./dist/encode/index.mjs"

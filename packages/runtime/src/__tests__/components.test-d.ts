@@ -91,6 +91,7 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
       | 'aspect'
       | 'near'
       | 'far'
+      | 'infiniteFarPlane'
       | 'projection'
       | 'projectionOffset'
       | 'left'
@@ -104,16 +105,19 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
       | 'rangeEv'
       | 'rates'
       | 'whitePoint'
+      | 'outputGamma'
       | 'temperature'
       | 'tint'
       | 'colorLut'
       | 'generatedColorLut'
       | 'colorLutStrength'
       | 'antialias'
+      | 'tsrQuality'
       | 'transparency'
       | 'historyVersion'
       | 'bloom'
       | 'bloomQuality'
+      | 'bloomGaussianTier'
       | 'bloomThreshold'
       | 'bloomIntensity'
       | 'bloomSmoothWidth'
@@ -127,9 +131,11 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
     >();
     expectTypeOf<Data['fov']>().toEqualTypeOf<number>();
     expectTypeOf<Data['bloomQuality']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['bloomGaussianTier']>().toEqualTypeOf<number>();
     expectTypeOf<Data['cullMask']>().toEqualTypeOf<number>();
     expectTypeOf<Data['orderOpaqueByLayer']>().toEqualTypeOf<boolean>();
     expectTypeOf<Data['far']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['infiniteFarPlane']>().toEqualTypeOf<boolean>();
     expectTypeOf<Data['projection']>().toEqualTypeOf<number>();
     expectTypeOf<Data['projectionOffset']>().toEqualTypeOf<Float32Array>();
     type Input = InputShapeOf<SchemaOf<typeof Camera>>;
@@ -144,11 +150,13 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
     expectTypeOf<Data['rangeEv']>().toEqualTypeOf<Float32Array>();
     expectTypeOf<Data['rates']>().toEqualTypeOf<Float32Array>();
     expectTypeOf<Data['whitePoint']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['outputGamma']>().toEqualTypeOf<number>();
     expectTypeOf<Data['temperature']>().toEqualTypeOf<number>();
     expectTypeOf<Data['tint']>().toEqualTypeOf<number>();
     expectTypeOf<Data['colorLut']>().toEqualTypeOf<AssetHandle<'texture'>>();
     expectTypeOf<Data['generatedColorLut']>().toEqualTypeOf<AssetHandle<'gpu-texture'>>();
     expectTypeOf<Data['colorLutStrength']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['tsrQuality']>().toEqualTypeOf<number>();
     expectTypeOf<Data['transparency']>().toEqualTypeOf<number>();
     expectTypeOf<Data['historyVersion']>().toEqualTypeOf<number>();
     // feat-20260709 M3: clear-color quartet collapsed into one inline
@@ -188,6 +196,19 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
       | 'bloomTint'
       | 'lightShaftOverrideDirection'
       | 'perPixelAtmosphereTransmittance'
+      | 'atmosphereSunLight'
+      | 'atmosphereSunLightIndex'
+      | 'castShadowsOnClouds'
+      | 'castShadowsOnAtmosphere'
+      | 'castCloudShadows'
+      | 'cloudShadowExtentMeters'
+      | 'cloudShadowMapResolutionScale'
+      | 'cloudShadowRaySampleCountScale'
+      | 'cloudShadowStrength'
+      | 'cloudShadowOnAtmosphereStrength'
+      | 'cloudShadowOnSurfaceStrength'
+      | 'cloudShadowDepthBiasMeters'
+      | 'cloudScatteredLuminanceScale'
       | 'splitLambda'
       | 'cascadeBlend'
       | 'depthBias'
@@ -217,6 +238,19 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
     expectTypeOf<Data['indirectLightingIntensity']>().toEqualTypeOf<number>();
     expectTypeOf<Data['lightingChannels']>().toEqualTypeOf<number>();
     expectTypeOf<Data['perPixelAtmosphereTransmittance']>().toEqualTypeOf<boolean>();
+    expectTypeOf<Data['atmosphereSunLight']>().toEqualTypeOf<boolean>();
+    expectTypeOf<Data['atmosphereSunLightIndex']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['castShadowsOnClouds']>().toEqualTypeOf<boolean>();
+    expectTypeOf<Data['castShadowsOnAtmosphere']>().toEqualTypeOf<boolean>();
+    expectTypeOf<Data['castCloudShadows']>().toEqualTypeOf<boolean>();
+    expectTypeOf<Data['cloudShadowExtentMeters']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['cloudShadowMapResolutionScale']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['cloudShadowRaySampleCountScale']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['cloudShadowStrength']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['cloudShadowOnAtmosphereStrength']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['cloudShadowOnSurfaceStrength']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['cloudShadowDepthBiasMeters']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['cloudScatteredLuminanceScale']>().toEqualTypeOf<Float32Array>();
     // bool column narrows to boolean, not number.
     expectTypeOf<Data['castShadow']>().toEqualTypeOf<boolean>();
     expectTypeOf<Data['staggerCascades']>().toEqualTypeOf<boolean>();

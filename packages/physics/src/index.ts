@@ -42,6 +42,7 @@ export type {
   DeformableStatus,
 } from './deformable-status.js';
 export * from './derived-physics.js';
+export { installPhysicsDomainHooks, physicsStartupPlugin } from './domain-hooks.js';
 export * from './fixed-dynamics.js';
 export * from './grid-rectangles.js';
 export * from './joint.js';

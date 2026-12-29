@@ -102,6 +102,8 @@ export class Fxp1RigidBody {
     this.storedUserData = v;
     if (typeof v === 'number' && Number.isInteger(v)) {
       this.world.setBodyEntityKey(this.slot, v);
+    } else {
+      this.world.setBodyEntityKey(this.slot, -1);
     }
   }
 
@@ -178,12 +180,76 @@ export class Fxp1RigidBody {
     return this.world.getBodyRotation3D(this.slot);
   }
   setRotation(rot: { x: number; y: number; z: number; w: number } | number, wakeUp = true): void {
-    const q = normQuat(rot);
-    this.world.setBodyRotation(this.slot, this.handle, q.x, q.y, q.z, q.w, wakeUp, false);
+    if (typeof rot === 'number') {
+      const half = rot * 0.5;
+      this.world.setBodyRotation(
+        this.slot,
+        this.handle,
+        0,
+        0,
+        Math.sin(half),
+        Math.cos(half),
+        wakeUp,
+        false,
+      );
+      return;
+    }
+    const x = rot?.x ?? 0;
+    const y = rot?.y ?? 0;
+    const z = rot?.z ?? 0;
+    const w = rot?.w ?? 1;
+    const n2 = x * x + y * y + z * z + w * w;
+    if (!(n2 > 1e-12) || !Number.isFinite(n2)) {
+      this.world.setBodyRotation(this.slot, this.handle, 0, 0, 0, 1, wakeUp, false);
+      return;
+    }
+    const inv = 1 / Math.sqrt(n2);
+    this.world.setBodyRotation(
+      this.slot,
+      this.handle,
+      x * inv,
+      y * inv,
+      z * inv,
+      w * inv,
+      wakeUp,
+      false,
+    );
   }
   setNextKinematicRotation(rot: { x: number; y: number; z: number; w: number } | number): void {
-    const q = normQuat(rot);
-    this.world.setBodyRotation(this.slot, this.handle, q.x, q.y, q.z, q.w, true, true);
+    if (typeof rot === 'number') {
+      const half = rot * 0.5;
+      this.world.setBodyRotation(
+        this.slot,
+        this.handle,
+        0,
+        0,
+        Math.sin(half),
+        Math.cos(half),
+        true,
+        true,
+      );
+      return;
+    }
+    const x = rot?.x ?? 0;
+    const y = rot?.y ?? 0;
+    const z = rot?.z ?? 0;
+    const w = rot?.w ?? 1;
+    const n2 = x * x + y * y + z * z + w * w;
+    if (!(n2 > 1e-12) || !Number.isFinite(n2)) {
+      this.world.setBodyRotation(this.slot, this.handle, 0, 0, 0, 1, true, true);
+      return;
+    }
+    const inv = 1 / Math.sqrt(n2);
+    this.world.setBodyRotation(
+      this.slot,
+      this.handle,
+      x * inv,
+      y * inv,
+      z * inv,
+      w * inv,
+      true,
+      true,
+    );
   }
 
   linvel(): Fxp1Vec3 {
@@ -391,6 +457,10 @@ export class Fxp1Collider {
     return this.valid;
   }
 
+  isWorldPoseCurrent(): boolean {
+    return this.parentBody === null || this.worldPoseEpoch === this.world.colliderPoseEpoch;
+  }
+
   ensureWorldPose(): void {
     if (this.parentBody !== null && this.worldPoseEpoch !== this.world.colliderPoseEpoch) {
       this.refreshWorldPoseFromParent();
@@ -399,16 +469,36 @@ export class Fxp1Collider {
 
   refreshWorldPoseFromParent(): void {
     if (!this.parentBody) {
-      this.worldPos = { ...this.desc.translation };
-      this.worldRot = { ...this.desc.rotation };
+      this.worldPos.x = this.desc.translation.x;
+      this.worldPos.y = this.desc.translation.y;
+      this.worldPos.z = this.desc.translation.z;
+      this.worldRot.x = this.desc.rotation.x;
+      this.worldRot.y = this.desc.rotation.y;
+      this.worldRot.z = this.desc.rotation.z;
+      this.worldRot.w = this.desc.rotation.w;
       this.worldPoseEpoch = 0;
       return;
     }
-    const bp = this.world.getBodyTranslation(this.parentBody.slot);
-    const bq = this.world.getBodyRotation3D(this.parentBody.slot);
-    const composed = composeWorldPose(bp, bq, this.desc.translation, this.desc.rotation);
-    this.worldPos = composed.pos;
-    this.worldRot = composed.rot;
+    if (this.world.writeColliderWorldPose !== undefined) {
+      this.world.writeColliderWorldPose(
+        this.parentBody.slot,
+        this.desc.translation,
+        this.desc.rotation,
+        this.worldPos,
+        this.worldRot,
+      );
+    } else {
+      const bp = this.world.getBodyTranslation(this.parentBody.slot);
+      const bq = this.world.getBodyRotation3D(this.parentBody.slot);
+      const composed = composeWorldPose(bp, bq, this.desc.translation, this.desc.rotation);
+      this.worldPos.x = composed.pos.x;
+      this.worldPos.y = composed.pos.y;
+      this.worldPos.z = composed.pos.z;
+      this.worldRot.x = composed.rot.x;
+      this.worldRot.y = composed.rot.y;
+      this.worldRot.z = composed.rot.z;
+      this.worldRot.w = composed.rot.w;
+    }
     this.worldPoseEpoch = this.world.colliderPoseEpoch;
   }
 
@@ -555,12 +645,21 @@ export class Fxp1Collider {
   }
   setHalfExtents(h: { x: number; y: number; z?: number }): void {
     const s = this.desc.shape;
-    const nh = normVec3(h);
     if (s instanceof Fxp1Cuboid) {
-      this.desc.shape = new Fxp1Cuboid(nh.x, nh.y, nh.z);
+      const hx = h.x;
+      const hy = h.y;
+      const hz = h.z ?? 0;
+      const cur = s.halfExtents;
+      if (Object.is(cur.x, hx) && Object.is(cur.y, hy) && Object.is(cur.z, hz)) return;
+      this.desc.shape = new Fxp1Cuboid(hx, hy, hz);
       this.world.syncColliderUpdate(this);
     } else if (s instanceof Fxp1RoundCuboid) {
-      this.desc.shape = new Fxp1RoundCuboid(nh.x, nh.y, nh.z, s.borderRadius);
+      const hx = h.x;
+      const hy = h.y;
+      const hz = h.z ?? 0;
+      const cur = s.halfExtents;
+      if (Object.is(cur.x, hx) && Object.is(cur.y, hy) && Object.is(cur.z, hz)) return;
+      this.desc.shape = new Fxp1RoundCuboid(hx, hy, hz, s.borderRadius);
       this.world.syncColliderUpdate(this);
     }
   }
@@ -1001,6 +1100,7 @@ export class Fxp1CharacterController {
     return this.config.offset;
   }
   setOffset(offset: number): void {
+    if (Object.is(this.config.offset, offset)) return;
     this.config.offset = offset;
     this.world.markKccConfigDirty(this);
   }
@@ -1008,19 +1108,25 @@ export class Fxp1CharacterController {
     return { ...this.config.up };
   }
   setUp(up: { x: number; y: number; z?: number }): void {
-    const raw = normVec3(up);
-    const len = Math.hypot(raw.x, raw.y, raw.z);
-    const next =
-      Number.isFinite(len) && len > 1e-6 ? { x: raw.x / len, y: raw.y / len, z: raw.z / len } : raw;
+    const rx = up?.x ?? 0;
+    const ry = up?.y ?? 0;
+    const rz = up?.z ?? 0;
     const cur = this.config.up;
-    if (Object.is(cur.x, next.x) && Object.is(cur.y, next.y) && Object.is(cur.z, next.z)) return;
-    this.config.up = next;
+    if (rx === 0 && ry === 1 && rz === 0 && cur.x === 0 && cur.y === 1 && cur.z === 0) return;
+    const len = Math.hypot(rx, ry, rz);
+    const valid = Number.isFinite(len) && len > 1e-6;
+    const nx = valid ? rx / len : rx;
+    const ny = valid ? ry / len : ry;
+    const nz = valid ? rz / len : rz;
+    if (Object.is(cur.x, nx) && Object.is(cur.y, ny) && Object.is(cur.z, nz)) return;
+    this.config.up = { x: nx, y: ny, z: nz };
     this.world.markKccConfigDirty(this);
   }
   maxSlopeClimbAngle(): number {
     return this.config.maxSlopeClimbAngle;
   }
   setMaxSlopeClimbAngle(angle: number): void {
+    if (Object.is(this.config.maxSlopeClimbAngle, angle)) return;
     this.config.maxSlopeClimbAngle = angle;
     this.world.markKccConfigDirty(this);
   }
@@ -1028,6 +1134,7 @@ export class Fxp1CharacterController {
     return this.config.minSlopeSlideAngle;
   }
   setMinSlopeSlideAngle(angle: number): void {
+    if (Object.is(this.config.minSlopeSlideAngle, angle)) return;
     this.config.minSlopeSlideAngle = angle;
     this.world.markKccConfigDirty(this);
   }
@@ -1035,22 +1142,34 @@ export class Fxp1CharacterController {
     return this.config.slideEnabled;
   }
   setSlideEnabled(enabled: boolean): void {
+    if (this.config.slideEnabled === enabled) return;
     this.config.slideEnabled = enabled;
     this.world.markKccConfigDirty(this);
   }
   setApplyImpulsesToDynamicBodies(enabled: boolean): void {
+    if (this.config.applyImpulsesToDynamicBodies === enabled) return;
     this.config.applyImpulsesToDynamicBodies = enabled;
     this.world.markKccConfigDirty(this);
   }
   setCharacterMass(mass: number | null): void {
-    this.config.characterMass = mass === null ? undefined : mass;
+    const next = mass === null ? undefined : mass;
+    if (Object.is(this.config.characterMass, next)) return;
+    this.config.characterMass = next;
     this.world.markKccConfigDirty(this);
   }
   setNormalNudgeFactor(factor: number): void {
+    if (Object.is(this.config.normalNudgeFactor, factor)) return;
     this.config.normalNudgeFactor = factor;
     this.world.markKccConfigDirty(this);
   }
   enableAutostep(maxHeight: number, minWidth: number, includeDynamicBodies: boolean): void {
+    if (
+      this.config.autostepEnabled &&
+      Object.is(this.config.autostepMaxHeight, maxHeight) &&
+      Object.is(this.config.autostepMinWidth, minWidth) &&
+      this.config.autostepIncludeDynamic === includeDynamicBodies
+    )
+      return;
     this.config.autostepEnabled = true;
     this.config.autostepMaxHeight = maxHeight;
     this.config.autostepMinWidth = minWidth;
@@ -1058,15 +1177,18 @@ export class Fxp1CharacterController {
     this.world.markKccConfigDirty(this);
   }
   disableAutostep(): void {
+    if (!this.config.autostepEnabled) return;
     this.config.autostepEnabled = false;
     this.world.markKccConfigDirty(this);
   }
   enableSnapToGround(distance: number): void {
+    if (this.config.snapEnabled && Object.is(this.config.snapDistance, distance)) return;
     this.config.snapEnabled = true;
     this.config.snapDistance = distance;
     this.world.markKccConfigDirty(this);
   }
   disableSnapToGround(): void {
+    if (!this.config.snapEnabled) return;
     this.config.snapEnabled = false;
     this.world.markKccConfigDirty(this);
   }
@@ -1078,18 +1200,57 @@ export class Fxp1CharacterController {
     filterGroups?: number,
     filterPredicate?: (collider: Fxp1Collider) => boolean,
   ): void {
+    const desired =
+      desiredTranslationVector.z !== undefined
+        ? (desiredTranslationVector as Fxp1Vec3)
+        : normVec3(desiredTranslationVector);
     const res = this.world.execKccMove(
       this,
       collider,
-      normVec3(desiredTranslationVector),
+      desired,
       filterFlags,
       filterGroups,
       filterPredicate,
     );
+    this._applyMoveResult(res);
+  }
+
+  /** @internal */
+  _applyMoveResult(res: {
+    movement: Fxp1Vec3;
+    grounded: boolean;
+    collisions: Array<{
+      collider: Fxp1Collider | null;
+      characterPos: Fxp1Vec3;
+      translationApplied: Fxp1Vec3;
+      translationRemaining: Fxp1Vec3;
+      toi: number;
+      witness1: Fxp1Vec3;
+      witness2: Fxp1Vec3;
+      normal1: Fxp1Vec3;
+      normal2: Fxp1Vec3;
+    }>;
+  }): void {
     this.lastComputedMovement = res.movement;
     this.lastGrounded = res.grounded;
     this.collisionsList.length = 0;
-    for (const c of res.collisions) this.collisionsList.push(c);
+    for (let i = 0; i < res.collisions.length; i++) {
+      this.collisionsList.push(res.collisions[i] as (typeof this.collisionsList)[number]);
+    }
+  }
+
+  /** @internal */
+  _applyMoveScalars(mx: number, my: number, mz: number, grounded: boolean): void {
+    this.lastComputedMovement.x = mx;
+    this.lastComputedMovement.y = my;
+    this.lastComputedMovement.z = mz;
+    this.lastGrounded = grounded;
+    this.collisionsList.length = 0;
+  }
+
+  /** @internal */
+  _getLastComputedMovement(): Readonly<Fxp1Vec3> {
+    return this.lastComputedMovement;
   }
 
   computedMovement(): Fxp1Vec3 {

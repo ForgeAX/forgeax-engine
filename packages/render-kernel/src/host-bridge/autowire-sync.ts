@@ -1,3 +1,4 @@
+import { atmosphereLightLuminance } from '@forgeax/engine-shader/kernel-srp';
 import { kelvinToLinearRgb } from '@forgeax/engine-types';
 import type {
   AtmosphereSkyKernelFeatureHandle,
@@ -36,6 +37,7 @@ import {
   ANTIALIAS_MSAA_FXAA,
   ANTIALIAS_NONE,
   ANTIALIAS_SMAA,
+  cameraTsrPreset,
   type LightShaftsInvalidParameterError,
   resolveCameraAntialias,
   SSAO_DEFAULT_BIAS,
@@ -92,6 +94,23 @@ export interface KernelAutowireHostAdapter<TWorld = unknown> {
   resolveVolumeTextureId?(world: TWorld, handle: number): TextureId | undefined;
 }
 
+export interface AutowireWorldRead {
+  getFieldValue(entity: unknown, component: unknown, fieldName: string): number | undefined;
+  getArrayLength(entity: unknown, component: unknown, fieldName: string): number | undefined;
+  getArrayElement(
+    entity: unknown,
+    component: unknown,
+    fieldName: string,
+    index: number,
+  ): number | undefined;
+  copyArray(
+    entity: unknown,
+    component: unknown,
+    fieldName: string,
+    target: Float32Array,
+  ): number | undefined;
+}
+
 export interface KernelAutowireComponents {
   readonly AmbientOcclusion: unknown;
   readonly Atmosphere: { readonly name: string };
@@ -111,6 +130,7 @@ export interface KernelAutowireComponents {
   readonly aoInherit: number;
   readonly getActiveCameraEntity: (world: unknown) => unknown;
   readonly onLightShaftError: (world: unknown, error: LightShaftsInvalidParameterError) => void;
+  readonly getWorldRead?: ((world: unknown) => AutowireWorldRead | undefined) | undefined;
 }
 
 interface WorldRowLike {
@@ -199,12 +219,144 @@ function hasRows(q: { forEach(fn: () => void): void }): boolean {
   return any;
 }
 
+function isIdentityMat4(out: Float32Array): boolean {
+  return (
+    out[0] === 1 &&
+    out[5] === 1 &&
+    out[10] === 1 &&
+    out[15] === 1 &&
+    out[12] === 0 &&
+    out[13] === 0 &&
+    out[14] === 0 &&
+    out[1] === 0 &&
+    out[2] === 0 &&
+    out[4] === 0 &&
+    out[6] === 0 &&
+    out[8] === 0 &&
+    out[9] === 0 &&
+    out[3] === 0 &&
+    out[7] === 0 &&
+    out[11] === 0
+  );
+}
+
+function writeEntityPoseMatrixNarrow(
+  read: AutowireWorldRead,
+  comps: KernelAutowireComponents,
+  entity: unknown,
+  out: Float32Array,
+): boolean {
+  const hasTr = read.getArrayLength(entity, comps.Transform, 'pos') !== undefined;
+  if (hasTr) {
+    const px = read.getArrayElement(entity, comps.Transform, 'pos', 0) ?? 0;
+    const py = read.getArrayElement(entity, comps.Transform, 'pos', 1) ?? 0;
+    const pz = read.getArrayElement(entity, comps.Transform, 'pos', 2) ?? 0;
+    const x = read.getArrayElement(entity, comps.Transform, 'quat', 0) ?? 0;
+    const y = read.getArrayElement(entity, comps.Transform, 'quat', 1) ?? 0;
+    const z = read.getArrayElement(entity, comps.Transform, 'quat', 2) ?? 0;
+    const w = read.getArrayElement(entity, comps.Transform, 'quat', 3) ?? 1;
+    const sx = read.getArrayElement(entity, comps.Transform, 'scale', 0) ?? 1;
+    const sy = read.getArrayElement(entity, comps.Transform, 'scale', 1) ?? 1;
+    const sz = read.getArrayElement(entity, comps.Transform, 'scale', 2) ?? 1;
+    const x2 = x + x;
+    const y2 = y + y;
+    const z2 = z + z;
+    const xx = x * x2;
+    const xy = x * y2;
+    const xz = x * z2;
+    const yy = y * y2;
+    const yz = y * z2;
+    const zz = z * z2;
+    const wx = w * x2;
+    const wy = w * y2;
+    const wz = w * z2;
+    out[0] = (1 - (yy + zz)) * sx;
+    out[1] = (xy + wz) * sx;
+    out[2] = (xz - wy) * sx;
+    out[3] = 0;
+    out[4] = (xy - wz) * sy;
+    out[5] = (1 - (xx + zz)) * sy;
+    out[6] = (yz + wx) * sy;
+    out[7] = 0;
+    out[8] = (xz + wy) * sz;
+    out[9] = (yz - wx) * sz;
+    out[10] = (1 - (xx + yy)) * sz;
+    out[11] = 0;
+    out[12] = px;
+    out[13] = py;
+    out[14] = pz;
+    out[15] = 1;
+    if (!isIdentityMat4(out)) return true;
+  }
+  if (read.copyArray(entity, comps.GlobalTransform, 'world', out) === 16) return true;
+  if (hasTr) return true;
+  return false;
+}
+
+function readNarrowVec3Clamped(
+  read: AutowireWorldRead,
+  entity: unknown,
+  comp: unknown,
+  field: string,
+  d0: number,
+  d1: number,
+  d2: number,
+  min = 0,
+): readonly [number, number, number] {
+  if (read.getArrayLength(entity, comp, field) === undefined) return [d0, d1, d2];
+  const x = read.getArrayElement(entity, comp, field, 0);
+  const y = read.getArrayElement(entity, comp, field, 1);
+  const z = read.getArrayElement(entity, comp, field, 2);
+  return [
+    typeof x === 'number' && Number.isFinite(x) ? Math.max(min, x) : d0,
+    typeof y === 'number' && Number.isFinite(y) ? Math.max(min, y) : d1,
+    typeof z === 'number' && Number.isFinite(z) ? Math.max(min, z) : d2,
+  ];
+}
+
+function resolveDirectionalDirNarrow(
+  read: AutowireWorldRead,
+  comps: KernelAutowireComponents,
+  entity: unknown,
+  comp: unknown,
+): readonly [number, number, number] {
+  if (read.getArrayLength(entity, comp, 'direction') !== undefined) {
+    const dx = read.getArrayElement(entity, comp, 'direction', 0) ?? 0;
+    const dy = read.getArrayElement(entity, comp, 'direction', 1) ?? 0;
+    const dz = read.getArrayElement(entity, comp, 'direction', 2) ?? 0;
+    const dl = Math.hypot(dx, dy, dz);
+    if (dl > 1e-6) return [dx / dl, dy / dl, dz / dl];
+  }
+  const worldMat = writeEntityPoseMatrixNarrow(read, comps, entity, dirWorldMatScratch)
+    ? dirWorldMatScratch
+    : undefined;
+  return resolveDirectionalDirection(undefined, worldMat);
+}
+
+function resolveLightColorNarrow(
+  read: AutowireWorldRead,
+  entity: unknown,
+  comp: unknown,
+): readonly [number, number, number] {
+  const base = readNarrowVec3Clamped(read, entity, comp, 'color', 1, 1, 1, 0);
+  if (read.getFieldValue(entity, comp, 'useTemperature') !== 1) return base;
+  const rawTemp = read.getFieldValue(entity, comp, 'temperature');
+  const kelvin = typeof rawTemp === 'number' && Number.isFinite(rawTemp) ? rawTemp : 6500;
+  const k = kelvinToLinearRgb(kelvin);
+  return [base[0] * k[0], base[1] * k[1], base[2] * k[2]];
+}
+
 function readEntityWorldPos(
   world: WorldLike,
   comps: KernelAutowireComponents,
   entity: unknown,
   scratch: Float32Array,
+  read?: AutowireWorldRead,
 ): readonly [number, number, number] {
+  if (read !== undefined) {
+    if (!writeEntityPoseMatrixNarrow(read, comps, entity, scratch)) return [0, 0, 0];
+    return [scratch[12] ?? 0, scratch[13] ?? 0, scratch[14] ?? 0];
+  }
   const gt = world.get(entity, comps.GlobalTransform);
   const tr = world.get(entity, comps.Transform);
   writeKernelPoseMatrixAt(
@@ -249,11 +401,46 @@ function resolveEntityWorldMatrixIfPresent(
   return scratch;
 }
 
-function readSun(world: WorldLike, comps: KernelAutowireComponents): SunSnapshot | undefined {
+function readSun(
+  world: WorldLike,
+  comps: KernelAutowireComponents,
+  read?: AutowireWorldRead,
+): SunSnapshot | undefined {
   const q = world.query({ read: [comps.DirectionalLight] });
   if (!q.ok) return undefined;
   let out: SunSnapshot | undefined;
+  let brightness = -1;
   q.value.forEach((lr) => {
+    if (read !== undefined) {
+      if (
+        read.getFieldValue(lr.entity, comps.DirectionalLight, 'atmosphereSunLight') === 0 ||
+        (read.getFieldValue(lr.entity, comps.DirectionalLight, 'atmosphereSunLightIndex') ?? 0) !==
+          0
+      )
+        return;
+      const color = resolveLightColorNarrow(read, lr.entity, comps.DirectionalLight);
+      const rawInt = read.getFieldValue(lr.entity, comps.DirectionalLight, 'intensity');
+      const intensity =
+        typeof rawInt === 'number' && Number.isFinite(rawInt) ? Math.max(0, rawInt) : 1;
+      const value = atmosphereLightLuminance(color, intensity);
+      if (value <= brightness) return;
+      brightness = value;
+      const castShadow = read.getFieldValue(lr.entity, comps.DirectionalLight, 'castShadow') === 1;
+      const rawDir = resolveDirectionalDirNarrow(read, comps, lr.entity, comps.DirectionalLight);
+      const [dx, dy, dz] = [-rawDir[0], -rawDir[1], -rawDir[2]];
+      const l = Math.hypot(dx, dy, dz) || 1;
+      const sf = read.getFieldValue(lr.entity, comps.DirectionalLight, 'shadowFilter');
+      out = {
+        entityKey: Number(lr.entity),
+        castShadow,
+        shadowFilter: typeof sf === 'number' ? Math.round(sf) : 0,
+        rawDir,
+        towardSun: [dx / l, dy / l, dz / l],
+        color,
+        intensity,
+      };
+      return;
+    }
     const dl = lr.get(comps.DirectionalLight) as {
       readonly direction: ArrayLike<number>;
       readonly color: ArrayLike<number>;
@@ -262,8 +449,15 @@ function readSun(world: WorldLike, comps: KernelAutowireComponents): SunSnapshot
       readonly intensity: number;
       readonly castShadow?: boolean;
       readonly shadowFilter?: number;
+      readonly atmosphereSunLight?: boolean;
+      readonly atmosphereSunLightIndex?: number;
     };
-    if (out && (out.castShadow || !dl.castShadow)) return;
+    if (dl.atmosphereSunLight === false || (dl.atmosphereSunLightIndex ?? 0) !== 0) return;
+    const color = resolveVolumeLightColor(dl.color, dl.useTemperature, dl.temperature);
+    const intensity = Number.isFinite(dl.intensity) ? Math.max(0, dl.intensity) : 1;
+    const value = atmosphereLightLuminance(color, intensity);
+    if (value <= brightness) return;
+    brightness = value;
     const worldMat = resolveEntityWorldMatrixIfPresent(world, comps, lr.entity, dirWorldMatScratch);
     const rawDir = resolveDirectionalDirection(dl.direction, worldMat);
     const [dx, dy, dz] = [-rawDir[0], -rawDir[1], -rawDir[2]];
@@ -274,11 +468,8 @@ function readSun(world: WorldLike, comps: KernelAutowireComponents): SunSnapshot
       shadowFilter: typeof dl.shadowFilter === 'number' ? Math.round(dl.shadowFilter) : 0,
       rawDir,
       towardSun: [dx / l, dy / l, dz / l],
-      color: resolveVolumeLightColor(dl.color, dl.useTemperature, dl.temperature),
-      intensity:
-        typeof dl.intensity === 'number' && Number.isFinite(dl.intensity)
-          ? Math.max(0, dl.intensity)
-          : 1,
+      color,
+      intensity,
     };
   });
   return out;
@@ -743,6 +934,317 @@ function extractVolumetricMediaFromWorld<TWorld>(
   return { media, entities };
 }
 
+function numOr(v: number | undefined, fallback: number): number {
+  return v ?? fallback;
+}
+
+function buildAtmosphereSignature(
+  sun: SunSnapshot | undefined,
+  a: {
+    readonly mieAnisotropy: number;
+    readonly planetRadius: number;
+    readonly atmosphereHeight: number;
+    readonly rayleighScattering?: readonly [number, number, number];
+    readonly rayleighScaleHeight: number;
+    readonly mieScattering: number;
+    readonly mieAbsorption: number;
+    readonly mieScaleHeight: number;
+    readonly absorption?: readonly [number, number, number];
+    readonly absorptionPeakHeight: number;
+    readonly absorptionHalfWidth: number;
+    readonly multipleScattering: number;
+    readonly transmittanceMinLightElevationDegrees?: number;
+    readonly aerialPerspectiveDistanceScale: number;
+    readonly backgroundOnly?: boolean;
+    readonly sunAngularRadius?: number;
+    readonly groundColor?: readonly [number, number, number];
+  },
+): string {
+  const rs = a.rayleighScattering;
+  const ab = a.absorption;
+  const gc = a.groundColor;
+  return JSON.stringify([
+    sun ? 1 : 0,
+    numOr(sun?.entityKey, 0),
+    sun?.castShadow ? 1 : 0,
+    numOr(sun?.shadowFilter, 0),
+    numOr(sun?.rawDir[0], 0),
+    numOr(sun?.rawDir[1], 0),
+    numOr(sun?.rawDir[2], 0),
+    numOr(sun?.towardSun[0], 0),
+    numOr(sun?.towardSun[1], 0),
+    numOr(sun?.towardSun[2], 0),
+    numOr(sun?.color[0], 0),
+    numOr(sun?.color[1], 0),
+    numOr(sun?.color[2], 0),
+    numOr(sun?.intensity, 0),
+    a.mieAnisotropy,
+    a.planetRadius,
+    a.atmosphereHeight,
+    numOr(rs?.[0], 0),
+    numOr(rs?.[1], 0),
+    numOr(rs?.[2], 0),
+    a.rayleighScaleHeight,
+    a.mieScattering,
+    a.mieAbsorption,
+    a.mieScaleHeight,
+    numOr(ab?.[0], 0),
+    numOr(ab?.[1], 0),
+    numOr(ab?.[2], 0),
+    a.absorptionPeakHeight,
+    a.absorptionHalfWidth,
+    a.multipleScattering,
+    numOr(a.transmittanceMinLightElevationDegrees, -90),
+    a.aerialPerspectiveDistanceScale,
+    a.backgroundOnly ? 1 : 0,
+    numOr(a.sunAngularRadius, 0.004675),
+    numOr(gc?.[0], 0),
+    numOr(gc?.[1], 0),
+    numOr(gc?.[2], 0),
+  ]);
+}
+
+function readNarrowVec3(
+  read: AutowireWorldRead,
+  entity: unknown,
+  comp: unknown,
+  field: string,
+  x: number,
+  y: number,
+  z: number,
+): readonly [number, number, number] {
+  return read.getArrayLength(entity, comp, field) !== undefined
+    ? [
+        read.getArrayElement(entity, comp, field, 0) ?? x,
+        read.getArrayElement(entity, comp, field, 1) ?? y,
+        read.getArrayElement(entity, comp, field, 2) ?? z,
+      ]
+    : [x, y, z];
+}
+
+function readAtmosphereSnapshotNarrow(read: AutowireWorldRead, entity: unknown, comp: unknown) {
+  return {
+    backgroundOnly: read.getFieldValue(entity, comp, 'backgroundOnly') === 1,
+    planetRadius: read.getFieldValue(entity, comp, 'planetRadius'),
+    atmosphereHeight: read.getFieldValue(entity, comp, 'atmosphereHeight'),
+    rayleighScattering: readNarrowVec3(
+      read,
+      entity,
+      comp,
+      'rayleighScattering',
+      5.802e-6,
+      13.558e-6,
+      33.1e-6,
+    ),
+    rayleighScaleHeight: read.getFieldValue(entity, comp, 'rayleighScaleHeight'),
+    mieScattering: read.getFieldValue(entity, comp, 'mieScattering'),
+    mieAbsorption: read.getFieldValue(entity, comp, 'mieAbsorption'),
+    mieScaleHeight: read.getFieldValue(entity, comp, 'mieScaleHeight'),
+    absorption: readNarrowVec3(read, entity, comp, 'absorption', 0.65e-6, 1.881e-6, 0.085e-6),
+    absorptionPeakHeight: read.getFieldValue(entity, comp, 'absorptionPeakHeight'),
+    absorptionHalfWidth: read.getFieldValue(entity, comp, 'absorptionHalfWidth'),
+    groundAlbedo: readNarrowVec3(read, entity, comp, 'groundAlbedo', 0.4, 0.4, 0.4),
+    multipleScattering: read.getFieldValue(entity, comp, 'multipleScattering'),
+    transmittanceMinLightElevationDegrees: read.getFieldValue(
+      entity,
+      comp,
+      'transmittanceMinLightElevationDegrees',
+    ),
+    sunAngularRadius: read.getFieldValue(entity, comp, 'sunAngularRadius'),
+    aerialPerspectiveDistanceScale: read.getFieldValue(
+      entity,
+      comp,
+      'aerialPerspectiveDistanceScale',
+    ),
+    mieAnisotropy: read.getFieldValue(entity, comp, 'mieAnisotropy'),
+  };
+}
+
+function assignOptionalAoClamp(
+  target: Record<string, unknown>,
+  key: string,
+  raw: unknown,
+  inh: number,
+  min: number,
+  max: number,
+  fallback: number,
+): void {
+  if (raw !== inh && raw !== undefined) target[key] = clampNum(raw, min, max, fallback);
+}
+
+function buildAoConfigFromRow(
+  r: WorldRowLike,
+  aoComp: unknown,
+  inh: number,
+  read?: AutowireWorldRead,
+): KernelAmbientOcclusionInput | undefined {
+  if (read !== undefined) {
+    if (read.getFieldValue(r.entity, aoComp, 'enabled') === 0) return undefined;
+    const radiusRaw = read.getFieldValue(r.entity, aoComp, 'radius');
+    const intensityRaw = read.getFieldValue(r.entity, aoComp, 'intensity');
+    const built: Record<string, unknown> = {
+      enabled: true,
+      radius:
+        radiusRaw === inh
+          ? SSAO_DEFAULT_RADIUS
+          : clampNum(radiusRaw, 0.05, 32, SSAO_DEFAULT_RADIUS),
+      intensity:
+        intensityRaw === inh
+          ? SSAO_DEFAULT_INTENSITY
+          : clampNum(intensityRaw, 0, 1, SSAO_DEFAULT_INTENSITY),
+    };
+    assignOptionalAoClamp(
+      built,
+      'bias',
+      read.getFieldValue(r.entity, aoComp, 'bias'),
+      inh,
+      0,
+      100,
+      SSAO_DEFAULT_BIAS,
+    );
+    assignOptionalAoClamp(
+      built,
+      'power',
+      read.getFieldValue(r.entity, aoComp, 'power'),
+      inh,
+      0.1,
+      100,
+      2,
+    );
+    assignOptionalAoClamp(
+      built,
+      'fadeDistance',
+      read.getFieldValue(r.entity, aoComp, 'fadeDistance'),
+      inh,
+      0.01,
+      10_000,
+      80,
+    );
+    assignOptionalAoClamp(
+      built,
+      'fadeRadius',
+      read.getFieldValue(r.entity, aoComp, 'fadeRadius'),
+      inh,
+      0.01,
+      10_000,
+      50,
+    );
+    assignOptionalAoClamp(
+      built,
+      'quality',
+      read.getFieldValue(r.entity, aoComp, 'quality'),
+      inh,
+      0,
+      100,
+      SSAO_DEFAULT_QUALITY,
+    );
+    return built as KernelAmbientOcclusionInput;
+  }
+  const ao = r.get(aoComp) as Record<string, unknown>;
+  if (ao.enabled === false) return undefined;
+  const built: Record<string, unknown> = {
+    enabled: true,
+    radius:
+      ao.radius === inh ? SSAO_DEFAULT_RADIUS : clampNum(ao.radius, 0.05, 32, SSAO_DEFAULT_RADIUS),
+    intensity:
+      ao.intensity === inh
+        ? SSAO_DEFAULT_INTENSITY
+        : clampNum(ao.intensity, 0, 1, SSAO_DEFAULT_INTENSITY),
+  };
+  assignOptionalAoClamp(built, 'bias', ao.bias, inh, 0, 100, SSAO_DEFAULT_BIAS);
+  assignOptionalAoClamp(built, 'power', ao.power, inh, 0.1, 100, 2);
+  assignOptionalAoClamp(built, 'fadeDistance', ao.fadeDistance, inh, 0.01, 10_000, 80);
+  assignOptionalAoClamp(built, 'fadeRadius', ao.fadeRadius, inh, 0.01, 10_000, 50);
+  assignOptionalAoClamp(built, 'quality', ao.quality, inh, 0, 100, SSAO_DEFAULT_QUALITY);
+  return built as KernelAmbientOcclusionInput;
+}
+
+function readCameraNumericField(
+  r: WorldRowLike,
+  camComp: unknown,
+  read: AutowireWorldRead | undefined,
+  raw: Record<string, unknown> | undefined,
+  field: string,
+): number {
+  const val = read !== undefined ? read.getFieldValue(r.entity, camComp, field) : raw?.[field];
+  return typeof val === 'number' ? val : 0;
+}
+
+function readCameraRowPost(
+  r: WorldRowLike,
+  camComp: unknown,
+  read: AutowireWorldRead | undefined,
+  raw: Record<string, unknown> | undefined,
+): boolean {
+  return read !== undefined
+    ? read.getFieldValue(r.entity, camComp, 'postProcessing') !== 0
+    : raw?.postProcessing !== false;
+}
+
+function isCameraSelectionNeeded(
+  isExact: boolean,
+  chosenKey: number | null,
+  camSel: unknown,
+  entity: unknown,
+  nonTargetKey: number | null,
+  offscreenKey: number | null,
+): boolean {
+  if (isExact) return true;
+  if (chosenKey !== null) return false;
+  if (camSel !== undefined && entity !== camSel) return false;
+  return nonTargetKey === null || offscreenKey === null;
+}
+
+function finalizeCameraSelection(
+  chosenKey: number | null,
+  chosenPost: boolean,
+  chosenAa: number,
+  chosenExp: number,
+  chosenTsrQuality: number | undefined,
+  nonTargetKey: number | null,
+  nonTargetPost: boolean,
+  nonTargetAa: number,
+  nonTargetExp: number,
+  nonTargetTsrQuality: number | undefined,
+  offscreenKey: number | null,
+  offscreenPost: boolean,
+  offscreenAa: number,
+  offscreenExp: number,
+  offscreenTsrQuality: number | undefined,
+  defaultAntialias?: number,
+): {
+  readonly aa: number;
+  readonly expMode: number;
+  readonly tsrQuality?: number | undefined;
+  readonly resolvedCamKey: number | null;
+} {
+  if (chosenKey !== null) {
+    return {
+      aa: chosenPost ? resolveCameraAntialias(chosenAa, defaultAntialias) : ANTIALIAS_NONE,
+      expMode: chosenExp,
+      tsrQuality: chosenTsrQuality,
+      resolvedCamKey: chosenKey,
+    };
+  }
+  if (nonTargetKey !== null) {
+    return {
+      aa: nonTargetPost ? resolveCameraAntialias(nonTargetAa, defaultAntialias) : ANTIALIAS_NONE,
+      expMode: nonTargetExp,
+      tsrQuality: nonTargetTsrQuality,
+      resolvedCamKey: nonTargetKey,
+    };
+  }
+  if (offscreenKey !== null) {
+    return {
+      aa: offscreenPost ? resolveCameraAntialias(offscreenAa, defaultAntialias) : ANTIALIAS_NONE,
+      expMode: offscreenExp,
+      tsrQuality: offscreenTsrQuality,
+      resolvedCamKey: offscreenKey,
+    };
+  }
+  return { aa: 0, expMode: 0, resolvedCamKey: null };
+}
+
 export class KernelAutowireSync<TWorld = unknown> {
   private lumenCfg: EcsLumenAutowireConfig | undefined;
   private readonly comps: KernelAutowireComponents;
@@ -931,6 +1433,7 @@ export class KernelAutowireSync<TWorld = unknown> {
     isComp: boolean,
     sun: SunSnapshot | undefined,
     opts?: { readonly [P in 'disablePrepassEffects' | 'disableSsr' | 'disableGtao']?: boolean },
+    read?: AutowireWorldRead,
   ): void {
     const atmoC = world.components.resolve(this.comps.Atmosphere.name) ?? this.comps.Atmosphere;
     const atmoQ = world.query({ read: [atmoC] });
@@ -938,31 +1441,40 @@ export class KernelAutowireSync<TWorld = unknown> {
     this.skyIblSig = undefined;
     let hasAtmo = false;
     let wantAerial = false;
-    if (atmoQ?.ok && hasRows(atmoQ.value)) {
+    if (atmoQ?.ok) {
       atmoQ.value.forEach((row) => {
         if (hasAtmo) return;
         hasAtmo = true;
-        const a = row.get(atmoC);
+        const a =
+          read !== undefined
+            ? readAtmosphereSnapshotNarrow(read, row.entity, atmoC)
+            : row.get(atmoC);
         wantAerial = !a.backgroundOnly;
         const built = buildAtmosphereSkyParams(a as never, sun);
-        const atmoOpts = {
-          ...built.atmoOpts,
-          aerialPerspectiveQuality: this.aerialQuality,
-          sampleCountMaxPerSlice: this.aerialSamples,
-          skyAtmosphereAffectsHeightFog: this.atmosphereLightsFog,
+        const atmoOpts = built.atmoOpts as {
+          -readonly [K in keyof typeof built.atmoOpts]: (typeof built.atmoOpts)[K];
         };
+        atmoOpts.sunIntensity = sun?.intensity ?? 0;
+        atmoOpts.aerialPerspectiveQuality = this.aerialQuality;
+        atmoOpts.sampleCountMaxPerSlice = this.aerialSamples;
+        atmoOpts.skyAtmosphereAffectsHeightFog = this.atmosphereLightsFog;
         if (!this.h.atmo) {
           const r = host.enableAtmosphereSky(atmoOpts);
           if (r.ok) this.h.atmo = r.value;
         } else this.h.atmo.setParams?.(atmoOpts);
-        this.aerialInput = built.aerialInput
-          ? {
-              ...built.aerialInput,
-              fastMode: this.aerialQuality === 'fast',
-              skyAtmosphereAffectsHeightFog: this.atmosphereLightsFog,
-            }
-          : undefined;
-        this.skyIblSig = JSON.stringify({ sun: sun ?? null, atmo: built.atmoOpts });
+        if (built.aerialInput) {
+          const aerial = built.aerialInput as {
+            -readonly [K in keyof NonNullable<typeof built.aerialInput>]: NonNullable<
+              typeof built.aerialInput
+            >[K];
+          };
+          aerial.fastMode = this.aerialQuality === 'fast';
+          aerial.skyAtmosphereAffectsHeightFog = this.atmosphereLightsFog;
+          this.aerialInput = aerial;
+        } else {
+          this.aerialInput = undefined;
+        }
+        this.skyIblSig = buildAtmosphereSignature(sun, atmoOpts as never);
       });
     }
     if (this.h.atmo && this.atmoEnabled !== hasAtmo) {
@@ -974,7 +1486,7 @@ export class KernelAutowireSync<TWorld = unknown> {
       host.invalidateFeatureGraph?.();
       this.atmoAerialEnabled = wantAerial;
     }
-    this.syncAoInput(world, host, isComp, opts);
+    this.syncAoInput(world, host, isComp, opts, read);
   }
 
   private syncAoInput(
@@ -982,6 +1494,7 @@ export class KernelAutowireSync<TWorld = unknown> {
     host: KernelAutowireHostAdapter<TWorld>,
     isComp: boolean,
     opts?: { readonly [P in 'disablePrepassEffects' | 'disableSsr' | 'disableGtao']?: boolean },
+    read?: AutowireWorldRead,
   ): void {
     const aoQ =
       isComp || opts?.disablePrepassEffects || opts?.disableGtao
@@ -989,45 +1502,17 @@ export class KernelAutowireSync<TWorld = unknown> {
         : world.query({ read: [this.comps.AmbientOcclusion] });
     let nextAo: KernelAmbientOcclusionInput | undefined;
     const inh = this.comps.aoInherit;
+    const aoComp = this.comps.AmbientOcclusion;
     if (aoQ?.ok) {
       aoQ.value.forEach((r) => {
-        if (nextAo) return;
-        const ao = r.get(this.comps.AmbientOcclusion) as Record<string, unknown>;
-        if (ao.enabled !== false) {
-          nextAo = {
-            enabled: true,
-            radius:
-              ao.radius === inh
-                ? SSAO_DEFAULT_RADIUS
-                : clampNum(ao.radius, 0.05, 32, SSAO_DEFAULT_RADIUS),
-            intensity:
-              ao.intensity === inh
-                ? SSAO_DEFAULT_INTENSITY
-                : clampNum(ao.intensity, 0, 1, SSAO_DEFAULT_INTENSITY),
-            ...(ao.bias === inh || ao.bias === undefined
-              ? {}
-              : { bias: clampNum(ao.bias, 0, 100, SSAO_DEFAULT_BIAS) }),
-            ...(ao.power === inh || ao.power === undefined
-              ? {}
-              : { power: clampNum(ao.power, 0.1, 100, 2) }),
-            ...(ao.fadeDistance === inh || ao.fadeDistance === undefined
-              ? {}
-              : { fadeDistance: clampNum(ao.fadeDistance, 0.01, 10_000, 80) }),
-            ...(ao.fadeRadius === inh || ao.fadeRadius === undefined
-              ? {}
-              : { fadeRadius: clampNum(ao.fadeRadius, 0.01, 10_000, 50) }),
-            ...(ao.quality === inh || ao.quality === undefined
-              ? {}
-              : { quality: clampNum(ao.quality, 0, 100, SSAO_DEFAULT_QUALITY) }),
-          };
-        }
+        if (!nextAo) nextAo = buildAoConfigFromRow(r, aoComp, inh, read);
       });
     }
     this.aoInput = nextAo;
     if (host.setPreOpaqueAoConfig) host.setPreOpaqueAoConfig(nextAo);
     else if (nextAo) {
-      host.enableGtao({ radius: nextAo.radius, intensity: nextAo.intensity });
-      host.setFeatureEnabled('kernel.gtao', true);
+      const r = host.enableGtao({ radius: nextAo.radius, intensity: nextAo.intensity });
+      if (r.ok) host.setFeatureEnabled('kernel.gtao', true);
     } else host.setFeatureEnabled('kernel.gtao', false);
   }
 
@@ -1078,19 +1563,17 @@ export class KernelAutowireSync<TWorld = unknown> {
     isComp: boolean,
     opts?: { readonly [P in 'disablePrepassEffects' | 'disableSsr' | 'disableGtao']?: boolean },
   ): void {
+    if (isComp || opts?.disablePrepassEffects || opts?.disableSsr) {
+      if (this.h.ssr) host.setFeatureEnabled('kernel.ssr', false);
+      return;
+    }
     const ssrQ = world.query({ read: [this.comps.ScreenSpaceReflection] });
-    if (
-      !isComp &&
-      !opts?.disablePrepassEffects &&
-      !opts?.disableSsr &&
-      ssrQ.ok &&
-      hasRows(ssrQ.value)
-    ) {
+    if (ssrQ.ok && hasRows(ssrQ.value)) {
       if (!this.h.ssr) {
         const r = host.enableSsr({});
         if (r.ok) this.h.ssr = r.value;
       }
-      host.setFeatureEnabled('kernel.ssr', true);
+      if (this.h.ssr) host.setFeatureEnabled('kernel.ssr', true);
     } else if (this.h.ssr) host.setFeatureEnabled('kernel.ssr', false);
   }
 
@@ -1117,76 +1600,161 @@ export class KernelAutowireSync<TWorld = unknown> {
     }
   }
 
-  private pruneRetiredCameraKeys(
+  private reconcileSeenCameraKeys(
     rawWorld: TWorld,
-    world: WorldLike,
     host: KernelAutowireHostAdapter<TWorld>,
+    prev: Set<number> | undefined,
+    matchedPrevCount: number,
+    seenCount: number,
+    nextLive: Set<number> | undefined,
+    seenKeysIfRebuild: number[] | undefined,
   ): void {
-    if (typeof rawWorld !== 'object' || rawWorld === null) return;
-    const camQ = world.query({ read: [this.comps.Camera] });
-    if (!camQ.ok) return;
-    const live = new Set<number>();
-    camQ.value.forEach((r) => {
-      live.add(Number(r.entity));
-    });
-    const prev = this.seenCameraKeysByWorld.get(rawWorld);
+    const liveSet =
+      nextLive ??
+      (prev !== undefined && matchedPrevCount === prev.size && seenCount === prev.size
+        ? prev
+        : new Set<number>(seenKeysIfRebuild));
+    if (liveSet === prev) return;
     if (prev !== undefined) {
       for (const oldKey of prev) {
-        if (!live.has(oldKey)) {
+        if (!liveSet.has(oldKey)) {
           const vk = `camera:${oldKey}`;
           if (host.releaseRetiredCameraHistory) host.releaseRetiredCameraHistory(vk);
           else this.h.tsr?.releaseHistory(vk);
         }
       }
     }
-    this.seenCameraKeysByWorld.set(rawWorld, live);
+    this.seenCameraKeysByWorld.set(rawWorld as object, liveSet);
   }
 
-  private readSelectedCameraTemporalAndAe(
+  private readCameraSelectionAndPrune(
     rawWorld: TWorld,
     world: WorldLike,
+    host: KernelAutowireHostAdapter<TWorld>,
     isComp: boolean,
     camSel?: unknown,
     defaultAntialias?: number,
-  ): { readonly aa: number; readonly expMode: number; readonly resolvedCamKey: number | null } {
+    read?: AutowireWorldRead,
+  ): {
+    readonly aa: number;
+    readonly expMode: number;
+    readonly tsrQuality?: number | undefined;
+    readonly resolvedCamKey: number | null;
+  } {
     if (isComp) return { aa: 0, expMode: 0, resolvedCamKey: null };
     const camQ = world.query({ read: [this.comps.Camera] });
     if (!camQ.ok) return { aa: 0, expMode: 0, resolvedCamKey: null };
-    type CamRow = {
-      readonly postProcessing?: boolean;
-      readonly antialias: number;
-      readonly exposureMode: number;
-      readonly target?: number;
-    };
+    const trackRetired = typeof rawWorld === 'object' && rawWorld !== null;
+    const prev = trackRetired ? this.seenCameraKeysByWorld.get(rawWorld) : undefined;
+    const prevSize = prev?.size ?? 0;
+    let matchedPrevCount = 0;
+    let firstMatchedKey: number | undefined;
+    let seenCount = 0;
+    let nextLive: Set<number> | undefined;
+    const seenKeysIfRebuild: number[] | undefined =
+      trackRetired && prevSize > 1 ? ([] as number[]) : undefined;
+    const camComp = this.comps.Camera;
     const targetEnt = camSel !== undefined ? camSel : this.comps.getActiveCameraEntity(rawWorld);
-    let chosen = null as { readonly entity: number; readonly cam: CamRow } | null;
-    let fb = null as { readonly entity: number; readonly cam: CamRow } | null;
+    const targetKey = targetEnt !== undefined ? Number(targetEnt) : undefined;
+    let chosenKey: number | null = null;
+    let chosenPost = true;
+    let chosenAa = 0;
+    let chosenExp = 0;
+    let chosenTsrQuality: number | undefined;
+    let nonTargetKey: number | null = null;
+    let nonTargetPost = true;
+    let nonTargetAa = 0;
+    let nonTargetExp = 0;
+    let nonTargetTsrQuality: number | undefined;
+    let offscreenKey: number | null = null;
+    let offscreenPost = true;
+    let offscreenAa = 0;
+    let offscreenExp = 0;
+    let offscreenTsrQuality: number | undefined;
+
     camQ.value.forEach((r) => {
-      if (targetEnt !== undefined && Number(r.entity) === Number(targetEnt)) {
-        chosen = { entity: Number(r.entity), cam: r.get(this.comps.Camera) as CamRow };
+      const entityKey = Number(r.entity);
+      seenCount += 1;
+      if (trackRetired) {
+        if (nextLive === undefined && prev !== undefined && prev.has(entityKey)) {
+          matchedPrevCount += 1;
+          if (seenKeysIfRebuild !== undefined) seenKeysIfRebuild.push(entityKey);
+          else firstMatchedKey = entityKey;
+        } else {
+          if (nextLive === undefined) {
+            nextLive = new Set<number>(seenKeysIfRebuild);
+            if (firstMatchedKey !== undefined) nextLive.add(firstMatchedKey);
+          }
+          nextLive.add(entityKey);
+        }
+      }
+      const isExact = targetKey !== undefined && entityKey === targetKey;
+      if (
+        !isCameraSelectionNeeded(isExact, chosenKey, camSel, r.entity, nonTargetKey, offscreenKey)
+      ) {
+        return;
+      }
+      const raw = read === undefined ? r.get(camComp) : undefined;
+      const post = readCameraRowPost(r, camComp, read, raw);
+      const aa = readCameraNumericField(r, camComp, read, raw, 'antialias');
+      const expMode = readCameraNumericField(r, camComp, read, raw, 'exposureMode');
+      const tsrQuality =
+        read !== undefined
+          ? read.getFieldValue(r.entity, camComp, 'tsrQuality')
+          : (raw as { readonly tsrQuality?: number } | undefined)?.tsrQuality;
+      const target = readCameraNumericField(r, camComp, read, raw, 'target');
+      if (isExact) {
+        chosenKey = entityKey;
+        chosenPost = post;
+        chosenAa = aa;
+        chosenExp = expMode;
+        chosenTsrQuality = tsrQuality;
+      } else if (camSel === undefined && target !== 0) {
+        if (offscreenKey === null) {
+          offscreenKey = entityKey;
+          offscreenPost = post;
+          offscreenAa = aa;
+          offscreenExp = expMode;
+          offscreenTsrQuality = tsrQuality;
+        }
+      } else if (nonTargetKey === null) {
+        nonTargetKey = entityKey;
+        nonTargetPost = post;
+        nonTargetAa = aa;
+        nonTargetExp = expMode;
+        nonTargetTsrQuality = tsrQuality;
       }
     });
-    if (chosen === null) {
-      camQ.value.forEach((r) => {
-        if (chosen !== null || (camSel !== undefined && r.entity !== camSel)) return;
-        const c = r.get(this.comps.Camera) as CamRow;
-        if (camSel === undefined && (c.target ?? 0) !== 0) {
-          if (fb === null) fb = { entity: Number(r.entity), cam: c };
-          return;
-        }
-        chosen = { entity: Number(r.entity), cam: c };
-      });
+
+    if (trackRetired) {
+      this.reconcileSeenCameraKeys(
+        rawWorld,
+        host,
+        prev,
+        matchedPrevCount,
+        seenCount,
+        nextLive,
+        seenKeysIfRebuild,
+      );
     }
-    const win: { readonly entity: number; readonly cam: CamRow } | null = chosen ?? fb;
-    if (!win) return { aa: 0, expMode: 0, resolvedCamKey: null };
-    return {
-      aa:
-        win.cam.postProcessing !== false
-          ? resolveCameraAntialias(win.cam.antialias, defaultAntialias)
-          : ANTIALIAS_NONE,
-      expMode: win.cam.exposureMode,
-      resolvedCamKey: win.entity,
-    };
+    return finalizeCameraSelection(
+      chosenKey,
+      chosenPost,
+      chosenAa,
+      chosenExp,
+      chosenTsrQuality,
+      nonTargetKey,
+      nonTargetPost,
+      nonTargetAa,
+      nonTargetExp,
+      nonTargetTsrQuality,
+      offscreenKey,
+      offscreenPost,
+      offscreenAa,
+      offscreenExp,
+      offscreenTsrQuality,
+      defaultAntialias,
+    );
   }
 
   private applyTsrAutowire(
@@ -1275,17 +1843,20 @@ export class KernelAutowireSync<TWorld = unknown> {
     isComp: boolean,
     camSel?: unknown,
     defaultAntialias?: number,
+    read?: AutowireWorldRead,
   ): void {
-    if (!isComp) this.pruneRetiredCameraKeys(rawWorld, world, host);
-    const { aa, expMode, resolvedCamKey } = this.readSelectedCameraTemporalAndAe(
+    const { aa, expMode, tsrQuality, resolvedCamKey } = this.readCameraSelectionAndPrune(
       rawWorld,
       world,
+      host,
       isComp,
       camSel,
       defaultAntialias,
+      read,
     );
     this.msaaSampleCount = aa === ANTIALIAS_MSAA || aa === ANTIALIAS_MSAA_FXAA ? 4 : 1;
     const actualTsr = this.applyTsrAutowire(host, aa, isComp, camSel, resolvedCamKey);
+    if (actualTsr) this.h.tsr?.setCameraQuality(cameraTsrPreset(tsrQuality));
     this.applyTaaAutowire(host, aa, actualTsr, camSel);
     this.applySmaaAutowire(host, aa);
     const enAe = host.enableAutoExposure;
@@ -1318,18 +1889,19 @@ export class KernelAutowireSync<TWorld = unknown> {
     host.setInAutowireSync?.(true);
     try {
       const world = rawWorld as unknown as WorldLike;
+      const read = this.comps.getWorldRead?.(rawWorld);
       this.syncLumenAutowire(host);
       const isComp = camSel === 'composite-only';
-      const sun = isComp ? undefined : readSun(world, this.comps);
+      const sun = isComp ? undefined : readSun(world, this.comps, read);
       if (!isComp) {
         this.pcssActive =
           sun?.castShadow === true && (sun.shadowFilter === 4 || sun.shadowFilter === 5);
       }
-      this.syncAtmoAndAo(world, host, isComp, sun, opts);
+      this.syncAtmoAndAo(world, host, isComp, sun, opts, read);
       this.applyVolumetricFog(rawWorld, world, host, isComp, sun);
       this.primarySunEntity = sun?.entityKey;
       this.syncSsr(world, host, isComp, opts);
-      this.syncTemporalAndAe(rawWorld, world, host, isComp, camSel, opts?.defaultAntialias);
+      this.syncTemporalAndAe(rawWorld, world, host, isComp, camSel, opts?.defaultAntialias, read);
     } finally {
       host.setInAutowireSync?.(false);
     }

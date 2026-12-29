@@ -1,4 +1,4 @@
-# ForgeaX View
+# ForgeAX View
 
 [English](README.md) | 简体中文
 
@@ -248,26 +248,20 @@ Engine CLI 通过工具导出的 `host.pack.json` 打开 View。早期 SDK 版�
 
 ## 开发与验证
 
-初始化 Engine 固定的 View，然后使用其统一工作区：
+View 直接位于 Engine 单仓的 `tools/view` 目录下，共享根工作区：
 
 ```sh
-git submodule update --init tools/view
 pnpm install --frozen-lockfile
 pnpm build:engine
 pnpm build:tools
+pnpm --dir tools/view check:architecture
 pnpm --dir tools/view check:packages
 pnpm --dir tools/view test:view
 pnpm test:view -- --candidate
 ```
 
-依赖变更需要同步修改 Engine 锁文件并配套审查。
-View 没有独立工作区/锁文件或独立发布流程。
-View CI 选择明确的 Engine 候选提交，并覆盖拟议的 View 源码。
-Engine 必需的 `view-integration` 通道验证固定版本的消费者；`primary-pnpm` 保留 main 祖先关系验证。
-候选通过并不授权使用尚未合并的最终 gitlink。
-
-工作流中的 `FORGEAX_ENGINE_COMMIT` 是配对 Engine 候选的权威来源。
-当前配对包含 Pack 源草稿、实时字段绑定和源错误恢复；View 参数测试必须覆盖这些 Engine 能力。
+依赖变更在同一 PR 中同步更新根 Engine 锁文件（`pnpm-lock.yaml` 与 `bun.lock`）。
+View 没有独立工作区、锁文件或独立发布流程；Engine CI 在单仓 PR 内一并验证 View 架构、类型检查、单元测试与配对的 `view-integration` 浏览器分片。
 CI 将 Engine 检出到工作区根，并在 `tools/view` 覆盖 View，使 Engine 复合构建 action 能解析嵌套 action 和源码路径。
 Node、pnpm 版本来自 Engine 的 `.nvmrc`、`.pnpm-version`。
 构建与浏览器通道在构建 Engine 前复用 `prepare-render-wasm` 和 `prepare-rapier-wasm` action。

@@ -1,7 +1,20 @@
 import { createHash } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
-import { readdir, readFile, realpath, stat } from 'node:fs/promises';
-import { join, relative, resolve } from 'node:path';
+import { createReadStream, createWriteStream } from 'node:fs';
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { dirname, join, relative, resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { parse as parseYaml } from 'yaml';
 import { isFilesystemPathWithin } from './filesystem-path.js';
 
 // Disposable outputs and installed dependencies are not author inputs.
@@ -488,4 +501,416 @@ export function liveProjectReadyLogLine(
       ? { inputChangeCount: added.length + removed.length }
       : {}),
   });
+}
+
+const FAST_SNAPSHOT_OMITTED = new Set([
+  '.git',
+  '.agents',
+  '.claude',
+  '.codex',
+  '.forgeax',
+  '.forgeax-debug',
+  '.forgeax-harness',
+  '.worktrees',
+  'node_modules',
+  'artifacts',
+  'coverage',
+]);
+
+const FAST_SNAPSHOT_ATTEMPTS = 3;
+const FAST_SNAPSHOT_IO_CONCURRENCY = 32;
+
+class FastSnapshotChangedError extends Error {}
+
+interface FastSnapshotFileEntry {
+  readonly source: string;
+  readonly target: string;
+  readonly stamp: string;
+  readonly mode: number;
+  readonly size: number;
+}
+
+function fastFileStamp(info: BigIntStats): {
+  readonly stamp: string;
+  readonly mode: number;
+  readonly size: number;
+} {
+  return {
+    stamp: [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs, info.mode].join(':'),
+    mode: Number(info.mode),
+    size: Number(info.size),
+  };
+}
+
+function isMutableLocalSpecifier(specifier: unknown): boolean {
+  if (typeof specifier !== 'string') return true;
+  if (specifier.startsWith('workspace:') || specifier.startsWith('link:')) return true;
+  if (specifier.startsWith('file:')) return !/\.(?:tgz|tar\.gz)$/i.test(specifier);
+  return false;
+}
+
+function hasMutableManifestDependency(manifest: Record<string, unknown>): boolean {
+  const sections = [
+    manifest.dependencies,
+    manifest.devDependencies,
+    manifest.optionalDependencies,
+    manifest.peerDependencies,
+  ];
+  for (const section of sections) {
+    if (section === undefined || section === null) continue;
+    if (typeof section !== 'object' || Array.isArray(section)) return true;
+    for (const specifier of Object.values(section as Record<string, unknown>)) {
+      if (isMutableLocalSpecifier(specifier)) return true;
+    }
+  }
+  return false;
+}
+
+async function hasMutableWorkspaceOverride(projectRoot: string): Promise<boolean> {
+  let dir = projectRoot;
+  for (;;) {
+    const candidate = join(dir, 'pnpm-workspace.yaml');
+    try {
+      const raw = await readFile(candidate, 'utf8');
+      const parsed = parseYaml(raw) as { readonly overrides?: unknown } | null;
+      const overrides = parsed?.overrides;
+      if (overrides !== null && overrides !== undefined && typeof overrides === 'object') {
+        for (const value of Object.values(overrides as Record<string, unknown>)) {
+          if (isMutableLocalSpecifier(value)) return true;
+        }
+      }
+      return false;
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') return true;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
+async function pathExistsAsFile(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function collectLockReceipts(projectRoot: string): Promise<readonly string[] | undefined> {
+  const candidates = [
+    'pnpm-lock.yaml',
+    'node_modules/.modules.yaml',
+    'node_modules/.pnpm/lock.yaml',
+    'pnpm-workspace.yaml',
+    'package-lock.json',
+    'bun.lock',
+  ];
+  const present: string[] = [];
+  for (const rel of candidates) {
+    if (await pathExistsAsFile(join(projectRoot, rel))) present.push(rel);
+  }
+  const hasPnpmStore =
+    present.includes('pnpm-lock.yaml') && present.includes('node_modules/.modules.yaml');
+  const hasOtherLock = present.includes('package-lock.json') || present.includes('bun.lock');
+  return hasPnpmStore || hasOtherLock ? present : undefined;
+}
+
+async function directDepsStayInsideNodeModules(
+  projectRoot: string,
+  realNodeModules: string,
+  manifest: Record<string, unknown>,
+): Promise<readonly string[] | undefined> {
+  const names = new Set<string>();
+  for (const section of [manifest.dependencies, manifest.devDependencies]) {
+    if (section === null || section === undefined || typeof section !== 'object') continue;
+    for (const key of Object.keys(section as Record<string, unknown>)) names.add(key);
+  }
+  const resolvedPairs: string[] = [];
+  for (const name of [...names].sort()) {
+    const depPath = join(projectRoot, 'node_modules', name);
+    try {
+      const target = await realpath(depPath);
+      if (!isFilesystemPathWithin(realNodeModules, target)) return undefined;
+      resolvedPairs.push(`${name}=>${relative(realNodeModules, target).replaceAll('\\', '/')}`);
+    } catch {
+      return undefined;
+    }
+  }
+  return resolvedPairs;
+}
+
+async function checkFastSnapshotEligibility(projectRoot: string): Promise<
+  | {
+      readonly realNodeModules: string;
+      readonly lockReceipts: readonly string[];
+      readonly depTargets: readonly string[];
+    }
+  | undefined
+> {
+  if (await pathExistsAsFile(join(projectRoot, '.forgeax', 'engine-binding.json'))) {
+    return undefined;
+  }
+  let manifest: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(await readFile(join(projectRoot, 'package.json'), 'utf8')) as unknown;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    manifest = parsed as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  if (hasMutableManifestDependency(manifest)) return undefined;
+  if (await hasMutableWorkspaceOverride(projectRoot)) return undefined;
+  let realNodeModules: string;
+  try {
+    const nmInfo = await stat(join(projectRoot, 'node_modules'));
+    if (!nmInfo.isDirectory()) return undefined;
+    realNodeModules = await realpath(join(projectRoot, 'node_modules'));
+  } catch {
+    return undefined;
+  }
+  const lockReceipts = await collectLockReceipts(projectRoot);
+  if (lockReceipts === undefined) return undefined;
+  const depTargets = await directDepsStayInsideNodeModules(projectRoot, realNodeModules, manifest);
+  if (depTargets === undefined) return undefined;
+  return { realNodeModules, lockReceipts, depTargets };
+}
+
+async function walkProjectAuthoredFiles(
+  source: string,
+  target: string,
+  files: FastSnapshotFileEntry[],
+  ancestors: ReadonlySet<string>,
+  signal?: AbortSignal,
+  alreadyCanonical = false,
+): Promise<void> {
+  signal?.throwIfAborted();
+  if (source.endsWith('.tsbuildinfo')) return;
+  const canonical = alreadyCanonical ? source : await realpath(source);
+  const info = await stat(canonical, { bigint: true });
+  if (info.isFile()) {
+    files.push({ source: canonical, target, ...fastFileStamp(info) });
+    return;
+  }
+  if (!info.isDirectory() || ancestors.has(canonical)) {
+    throw new Error(`Unsupported or cyclic input: ${source}`);
+  }
+  const nextAncestors = new Set([...ancestors, canonical]);
+  const entries = (await readdir(canonical, { withFileTypes: true })).filter(
+    (entry) => !FAST_SNAPSHOT_OMITTED.has(entry.name),
+  );
+  await Promise.all(
+    entries.map((entry) =>
+      walkProjectAuthoredFiles(
+        join(canonical, entry.name),
+        join(target, entry.name),
+        files,
+        nextAncestors,
+        signal,
+        !entry.isSymbolicLink(),
+      ),
+    ),
+  );
+}
+
+async function copyFastSnapshotFiles(
+  directory: string,
+  files: readonly FastSnapshotFileEntry[],
+  digest: ReturnType<typeof createHash>,
+  signal?: AbortSignal,
+): Promise<void> {
+  const createdDirs = new Map<string, Promise<void>>();
+  const ensureDir = (dir: string): Promise<void> => {
+    let pending = createdDirs.get(dir);
+    if (pending === undefined) {
+      pending = mkdir(dir, { recursive: true }).then(() => undefined);
+      createdDirs.set(dir, pending);
+    }
+    return pending;
+  };
+  for (let start = 0; start < files.length; start += FAST_SNAPSHOT_IO_CONCURRENCY) {
+    signal?.throwIfAborted();
+    const batch = files.slice(start, start + FAST_SNAPSHOT_IO_CONCURRENCY);
+    const batchBytes = await Promise.all(
+      batch.map(async (file): Promise<Buffer | undefined> => {
+        signal?.throwIfAborted();
+        const target = join(directory, file.target);
+        await ensureDir(dirname(target));
+        let smallBytes: Buffer | undefined;
+        if (file.size <= 64 * 1024) {
+          smallBytes = await readFile(file.source, { signal });
+          await writeFile(target, smallBytes, { signal });
+        } else {
+          await pipeline(createReadStream(file.source), createWriteStream(target), { signal });
+        }
+        if (fastFileStamp(await stat(file.source, { bigint: true })).stamp !== file.stamp) {
+          throw new FastSnapshotChangedError(`Input changed while snapshotting: ${file.source}`);
+        }
+        await chmod(target, file.mode & 0o111 ? 0o555 : 0o444);
+        return smallBytes;
+      }),
+    );
+    for (let idx = 0; idx < batch.length; idx++) {
+      const file = batch[idx];
+      if (file === undefined) continue;
+      digest.update(JSON.stringify([file.target, file.mode & 0o111, file.size]));
+      const smallBytes = batchBytes[idx];
+      if (smallBytes !== undefined) {
+        digest.update(smallBytes);
+      } else {
+        const target = join(directory, file.target);
+        for await (const chunk of createReadStream(target)) digest.update(chunk);
+      }
+    }
+  }
+}
+
+async function hashAndStampReceipts(
+  projectRoot: string,
+  lockReceipts: readonly string[],
+  depTargets: readonly string[],
+  digest: ReturnType<typeof createHash>,
+  signal?: AbortSignal,
+): Promise<readonly string[]> {
+  const stamps: string[] = [];
+  for (const rel of lockReceipts) {
+    signal?.throwIfAborted();
+    const full = join(projectRoot, rel);
+    const [info, bytes] = await Promise.all([
+      stat(full, { bigint: true }),
+      readFile(full, { signal }),
+    ]);
+    stamps.push(`${rel}:${fastFileStamp(info).stamp}`);
+    digest.update(JSON.stringify(['receipt', rel, bytes.byteLength]));
+    digest.update(bytes);
+  }
+  digest.update(JSON.stringify(['deps', depTargets]));
+  return stamps;
+}
+
+function sameFastFileList(
+  before: readonly FastSnapshotFileEntry[],
+  after: readonly FastSnapshotFileEntry[],
+): boolean {
+  if (before.length !== after.length) return false;
+  for (let i = 0; i < before.length; i++) {
+    const left = before[i];
+    const right = after[i];
+    if (
+      left === undefined ||
+      right === undefined ||
+      left.source !== right.source ||
+      left.target !== right.target ||
+      left.stamp !== right.stamp
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function compareFastEntryTarget(left: FastSnapshotFileEntry, right: FastSnapshotFileEntry): number {
+  return left.target < right.target ? -1 : left.target > right.target ? 1 : 0;
+}
+
+async function createFastImmutableRunSnapshotAttempt(
+  projectRoot: string,
+  directory: string,
+  eligibility: NonNullable<Awaited<ReturnType<typeof checkFastSnapshotEligibility>>>,
+  signal?: AbortSignal,
+): Promise<{
+  readonly root: string;
+  readonly version: string;
+  readonly dispose: () => Promise<void>;
+}> {
+  const dispose = () => rm(directory, { recursive: true, force: true });
+  try {
+    const files: FastSnapshotFileEntry[] = [];
+    await walkProjectAuthoredFiles(projectRoot, 'project', files, new Set(), signal);
+    files.sort(compareFastEntryTarget);
+    const digest = createHash('sha256');
+    digest.update('fast-immutable-run-snapshot:v1\0');
+    await copyFastSnapshotFiles(directory, files, digest, signal);
+    const receiptStampsBefore = await hashAndStampReceipts(
+      projectRoot,
+      eligibility.lockReceipts,
+      eligibility.depTargets,
+      digest,
+      signal,
+    );
+    await mkdir(join(directory, 'project'), { recursive: true });
+    await symlink(
+      eligibility.realNodeModules,
+      join(directory, 'project', 'node_modules'),
+      'junction',
+    );
+
+    const filesAfter: FastSnapshotFileEntry[] = [];
+    await walkProjectAuthoredFiles(projectRoot, 'project', filesAfter, new Set(), signal);
+    filesAfter.sort(compareFastEntryTarget);
+    if (!sameFastFileList(files, filesAfter)) {
+      throw new FastSnapshotChangedError('Project authored inputs changed while snapshotting.');
+    }
+    for (let i = 0; i < eligibility.lockReceipts.length; i++) {
+      const rel = eligibility.lockReceipts[i] as string;
+      const afterStamp = `${rel}:${fastFileStamp(await stat(join(projectRoot, rel), { bigint: true })).stamp}`;
+      if (afterStamp !== receiptStampsBefore[i]) {
+        throw new FastSnapshotChangedError(`Lock receipt changed while snapshotting: ${rel}`);
+      }
+    }
+    signal?.throwIfAborted();
+    return {
+      root: join(directory, 'project'),
+      version: `sha256:${digest.digest('hex')}`,
+      dispose,
+    };
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
+/**
+ * Fast fail-closed snapshot for projects whose installed `node_modules` contains
+ * only immutable registry/archive packages verified by lock receipts. Copies and
+ * hashes authored project inputs read-only while symlinking `node_modules` to
+ * avoid copying tens of thousands of immutable dependency files. Returns
+ * `undefined` when mutable local bindings/links exist so the caller falls back
+ * to the full dependency-copy snapshot.
+ */
+export async function createFastImmutableRunSnapshot(
+  projectRootInput: string,
+  directory: string,
+  signal?: AbortSignal,
+): Promise<
+  | {
+      readonly root: string;
+      readonly version: string;
+      readonly dispose: () => Promise<void>;
+    }
+  | undefined
+> {
+  signal?.throwIfAborted();
+  const projectRoot = resolve(projectRootInput);
+  if (isFilesystemPathWithin(projectRoot, directory)) {
+    return undefined;
+  }
+  const eligibility = await checkFastSnapshotEligibility(projectRoot);
+  if (eligibility === undefined) return undefined;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await createFastImmutableRunSnapshotAttempt(
+        projectRoot,
+        directory,
+        eligibility,
+        signal,
+      );
+    } catch (error) {
+      if (!(error instanceof FastSnapshotChangedError) || attempt >= FAST_SNAPSHOT_ATTEMPTS) {
+        throw error;
+      }
+      signal?.throwIfAborted();
+      await new Promise((done) => setTimeout(done, attempt * 50));
+    }
+  }
 }

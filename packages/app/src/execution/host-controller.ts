@@ -210,6 +210,82 @@ function resolveExecutionAssetCatalog(
   };
 }
 
+function resolveHostInputBackend(
+  explicit: InputBackend | undefined,
+  hasHandle: boolean,
+  physicalInput: InputBackend,
+  compositeFactory: typeof import('@forgeax/engine-input').makeCompositeBackend | undefined,
+): InputBackend {
+  if (explicit !== undefined) return explicit;
+  if (hasHandle) {
+    return typeof compositeFactory === 'function' ? compositeFactory(physicalInput) : physicalInput;
+  }
+  return {
+    sample: () => ({
+      downKeys: new Set(),
+      upKeys: new Set(),
+      buttons: [false, false, false],
+      movementX: 0,
+      movementY: 0,
+      wheelDelta: 0,
+      focused: true,
+      pointerLocked: false,
+    }),
+    detach: () => {},
+  };
+}
+
+function createWorkerStartOptions(
+  options: CreateWorkerExecutionAppOptions,
+  canvas: CreateWorkerExecutionAppOptions['canvas'],
+  bootstrapUrl: string,
+  executionOptions: NonNullable<CreateWorkerExecutionAppOptions['appOptions']['execution']>,
+  assetCatalog: ReturnType<typeof resolveExecutionAssetCatalog>,
+  startupTimeoutMs: number | null,
+  frameTimeoutMs: number | null,
+) {
+  return {
+    canvas,
+    bootstrapUrl,
+    ...rendererStartupFields(executionOptions, [
+      'bootstrapData',
+      'bootstrapPort',
+      'diagnostics',
+      'featureTextureReadbackBudgetBytes',
+    ]),
+    ...(assetCatalog === undefined ? {} : { assetCatalog }),
+    ...rendererStartupFields(options.bundler, ['shaderManifestUrl', 'build']),
+    ...rendererStartupFields(options.appOptions, [
+      'time',
+      'animation',
+      'startup',
+      'configuration',
+      ...RENDER_HOST_FIELDS,
+    ]),
+    ...forwardGpuStub(options.appOptions),
+    ...(executionOptions.optionalPlugins?.videoBridge === undefined
+      ? {}
+      : { videoBridge: executionOptions.optionalPlugins.videoBridge }),
+    timeoutMs: startupTimeoutMs,
+    frameTimeoutMs,
+    workers: options.selection,
+  };
+}
+
+async function loadCompositeInputFactory(): Promise<
+  typeof import('@forgeax/engine-input').makeCompositeBackend | undefined
+> {
+  try {
+    const inputModule = (await import(
+      '@forgeax/engine-input'
+    )) as typeof import('@forgeax/engine-input');
+    return inputModule.makeCompositeBackend;
+  } catch {
+    // Minimal test hosts may intentionally expose only the physical backend.
+    return undefined;
+  }
+}
+
 export async function createWorkerExecutionApp(
   options: CreateWorkerExecutionAppOptions,
 ): Promise<Result<ExecutionApp, AppErrorType>> {
@@ -240,30 +316,17 @@ export async function createWorkerExecutionApp(
   const endWorkerBoot = beginLoadTimeline('boot', 'engine-worker');
   try {
     resetBrowserFrameProgress(canvas);
-    const workerStartOptions = () => ({
-      canvas,
-      bootstrapUrl,
-      ...rendererStartupFields(executionOptions, [
-        'bootstrapData',
-        'bootstrapPort',
-        'diagnostics',
-        'featureTextureReadbackBudgetBytes',
-      ]),
-      ...(assetCatalog === undefined ? {} : { assetCatalog }),
-      ...rendererStartupFields(options.bundler, ['shaderManifestUrl', 'build']),
-      ...rendererStartupFields(options.appOptions, [
-        'time',
-        'animation',
-        'startup',
-        'configuration',
-        ...RENDER_HOST_FIELDS,
-      ]),
-      ...forwardGpuStub(options.appOptions),
-      timeoutMs: startupTimeoutMs,
-      frameTimeoutMs,
-      workers: options.selection,
-    });
-    started = await startEngineWorker(workerStartOptions());
+    started = await startEngineWorker(
+      createWorkerStartOptions(
+        options,
+        canvas,
+        bootstrapUrl,
+        executionOptions,
+        assetCatalog,
+        startupTimeoutMs,
+        frameTimeoutMs,
+      ),
+    );
   } catch (cause) {
     releaseAfterFailure(cause, () => platform.dispose());
     throw cause;
@@ -305,8 +368,10 @@ export async function createWorkerExecutionApp(
       ? {}
       : { silenceUnhandledErrors: options.appOptions.silenceUnhandledErrors },
   );
+  const inputEnabled = executionOptions.optionalPlugins?.input !== false;
+  const audioEnabled = executionOptions.optionalPlugins?.audio !== false;
   const attachInput = () =>
-    options.appOptions.input === undefined
+    inputEnabled && options.appOptions.input === undefined
       ? attachBrowserInputBackend(canvas, {
           ...browserInputOptions(options.appOptions),
           onLockError: (detail) => fanout.fire(makeAppError('app-pointer-lock-failed', detail)),
@@ -340,39 +405,13 @@ export async function createWorkerExecutionApp(
     },
     detach: () => inputHandle?.backend.detach(),
   };
-  // Resolve the decorator lazily so lightweight test hosts that provide only
-  // the physical browser backend remain valid; production input exports it.
-  let compositeFactory: typeof import('@forgeax/engine-input').makeCompositeBackend | undefined;
-  try {
-    const inputModule = (await import(
-      '@forgeax/engine-input'
-    )) as typeof import('@forgeax/engine-input');
-    compositeFactory = inputModule.makeCompositeBackend;
-  } catch {
-    // Minimal test hosts may intentionally expose only the physical backend.
-  }
-  const resolveHostInput = () => {
-    const input: InputBackend = options.appOptions.input ??
-      (inputHandle === undefined
-        ? undefined
-        : typeof compositeFactory === 'function'
-          ? compositeFactory(physicalInput)
-          : physicalInput) ?? {
-        sample: () => ({
-          downKeys: new Set(),
-          upKeys: new Set(),
-          buttons: [false, false, false],
-          movementX: 0,
-          movementY: 0,
-          wheelDelta: 0,
-          focused: true,
-          pointerLocked: false,
-        }),
-        detach: () => {},
-      };
-    return input;
-  };
-  const input = resolveHostInput();
+  const compositeFactory = await loadCompositeInputFactory();
+  const input = resolveHostInputBackend(
+    options.appOptions.input,
+    inputHandle !== undefined,
+    physicalInput,
+    compositeFactory,
+  );
 
   const postBestEffort = (message: Parameters<EngineWorkerSession['post']>[0]): void => {
     try {
@@ -434,13 +473,13 @@ export async function createWorkerExecutionApp(
   const kernelMeasurements = createMeasurementSeries();
   const audioMeasurements = createMeasurementSeries();
   let musicFeedbackMs = 0;
-  let audio: HostAudioConsumer;
+  let audio: HostAudioConsumer | undefined;
   const rejectedAudioPublications = new Map<
     string,
     import('@forgeax/engine-audio').AudioClipIdentity
   >();
   try {
-    audio = createAppHostAudio(options.appOptions, options.bundler);
+    audio = audioEnabled ? createAppHostAudio(options.appOptions, options.bundler) : undefined;
   } catch (cause) {
     let failureCause = cause;
     try {
@@ -464,6 +503,8 @@ export async function createWorkerExecutionApp(
     return err(makeAppError('app-plugin-activation-failed', { cause: failureCause }));
   }
   let frameSentAt = 0;
+  let lastHostFrameMicros: number | undefined;
+  let lastHostAudioMicros: number | undefined;
   let frameProfile = profiler?.activeSession();
   let profileFrameOpen = false;
   let hostFrameOpen = false;
@@ -606,7 +647,7 @@ export async function createWorkerExecutionApp(
     };
     fanout.fire(error);
     if (!message.partialWrite) {
-      audio.dispose();
+      audio?.dispose();
       disposeSession();
     }
     finishProfile();
@@ -794,10 +835,12 @@ export async function createWorkerExecutionApp(
     frameSentAt = performance.now();
     armFrameAdmission(frame.worldIdentity, frame.frameId);
     const musicFeedbackStarted = performance.now();
-    const audioState = executionAudioReport(audio.state());
+    const audioState = executionAudioReport(audio?.state());
     session.post({
       ...frame,
       audioState,
+      ...(lastHostFrameMicros === undefined ? {} : { hostFrameMicros: lastHostFrameMicros }),
+      ...(lastHostAudioMicros === undefined ? {} : { hostAudioMicros: lastHostAudioMicros }),
       ...(rejectedAudioPublications.size
         ? { rejectedAudioPublications: [...rejectedAudioPublications.values()] }
         : {}),
@@ -1254,7 +1297,7 @@ export async function createWorkerExecutionApp(
       ? (frameProfile?.beginPhase('app', 'host-audio').ok ?? false)
       : false;
     for (const intent of message.audioIntents ?? []) {
-      const rejected = audio.consume(intent);
+      const rejected = audio?.consume(intent);
       if (rejected) rejectedAudioPublications.set(`${rejected.owner}:${rejected.handle}`, rejected);
     }
     (options.appOptions.input ?? inputHandle?.backend)?.dispatchFeedback?.(
@@ -1267,10 +1310,14 @@ export async function createWorkerExecutionApp(
     message: HostMessage<'frame-complete' | 'simulation-complete'>,
     audioMs: number,
   ): void => {
-    hostFrameMeasurements.add(performance.now() - frameSentAt);
+    const hostFrameMs = performance.now() - frameSentAt;
+    const totalAudioMs = audioMs + musicFeedbackMs;
+    lastHostFrameMicros = Math.max(0, Math.round(hostFrameMs * 1000));
+    lastHostAudioMicros = Math.max(0, Math.round(totalAudioMs * 1000));
+    hostFrameMeasurements.add(hostFrameMs);
     engineMeasurements.add(message.engineUpdateMs);
     kernelMeasurements.add(message.kernelWaitMs);
-    audioMeasurements.add(audioMs + musicFeedbackMs);
+    audioMeasurements.add(totalAudioMs);
     if (message.kernelDispatch !== undefined)
       report = { ...report, kernelDispatch: message.kernelDispatch };
   };
@@ -1303,8 +1350,12 @@ export async function createWorkerExecutionApp(
   };
   // A failed replacement audio consumer faults the rebuild terminally.
   const replaceHostAudio = (message: HostMessage<'rebuilt'>): boolean => {
-    audio.dispose();
+    audio?.dispose();
     rejectedAudioPublications.clear();
+    if (!audioEnabled) {
+      audio = undefined;
+      return true;
+    }
     try {
       audio = createAppHostAudio(options.appOptions, options.bundler);
       return true;
@@ -1655,7 +1706,7 @@ export async function createWorkerExecutionApp(
           kernelWaitMs: kernelMeasurements.inspect(),
           hostAudioMs: audioMeasurements.inspect(),
         },
-        audio: executionAudioReport(audio.state()),
+        audio: executionAudioReport(audio?.state()),
       }),
     rebuild: () => {
       configurationRequests.invalidate('the World is rebuilding');
@@ -1717,7 +1768,7 @@ export async function createWorkerExecutionApp(
     clearHostInjectedInput();
     inputHandle?.();
     clearWorkerInput();
-    audio.dispose();
+    audio?.dispose();
     state = 'stopped';
     setEngineHealth('stopped');
     finishProfile();

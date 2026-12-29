@@ -76,9 +76,15 @@ const mockCanvas = {
 const { World } = await import('@forgeax/engine-ecs');
 const { propagateTransforms } = await import('@forgeax/engine-scene');
 const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 const { OIT_PROBES, probePixel, probeReference, spawnOitScene } = await import('./oit-scene.mjs');
 
-const constructed = await createKernelCompatRenderer(mockCanvas, { outputFormat: 'rgba8unorm' });
+const constructed = await createKernelCompatRenderer(mockCanvas, {
+  renderPlugins: [standard3dBrowserPlugin()],
+  outputFormat: 'rgba8unorm',
+});
 if (!constructed.ok) {
   console.error(`[smoke] FAIL - renderer construction: ${JSON.stringify(constructed.error)}`);
   process.exit(1);

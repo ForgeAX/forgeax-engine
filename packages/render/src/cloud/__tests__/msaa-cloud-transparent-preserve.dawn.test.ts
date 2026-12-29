@@ -1,20 +1,15 @@
-// Dawn Metal GPU regression test (UE 5.9 VolumetricRenderTarget.cpp:1123):
+// Dawn Metal GPU regression test (UE 5.10 VolumetricRenderTarget.cpp:1123):
 // Forward 4x MSAA (and MSAA+FXAA) with VolumetricCloudLayer + transparent meshes must blend
 // clouds directly onto `SceneTextures.Color.Target` (`msaaColor`) so `standard-forward-transparent`
 // preserves the full cloud layer instead of overwriting `hdrColor` with stale `msaaColor`.
 
-import { readFileSync } from 'node:fs';
-import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { ok } from '@forgeax/engine-types';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS,
-  SIMPLE_VOLUMETRIC_CLOUD_PRESETS,
-} from '../../../../engine/src/content/clouds';
+import { describe, expect, it } from 'vitest';
+import { constantVolume } from '../../../../runtime/src/__tests__/helpers/volume-material';
 import { KernelRenderHost } from '../../bridge/kernel-render-host';
 import {
   ANTIALIAS_MSAA,
@@ -28,18 +23,7 @@ import { DirectionalLight, MeshFilter, MeshRenderer } from '../../components/ind
 import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
 import { Materials } from '../../index';
 import { createOwnedHeadlessKernelWithDevice } from '../../kernel/__tests__/owned-kernel.fixture';
-import { worldRenderResources } from '../../resource-scope';
-import { cloudMaterialInstanceKind, cloudMaterialKind } from '../authoring/assets';
-import { cloudIdentity } from '../authoring/identity';
-import { cloudMediumModule, cloudRendererParameterNames } from '../authoring/renderer-program';
-import {
-  CLOUD_RENDERER_UNIFORM_ABI_VERSION,
-  type CloudMaterialAsset,
-  type CloudMaterialInstanceAsset,
-  type CloudParameter,
-} from '../contracts';
-
-afterEach(() => vi.restoreAllMocks());
+import { cloudSyncPlugin } from '../plugin';
 
 const SIZE = 96;
 
@@ -58,87 +42,18 @@ function upperSkyMeanRgb(rgba: Uint8Array, width: number, height: number): numbe
 }
 
 describe('Forward 4x MSAA preserves VolumetricCloudLayer across transparent passes (Dawn Metal)', () => {
-  it('keeps wispy volumetric clouds intact under MSAA and MSAA+FXAA when transparent meshes are present', {
+  it('keeps emissive volumetric clouds intact under MSAA and MSAA+FXAA when transparent meshes are present', {
     timeout: 120_000,
   }, async () => {
-    const wgslSource = readFileSync(
-      new URL('../../../../engine/content/assets/simple-volumetric-cloud.wgsl', import.meta.url),
-      'utf8',
-    );
-    const parameters = SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS as unknown as Record<
-      string,
-      CloudParameter
-    >;
-
     const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin(), cloudSyncPlugin],
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
-    const assets = new AssetRegistry();
+    const { assets, material } = await constantVolume(0.003, [0.0009, 0.0009, 0.0009]);
     const world = new World({ assets });
     try {
-      assets.installDecoder(cloudMaterialKind, {
-        decode: async ({ envelope }) => ok(envelope.payload as CloudMaterialAsset),
-        prepare: (value) => ok(value),
-      });
-      assets.installDecoder(cloudMaterialInstanceKind, {
-        decode: async ({ envelope }) => ok(envelope.payload as CloudMaterialInstanceAsset),
-        prepare: (value) => ok(value),
-      });
-
-      const variants = [false, true].map((detail) => ({
-        staticValues: { detail },
-        programIdentity: `simple-cloud-detail-${detail}`,
-        artifact: `program-${Number(detail)}.wgsl`,
-        compilerIdentity: 'fixture',
-        programDigest: 'fixture',
-        bindings: [],
-        renderer: {
-          uniformAbiVersion: CLOUD_RENDERER_UNIFORM_ABI_VERSION,
-          artifact: `renderer-${Number(detail)}.wgsl`,
-          programDigest: 'fixture',
-          bindings: [],
-          parameterNames: cloudRendererParameterNames(parameters),
-        },
-      }));
-
-      const material = assets
-        .create(cloudMaterialKind, {
-          kind: 'cloud-material',
-          version: 2,
-          model: 'program',
-          cookIdentity: 'msaa-cloud-transparent-test',
-          parameters,
-          variants,
-          rendererPrograms: Object.fromEntries(
-            variants.map((variant) => [
-              variant.programIdentity,
-              cloudMediumModule(wgslSource, parameters, variant.staticValues),
-            ]),
-          ),
-        } satisfies CloudMaterialAsset)
-        .unwrap();
-
-      const instance = assets
-        .create(cloudMaterialInstanceKind, {
-          kind: 'cloud-material-instance',
-          version: 1,
-          material: 'msaa-cloud-guid',
-          parameterIdentity: cloudIdentity(parameters),
-          overrides: {
-            ...(SIMPLE_VOLUMETRIC_CLOUD_PRESETS.wispy as unknown as CloudMaterialInstanceAsset['overrides']),
-            extinctionPerMeter: 0.012,
-            coverage: 0.85,
-          },
-        } satisfies CloudMaterialInstanceAsset)
-        .unwrap();
-
-      const scope = worldRenderResources(world);
-      vi.spyOn(scope, 'sourceForAsset').mockImplementation((handle) =>
-        handle === material ? { guid: 'msaa-cloud-guid' } : { guid: `instance-${handle}` },
-      );
-
       const boxMesh = assets.create(createBoxGeometry(1.2, 1.2, 1.2).unwrap()).unwrap();
       const glassMat = assets
         .create(
@@ -170,14 +85,9 @@ describe('Forward 4x MSAA preserves VolumetricCloudLayer across transparent pass
           component: VolumetricCloudLayer,
           data: {
             material,
-            materialInstance: instance as never,
             enabled: true,
             bottomMeters: 1400,
             thicknessMeters: 3600,
-            coverageBias: 0.25,
-            msContribution: 0.6,
-            msOcclusion: 0.5,
-            castCloudShadows: false,
           },
         })
         .unwrap();
@@ -249,7 +159,7 @@ describe('Forward 4x MSAA preserves VolumetricCloudLayer across transparent pass
       // Both MSAA and MSAA+FXAA must preserve the cloud layer (within 15% of NONE, never wiped back to ~0.03)
       expect(msaaSky).toBeGreaterThan(noneSky * 0.85);
       expect(msaaFxaaSky).toBeGreaterThan(noneSky * 0.85);
-      // UE 5.9 native path: cloud-layer-resolve blends directly into msaaColor with zero extra resync blit pass
+      // UE 5.10 native path: cloud-layer-resolve blends directly into msaaColor with zero extra resync blit pass
       const passNames = host.getExecutedPassNames();
       expect(passNames).toContain('cloud-layer-resolve');
       expect(passNames).toContain('standard-forward-transparent');
@@ -257,6 +167,7 @@ describe('Forward 4x MSAA preserves VolumetricCloudLayer across transparent pass
       expect(await native.popErrorScope()).toBeNull();
     } finally {
       host.dispose();
+      assets.dispose();
       kernel.dispose();
     }
   });

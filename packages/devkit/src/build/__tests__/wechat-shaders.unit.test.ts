@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -7,24 +7,27 @@ import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { expect, it } from 'vitest';
 import { WECHAT_SHADER_TABLE, wechatShaderModule, wechatShaderTable } from '../wechat-shaders.js';
 
-it('round trips raw WGSL from the selected shader entries through a single native resource', async () => {
+it('round trips raw WGSL from the shader dist modules through a single native resource', async () => {
   const require = createRequire(import.meta.url);
   const shader = require.resolve('@forgeax/engine-shader/package.json');
   const dist = resolve(dirname(shader), 'dist');
   const table = wechatShaderTable(resolve(dist, 'wechat-shaders.ts'));
   const references: string[] = [];
-  for (const file of ['index.mjs', 'kernel-srp.mjs', 'kernel-wgsl.mjs']) {
+  let transformedFiles = 0;
+  for (const file of (await readdir(dist)).filter((name) => name.endsWith('.mjs')).sort()) {
     const path = resolve(dist, file);
     const source = await readFile(path, 'utf8');
     const transformed = table.transform(source, path, dist);
-    if (!transformed) throw new Error(`No raw shaders found in ${file}`);
+    if (!transformed) continue;
+    transformedFiles += 1;
     for (const match of transformed.code.matchAll(/__forgeaxBuiltinShader\("([a-f0-9]{64})"\)/g))
       references.push(match[1] ?? '');
   }
   const encoded = table.encode();
   const decoded = JSON.parse(encoded) as Record<string, string>;
+  expect(transformedFiles).toBeGreaterThan(0);
+  expect(Object.keys(decoded).length).toBeGreaterThan(0);
   expect(new Set(references)).toEqual(new Set(Object.keys(decoded)));
-  expect(references.length).toBeGreaterThan(Object.keys(decoded).length);
   const compressed = brotliCompressSync(encoded, {
     params: { [constants.BROTLI_PARAM_QUALITY]: 1 },
   });

@@ -8,12 +8,6 @@ import {
   type World,
 } from '@forgeax/engine-ecs';
 import {
-  Collider,
-  ColliderShapeValue,
-  RigidBody,
-  RigidBodyTypeValue,
-} from '@forgeax/engine-physics';
-import {
   Instances,
   Layer,
   MeshFilter,
@@ -48,6 +42,7 @@ import {
   type Result,
   type SceneAsset,
 } from '@forgeax/engine-types';
+import { getPhysicsDomainHooks } from '@forgeax/engine-types/internal/domain-hooks';
 
 /** App policy for the first static Scene lifecycle, not a second component registry. */
 const authored = [
@@ -62,15 +57,13 @@ const authored = [
   Layer,
   ShadowParticipation,
   Visibility,
-  Collider,
-  RigidBody,
 ] as const;
-const authoredSet = new Set<Component>(authored);
+const baseAuthoredSet = new Set<Component>(authored);
 export const LEVEL_STREAMING_SOURCE_COMPONENTS: readonly Component[] = Object.freeze([
   ...authored,
   SceneInstance,
 ]);
-const residentSet = new Set<Component>([
+const baseResidentSet = new Set<Component>([
   ...authored,
   Entity,
   GlobalTransform,
@@ -79,12 +72,31 @@ const residentSet = new Set<Component>([
   TransformInterpolation,
   TransformTreeChanged,
 ]);
-const shapes = new Set<number>([
-  ColliderShapeValue.cuboid,
-  ColliderShapeValue.sphere,
-  ColliderShapeValue.capsule,
-  ColliderShapeValue.trimesh,
-]);
+
+function physicsComponentOf(name: string): Component | undefined {
+  return getPhysicsDomainHooks()?.components.find((c) => (c as Component).name === name) as
+    | Component
+    | undefined;
+}
+
+function getAuthoredSet(): Set<Component> {
+  const hooks = getPhysicsDomainHooks();
+  if (!hooks) return baseAuthoredSet;
+  return new Set([...baseAuthoredSet, ...(hooks.components as readonly Component[])]);
+}
+
+function getResidentSet(): Set<Component> {
+  const hooks = getPhysicsDomainHooks();
+  if (!hooks) return baseResidentSet;
+  return new Set([...baseResidentSet, ...(hooks.components as readonly Component[])]);
+}
+
+function currentSourceComponents(): readonly Component[] {
+  const hooks = getPhysicsDomainHooks();
+  return hooks
+    ? [...LEVEL_STREAMING_SOURCE_COMPONENTS, ...(hooks.components as readonly Component[])]
+    : LEVEL_STREAMING_SOURCE_COMPONENTS;
+}
 
 export type LevelSourceRejection =
   | StreamingMaterialRejection
@@ -136,6 +148,7 @@ function vocabularyComponents(
   // Distinct names can match the closed authored vocabulary at most once.
   for (const name of Object.keys(components)) {
     const token = world.components.resolve(name);
+    const authoredSet = getAuthoredSet();
     if (token === undefined || !authoredSet.has(token))
       return reject('unsupported-component', { component: name });
   }
@@ -194,7 +207,7 @@ export interface LevelSourceSchemaGuard {
 
 function captureSchemaGuard(world: World): LevelSourceSchemaGuard {
   let expected: readonly (readonly [string, Component | undefined])[] | undefined = [
-    ...residentSet,
+    ...getResidentSet(),
   ].map((component) => [component.name, world.components.resolve(component.name)] as const);
   let valid = true;
   return {
@@ -255,21 +268,29 @@ function validatePhysics(
   content: AssetContentLease,
   entity: EntityHandle,
 ): Outcome<void> {
-  if (world.hasComponent(entity, RigidBody)) {
-    const body = world.get(entity, RigidBody);
+  const hooks = getPhysicsDomainHooks();
+  if (hooks === undefined) return ok(undefined);
+  const rigidBody = physicsComponentOf(hooks.rigidBodyName);
+  if (rigidBody !== undefined && world.hasComponent(entity, rigidBody)) {
+    const body = world.get(entity, rigidBody) as Result<{ type: unknown }, EcsError>;
     if (!body.ok) return body;
-    if (body.value.type !== RigidBodyTypeValue.static) return reject('dynamic-body', { entity });
+    if (body.value.type !== hooks.staticBodyTypeValue) return reject('dynamic-body', { entity });
   }
-  if (!world.hasComponent(entity, Collider)) return ok(undefined);
-  const collider = world.get(entity, Collider);
-  if (!collider.ok) return collider;
-  if (collider.value.isSensor) return reject('sensor', { entity });
-  if (!shapes.has(collider.value.shape)) return reject('unsupported-shape', { entity });
-  if (collider.value.shape === ColliderShapeValue.trimesh) {
-    const mesh = readMesh(content, collider.value.mesh);
+  const collider = physicsComponentOf(hooks.colliderName);
+  if (collider === undefined || !world.hasComponent(entity, collider)) return ok(undefined);
+  const value = world.get(entity, collider) as Result<
+    { isSensor?: boolean; shape?: unknown; mesh?: number },
+    EcsError
+  >;
+  if (!value.ok) return value;
+  if (value.value.isSensor) return reject('sensor', { entity });
+  if (!hooks.staticColliderShapes.has(value.value.shape))
+    return reject('unsupported-shape', { entity });
+  if (value.value.shape === hooks.trimeshColliderShapeValue) {
+    const mesh = readMesh(content, value.value.mesh as number);
     if (!mesh.ok) return mesh;
     if (mesh.value.collision === undefined)
-      return reject('mesh-collision-not-produced', { entity, asset: collider.value.mesh });
+      return reject('mesh-collision-not-produced', { entity, asset: value.value.mesh as number });
   }
   return ok(undefined);
 }
@@ -321,7 +342,8 @@ interface RosterInput {
 }
 
 function validateStaticPose(world: World, entity: EntityHandle): Outcome<void> {
-  const spatial = [MeshFilter, MeshRenderer, Instances, Collider, RigidBody].some((component) =>
+  const physicsComponents = (getPhysicsDomainHooks()?.components ?? []) as readonly Component[];
+  const spatial = [MeshFilter, MeshRenderer, Instances, ...physicsComponents].some((component) =>
     world.hasComponent(entity, component),
   );
   if (spatial && !world.hasComponent(entity, Transform))
@@ -367,6 +389,7 @@ function* rosterSteps(
     const components = world.componentsOf(entity);
     if (!components.ok) return components;
     // An entity has unique component tokens. The first unsupported token ends the check.
+    const residentSet = getResidentSet();
     for (const component of components.value) {
       if (!residentSet.has(component))
         return reject('unsupported-component', { entity, component: component.name });
@@ -396,7 +419,7 @@ function* rosterSteps(
   }
   return ok({
     effectiveMembers: Object.freeze(effective),
-    sourceComponents: LEVEL_STREAMING_SOURCE_COMPONENTS,
+    sourceComponents: currentSourceComponents(),
   });
 }
 

@@ -1,15 +1,12 @@
-import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import {
-  beginStaticPhysicsGroup,
-  Collider,
-  type StaticPhysicsGroup,
-} from '@forgeax/engine-physics';
+import type { Component, EntityHandle, World } from '@forgeax/engine-ecs';
+import type { StaticPhysicsGroup } from '@forgeax/engine-physics';
 import {
   isObsoleteSourceViewFailure,
   type SourceViewPreparation,
 } from '@forgeax/engine-render/internal';
 import type { SceneRosterParticipation } from '@forgeax/engine-scene/internal';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { getPhysicsDomainHooks } from '@forgeax/engine-types/internal/domain-hooks';
 import type {
   CandidateRenderHost,
   CandidateRenderSource,
@@ -60,19 +57,32 @@ export class CandidateDomains {
   *prepare(): Generator<void> {
     const { world, members, effectiveMembers, source, host, physics, current } = this.options;
     const effective = new Set(effectiveMembers);
-    const colliders = members.filter((entity) => world.hasComponent(entity, Collider));
-    if (colliders.length > 0) {
-      this.physics = beginStaticPhysicsGroup(
-        physics,
-        world,
-        colliders.map((entity) => ({ entity, participates: effective.has(entity) })),
-        () =>
-          current() && host.current()
-            ? source.capture().ok
-              ? ok(undefined)
-              : sourceFailure()
-            : sourceFailure(),
-        effectiveMembers.length,
+    const physicsHooks = getPhysicsDomainHooks();
+    const collider =
+      physicsHooks === undefined
+        ? undefined
+        : ((world.components.resolve(physicsHooks.colliderName) ??
+            physicsHooks.components.find(
+              (c) => (c as Component).name === physicsHooks.colliderName,
+            )) as Component | undefined);
+    const colliders =
+      collider === undefined
+        ? []
+        : members.filter((entity) => world.hasComponent(entity, collider));
+    if (colliders.length > 0 && physicsHooks !== undefined) {
+      this.physics = (
+        physicsHooks.beginStaticPhysicsGroup(
+          physics,
+          world,
+          colliders.map((entity) => ({ entity, participates: effective.has(entity) })),
+          () =>
+            current() && host.current()
+              ? source.capture().ok
+                ? ok(undefined)
+                : sourceFailure()
+              : sourceFailure(),
+          effectiveMembers.length,
+        ) as Result<StaticPhysicsGroup, unknown>
       ).unwrap();
       while (this.physics.prepareStep().unwrap().phase !== 'prepared') yield;
     }

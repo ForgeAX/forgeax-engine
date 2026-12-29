@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import { measureUv } from '@forgeax/engine-modeling/recipes';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { CASE_FOV, CHECKER_SLOT, checkerMesh, checkerTexture, createCaseRenderer, layoutView, type Rgb, uvLayoutMesh } from '../../case/render';
 import { buildTurretAsset, UV_ATLAS, unwrapLow } from '../asset';
 import { fitView, meshPositions, TURRET_SKY } from '../frame';

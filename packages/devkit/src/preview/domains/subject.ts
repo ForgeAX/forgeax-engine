@@ -14,11 +14,18 @@ import { isNonemptyString, isRecord, REQUIRED_PREVIEW_EVIDENCE } from '../host.j
 import { canonicalPresentation, createCanonicalPreviewRecipe } from '../kit/canonical.js';
 import type { PreviewSubjectKind } from '../kit/presentation.js';
 
+export interface PreviewRendererErrorFact {
+  readonly code: string;
+  readonly message: string;
+  readonly frame?: number;
+}
+
 export interface PreviewRenderRuntime {
   readonly rendererReady: boolean;
   readonly worldReady: boolean;
   readonly drawCalls: number;
   readonly nonBlackPixels: number;
+  readonly rendererErrors?: readonly PreviewRendererErrorFact[];
   readonly observation?: Readonly<Record<string, string | number | boolean | readonly number[]>>;
   readonly vfx?: {
     readonly dispatches: number;

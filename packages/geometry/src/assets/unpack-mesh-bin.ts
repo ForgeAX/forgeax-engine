@@ -1,10 +1,4 @@
 import {
-  decodeMeshBinHeader,
-  decodeMeshBinMorphs,
-  MESH_BIN_HEADER_BYTES,
-  type MeshBinHeader,
-} from '@forgeax/engine-pack/mesh-bin-contract';
-import {
   AssetError,
   type AssetErrorDetail,
   type AssetMeshBinContractFacts,
@@ -15,6 +9,12 @@ import {
   type ResultErr,
   type VertexAttributeMap,
 } from '@forgeax/engine-types';
+import {
+  decodeMeshBinHeader,
+  decodeMeshBinMorphs,
+  MESH_BIN_HEADER_BYTES,
+  type MeshBinHeader,
+} from '@forgeax/engine-types/internal/mesh-bin-contract';
 import { validateMeshCardLayout } from '../mesh-card-artifact';
 import type { MeshCardLayout } from '../mesh-card-layout';
 import { isValidLodHysteresis } from '../mesh-data';

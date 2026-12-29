@@ -11,6 +11,7 @@ import {
   type CameraViewInspection,
 } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
+import { installRhiDebugHostHooks } from '@forgeax/engine-rhi-debug';
 import { ok } from '@forgeax/engine-types';
 import type { ExecutionBootstrapEntry } from '../src/execution/bootstrap-entry';
 import { rendererCrashProbe } from './render-worker-recovery-fixture';
@@ -43,6 +44,7 @@ const entry: ExecutionBootstrapEntry = (data) => {
   });
   const witness = createWitness();
   return {
+    installRhiDebug: installRhiDebugHostHooks,
     features: [witness as RenderFeature<unknown>],
     configureRenderer(renderer) {
       const channel = new BroadcastChannel(channelName);

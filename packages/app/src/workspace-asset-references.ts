@@ -1,7 +1,7 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { componentDefinition, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { parseManagedArraySchema } from '@forgeax/engine-ecs/internal';
-import { AssetGuid } from '@forgeax/engine-pack/source';
+import { AssetGuid } from '@forgeax/engine-pack/contract';
 import type { AssetHandle, MeshAsset } from '@forgeax/engine-types';
 import { workspaceAssetKind } from './workspace-asset-facts';
 
@@ -23,6 +23,104 @@ export interface EngineWorkspaceAssetReferences {
   readonly truncated: boolean;
 }
 
+export const RUNTIME_ASSET_GUID_PREFIX = 'runtime:';
+
+const INSPECTABLE_RUNTIME_ASSET_KINDS = new Set([
+  'mesh',
+  'material',
+  'texture',
+  'equirect',
+  'gpu-texture',
+  'texture-generator',
+]);
+
+export function isInspectableRuntimeAssetKind(kind: string | undefined): kind is string {
+  return typeof kind === 'string' && INSPECTABLE_RUNTIME_ASSET_KINDS.has(kind);
+}
+
+export function formatRuntimeAssetGuid(worldId: string, kind: string, handle: number): string {
+  return `${RUNTIME_ASSET_GUID_PREFIX}${encodeURIComponent(worldId)}:${kind}:${handle}`;
+}
+
+export function isRuntimeAssetGuid(guid: unknown): guid is string {
+  return typeof guid === 'string' && guid.startsWith(RUNTIME_ASSET_GUID_PREFIX);
+}
+
+export function parseRuntimeAssetGuid(
+  guid: unknown,
+): { readonly worldId: string; readonly kind: string; readonly handle: number } | undefined {
+  if (!isRuntimeAssetGuid(guid)) return undefined;
+  const body = guid.slice(RUNTIME_ASSET_GUID_PREFIX.length);
+  const lastColon = body.lastIndexOf(':');
+  if (lastColon <= 0) return undefined;
+  const handle = Number(body.slice(lastColon + 1));
+  if (!Number.isSafeInteger(handle) || handle <= 0) return undefined;
+  const head = body.slice(0, lastColon);
+  const prevColon = head.lastIndexOf(':');
+  if (prevColon <= 0) return undefined;
+  const kind = head.slice(prevColon + 1);
+  if (!kind) return undefined;
+  let worldId: string;
+  try {
+    worldId = decodeURIComponent(head.slice(0, prevColon));
+  } catch {
+    return undefined;
+  }
+  if (!worldId) return undefined;
+  return { worldId, kind, handle };
+}
+
+function extractNonNumericGuid(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'guid' in value &&
+    typeof value.guid === 'string'
+  )
+    return value.guid;
+  if (ArrayBuffer.isView(value) && value.byteLength === 16) {
+    try {
+      return AssetGuid.format(value as Parameters<typeof AssetGuid.format>[0]);
+    } catch {
+      /* Invalid GUID bytes remain unregistered. */
+    }
+  }
+  return undefined;
+}
+
+function resolveNumericAssetReference(
+  world: World,
+  assets: AssetRegistry,
+  base: Omit<EngineWorkspaceAssetReference, 'status'>,
+  value: number,
+): { reference: EngineWorkspaceAssetReference; payload?: MeshAsset } {
+  const held = { ...base, handle: value };
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff)
+    return { reference: { ...held, status: 'stale' } };
+  if (!assets.validate(value, base.kind).ok) return { reference: { ...held, status: 'stale' } };
+  const source = assets.source(value as AssetHandle).unwrap();
+  const payload =
+    base.component === 'MeshFilter' && base.field === 'assetHandle' && base.kind === 'mesh'
+      ? assets.read(value as AssetHandle<'mesh'>).unwrap()
+      : undefined;
+  const guid =
+    source?.guid ??
+    (isInspectableRuntimeAssetKind(base.kind) &&
+    typeof world.identity === 'string' &&
+    world.identity
+      ? formatRuntimeAssetGuid(world.identity, base.kind, value)
+      : undefined);
+  return {
+    reference: {
+      ...held,
+      status: guid ? 'resolved' : 'unregistered',
+      ...(guid ? { guid } : {}),
+    },
+    ...(payload === undefined ? {} : { payload }),
+  };
+}
+
 /** Read held Registry identities before component introspection serializes handles. */
 export function inspectWorkspaceAssetReferences(
   world: World,
@@ -37,37 +135,8 @@ export function inspectWorkspaceAssetReferences(
   ): { reference: EngineWorkspaceAssetReference; payload?: MeshAsset } => {
     if (value === 0 || value === null || value === undefined || value === '')
       return { reference: { ...base, status: 'unbound' } };
-    if (typeof value === 'number') {
-      const held = { ...base, handle: value };
-      if (!Number.isInteger(value) || value < 0 || value > 0xffffffff)
-        return { reference: { ...held, status: 'stale' } };
-      if (!assets.validate(value, base.kind).ok) return { reference: { ...held, status: 'stale' } };
-      const source = assets.source(value as AssetHandle).unwrap();
-      const payload =
-        base.component === 'MeshFilter' && base.field === 'assetHandle' && base.kind === 'mesh'
-          ? assets.read(value as AssetHandle<'mesh'>).unwrap()
-          : undefined;
-      const guid = source?.guid;
-      return {
-        reference: {
-          ...held,
-          status: guid ? 'resolved' : 'unregistered',
-          ...(guid ? { guid } : {}),
-        },
-        ...(payload === undefined ? {} : { payload }),
-      };
-    }
-    let guid: string | undefined;
-    if (typeof value === 'string') guid = value;
-    else if (typeof value === 'object' && 'guid' in value && typeof value.guid === 'string')
-      guid = value.guid;
-    else if (ArrayBuffer.isView(value) && value.byteLength === 16) {
-      try {
-        guid = AssetGuid.format(value as Parameters<typeof AssetGuid.format>[0]);
-      } catch {
-        /* Invalid GUID bytes remain unregistered. */
-      }
-    }
+    if (typeof value === 'number') return resolveNumericAssetReference(world, assets, base, value);
+    const guid = extractNonNumericGuid(value);
     return {
       reference: {
         ...base,

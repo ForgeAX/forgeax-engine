@@ -39,6 +39,9 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 const BUILTIN_CUBE = createPrimitiveMesh('cube').unwrap();
 
 
@@ -197,7 +200,7 @@ let assets;
 let renderDiagnostics;
 const rendererStartedAt = performance.now();
 try {
-  const constructed = await createKernelCompatRenderer(mockCanvas, {
+  const constructed = await createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()],
     ...(manifestArgument >= 0 ? { bundler: { shaderManifestUrl: MANIFEST_URL } } : {}),
   });
   if (!constructed.ok) throw constructed.error;

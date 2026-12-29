@@ -540,7 +540,7 @@ cell with half a pixel of inset on each side spans 32 texels. For a part 0.125 m
 wide this gives 256 texels per meter.
 
 ```ts
-import { model, sel, type TrimRegion } from '@forgeax/engine/modeling';
+import { model, sel, type TrimRegion } from '@forgeax/engine/modeling/edit';
 
 const region: TrimRegion = {
   sheet: 'kit', id: 'bolt', family: 'bolt', scale: 1, variant: 0,

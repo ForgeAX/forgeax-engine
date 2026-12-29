@@ -43,14 +43,6 @@ import { materializeViteDevPort } from './loopback.js';
 import { commandError, readProjectFacts } from './project.js';
 import { beforeDeadline } from './startup-budget.js';
 import { traceDevStartup } from './startup-timing.js';
-import {
-  acquireBrowserCarrierPage,
-  type BrowserCarrierAcquireOptions,
-  type BrowserCarrierAttachment,
-  type BrowserCarrierRequest,
-  type BrowserCarrierTarget,
-  type BrowserExecutionTarget,
-} from './tools/display-carrier.js';
 import type {
   BrowserCaptureOptions,
   CaptureBackend,
@@ -58,6 +50,12 @@ import type {
   CommandError,
   CommandResult,
 } from './types.js';
+
+export interface BrowserExecutionTarget {
+  readonly kind: 'page';
+  readonly ownerPage: Page;
+  readonly realm: Page;
+}
 
 interface VirtualDisplay {
   readonly value?: string;
@@ -154,9 +152,7 @@ export interface BrowserCaptureRunReport {
   readonly root: string;
   readonly url: string;
   readonly target: BrowserCaptureTarget;
-  readonly carrier: 'private-browser' | 'borrowed';
-  readonly carrierTarget?: BrowserCarrierTarget;
-  readonly carrierFallbackReason?: string;
+  readonly carrier: 'private-browser';
   readonly launchProfile: BrowserLaunchProfile;
   readonly report: string;
   readonly backendRequested: CaptureBackend;
@@ -197,17 +193,7 @@ export type BrowserLaunchProfile = 'development' | 'release';
 export interface BrowserCaptureOpenOptions
   extends Pick<
     BrowserCaptureOptions,
-    | 'backend'
-    | 'browser'
-    | 'width'
-    | 'height'
-    | 'port'
-    | 'requireUi'
-    | 'deterministic'
-    | 'headless'
-    | 'carrier'
-    | 'carrierRun'
-    | 'carrierGeneration'
+    'backend' | 'browser' | 'width' | 'height' | 'port' | 'requireUi' | 'deterministic' | 'headless'
   > {
   readonly outputDir?: string;
   readonly report?: string;
@@ -579,25 +565,9 @@ export async function probeBrowserWebGpuAdapter(realm: Page | Frame): Promise<{
   return { observed: classifyCaptureAdapter(adapter), adapter };
 }
 
-/** @internal Wrap a page or borrowed carrier target uniformly. */
-export function executionTargetFor(
-  page: Page,
-  carrier?: Pick<BrowserCarrierAttachment, 'execution'>,
-): BrowserExecutionTarget {
-  return carrier?.execution ?? { kind: 'page', ownerPage: page, realm: page };
-}
-
-/** @internal Shared Vite project dev server helper for browser capture and preview hosts. */
-/** @internal Shared carrier validation + acquisition for capture and browser preview hosts. */
-export async function acquireRequiredBrowserCarrier(
-  options: Pick<BrowserCaptureOpenOptions, 'carrier' | 'carrierRun' | 'carrierGeneration'>,
-  request: Omit<BrowserCarrierRequest, 'run' | 'generation'>,
-  hooks: BrowserCarrierAcquireOptions & { readonly onMissingIdentity: () => never },
-) {
-  if (options.carrier === undefined) return { attachment: undefined, fallbackReason: undefined };
-  const { carrierRun: run, carrierGeneration: generation } = options;
-  if (run === undefined || generation === undefined) return hooks.onMissingIdentity();
-  return acquireBrowserCarrierPage(options.carrier, { ...request, run, generation }, hooks);
+/** @internal Wrap a page execution target uniformly. */
+export function executionTargetFor(page: Page): BrowserExecutionTarget {
+  return { kind: 'page', ownerPage: page, realm: page };
 }
 
 export function summarizeCapturePixels(
@@ -652,19 +622,11 @@ function inspectCapturePng(png: Uint8Array): CapturePixelWitness {
  * Engine navigates and observes, while the owner page contributes only the
  * temporary compositor envelope needed for an exact PNG.
  */
-async function captureBrowserExecutionSurfaceRaw(
+export async function captureBrowserExecutionSurface(
   execution: BrowserExecutionTarget,
   deadline: number,
+  _extent?: { readonly width: number; readonly height: number },
 ): Promise<Uint8Array> {
-  if (execution.kind === 'frame') {
-    // Capture the exact outer iframe surface. The envelope is installed by
-    // `withCaptureEnvelope` so hidden/covered display targets are made
-    // capturable without changing focus or navigating the owner document.
-    return execution.ownerPage.locator(execution.surfaceSelector).screenshot({
-      type: 'png',
-      timeout: Math.max(1, deadline - Date.now()),
-    });
-  }
   return execution.realm.screenshot({
     type: 'png',
     caret: 'hide',
@@ -672,122 +634,38 @@ async function captureBrowserExecutionSurfaceRaw(
   });
 }
 
-export async function captureBrowserExecutionSurface(
-  execution: BrowserExecutionTarget,
-  deadline: number,
-  extent: { readonly width: number; readonly height: number },
-): Promise<Uint8Array> {
-  return withCaptureEnvelope(execution, extent, () =>
-    captureBrowserExecutionSurfaceRaw(execution, deadline),
-  );
-}
-
-async function withCaptureEnvelope<T>(
-  execution: BrowserExecutionTarget,
-  extent: { readonly width: number; readonly height: number },
-  operation: () => Promise<T>,
-): Promise<T> {
-  if (execution.kind === 'page') return operation();
-  const token = `forgeax-capture-${randomUUID()}`;
-  await execution.ownerPage.evaluate(
-    ({ selector, token, width, height }) => {
-      const target = document.querySelector(selector);
-      if (!(target instanceof HTMLIFrameElement))
-        throw new Error('browser capture surface selector did not resolve to an iframe');
-      const keep = new Set<Element>();
-      for (let current: Element | null = target; current !== null; current = current.parentElement)
-        keep.add(current);
-      const records: Array<{ readonly element: HTMLElement; readonly style: string | null }> = [];
-      for (const element of document.querySelectorAll<HTMLElement>('*')) {
-        if (keep.has(element) || target.contains(element)) continue;
-        records.push({ element, style: element.getAttribute('style') });
-        element.style.setProperty('visibility', 'hidden', 'important');
-        element.style.setProperty('pointer-events', 'none', 'important');
-      }
-      records.push({ element: target, style: target.getAttribute('style') });
-      target.style.setProperty('display', 'block', 'important');
-      target.style.setProperty('visibility', 'visible', 'important');
-      target.style.setProperty('opacity', '1', 'important');
-      target.style.setProperty('z-index', '2147483647', 'important');
-      target.style.setProperty('position', 'relative', 'important');
-      target.style.setProperty('width', `${width}px`, 'important');
-      target.style.setProperty('height', `${height}px`, 'important');
-      target.style.setProperty('box-sizing', 'border-box', 'important');
-      target.style.setProperty('border', '0', 'important');
-      const envelopes =
-        (
-          globalThis as unknown as {
-            __forgeaxCaptureEnvelopes?: Map<
-              string,
-              Array<{ readonly element: HTMLElement; readonly style: string | null }>
-            >;
-          }
-        ).__forgeaxCaptureEnvelopes ?? new Map();
-      envelopes.set(token, records);
-      (
-        globalThis as unknown as { __forgeaxCaptureEnvelopes?: typeof envelopes }
-      ).__forgeaxCaptureEnvelopes = envelopes;
-    },
-    { selector: execution.surfaceSelector, token, width: extent.width, height: extent.height },
-  );
-  try {
-    return await operation();
-  } finally {
-    await execution.ownerPage
-      .evaluate((captureToken) => {
-        const scope = globalThis as unknown as {
-          __forgeaxCaptureEnvelopes?: Map<
-            string,
-            Array<{ readonly element: HTMLElement; readonly style: string | null }>
-          >;
-        };
-        const records = scope.__forgeaxCaptureEnvelopes?.get(captureToken);
-        if (records === undefined) return;
-        for (const record of records.reverse()) {
-          if (record.style === null) record.element.removeAttribute('style');
-          else record.element.setAttribute('style', record.style);
-        }
-        scope.__forgeaxCaptureEnvelopes?.delete(captureToken);
-      }, token)
-      .catch(() => undefined);
-  }
-}
-
 async function screenshotCanvasWitness(
   execution: BrowserExecutionTarget,
   deadline: number,
-  extent: { readonly width: number; readonly height: number },
+  _extent: { readonly width: number; readonly height: number },
 ): Promise<{ readonly png: Uint8Array; readonly pixels: CapturePixelWitness }> {
-  const canvasPng = await withCaptureEnvelope(execution, extent, async () => {
-    const bounds = await execution.realm.locator('canvas').first().boundingBox();
-    if (bounds === null)
-      fail(
-        'browser-capture-runtime-failed',
-        'a visible Engine canvas',
-        'Inspect the browser runtime before capturing canvas pixels.',
-      );
-    // Sample live canvas pixels without element scrolling or layout-stability waits.
-    // boundingBox is relative to the owner viewport, including for iframe canvases.
-    const viewport = await execution.ownerPage.evaluate(() => ({
-      width: innerWidth,
-      height: innerHeight,
-    }));
-    const x = Math.max(0, bounds.x);
-    const y = Math.max(0, bounds.y);
-    const width = Math.min(viewport.width, bounds.x + bounds.width) - x;
-    const height = Math.min(viewport.height, bounds.y + bounds.height) - y;
-    if (width <= 0 || height <= 0)
-      fail(
-        'browser-capture-runtime-failed',
-        'Engine canvas pixels inside the browser viewport',
-        'Keep the capture canvas visible in its owning document.',
-      );
-    return execution.ownerPage.screenshot({
-      type: 'png',
-      clip: { x, y, width, height },
-      timeout: Math.max(1, deadline - Date.now()),
-      style: '* { visibility: hidden !important; } canvas { visibility: visible !important; }',
-    });
+  const bounds = await execution.realm.locator('canvas').first().boundingBox();
+  if (bounds === null)
+    fail(
+      'browser-capture-runtime-failed',
+      'a visible Engine canvas',
+      'Inspect the browser runtime before capturing canvas pixels.',
+    );
+  // Sample live canvas pixels without element scrolling or layout-stability waits.
+  const viewport = await execution.ownerPage.evaluate(() => ({
+    width: innerWidth,
+    height: innerHeight,
+  }));
+  const x = Math.max(0, bounds.x);
+  const y = Math.max(0, bounds.y);
+  const width = Math.min(viewport.width, bounds.x + bounds.width) - x;
+  const height = Math.min(viewport.height, bounds.y + bounds.height) - y;
+  if (width <= 0 || height <= 0)
+    fail(
+      'browser-capture-runtime-failed',
+      'Engine canvas pixels inside the browser viewport',
+      'Keep the capture canvas visible in its owning document.',
+    );
+  const canvasPng = await execution.ownerPage.screenshot({
+    type: 'png',
+    clip: { x, y, width, height },
+    timeout: Math.max(1, deadline - Date.now()),
+    style: '* { visibility: hidden !important; } canvas { visibility: visible !important; }',
   });
   return { png: canvasPng, pixels: inspectCapturePng(canvasPng) };
 }
@@ -1340,27 +1218,22 @@ async function awaitRequiredUi(
     });
 }
 
-/** Attribute diagnostics to the borrowed execution document before the owner records them. */
+/** Attribute diagnostics to the execution document. */
 export function observeBrowserErrors(
-  { ownerPage, realm, kind }: BrowserExecutionTarget,
+  { ownerPage }: BrowserExecutionTarget,
   onConsole: (message: ConsoleMessage) => void,
   onPageError: (error: Error) => void,
   includeWarnings = false,
 ): () => void {
   const consoleListener = (message: ConsoleMessage) => {
     if (message.type() !== 'error' && (!includeWarnings || message.type() !== 'warning')) return;
-    if (kind === 'frame') {
-      const location = message.location().url;
-      const targetUrl = typeof realm.url === 'function' ? realm.url() : '';
-      if (location !== '' && targetUrl !== '' && location !== targetUrl) return;
-    }
     onConsole(message);
   };
   ownerPage.on('console', consoleListener);
-  if (kind === 'page') ownerPage.on('pageerror', onPageError);
+  ownerPage.on('pageerror', onPageError);
   return () => {
     ownerPage.off?.('console', consoleListener);
-    if (kind === 'page') ownerPage.off?.('pageerror', onPageError);
+    ownerPage.off?.('pageerror', onPageError);
   };
 }
 
@@ -1413,19 +1286,16 @@ async function attachCapturePageObservers(
   onExternalRequest?: (url: string) => void,
 ): Promise<void> {
   const activePage = activeExecution.ownerPage;
-  const targetFrame = activeExecution.kind === 'frame' ? activeExecution.realm : undefined;
   const pushDiag = (text: string, targetList: string[]) => {
     (isRecoverablePointerLockDiagnostic(text) ? state.inputWarnings : targetList).push(text);
   };
   const onRequest = (request: Request) => {
-    if (targetFrame !== undefined && request.frame() !== targetFrame) return;
     const record = requestRecord(request, target, captureHref);
     if (state.traceRequests) observeRequestTiming(request, record);
     state.requestRecords.push(record);
     state.requestByObject.set(request, record);
   };
   const onResponse = (response: Response) => {
-    if (targetFrame !== undefined && response.frame() !== targetFrame) return;
     const request = response.request();
     const record = state.requestByObject.get(request);
     if (record === undefined) return;
@@ -1442,7 +1312,6 @@ async function attachCapturePageObservers(
       record.freshnessMs = durations.reduce((total, duration) => total + duration, 0);
   };
   const onRequestFailed = (request: Request) => {
-    if (targetFrame !== undefined && request.frame() !== targetFrame) return;
     const record = state.requestByObject.get(request);
     if (record === undefined) return;
     record.failed = true;
@@ -1889,7 +1758,6 @@ async function resolveCaptureSessionConfig(root: string, options: BrowserCapture
     reportPath,
     headless,
     nativeWindow,
-    borrowsCarrier: options.carrier !== undefined && options.headless === false,
   };
 }
 
@@ -1898,8 +1766,6 @@ type CaptureSessionConfig = Awaited<ReturnType<typeof resolveCaptureSessionConfi
 function createInitialCaptureReport(args: {
   readonly cfg: CaptureSessionConfig;
   readonly publicUrl: string;
-  readonly carrierAttachment: BrowserCarrierAttachment | undefined;
-  readonly carrierFallbackReason: string | undefined;
   readonly observed: ReturnType<typeof classifyCaptureAdapter>;
   readonly initialAdapterError: string | null;
   readonly deterministic: boolean;
@@ -1916,8 +1782,6 @@ function createInitialCaptureReport(args: {
   const {
     cfg: { id, facts, target, launchProfile, reportPath, backend, width, height, browserPath },
     publicUrl,
-    carrierAttachment,
-    carrierFallbackReason,
     observed,
     initialAdapterError,
     deterministic,
@@ -1938,9 +1802,7 @@ function createInitialCaptureReport(args: {
     root: facts.root,
     url: publicUrl,
     target,
-    carrier: carrierAttachment === undefined ? 'private-browser' : 'borrowed',
-    ...(carrierAttachment === undefined ? {} : { carrierTarget: carrierAttachment.target }),
-    ...(carrierFallbackReason === undefined ? {} : { carrierFallbackReason }),
+    carrier: 'private-browser',
     launchProfile,
     report: reportPath,
     backendRequested: backend,
@@ -1959,9 +1821,8 @@ function createInitialCaptureReport(args: {
       timezone: 'UTC',
     },
     browser: {
-      version: browser?.version() ?? 'borrowed-carrier',
-      executable:
-        carrierAttachment === undefined ? (browserPath ?? 'borrowed-carrier') : 'borrowed-carrier',
+      version: browser?.version() ?? 'unknown',
+      executable: browserPath ?? 'playwright-chromium',
     },
     display: display?.value ?? null,
     lavapipeIcd: icd ?? null,
@@ -2123,10 +1984,10 @@ async function resolveInitialCaptureBackend(
   readonly diskProbeKey: string | undefined;
   readonly initialLaunchBackend: CaptureBackend;
 }> {
-  const { backend, headless, launchProfile, nativeWindow, browserPath, borrowsCarrier } = cfg;
+  const { backend, headless, launchProfile, nativeWindow, browserPath } = cfg;
   const autoBackendKey = JSON.stringify([headless, launchProfile, nativeWindow, browserPath ?? '']);
   const diskProbeKey =
-    backend === 'auto' && !borrowsCarrier
+    backend === 'auto'
       ? await gpuProbeDiskKey(headless, launchProfile, nativeWindow, browserPath)
       : undefined;
   let cachedAutoBackend =
@@ -2147,27 +2008,19 @@ function shouldFallbackAutoToSoftware(
   backend: CaptureBackend,
   initialLaunchBackend: CaptureBackend,
   observed: ReturnType<typeof classifyCaptureAdapter>,
-  carrierAttachment: BrowserCarrierAttachment | undefined,
 ): boolean {
-  return (
-    backend === 'auto' &&
-    initialLaunchBackend === 'hardware' &&
-    observed !== 'hardware' &&
-    carrierAttachment === undefined
-  );
+  return backend === 'auto' && initialLaunchBackend === 'hardware' && observed !== 'hardware';
 }
 
 function maybeRecordAutoGpuProbe(
   projectRoot: string,
   backend: CaptureBackend,
   diskProbeKey: string | undefined,
-  carrierAttachment: BrowserCarrierAttachment | undefined,
   observed: ReturnType<typeof classifyCaptureAdapter>,
 ): void {
   if (
     backend === 'auto' &&
     diskProbeKey !== undefined &&
-    carrierAttachment === undefined &&
     (observed === 'hardware' || observed === 'software')
   ) {
     void writeDiskGpuProbe(projectRoot, diskProbeKey, observed);
@@ -2219,7 +2072,6 @@ async function openBrowserCaptureSession(
     reportPath,
     headless,
     nativeWindow,
-    borrowsCarrier,
   } = cfg;
   const port = target.kind === 'project' ? await materializeViteDevPort(options.port) : undefined;
   let viteHandle: ProjectViteServerHandle | undefined;
@@ -2227,8 +2079,6 @@ async function openBrowserCaptureSession(
   let releaseBrowser: (() => Promise<void>) | undefined;
   let evictBrowser: (() => Promise<void>) | undefined;
   let page: Page | undefined;
-  let carrierAttachment: BrowserCarrierAttachment | undefined;
-  let carrierFallbackReason: string | undefined;
   let display: VirtualDisplay | undefined;
   let earlyLaunch: Promise<CaptureLaunch> | undefined;
   const observers = createCaptureObserverState();
@@ -2238,7 +2088,7 @@ async function openBrowserCaptureSession(
   try {
     const ensureDisplay = async () =>
       (display ??= headless ? { async close() {} } : await startVirtualDisplay(width, height));
-    if (!borrowsCarrier) await ensureDisplay();
+    await ensureDisplay();
     const launch = async (launchBackend: CaptureBackend) => {
       const activeDisplay = await ensureDisplay();
       return launchCapturePage(
@@ -2256,11 +2106,9 @@ async function openBrowserCaptureSession(
     };
     const { autoBackendKey, diskProbeKey, initialLaunchBackend } =
       await resolveInitialCaptureBackend(cfg, retained);
-    if (!borrowsCarrier) {
-      earlyLaunch = launch(initialLaunchBackend);
-      earlyLaunch.catch(() => undefined);
-      if (needsChromiumPrivilegeDrop()) await earlyLaunch;
-    }
+    earlyLaunch = launch(initialLaunchBackend);
+    earlyLaunch.catch(() => undefined);
+    if (needsChromiumPrivilegeDrop()) await earlyLaunch;
     viteHandle = await maybeOpenProjectViteServer(cfg, options, port);
     const icd = await lavapipeIcd();
     const captureUrl = resolveCaptureUrl(
@@ -2273,30 +2121,6 @@ async function openBrowserCaptureSession(
     const openPage = async (
       launchBackend: CaptureBackend,
     ): Promise<BrowserCaptureRuntimeWitness> => {
-      if (borrowsCarrier && carrierAttachment === undefined) {
-        const acquired = await acquireRequiredBrowserCarrier(
-          options,
-          {
-            headless: false,
-            gpu: backend === 'software' ? 'software' : backend === 'hardware' ? 'hardware' : 'auto',
-            width,
-            height,
-            url: captureUrl.href,
-          },
-          {
-            releaseReason: 'engine-attach-failed',
-            onMissingIdentity: () =>
-              fail(
-                'browser-capture-carrier-input-invalid',
-                'carrierRun and carrierGeneration for a borrowed headed page',
-                'Pass the persistent Engine service/run identity and generation with the carrier adapter.',
-              ),
-          },
-        );
-        carrierAttachment = acquired.attachment;
-        carrierFallbackReason = acquired.fallbackReason;
-        if (carrierAttachment !== undefined) page = carrierAttachment.page;
-      }
       if (page === undefined) {
         const launching = earlyLaunch ?? launch(launchBackend);
         earlyLaunch = undefined;
@@ -2307,8 +2131,8 @@ async function openBrowserCaptureSession(
           evict: evictBrowser,
         } = await traceDevStartup('browser-launch-wait', () => launching));
       }
-      if (page === undefined) throw new Error('browser carrier did not provide a page');
-      const activeExecution = executionTargetFor(page, carrierAttachment);
+      if (page === undefined) throw new Error('browser launch did not provide a page');
+      const activeExecution = executionTargetFor(page);
       await attachCapturePageObservers(
         activeExecution,
         target,
@@ -2327,7 +2151,7 @@ async function openBrowserCaptureSession(
     let runtime = await openPage(initialLaunchBackend);
     let observed = classifyCaptureAdapter(runtime.adapter);
     const initialAdapterError = runtime.adapterError;
-    if (shouldFallbackAutoToSoftware(backend, initialLaunchBackend, observed, carrierAttachment)) {
+    if (shouldFallbackAutoToSoftware(backend, initialLaunchBackend, observed)) {
       removePageListeners();
       // Evict the unusable hardware browser instead of keeping two Chromium processes resident,
       // and remember the software fallback so subsequent live reloads skip the hardware probe.
@@ -2340,10 +2164,10 @@ async function openBrowserCaptureSession(
       runtime = await openPage('software');
       observed = classifyCaptureAdapter(runtime.adapter);
     } else {
-      maybeRecordAutoGpuProbe(cfg.facts.root, backend, diskProbeKey, carrierAttachment, observed);
+      maybeRecordAutoGpuProbe(cfg.facts.root, backend, diskProbeKey, observed);
     }
     assertObservedBackend(backend, observed, runtime, launchProfile, initialAdapterError);
-    if (page === undefined || (browser === undefined && carrierAttachment === undefined))
+    if (page === undefined || browser === undefined)
       fail(
         'browser-capture-browser-unavailable',
         'the browser capture session to open',
@@ -2353,8 +2177,8 @@ async function openBrowserCaptureSession(
     let currentPublicUrl = publicPageUrl(captureUrl.href);
     let currentOutputDirectory = cfg.outputDirectory;
     let currentReportPath = reportPath;
-    const execution = carrierAttachment?.execution;
-    const surface = executionTargetFor(activePage, carrierAttachment);
+    const execution: BrowserExecutionTarget | undefined = undefined;
+    const surface = executionTargetFor(activePage);
     const nativeViewport = await readOptionalNativeViewport(activePage, nativeWindow);
     const captures: BrowserCaptureRecord[] = [];
     let latestRuntime: BrowserCaptureRuntimeWitness | null = runtime;
@@ -2363,8 +2187,6 @@ async function openBrowserCaptureSession(
     const report = createInitialCaptureReport({
       cfg,
       publicUrl: currentPublicUrl,
-      carrierAttachment,
-      carrierFallbackReason,
       observed,
       initialAdapterError,
       deterministic: options.deterministic === true,
@@ -2404,12 +2226,7 @@ async function openBrowserCaptureSession(
       if (closed) return;
       closed = true;
       removePageListeners();
-      await Promise.allSettled([
-        releaseBrowser?.(),
-        carrierAttachment?.close('engine-capture-close'),
-        display?.close(),
-        viteHandle?.close(),
-      ]);
+      await Promise.allSettled([releaseBrowser?.(), display?.close(), viteHandle?.close()]);
       Object.assign(report, { closedAt: new Date().toISOString() });
       await updateReport();
     };
@@ -2504,7 +2321,6 @@ async function openBrowserCaptureSession(
     await Promise.allSettled([
       earlyLaunch?.then((launched) => launched.release()),
       releaseBrowser?.(),
-      carrierAttachment?.close('engine-capture-failed'),
       display?.close(),
       viteHandle?.close(),
     ]);
@@ -2665,9 +2481,9 @@ async function warmupRetainedBrowser(
   options: BrowserCaptureOpenOptions,
   retained: RetainedBrowserPool,
 ): Promise<void> {
-  if (retained.closed || options.carrier !== undefined || needsChromiumPrivilegeDrop()) return;
+  if (retained.closed || needsChromiumPrivilegeDrop()) return;
   const cfg = await resolveCaptureSessionConfig(root, options);
-  if (retained.closed || cfg.borrowsCarrier || !cfg.headless) return;
+  if (retained.closed || !cfg.headless) return;
   const plan = await resolveWarmupLaunchPlan(cfg, retained);
   const launched = await retainedBrowser(warmupLaunchOptions(cfg, plan.launchBackend), retained);
   if (retained.closed) {
@@ -2740,11 +2556,6 @@ export async function browserCaptureCommand(
       height: options.height ?? 720,
       ...(options.port === undefined ? {} : { port: options.port }),
       ...(options.headless === undefined ? {} : { headless: options.headless }),
-      ...(options.carrier === undefined ? {} : { carrier: options.carrier }),
-      ...(options.carrierRun === undefined ? {} : { carrierRun: options.carrierRun }),
-      ...(options.carrierGeneration === undefined
-        ? {}
-        : { carrierGeneration: options.carrierGeneration }),
       requireUi: options.requireUi === true,
       deterministic: options.deterministic === true,
       outputDir: dirname(output),

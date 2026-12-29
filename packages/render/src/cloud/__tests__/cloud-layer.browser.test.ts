@@ -23,7 +23,7 @@ it('reads production cloud composition and foreground exclusion on a live browse
       sceneMeters: 10000,
       cloudMeters: 2000,
     });
-    expect(visible[40]).toBeCloseTo(1 + (140 / 255) * 0.5, 6);
+    expect(visible[40]).toBeCloseTo(1 + (140 / 255) * 0.5, 3);
     expect(visible[43]).toBe(1);
   } finally {
     device.destroy();

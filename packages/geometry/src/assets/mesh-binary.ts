@@ -1,4 +1,3 @@
-import { AssetGuid as AssetGuidCodec } from '@forgeax/engine-pack/guid';
 import type {
   AssetGuid,
   MeshAsset,
@@ -8,6 +7,7 @@ import type {
   Submesh,
   VertexAttributeMap,
 } from '@forgeax/engine-types';
+import { parseAssetGuid } from '@forgeax/engine-types/internal/asset-guid-codec';
 import { PROCEDURAL_FLOATS_PER_VERTEX } from '../box';
 import { admitsMeshCardLayout, validateMeshCardLayout } from '../mesh-card-artifact';
 import { validateMeshCollisionAttachment } from '../mesh-collision';
@@ -24,7 +24,7 @@ type PackedMaterialSlots = readonly (UnpackedMeshBin['materialSlots'][number] & 
 function parseGuid(value: unknown): AssetGuid | undefined {
   if (value instanceof Uint8Array && value.byteLength === 16) return value as AssetGuid;
   if (typeof value !== 'string') return undefined;
-  const parsed = AssetGuidCodec.parse(value);
+  const parsed = parseAssetGuid(value);
   return parsed.ok ? parsed.value : undefined;
 }
 

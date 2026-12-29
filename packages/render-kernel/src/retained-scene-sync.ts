@@ -1677,6 +1677,7 @@ export class KernelRetainedSceneSync<
       matEntry.transparent,
       matEntry.masked,
       keepCustomShadowQueue,
+      matEntry.hasTransmission,
     );
     const queue = this.resolveSingleFastRowQueue(row.queue, matEntry, keepCustomShadowQueue);
     const changed = this.hasSingleFastRowDrawStateChanged(

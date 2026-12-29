@@ -1,25 +1,31 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
+import { cloudSyncPlugin } from '../../../render/src/cloud/plugin';
 // Wave 1A P0 Render Worker GPU end-to-end parity gate on Dawn Metal:
 // Verifies that Terrain, WaterBodyInstance + WaterZoneInstance (flat buildWaterMaterialFamily),
-// and VolumetricCloudLayer (authored evaluateCloudMedium + CloudParameters) all render
+// and VolumetricCloudLayer (a cooked Volume material and instance) all render
 // through the split RenderPublisher -> encodeRenderPublication -> createKernelPublishedRendererAdapter
 // -> createKernelCompatRenderer pipeline instead of silently dropping to empty frames.
 
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { terrainContribution } from '@forgeax/engine-assets-runtime/terrain';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import { AssetGuid as WaterAssetGuid } from '@forgeax/engine-pack/guid';
-import { createKernelCompatRenderer, createRenderPublisher } from '@forgeax/engine-runtime';
-import { RENDER_WORLD_COMPONENTS } from '@forgeax/engine-runtime/internal/publication';
+import {
+  createKernelCompatRenderer,
+  createRenderPublisher,
+  renderPublicationTransfers,
+} from '@forgeax/engine-runtime';
 import {
   GlobalTransform,
   propagateTransforms,
   scenePlugin,
   Transform,
 } from '@forgeax/engine-scene';
+import { Terrain } from '@forgeax/engine-terrain';
+import { installTerrainAssetHooks, terrainContribution } from '@forgeax/engine-terrain/assets';
+import { installTerrainRenderHostBridge } from '@forgeax/engine-terrain/render';
 import {
-  type AssetHandle,
   type MaterialAsset,
   ok,
   type TerrainAsset,
@@ -64,22 +70,14 @@ import {
   VolumetricFog,
   VolumetricFogSamplingValue,
 } from '../../../render/src/index';
-import type { Terrain as TerrainComponent } from '../../../terrain/src/index';
 
 vi.mock('@forgeax/engine-render', () => import('../../../render/src/index'));
 vi.mock('@forgeax/engine-render/internal', () => import('../../../render/src/internal'));
 vi.mock('@forgeax/engine-render/kernel', () => import('../../../render/src/kernel/index'));
 
-// Use the exact Terrain component token from RENDER_WORLD_COMPONENTS rather than mocking
-// `@forgeax/engine-terrain`: packages/app does not depend on `@forgeax/engine-terrain`, so
-// `vi.mock('@forgeax/engine-terrain', ...)` cannot intercept `packages/render`'s resolution on
-// a clean workspace without hoisted root symlinks.
-const Terrain = RENDER_WORLD_COMPONENTS.find(
-  (component) => component.name === 'Terrain',
-) as typeof TerrainComponent;
-if (Terrain === undefined) {
-  throw new Error('Terrain component missing from RENDER_WORLD_COMPONENTS');
-}
+// Ensure terrain hooks are installed before tests run.
+installTerrainAssetHooks();
+installTerrainRenderHostBridge();
 
 import { samplerContribution } from '../../../render/src/assets/asset-decoders';
 import {
@@ -88,17 +86,12 @@ import {
   cloudMaterialInstanceKind,
   cloudMaterialKind,
 } from '../../../render/src/cloud/authoring/assets';
-import { cloudIdentity } from '../../../render/src/cloud/authoring/identity';
-import {
-  cloudMediumModule,
-  cloudRendererParameterNames,
-} from '../../../render/src/cloud/authoring/renderer-program';
-import {
-  CLOUD_RENDERER_UNIFORM_ABI_VERSION,
-  type CloudMaterialAsset,
-  type CloudMaterialInstanceAsset,
-} from '../../../render/src/cloud/contracts';
 import { VolumetricCloudLayer } from '../../../render/src/components/volumetric-cloud-layer';
+import {
+  instanceGuid,
+  materialGuid,
+  programFixture,
+} from '../../../runtime/src/__tests__/helpers/volume-material';
 import { createKernelPublishedRendererAdapter } from '../execution/worker-published-kernel-bridge';
 
 function makeCheckerTexture(
@@ -181,6 +174,7 @@ async function renderWorldThroughWorkerBridgeDetailed(
   );
 
   const hostRes = await createKernelCompatRenderer(null, {
+    renderPlugins: [standard3dBrowserPlugin(), cloudSyncPlugin],
     water: appWater.kernel,
     assets: workerAssets,
     width,
@@ -231,6 +225,7 @@ async function renderWorldThroughWorkerBridgeDetailed(
         throw new Error(`adapter.renderer.draw failed: ${drawnRes.error.message}`);
       }
       lastBytes = await readWorkerDisplay(adapter.renderer, drawnRes.value);
+      publisher.recycle(message.revision, renderPublicationTransfers(message)).unwrap();
     }
     const inspection = adapter.renderer.inspect();
     if (opts.checkReplica) {
@@ -656,100 +651,24 @@ describe('Wave 1A P0 Render Worker subsystem parity (Dawn Metal GPU)', () => {
     ).toBeGreaterThan(25);
   }, 60_000);
 
-  it('renders VolumetricCloudLayer with authored evaluateCloudMedium + CloudParameters through Worker bridge', async () => {
-    const assets = new AssetRegistry();
-    assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
-    // Register pass-through decoders so publishRuntimeAssets binds GUIDs cleanly without disk-pack artifact bytes.
-    assets.installDecoder(cloudMaterialKind, {
-      decode: async ({ envelope }) => ({
-        ok: true as const,
-        value: envelope.payload as CloudMaterialAsset,
-      }),
-    });
-    assets.installDecoder(cloudMaterialInstanceKind, {
-      decode: async ({ envelope }) => ({
-        ok: true as const,
-        value: envelope.payload as CloudMaterialInstanceAsset,
-      }),
-    });
+  it('renders VolumetricCloudLayer with a cooked Volume material and instance through Worker bridge', async () => {
+    const { assets } = await programFixture(
+      {
+        cloudColor: { kind: 'vector', default: [0.2, 0.2, 0.2] },
+        density: { kind: 'scalar', default: 0.0025, unit: 'm^-1' },
+      },
+      { cloudColor: [1.0, 0.1, 0.9], density: 0.003 },
+      `fn evaluateVolume(ctx: VolumeContext, p: VolumeParameters, density: vec4f) -> VolumeSample {
+        return VolumeSample(vec3f(p.density), vec3f(0.0), p.cloudColor * p.density, 1.0);
+      }`,
+    );
     const world = new World({ assets });
-
-    const params = {
-      cloudColor: { kind: 'vector', default: [0.2, 0.2, 0.2] as [number, number, number] },
-      density: { kind: 'scalar', default: 0.0025, unit: 'm^-1' as const },
-    } as const;
-    const customCloudSource = /* wgsl */ `
-fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> CloudMediumSample {
-  return CloudMediumSample(params.density, params.cloudColor, vec3<f32>(0.0), 1.0);
-}
-`;
-    const matGuid = '01900000-0000-7000-8000-00000000cccc';
-    const instGuid = '01900000-0000-7000-8000-00000000cccd';
-    const cloudMat: CloudMaterialAsset = {
-      kind: 'cloud-material',
-      version: 2,
-      model: 'program',
-      parameters: params,
-      variants: [
-        {
-          staticValues: {},
-          programIdentity: 'default',
-          artifact: customCloudSource,
-          compilerIdentity: 'test',
-          programDigest: 'worker-cloud-magenta-digest',
-          bindings: [],
-          renderer: {
-            uniformAbiVersion: CLOUD_RENDERER_UNIFORM_ABI_VERSION,
-            artifact: 'renderer-0.wgsl',
-            programDigest: 'worker-cloud-magenta-digest',
-            bindings: [],
-            parameterNames: cloudRendererParameterNames(params),
-          },
-        },
-      ],
-      rendererPrograms: {
-        default: cloudMediumModule(customCloudSource, params, {}),
-      },
-      cookIdentity: 'worker-cloud-magenta',
-    };
-    const cloudInst: CloudMaterialInstanceAsset = {
-      kind: 'cloud-material-instance',
-      version: 1,
-      material: matGuid,
-      parameterIdentity: cloudIdentity(params),
-      overrides: {
-        cloudColor: [1.0, 0.1, 0.9],
-        density: 0.003,
-      },
-    };
-    publishRuntimeAssets(assets, [
-      { guid: matGuid, asset: cloudMat as never },
-      { guid: instGuid, asset: cloudInst as never, refs: [matGuid] },
-    ]);
-    const cloudMatHandle = (await assets.load(matGuid, cloudMaterialKind)).unwrap();
-    const cloudInstHandle = (await assets.load(instGuid, cloudMaterialInstanceKind)).unwrap();
-
+    const material = (await assets.load(materialGuid, cloudMaterialKind)).unwrap();
+    const instance = (await assets.load(instanceGuid, cloudMaterialInstanceKind)).unwrap();
     world
       .spawn({
         component: VolumetricCloudLayer,
-        data: {
-          material: cloudMatHandle as AssetHandle<'cloud-material'>,
-          materialInstance: cloudInstHandle as AssetHandle<'cloud-material-instance'>,
-          enabled: true,
-          bottomMeters: 1500,
-          thicknessMeters: 3000,
-        },
-      })
-      .unwrap();
-    world
-      .spawn({
-        component: DirectionalLight,
-        data: {
-          direction: new Float32Array([0.2, -0.95, 0.2]),
-          color: new Float32Array([1, 1, 1]),
-          intensity: 4.0,
-          castShadow: false,
-        },
+        data: { material, materialInstance: instance, bottomMeters: 1500, thicknessMeters: 3000 },
       })
       .unwrap();
     const eye: [number, number, number] = [0, 10, 0];
@@ -767,7 +686,14 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
         {
           component: Camera,
           data: {
-            ...perspective({ fov: Math.PI / 3, aspect: 1, near: 0.5, far: 1000 }),
+            // The layer starts at 1500 m, beyond this camera's finite mesh culling range.
+            ...perspective({
+              fov: Math.PI / 3,
+              aspect: 1,
+              near: 0.5,
+              far: 1000,
+              infiniteFarPlane: true,
+            }),
             clearColor: new Float32Array([0.05, 0.08, 0.12, 1]),
           },
         },
@@ -775,7 +701,15 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
       .unwrap();
     propagateTransforms(world);
 
-    const px = await renderWorldThroughWorkerBridge(world, assets);
+    const { bytes: px, inspection } = await renderWorldThroughWorkerBridgeDetailed(world, assets, {
+      frames: 3,
+    });
+    const view = Object.values(inspection.cloudLayer ?? {})[0];
+    expect(view?.materialValues.cloudColor).toEqual([1, 0.1, 0.9]);
+    expect(view?.instanceGuid).toBe(instanceGuid);
+    assets.release(instance).unwrap();
+    assets.release(material).unwrap();
+    assets.dispose();
     let r = 0;
     let g = 0;
     let b = 0;

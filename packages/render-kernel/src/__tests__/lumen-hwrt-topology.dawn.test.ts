@@ -61,7 +61,8 @@ describe('Lumen HWRT feature topology on the standard kernel graph', () => {
     expect(passNames).toContain('lumen-hwrt.rc-filter');
     expect(passNames).toContain('lumen-hwrt.rc-finalize');
     expect(passNames).toContain('lumen-hwrt.sp-place');
-    expect(passNames).toContain('lumen-hwrt.sp-adaptive');
+    expect(passNames).toContain('lumen-hwrt.sp-adaptive-mark');
+    expect(passNames).toContain('lumen-hwrt.sp-adaptive-spawn');
     expect(passNames).toContain('lumen-hwrt.sp-gather');
     expect(passNames).toContain('lumen-hwrt.sp-setup-indirect');
     expect(passNames).toContain('lumen-hwrt.sp-trace-hwrt');

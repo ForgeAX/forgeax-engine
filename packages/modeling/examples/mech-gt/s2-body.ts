@@ -1,5 +1,6 @@
 import type { Drawing, DrawingItem } from '@forgeax/engine-modeling/recipes';
-import { type FaceSelector, type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { attachDrawing, extrudeDrawingContour, intersectThreeView, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { CAR, CAR_STATIONS, FRONT_TIRE_DIAMETER, fitX, fitY, fitZ, REAR_TIRE_DIAMETER } from './proportions.ts';

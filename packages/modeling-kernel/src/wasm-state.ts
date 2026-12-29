@@ -1,4 +1,5 @@
 import type {
+  ModelingKernelCoreWasmExports,
   ModelingKernelPolyWasmExports,
   ModelingKernelWasmExports,
   ModelingKernelWasmTier,
@@ -6,6 +7,7 @@ import type {
 import { KernelError } from './result';
 
 export type {
+  ModelingKernelCoreWasmExports,
   ModelingKernelPolyWasmExports,
   ModelingKernelWasmExports,
   ModelingKernelWasmTier,
@@ -19,6 +21,10 @@ export interface ModelingKernelWasmSingleton {
   bundledLoadTier: ModelingKernelWasmTier | undefined;
   defaultEnsurer?: (() => ModelingKernelWasmExports | undefined) | undefined;
   defaultEnsurerTier?: ModelingKernelWasmTier | undefined;
+  solidCachedExports: ModelingKernelCoreWasmExports | undefined;
+  solidExplicitInitialization: boolean;
+  solidBundledLoad: Promise<ModelingKernelCoreWasmExports> | undefined;
+  solidDefaultEnsurer?: (() => ModelingKernelCoreWasmExports | undefined) | undefined;
 }
 
 const WASM_STATE_KEY = Symbol.for('@forgeax/modeling-kernel.wasmState');
@@ -33,6 +39,9 @@ export function wasmSingletonState(): ModelingKernelWasmSingleton {
       explicitInitialization: false,
       bundledLoad: undefined,
       bundledLoadTier: undefined,
+      solidCachedExports: undefined,
+      solidExplicitInitialization: false,
+      solidBundledLoad: undefined,
     };
     host[WASM_STATE_KEY] = current;
   }
@@ -45,6 +54,12 @@ export function registerModelingKernelWasmEnsurer(
   tier: ModelingKernelWasmTier,
 ): void {
   const state = wasmSingletonState();
+  if (tier === 'core') {
+    state.solidDefaultEnsurer = ensurer as unknown as () =>
+      | ModelingKernelCoreWasmExports
+      | undefined;
+    return;
+  }
   if (tier === 'full' || state.defaultEnsurer === undefined) {
     state.defaultEnsurer = ensurer;
     state.defaultEnsurerTier = tier;
@@ -101,8 +116,14 @@ export function probeModelingKernelProtocolInfo(
  * the lightweight `runtime-poly` set, or a custom `partial` feature combination.
  */
 export function detectModelingKernelWasmTier(
-  exports: Partial<ModelingKernelWasmExports>,
+  exports: Partial<ModelingKernelWasmExports & ModelingKernelCoreWasmExports>,
 ): ModelingKernelWasmTier {
+  if (
+    typeof exports.mk_solid_live_count === 'function' &&
+    typeof exports.mk_protocol_invoke !== 'function'
+  ) {
+    return 'core';
+  }
   const hasBakeAbi = typeof exports.mk_mesh_bake_maps === 'function';
   const info = probeModelingKernelProtocolInfo(exports);
   if (info !== undefined && info.protocol === 'FXM1') {
@@ -138,15 +159,25 @@ function liveProtocolArenaHandles(exports: ModelingKernelPolyWasmExports): numbe
 }
 
 /** Count live handle allocations currently residing in the loaded WASM instance's linear memory arenas. */
-export function liveModelingKernelArenaHandles(exports: ModelingKernelPolyWasmExports): number {
+export function liveModelingKernelArenaHandles(
+  exports: ModelingKernelPolyWasmExports | ModelingKernelCoreWasmExports,
+): number {
+  const maybe = exports as Partial<ModelingKernelWasmExports & ModelingKernelCoreWasmExports>;
+  if (
+    typeof maybe.mk_live_meshes !== 'function' &&
+    typeof maybe.mk_solid_live_count === 'function'
+  ) {
+    return maybe.mk_solid_live_count();
+  }
+  const poly = exports as ModelingKernelPolyWasmExports;
   const full = exports as Partial<ModelingKernelWasmExports>;
   const correspondences =
     typeof full.mk_live_correspondences === 'function' ? full.mk_live_correspondences() : 0;
   return (
-    liveProtocolArenaHandles(exports) +
-    exports.mk_live_builders() +
-    exports.mk_live_images() +
-    exports.mk_live_surfaces() +
+    liveProtocolArenaHandles(poly) +
+    poly.mk_live_builders() +
+    poly.mk_live_images() +
+    poly.mk_live_surfaces() +
     correspondences
   );
 }
@@ -163,16 +194,22 @@ export function ensureModelingKernelWasm(): ModelingKernelWasmExports | undefine
   return state.defaultEnsurer?.();
 }
 
-/** Return the loaded WASM tier ('poly' | 'full'), or undefined when no WASM module is loaded. */
+/** Return the loaded WASM tier ('poly' | 'full' | 'partial' | 'core'), or undefined when unloaded. */
 export function getLoadedModelingKernelTier(): ModelingKernelWasmTier | undefined {
   const state = wasmSingletonState();
-  if (state.cachedExports === undefined) return undefined;
-  return state.cachedTier ?? detectModelingKernelWasmTier(state.cachedExports);
+  if (state.cachedExports !== undefined) {
+    return state.cachedTier ?? detectModelingKernelWasmTier(state.cachedExports);
+  }
+  if (state.solidCachedExports !== undefined) {
+    return 'core';
+  }
+  return undefined;
 }
 
 /** Legacy automatic dispatch uses explicit initialization while operators migrate. */
 export function isModelingKernelExplicitlyInitialized(): boolean {
-  return wasmSingletonState().explicitInitialization;
+  const state = wasmSingletonState();
+  return state.explicitInitialization || state.solidExplicitInitialization;
 }
 
 /** Resolve the loaded exports without allocating a success Result or initializing WASM. */
@@ -260,24 +297,53 @@ export function wasmMemoryU32(
 }
 
 /**
- * Unload the singleton modeling-kernel WASM instance once all arena handles are disposed.
- * Throws a `KernelError('kernel-precondition')` if live arena handles remain allocated.
+ * Unload the singleton `runtime-core` solid WASM instance once all solid handles are disposed.
+ * Throws a `KernelError('kernel-precondition')` if live solid handles remain allocated.
  */
-export function unloadModelingKernelWasm(): void {
+export function unloadModelingKernelSolidWasm(): void {
   const state = wasmSingletonState();
-  if (state.cachedExports !== undefined) {
-    const live = liveModelingKernelArenaHandles(state.cachedExports);
+  if (state.solidCachedExports !== undefined) {
+    const live = state.solidCachedExports.mk_solid_live_count();
     if (live > 0) {
       throw new KernelError(
         'kernel-precondition',
         'handles',
-        `Cannot unload modeling-kernel WASM while ${live} arena handle(s) remain allocated.`,
+        `Cannot unload solid modeling-kernel WASM while ${live} arena handle(s) remain allocated.`,
       );
     }
+  }
+  state.solidCachedExports = undefined;
+  state.solidExplicitInitialization = false;
+  state.solidBundledLoad = undefined;
+}
+
+/**
+ * Unload the singleton modeling-kernel WASM instances (legacy/full and solid core) once all
+ * arena handles across both slots are disposed.
+ * Throws a `KernelError('kernel-precondition')` if live arena handles remain allocated.
+ */
+export function unloadModelingKernelWasm(): void {
+  const state = wasmSingletonState();
+  let live = 0;
+  if (state.cachedExports !== undefined) {
+    live += liveModelingKernelArenaHandles(state.cachedExports);
+  }
+  if (state.solidCachedExports !== undefined) {
+    live += state.solidCachedExports.mk_solid_live_count();
+  }
+  if (live > 0) {
+    throw new KernelError(
+      'kernel-precondition',
+      'handles',
+      `Cannot unload modeling-kernel WASM while ${live} arena handle(s) remain allocated.`,
+    );
   }
   state.cachedExports = undefined;
   state.cachedTier = undefined;
   state.explicitInitialization = false;
   state.bundledLoad = undefined;
   state.bundledLoadTier = undefined;
+  state.solidCachedExports = undefined;
+  state.solidExplicitInitialization = false;
+  state.solidBundledLoad = undefined;
 }

@@ -23,6 +23,7 @@ import {
   VIEWPORT_OUTPUT_MODES,
 } from '@forgeax/engine-render';
 import { KernelRenderHost } from '@forgeax/engine-render/kernel';
+import { standard3dPlugin } from '../../../../packages/render-kernel/dist/plugins/standard-3d.mjs';
 import {
   createNativeRenderKernel,
   loadNativeCanvas2DBinding,
@@ -389,6 +390,8 @@ function setupKernelAndHost(cfg) {
   );
   const outputFormat = cfg.headless ? 'rgba8unorm' : (initStats.surfaceFormat ?? 'bgra8unorm');
   const hostRes = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dPlugin()],
+    targetCapabilities: ['webgpu', 'ray-query'],
     headless: cfg.headless,
     shadowMapSize: 2048,
     hdrFormat: 'rgba16float',
@@ -1329,6 +1332,7 @@ function buildFrameRenderOptions(state, deltaSeconds, elapsedSeconds, lumenHandl
     renderPath: state.renderPath,
     mrtGBuffer: lumenHandle !== null,
     renderScale: state.tsrScale,
+    hwrtDirectionalShadow: false,
     virtualShadowMap: state.shadowMode === 'vsm' ? SPONZA_VSM_OPTIONS : false,
     ...(ticketId === undefined ? {} : { readbackTicketId: ticketId }),
   };

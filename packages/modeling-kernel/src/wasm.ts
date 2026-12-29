@@ -3,6 +3,7 @@ import type {
   ModelingKernelWasmExports,
   ModelingKernelWasmTier,
 } from './generated/modeling-kernel-abi';
+import { attachModelingKernelDescriptor } from './plugin-descriptor';
 import {
   assertCanReplaceWasmExports,
   assertCanUpgradePolyToFull,
@@ -103,4 +104,25 @@ export function modelingKernelWasmUrl(): URL {
     return new URL('../dist/modeling_kernel.wasm', import.meta.url);
   }
   return new URL('./modeling_kernel.wasm', import.meta.url);
+}
+
+/** Descriptor plugin for the full Rust/WASM modeling kernel tier. */
+export function modelingKernelWasmPlugin() {
+  return attachModelingKernelDescriptor(
+    {
+      id: 'forgeax.modeling-kernel.wasm',
+      displayName: 'Modeling Kernel Full WASM',
+      realm: 'shared',
+      fallbackGroup: 'forgeax.modeling-kernel',
+      priority: 10,
+      origin: 'engine',
+      summary: 'Full-tier Rust/WASM procedural modeling and baking kernel.',
+    },
+    {
+      name: 'modeling-kernel-wasm',
+      apply() {
+        // WASM initializes lazily via loadModelingKernel() / ensureModelingKernelWasm().
+      },
+    },
+  );
 }

@@ -41,9 +41,9 @@ there. Other components remain in Details.
 | :-- | :-- | :-- |
 | Cloud Layer | `bottomMeters`, `thicknessMeters`, `entryLimitMeters`, `traceLimitMeters` | Metres; layer height means thickness |
 | Cloud Material | `material` | Existing read-only native asset reference |
-| Material Overrides (ForgeaX) | `extinctionOverridePerMeter`, `coverageBias`, `layoutWeight`, `maskWeight`, `profileWeight`, `bodyWeight`, `erosionWeight`, `useDetail` | Extinction in inverse metres; explicit inheritance labels |
-| Motion (ForgeaX) | `windOffsetMeters` | Returned three-component displacement in metres, not wind speed |
-| Rendering and Advanced (ForgeaX) | `enabled`, `viewSampleCountScale`, `stopTransmittance`, `skipEmpty`, `diagnosticMode`, `diagnosticPixelX`, `diagnosticPixelY` | Initially collapsed; sample scale and transmittance threshold are dimensionless |
+| Material Overrides (ForgeAX) | `extinctionOverridePerMeter`, `coverageBias`, `layoutWeight`, `maskWeight`, `profileWeight`, `bodyWeight`, `erosionWeight`, `useDetail` | Extinction in inverse metres; explicit inheritance labels |
+| Motion (ForgeAX) | `windOffsetMeters` | Returned three-component displacement in metres, not wind speed |
+| Rendering and Advanced (ForgeAX) | `enabled`, `viewSampleCountScale`, `stopTransmittance`, `skipEmpty`, `diagnosticMode`, `diagnosticPixelX`, `diagnosticPixelY` | Initially collapsed; sample scale and transmittance threshold are dimensionless |
 
 An extinction or weight value of `-1`, coverage bias of `-2`, or detail variant
 of `2` displays **Inherit material**. Its tooltip and copy action retain the

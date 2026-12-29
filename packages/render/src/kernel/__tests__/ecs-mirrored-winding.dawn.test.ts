@@ -5,6 +5,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createMeshBuilder } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { Camera, perspective } from '../../components/camera';
@@ -37,7 +38,11 @@ describe('EcsSceneSource negative-scale mirrored winding real-GPU [dawn]', () =>
         device.addEventListener('uncapturederror', (e) => uncapturedErrors.push(e.error));
       },
     });
-    const host = KernelRenderHost.create(kernel, { width: 96, height: 96 }).unwrap();
+    const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
+      width: 96,
+      height: 96,
+    }).unwrap();
     try {
       const assets = new AssetRegistry();
       const world = new World({ assets });

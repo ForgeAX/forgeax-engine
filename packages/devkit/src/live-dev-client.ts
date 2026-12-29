@@ -15,7 +15,11 @@ import {
   extractRootCause,
   formatLiveNotReadyHint,
 } from './failure-summary.js';
-import type { ProjectChildStructuredError } from './live-dev-guards.js';
+import {
+  formatShaderErrorHint,
+  isDuplicateShaderErrorText,
+  type ProjectChildStructuredError,
+} from './live-dev-guards.js';
 import {
   acquireStartLock,
   changedLiveOptions,
@@ -34,7 +38,6 @@ import { materializeViteDevPort } from './loopback.js';
 import { runStateDirectory } from './run-snapshot.js';
 import { DEV_PREPARATION_TIMEOUT_MS } from './startup-budget.js';
 import { traceDevStartup } from './startup-timing.js';
-import type { BrowserCarrierAdapter, BrowserCarrierRunIdentity } from './tools/display-carrier.js';
 import type { CommandError, CommandResult } from './types.js';
 import { completeCommand, rejectCommand } from './types.js';
 
@@ -65,8 +68,6 @@ export interface LiveDevDaemonClientOptions {
   readonly animation?: AnimationPlaybackOptions;
   readonly rhiCapture?: boolean;
   readonly port?: number;
-  readonly carrier?: BrowserCarrierAdapter;
-  readonly carrierRun?: BrowserCarrierRunIdentity;
 }
 
 export interface LiveDevSessionFile {
@@ -90,7 +91,6 @@ export interface LiveStartOptions
   > {
   /** Explicit process-local composition; never sent through detached CLI arguments. */
   readonly inProcess?: {
-    readonly carrier?: BrowserCarrierAdapter;
     readonly signal: AbortSignal;
     /** Attach the actual daemon lifetime to the embedding owner's existing cleanup. */
     readonly onStart?: (closed: Promise<void>) => void;
@@ -129,8 +129,68 @@ export async function readStartupBudget(
   return { ok: true, value: policy.value === undefined ? fallback : policy.value };
 }
 
+const READ_ONLY_PACK_SOURCE_PATTERN =
+  /(?:node_modules[\\/]@forgeax[\\/]|dependencies[\\/][^\\/]+[\\/]|@forgeax[\\/][^\\/\s"'`]+[\\/]content[\\/]|canonical-kit[\\/])[^\s"'`]*\.(?:pack\.ts|pack\.json|wgsl|glb|gltf|png|hdr)/i;
+const READ_ONLY_PATH_FIELD_PATTERN =
+  /(?:^|[\\/])(?:node_modules[\\/]@forgeax[\\/]|dependencies[\\/][^\\/]+[\\/]|@forgeax[\\/][^\\/]+[\\/]content[\\/]|canonical-kit[\\/])|^@forgeax[\\/]/i;
+const READ_ONLY_PATH_KEYS = new Set(['path', 'sourcePath', 'filePath', 'sourceKey', 'packagePath']);
+
+export function isReadOnlyLibraryFailure(value: unknown, depth = 0): boolean {
+  if (value === null || value === undefined || depth > 8) return false;
+  if (typeof value === 'string') return READ_ONLY_PACK_SOURCE_PATTERN.test(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => isReadOnlyLibraryFailure(item, depth + 1));
+  }
+  if (typeof value !== 'object') return false;
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (
+      READ_ONLY_PATH_KEYS.has(key) &&
+      typeof entry === 'string' &&
+      READ_ONLY_PATH_FIELD_PATTERN.test(entry)
+    ) {
+      return true;
+    }
+    if (isReadOnlyLibraryFailure(entry, depth + 1)) return true;
+  }
+  return false;
+}
+
+function rejectShaderReadyFailure(
+  value: {
+    readonly phase?: string;
+    readonly error?: string;
+    readonly errorDetail?: ProjectChildStructuredError;
+    readonly shaderError: LatchedShaderError;
+  } & Record<string, unknown>,
+): unknown {
+  const {
+    shaderError,
+    errorDetail: _dedupedErrorDetail,
+    error: rawStatusError,
+    ...restStatus
+  } = value;
+  const hint = formatShaderErrorHint(rawStatusError ?? shaderError.message);
+  const keepStatusError =
+    typeof rawStatusError === 'string' &&
+    rawStatusError.trim().length > 0 &&
+    !rawStatusError.includes('\n') &&
+    rawStatusError.length <= 220 &&
+    rawStatusError !== hint &&
+    !isDuplicateShaderErrorText(rawStatusError, shaderError.message);
+  const statusSummary = keepStatusError ? { ...restStatus, error: rawStatusError } : restStatus;
+  return rejectCommand(
+    commandError('live-render-failed', hint, {
+      shaderError,
+      status: statusSummary,
+    }),
+  );
+}
+
 /** A successful lifecycle operation means controls can run now. */
-export function readyResult(result: unknown): unknown {
+export function readyResult(
+  result: unknown,
+  options: { readonly snapshot?: boolean } = {},
+): unknown {
   const response = result as {
     ok: boolean;
     value?: {
@@ -142,21 +202,22 @@ export function readyResult(result: unknown): unknown {
   };
   if (!response.ok || response.value?.phase === 'ready') return result;
   if (response.value?.shaderError !== undefined) {
-    return rejectCommand(
-      commandError(
-        'live-render-failed',
-        response.value.error ?? response.value.shaderError.message,
-        {
-          shaderError: response.value.shaderError,
-          status: response.value,
-        },
-      ),
+    return rejectShaderReadyFailure(
+      response.value as Parameters<typeof rejectShaderReadyFailure>[0],
     );
   }
   const rootCause = extractRootCause(response.value?.errorDetail ?? response.value?.error);
   const baseHint =
     response.value?.error ?? 'The owner is not ready; inspect dev status before retrying.';
-  const hint = formatLiveNotReadyHint(rootCause, baseHint, response.value?.phase);
+  const suppressEditHint =
+    options.snapshot === true ||
+    isReadOnlyLibraryFailure(response.value?.errorDetail) ||
+    isReadOnlyLibraryFailure(response.value?.error);
+  const hint = formatLiveNotReadyHint(
+    rootCause,
+    baseHint,
+    suppressEditHint ? undefined : response.value?.phase,
+  );
   const compactErrorDetail =
     response.value?.errorDetail === undefined
       ? undefined
@@ -519,6 +580,23 @@ async function stopRecordedOwner(root: string, snapshot: boolean): Promise<unkno
   if (record.kind === 'record') {
     const response = await stopOwnerRequest(record.session);
     if (response !== undefined) {
+      if (processAlive(record.session.pid)) {
+        const kind = await liveDaemonProcess(record.session.pid, await projectRootSpellings(root));
+        if (kind === 'daemon' && !(await exited(record.session.pid, 10_000))) {
+          if (!(await terminateLiveDaemon(record.session.pid))) {
+            return {
+              ok: false,
+              error: commandError(
+                'live-unreachable',
+                'The live daemon acknowledged stop but did not exit.',
+                { pid: record.session.pid, endpoint: record.session.endpoint },
+              ),
+            };
+          }
+        }
+      }
+      await removeSessionRecord(root, snapshot, record.session);
+      await terminateOrphanOwners(root, snapshot);
       if (snapshot) await clearDeadRunClaim(root).catch(() => {});
       return response;
     }
@@ -548,18 +626,28 @@ async function sendToRecordedOwner(
   const snapshot = options.snapshot;
   const record = await readSessionRecord(root, snapshot);
   if (record.kind !== 'record') {
+    const isRhiCapture = operation === 'rhi/capture';
     const result =
       operation === 'observe'
         ? { ok: true, value: { status: { root, phase: 'stopped' }, image: null, logs: [] } }
         : rejectCommand(
             commandError(
               'live-not-running',
-              'Start the live execution owner for this project; static project preview serves sealed files and cannot accept live commands.',
+              isRhiCapture
+                ? 'Start the live execution owner with --rhi-capture true for this project before capturing RHI work; static project preview serves sealed files and cannot accept live commands.'
+                : 'Start the live execution owner for this project; static project preview serves sealed files and cannot accept live commands.',
               {
                 root,
                 operation,
                 executionOwner: snapshot ? 'run' : 'dev',
-                start: ['forgeax', snapshot ? 'run' : 'dev', 'start', '--root', root],
+                start: [
+                  'forgeax',
+                  snapshot ? 'run' : 'dev',
+                  'start',
+                  '--root',
+                  root,
+                  ...(isRhiCapture ? ['--rhi-capture', 'true'] : []),
+                ],
               },
             ),
           );
@@ -683,6 +771,18 @@ async function ownStartupTimeout(
   );
 }
 
+async function reapFailedSnapshotDaemon(root: string, childPid: number | undefined): Promise<void> {
+  await stopRecordedOwner(root, true).catch(() => {});
+  if (childPid !== undefined && processAlive(childPid)) {
+    const kind = await liveDaemonProcess(childPid, await projectRootSpellings(root)).catch(
+      () => 'other' as const,
+    );
+    if (kind === 'daemon') await terminateLiveDaemon(childPid).catch(() => {});
+  }
+  await removeLiveDevSession(root, { snapshot: true }).catch(() => {});
+  await clearDeadRunClaim(root).catch(() => {});
+}
+
 async function startDetached(
   root: string,
   options: LiveStartOptions,
@@ -732,12 +832,19 @@ async function startDetached(
         phase !== undefined &&
         !ownerTransitioning(phase) &&
         !(await ownStartupTimeout(root, options, status, child.pid, port))
-      )
-        return readyResult(status);
+      ) {
+        if (options.snapshot === true && phase !== 'ready') {
+          await reapFailedSnapshotDaemon(root, child.pid);
+        }
+        return readyResult(status, { snapshot: options.snapshot === true });
+      }
     } catch {
       // The daemon may not have published its session file yet.
     }
     await new Promise((resolveDelay) => setTimeout(resolveDelay, LIVE_DEV_POLL_INTERVAL_MS));
+  }
+  if (options.snapshot === true) {
+    await reapFailedSnapshotDaemon(root, child.pid);
   }
   return startTimeout();
 }
@@ -800,7 +907,9 @@ export function createLiveDevClient<TStatus, TOperation extends string>(
     try {
       decision = await inspectOwner(root, snapshot, requestedOptions(options));
       if (decision.action === 'reuse')
-        return readyResult(await awaitExistingOwner(root, options, decision.status));
+        return readyResult(await awaitExistingOwner(root, options, decision.status), {
+          snapshot,
+        });
       if (decision.action === 'none') await terminateOrphanOwners(root, snapshot);
       else {
         const failure = await retireOwner(root, snapshot, decision.session, decision.reachable);

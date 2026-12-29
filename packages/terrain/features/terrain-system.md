@@ -7,11 +7,13 @@
 ## Minimal Usage
 
 ```ts
+import { InstanceBatcher } from '@forgeax/engine/geometry';
 import { Materials } from '@forgeax/engine/render';
 import { Transform } from '@forgeax/engine/scene';
 import {
+  scatterOnTerrain,
   Terrain,
-  terrainSampleHeight,
+  terrainSampleWorld,
   terrainWeightsFromSlopeHeight,
 } from '@forgeax/engine/terrain';
 
@@ -54,33 +56,47 @@ const terrainHandle = assets
     heights,
     weights,
     layers: [
-      { material: grassMat, blend: 'weight', period: 16 },
-      { material: rockMat, blend: 'weight', period: 12 },
+      { material: grassMat, blend: 'weight', period: 16, macroPeriod: 64, macroVariation: 0.35 },
+      { material: rockMat, blend: 'weight', period: 12, projection: 'triplanar', triplanarSharpness: 6, macroPeriod: 48, macroVariation: 0.4 },
     ],
   })
   .unwrap();
 
+const origin = [-((columns - 1) * spacing) / 2, 0, -((rows - 1) * spacing) / 2] as const;
 world.components.register(Terrain);
 world.spawn(
-  { component: Transform, data: { pos: [-((columns - 1) * spacing) / 2, 0, -((rows - 1) * spacing) / 2] } },
+  { component: Transform, data: { pos: [...origin] } },
   { component: Terrain, data: { asset: terrainHandle } },
 ).unwrap();
 
-// 5. Query exact terrain elevation in local sample coordinates for prop grounding
+// 5. Query exact world surface data and scatter grounded instanced props
 const terrainAsset = assets.read(terrainHandle).unwrap();
-const yAtCenter = terrainSampleHeight(terrainAsset, (columns - 1) / 2, (rows - 1) / 2);
+const centerSample = terrainSampleWorld(terrainAsset, 0, 0, origin);
+const placements = scatterOnTerrain(terrainAsset, {
+  origin,
+  spacing: 6,
+  seed: 42,
+  layerIndex: 0,
+  minLayerWeight: 0.4,
+  maxSlope: 0.25,
+  alignToNormal: 0.3,
+  scaleRange: [0.85, 1.25],
+}).unwrap();
+const batch = new InstanceBatcher();
+for (const p of placements) batch.add(p).unwrap();
 ```
 
 ## Parameters & Defaults
 
 | API / Budget | Role & Defaults | Notes |
 |:--|:--|:--|
-| `Terrain` component | ECS terrain owner (`asset`, optional `forcedLod`) | Binds heightfield atlas, world extents, section grid, and PBR splat layers; `Transform` must be translation-only |
+| `Terrain` component | ECS terrain owner (`asset`, `lod0Diameter`, `forcedLod`) | Binds heightfield atlas, crack-free camera-distance section LOD, and PBR splat layers; `Transform` must be translation-only. `lod0Diameter` (default `1`) is a **dimensionless screen threshold** where **smaller keeps LOD 0 farther** (e.g. `0.5` doubles LOD 0 range) and **larger coarsens sooner** — never pass world metres |
 | `assets.create({ kind: 'terrain', ... })` | Runtime terrain cooker | Derives height/weight mip atlases, LOD grid meshes, and section materials synchronously; supports live `assets.update` and `assets.writeRange` height patches |
 | `terrainWeightsFromSlopeHeight` | Normalized splat weight generator | Maps `heights` + ordered `{ minHeight, maxHeight, heightBlend, minSlope, maxSlope, slopeBlend, weight }` rules to a `Float32Array` summing to `1.0` per sample |
-| `terrainSampleHeight` | Bilinear CPU height query | Returns exact terrain Y height in metres matching GPU vertex placement and Rapier collision |
-| `validateTerrain` / `terrainDerivedLayoutValid` | Structural contract check | Validates dimensions, `subsectionVertices` (power-of-two `2..128`), finite heights, and normalized weights (`sum == 1` within `1e-5`) |
-| Layer contract | Standard PBR base channels | Supports `baseColor`, `metallic`, `roughness`, `emissive`, `emissiveIntensity`, `occlusionStrength`, `normalScale`, and bare 2D `rgba8unorm`/`rgba8unorm-srgb` textures (`<= 1024px` per axis); up to 4 active layers per subsection (`weights`) or up to 32 (`ids`) |
+| `terrainSampleWorld` / `terrainHeight` / `terrainNormal` / `terrainSlope` / `terrainLayerWeights` | Deterministic CPU surface queries | Returns exact terrain height, smooth/triangle unit normal, slope (`1 - normal.y`), and bilinear layer weights matching GPU rendering and Rapier collision |
+| `scatterOnTerrain` | Deterministic prop/foliage scatter kernel | Jittered-grid placement filtered by layer weight, elevation, slope, bounds, circular exclusions, optional `densityFn(x, z, normal, layerWeight)`, `accept(placement)`, and independent vertical `scaleYRange`; outputs `{ pos, quat, scale, normal, slope, layerWeight }` directly accepted by `InstanceBatcher.add` |
+| Layer contract | Standard PBR + optional `projection`, macro anti-tiling & `ids` height/detail blend | Supports `baseColor`, `metallic`, `roughness`, `emissive`, `emissiveIntensity`, `occlusionStrength`, `normalScale`, 2D RGBA8 textures (`<= 1024px`), per-layer `projection: 'triplanar'` (`triplanarSharpness` in `[1, 16]`), rotated-UV `macroPeriod` + `macroVariation` (`[0, 1]`), plus `blend: 'height'` and `weightDetail` on both `weights` and `ids` encodings |
+| Custom terrain surface | Optional `surfaceWgsl` & `surfaceParams` on terrain asset | Post-blend WGSL modifier `fn evaluate_terrain_surface(in: TerrainSurfaceInput, base: TerrainSurface) -> TerrainSurface` receiving `worldPos`, `localPos`, `geomNormal`, `slope`, `viewDir`, `time`, `layerIndices`, `layerWeights`, `dominantLayer`, `params`, plus `terrainLayerWeight(in, idx)` before Standard PBR lighting on WebGPU and WebGL2 |
 | Closure budgets | `<= 4,194,304` height samples; source textures `<= 1024` per axis; `<= 128 MiB` distinct active source image bytes | Oversized heightfields or non-normalized weights fail validation early |
 
 ## Limits & Diagnostics

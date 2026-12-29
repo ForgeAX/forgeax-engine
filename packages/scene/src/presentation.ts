@@ -50,11 +50,10 @@ interface Presentation extends Pose {
   cache: Map<EntityHandle, CachedPose>;
   source: StateProjection;
   members: Map<number, EntityHandle>;
-  moving: Set<EntityHandle>;
-  captures: Set<number>;
-  active: Set<EntityHandle>;
-  next: Set<EntityHandle>;
-  pending: Set<EntityHandle>;
+  moving: EntityHandle[];
+  captures: number[];
+  active: Map<EntityHandle, number>;
+  activeStamp: number;
   path: EntityHandle[];
   visited: Set<EntityHandle>;
   visit: number;
@@ -106,14 +105,24 @@ function validHistory(
   entity: EntityHandle,
   history: History,
   scratch: Pose,
+  tick: number,
 ): boolean {
   if (
     !world.hasComponent(entity, Transform) ||
-    history.tick !== world.getResource(FixedTime).tick ||
+    history.tick !== tick ||
     history.parent !== parent(world, entity)
   )
     return false;
   return readPose(world, entity, scratch) && samePose(history.current, scratch);
+}
+
+function interpolationAlpha(world: World): number {
+  const fixed = world.getResource(FixedTime);
+  // Render one base step behind simulation. A merged catch-up spans
+  // stepDelta between the captured poses, so offset into that wider interval.
+  const delta = fixed.delta;
+  const span = Math.max(delta, fixed.stepDelta ?? delta);
+  return Math.max(0, Math.min(1, (fixed.overstep + span - delta) / span));
 }
 
 function refresh(world: World, state: Presentation): void {
@@ -146,7 +155,6 @@ function refreshedState(world: World): Presentation | undefined {
 
 function dropHistoryEntry(state: Presentation, entity: EntityHandle, index?: number): void {
   state.history.delete(entity);
-  state.moving.delete(entity);
   if (index !== undefined) state.members.delete(index);
 }
 
@@ -154,13 +162,17 @@ function dropHistoryEntry(state: Presentation, entity: EntityHandle, index?: num
 function buildPresentationPath(world: World, entity: EntityHandle, state: Presentation): number {
   const { path, visited } = state;
   let length = 0;
-  visited.clear();
+  let clearedVisited = false;
   const visit = ++state.visit;
   let cursor: EntityHandle | undefined = entity;
   while (cursor !== undefined) {
     if (!world.hasComponent(cursor, Transform)) return -1;
     const cached = state.cache.get(cursor);
     if (cached === undefined) {
+      if (!clearedVisited) {
+        visited.clear();
+        clearedVisited = true;
+      }
       if (visited.has(cursor)) return -1;
       visited.add(cursor);
     } else {
@@ -174,16 +186,33 @@ function buildPresentationPath(world: World, entity: EntityHandle, state: Presen
   return length;
 }
 
-function sample(world: World, entity: EntityHandle, state: Presentation): Mat4 | undefined {
+function composeCurrentLocalPose(
+  world: World,
+  node: EntityHandle,
+  state: Presentation,
+  out: Mat4,
+): void {
+  if (readPose(world, node, state)) {
+    mat4.compose(out, state.pos, state.rotation, state.scale);
+  } else {
+    const local = world.get(node, Transform).unwrap();
+    mat4.compose(out, local.pos, local.quat, local.scale);
+  }
+}
+
+function sample(
+  world: World,
+  entity: EntityHandle,
+  state: Presentation,
+  precomputedAlpha?: number,
+  precomputedTick?: number,
+): Mat4 | undefined {
   const pathLength = buildPresentationPath(world, entity, state);
   if (pathLength < 0) return undefined;
   const path = state.path;
   let resolved: Mat4 | undefined;
-  const fixed = world.getResource(FixedTime);
-  // Render one base step behind simulation. A merged catch-up spans
-  // stepDelta between the captured poses, so offset into that wider interval.
-  const span = Math.max(fixed.delta, fixed.stepDelta ?? fixed.delta);
-  const alpha = Math.max(0, Math.min(1, (fixed.overstep + span - fixed.delta) / span));
+  let alpha = precomputedAlpha;
+  let tick = precomputedTick;
   for (let index = pathLength - 1; index >= 0; index -= 1) {
     const node = path[index];
     if (node === undefined) continue;
@@ -197,28 +226,25 @@ function sample(world: World, entity: EntityHandle, state: Presentation): Mat4 |
       state.cache.set(node, cached);
     }
     const history = state.history.get(node);
-    if (
-      history !== undefined &&
-      world.hasComponent(node, TransformInterpolation) &&
-      validHistory(world, node, history, state)
-    ) {
-      for (let axis = 0; axis < 3; axis += 1) {
-        state.pos[axis] =
-          (history.previous.pos[axis] ?? 0) +
-          ((history.current.pos[axis] ?? 0) - (history.previous.pos[axis] ?? 0)) * alpha;
-        state.scale[axis] =
-          (history.previous.scale[axis] ?? 1) +
-          ((history.current.scale[axis] ?? 1) - (history.previous.scale[axis] ?? 1)) * alpha;
-      }
-      quat.slerp(state.rotation, history.previous.rotation, history.current.rotation, alpha);
-      mat4.compose(cached.local, state.pos, state.rotation, state.scale);
-    } else {
-      if (readPose(world, node, state)) {
+    if (history !== undefined && world.hasComponent(node, TransformInterpolation)) {
+      if (tick === undefined) tick = world.getResource(FixedTime).tick;
+      if (validHistory(world, node, history, state, tick)) {
+        if (alpha === undefined) alpha = interpolationAlpha(world);
+        for (let axis = 0; axis < 3; axis += 1) {
+          state.pos[axis] =
+            (history.previous.pos[axis] ?? 0) +
+            ((history.current.pos[axis] ?? 0) - (history.previous.pos[axis] ?? 0)) * alpha;
+          state.scale[axis] =
+            (history.previous.scale[axis] ?? 1) +
+            ((history.current.scale[axis] ?? 1) - (history.previous.scale[axis] ?? 1)) * alpha;
+        }
+        quat.slerp(state.rotation, history.previous.rotation, history.current.rotation, alpha);
         mat4.compose(cached.local, state.pos, state.rotation, state.scale);
       } else {
-        const local = world.get(node, Transform).unwrap();
-        mat4.compose(cached.local, local.pos, local.quat, local.scale);
+        composeCurrentLocalPose(world, node, state, cached.local);
       }
+    } else {
+      composeCurrentLocalPose(world, node, state, cached.local);
     }
     if (resolved === undefined) cached.matrix.set(cached.local);
     else mat4.multiply(cached.matrix, resolved, cached.local);
@@ -386,28 +412,32 @@ function capture(world: World, state: Presentation, before: boolean): void {
   const tick = world.getResource(FixedTime).tick;
   if (before) {
     // A stopped writer still owes one final settlement of its previous pose.
-    for (const entity of state.moving) {
-      const history = state.history.get(entity);
+    const moving = state.moving;
+    for (let cursor = 0; cursor < moving.length; cursor++) {
+      const history = state.history.get(moving[cursor] as EntityHandle);
       if (history !== undefined) copyPose(history.current, history.previous);
     }
-    state.moving.clear();
-    state.captures.clear();
+    moving.length = 0;
+    state.captures.length = 0;
   }
   const batch = state.source.read();
-  // Indexed and callback iteration: capture runs once per tick, where a for-of
-  // over the mixed Array/Set source would allocate an iterator result per index.
+  // Indexed iteration avoids allocating Set/Array iterator objects per tick.
   const indices = batch.indices;
-  for (let cursor = 0; cursor < indices.length; cursor++)
-    state.captures.add(indices[cursor] as number);
-  if (before)
+  const captures = state.captures;
+  if (before) {
+    for (let cursor = 0; cursor < indices.length; cursor++) {
+      const index = indices[cursor] as number;
+      captures.push(index);
+      captureMember(world, state, index, true, tick);
+    }
+  } else {
     for (let cursor = 0; cursor < indices.length; cursor++)
-      captureMember(world, state, indices[cursor] as number, before, tick);
-  else
-    state.captures.forEach((index) => {
-      captureMember(world, state, index, before, tick);
-    });
+      captureMember(world, state, indices[cursor] as number, false, tick);
+    for (let cursor = 0; cursor < captures.length; cursor++)
+      captureMember(world, state, captures[cursor] as number, false, tick);
+    captures.length = 0;
+  }
   batch.accept();
-  if (!before) state.captures.clear();
   state.version += 1;
 }
 
@@ -446,36 +476,48 @@ function captureMember(
   history.tick = tick;
   state.history.set(entity, history);
   state.members.set(index, entity);
-  if (!before && !samePose(history.previous, history.current)) state.moving.add(entity);
+  if (!before && !samePose(history.previous, history.current)) state.moving.push(entity);
 }
 
 /** Called by the existing Update propagation owner, after simulation matrices settle. */
 export function publishPresentationTransforms(world: World): void {
   const state = refreshedState(world);
   if (state === undefined) return;
-  const { pending, next } = state;
-  pending.clear();
-  next.clear();
-  for (const entity of state.active) pending.add(entity);
-  for (const entity of state.moving) {
+  const { active, moving } = state;
+  if (active.size === 0 && moving.length === 0) {
+    state.epoch = readMutationEpoch(world);
+    state.prepared = state.version;
+    return;
+  }
+  // Read the fixed clock once for the entire publish pass so sample() does not
+  // invoke resource lookup and boxing getters per entity.
+  const fixed = world.getResource(FixedTime);
+  const tick = fixed.tick;
+  const delta = fixed.delta;
+  const span = Math.max(delta, fixed.stepDelta ?? delta);
+  const alpha = Math.max(0, Math.min(1, (fixed.overstep + span - delta) / span));
+  const stamp = ++state.activeStamp;
+  const path = state.path;
+  const read = world[worldRead];
+  for (let cursor = 0; cursor < moving.length; cursor++) {
+    const entity = moving[cursor] as EntityHandle;
     const history = state.history.get(entity);
     if (
       history === undefined ||
       !world.hasComponent(entity, TransformInterpolation) ||
       samePose(history.previous, history.current) ||
-      !validHistory(world, entity, history, state)
+      !validHistory(world, entity, history, state, tick)
     )
       continue;
-    const path = state.path;
     let length = 1;
     path[0] = entity;
     while (length > 0) {
       const node = path[--length];
       if (node === undefined) break;
-      if (next.has(node)) continue;
-      next.add(node);
-      pending.add(node);
-      const read = world[worldRead];
+      if (active.get(node) === stamp) continue;
+      // Overwrite existing entries in place; stale ones are deleted after this walk
+      // so the Map never drops to 0 and shrinks during rotation.
+      active.set(node, stamp);
       const childCount = read.getArrayLength(node, Children, 'entities');
       if (childCount !== undefined)
         for (let index = 0; index < childCount; index += 1) {
@@ -484,18 +526,37 @@ export function publishPresentationTransforms(world: World): void {
         }
     }
   }
-  for (const entity of pending) {
-    if (world[worldRead].copyArray(entity, GlobalTransform, 'presentation', state.published) !== 16)
-      continue;
-    const candidate = next.has(entity)
-      ? sample(world, entity, state)
-      : readRenderArrayView(world, entity, GlobalTransform, 'world');
+  let stoppedWorld: Float32Array | undefined;
+  active.forEach((entryStamp, entity) => {
+    if (read.copyArray(entity, GlobalTransform, 'presentation', state.published) !== 16) {
+      if (entryStamp !== stamp) active.delete(entity);
+      return;
+    }
+    let candidate: ArrayLike<number> | undefined;
+    if (entryStamp === stamp) {
+      candidate = sample(world, entity, state, alpha, tick);
+    } else {
+      if (world.frameArena.isActive) {
+        if (stoppedWorld === undefined) {
+          const allocated = world.frameArena.alloc(Float32Array, 16);
+          if (allocated.ok) stoppedWorld = allocated.value;
+        }
+        if (stoppedWorld !== undefined) {
+          candidate =
+            read.copyArray(entity, GlobalTransform, 'world', stoppedWorld) === 16
+              ? stoppedWorld
+              : undefined;
+        } else {
+          candidate = readRenderArrayView(world, entity, GlobalTransform, 'world');
+        }
+      } else {
+        candidate = readRenderArrayView(world, entity, GlobalTransform, 'world');
+      }
+      active.delete(entity);
+    }
     if (candidate !== undefined && !equal(state.published, candidate))
       world.setArrayRange(entity, GlobalTransform, 'presentation', 0, candidate).unwrap();
-  }
-  const previous = state.active;
-  state.active = next;
-  state.next = previous;
+  });
   state.epoch = readMutationEpoch(world);
   state.prepared = state.version;
 }
@@ -510,11 +571,10 @@ export function registerTransformInterpolation(world: World): () => void {
       [TransformInterpolation],
     ),
     members: new Map(),
-    moving: new Set(),
-    captures: new Set(),
-    active: new Set(),
-    next: new Set(),
-    pending: new Set(),
+    moving: [],
+    captures: [],
+    active: new Map(),
+    activeStamp: 0,
     path: [],
     visited: new Set(),
     visit: 0,
@@ -532,6 +592,7 @@ export function registerTransformInterpolation(world: World): () => void {
   presentations.set(world, state);
   const systemToken1 = defineSystem({
     name: 'captureTransformPrevious',
+    commands: 'none',
     before: [FixedUpdate],
     queries: [],
     fn: () => capture(world, state, true),
@@ -539,6 +600,7 @@ export function registerTransformInterpolation(world: World): () => void {
   world.addSystem(FixedUpdate, systemToken1).unwrap();
   const systemToken2 = defineSystem({
     name: 'captureTransformCurrent',
+    commands: 'none',
     after: [FixedUpdate],
     queries: [],
     fn: () => capture(world, state, false),

@@ -1,5 +1,3 @@
-import './render/world-publication.js';
-
 export {
   WaterBuoyancy,
   WaterBuoyancyCompletion,

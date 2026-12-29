@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import { ok } from '../errors.js';
 import { KernelRenderGraphBuilder } from '../graph/builder.js';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import type {
   KernelGraphTextureHandle,
   KernelRasterPassDescriptor,
@@ -22,6 +23,7 @@ import type {
   TextureId,
 } from '../handles.js';
 import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
+import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
 import { addSrpMidAndTransparentPhase } from '../srp/stages/common-passes.js';
 import {
   allocateDesktopForwardTargets,
@@ -435,6 +437,188 @@ describe('R29-05 Defect #1 — Forward SLW pre-water HZB inline-SSR & bitmask is
         }
       }
       expect(foundPatchedSlwView).toBe(true);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  it('omits KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT without forwardInlineSsr and never binds unwritten front-layer textures when disabled', () => {
+    for (const hasTransmission of [false, true]) {
+      const inner = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+      let transparentDesc: KernelRasterPassDescriptor<KernelStandardPipelineFrame> | undefined;
+      const proxy = new Proxy(inner, {
+        get(target, prop, receiver) {
+          if (prop === 'addRasterPass') {
+            return (
+              name: string,
+              desc: KernelRasterPassDescriptor<KernelStandardPipelineFrame>,
+            ) => {
+              if (name === 'standard-forward-transparent') transparentDesc = desc;
+              return target.addRasterPass(name, desc);
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      }) as KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+
+      const topology: KernelStandardGraphTopology = {
+        supportsScene4Bgl: true,
+        supportsCompute: true,
+        deferredPath: true,
+        hasTransparent: true,
+        hasTransmission,
+        forwardInlineSsr: false,
+        hdrFormat: 'rgba16float',
+        outputFormat: 'rgba8unorm',
+        headless: true,
+        surfaceWidth: 128,
+        surfaceHeight: 128,
+      };
+      const allocated = allocateDesktopForwardTargets(proxy, topology, [], {}).unwrap();
+      const lumenHzb = proxy.createTexture('test-lumen-hzb', { format: 'rgba16float' }).unwrap();
+      const frontDepth = proxy.createTexture('test-fl-depth', { format: 'r32float' }).unwrap();
+      const frontRefl = proxy.createTexture('test-fl-refl', { format: 'rgba16float' }).unwrap();
+      let reflOn = true;
+      let frontLayerOn = false;
+      allocated.targets.setExtra?.('lumenHzbRaw', lumenHzb);
+      allocated.targets.setExtraMeta?.('lumenReflectionsActive', () => reflOn);
+      allocated.targets.setExtraMeta?.('lumenSecondaryReflInstaller', () =>
+        ok({
+          reflTex: frontRefl,
+          frontDepthTex: frontDepth,
+          isActive: () => reflOn && frontLayerOn,
+        }),
+      );
+
+      expect(
+        addSrpMidAndTransparentPhase({
+          builder: proxy,
+          topology,
+          features: [],
+          excludedFeatures: [],
+          allocated,
+          isMsaa: false,
+          compositeOnly: false,
+        }).ok,
+      ).toBe(true);
+      expect(transparentDesc).toBeDefined();
+
+      const runPrepare = () => {
+        const bound = new Map<number, KernelGraphTextureHandle>();
+        const mockRes = {
+          beginBindingSet: () => ({
+            bindTexture: () => {},
+            finish: () => 55 as BindingSetId,
+          }),
+          bindTexture: (_b: unknown, slot: number, handle: KernelGraphTextureHandle) => {
+            bound.set(slot, handle);
+          },
+          writeUniform: () => ({ offset: 0, length: 0 }),
+        };
+        const frame = {
+          supportsScene4Bgl: true,
+          camera: { position: [0, 2, 5] as const },
+          customTransparentDraws: [],
+        } as unknown as KernelStandardPipelineFrame;
+        transparentDesc?.prepare?.(frame, mockRes as never);
+        return bound;
+      };
+
+      // Epic default / High tier (reflectionsEnabled=true, frontLayer=false): never bind unwritten front-layer or opaque HZB.
+      const flOff = runPrepare();
+      expect(flOff.get(3)).toBeUndefined();
+      expect(flOff.get(4)).toBeUndefined();
+
+      // Hot-switch to GI=ON + Refl=OFF without forwardInlineSsr: never bind opaque HZB or backdrop for forced inline SSR.
+      reflOn = false;
+      const reflOff = runPrepare();
+      expect(reflOff.get(3)).toBeUndefined();
+      expect(reflOff.get(4)).toBeUndefined();
+
+      // Cinematic / Front-Layer enabled: dynamically binds live front-layer depth + reflection textures.
+      reflOn = true;
+      frontLayerOn = true;
+      const flOn = runPrepare();
+      expect(flOn.get(3)).toBe(frontDepth);
+      expect(flOn.get(4)).toBe(frontRefl);
+    }
+
+    // Verify KernelStandardSceneRenderer omits Bit 1 (KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT) on deferred Lumen without forwardInlineSsr.
+    let nextId = 10;
+    let lastUniformBytes = new Uint8Array(0);
+    const assets = {
+      createTexture: () => ok(nextId++ as TextureId),
+      destroyTexture: () => {},
+      writeTexture: () => ok(undefined),
+      createBuffer: () => ok(nextId++ as BufferId),
+      destroyBuffer: () => {},
+      writeBuffer: () => ok(undefined),
+      createSampler: () => ok(nextId++ as SamplerId),
+      destroySampler: () => {},
+      registerShaderProgram: () => ok(nextId++ as ShaderProgramId),
+      destroyShaderProgram: () => {},
+      createMaterial: () => ok(nextId++ as MaterialId),
+      destroyMaterial: () => {},
+      updateMaterialParams: () => ok(undefined),
+      createMesh: () => ok(nextId++ as MeshId),
+      destroyMesh: () => {},
+      setSceneLtcTextures: () => {},
+      setSceneShadowArrays: () => {},
+      setScenePlanarReflection: () => {},
+    };
+    const kernel = {
+      backendKind: 'webgpu',
+      supportsScene4Bgl: () => true,
+      supportsCompute: () => true,
+      supportsStorageTexture: () => true,
+      supportsDepth32FloatStencil8: () => true,
+      supportsRg11b10ufloatRenderable: () => true,
+      beginFrame: () => ok(new FrameRecorder()),
+      cull: () => ok({ cullId: 1 as CullId, visibleCount: 1 }),
+      submitFrame: (rec: FrameRecorder) => {
+        lastUniformBytes = rec.uniformDataSlice.slice();
+        return ok({ submitId: 1 });
+      },
+      assets,
+    } as unknown as Parameters<typeof KernelStandardSceneRenderer.create>[0];
+
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      outputFormat: 'bgra8unorm',
+      headless: true,
+    }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [deferredPipelinePlugin]);
+    try {
+      expect(
+        renderer.registerFeature({
+          name: 'kernel.lumen-hwrt',
+          stage: 'after-opaque',
+          install: () => ok(undefined),
+          getOpaqueIndirectOwnership: () => ({ diffuse: true, specular: true }),
+        }).ok,
+      ).toBe(true);
+      const vp = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      expect(
+        renderer.renderFrame({
+          width: 128,
+          height: 128,
+          deferredPath: true,
+          mrtGBuffer: true,
+          camera: { position: [0, 2, 5] as const, near: 0.1, far: 100, viewProj: vp },
+          lights: [],
+          objects: [],
+        }).ok,
+      ).toBe(true);
+      const mainViewU32 = new Uint32Array(
+        lastUniformBytes.buffer,
+        lastUniformBytes.byteOffset,
+        VIEW_UNIFORM_BYTES / 4,
+      );
+      const metaW = mainViewU32[SUBSURFACE_META_W_U32_OFFSET] ?? 0;
+      expect(metaW & 1).toBe(1);
+      expect(metaW & 2).toBe(0);
+      expect(metaW & 4).toBe(4);
+      expect(metaW & 8).toBe(8);
     } finally {
       renderer.dispose();
     }

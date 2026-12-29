@@ -1,5 +1,5 @@
 import { meshVolume, resolveCurveSpec } from '@forgeax/engine-modeling/recipes';
-import { sel } from '@forgeax/engine-modeling';
+import { sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { CAR } from '../../mech-gt/proportions.ts';
 import { BOARD, buildBody, FIT_TOLERANCE, WHEELS } from '../body.ts';

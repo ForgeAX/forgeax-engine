@@ -1,5 +1,6 @@
 import { World } from '@forgeax/engine-ecs';
 import { Camera, DirectionalLight, perspective, TONEMAP_ACES_FILMIC } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it, vi } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -30,6 +31,7 @@ describe('kernel compat renderer: UI paint sources and render target authoring',
     const paintCalls: Array<{ readonly width: number; readonly height: number }> = [];
     let emitBadSize = false;
     const created = await createKernelCompatRenderer(null, {
+      renderPlugins: [standard3dBrowserPlugin()],
       width: 16,
       height: 16,
       ui: {
@@ -75,6 +77,7 @@ describe('kernel compat renderer: UI paint sources and render target authoring',
     // Neither a viewport-sized input image nor a blank placeholder is a rasterized frame.
     const sparseHost = (
       await createKernelCompatRenderer(null, {
+        renderPlugins: [standard3dBrowserPlugin()],
         width: 16,
         height: 16,
         ui: {
@@ -114,6 +117,7 @@ describe('kernel compat renderer: UI paint sources and render target authoring',
 
   it('implements RenderTargetAuthoring lifecycle and extendedLighting / bindGroupCounts / debugDrawHost diagnostics', async () => {
     const created = await createKernelCompatRenderer(null, {
+      renderPlugins: [standard3dBrowserPlugin()],
       width: 64,
       height: 64,
     });

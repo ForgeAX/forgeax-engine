@@ -29,6 +29,7 @@ import {
 } from '../rhi-debug/manifest.js';
 import { type AssetAddOptions, type BuildOptions, completeCommand, failCommand } from '../types.js';
 import { createWorkspaceLiveTools, liveExecutionOptions } from '../workspace-live-tools.js';
+import { enhanceHistoryArtifactReadTools } from './history-artifact-tool.js';
 
 export const PLAY_CONTEXT_REFERENCE: Readonly<Record<keyof PlayContext, string>> = {
   page: 'page: playwright Page (native DOM queries the helpers do not cover)',
@@ -218,6 +219,20 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
     },
     ['realm', 'guid'],
   ),
+  'project.analyze': schema({
+    ...root,
+    ...props(string, 'base outDir html'),
+    target: enumStr(['browser', 'wechat', 'native']),
+    runtime: described(
+      boolean,
+      'Serve the built browser output over loopback HTTP and capture boot wire bytes and errors in headless Chromium.',
+    ),
+    keepOutDir: described(
+      boolean,
+      'Retain the generated analysis build directory when outDir is omitted.',
+    ),
+    json: boolean,
+  }),
   'project.check': rootJson,
   'project.test': rootJson,
   'project.package': schema({
@@ -516,6 +531,12 @@ const PROJECT_COMMANDS: readonly (readonly [string, string, string, ProjectComma
     'Initialize project',
     'Initializes the local project and its dependencies.',
     'initCommand',
+  ],
+  [
+    'project.analyze',
+    'Analyze project',
+    'Builds the project with a read-only modularity observer and emits a modularity MRI report (plus optional offline HTML and runtime Chromium probe).',
+    'analyzeCommand',
   ],
   [
     'project.check',
@@ -882,7 +903,7 @@ export function createCoreUnifiedCommandContributions(
       'host',
       { schema: commandSchemas.api },
     ),
-    ...createOperationHistoryTools(projectRoot),
+    ...enhanceHistoryArtifactReadTools(createOperationHistoryTools(projectRoot), projectRoot),
     ...(['list', 'import', 'browse'] as const).map((operation) =>
       command(
         `project.${operation}`,

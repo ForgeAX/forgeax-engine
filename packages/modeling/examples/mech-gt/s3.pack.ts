@@ -1,5 +1,5 @@
 import { AnimationPlayer, AnimationTargetId } from '@forgeax/engine-animation';
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 import { definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { ChildOf, Name, Transform } from '@forgeax/engine-scene';

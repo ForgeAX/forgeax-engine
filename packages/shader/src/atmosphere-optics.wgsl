@@ -10,22 +10,13 @@ struct AtmosphereOpticalSample {
   extinction: vec3<f32>,
   rayleigh: vec3<f32>,
   mie: vec3<f32>,
+  ozone: vec3f,
 };
 struct AtmosphereTransport {
   luminance: vec3<f32>,
   transmittance: vec3<f32>,
 };
 const ATMOSPHERE_PI: f32 = 3.141592653589793;
-
-// Scattered sky light is driven by the sun's luminance, not its authored hue.
-// The medium already reddens a low sun through its own transmittance; a warm
-// tint multiplied over the blue Rayleigh sky would cancel the blue and turn it
-// grey. Direct light, the visible disc and Fog in-scatter keep the authored
-// colour. A neutral (grey or white) sun passes through bit-for-bit.
-fn atmosphere_sun_luminance(light: vec3<f32>) -> vec3<f32> {
-  if light.r == light.g && light.g == light.b { return light; }
-  return vec3<f32>(dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));
-}
 
 fn atmosphere_position(m: AtmosphereMedium, worldPosition: vec3<f32>) -> vec3<f32> {
   return worldPosition * 0.001 - m.originRadius.xyz + vec3<f32>(0.0, m.originRadius.w, 0.0);
@@ -39,7 +30,7 @@ fn atmosphere_medium(m: AtmosphereMedium, p: vec3<f32>) -> AtmosphereOpticalSamp
   let densityM = exp(-h / m.mie.z);
   let s = vec3<f32>(m.mie.x * densityM);
   let a = m.absorption.rgb * max(0.0, 1.0 - abs(h - m.absorption.w) / m.ground.w);
-  return AtmosphereOpticalSample(r + s + vec3<f32>(m.mie.y * densityM) + a, r, s);
+  return AtmosphereOpticalSample(r + s + vec3<f32>(m.mie.y * densityM) + a, r, s, a);
 }
 fn atmosphere_sphere(p: vec3<f32>, direction: vec3<f32>, radius: f32) -> vec2<f32> {
   let b = dot(p, direction);
@@ -127,7 +118,7 @@ texture_2d<f32>
     position += sun*interval.x;
   }
   let uv=atmosphere_transmittance_uv(m,position,sun);
-  return atmosphere_table_sample(lut,filtering,atmosphere_sub_uv(uv,atmosphere_table_dimensions(lut,0u)),0u);
+  return atmosphere_table_sample(lut,filtering,saturate(uv),0u);
 }
 // Directional-light ground reference in planet-local Y-up coordinates, independent of the observer.
 fn atmosphere_ground_solar_transmittance(m: AtmosphereMedium, sun: vec3<f32>, lut: texture_2d<f32>, filtering: sampler) -> vec3<f32> {
@@ -146,10 +137,28 @@ texture_2d<f32>
 , filtering: sampler) -> vec3<f32> {
   let mu=dot(normalize(p),sun);
   let uv=vec2<f32>(mu*0.5+0.5,atmosphere_height(m,p)/m.geometry.x);
-  return atmosphere_table_sample(lut,filtering,atmosphere_sub_uv(uv,atmosphere_table_dimensions(lut,1u)),1u)*m.geometry.y;
+  return atmosphere_table_sample(lut,filtering,saturate(uv),1u);
 }
-// Sky View, AP, capture and direct reference all use this finite-segment kernel.
-fn atmosphere_integrate_with_sampling(m: AtmosphereMedium, origin: vec3<f32>, direction: vec3<f32>, distance: f32, sun: vec3<f32>, irradiance: vec3<f32>, transmittance:
+
+// SkyAtmosphere.usf, IntegrateSingleScatteredLuminance. The separate species
+// share the full-spectrum throughput, but keep independent transmittances.
+struct AtmosphereIncident {
+  direction: vec3f,
+  illuminance: vec3f,
+}
+struct AtmosphereScattering {
+  combined: AtmosphereTransport,
+  ray: AtmosphereTransport,
+  mie: AtmosphereTransport,
+}
+fn atmosphere_isotropic_or_phased(mu: f32, g: f32, phase: bool) -> vec2f {
+  if !phase { return vec2f(1.0 / (4.0 * ATMOSPHERE_PI)); }
+  return vec2f(atmosphere_rayleigh_phase(mu), atmosphere_mie_phase(mu, g));
+}
+
+fn atmosphere_integrate_lights(m: AtmosphereMedium, origin: vec3f, direction: vec3f, distance: f32,
+  light: AtmosphereIncident, second: AtmosphereIncident,
+  transmittance:
 #ifdef STORAGE_BUFFER_AVAILABLE
 texture_2d<f32>
 #else
@@ -169,56 +178,72 @@ texture_2d<u32>
 texture_2d<f32>
 #endif
 #endif
-, filtering: sampler, sampleCount: u32, opticalScale: f32, phases: vec2<f32>, quadratic: bool) -> AtmosphereTransport {
-  let interval=atmosphere_interval(m,origin,direction,distance);
-  var result=AtmosphereTransport(vec3<f32>(0.0),vec3<f32>(1.0));
-  let count=max(sampleCount,1u);
-  let length=interval.y-interval.x;
-  let phaseR=phases.x;
-  let phaseM=phases.y;
-  for(var i=0u;i<count;i+=1u) {
-    let t0 = f32(i) / f32(count);
-    let t1 = f32(i + 1u) / f32(count);
-    let begin = select(t0, t0 * t0, quadratic) * length;
-    let end = select(t1, t1 * t1, quadratic) * length;
-    let step=end-begin;
-    let p=origin+direction*(interval.x + begin + step * select(0.3, 0.5, quadratic));
-    let medium=atmosphere_medium(m,p);
-    let solar=atmosphere_solar_transmittance(m,p,sun,transmittance,filtering)*atmosphere_scene_visibility(m,p);
-    let multi=atmosphere_multi_source(m,p,sun,multiple,filtering);
-    let source=irradiance*(solar*(medium.rayleigh*phaseR+medium.mie*phaseM)+multi*(medium.rayleigh+medium.mie));
-    result.luminance += result.transmittance*source*atmosphere_segment(medium.extinction,step*opticalScale);
-    result.transmittance *= exp(-medium.extinction*step*opticalScale);
+, filtering: sampler, sampleCount: f32, opticalScale: f32, phase: bool, variable: bool
+#ifdef ATMOSPHERE_CLOUD_PASS
+, sampleOffset:f32
+#endif
+) -> AtmosphereScattering {
+#ifndef ATMOSPHERE_CLOUD_PASS
+  let sampleOffset = 0.3;
+#endif
+  let interval = atmosphere_interval(m, origin, direction, distance);
+  let span = interval.y - interval.x;
+  let count = max(sampleCount, 1.0);
+  let whole = floor(count);
+  let fullLength = span * whole / count;
+  let phase0 = atmosphere_isotropic_or_phased(dot(direction,light.direction), m.mie.w, phase);
+  let phase1 = atmosphere_isotropic_or_phased(dot(direction,second.direction), m.mie.w, phase);
+  let empty = AtmosphereTransport(vec3f(0.0), vec3f(1.0));
+  var combined = empty;
+  var ray = empty;
+  var mie = empty;
+  for (var i = 0.0; i < count; i += 1.0) {
+    var ds = span / count;
+    var t = span * (i + sampleOffset) / count;
+    if variable {
+      let t0 = i / whole;
+      let t1 = (i + 1.0) / whole;
+      let start = fullLength * t0 * t0;
+      ds = select(fullLength * t1 * t1, span, t1 > 1.0) - start;
+      t = start + ds * sampleOffset;
+    }
+    let p = origin + direction * (interval.x + t);
+    let medium = atmosphere_medium(m, p);
+    let solar = atmosphere_solar_transmittance(m,p,light.direction,transmittance,filtering)
+      * atmosphere_scene_visibility(m,p);
+    var multi = atmosphere_multi_source(m,p,light.direction,multiple,filtering);
+#ifdef ATMOSPHERE_TABLE_SHADOW
+    multi *= atmosphere_map_visibility(m,p,skyOcclusion,1u);
+#endif
+    var sourceR = light.illuminance * (solar * phase0.x + multi);
+    var sourceM = light.illuminance * (solar * phase0.y + multi);
+    if any(second.illuminance > vec3f(0.0)) {
+      var solar1 = atmosphere_solar_transmittance(m,p,second.direction,transmittance,filtering);
+#ifdef ATMOSPHERE_TABLE_SHADOW
+      solar1 *= atmosphere_map_visibility(m,p,secondaryShadow,0u);
+#endif
+      let multi1 = atmosphere_multi_source(m,p,second.direction,multiple,filtering);
+      sourceR += second.illuminance * (solar1 * phase1.x + multi1);
+      sourceM += second.illuminance * (solar1 * phase1.y + multi1);
+    }
+    sourceR *= medium.rayleigh;
+    sourceM *= medium.mie;
+    let opticalLength = ds * opticalScale;
+    let tr = exp(-medium.extinction * opticalLength);
+    let extinction = max(medium.extinction, vec3f(1e-9));
+    let source = sourceR + sourceM;
+    combined.luminance += combined.transmittance * ((source - source * tr) / extinction);
+    ray.luminance += combined.transmittance * ((sourceR - sourceR * tr) / extinction);
+    mie.luminance += combined.transmittance * ((sourceM - sourceM * tr) / extinction);
+    combined.transmittance *= tr;
+    ray.transmittance *= exp(-(medium.rayleigh + medium.ozone) * opticalLength);
+    mie.transmittance *= exp(-(medium.extinction - medium.rayleigh) * opticalLength);
   }
-  return result;
+  return AtmosphereScattering(combined, ray, mie);
 }
 
-fn atmosphere_integrate_phases(m: AtmosphereMedium, origin: vec3<f32>, direction: vec3<f32>, distance: f32, sun: vec3<f32>, irradiance: vec3<f32>, transmittance:
-#ifdef STORAGE_BUFFER_AVAILABLE
-texture_2d<f32>
-#else
-#ifdef CLUSTER_FORWARD_AVAILABLE
-texture_2d<u32>
-#else
-texture_2d<f32>
-#endif
-#endif
-, multiple:
-#ifdef STORAGE_BUFFER_AVAILABLE
-texture_2d<f32>
-#else
-#ifdef CLUSTER_FORWARD_AVAILABLE
-texture_2d<u32>
-#else
-texture_2d<f32>
-#endif
-#endif
-, filtering: sampler, sampleCount: u32, opticalScale: f32, phases: vec2<f32>) -> AtmosphereTransport {
-  return atmosphere_integrate_with_sampling(m, origin, direction, distance, sun, irradiance,
-    transmittance, multiple, filtering, sampleCount, opticalScale, phases, true);
-}
-
-fn atmosphere_integrate(m: AtmosphereMedium, origin: vec3<f32>, direction: vec3<f32>, distance: f32, sun: vec3<f32>, irradiance: vec3<f32>, transmittance:
+fn atmosphere_integrate(m: AtmosphereMedium, origin: vec3f, direction: vec3f, distance: f32,
+  sun: vec3f, irradiance: vec3f, transmittance:
 #ifdef STORAGE_BUFFER_AVAILABLE
 texture_2d<f32>
 #else
@@ -239,6 +264,11 @@ texture_2d<f32>
 #endif
 #endif
 , filtering: sampler, sampleCount: u32, opticalScale: f32) -> AtmosphereTransport {
-  let mu=dot(direction,sun);
-  return atmosphere_integrate_phases(m,origin,direction,distance,sun,irradiance,transmittance,multiple,filtering,sampleCount,opticalScale,vec2<f32>(atmosphere_rayleigh_phase(mu),atmosphere_mie_phase(mu,m.mie.w)));
+  return atmosphere_integrate_lights(m,origin,direction,distance,
+    AtmosphereIncident(sun,irradiance),AtmosphereIncident(sun,vec3f(0.0)),
+    transmittance,multiple,filtering,f32(sampleCount),opticalScale,true,true
+#ifdef ATMOSPHERE_CLOUD_PASS
+    , 0.3
+#endif
+    ).combined;
 }

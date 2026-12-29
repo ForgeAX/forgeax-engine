@@ -16,6 +16,8 @@ export default defineConfig({
     'src/host-data.ts',
     'src/kernel/index.ts',
     'src/tasks.ts',
+    'src/cloud/plugin.ts',
+    'src/glyph/index.ts',
   ],
   splitting: true,
   esbuildPlugins: [{ name: 'wgsl-source', setup(build) {

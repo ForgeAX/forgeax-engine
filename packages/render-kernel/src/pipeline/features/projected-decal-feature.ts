@@ -17,4 +17,4 @@ export {
   WGSL_DECAL_PROJECT_DEFERRED_COMPACT,
   WGSL_DECAL_PROJECT_DEFERRED_FULL,
   WGSL_DECAL_PROJECT_DEPTH,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-decals';

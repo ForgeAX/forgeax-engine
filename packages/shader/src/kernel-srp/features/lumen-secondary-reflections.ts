@@ -10,6 +10,7 @@ import {
   type KernelAssetApi,
   type KernelGraphBufferHandle,
   type KernelGraphTextureHandle,
+  type KernelGraphTextureViewHandle,
   type KernelRenderGraphBuilderLike,
   SORT_FRONT_TO_BACK,
 } from '../kernel-interfaces.js';
@@ -24,6 +25,7 @@ import {
   type ShaderProgramId,
   type TextureId,
 } from '../kernel-primitives.js';
+import { resolveShaderForPass } from '../pass-shader-resolution.js';
 import { applyPassViewportScissor } from '../standard-graph-passes.js';
 import type { TemporalHistorySlot } from '../temporal-history.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
@@ -37,9 +39,15 @@ import {
   type LumenCustomHitShaders,
 } from './lumen-custom-hit.js';
 import {
+  LUMEN_REFL_FLAG_SECONDARY,
+  LUMEN_REFL_FLAG_SKIP_DENOISE,
+  LUMEN_UNIFORM_BYTES,
+} from './lumen-hwrt-uniforms.js';
+import {
   addLumenReflHwrtAndPbrHitPasses,
   computeReflTileCounts,
   computeReflTraceExtent,
+  type LumenCloudShadowBinder,
   type LumenReflectionDownsampleFactor,
   type LumenReflPbrHitPassContext,
   type LumenReflTileBuffers,
@@ -50,9 +58,6 @@ import {
 const COLOR_DOMAIN_LINEAR_HDR = 1;
 const DRAW_FLAG_INSTANCING = 1;
 const PASS_ATTACHMENT_ID_LUMEN_FRONT_LAYER = 14;
-const LUMEN_UNIFORM_BYTES = 880;
-const REFL_FLAG_SECONDARY = 1 << 1;
-const REFL_FLAG_SKIP_DENOISE = 1 << 2;
 
 /**
  * Lightweight 4-BGL `LAYOUT_FAMILY_DEPTH_POSITION_ONLY` prepass shader (zero material texture
@@ -172,9 +177,13 @@ export const LUMEN_TRANSLUCENCY_RC_ATLAS_HEIGHT = 388;
  * Packs a combined 256x388 rgba16float atlas for Forward Transparent & OIT passes (bound at
  * `@group(2) @binding(19) t_ssao_mask` with zero BGL/SSBO changes):
  * - y in [0, 128):   32x32x32 camera-centered diffuse translucency GI volume
- * - y in [128, 256): Clipmap 0 (8x8x8 probes, 2.5m spacing, 6x6+2 octahedral) RC glossy radiance
- * - y in [256, 384): Clipmap 1 (8x8x8 probes, 7.5m spacing, 6x6+2 octahedral) RC glossy radiance
+ * - y in [128, 256): Clipmap 0 (8x8x8 probes, 3.0m spacing / +-12m, 6x6+2 oct) raw RC radiance
+ * - y in [256, 384): Clipmap 1 (8x8x8 probes, 12.0m spacing / +-48m, 6x6+2 oct) raw RC radiance
  * - y == 384, x == 0: live metadata `(maxReflectionRoughness, reflectionsIntensity, rcActive, 0)`
+ *
+ * Bakes raw un-parallaxed probe radiance from the opaque 4-clipmap RC so forward/OIT consumers
+ * (`lumen-translucency-rc-refl.wgsl`) apply a SINGLE exact parallax correction
+ * (`ReprojectionRadiusScale = 10.0 * sqrt(3) * spacing`) with solid-angle `CorrectionFactor`.
  */
 export const WGSL_LUMEN_TRANSLUCENCY_RC_REFL = /* wgsl */ `
 ${LUMEN_SHARED_COMMON_WGSL}
@@ -227,12 +236,14 @@ fn tr_rc_sample_clipmap_radiance(wp: vec3<f32>, rd: vec3<f32>, clipmap: u32) -> 
         if (vis_w <= 1e-4) {
           continue;
         }
-        let samp = SampleRadianceCacheProbeWithParallaxCorrection(p_idx, probe_pos, wp, rd, spacing);
+        // Bake raw un-parallaxed probe radiance to eliminate double-parallax distortion;
+        // lumen-translucency-rc-refl.wgsl applies single exact parallax + CorrectionFactor.
+        let samp = sample_rc_probe_radiance(p_idx, rd);
         if (samp.a <= 0.0005) {
           continue;
         }
         let w = trilin * vis_w * saturate(rc_meta[p_idx].world_offset_valid.w);
-        rad_sum += samp.rgb * w;
+        rad_sum += max(samp.rgb, vec3<f32>(0.0)) * w;
         w_sum += w;
       }
     }
@@ -296,7 +307,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let is_outer = rc_y >= 128;
   let local_y = select(rc_y, rc_y - 128, is_outer);
-  let spacing = select(2.5, 7.5, is_outer);
+  let spacing = select(3.0, 12.0, is_outer);
   let half_ext = spacing * 4.0;
   let origin = floor((u_lumen.cam_pos_maxdist.xyz - vec3<f32>(half_ext)) / spacing) * spacing;
   let tile_x = px.x >> 3;
@@ -314,6 +325,121 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let s = tr_rc_eval_world_radiance(probe_wp, rd);
   let rad = min(max(s.rgb * max(u_lumen.refl_params.x, 0.0), vec3<f32>(0.0)), vec3<f32>(65000.0));
   textureStore(out_rc_atlas, px, vec4<f32>(rad, s.a));
+}
+`;
+
+/**
+ * UE 5.9.0 LumenTranslucencyRadianceCacheMarkShaders.usf:
+ * Lightweight translucent-surface opaque Radiance Cache marking pass (run BEFORE `rc-update-used`)
+ * so transparent surfaces floating in open air mark surrounding opaque RC probes instead of
+ * dropping to unshadowed outdoor SkyLight IBL.
+ * - `cs_mark_from_depth`: marks opaque RC from a translucent depth map (with HZB occlusion test).
+ * - `cs_mark_clipmap_frustum`: 1024-thread (16 WG) fallback marking in-frustum, HZB-visible cells
+ *   of the 2 translucency RC clipmaps (3m / 12m) when no pre-RC translucent depth map is available.
+ */
+export const WGSL_LUMEN_TRANSLUCENCY_MARK_RC = /* wgsl */ `
+${LUMEN_SHARED_COMMON_WGSL}
+
+@group(0) @binding(0) var<uniform> u_lumen: LumenUniforms;
+@group(0) @binding(1) var<uniform> u_rc: RcUniforms;
+@group(0) @binding(2) var t_hzb: texture_2d<f32>;
+@group(0) @binding(3) var t_tr_depth: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read_write> rc_indir_curr: array<u32>;
+
+fn tr_mark_rc_trilinear(wp: vec3<f32>, clipmap: u32) -> f32 {
+  let res = i32(u_rc.params0.x);
+  let origin_f = u_rc.clipmap_origin[clipmap];
+  let origin_cell = vec3<i32>(round(origin_f.xyz));
+  let spacing = origin_f.w;
+  let f = wp / spacing - vec3<f32>(origin_cell) - vec3<f32>(0.5);
+  let max_c = f32(res - 1);
+  if (f.x < 0.0 || f.x > max_c || f.y < 0.0 || f.y > max_c || f.z < 0.0 || f.z > max_c) {
+    return -1.0;
+  }
+  let base = vec3<i32>(floor(f));
+  for (var dz = 0; dz <= 1; dz = dz + 1) {
+    for (var dy = 0; dy <= 1; dy = dy + 1) {
+      for (var dx = 0; dx <= 1; dx = dx + 1) {
+        let lc = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(res - 1));
+        rc_indir_curr[rc_indir_index(lc, clipmap, u_rc.params0.x)] = RC_USED_PROBE_INDEX;
+      }
+    }
+  }
+  return min(min(f.x, max_c - f.x), min(min(f.y, max_c - f.y), min(f.z, max_c - f.z)));
+}
+
+fn tr_mark_world_pos(wp: vec3<f32>, clipmap_dither: f32) {
+  let num_clipmaps = u_rc.params0.y;
+  for (var c: u32 = 0u; c < num_clipmaps; c = c + 1u) {
+    let edge = tr_mark_rc_trilinear(wp, c);
+    if (edge >= 0.0) {
+      if (edge < 4.0 * clipmap_dither && c + 1u < num_clipmaps) {
+        let _m = tr_mark_rc_trilinear(wp, c + 1u);
+      }
+      return;
+    }
+  }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_mark_from_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (u_rc.params2.y == 0u || u_lumen.refl_params.z < 0.5 || u_lumen.gi_params.z < 0.5) {
+    return;
+  }
+  let dims = vec2<i32>(textureDimensions(t_tr_depth, 0));
+  let px = vec2<i32>(gid.xy);
+  if (px.x >= dims.x || px.y >= dims.y) {
+    return;
+  }
+  let tr_z = textureLoad(t_tr_depth, px, 0).r;
+  if (tr_z <= 0.0) {
+    return;
+  }
+  let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / max(vec2<f32>(dims), vec2<f32>(1.0));
+  let hzb_furthest = lumen_hzb_load_mip(t_hzb, uv, 2).x;
+  if (hzb_furthest > 0.0 && tr_z < hzb_furthest * 0.995) {
+    return;
+  }
+  let wp = lumen_reconstruct_world(uv, tr_z, u_lumen.inv_view_proj);
+  let frame_u = u32(u_lumen.screen_frame.z);
+  let dither = lumen_ign(vec2<f32>(px) + vec2<f32>(0.5), f32(frame_u & 7u));
+  tr_mark_world_pos(wp, dither);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_mark_clipmap_frustum(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (u_rc.params2.y == 0u || u_lumen.refl_params.z < 0.5 || u_lumen.gi_params.z < 0.5) {
+    return;
+  }
+  let idx = gid.x;
+  if (idx >= 1024u) {
+    return;
+  }
+  let is_outer = idx >= 512u;
+  let local_idx = idx & 511u;
+  let spacing = select(3.0, 12.0, is_outer);
+  let half_ext = spacing * 4.0;
+  let origin = floor((u_lumen.cam_pos_maxdist.xyz - vec3<f32>(half_ext)) / spacing) * spacing;
+  let vx = local_idx & 7u;
+  let vy = (local_idx >> 3u) & 7u;
+  let vz = (local_idx >> 6u) & 7u;
+  let wp = origin + (vec3<f32>(f32(vx), f32(vy), f32(vz)) + vec3<f32>(0.5)) * spacing;
+
+  let clip = u_lumen.view_proj * vec4<f32>(wp, 1.0);
+  if (clip.w <= 0.05) {
+    return;
+  }
+  let ndc = clip.xyz / clip.w;
+  if (abs(ndc.x) > 1.15 || abs(ndc.y) > 1.15 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+    return;
+  }
+  let uv = saturate(vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5));
+  let hzb_furthest = lumen_hzb_load_mip(t_hzb, uv, 3).x;
+  // Reverse-Z: mark only probes in front of opaque Furthest-HZB (open air visible to camera).
+  if (hzb_furthest > 0.0 && ndc.z < hzb_furthest * 0.95) {
+    return;
+  }
+  tr_mark_world_pos(wp, 0.5);
 }
 `;
 
@@ -381,7 +507,7 @@ export interface LumenSlwDeferredGbufferSource {
 export interface LumenSecondaryReflResult {
   readonly reflTex: KernelGraphTextureHandle;
   readonly frontDepthTex: KernelGraphTextureHandle;
-  readonly isActive?: (() => boolean) | undefined;
+  readonly isActive?: ((frame?: KernelStandardPipelineFrame) => boolean) | undefined;
 }
 
 export type LumenSecondaryReflInstaller = (
@@ -402,11 +528,12 @@ export interface LumenSecondaryReflContext {
   readonly name: string;
   readonly assets: KernelAssetApi;
   readonly isReflActive: (frame?: KernelStandardPipelineFrame) => boolean;
+  readonly isFarFieldEnabled?: ((frame?: KernelStandardPipelineFrame) => boolean) | undefined;
   readonly fullSizeDesc?: LumenSecondarySizeDesc | undefined;
   readonly halfSizeDesc?: LumenSecondarySizeDesc | undefined;
   readonly getUbo: () => { readonly offset: number; readonly length: number };
   /**
-   * Optional primary 880-byte `LumenUniforms` backing bytes. When provided, each secondary pass
+   * Optional primary `LumenUniforms` backing bytes (944 B). When provided, each secondary pass
    * (`slw` / `front-layer`) uploads its own UBO slice with exact `refl_extra.x = downsampleFactor`,
    * `refl_extra.y = maxReflRays`, and `refl_extra.w = reflFlags` (fixing shared-UBO mismatch).
    */
@@ -462,7 +589,10 @@ export interface LumenSecondaryReflContext {
     readonly giGeomRead: KernelGraphTextureHandle;
     readonly sceneVelocity: KernelGraphTextureHandle;
     readonly dummyReflRead: KernelGraphTextureHandle;
+    readonly opaqueGbufNormal?: KernelGraphTextureHandle | undefined;
+    readonly opaqueDepthView?: KernelGraphTextureViewHandle | undefined;
     readonly rcFinalIrr: KernelGraphTextureHandle;
+    readonly rcFinalRad?: KernelGraphTextureHandle | undefined;
     readonly rcOcc: KernelGraphTextureHandle;
     readonly rcUbo: KernelGraphBufferHandle;
     readonly rcIndir: KernelGraphBufferHandle;
@@ -474,6 +604,7 @@ export interface LumenSecondaryReflContext {
     readonly reflIndirectArgs: KernelGraphBufferHandle;
     readonly atmoIblCube?: KernelGraphTextureHandle | undefined;
     readonly lightFunctionAtlas?: KernelGraphTextureHandle | undefined;
+    readonly cloudShadowMap?: KernelGraphTextureHandle | undefined;
   };
   readonly acquireHistory: (
     key: string,
@@ -499,6 +630,7 @@ export interface LumenSecondaryReflContext {
     b: BindingSetBuilder,
     startSlot: number,
   ) => void;
+  readonly bindCloudShadow?: LumenCloudShadowBinder | undefined;
   readonly getPrepassShader: (
     kind: 'slw' | 'front-layer',
     depthFormat: GPUTextureFormat,
@@ -589,9 +721,13 @@ function createSecondaryUboAccessor(
       secUboBytes.set(src.subarray(0, Math.min(src.byteLength, LUMEN_UNIFORM_BYTES)));
       const { rw, rh } = resolveSecondaryDims(ctx, frame, scale);
       const { maxReflRays } = computeReflTraceExtent(rw, rh, secDs);
-      const prevFlags = Math.round(secUboF32[211] ?? 0) & 1;
+      const prevFlags =
+        Math.round(secUboF32[211] ?? 0) &
+        ~(LUMEN_REFL_FLAG_SECONDARY | LUMEN_REFL_FLAG_SKIP_DENOISE);
       const secFlags =
-        prevFlags | REFL_FLAG_SECONDARY | (denoisingEnabled ? 0 : REFL_FLAG_SKIP_DENOISE);
+        prevFlags |
+        LUMEN_REFL_FLAG_SECONDARY |
+        (denoisingEnabled ? 0 : LUMEN_REFL_FLAG_SKIP_DENOISE);
       secUboF32[208] = secDs;
       secUboF32[209] = maxReflRays;
       secUboF32[211] = secFlags;
@@ -909,12 +1045,13 @@ function addSecondarySurfacePreparationPasses(
     },
     encode(pass, frame) {
       if (frame.skipScene4BglDraw) return;
-      const overrideShader =
-        kind === 'slw' &&
-        frame.waterSlwLumenPrepassShaderId !== undefined &&
-        frame.waterSlwLumenPrepassShaderId !== 0
-          ? frame.waterSlwLumenPrepassShaderId
-          : ctx.getPrepassShader(kind, depthFormat, false);
+      const slwResolved = resolveShaderForPass(frame, {
+        needed: kind === 'slw',
+        shaderKey: frame.waterSlwLumenPrepassShaderKey,
+        shaderId: frame.waterSlwLumenPrepassShaderId,
+        fallback: () => ctx.getPrepassShader(kind, depthFormat, false),
+      });
+      const overrideShader = slwResolved.shaderId ?? ctx.getPrepassShader(kind, depthFormat, false);
       if (overrideShader === 0) return;
       applyPassViewportScissor(pass, frame);
       const mask = frame.camera.cullMask ?? 0xffff_ffff;
@@ -1123,7 +1260,6 @@ function addSecondaryTracePass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   ctx: LumenSecondaryReflContext,
   prefix: string,
-  kind: 'slw' | 'front-layer',
   tex: SecondaryReflTextures,
   secDs: LumenReflectionDownsampleFactor,
   isActive: (frame?: KernelStandardPipelineFrame) => boolean,
@@ -1134,12 +1270,9 @@ function addSecondaryTracePass(
   const tiles = ctx.tiles;
   const normalRough = tex.normalRough.write;
   const useTiled = tiles !== undefined;
-  const tiledPrevSc =
-    kind === 'slw' ? (h.prevSceneColor ?? h.dummyReflRead) : (h.prevSceneColor ?? h.dummyReflRead);
+  const tiledPrevSc = h.prevSceneColor ?? h.dummyReflRead;
   const secondaryPrevColor =
-    kind === 'slw' && s.reflTraceSecondary !== undefined && s.reflTraceSecondary !== 0
-      ? h.prevSceneColor
-      : undefined;
+    s.reflTraceSecondary !== undefined && s.reflTraceSecondary !== 0 ? h.prevSceneColor : undefined;
   const traceShader = useTiled
     ? tiles.shaders.reflTraceTiled
     : secondaryPrevColor !== undefined
@@ -1159,6 +1292,7 @@ function addSecondaryTracePass(
       h.giGeomRead,
       h.rcFinalIrr,
       h.rcOcc,
+      h.sceneVelocity,
       ...(useTiled ? [tiledPrevSc] : secondaryPrevColor !== undefined ? [secondaryPrevColor] : []),
     ],
     bufferReads: [
@@ -1211,6 +1345,7 @@ function addSecondaryTracePass(
       } else if (secondaryPrevColor !== undefined) {
         res.bindTexture(b, 21, secondaryPrevColor);
       }
+      res.bindTexture(b, 23, h.sceneVelocity);
       traceBg = b.finish();
     },
     encode(pass, frame) {
@@ -1230,7 +1365,6 @@ function addSecondaryCtrlAndSetupPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   ctx: LumenSecondaryReflContext,
   prefix: string,
-  kind: 'slw' | 'front-layer',
   tex: SecondaryReflTextures,
   scale: number,
   secDs: LumenReflectionDownsampleFactor,
@@ -1277,7 +1411,6 @@ function addSecondaryCtrlAndSetupPasses(
     builder,
     ctx,
     prefix,
-    kind,
     tex,
     secDs,
     isActive,
@@ -1459,10 +1592,83 @@ function addSecondaryResolveAndDenoisePasses(
   return addSecondaryDenoisePasses(builder, ctx, prefix, tex, isActive, secUbo.getForPass);
 }
 
+function buildSecondaryHwrtOptionalFields(
+  ctx: LumenSecondaryReflContext,
+  tex: SecondaryReflTextures,
+): Pick<
+  Parameters<typeof addLumenReflHwrtAndPbrHitPasses>[1],
+  'farField' | 'screenColor' | 'customHitWriteBufs'
+> {
+  const h = ctx.handles;
+  const customHitWriteBufs =
+    ctx.customHit !== undefined
+      ? ([ctx.customHit.graphBufs.ctrl, ctx.customHit.graphBufs.hits] as const)
+      : undefined;
+  if (ctx.tiles === undefined) {
+    return { customHitWriteBufs };
+  }
+  return {
+    customHitWriteBufs,
+    farField: {
+      shaders: ctx.tiles.shaders,
+      bufs: ctx.tiles.bufs,
+      graphBufs: ctx.tiles.graphBufs,
+    },
+    screenColor: {
+      depthView: h.opaqueDepthView ?? tex.prepassDepthView,
+      hzb: h.hzb,
+      normal: h.opaqueGbufNormal ?? h.dummyReflRead,
+      prevSceneColor: h.prevSceneColor ?? h.dummyReflRead,
+      giGeomRead: h.giGeomRead,
+      sceneVelocity: h.sceneVelocity,
+    },
+  };
+}
+
+function buildSecondaryCustomHitContext(
+  ctx: LumenSecondaryReflContext,
+  prefix: string,
+  reflRaw: KernelGraphTextureHandle,
+  isActive: (frame?: KernelStandardPipelineFrame) => boolean,
+  secUbo: { readonly getLatest: () => { readonly offset: number; readonly length: number } },
+): CustomHitPassContext | undefined {
+  const secCustom = ctx.customHit;
+  if (secCustom === undefined) return undefined;
+  const h = ctx.handles;
+  const s = ctx.shaders;
+  return {
+    prefix: `${prefix}.refl`,
+    consumer: 'refl',
+    when: (frame) =>
+      isActive(frame) && secCustom.isEnabled(frame) && hasCustomHitEvalMaterials(frame),
+    getShaders: secCustom.getShaders,
+    bufs: secCustom.bufs,
+    graphBufs: secCustom.graphBufs,
+    getUbo: secUbo.getLatest,
+    getWlg: () => ctx.getBuffers().wlg,
+    rcBufs: {
+      ubo: () => ctx.getBuffers().rcUbo,
+      indir: () => ctx.getBuffers().rcIndir,
+      meta: () => ctx.getBuffers().rcMeta,
+    },
+    rcTex: {
+      finalIrr: h.rcFinalIrr,
+      occ: h.rcOcc,
+    },
+    linearSampler: s.linearSampler,
+    repeatSampler: s.repeatSampler,
+    lightFunctionAtlas: h.lightFunctionAtlas,
+    cloudShadowMap: h.cloudShadowMap,
+    bindLightMods: ctx.bindLightMods,
+    bindCloudShadow: ctx.bindCloudShadow,
+    targetTex: reflRaw,
+  };
+}
+
 /**
  * Installs a secondary-surface UE 5.9.0 Lumen reflection sub-pipeline (`SingleLayerWater` or
  * `FrontLayerTranslucency`) into the active `KernelRenderGraph`. Reuses Lumen's reflection
- * shaders with a dedicated per-secondary 880-byte `LumenUniforms` UBO slice, optional 8x8 tile
+ * shaders with a dedicated per-secondary `LumenUniforms` UBO slice, optional 8x8 tile
  * classification indirect dispatch, 1x1 full-res / skip-denoise support, and optional two-stage
  * Standard PBR Hit Lighting compaction.
  */
@@ -1480,8 +1686,10 @@ export function addLumenSecondaryReflPasses(
   const depthFormat = mainDepth.format as GPUTextureFormat;
   const isActive = (frame?: KernelStandardPipelineFrame) => ctx.isReflActive(frame);
   const secDs: LumenReflectionDownsampleFactor = ctx.getDownsampleFactor?.(kind) ?? 2;
-  const denoisingEnabled =
-    ctx.isDenoisingEnabled?.(kind, secDs) ?? !(kind === 'slw' && secDs === 1);
+  // Disable temporal/spatial denoising for SLW water at both full-res (1x1) and half-res (2x2):
+  // water surfaces do not populate opaque GBuffer/velocity, so denoising against opaque buffers
+  // causes ghosting/smearing against the seabed behind the water.
+  const denoisingEnabled = ctx.isDenoisingEnabled?.(kind, secDs) ?? kind !== 'slw';
   const secUbo = createSecondaryUboAccessor(ctx, scale, secDs, denoisingEnabled);
 
   const texRes = createSecondaryReflTextures(
@@ -1517,7 +1725,6 @@ export function addLumenSecondaryReflPasses(
     builder,
     ctx,
     prefix,
-    kind,
     tex,
     scale,
     secDs,
@@ -1529,34 +1736,7 @@ export function addLumenSecondaryReflPasses(
   const h = ctx.handles;
   const s = ctx.shaders;
   const secCustom = ctx.customHit;
-  const secCustomCtx: CustomHitPassContext | undefined =
-    secCustom !== undefined
-      ? {
-          prefix: `${prefix}.refl`,
-          consumer: 'refl',
-          when: (frame) =>
-            isActive(frame) && secCustom.isEnabled(frame) && hasCustomHitEvalMaterials(frame),
-          getShaders: secCustom.getShaders,
-          bufs: secCustom.bufs,
-          graphBufs: secCustom.graphBufs,
-          getUbo: secUbo.getLatest,
-          getWlg: () => ctx.getBuffers().wlg,
-          rcBufs: {
-            ubo: () => ctx.getBuffers().rcUbo,
-            indir: () => ctx.getBuffers().rcIndir,
-            meta: () => ctx.getBuffers().rcMeta,
-          },
-          rcTex: {
-            finalIrr: h.rcFinalIrr,
-            occ: h.rcOcc,
-          },
-          linearSampler: s.linearSampler,
-          repeatSampler: s.repeatSampler,
-          lightFunctionAtlas: h.lightFunctionAtlas,
-          bindLightMods: ctx.bindLightMods,
-          targetTex: reflRaw,
-        }
-      : undefined;
+  const secCustomCtx = buildSecondaryCustomHitContext(ctx, prefix, reflRaw, isActive, secUbo);
   if (secCustomCtx !== undefined) {
     const pCustomClear = addCustomHitClearPass(builder, secCustomCtx);
     if (!pCustomClear.ok) return pCustomClear;
@@ -1565,15 +1745,18 @@ export function addLumenSecondaryReflPasses(
   const pHwrt = addLumenReflHwrtAndPbrHitPasses(builder, {
     prefix,
     isActive,
+    isFarFieldEnabled: ctx.isFarFieldEnabled,
     getUbo: secUbo.getForPass,
     reflTraceHwrtShader: s.reflTraceHwrt,
     linearSampler: s.linearSampler,
     repeatSampler: s.repeatSampler,
     reflRaw,
     rcFinalIrr: h.rcFinalIrr,
+    rcFinalRad: h.rcFinalRad,
     rcOcc: h.rcOcc,
     atmoIblCube: h.atmoIblCube,
     lightFunctionAtlas: h.lightFunctionAtlas,
+    cloudShadowMap: h.cloudShadowMap,
     reflCtrl: h.reflCtrl,
     reflHwrtRays: h.reflHwrtRays,
     reflIndirectArgs: h.reflIndirectArgs,
@@ -1582,8 +1765,6 @@ export function addLumenSecondaryReflPasses(
     rcMeta: h.rcMeta,
     scUpdateCtx: h.scUpdateCtx,
     wlgBuf: h.wlgBuf,
-    customHitWriteBufs:
-      secCustom !== undefined ? [secCustom.graphBufs.ctrl, secCustom.graphBufs.hits] : undefined,
     getBuffers: (frame) => {
       const bufs = ctx.getBuffers();
       const useRealCustom =
@@ -1604,7 +1785,9 @@ export function addLumenSecondaryReflPasses(
       };
     },
     bindLightMods: ctx.bindLightMods,
+    bindCloudShadow: ctx.bindCloudShadow,
     pbrHit: ctx.pbrHit,
+    ...buildSecondaryHwrtOptionalFields(ctx, tex),
   });
   if (!pHwrt.ok) return pHwrt;
 
@@ -1625,37 +1808,17 @@ export function addLumenSecondaryReflPasses(
   );
   if (!pFinish.ok) return pFinish;
 
-  return ok({ reflTex: tex.reflFilt ?? reflOut, frontDepthTex, isActive: () => isActive() });
+  return ok({
+    reflTex: tex.reflFilt ?? reflOut,
+    frontDepthTex,
+    isActive: (frame?: KernelStandardPipelineFrame) => isActive(frame),
+  });
 }
 
-export function installOptionalLumenSecondaryRefl(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  targets: {
-    readonly extraMeta?: Readonly<Record<string, unknown>> | undefined;
-    readonly setExtra?: ((key: string, handle: KernelGraphTextureHandle) => void) | undefined;
-  },
-  enabled: boolean,
-  kind: 'slw' | 'front-layer',
-  opaqueDepth: KernelGraphTextureHandle,
-  queueRange: readonly [number, number],
-  renderScale?: number,
-  waterGbuffer?: LumenSlwDeferredGbufferSource,
-): Result<LumenSecondaryReflResult | undefined, KernelError> {
-  if (!enabled) return ok(undefined);
-  const installer = targets.extraMeta?.lumenSecondaryReflInstaller as
-    | LumenSecondaryReflInstaller
-    | undefined;
-  if (installer === undefined) return ok(undefined);
-  const res = installer(builder, kind, opaqueDepth, queueRange, renderScale, waterGbuffer);
-  if (!res.ok) return res;
-  if (kind === 'slw') {
-    targets.setExtra?.('lumenSlwRefl', res.value.reflTex);
-  } else {
-    targets.setExtra?.('lumenFrontLayerRefl', res.value.reflTex);
-    targets.setExtra?.('lumenFrontLayerDepth', res.value.frontDepthTex);
-  }
-  return ok(res.value);
-}
+export {
+  installOptionalLumenSecondaryRefl,
+  installOptionalLumenTranslucencyRcRefl,
+} from '../feature-keys.js';
 
 export interface LumenTranslucencyRcReflContext {
   readonly name: string;
@@ -1745,29 +1908,72 @@ export function addLumenTranslucencyRcReflPass(
   return ok(atlas);
 }
 
-/**
- * Lazily installs the Translucency Radiance Cache Glossy Reflection Atlas pass when transparent or
- * OIT passes exist and Lumen HWRT is active (zero passes & zero memory when unused).
- */
-export function installOptionalLumenTranslucencyRcRefl(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  targets: {
-    readonly extras?: Readonly<Record<string, KernelGraphTextureHandle | undefined>> | undefined;
-    readonly extraMeta?: Readonly<Record<string, unknown>> | undefined;
-    readonly setExtra?: ((key: string, handle: KernelGraphTextureHandle) => void) | undefined;
-  },
-  enabled: boolean,
-): Result<KernelGraphTextureHandle | undefined, KernelError> {
-  if (!enabled) return ok(undefined);
-  if (targets.extras?.lumenTranslucencyRcAtlas !== undefined) {
-    return ok(targets.extras.lumenTranslucencyRcAtlas);
-  }
-  const installer = targets.extraMeta?.lumenTranslucencyRcReflInstaller as
-    | LumenTranslucencyRcReflInstaller
+export interface LumenTranslucencyRcMarkContext {
+  readonly name: string;
+  readonly isActive: (frame: KernelStandardPipelineFrame) => boolean;
+  readonly getUbo: () => { readonly offset: number; readonly length: number };
+  /** Compiled shader for `WGSL_LUMEN_TRANSLUCENCY_MARK_RC` (`cs_mark_clipmap_frustum` or `cs_mark_from_depth`). */
+  readonly getMarkShader: () => ShaderProgramId | 0;
+  readonly mode?: 'clipmap-frustum' | 'depth' | undefined;
+  readonly getDepthDims?:
+    | ((frame: KernelStandardPipelineFrame) => readonly [number, number])
     | undefined;
-  if (installer === undefined) return ok(undefined);
-  const res = installer(builder);
-  if (!res.ok) return res;
-  targets.setExtra?.('lumenTranslucencyRcAtlas', res.value);
-  return ok(res.value);
+  readonly handles: {
+    readonly hzb: KernelGraphTextureHandle;
+    readonly trDepth?: KernelGraphTextureHandle | undefined;
+    readonly rcUbo: KernelGraphBufferHandle;
+    readonly rcIndirCurr: KernelGraphBufferHandle;
+  };
+  readonly getBuffers: () => {
+    readonly rcUbo: BufferId;
+    readonly rcIndirCurr: BufferId;
+  };
+}
+
+/**
+ * Installs the UE 5.9.0 lightweight translucent-surface opaque Radiance Cache marking pass
+ * (inserted right after `rc-mark-used` and BEFORE `rc-update-used`) so translucent surfaces
+ * floating in open air mark opaque RC probes before probe allocation and tracing.
+ */
+export function addLumenTranslucencyRcMarkPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: LumenTranslucencyRcMarkContext,
+): Result<void, KernelError> {
+  const mode = ctx.mode ?? (ctx.handles.trDepth !== undefined ? 'depth' : 'clipmap-frustum');
+  const h = ctx.handles;
+  let bg: BindingSetId | 0 = 0;
+  const texR: KernelGraphTextureHandle[] =
+    mode === 'depth' && h.trDepth !== undefined ? [h.hzb, h.trDepth] : [h.hzb];
+  return builder.addComputePass(`${ctx.name}.translucency-rc-mark`, {
+    when: ctx.isActive,
+    textureReads: texR,
+    bufferReads: [h.rcUbo],
+    bufferWrites: [h.rcIndirCurr],
+    prepare(_frame, res) {
+      const bufs = ctx.getBuffers();
+      const u = ctx.getUbo();
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      b.bindBuffer(1, bufs.rcUbo, 0);
+      res.bindTexture(b, 2, h.hzb);
+      if (mode === 'depth' && h.trDepth !== undefined) {
+        res.bindTexture(b, 3, h.trDepth);
+      }
+      b.bindBuffer(4, bufs.rcIndirCurr, 0);
+      bg = b.finish();
+    },
+    encode(pass, frame) {
+      const shader = ctx.getMarkShader();
+      if (bg === 0 || shader === 0) return;
+      if (mode === 'depth' && ctx.getDepthDims !== undefined) {
+        const [dw, dh] = ctx.getDepthDims(frame);
+        if (dw > 0 && dh > 0) {
+          pass.dispatch(shader, bg, 0, 0, Math.ceil(dw / 8), Math.ceil(dh / 8), 1);
+        }
+        return;
+      }
+      // 1024 translucent RC clipmap probes (2 x 8x8x8) / 64 threads = 16 workgroups.
+      pass.dispatch(shader, bg, 0, 0, 16, 1, 1);
+    },
+  });
 }

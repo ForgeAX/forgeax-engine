@@ -21,7 +21,6 @@ import type {
 import { COLOR_DOMAIN_LINEAR_HDR } from '../kernel-interfaces.js';
 import type { BindingSetId, BufferId, SamplerId, ShaderProgramId } from '../kernel-primitives.js';
 import { type KernelError, ok, type Result } from '../kernel-primitives.js';
-import { resolveRenderScaledExtent } from '../math.js';
 import type {
   KernelStandardDepthOfFieldInput,
   KernelStandardPipelineFrame,
@@ -85,13 +84,7 @@ export interface DepthOfFieldKernelFeatureHandle {
   dispose(): void;
 }
 
-function resolveDofSceneExtent(
-  surfaceWidth: number,
-  surfaceHeight: number,
-  renderScale: number | undefined,
-): { readonly width: number; readonly height: number } {
-  return resolveRenderScaledExtent(surfaceWidth, surfaceHeight, renderScale);
-}
+import { resolveDofSceneExtent } from '../feature-keys.js';
 
 /**
  * Sanitizes camera `[near, far]` for Reverse-Z `linearDepth()` in `depth-of-field.wgsl`

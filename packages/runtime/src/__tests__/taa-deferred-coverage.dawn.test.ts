@@ -80,8 +80,8 @@ it('keeps a tilted opaque surface covered across deferred TAA jitter phases with
       )
       .unwrap();
     // This plane projects beyond all four edges, including subpixel jitter. Its
-    // oblique depth exposes any rounding mismatch with the velocity prepass.
-    world
+    // oblique depth exposes any rounding mismatch across deferred TAA passes.
+    const plane = world
       .spawn(
         {
           component: Transform,
@@ -134,8 +134,17 @@ it('keeps a tilted opaque surface covered across deferred TAA jitter phases with
     const phases = new Set<string>();
     const holes: number[] = [];
     const posesMatch: boolean[] = [];
-    for (let f = 0; f <= 8; f++) {
+    for (let f = 0; f <= 9; f++) {
       if (f === 8) {
+        world
+          .set(plane, Transform, {
+            pos: [0.01, 0, 0],
+            quat: [0, Math.sin(0.6), 0, Math.cos(0.6)],
+            scale: [1.95, 1.95, 1.95],
+          })
+          .unwrap();
+      }
+      if (f === 9) {
         addCard(-0.5, 'back');
         addCard(0.5, 'none');
       }
@@ -147,6 +156,12 @@ it('keeps a tilted opaque surface covered across deferred TAA jitter phases with
       const model = buildFrameModel(tape);
       const passes = summarizePasses(model);
       expect(passes.some((p) => p.label?.startsWith('light-shaft-'))).toBe(false);
+      // Clean Deferred 1x omits the redundant full depth prepass and runs
+      // read-only AfterBasePass velocity (`standard-depth-velocity`) after GBuffer.
+      expect(passes.some((p) => p.label === 'standard-depth-prepass')).toBe(false);
+      const gbufferPassIdx = passes.findIndex((p) => p.label === 'standard-gbuffer');
+      const velocityPassIdx = passes.findIndex((p) => p.label === 'standard-depth-velocity');
+      expect(velocityPassIdx).toBeGreaterThan(gbufferPassIdx);
       const work = (name: string) => {
         const index = passes.find((p) => p.label === name)?.workRange?.[1];
         const w = index === undefined ? undefined : model.works[index];
@@ -154,21 +169,26 @@ it('keeps a tilted opaque surface covered across deferred TAA jitter phases with
         return w;
       };
       const gbuffer = work('standard-gbuffer');
-      const velocity = work('standard-depth-prepass');
       const taa = work('taa-resolve');
       const targetId = gbuffer.attachments?.colorViewHandleIds[0];
       if (!targetId) throw Error('Missing opaque color target');
       expect(renderer.inspect().temporal).toMatchObject({ mode: 'taa', historyValid: true });
+      const readRequests = [
+        { resourceId: targetId, workIndex: gbuffer.workIndex },
+        bindingReadRequest(taa, 0, 8).unwrap(),
+      ];
+      if (f === 8) {
+        const velocity = work('standard-depth-velocity');
+        readRequests.push(
+          bindingReadRequest(velocity, 0, 0).unwrap(),
+          bindingReadRequest(gbuffer, 2, 0).unwrap(),
+        );
+      } else if (f < 8) {
+        expect(passes[velocityPassIdx]?.workRange).toBeNull();
+      }
       const replay = (await openReplayOnGpu(tape, navigator.gpu)).unwrap();
       try {
-        const results = (
-          await replay.replay.readAtWorks([
-            { resourceId: targetId, workIndex: gbuffer.workIndex },
-            bindingReadRequest(taa, 0, 8).unwrap(),
-            bindingReadRequest(velocity, 0, 0).unwrap(),
-            bindingReadRequest(gbuffer, 2, 0).unwrap(),
-          ])
-        ).unwrap();
+        const results = (await replay.replay.readAtWorks(readRequests)).unwrap();
         const read = (i: number) => {
           const item = results[i];
           if (!item) throw Error('Missing attachment');
@@ -184,7 +204,7 @@ it('keeps a tilted opaque surface covered across deferred TAA jitter phases with
         expect(alpha.byteLength).toBe(size * size * 8);
         let missing = 0;
         for (let o = 6; o < alpha.byteLength; o += 8) if (alpha.getUint16(o, true) === 0) missing++;
-        if (f === 8) {
+        if (f === 9) {
           expect(missing).toBe(0);
           // The first GBuffer attachment holds emissive RGB and opacity.
           const rg = (x: number) => {
@@ -195,24 +215,28 @@ it('keeps a tilted opaque surface covered across deferred TAA jitter phases with
           expect(rg(48)).toEqual([0x3c00, 0]);
           continue;
         }
-        holes.push(missing);
         const asFloats = (i: number) => {
           const { bytes: b } = read(i);
           return new Float32Array(b.buffer, b.byteOffset, b.length / 4);
         };
+        if (f === 8) {
+          expect(missing).toBe(0);
+          // A single moving draw and one object row. The current model starts after
+          // the three view-projection matrices in the AfterBasePass velocity uniform.
+          const velModel = asFloats(2).subarray(48, 64);
+          const object = asFloats(3).subarray(0, 16);
+          posesMatch.push(velModel.length === 16 && velModel.every((v, i) => v === object[i]));
+          continue;
+        }
+        holes.push(missing);
         phases.add(asFloats(1).slice(0, 2).join(','));
-        // A single draw and one object row. The current model starts after
-        // the three view-projection matrices in the velocity uniform.
-        const model = asFloats(2).subarray(48, 64);
-        const object = asFloats(3).subarray(0, 16);
-        posesMatch.push(model.length === 16 && model.every((v, i) => v === object[i]));
       } finally {
         (await replay.dispose()).unwrap();
       }
     }
     expect(phases.size).toBe(8);
     expect(holes).toEqual(Array(8).fill(0));
-    expect(posesMatch).toEqual(Array(8).fill(true));
+    expect(posesMatch).toEqual([true]);
   } finally {
     await renderer.dispose();
     target.destroy();

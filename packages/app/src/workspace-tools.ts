@@ -1,5 +1,5 @@
+import type { PackDraftRequest } from '@forgeax/engine-pack/contract';
 import type { PackProgramSource } from '@forgeax/engine-pack/runtime';
-import type { PackDraftRequest } from '@forgeax/engine-pack/source';
 import {
   defaultViewportOutputInspection,
   isViewportOutputMode,
@@ -24,8 +24,10 @@ import {
   type EngineWorkspaceRuntime,
   type EngineWorkspaceTarget,
   requireWorkspaceCapability,
+  workspaceFailureSnapshot,
   workspaceHintText,
 } from './workspace';
+import { parseRuntimeAssetGuid } from './workspace-asset-references';
 import type { EngineWorkspaceAssistanceIntent } from './workspace-editor-assistance';
 import type { MaterialPreviewMesh } from './workspace-material-preview';
 import type { EngineWorkspaceRuntimePackRequest } from './workspace-runtime-pack';
@@ -235,6 +237,7 @@ function validateExpectedProject(expectedProject: unknown): void {
 function defaultRequiredFields(operation: string): readonly string[] {
   if (operation === 'project.open') return ['root'];
   if (operation === 'workspace.get') return [];
+  if (operation === 'target.pick') return ['targetId', 'targetGeneration', 'x', 'y'];
   if (
     operation === 'play.ready' ||
     operation === 'play.stop' ||
@@ -297,6 +300,7 @@ export function snapshotEngineWorkspace(
     target: target(owner.target),
     asset: owner.asset ? structuredClone(owner.asset) : null,
     assetBinding: owner.assetBinding,
+    ...(owner.failure === undefined ? {} : { failure: structuredClone(owner.failure) }),
   });
   const projectStatus: EngineWorkspaceProjectStatus | undefined = runtime.projectStatus;
   const omitGen =
@@ -310,7 +314,15 @@ export function snapshotEngineWorkspace(
     ...(projectStatus === undefined ? {} : { projectPhase: projectStatus.phase, projectStatus }),
     projectTarget: projectStatus?.phase === 'running' ? projectStatus.target : null,
     ...(omitGen ? {} : { browserGeneration: projectStatus.browserGeneration }),
-    play: runtime.play ? { target: target(runtime.play.target), phase: runtime.play.phase } : null,
+    play: runtime.play
+      ? {
+          target: target(runtime.play.target),
+          phase: runtime.play.phase,
+          ...(runtime.play.failure === undefined
+            ? {}
+            : { failure: workspaceFailureSnapshot(runtime.play.failure) }),
+        }
+      : null,
     previews: runtime.previews.map(snapshotPreview),
     preview: preview ? snapshotPreview(preview) : null,
   };
@@ -495,9 +507,18 @@ export function createEngineWorkspaceTools(
       summary: 'Open an independent Engine asset preview.',
       async run(args, context) {
         const opened = project(args);
-        const asset = (await listAssets(opened, context.signal)).find(
-          (value) => value.guid === reqString(args, 'guid'),
-        );
+        const guid = reqString(args, 'guid');
+        const runtimeRef = parseRuntimeAssetGuid(guid);
+        const asset =
+          (await listAssets(opened, context.signal)).find((value) => value.guid === guid) ??
+          (runtimeRef
+            ? {
+                guid,
+                kind: runtimeRef.kind,
+                name: `Runtime ${runtimeRef.kind} #${runtimeRef.handle}`,
+                previewable: true,
+              }
+            : undefined);
         if (!asset)
           throw new EngineWorkspaceError(
             'engine-workspace-asset-not-found',
@@ -525,7 +546,20 @@ export function createEngineWorkspaceTools(
         'Start an isolated game from the current project, returning its Engine URL before readiness.',
       async run(args, context) {
         requireWorkspaceCapability(runtime.startPlay, 'An Engine Play provider');
-        await runtime.startPlay({ ...project(args), signal: context.signal });
+        const width =
+          args.width === undefined
+            ? undefined
+            : posInt(args.width, 'workspace requires positive width');
+        const height =
+          args.height === undefined
+            ? undefined
+            : posInt(args.height, 'workspace requires positive height');
+        await runtime.startPlay({
+          ...project(args),
+          ...(width === undefined ? {} : { width }),
+          ...(height === undefined ? {} : { height }),
+          signal: context.signal,
+        });
         return snapshotEngineWorkspace(runtime);
       },
     },
@@ -548,9 +582,14 @@ export function createEngineWorkspaceTools(
       },
     },
     'target.pick': {
-      summary: 'Pick by bounds, CPU triangles or a GPU sample of the next eligible view frame.',
+      summary:
+        'Pick at output pixels (x, y) by bounds (default), CPU triangles (matches View scene.pick), or a GPU sample of the next eligible view frame.',
       properties: {
-        granularity: { type: 'string', enum: ['bounds', 'triangle', 'visible-entity'] },
+        granularity: {
+          type: 'string',
+          enum: ['bounds', 'triangle', 'visible-entity'],
+          description: 'Defaults to bounds; pass triangle to match View scene.pick exact mesh hit.',
+        },
         frameId: { type: 'integer', minimum: 0 },
         deviceGeneration: { type: 'integer', minimum: 0 },
         viewIdentity: { type: 'string' },
@@ -930,14 +969,52 @@ export function createEngineWorkspaceTools(
   if (runtime.rebuildAssetSource) {
     for (const mode of ['rebuild', 'cold-cook'] as const)
       handlers[`asset.source.${mode}`] = {
-        summary: `${mode} through the Engine asset source owner.`,
+        summary: `${mode === 'rebuild' ? 'Rebuild' : 'Cold-cook'} a Pack source file in place through the Engine asset source owner.`,
+        required: ['projectId'],
+        properties: {
+          guid: {
+            type: 'string',
+            minLength: 1,
+            description: 'Asset GUID produced by the Pack source to rebuild.',
+          },
+          sourcePath: {
+            type: 'string',
+            minLength: 1,
+            description:
+              'Project-relative Pack source path to rebuild (e.g. assets/clouds/cumulus.pack.ts).',
+          },
+          requestId: { type: 'string', minLength: 1 },
+          expectedRevision: {
+            type: 'string',
+            minLength: 1,
+            description: 'Optional expected sha256 file revision for optimistic CAS check.',
+          },
+        },
         async run(args, context) {
           const opened = project(args);
+          const guid =
+            typeof args.guid === 'string' && args.guid.trim() ? args.guid.trim() : undefined;
+          const sourcePath =
+            typeof args.sourcePath === 'string' && args.sourcePath.trim()
+              ? args.sourcePath.trim()
+              : undefined;
+          if (!guid && !sourcePath) {
+            throw new TypeError('Asset source rebuild requires guid or sourcePath');
+          }
+          const requestId =
+            typeof args.requestId === 'string' && args.requestId.trim()
+              ? args.requestId.trim()
+              : undefined;
+          const expectedRevision =
+            typeof args.expectedRevision === 'string' && args.expectedRevision.trim()
+              ? args.expectedRevision.trim()
+              : undefined;
           const result = await runtime.rebuildAssetSource?.({
             ...opened,
-            guid: reqString(args, 'guid'),
-            requestId: reqString(args, 'requestId'),
-            expectedRevision: reqString(args, 'expectedRevision'),
+            ...(guid === undefined ? {} : { guid }),
+            ...(sourcePath === undefined ? {} : { sourcePath }),
+            ...(requestId === undefined ? {} : { requestId }),
+            ...(expectedRevision === undefined ? {} : { expectedRevision }),
             mode,
             signal: context.signal,
           });

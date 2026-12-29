@@ -2,34 +2,31 @@
 // `KernelRenderHost.renderWorld` on a real device. The floor fills the view, so the picture's
 // brightness is the sun's light on it.
 
-import { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { type EntityHandle, World } from '@forgeax/engine-ecs';
+import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import { Materials } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
+import {
+  instanceGuid,
+  materialGuid,
+  programFixture,
+} from '../../../../runtime/src/__tests__/helpers/volume-material';
 import { createOwnedHeadlessKernel } from '../../__tests__/owned-kernel.fixture';
 import { KernelRenderHost } from '../../bridge/kernel-render-host';
 import { Camera, perspective, TONEMAP_NONE } from '../../components/camera';
 import { DirectionalLight, MeshFilter, MeshRenderer } from '../../components/index';
 import { Visibility, VisibilityStateValue } from '../../components/visibility';
-import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
+import {
+  VolumetricCloudLayer,
+  VolumetricCloudRendering,
+} from '../../components/volumetric-cloud-layer';
+import { cloudMaterialInstanceKind, cloudMaterialKind } from '../authoring/assets';
+import { cloudSyncPlugin } from '../plugin';
 
 const SIZE = 64;
-
-const LAYER = {
-  enabled: true,
-  bottomMeters: 800,
-  thicknessMeters: 2500,
-  extinctionOverridePerMeter: 0.0025,
-  // Overcast: every column above the floor holds cloud.
-  coverageBias: 1,
-  shadowMode: 1,
-  shadowResolution: 128,
-  shadowMapSpatialPasses: 2,
-  shadowExtentMeters: 40000,
-};
 
 interface View {
   readonly eye: readonly [number, number, number];
@@ -46,18 +43,36 @@ const WIDE_VIEW: View = { eye: [0, 600, 0], target: [0, 0, -1200], floorMeters: 
 async function createScene(view: View) {
   const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin(), cloudSyncPlugin],
     headless: true,
     outputFormat: 'rgba8unorm',
   }).unwrap();
-  const assets = new AssetRegistry();
+  const { assets } = await programFixture(
+    {
+      extinction: { kind: 'scalar', unit: 'm^-1', default: view === NEAR_VIEW ? 0.0025 : 0.00065 },
+      modulation: { kind: 'scalar', unit: 'm^-1', default: view === NEAR_VIEW ? 0 : 0.0006 },
+    },
+    { extinction: 0.00015 },
+    `
+    fn evaluateVolume(ctx:VolumeContext,p:VolumeParameters,d:vec4f)->VolumeSample {
+      let phase = (ctx.positionMeters.x + ctx.timeSeconds * 1500.0) * (6.2831853 / 7500.0);
+      let density = max(0.0,p.extinction + p.modulation * sin(phase));
+      return VolumeSample(vec3f(density),vec3f(1.0),vec3f(0.0),1.0);
+    }`,
+  );
+  const volume = (await assets.load(materialGuid, cloudMaterialKind)).unwrap();
+  const sparse = (await assets.load(instanceGuid, cloudMaterialInstanceKind)).unwrap();
   const world = new World({ assets });
-  world
+  const sun = world
     .spawn({
       component: DirectionalLight,
       data: {
         direction: new Float32Array([-0.3, -0.75, -0.5]),
         color: new Float32Array([1, 1, 1]),
         intensity: 2,
+        cloudShadowMapResolutionScale: 1,
+        cloudShadowExtentMeters: 40000,
+        castCloudShadows: true,
       },
     })
     .unwrap();
@@ -109,7 +124,15 @@ async function createScene(view: View) {
       },
     )
     .unwrap();
-  const layer = world.spawn({ component: VolumetricCloudLayer, data: LAYER }).unwrap();
+  const layer = world
+    .spawn(
+      {
+        component: VolumetricCloudLayer,
+        data: { material: volume, bottomMeters: 800, thicknessMeters: 2500 },
+      },
+      { component: VolumetricCloudRendering, data: { shadowSpatialFiltering: 1, timeSeconds: 0 } },
+    )
+    .unwrap();
   let ticket = 9400;
   const frame = async (): Promise<Uint8Array> => {
     ticket++;
@@ -117,15 +140,28 @@ async function createScene(view: View) {
     return (await host.readbackTicket(ticket)).unwrap().pixels;
   };
   /** The picture of the floor once the layer's edit has settled. */
-  const picture = async (data: Record<string, unknown>): Promise<Uint8Array> => {
-    world.set(layer as EntityHandle, VolumetricCloudLayer, { ...LAYER, ...data } as never).unwrap();
+  type Exposure = {
+    castCloudShadows: boolean;
+    cloudShadowOnSurfaceStrength: number;
+    timeSeconds?: number;
+    sparse?: boolean;
+  };
+  const picture = async (data: Exposure): Promise<Uint8Array> => {
+    world
+      .set(sun, DirectionalLight, {
+        castCloudShadows: data.castCloudShadows,
+        cloudShadowOnSurfaceStrength: data.cloudShadowOnSurfaceStrength,
+      })
+      .unwrap();
+    world.set(layer, VolumetricCloudRendering, { timeSeconds: data.timeSeconds ?? 0 }).unwrap();
+    if (data.sparse) world.set(layer, VolumetricCloudLayer, { materialInstance: sparse }).unwrap();
     let pixels = await frame();
     for (let index = 0; index < 3; index++) pixels = await frame();
     return pixels;
   };
   return {
     picture,
-    floor: async (data: Record<string, unknown>) => brightness(await picture(data)).mean,
+    floor: async (data: Exposure) => brightness(await picture(data)).mean,
     cloud: () => host.getSubsystemsStatus().volumetricCloud,
     dispose() {
       host.dispose();
@@ -157,13 +193,16 @@ describe('cloud shadow on surfaces [dawn]', () => {
   it('darkens a sunlit floor by the layer strength and leaves it alone when not cast', async () => {
     const scene = await createScene(NEAR_VIEW);
     try {
-      const full = await scene.floor({ castCloudShadows: true, surfaceShadowStrength: 1 });
-      expect(scene.cloud().feature?.shadow?.surfaceStrength).toBe(1);
+      const full = await scene.floor({ castCloudShadows: true, cloudShadowOnSurfaceStrength: 1 });
+      expect(scene.cloud().feature?.lighting.lights[0]?.shadowResolution).toBe(256);
       // This device binds the map, so there is nothing to report.
       expect(scene.cloud().issue).toBeUndefined();
-      const half = await scene.floor({ castCloudShadows: true, surfaceShadowStrength: 0.5 });
-      const none = await scene.floor({ castCloudShadows: true, surfaceShadowStrength: 0 });
-      const uncast = await scene.floor({ castCloudShadows: false, surfaceShadowStrength: 1 });
+      const half = await scene.floor({ castCloudShadows: true, cloudShadowOnSurfaceStrength: 0.5 });
+      const none = await scene.floor({ castCloudShadows: true, cloudShadowOnSurfaceStrength: 0 });
+      const uncast = await scene.floor({
+        castCloudShadows: false,
+        cloudShadowOnSurfaceStrength: 1,
+      });
       const values = JSON.stringify({ full, half, none, uncast });
       // An overcast layer takes a clearly visible share of the sun off the floor.
       expect(uncast - full, values).toBeGreaterThan(20);
@@ -184,24 +223,24 @@ describe('cloud shadow on surfaces [dawn]', () => {
     const scene = await createScene(WIDE_VIEW);
     try {
       // Broken cloud: the columns above the ground differ in how much cloud they hold.
-      const broken = { coverageBias: 0.1, surfaceShadowStrength: 1 };
+      const broken = { cloudShadowOnSurfaceStrength: 1 };
       const still = await scene.picture({ ...broken, castCloudShadows: true });
       const blown = await scene.picture({
         ...broken,
         castCloudShadows: true,
-        windOffsetMeters: new Float32Array([1500, 0, 0]),
+        timeSeconds: 1,
       });
       const flat = await scene.picture({ ...broken, castCloudShadows: false });
       const flatBlown = await scene.picture({
         ...broken,
         castCloudShadows: false,
-        windOffsetMeters: new Float32Array([1500, 0, 0]),
+        timeSeconds: 1,
       });
       // Sparse cloud: some of the ground has almost none above it.
       const sparse = brightness(
         await scene.picture({
-          coverageBias: -0.2,
-          surfaceShadowStrength: 1,
+          sparse: true,
+          cloudShadowOnSurfaceStrength: 1,
           castCloudShadows: true,
         }),
       );

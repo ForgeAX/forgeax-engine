@@ -14,7 +14,7 @@ import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import {
   SCENE_VELOCITY_SKINNED_UNIFORM_WGSL,
   SCENE_VELOCITY_SKINNED_WGSL,
-} from '@forgeax/engine-shader';
+} from '@forgeax/engine-shader/srp-scene-velocity';
 import { describe, expect, it } from 'vitest';
 import { EcsSceneBridge } from '../bridge/ecs-scene-bridge.js';
 import { extractWorldViewToKernel } from '../bridge/view-extract.js';
@@ -81,7 +81,8 @@ function rig(supportsScene4Bgl: boolean, mode: 'world' | 'affine' | 'local' = 'w
     dispose() {},
     scopeKey: (key: number) => key,
     getObjectId: () => 1,
-    getObjectByObjectId: () => undefined,
+    getObjectByObjectId: (id: number) =>
+      id === 1 && row ? { world: row.worldMatrix, offset: 0 } : undefined,
     getObjectCullMode: () => 'none',
     allocateSkinRange: () => 0,
     releaseSkinRange() {},
@@ -245,9 +246,11 @@ describe('world-space skin pre-view translation', () => {
         const projected = (palette: Float32Array, model: Float32Array, point = false) =>
           f(blend(Number(palette[12])) + Number(model[12]) * (point ? 1 : 1 - sum));
         expect(projected(joints, row.worldMatrix, row.skinInLocalSpace)).toBe(expected);
-        // The velocity shader always composes an affine joint matrix with the supplied model.
+        // Both frames use the same mode. A nonzero previous translation still
+        // needs the affine branch on the first frame back at the global origin.
+        if (draw.currModel[12] || draw.prevModel[12]) expect(draw.skinInLocalSpace).toBe(true);
         const velocityX = (palette: Float32Array, model: Float32Array) =>
-          f(blend(Number(palette[12])) + Number(model[12]));
+          projected(palette, model, draw.skinInLocalSpace);
         expect(velocityX(joints, draw.currModel)).toBe(expected);
         if (previous !== undefined) expect(velocityX(prev, draw.prevModel)).toBe(previous);
         previous = expected;
@@ -265,18 +268,27 @@ describe('world-space skin pre-view translation', () => {
   });
 
   it.each([
-    'affine',
-    'local',
-  ] as const)('keeps the rotated entity transform for %s bindings', (mode) => {
-    const { step, bridge } = rig(true, mode);
-    for (const x of [16385, 10]) {
+    [true, 'affine'],
+    [true, 'local'],
+    [false, 'affine'],
+    [false, 'local'],
+  ] as const)('keeps the rotated entity transform with storage=%s for %s bindings', (storage, mode) => {
+    const { step, bridge } = rig(storage, mode);
+    let previous: Float32Array | undefined;
+    for (const x of [16385, 16386, 10]) {
       const { row, draw } = step(x, 0, 0);
       expect(row.worldMatrix[0]).toBeCloseTo(0);
       expect(row.worldMatrix[2]).toBeCloseTo(-1);
       expect(row.worldMatrix[12]).toBe(x > 16384 ? 0 : x);
       expect(Boolean(row.skinInLocalSpace)).toBe(mode === 'local');
       expect(draw.currModel).toEqual(row.worldMatrix);
+      if (previous) expect(draw.prevModel).toEqual(previous);
+      previous = row.worldMatrix.slice();
       expect(draw.currJointsBuf !== undefined).toBe(mode === 'affine');
+      // `Skin.affinePoint` already embeds the entity transform in the joint palette, so
+      // both color (`row.skinInLocalSpace === false`) and velocity (`draw.skinInLocalSpace !== true`)
+      // must take the translation-correction branch rather than left-multiplying by `currModel`.
+      expect(Boolean(draw.skinInLocalSpace)).toBe(false);
     }
     bridge.dispose();
   });

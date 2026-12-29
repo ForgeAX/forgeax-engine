@@ -1,4 +1,4 @@
-import { type Model, model } from '@forgeax/engine-modeling';
+import { type Model, model } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { buildWheelRim, type WheelRimParameters } from '../wheel-rim';
 

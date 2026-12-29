@@ -341,7 +341,8 @@ it('unlit color skips normal/MatCap work and preserves mode, fog and coverage pi
               const x = ((i % 16) + 0.5) / 8 - 1;
               const y = 1 - (Math.floor(i / 16) + 0.5) / 2;
               const distance = Math.hypot(x, y, 2.5);
-              const opacity = 0.75 * (1 - Math.exp(-0.2 * distance));
+              // HeightFogCommon.ush:392 caps opacity after integrating the segment.
+              const opacity = Math.min(0.75, -Math.expm1(-0.2 * distance));
               const viewDepth = 0.1 / (0.5 + 0.5 * (0.1 / 10));
               const weight = (alpha / 8) * (0.03 / ((viewDepth / 200) ** 4 + 1e-5));
               const auxiliary = oit ? [alpha * weight, 0, 0, alpha] : [...expectedCalls, 1];

@@ -71,7 +71,7 @@ when a part was built from stale numbers. Example:
 and drawing move together).
 
 ```ts
-import { model } from '@forgeax/engine/modeling';
+import { model } from '@forgeax/engine/modeling/edit';
 import { attachDrawing, type Drawing } from '@forgeax/engine/modeling/recipes';
 
 export const BRIEF: Drawing = {

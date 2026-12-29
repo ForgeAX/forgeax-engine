@@ -1,5 +1,6 @@
 import { encodePng } from '@forgeax/engine-image/png';
 import { halfFloat } from '@forgeax/engine-math';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import { linearChannelToSrgb } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
@@ -22,6 +23,7 @@ it.each([
   const recording = recordKernelDevice(canvas, backend);
   let signalLoss: (() => void) | undefined;
   const created = await createKernelCompatRenderer(canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     ...recording.options,
     deviceFaults: {
       deviceLost: () =>

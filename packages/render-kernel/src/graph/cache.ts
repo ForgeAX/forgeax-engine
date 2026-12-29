@@ -17,7 +17,10 @@ export interface KernelGraphCacheStats {
 const MAX_CACHED_GRAPHS = 16;
 
 export class KernelGraphCache<Frame> {
-  private activeKey: string | undefined;
+  private activePipelineName: string | undefined;
+  private activeWidth = 0;
+  private activeHeight = 0;
+  private activeTopologyKey: string | undefined;
   private cached: CompiledKernelGraph<Frame> | undefined;
   private readonly entries = new Map<string, CompiledKernelGraph<Frame>>();
   private compilations = 0;
@@ -50,17 +53,26 @@ export class KernelGraphCache<Frame> {
   ): Result<CompiledKernelGraph<Frame>, KernelError> {
     const w = Math.max(1, width | 0);
     const h = Math.max(1, height | 0);
-    const key = `${pipelineName}|${w}x${h}|${topologyKey}`;
-    if (this.cached !== undefined && this.activeKey === key) {
+    if (
+      this.cached !== undefined &&
+      this.activeWidth === w &&
+      this.activeHeight === h &&
+      this.activePipelineName === pipelineName &&
+      this.activeTopologyKey === topologyKey
+    ) {
       this.cacheHits += 1;
       return ok(this.cached);
     }
+    const key = `${pipelineName}|${w}x${h}|${topologyKey}`;
     const existing = this.entries.get(key);
     if (existing !== undefined) {
       // Refresh LRU order.
       this.entries.delete(key);
       this.entries.set(key, existing);
-      this.activeKey = key;
+      this.activePipelineName = pipelineName;
+      this.activeWidth = w;
+      this.activeHeight = h;
+      this.activeTopologyKey = topologyKey;
       this.cached = existing;
       this.cacheHits += 1;
       return ok(existing);
@@ -74,7 +86,10 @@ export class KernelGraphCache<Frame> {
       if (oldestKey !== undefined) this.entries.delete(oldestKey);
     }
     this.entries.set(key, res.value);
-    this.activeKey = key;
+    this.activePipelineName = pipelineName;
+    this.activeWidth = w;
+    this.activeHeight = h;
+    this.activeTopologyKey = topologyKey;
     this.cached = res.value;
     this.compilations += 1;
     return res;
@@ -88,12 +103,18 @@ export class KernelGraphCache<Frame> {
     return {
       compilations: this.compilations,
       cacheHits: this.cacheHits,
-      activeKey: this.activeKey,
+      activeKey:
+        this.activePipelineName === undefined
+          ? undefined
+          : `${this.activePipelineName}|${this.activeWidth}x${this.activeHeight}|${this.activeTopologyKey}`,
     };
   }
 
   invalidate(): void {
-    this.activeKey = undefined;
+    this.activePipelineName = undefined;
+    this.activeWidth = 0;
+    this.activeHeight = 0;
+    this.activeTopologyKey = undefined;
     this.cached = undefined;
     this.entries.clear();
   }

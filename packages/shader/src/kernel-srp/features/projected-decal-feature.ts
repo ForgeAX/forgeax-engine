@@ -2,7 +2,7 @@ import {
   WGSL_DECAL_PROJECT_DEFERRED_COMPACT,
   WGSL_DECAL_PROJECT_DEFERRED_FULL,
   WGSL_DECAL_PROJECT_DEPTH,
-} from '../../kernel/index.js';
+} from '../../kernel/features-wgsl/projected-decal.js';
 
 export {
   WGSL_DECAL_PROJECT_DEFERRED_COMPACT,

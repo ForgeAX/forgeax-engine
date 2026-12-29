@@ -1,7 +1,6 @@
-import { createWaterAppCloudCookers } from '../cloud-pack-cookers';
 import { relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assetLibrarySourceIdentity, readProjectFacts } from '@forgeax/engine/devkit';
+import { assetLibrarySourceIdentity, createDefaultCloudCookers, readProjectFacts } from '@forgeax/engine/devkit';
 import { imageImporter } from '@forgeax/engine/image/image-importer';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine/types';
 import { createMaterialPackCooker, createTextureGeneratorPackCooker } from '@forgeax/engine-shader-compiler';
@@ -30,7 +29,7 @@ export default defineConfig(async ({ command }) => {
         importers: [imageImporter],
         runtimeBinding: createStandaloneRuntimeAssetBinding('water-mesh-demo'),
         ddc: { projectDdcRoot: resolve(here, '.forgeax/ddc/v2') },
-        cookers: [createMaterialPackCooker(), createTextureGeneratorPackCooker(), ...createWaterAppCloudCookers()],
+        cookers: [createMaterialPackCooker(), createTextureGeneratorPackCooker(), ...createDefaultCloudCookers()],
       }),
       ...(command === 'serve'
         ? [

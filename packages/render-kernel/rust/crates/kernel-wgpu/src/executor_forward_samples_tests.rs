@@ -111,3 +111,159 @@ fn prewarm_forward_samples_ignore_raw_and_non_surface_pipeline_commands() {
     assert_eq!(exec.observed_opaque_pass, Some(observed));
     assert_eq!(exec.last_prewarmed_resource_gen, 21);
 }
+
+#[test]
+fn format_supports_blending_rejects_integer_and_unblendable_formats() {
+    use super::super::executor_pipelines::format_supports_blending;
+
+    let base = wgpu::Features::empty();
+    assert!(!format_supports_blending(wgpu::TextureFormat::Rg32Uint, base));
+    assert!(!format_supports_blending(wgpu::TextureFormat::R32Uint, base));
+    assert!(!format_supports_blending(wgpu::TextureFormat::Rgba32Uint, base));
+    assert!(!format_supports_blending(wgpu::TextureFormat::R32Float, base));
+    assert!(!format_supports_blending(wgpu::TextureFormat::Rgba32Float, base));
+    assert!(format_supports_blending(wgpu::TextureFormat::Rgba8Unorm, base));
+    assert!(format_supports_blending(wgpu::TextureFormat::Rgba16Float, base));
+    assert!(format_supports_blending(wgpu::TextureFormat::Bgra8Unorm, base));
+    assert!(format_supports_blending(
+        wgpu::TextureFormat::Rg11b10Ufloat,
+        wgpu::Features::RG11B10UFLOAT_RENDERABLE,
+    ));
+    assert!(format_supports_blending(
+        wgpu::TextureFormat::R32Float,
+        wgpu::Features::FLOAT32_BLENDABLE,
+    ));
+}
+
+#[test]
+fn prewarm_forward_samples_skip_mrt_non_blendable_and_explicit_color_targets() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let header = |op: u16, words: u32| (words << 16) | u32::from(op);
+
+    // 1. Non-blendable Rg32Uint (format code 41) single-attachment pass must be skipped.
+    let mut rg32u_stream = vec![
+        header(PHYS_ENSURE_POOL_TEX, 7),
+        10,
+        (1 << 8) | 41, // Rg32Uint, samples=1
+        16,
+        16,
+        (1 << 16) | 1,
+        0x10,
+    ];
+    rg32u_stream.extend([
+        header(PHYS_BEGIN_RENDER_PASS, 11),
+        0,
+        1,
+        TEMP_TEXTURE_TAG_BIT | 10,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    rg32u_stream.extend([
+        header(PHYS_SET_PSO, 6),
+        (5 << 8) | u32::from(PASS_TAG_FORWARD_OPAQUE),
+        1,
+        0,
+        u32::from(LAYOUT_FAMILY_SCENE_4BGL) << 16,
+        0,
+    ]);
+    rg32u_stream.push(header(PHYS_END_RENDER_PASS, 1));
+    exec.prewarm_stream_pipelines(&rg32u_stream).unwrap();
+    assert!(
+        exec.observed_opaque_pass.is_none(),
+        "non-blendable Rg32Uint pass must not be recorded as observed_opaque_pass"
+    );
+
+    // 2. MRT (2 color attachments) pass must be skipped.
+    let mut mrt_stream = vec![
+        header(PHYS_ENSURE_POOL_TEX, 7),
+        11,
+        (1 << 8) | 1, // Rgba8Unorm
+        16,
+        16,
+        (1 << 16) | 1,
+        0x10,
+        header(PHYS_ENSURE_POOL_TEX, 7),
+        12,
+        (1 << 8) | 1, // Rgba8Unorm
+        16,
+        16,
+        (1 << 16) | 1,
+        0x10,
+    ];
+    mrt_stream.extend([
+        header(PHYS_BEGIN_RENDER_PASS, 19),
+        0,
+        2,
+        TEMP_TEXTURE_TAG_BIT | 11,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        TEMP_TEXTURE_TAG_BIT | 12,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    mrt_stream.extend([
+        header(PHYS_SET_PSO, 6),
+        (6 << 8) | u32::from(PASS_TAG_FORWARD_TRANSPARENT),
+        1,
+        0,
+        u32::from(LAYOUT_FAMILY_SCENE_4BGL) << 16,
+        0,
+    ]);
+    mrt_stream.push(header(PHYS_END_RENDER_PASS, 1));
+    exec.prewarm_stream_pipelines(&mrt_stream).unwrap();
+    assert!(
+        exec.observed_transparent_pass.is_none(),
+        "MRT pass must not be recorded as observed_transparent_pass"
+    );
+
+    // 3. Single blendable attachment, but shader declares explicit `color_targets`, must be skipped.
+    let explicit_shader_id = 42u32;
+    let wgsl = r#"
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+  return vec4<f32>(1.0);
+}
+"#;
+    exec.register_shader_program(
+        explicit_shader_id,
+        crate::types::NativeShaderProgramDesc {
+            code: wgsl.to_owned(),
+            layout_family_id: u32::from(LAYOUT_FAMILY_SCENE_4BGL),
+            color_targets: vec![crate::types::NativeColorTargetDesc {
+                format: "rgba16float".to_owned(),
+                blend_mode: Some("none".to_owned()),
+                blend_state: None,
+                write_mask: None,
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("register explicit-target shader");
+    let mut explicit_stream = forward_pass(PASS_TAG_FORWARD_OPAQUE, 1);
+    let pso_idx = explicit_stream.len() - 6;
+    explicit_stream[pso_idx + 1] = explicit_shader_id;
+    exec.prewarm_stream_pipelines(&explicit_stream).unwrap();
+    assert!(
+        exec.observed_opaque_pass.is_none(),
+        "override shader declaring explicit color_targets must not pollute observed_opaque_pass"
+    );
+}

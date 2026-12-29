@@ -27,6 +27,7 @@ export const VfxGpuUpdate = defineSystemSet({ name: 'vfx-gpu-update' });
 
 import { createStateProjection } from '@forgeax/engine-ecs/projection';
 import type { Plugin } from '@forgeax/engine-plugin';
+import { definePlugin } from '@forgeax/engine-plugin/core';
 import {
   type AssetHandle,
   err,
@@ -1414,35 +1415,45 @@ export class VfxGpuRuntime {
 }
 
 export function vfxGpuRuntimePlugin(options: VfxGpuRuntimeOptions = {}): Plugin {
-  return {
-    name: 'vfx-gpu-runtime',
-    inject: ['world'],
-    apply(ctx) {
-      const world = ctx.world;
-      if (world.hasResource(VFX_GPU_RUNTIME_RESOURCE_KEY)) {
-        throw new TypeError(`${VFX_GPU_RUNTIME_RESOURCE_KEY} already exists`);
-      }
-      const runtime = new VfxGpuRuntime(options);
-      ctx.effect(() => {
-        world.insertResource(VFX_GPU_RUNTIME_RESOURCE_KEY, runtime);
-        return () => {
-          runtime.recover();
-          world.removeResource(VFX_GPU_RUNTIME_RESOURCE_KEY);
-        };
-      }, 'vfx/runtime-resource');
-      ctx.effect(() => {
-        const systemToken1 = defineSystem({
-          name: 'vfx-gpu-runtime',
-          sets: [VfxGpuUpdate],
-          queries: [],
-          after: [FixedUpdate],
-          fn: (world) => runtime.advance(world, world.getResource(Time).delta),
-        });
-        world.addSystem(Update, systemToken1).unwrap();
-        return () => world.removeSystem(Update, systemToken1);
-      }, 'vfx/tick-system');
+  return definePlugin(
+    {
+      id: 'forgeax:vfx-gpu-runtime',
+      displayName: 'VFX GPU Runtime',
+      realm: 'world',
+      capabilities: ['compute'],
+      origin: 'engine',
+      summary: 'Advances GPU particle effect simulations in Update.',
     },
-  };
+    {
+      name: 'vfx-gpu-runtime',
+      inject: ['world'],
+      apply(ctx) {
+        const world = ctx.world;
+        if (world.hasResource(VFX_GPU_RUNTIME_RESOURCE_KEY)) {
+          throw new TypeError(`${VFX_GPU_RUNTIME_RESOURCE_KEY} already exists`);
+        }
+        const runtime = new VfxGpuRuntime(options);
+        ctx.effect(() => {
+          world.insertResource(VFX_GPU_RUNTIME_RESOURCE_KEY, runtime);
+          return () => {
+            runtime.recover();
+            world.removeResource(VFX_GPU_RUNTIME_RESOURCE_KEY);
+          };
+        }, 'vfx/runtime-resource');
+        ctx.effect(() => {
+          const systemToken1 = defineSystem({
+            name: 'vfx-gpu-runtime',
+            sets: [VfxGpuUpdate],
+            queries: [],
+            after: [FixedUpdate],
+            fn: (world) => runtime.advance(world, world.getResource(Time).delta),
+          });
+          world.addSystem(Update, systemToken1).unwrap();
+          return () => world.removeSystem(Update, systemToken1);
+        }, 'vfx/tick-system');
+      },
+    },
+  );
 }
 
 export function buildVfxRecoveryIntents<T extends Omit<VfxGpuTickIntent, 'effect' | 'forceFields'>>(

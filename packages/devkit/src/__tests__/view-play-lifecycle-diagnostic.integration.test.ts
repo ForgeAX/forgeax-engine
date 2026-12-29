@@ -15,7 +15,7 @@ it.skipIf(process.env.FOCUS_SELECTOR !== selector)(
       FORGEAX_SKIP_HARNESS_SYNC: '1',
       FORGEAX_VIEW_CLOSE_DIAGNOSTIC: '1',
       FORGEAX_PROBE_PLAY_ONLY: '0',
-      FORGEAX_VIEW_ADDITIONAL_PAGES: '["rhi-debug","profiler"]',
+      FORGEAX_VIEW_ADDITIONAL_PAGES: '["rhi-debug","profiler","modularity-mri"]',
     };
     for (const [file, args] of [
       ['pnpm', ['build:tools']],

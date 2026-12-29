@@ -1,10 +1,11 @@
-import { PIPELINE_WGSL_ASSETS } from './pipeline-wgsl-assets.js';
+import { getPhysicalMaterialWgsl } from '../physical-material-registry.js';
 import {
   coreTextureBinding,
   StandardMaterialTextureSlot as Slot,
   standardBoundTextureMask,
   WGSL_SLOT_TEXTURE_IDENT,
 } from './standard-material-slots.js';
+import { CORE_WGSL_ASSETS } from './wgsl-slices/core.js';
 
 // Material-owned programs select the basis before registration. A mixed pass
 // or custom hook with no declared mode still consumes the material flag.
@@ -20,13 +21,13 @@ export function standardNormalBasis(
       ? '  let eff_front = is_front;'
       : `  let eff_front = is_front != ((${flags} & 4096u) != 0u);`;
   if (flatShading === false) {
-    return `${front}\n${PIPELINE_WGSL_ASSETS['core/forward-smooth-normal']}`;
+    return `${front}\n${CORE_WGSL_ASSETS['core/forward-smooth-normal']}`;
   }
-  const face = PIPELINE_WGSL_ASSETS['core/forward-face-normal'];
+  const face = CORE_WGSL_ASSETS['core/forward-face-normal'];
   // Derivatives already face the rasterizer. Tangent-space perturbation and
   // transmission still need eff_front for their own side conventions.
   if (flatShading === true) return `${front}\n${face}\n  let geom_n = flat_n;`;
-  const shared = PIPELINE_WGSL_ASSETS['core/forward-surface-normal']
+  const shared = CORE_WGSL_ASSETS['core/forward-surface-normal']
     .replace('__FX_FACE_NORMAL__', face)
     .replace('__FX_NORMAL_FLAGS__', flags);
   return `${front}\n${shared}`;
@@ -249,6 +250,7 @@ export function buildStandardPbrSampleBlocks(
     stdSampleBlock: reads.join('\n'),
     stdNormalBlock,
     skipNormal: !normal,
+    samplesOcclusion: textures.occ,
     sample,
     uv,
     gradient,
@@ -328,7 +330,7 @@ export function buildStandardPbrPhysicalFinishWgsl(
     fsFinishLightingWgsl !== undefined && fsFinishLightingWgsl.length > 0
       ? `  var outgoing_lit = ambient + direct;\n${fsFinishLightingWgsl}\n  lit_raw = (outgoing_lit + sheen_direct + sheen_indirect + emissive_out) * direct_exposure;`
       : '  lit_raw = (ambient + sheen_indirect + direct + emissive_out) * direct_exposure;';
-  return `  if (want_cc_ibl) {
+  const body = `  if (want_cc_ibl) {
     let cc_dfg = env_approximate_dfg(cc_r, ndotv);
     let f_cc_v = 0.04 * cc_dfg.x + cc_dfg.y;
     if (_rp_cc.a > 0.0) {
@@ -341,7 +343,8 @@ export function buildStandardPbrPhysicalFinishWgsl(
       u_planar_reflection, t_planar_reflection, s_env_cube, in.world_pos, n, v, cc_r,
     );
     env_cc = planar_refl_cc.rgb + env_cc * (1.0 - planar_refl_cc.a);
-    let cc_spec_ao = saturate(pow(max(ndotv + ao, 0.0), cc_r2) - 1.0 + ao);
+    let cc_spec_ao = saturate(pow(max(ndotv + ao, 0.0), cc_r2) - 1.0 + ao)
+      * standardHorizonSpecularOcclusion(cc_r_dir, geom_n);
     ambient = ambient * (1.0 - clearcoat * f_cc_v) + env_cc * (clearcoat * f_cc_v) * cc_spec_ao;
   }
   var sheen_indirect = vec3<f32>(0.0);
@@ -359,47 +362,53 @@ export function buildStandardPbrPhysicalFinishWgsl(
     let f_cc_e = 0.04 * cc_dfg_e.x + cc_dfg_e.y;
     emissive_out = emissive_out * (1.0 - clearcoat * f_cc_e);
   }
-${litCombine}
+${litCombine}`;
+  const transmissionBlock = getPhysicalMaterialWgsl().transmission
+    ? `
   if (transmission > 0.0) {
     let trans_eff = saturate(transmission * u_mat.transmission0.z);
     if (trans_eff > 0.0) {
-      let bg_dim = max(vec2<f32>(textureDimensions(t_scene_backdrop, 0)), vec2<f32>(1.0, 1.0));
-      let screen_uv = saturate(in.pos.xy / bg_dim);
-      let trans_unflipped_n = select(-n, n, eff_front);
-      let view_dot = dot(trans_unflipped_n, v);
-      let dielec_f0_s = saturate(ior_r * ior_r);
       let ray = standardRefraction(
-        trans_unflipped_n, v, view_dot, ior, dielec_f0_s, roughness, trans_eff, metallic,
+        n, v, ior, f0_irid_d, dielectric_f90, roughness, trans_eff, metallic,
       );
       let obj_w = s_objects[in.obj_meta.w].world;
       let obj_to_world = mat3x3<f32>(obj_w[0].xyz, obj_w[1].xyz, obj_w[2].xyz);
+      let trans_thick = max(u_mat.transmission0.x, 0.0);
       let world_thickness = standardTransmissionThickness(
-        obj_to_world, ray.direction, max(u_mat.transmission0.x, 0.0), max(u_mat.transmission0.w, 0.0),
+        obj_to_world, ray.direction, trans_thick, 1.0,
       );
-      let backdrop_mips = textureNumLevels(t_scene_backdrop);
-      let backdrop_max_lod = max(f32(backdrop_mips) - 1.0, 0.0);
-      let transmitted_backdrop = sampleStandardTransmissionBackdrop(
-        t_scene_backdrop, s_env_cube, screen_uv, in.world_pos, u_view.view_proj,
-        ray, world_thickness, roughness, backdrop_max_lod,
-      );
+      let trans_disp = max(u_mat.transmission0.w, 0.0);
+      var transmitted_backdrop = vec3<f32>(0.0);
+      var bg_alpha = 0.0;
+      if ((u_view.subsurface_profile_meta.w & 128u) != 0u) {
+        let bg_dim = max(vec2<f32>(textureDimensions(t_scene_backdrop, 0)), vec2<f32>(1.0, 1.0));
+        let screen_uv = saturate(in.pos.xy / bg_dim);
+        let backdrop_mips = textureNumLevels(t_scene_backdrop);
+        let backdrop_max_lod = max(f32(backdrop_mips) - 1.0, 0.0);
+        transmitted_backdrop = sampleStandardTransmissionDispersive(
+          t_scene_backdrop, s_env_cube, screen_uv, in.world_pos, u_view.view_proj,
+          obj_to_world, n, v, ray, trans_thick, 1.0, world_thickness,
+          saturate(u_mat.pbr_params.x * mr_tex.g), ior, trans_disp, backdrop_max_lod,
+        );
+        bg_alpha = textureSampleLevel(t_scene_backdrop, s_env_cube, screen_uv, 0.0).a;
+      }
       let beer = standardBeerAttenuation(
         saturate(u_mat.transmission1.rgb),
         max(u_mat.transmission0.y, 0.0),
         world_thickness,
       );
-      let trans_energy = select(
-        ray.energy,
-        trans_eff * (1.0 - metallic),
-        dielec_f0_s <= 1e-6 && ray.lengthSquared > 1e-6,
-      );
-      let transmitted = max(transmitted_backdrop, vec3<f32>(0.0)) * trans_energy * base * beer;
+      // t_scene_backdrop is already exposed by u_view.camera_pos_exposure.w; normalize to unexposed
+      // linear and re-apply direct_exposure so 1x exposure parity holds for both normal and un-tonemapped draws.
+      let bg_unexposed = max(transmitted_backdrop, vec3<f32>(0.0)) / max(u_view.camera_pos_exposure.w, 1e-4);
+      let transmitted = bg_unexposed * ray.energy * base * beer * direct_exposure;
       lit_raw = lit_raw + transmitted;
-      let bg_alpha = textureSampleLevel(t_scene_backdrop, s_env_cube, screen_uv, 0.0).a;
       let trans_factor = (base.r + base.g + base.b) / 3.0;
       let backdrop_a = 1.0 - (1.0 - bg_alpha) * trans_factor;
       alpha = saturate(alpha * mix(1.0, backdrop_a, trans_eff));
     }
-  }`;
+  }`
+    : '';
+  return `${body}${transmissionBlock}`;
 }
 
 export function buildStandardPbrIblSnippets(
@@ -416,7 +425,7 @@ export function buildStandardPbrIblSnippets(
     envCcDecl: standardPbrOnly ? '' : '\n  var env_cc = vec3<f32>(0.0);',
     envCcSample: standardPbrOnly
       ? ''
-      : `    if (want_cc_ibl) {\n      let cc_r_c = saturate(cc_r);\n      let cc_mip = clamp(cc_r_c * (1.7 - 0.7 * cc_r_c) * spec_max_mip, 0.0, spec_max_mip);\n      let _cct = 2.0 * cross(_eqi, cc_r_dir);\n      let cc_r_rot = cc_r_dir + _er.w * _cct + cross(_eqi, _cct);\n      env_cc = textureSampleLevel(${envTexIdent}, s_env_cube, cc_r_rot, cc_mip).rgb * ibl_scale;\n    }`,
+      : `    if (want_cc_ibl) {\n      let cc_r_c = saturate(cc_r);\n      let cc_mip = clamp(cc_r_c * (1.7 - 0.7 * cc_r_c) * spec_max_mip, 0.0, spec_max_mip);\n      let _cct = 2.0 * cross(_eqi, cc_r_dir);\n      let cc_r_rot = cc_r_dir + _er.w * _cct + cross(_eqi, _cct);\n      env_cc = textureSampleLevel(${envTexIdent}, s_env_cube, cc_r_rot, cc_mip).rgb * ibl_scale * _env_tint;\n    }`,
     solidCcAssign: standardPbrOnly ? '' : `    env_cc = ${skyColorIntExpr}.rgb * solid_scale;`,
   };
 }

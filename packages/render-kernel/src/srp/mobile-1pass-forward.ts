@@ -162,7 +162,13 @@ export function createMobile1PassForwardKernelPipeline(
         order: SRP_ORDER.SHADOW,
         setup(ctx) {
           if (ctx.graph.firstError !== undefined) return;
-          const res = buildStandardShadowAndSkyPhase(builder, mobileTopo, features, allocated);
+          const res = buildStandardShadowAndSkyPhase(
+            builder,
+            mobileTopo,
+            features,
+            allocated,
+            deps,
+          );
           if (!res.ok) ctx.graph.fail(res.error);
         },
       });

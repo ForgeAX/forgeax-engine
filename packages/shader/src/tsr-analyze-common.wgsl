@@ -285,7 +285,7 @@ fn tsrAnalyze(pixel: vec2<i32>, dilatedOrigin: vec2<i32>) -> TsrAnalysisResult {
   }
   let oldGuide = tsrCorrectGcsExposure(reprojectedGuide.rgb, historyExposureRatio);
   var reprojectedMoire = vec4<f32>(0.0);
-  if (params.analysisValid != 0u) {
+  if (params.analysisValid != 0u && params.flicker.x > 0.0) {
     let moireTexDims = textureDimensions(previousMoire);
     let moireSize = vec2<f32>(moireTexDims);
     let random = vec2<f32>(tsrRand3dPcg16(vec3<i32>(pixel, i32(params.frameIndex % 8u))).xy) * (1.0 / 65536.0);

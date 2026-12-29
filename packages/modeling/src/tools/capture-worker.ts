@@ -26,6 +26,7 @@ import {
 } from '../synthesize';
 import { captureEnvironment } from './build-identity';
 import { evenOddHatch, explodeMesh, hatchSpacing } from './drawing-explode';
+import { initModelingKernel } from './kernel';
 import {
   type CaptureFailure,
   type CaptureReport,
@@ -59,6 +60,8 @@ import {
   XRAY_SLOT,
 } from './protocol';
 import { parseSelectorExpression } from './selector-parse';
+
+initModelingKernel();
 
 function failure(code: string, expected: string, hint: string, detail?: unknown): CaptureFailure {
   return definedProps({

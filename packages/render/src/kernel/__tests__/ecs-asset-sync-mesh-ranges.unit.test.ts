@@ -3,8 +3,9 @@
 // Worker publication boundary bytes, two entities sharing one procedural mesh, and retirement.
 
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { World } from '@forgeax/engine-ecs';
-import { createMeshBuilder } from '@forgeax/engine-geometry';
+import { createMeshBuilder, packMeshTangentFrame32 } from '@forgeax/engine-geometry';
 import type {
   BufferId,
   KernelSceneSource,
@@ -135,7 +136,7 @@ function createRecordingSceneSource(
             ).slice()
           : undefined;
       meshes.set(input.key, {
-        vertexCount: input.vertices.length / 12,
+        vertexCount: input.vertexCount ?? input.vertices.length / 12,
         vb,
         ib,
         boundsMin: input.boundsMin,
@@ -1425,6 +1426,238 @@ describe('EcsAssetSync incremental mesh range propagation', () => {
       const callsBefore = put.mock.calls.length;
       expect(sync.ensureMeshCompatibleMaterial(tpKey, Number(coloredMesh))).toBe(tpVcKey);
       expect(put.mock.calls.length).toBe(callsBefore);
+    } finally {
+      sync.clear();
+      assets.dispose();
+    }
+  });
+
+  it('scopes borrowStored to synchronous uploads, uploads bit-exact legacyvc split streams, and preserves write isolation', () => {
+    const mesh = buildGridMesh(16, 16, true);
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const handle = assets.createOwned(mesh).unwrap();
+    const mat = assets.createOwned(colorSurface()).unwrap();
+    const ordinary = assets.createOwned(Materials.standard({ baseColor: [1, 1, 1, 1] })).unwrap();
+
+    const rec = createRecordingSceneSource({ supportsSplitVertexStreams: true });
+    const receivedInputs: KernelStandardMeshInput[] = [];
+    const origEnsure = rec.source.ensureMesh as (input: KernelStandardMeshInput) => unknown;
+    rec.source.ensureMesh = (input: KernelStandardMeshInput) => {
+      receivedInputs.push(input);
+      return origEnsure(input);
+    };
+
+    const records = runtimeAssets(assets);
+    const readSpy = vi.spyOn(records, 'read');
+    const borrowSpy = vi.spyOn(records, 'borrowStored');
+    const sync = new EcsAssetSync(rec.source);
+    try {
+      expect(sync.prepareMeshForMaterial(world, handle, mat)).toBe(true);
+      expect(borrowSpy).toHaveBeenCalledWith(Number(handle));
+      expect(readSpy.mock.calls.filter(([h]) => h === Number(handle))).toHaveLength(0);
+
+      const uploaded = receivedInputs.find((i) => String(i.key).startsWith('legacyvc:'));
+      expect(uploaded).toBeDefined();
+      expect(uploaded?.vertices.length).toBe(0);
+      expect(uploaded?.vertexCount).toBe(256);
+      expect(uploaded?.splitVertexData?.byteLength).toBe(256 * 48);
+
+      const legacyPacked = buildKernelVerticesFromMeshAsset(mesh, 'uv', {
+        includeSplitStreams: false,
+      });
+      const legacySplit = new Float32Array(256 * 12);
+      for (let i = 0; i < 256; i++) {
+        const s = i * 12;
+        legacySplit.set(legacyPacked.vertices.subarray(s, s + 3), i * 3);
+        legacySplit.set(legacyPacked.vertices.subarray(s + 3, s + 6), 256 * 3 + i * 7);
+        legacySplit.set(legacyPacked.vertices.subarray(s + 8, s + 12), 256 * 3 + i * 7 + 3);
+        legacySplit.set(legacyPacked.vertices.subarray(s + 6, s + 8), 256 * 10 + i * 2);
+      }
+      const actualBytes = new Uint8Array(
+        (uploaded?.splitVertexData as Float32Array).buffer,
+        (uploaded?.splitVertexData as Float32Array).byteOffset,
+        (uploaded?.splitVertexData as Float32Array).byteLength,
+      );
+      const expectedBytes = new Uint8Array(
+        legacySplit.buffer,
+        legacySplit.byteOffset,
+        legacySplit.byteLength,
+      );
+      expect(Buffer.compare(actualBytes, expectedBytes)).toBe(0);
+
+      // Late transition from companionOnly to base layout re-borrows on demand instead of holding a stale MeshAsset.
+      const borrowsBeforeBase = borrowSpy.mock.calls.length;
+      expect(sync.prepareMeshForMaterial(world, handle, ordinary)).toBe(true);
+      expect(borrowSpy.mock.calls.length).toBeGreaterThan(borrowsBeforeBase);
+      expect(readSpy.mock.calls.filter(([h]) => h === Number(handle))).toHaveLength(0);
+
+      // Subsequent in-place writeRange mutation + sync + companion re-resolution observes updated data safely.
+      assets
+        .writeRange(handle, {
+          attribute: 'position',
+          first: 1,
+          values: Float32Array.of(11.5, -2.25, 7.75),
+        })
+        .unwrap();
+      assets
+        .writeRange(handle, {
+          attribute: 'color',
+          first: 1,
+          values: Float32Array.of(0.125, 0.875, 0.5, 0.75),
+        })
+        .unwrap();
+      sync.syncTrackedRevisions(world);
+      const updatedVcKey = sync.resolveSubmeshMeshKey(
+        world,
+        Number(handle),
+        Number(handle),
+        Number(mat),
+      );
+      expect(String(updatedVcKey)).not.toBe(String(uploaded?.key));
+      const updatedGpu = rec.meshes.get(updatedVcKey);
+      expect(updatedGpu).toBeDefined();
+      const updatedF32 = new Float32Array(
+        (updatedGpu?.vb as Uint8Array).buffer,
+        (updatedGpu?.vb as Uint8Array).byteOffset,
+        (updatedGpu?.vb as Uint8Array).byteLength / 4,
+      );
+      expect(Array.from(updatedF32.slice(3, 6))).toEqual([11.5, -2.25, 7.75]);
+      const ntOff = 256 * 3 + 7;
+      expect(Array.from(updatedF32.slice(ntOff + 3, ntOff + 7))).toEqual([0.125, 0.875, 0.5, 3.75]);
+    } finally {
+      readSpy.mockRestore();
+      borrowSpy.mockRestore();
+      sync.clear();
+    }
+
+    // Write-isolation check on non-split canonical-12 mesh: incremental writeRange updates GPU cleanly.
+    const plain = buildGridMesh(4, 4, false);
+    const plainHandle = assets.createOwned(plain).unwrap();
+    const recNoSplit = createRecordingSceneSource({
+      supportsSplitVertexStreams: false,
+      supportsVertexRange: true,
+    });
+    const syncNoSplit = new EcsAssetSync(recNoSplit.source);
+    try {
+      syncNoSplit.ensureMesh(world, plainHandle);
+      assets
+        .writeRange(plainHandle, {
+          attribute: 'position',
+          first: 2,
+          values: Float32Array.of(9.5, -4.25, 1.75),
+        })
+        .unwrap();
+      syncNoSplit.syncTrackedRevisions(world);
+      const gpuMesh = recNoSplit.meshes.get(Number(plainHandle));
+      const gpuF32 = new Float32Array(
+        (gpuMesh?.vb as Uint8Array).buffer,
+        (gpuMesh?.vb as Uint8Array).byteOffset,
+        (gpuMesh?.vb as Uint8Array).byteLength / 4,
+      );
+      expect([gpuF32[24], gpuF32[25], gpuF32[26]]).toEqual([9.5, -4.25, 1.75]);
+    } finally {
+      syncNoSplit.clear();
+      assets.dispose();
+    }
+  });
+
+  it('clones borrowed LOD metadata and AABB instead of retaining borrowed MeshAsset references across frames', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const lod1Handle = assets.createOwned(buildGridMesh(2, 2, false)).unwrap();
+    const lodGuid = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) lodGuid[i] = i + 1;
+    const rootMesh: MeshAsset = {
+      ...buildGridMesh(3, 3, true),
+      lods: [{ mesh: lod1Handle, screenSize: 0.25 }],
+    };
+    const rootHandle = assets.createOwned(rootMesh).unwrap();
+    const rec = createRecordingSceneSource({ supportsSplitVertexStreams: true });
+    const sync = new EcsAssetSync(rec.source);
+    try {
+      sync.ensureMesh(world, rootHandle);
+      // Borrowed MeshAsset stored in registry must NOT be aliased by meshMeta.aabbs or meshMeta.lods.
+      const stored = runtimeAssets(assets).borrowStored<MeshAsset>(Number(rootHandle)).unwrap();
+      const retainedAabb = sync.getMeshLocalAabb(Number(rootHandle));
+      expect(retainedAabb).toBeDefined();
+      if (stored.aabb !== undefined) {
+        expect(retainedAabb?.buffer).not.toBe(stored.aabb.buffer);
+      }
+      const chain = sync.resolveMeshLodChain(world, Number(rootHandle));
+      expect(chain?.levels).toEqual([{ screenSize: 0.25, meshKey: Number(lod1Handle) }]);
+
+      // Mutate the borrowed texture's pixels in-place after upload and confirm uploaded copy is isolated.
+      const uploadedTextures: Uint8Array[] = [];
+      rec.source.ensureTexture = (input: { readonly data?: ArrayBufferView }) => {
+        if (input.data !== undefined) {
+          uploadedTextures.push(
+            new Uint8Array(input.data.buffer, input.data.byteOffset, input.data.byteLength),
+          );
+        }
+        return ok(1 as never);
+      };
+      const texHandle = assets
+        .createOwned({
+          kind: 'texture',
+          shape: { viewDimension: '2d', extent: { width: 1, height: 1 } },
+          format: 'rgba8unorm',
+          colorSpace: 'linear',
+          mips: { kind: 'none' },
+          data: new Uint8Array([10, 20, 30, 255]),
+        })
+        .unwrap();
+      expect(sync.ensureTexture(world, texHandle)).toBe(Number(texHandle));
+      const borrowedTex = runtimeAssets(assets)
+        .borrowStored<{ readonly data: Uint8Array }>(Number(texHandle))
+        .unwrap();
+      borrowedTex.data[0] = 250;
+      expect(uploadedTextures[0]?.[0]).toBe(10);
+      expect(lodGuid[0]).toBe(1);
+    } finally {
+      sync.clear();
+      assets.dispose();
+    }
+  });
+
+  it('preserves real decoded normals for tangentFrame + vertex-color meshes on legacyvc companion upload', () => {
+    const baseColored = buildGridMesh(3, 3, true); // real normals are (0, 0, 1), NOT (0, 1, 0)
+    const tfMesh = packMeshTangentFrame32(baseColored).unwrap();
+    expect(tfMesh.attributes.tangentFrame).toBeDefined();
+    expect(tfMesh.attributes.normal).toBeUndefined();
+
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const handle = assets.createOwned(tfMesh).unwrap();
+    const mat = assets.createOwned(colorSurface()).unwrap();
+    const rec = createRecordingSceneSource({ supportsSplitVertexStreams: true });
+    const sync = new EcsAssetSync(rec.source);
+    try {
+      expect(sync.ensureMaterial(world, mat)).toBe(true);
+      sync.ensureMesh(world, handle);
+      const vcKey = sync.resolveSubmeshMeshKey(world, Number(handle), Number(handle), Number(mat));
+      expect(String(vcKey)).toMatch(/^legacyvc:/);
+      const gpu = rec.meshes.get(vcKey);
+      expect(gpu).toBeDefined();
+      const f32 = new Float32Array(
+        (gpu?.vb as Uint8Array).buffer,
+        (gpu?.vb as Uint8Array).byteOffset,
+        (gpu?.vb as Uint8Array).byteLength / 4,
+      );
+      const n = 9;
+      const ntBase = n * 3;
+      for (let v = 0; v < n; v++) {
+        const nt = ntBase + v * 7;
+        // Real tangentFrame normal (0, 0, 1) must be preserved, NEVER overwritten with (0, 1, 0).
+        expect(Math.abs(f32[nt] ?? 0)).toBeLessThan(0.02);
+        expect(Math.abs(f32[nt + 1] ?? 0)).toBeLessThan(0.02);
+        expect(f32[nt + 2] ?? 0).toBeGreaterThan(0.98);
+        // Encoded vertex color (1, 0.5, 0.25, 4.0) preserved.
+        expect(f32[nt + 3]).toBeCloseTo(1, 5);
+        expect(f32[nt + 4]).toBeCloseTo(0.5, 5);
+        expect(f32[nt + 5]).toBeCloseTo(0.25, 5);
+        expect(f32[nt + 6]).toBeCloseTo(4, 5);
+      }
     } finally {
       sync.clear();
       assets.dispose();

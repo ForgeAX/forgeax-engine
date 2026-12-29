@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { animationClipContribution } from '@forgeax/engine-animation';
 import { AssetRegistry, createCatalogSource } from '@forgeax/engine-assets-runtime';
+import { audioContribution } from '@forgeax/engine-audio';
 import { borrowAudioClip } from '@forgeax/engine-audio/internal';
 import { createHostAudioConsumer, WebAudioEngine } from '@forgeax/engine-audio/webaudio';
 import { World } from '@forgeax/engine-ecs';
@@ -450,6 +452,11 @@ describe.sequential('ScriptablePack Vite publication', () => {
           if (contribution.kind.kind === 'particle-effect') continue;
           registry.installDecoder(contribution.kind as never, contribution.decoder);
         }
+        registry.installDecoder(
+          animationClipContribution.kind as never,
+          animationClipContribution.decoder,
+        );
+        registry.installDecoder(audioContribution.kind as never, audioContribution.decoder);
         const vfxWorld = new World({ assets: registry });
         const vfxHost = createVfxRuntimeHost({ camera: { read: () => undefined } });
         expect(await vfxHost.attachWorld({ world: vfxWorld, assets: registry })).toMatchObject({

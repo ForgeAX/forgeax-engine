@@ -5,6 +5,7 @@ import {
   type WorkspaceStateClient,
 } from '@forgeax/view-workspace-core/workspace-state';
 import { getLocale, subscribeLocale, t } from '../i18n/index.ts';
+import { filterHistoryEntries } from '../filter.ts';
 import type {
   OperationHistoryEntry,
   OperationHistorySummary,
@@ -18,16 +19,19 @@ export function mountOperationHistory({
   document,
   surface,
   client,
+  defaultHideReadOnly = false,
 }: {
   document: Document;
   surface: HTMLElement;
   client: Client;
+  defaultHideReadOnly?: boolean;
 }) {
   let live = true,
     visible = false,
     root = '',
     projectName = '',
-    generation = 0;
+    generation = 0,
+    hideReadOnly = defaultHideReadOnly;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let controller = new AbortController();
   let listing = false,
@@ -47,7 +51,13 @@ export function mountOperationHistory({
   latest.className = 'fx-button fx-button--secondary fx-button--compact';
   const older = document.createElement('button');
   older.className = 'fx-button fx-button--secondary fx-button--compact';
-  toolbar.append(heading, context, latest, older);
+  const filterToggle = document.createElement('button');
+  filterToggle.type = 'button';
+  filterToggle.className = 'fx-button fx-button--secondary fx-button--compact fx-history-filter';
+  filterToggle.setAttribute('data-testid', 'history-filter-readonly');
+  filterToggle.setAttribute('data-action', 'history.toggle-readonly');
+  filterToggle.setAttribute('aria-pressed', String(hideReadOnly));
+  toolbar.append(heading, context, latest, older, filterToggle);
   const status = document.createElement('p');
   status.setAttribute('role', 'status');
   const columns = document.createElement('div');
@@ -170,6 +180,27 @@ export function mountOperationHistory({
       );
       if (!live || epoch !== generation || selection !== selectionGeneration) return;
       selected = entry;
+      const index = entries.findIndex((row) => row.id === entry.id);
+      if (index >= 0) {
+        const currentRow = entries[index]!;
+        if (
+          currentRow.state !== entry.state ||
+          currentRow.completedAt !== entry.completedAt ||
+          currentRow.durationMs !== entry.durationMs
+        ) {
+          entries = entries.map((row, idx) =>
+            idx === index
+              ? {
+                  ...row,
+                  state: entry.state,
+                  completedAt: entry.completedAt,
+                  durationMs: entry.durationMs,
+                }
+              : row,
+          );
+          renderList();
+        }
+      }
       for (const row of Array.from(list.children))
         row.setAttribute(
           'aria-pressed',
@@ -183,9 +214,10 @@ export function mountOperationHistory({
       }
     }
   };
+  const visibleEntries = () => filterHistoryEntries(entries, { hideReadOnly });
   const renderList = () => {
     list.replaceChildren();
-    for (const entry of entries) {
+    for (const entry of visibleEntries()) {
       const row = document.createElement('button');
       row.type = 'button';
       row.className = 'fx-history-row';
@@ -201,21 +233,31 @@ export function mountOperationHistory({
     }
   };
   const renderToolbar = () => {
+    const shown = visibleEntries();
+    const hiddenCount = Math.max(0, entries.length - shown.length);
     heading.textContent = t('history.title');
     context.textContent = projectName;
     latest.textContent = t('history.latest');
     latest.disabled = !root || listing;
     older.textContent = t('history.older');
     older.disabled = !nextCursor || listing;
+    filterToggle.className = `fx-button ${hideReadOnly ? 'fx-button--primary' : 'fx-button--secondary'} fx-button--compact fx-history-filter`;
+    filterToggle.setAttribute('aria-pressed', String(hideReadOnly));
+    filterToggle.textContent = hideReadOnly && hiddenCount > 0
+      ? t('history.hideReadOnlyActive', { count: hiddenCount })
+      : t('history.hideReadOnly');
+    filterToggle.title = t('history.hideReadOnlyHint');
     status.textContent =
       error ||
       (!root
         ? t('history.noProject')
-        : entries.length
+        : shown.length
           ? ''
-          : listing
-            ? t('history.loading')
-            : t('history.empty'));
+          : entries.length && hideReadOnly
+            ? t('history.allFiltered', { count: entries.length })
+            : listing
+              ? t('history.loading')
+              : t('history.empty'));
   };
   const refresh = async () => {
     if (!live || !visible || !root || listing) return;
@@ -234,10 +276,18 @@ export function mountOperationHistory({
       nextCursor = result.nextCursor;
       error = '';
       if (changed) renderList();
-      if (!selected && entries[0]) await select(entries[0].id);
+      const shown = visibleEntries();
+      if (!selected && shown[0]) await select(shown[0].id);
       else if (selected) {
-        const current = entries.find((row) => row.id === selected!.id);
-        if (current?.completedAt !== undefined && current.completedAt !== selected.completedAt)
+        const selectedId = selected.id;
+        const current = shown.find((row) => row.id === selectedId);
+        if (!current) {
+          if (shown[0]) await select(shown[0].id);
+          else {
+            selected = undefined;
+            renderDetail();
+          }
+        } else if (current.completedAt !== undefined && current.completedAt !== selected.completedAt)
           await select(current.id);
       }
     } catch (cause) {
@@ -263,8 +313,27 @@ export function mountOperationHistory({
     clearTimeout(timer);
     void refresh();
   };
+  const toggleHideReadOnly = () => {
+    hideReadOnly = !hideReadOnly;
+    renderList();
+    renderToolbar();
+    const shown = visibleEntries();
+    if (selected) {
+      const selectedId = selected.id;
+      if (!shown.some((row) => row.id === selectedId)) {
+        if (shown[0]) void select(shown[0].id);
+        else {
+          selected = undefined;
+          renderDetail();
+        }
+      }
+    } else if (shown[0]) {
+      void select(shown[0].id);
+    }
+  };
   latest.addEventListener('click', showLatest);
   older.addEventListener('click', showOlder);
+  filterToggle.addEventListener('click', toggleHideReadOnly);
   const reader = createWorkspaceStateReader(
     typeof client?.subscribe === 'function'
       ? {
@@ -316,6 +385,7 @@ export function mountOperationHistory({
     locale();
     latest.removeEventListener('click', showLatest);
     older.removeEventListener('click', showOlder);
+    filterToggle.removeEventListener('click', toggleHideReadOnly);
     surface.replaceChildren();
   };
 }

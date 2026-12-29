@@ -2,7 +2,10 @@
 @tailwind components;
 @tailwind utilities;
 
-body {
+html,
+body,
+#root {
+  height: 100%;
   margin: var(--fx-ref-space-0);
 }
 
@@ -16,6 +19,10 @@ body {
   font:
     var(--fx-type-ui-font-weight) var(--fx-type-ui-font-size) / var(--fx-type-ui-line-height)
     var(--fx-type-ui-font-family);
+}
+.rhi-viewer.h-screen {
+  height: 100%;
+  max-height: 100%;
 }
 
 .rhi-viewer :where(button:not(.fx-button), input:not(.fx-input), select:not(.fx-input)) {
@@ -329,6 +336,91 @@ body {
   color: var(--fx-color-text-disabled);
   cursor: not-allowed;
 }
+.forgeax-binding-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fx-ref-space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.forgeax-binding-row {
+  display: flex;
+  align-items: center;
+  gap: var(--fx-ref-space-6);
+  border: var(--fx-border-width) solid var(--fx-color-border-subtle);
+  border-radius: var(--fx-radius-control);
+  background: var(--fx-color-surface-inset);
+  padding: var(--fx-ref-space-2) var(--fx-ref-space-6);
+}
+.forgeax-binding-primary {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fx-ref-space-6);
+  min-width: 0;
+  padding: var(--fx-ref-space-4) var(--fx-ref-space-4);
+}
+.forgeax-binding-slot {
+  padding: 1px var(--fx-ref-space-6);
+  border-radius: var(--fx-radius-control);
+  background: var(--fx-color-surface-raised);
+  color: var(--fx-color-text-primary);
+  font-size: var(--fx-type-caption-font-size);
+}
+.forgeax-binding-kind {
+  color: var(--fx-color-text-secondary);
+  font-size: var(--fx-type-caption-font-size);
+}
+.forgeax-pass-label {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.forgeax-resource-row--selected {
+  background: var(--fx-color-selection-bg, var(--fx-color-surface-selected));
+  color: var(--fx-color-selection-fg, var(--fx-color-text-primary));
+  box-shadow: inset 2px 0 0 var(--fx-color-selection-indicator);
+}
+.forgeax-resource-details-pane {
+  max-height: 52%;
+  background: var(--fx-color-surface-sidebar);
+}
+.forgeax-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+  gap: var(--fx-ref-space-6) var(--fx-ref-space-12);
+  margin: 0;
+}
+.forgeax-kv-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.forgeax-kv-item dt,
+.forgeax-kv-item dd {
+  margin: 0;
+}
+.forgeax-inline-action {
+  padding: var(--fx-ref-space-2) var(--fx-ref-space-8);
+  border: var(--fx-border-width) solid var(--fx-color-border-control);
+  border-radius: var(--fx-radius-control);
+  background: var(--fx-color-surface-raised);
+  color: var(--fx-color-text-primary);
+  font:
+    var(--fx-type-caption-font-weight) var(--fx-type-caption-font-size) /
+    var(--fx-type-caption-line-height) var(--fx-type-caption-font-family);
+}
+.forgeax-inline-action:hover:not(:disabled) {
+  background: var(--fx-color-surface-hover);
+}
+.forgeax-inline-command {
+  padding: 1px var(--fx-ref-space-6);
+  border-radius: var(--fx-radius-control);
+  background: var(--fx-color-surface-raised);
+  font-family: var(--fx-type-code-font-family);
+  user-select: all;
+}
 .forgeax-status-card {
   padding: var(--fx-ref-space-8);
   border: var(--fx-border-width) solid var(--fx-color-border-subtle);
@@ -338,6 +430,13 @@ body {
   border: var(--fx-border-width) solid var(--fx-color-status-error-fg);
   background: var(--fx-color-status-error-bg);
   color: var(--fx-color-status-error-fg);
+}
+.forgeax-error-detail {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-align: left;
 }
 
 .forgeax-texture-stage {
@@ -385,6 +484,10 @@ body {
   padding: var(--fx-ref-space-16);
   background: var(--fx-color-surface-canvas);
   text-align: center;
+}
+.forgeax-texture-overlay > * {
+  min-width: 0;
+  max-width: 100%;
 }
 .cm-editor {
   background: var(--fx-color-surface-canvas);

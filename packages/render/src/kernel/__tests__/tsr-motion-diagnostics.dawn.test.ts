@@ -2,6 +2,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { halfFloat, quat } from '@forgeax/engine-math';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   attachGpuDeviceRecorder,
   classifyTsrTrajectoryDegradation,
@@ -16,7 +17,8 @@ import {
   traceSinglePixelOnGrid,
 } from '@forgeax/engine-rhi-debug';
 import { Transform } from '@forgeax/engine-scene';
-import { computeTsrJitter, decodeTsrDiagnosticAtlas } from '@forgeax/engine-shader/kernel-srp';
+import { computeTsrJitter } from '@forgeax/engine-shader/kernel-srp';
+import { decodeTsrDiagnosticAtlas } from '@forgeax/engine-shader/srp-tsr';
 import { describe, expect, it } from 'vitest';
 import { Camera, orthographic, TONEMAP_NONE } from '../../components/camera';
 import { MeshFilter, MeshRenderer } from '../../components/index';
@@ -399,6 +401,7 @@ describe('TSR 09.1.2 & 09.1.3 — 4-metric trajectory, fault-injection falsifier
     {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -466,6 +469,7 @@ describe('TSR 09.1.2 & 09.1.3 — 4-metric trajectory, fault-injection falsifier
         },
       });
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -677,6 +681,7 @@ describe('TSR 09.1.2 & 09.1.3 — 4-metric trajectory, fault-injection falsifier
   }, async () => {
     const kernel = await createOwnedHeadlessKernel();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -768,6 +773,7 @@ describe('TSR 09.1.2 & 09.1.3 — 4-metric trajectory, fault-injection falsifier
   }, async () => {
     const kernel = await createOwnedHeadlessKernel();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -898,6 +904,7 @@ describe('TSR 09.1.2 & 09.1.3 — 4-metric trajectory, fault-injection falsifier
       },
     });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();

@@ -5,10 +5,11 @@ import {
   decodeTape,
   digestParts,
   encodeTapeParts,
+  encodeTapePartsAsync,
   sliceParts,
 } from '../protocol/codec';
 import { createdHandles, handleAccess, resourceKindForEvent } from '../protocol/event-semantics';
-import type { BootstrapResource, Tape } from '../protocol/types';
+import type { BootstrapResource, Tape, TapeBlobCompression } from '../protocol/types';
 import type { HandleId, RhiCallEvent } from '../types';
 import type { DebugGpuRecorder, RecordedFrame } from './core';
 
@@ -53,7 +54,14 @@ export function tapeArtifact(
   };
 }
 
-export function assembleTape(recorder: DebugGpuRecorder): Result<EncodedTape, RhiDebugError> {
+export interface AssembleTapeOptions {
+  readonly compression?: TapeBlobCompression | 'auto' | undefined;
+}
+
+export function assembleTape(
+  recorder: DebugGpuRecorder,
+  options?: AssembleTapeOptions,
+): Result<EncodedTape, RhiDebugError> {
   const frame = recorder.readFrame();
   if (frame === undefined) {
     return debugFailure('capture-snapshot-failed', {
@@ -63,7 +71,32 @@ export function assembleTape(recorder: DebugGpuRecorder): Result<EncodedTape, Rh
   }
   if ('code' in frame) return err(frame);
   const tape = projectFrame(frame);
-  const encoded = encodeTapeParts(tape, { contentHashes: true, compression: 'auto' });
+  const encoded = encodeTapeParts(tape, {
+    contentHashes: true,
+    compression: options?.compression ?? 'auto',
+  });
+  if (!encoded.ok) return err(encoded.error);
+  const artifact = tapeArtifact(encoded.value.parts, encoded.value.byteLength);
+  return ok(encodedCapture(artifact));
+}
+
+export async function assembleTapeAsync(
+  recorder: DebugGpuRecorder,
+  options?: AssembleTapeOptions,
+): Promise<Result<EncodedTape, RhiDebugError>> {
+  const frame = recorder.readFrame();
+  if (frame === undefined) {
+    return debugFailure('capture-snapshot-failed', {
+      stage: 'snapshot',
+      cause: 'the recorder finalized without a frame event',
+    });
+  }
+  if ('code' in frame) return err(frame);
+  const tape = projectFrame(frame);
+  const encoded = await encodeTapePartsAsync(tape, {
+    contentHashes: true,
+    compression: options?.compression ?? 'auto',
+  });
   if (!encoded.ok) return err(encoded.error);
   const artifact = tapeArtifact(encoded.value.parts, encoded.value.byteLength);
   return ok(encodedCapture(artifact));
@@ -148,9 +181,9 @@ function projectFrame(frame: RecordedFrame): Tape {
       if (recipe !== undefined)
         for (const dependency of handleAccess(recipe).read) reachable.add(dependency);
     }
+    const ordered = topologicalBootstrapEntries(recipes, reachable);
     const bootstrap: BootstrapResource[] = [];
-    for (const [handleId, recipe] of recipes) {
-      if (!reachable.has(handleId)) continue;
+    for (const [handleId, recipe] of ordered) {
       const kind = resourceKindForEvent(recipe.kind);
       if (kind === undefined) continue;
       const initialData: BootstrapResource['initialData'][number][] = [];
@@ -170,4 +203,50 @@ function projectFrame(frame: RecordedFrame): Tape {
     }
     return bootstrap;
   }
+}
+
+function topologicalBootstrapEntries(
+  recipes: ReadonlyMap<HandleId, RhiCallEvent>,
+  reachable: ReadonlySet<HandleId>,
+): readonly (readonly [HandleId, RhiCallEvent])[] {
+  const included = new Map<HandleId, RhiCallEvent>();
+  for (const [handleId, recipe] of recipes) {
+    if (reachable.has(handleId)) included.set(handleId, recipe);
+  }
+  const inDegree = new Map<HandleId, number>();
+  const dependents = new Map<HandleId, HandleId[]>();
+  const ready: HandleId[] = [];
+  for (const [handleId, recipe] of included) {
+    const deps = new Set<HandleId>();
+    for (const dep of handleAccess(recipe).read) {
+      if (dep !== handleId && included.has(dep)) deps.add(dep);
+    }
+    inDegree.set(handleId, deps.size);
+    if (deps.size === 0) {
+      ready.push(handleId);
+      continue;
+    }
+    for (const dep of deps) {
+      const list = dependents.get(dep);
+      if (list === undefined) dependents.set(dep, [handleId]);
+      else list.push(handleId);
+    }
+  }
+  const ordered: (readonly [HandleId, RhiCallEvent])[] = [];
+  const emitted = new Set<HandleId>();
+  for (const handleId of ready) {
+    const recipe = included.get(handleId);
+    if (recipe === undefined || emitted.has(handleId)) continue;
+    emitted.add(handleId);
+    ordered.push([handleId, recipe]);
+    for (const reader of dependents.get(handleId) ?? []) {
+      const next = (inDegree.get(reader) ?? 1) - 1;
+      inDegree.set(reader, next);
+      if (next === 0) ready.push(reader);
+    }
+  }
+  for (const [handleId, recipe] of included) {
+    if (!emitted.has(handleId)) ordered.push([handleId, recipe]);
+  }
+  return ordered;
 }

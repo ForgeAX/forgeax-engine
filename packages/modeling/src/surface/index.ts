@@ -1,4 +1,7 @@
-import '@forgeax/modeling-kernel/wasm/auto';
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+import { enableModelingKernelAutoInit } from '@forgeax/modeling-kernel/wasm/auto';
+
+enableModelingKernelAutoInit();
 
 export {
   type BlendOptions,
@@ -114,3 +117,23 @@ export {
 } from '../surface-analysis';
 export { SURFACE_CHECKS } from '../surface-contract';
 export { lookupSurfaceDomain } from '../tessellate';
+
+/** Descriptor plugin for NURBS, subdivision limit, and surface continuity tools. */
+export function modelingSurfacePlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.modeling.surface',
+      displayName: 'Modeling Surface',
+      realm: 'shared',
+      dependsOn: ['forgeax.modeling.core'],
+      origin: 'engine',
+      summary: 'NURBS surfaces, blending, edge-flow checks, and curvature diagnostics.',
+    },
+    {
+      name: 'modeling-surface',
+      apply() {
+        enableModelingKernelAutoInit();
+      },
+    },
+  );
+}

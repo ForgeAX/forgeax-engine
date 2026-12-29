@@ -23,6 +23,9 @@
       "path": "../physics"
     },
     {
+      "path": "../plugin"
+    },
+    {
       "path": "../types"
     },
     {

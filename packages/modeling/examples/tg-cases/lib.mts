@@ -5,7 +5,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { bakeMaps } from '@forgeax/engine-modeling/bake';
-import { type Model, model } from '@forgeax/engine-modeling';
+import { type Model, model } from '@forgeax/engine-modeling/edit';
 import { encodeTextureToKtx2 } from '@forgeax/engine-image/ktx2-encode';
 import { computeTangentVec4 } from '@forgeax/engine-geometry';
 import type { MeshAsset } from '@forgeax/engine-types';

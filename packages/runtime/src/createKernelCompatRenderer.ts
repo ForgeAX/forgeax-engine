@@ -7,6 +7,7 @@ import { type RenderPublicationMessage, RenderPublicationTargetOwner } from './p
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, Time, type World } from '@forgeax/engine-ecs';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
+import type { Plugin, TargetCapability } from '@forgeax/engine-plugin/core';
 import {
   ANTIALIAS_NONE,
   ANTIALIAS_TSR,
@@ -51,7 +52,7 @@ import {
   type ViewportHitCapture,
 } from '@forgeax/engine-render/internal';
 import type { BundlerOptions } from '@forgeax/engine-render/internal/host-contract';
-import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
+import type { KernelRenderHost, KernelRenderWorldOptions } from '@forgeax/engine-render/kernel';
 import type {
   KernelGraphTextureHandle,
   KernelRenderFeature,
@@ -83,10 +84,15 @@ import {
 } from './kernel-compat-extras';
 import {
   allocateReadbackTicketSet,
+  applyInitialRenderPlugins,
   applyStandardCompatOutputPolicy,
   applyStandardProfileGtao,
   applyStandardProfileOcclusion,
   buildClusterWorkObservationTrace,
+  buildCompatForwardScreenShadowOption,
+  buildCompatScreenAoSubmitPayload,
+  buildCompatSubmittedFrameReceipt,
+  buildCompatSubmitWorldOptions,
   buildStandardOutputWorldOptions,
   CAPTURABLE_COMPAT_GRAPH_TEXTURES,
   type CompatObservationDomain,
@@ -106,6 +112,7 @@ import {
   createSubmissionCompletion,
   createTextureGenerationTracker,
   DEFAULT_STATIC_SHADOW_BUDGET_BYTES,
+  disableGtaoIfActive,
   estimateTicketSetBytes,
   forwardOptionalHostConfigureStandard,
   getOptionalHostGraphTarget,
@@ -139,19 +146,19 @@ import {
   wrapCompatPreparedBufferFeature,
 } from './kernel-compat-helpers';
 import {
-  buildCompatCapabilities,
   buildShadowWorkloadObservation,
   type CompatInspectOptions,
-  collectShadowCastersMeta,
+  collectCommittedShadowInfo,
   countExplicitlyHiddenEntities,
   createCompatInspection,
   hasPublishedPointShadowProgram,
-  inspectForwardScreenShadowEligibility,
   readActiveDeferredSsr,
+  readCameraEntityAntialiasLabel,
+  readCommittedCameraFacts,
   resolveCameraAntialiasLabel,
-  resolveWorldShadowClippingSignature,
+  resolveCompatForwardPassState,
+  resolveCompatRasterTsr,
   type SsrFormatProbeState,
-  worldHasActiveSsr,
 } from './kernel-compat-inspection';
 import { KernelCompatPublicationReceiver } from './kernel-compat-publication';
 import {
@@ -170,7 +177,6 @@ import {
   observeCurrentCompatFrame,
   validateCompactGbufferScene,
   validateDeferredSubsurfaceScene,
-  worldHasIndirectAmbientSource,
 } from './kernel-compat-surface-helpers';
 import {
   KernelCompatTargetRegistry,
@@ -195,6 +201,25 @@ export type KernelCompatViewportHitPicker = (
   mapping: SubmittedDisplayMapping,
 ) => EntityHandle | null;
 
+const EMPTY_RENDERED_MARKS: readonly (() => void)[] = Object.freeze([]);
+
+function makeSinglePassDisplayBatchResult(display: PreparedDisplayViews) {
+  return display.directCamera === undefined
+    ? {
+        views: display.views,
+        lightFunctionCameraPositions: undefined,
+        useMultiViewBatch: false as const,
+        pendingRenderedMarks: EMPTY_RENDERED_MARKS,
+      }
+    : {
+        directCamera: display.directCamera,
+        views: display.views,
+        lightFunctionCameraPositions: undefined,
+        useMultiViewBatch: false as const,
+        pendingRenderedMarks: EMPTY_RENDERED_MARKS,
+      };
+}
+
 export interface CreateKernelCompatRendererOptions extends CreateKernelRendererOptions {
   readonly maxRenderShortSide?: RendererOptions['maxRenderShortSide'];
   /** Optional bundler/publication options (`shaderManifestUrl`, `importTransport`, etc.). */
@@ -207,6 +232,10 @@ export interface CreateKernelCompatRendererOptions extends CreateKernelRendererO
   readonly pickViewportHit?: KernelCompatViewportHitPicker | undefined;
   /** Optional initial `RenderFeature` list to adapt onto `KernelRenderHost`. */
   readonly features?: readonly RenderFeature<unknown>[] | undefined;
+  /** Optional pure-ESM Cordis render plugins installed onto the Thin RenderGraph Slot Host. */
+  readonly renderPlugins?: readonly Plugin[] | undefined;
+  /** Target capability set used to prune unsupported plugins (defaults to browser without `'ray-query'`). */
+  readonly targetCapabilities?: readonly TargetCapability[] | undefined;
   /** Systems installed on the render World built from a publication passed to `draw`. */
   readonly receivedWorldSystems?: readonly InstallReceivedWorldSystems[] | undefined;
   /** Optional standard render profile (`renderPath`, `ambientOcclusion`, etc.). */
@@ -217,8 +246,6 @@ export interface CreateKernelCompatRendererOptions extends CreateKernelRendererO
   readonly ssrIdentity?: SsrAdmissionIdentity | undefined;
   /** Opt into detached reflection fallback readback receipts on `inspect().reflectionProbes`. */
   readonly captureReflectionFallbackReadback?: boolean | undefined;
-  /** Static shadow depth ceiling in bytes (non-negative safe integer; default 64 MiB). */
-  readonly staticShadowBudgetBytes?: number | undefined;
   /** Opt into receipt-owned CPU shadow workload census on submitted `FrameReceipt`s. */
   readonly shadowWorkload?: boolean | undefined;
   /** Optional diagnostic render ablation applied realm-wide (`RenderAblation` or query string). */
@@ -461,6 +488,27 @@ async function probeCandidateGpuDeviceExecution(
   return outcome;
 }
 
+const VFX_GPU_PARTICLES_FEATURE_IDENTITY = 'forgeax.vfx-render.gpu-particles';
+
+async function prepareBootShaders(
+  shaderRegistry: AssetRegistry['shaderRegistry'],
+  caps: Parameters<typeof installBootMaterialShaderManifest>[1],
+  features: readonly RenderFeature<unknown>[] | undefined,
+  publicationSucceeded: boolean,
+): Promise<Result<void, Error>> {
+  if (!publicationSucceeded) return ok(undefined);
+  installBootMaterialShaderManifest(shaderRegistry, caps);
+  // Built-in VFX particle shaders are not pre-baked in default preparedPrograms; initialize
+  // the deferred template compiler when the VFX feature is mounted (keeps empty at 0 B).
+  if (
+    features?.some((feature) => feature?.identity === VFX_GPU_PARTICLES_FEATURE_IDENTITY) !== true
+  ) {
+    return ok(undefined);
+  }
+  const compilerReady = await shaderRegistry.initializeMaterialTemplateCompiler();
+  return compilerReady.ok ? ok(undefined) : err(compilerReady.error as unknown as Error);
+}
+
 export async function createKernelCompatRenderer(
   canvas: RhiCanvasTarget | null | undefined,
   options: CreateKernelCompatRendererOptions = {},
@@ -581,10 +629,18 @@ export async function createKernelCompatRenderer(
   let staleLossEvents = 0;
   let kernelRenderer = created.value;
   let host = kernelRenderer.host;
+  await applyInitialRenderPlugins(host.renderer.slots, options);
   const assets = kernelRenderer.assets;
   if (assets._getMetrics?.() === null) assets.setMetrics(createEngineMetrics());
-  if (publicationSucceeded) {
-    installBootMaterialShaderManifest(assets.shaderRegistry, kernelRenderer.kernelDeviceCaps);
+  const bootShaders = await prepareBootShaders(
+    assets.shaderRegistry,
+    kernelRenderer.kernelDeviceCaps,
+    options.features,
+    publicationSucceeded,
+  );
+  if (!bootShaders.ok) {
+    kernelRenderer.dispose();
+    return bootShaders;
   }
   const ownsAssets = options.assets === undefined;
   let outputColorSpaceReport: OutputColorSpaceReport =
@@ -1370,6 +1426,7 @@ export async function createKernelCompatRenderer(
     activeCanvas = recoveryCanvas;
     kernelRenderer = recreated.value;
     host = kernelRenderer.host;
+    await applyInitialRenderPlugins(host.renderer.slots, options);
     if (publicationSucceeded) {
       installBootMaterialShaderManifest(assets.shaderRegistry, kernelRenderer.kernelDeviceCaps);
     }
@@ -1544,7 +1601,6 @@ export async function createKernelCompatRenderer(
       if (!accepted.ok) return err(accepted.error);
       const lastPacket = publicationReceiver.lastAcceptedPacket();
       host.syncPublishedCanvasFrames(lastPacket?.canvasFrames);
-      host.syncPublishedCloudLayer(accepted.value, lastPacket?.metadata.cloudLayer);
       host.setPublishedEditorAssistance(
         publicationReceiver.getEditorAssistance(),
         publicationReceiver.resolvePublishedMesh,
@@ -1611,10 +1667,13 @@ export async function createKernelCompatRenderer(
     }
   };
 
-  const resolveRenderTargetWorld = (world: World | undefined): World | undefined => {
+  const resolveRenderTargetWorld = (
+    world: World | undefined,
+    hasCamera?: boolean,
+  ): World | undefined => {
     const useBlackUiBackdrop =
       options.ui !== undefined &&
-      (world === undefined || !publicationSucceeded || !worldHasCamera(world));
+      (world === undefined || !publicationSucceeded || !(hasCamera ?? worldHasCamera(world)));
     if (!useBlackUiBackdrop) return world;
     if (uiOnlyWorld === undefined) {
       uiOnlyWorld = createBlackUiBackdropWorld();
@@ -1627,12 +1686,18 @@ export async function createKernelCompatRenderer(
     mapping: SubmittedDisplayMapping | undefined,
     width: number,
     height: number,
-    cameraEntityKey?: number | undefined,
+    cameraEntityKey: number | undefined,
+    objectCount: number,
+    shadowInfo: ReturnType<typeof collectCommittedShadowInfo>,
+    preReadCameraFacts?: ReturnType<typeof readCommittedCameraFacts>,
   ): void => {
     if (world === undefined) return;
     lastSubmittedWorld = world;
     lastSubmittedMapping = mapping;
-    const nextShadowClipSig = resolveWorldShadowClippingSignature(world, cameraEntityKey);
+    const cameraFacts =
+      preReadCameraFacts ??
+      readCommittedCameraFacts(world, cameraEntityKey, effectiveDefaultAntialias());
+    const nextShadowClipSig = cameraFacts.shadowClippingSig;
     lastStaticShadowInvalidationReason =
       lastShadowClippingSig !== undefined && nextShadowClipSig !== lastShadowClippingSig
         ? 'view-clipping-changed'
@@ -1642,18 +1707,21 @@ export async function createKernelCompatRenderer(
       host.inspectVolumetricFog(volumetricTracker.getParameterBufferSlots()),
       deviceGeneration,
     );
-    sceneExtrasTracker.afterDraw(world, host.stats().objectCount);
+    sceneExtrasTracker.afterDraw(world, objectCount);
     const committedExecuted = host.getExecutedPassNames();
     const committedRaw =
       committedExecuted.length > 0
         ? committedExecuted
         : (host.inspectGraph()?.passes.map((p) => p.name) ?? []);
-    const committedAntialias = resolveCameraAntialiasLabel(
+    temporalTracker.afterDraw(
       world,
+      cameraFacts.antialiasLabel,
+      width,
+      height,
       cameraEntityKey,
-      effectiveDefaultAntialias(),
+      undefined,
+      cameraFacts,
     );
-    temporalTracker.afterDraw(world, committedAntialias, width, height, cameraEntityKey);
     const committedGpuDriven = isCompatGpuDrivenLane(
       lastRequestedLane,
       host.renderer.supportsScene4Bgl,
@@ -1661,16 +1729,14 @@ export async function createKernelCompatRenderer(
     committedPerFramePassNames = collectExecutedCompatPassNames(committedRaw, {
       gpuDriven: committedGpuDriven,
     });
-    const { capabilities: committedCaps } = buildCompatCapabilities(
+    const committedRasterTsr = resolveCompatRasterTsr(
       kernelRenderer.kernelDeviceCaps,
       kernelRenderer.backendKind,
     );
-    const committedRasterTsr = !committedCaps.compute || !committedCaps.storageTexture;
-    const committedShadowMeta = collectShadowCastersMeta(world);
     const committedPassesWithShadow = appendCompatShadowPassNames(
       committedPerFramePassNames,
-      committedShadowMeta.directionalCascades,
-      committedShadowMeta.pointShadows,
+      shadowInfo.directionalCascades,
+      shadowInfo.pointShadows,
     );
     committedCameraViews = targetRegistry.inspectCameraViews(
       world,
@@ -1690,6 +1756,7 @@ export async function createKernelCompatRenderer(
     readonly mapping: SubmittedDisplayMapping | undefined;
     readonly completed: ReturnType<typeof createSubmissionCompletion>;
     readonly coldVolumePending: boolean;
+    readonly objectCount: number;
   }): FrameReceipt => {
     const shadowWorkload =
       options.shadowWorkload === true && params.world !== undefined
@@ -1698,7 +1765,7 @@ export async function createKernelCompatRenderer(
             frameId,
             deviceGeneration,
             graphGeneration,
-            host.stats().objectCount,
+            params.objectCount,
           )
         : undefined;
     const rawEditor = host.getLastEditorAssistance();
@@ -1706,39 +1773,28 @@ export async function createKernelCompatRenderer(
       rawEditor === undefined
         ? undefined
         : Object.freeze({ ...rawEditor, frameId, deviceGeneration });
-    const encodedTexturesPending = host.hasPendingEncodedTextures();
     const presentation =
       publicationSucceeded &&
       params.world !== undefined &&
       !params.coldVolumePending &&
-      !encodedTexturesPending &&
+      !host.hasPendingEncodedTextures() &&
       !uiScenePipelinePending
         ? ('ready' as const)
         : ('pending' as const);
-    return {
+    return buildCompatSubmittedFrameReceipt({
       frameId,
       deviceGeneration,
       backendId: resolveCompatBackendId(kernelRenderer),
       graphGeneration,
+      configurationRevision: currentProfile.configurationRevision,
       presentation,
-      ...(currentProfile.configurationRevision === undefined
-        ? {}
-        : { configurationRevision: currentProfile.configurationRevision }),
-      ...(params.coldVolumePending
-        ? {
-            presentationPendingReason: Object.freeze({
-              code: 'feature-pipeline-preparation' as const,
-              pass: 'volumetric-fog' as const,
-            }),
-            preparationCompleted: Promise.resolve(ok(undefined)),
-          }
-        : {}),
-      ...(params.domains === undefined ? {} : { observationDomains: params.domains }),
-      ...(params.mapping === undefined ? {} : { displayMapping: params.mapping }),
-      ...(shadowWorkload === undefined ? {} : { shadowWorkload }),
-      ...(editorAssistance === undefined ? {} : { editorAssistance }),
       completed: params.completed,
-    } as unknown as FrameReceipt;
+      coldVolumePending: params.coldVolumePending,
+      domains: params.domains,
+      mapping: params.mapping,
+      shadowWorkload,
+      editorAssistance,
+    });
   };
 
   const preparePublishedFeaturesForDraw = (
@@ -1875,7 +1931,8 @@ export async function createKernelCompatRenderer(
         targetFrame.cameraViewSnapshotPasses.length +
         displayViews.length >
       0;
-    if (useMultiViewBatch) host.beginFrameBatch();
+    if (!useMultiViewBatch) return ok(makeSinglePassDisplayBatchResult(display.value));
+    host.beginFrameBatch();
     if (displayViews.length > 0) {
       host.prepareBatchFeatures(
         renderTargetWorld,
@@ -1999,64 +2056,48 @@ export async function createKernelCompatRenderer(
   };
 
   const resolveForwardAndGtaoState = (renderTargetWorld: World, pointShadowsPublished: boolean) => {
-    const forwardScreenEligibility = inspectForwardScreenShadowEligibility(
-      renderTargetWorld,
-      currentProfile,
-      pointShadowsPublished,
-    );
-    const forwardAoActive =
-      currentProfile.renderPath === 'forward' &&
-      isAmbientOcclusionActive(renderTargetWorld, currentProfile, gtaoState);
-    const forwardAoResolved = forwardAoActive
-      ? readEffectiveAmbientOcclusion(renderTargetWorld, currentProfile)
-      : undefined;
     const isWebGl2Backend =
       kernelRenderer.kernelDeviceCaps?.backendKind === 'wgpu-webgl2' ||
       kernelRenderer.backendKind === 'wgpu-webgl2';
-    const forwardScreenShadowActive =
-      forwardScreenEligibility.eligible &&
-      !isWebGl2Backend &&
-      !worldHasActiveSsr(renderTargetWorld);
-    const hasForwardScreenShadowLights =
-      forwardScreenEligibility.hasDirectionalShadow ||
-      forwardScreenEligibility.localShadowCount > 0;
-    const forwardScreenShadowWillProject =
-      forwardScreenShadowActive &&
-      hasForwardScreenShadowLights &&
-      (!forwardAoActive || forwardScreenEligibility.inlineAoPossible);
-    const isForwardStandardPath =
-      currentProfile.renderPath !== 'deferred' &&
-      currentProfile.directOutput !== true &&
-      currentProfile.forwardPrepass !== false &&
-      !forwardScreenShadowWillProject;
-    const activeFwdSsrRaw = isForwardStandardPath
-      ? readActiveDeferredSsr(renderTargetWorld)
-      : undefined;
-    const useForwardInlineSsr = activeFwdSsrRaw !== undefined;
-    const useForwardFullDepthSsao = isForwardStandardPath && forwardAoActive;
-    const inlineForwardAoActive =
-      forwardScreenShadowActive && forwardAoActive && forwardScreenEligibility.inlineAoPossible;
-    syncForwardGtaoFeature(inlineForwardAoActive || useForwardFullDepthSsao, renderTargetWorld);
-    return {
-      forwardScreenEligibility,
-      forwardAoActive,
-      forwardAoResolved,
-      isForwardStandardPath,
-      useForwardInlineSsr,
-      useForwardFullDepthSsao,
-      inlineForwardAoActive,
-    };
+    const next = resolveCompatForwardPassState(
+      renderTargetWorld,
+      currentProfile,
+      gtaoState,
+      pointShadowsPublished,
+      !isWebGl2Backend && host.renderer.supportsScene4Bgl,
+    );
+    syncForwardGtaoFeature(
+      next.inlineForwardAoActive || next.useForwardFullDepthSsao || next.aoConfirmedOff,
+      renderTargetWorld,
+      next.forwardAoResolved,
+      next.aoConfirmedOff,
+    );
+    return next;
   };
 
-  const syncForwardGtaoFeature = (disableGtao: boolean, renderTargetWorld: World): void => {
+  const syncForwardGtaoFeature = (
+    disableGtao: boolean,
+    renderTargetWorld: World,
+    preResolvedAo?: ReturnType<typeof readEffectiveAmbientOcclusion>,
+    resetHistory = false,
+  ): void => {
     if (disableGtao) {
-      if (gtaoState.installed && gtaoState.active) {
+      if (resetHistory) {
+        disableGtaoIfActive(host, gtaoState);
+      } else if (gtaoState.installed && gtaoState.active) {
         host.setFeatureEnabled('kernel.gtao', false);
         gtaoState.active = false;
       }
       return;
     }
-    applyStandardProfileGtao(host, currentProfile, gtaoState, renderTargetWorld, true);
+    applyStandardProfileGtao(
+      host,
+      currentProfile,
+      gtaoState,
+      renderTargetWorld,
+      true,
+      preResolvedAo,
+    );
   };
 
   const resolveSceneHdrFormat = (
@@ -2105,43 +2146,14 @@ export async function createKernelCompatRenderer(
     return version;
   };
 
-  const buildScreenAoSubmitPayload = (
-    resolved: ReturnType<typeof readEffectiveAmbientOcclusion>,
-  ) => ({
-    enabled: true as const,
-    method: resolved.method,
-    radius: resolved.radius,
-    intensity: resolved.intensity,
-    power: resolved.power,
-    bias: resolved.bias,
-    fadeDistance: resolved.fadeDistance,
-    fadeRadius: resolved.fadeRadius,
-    radiusInWorldSpace: resolved.radiusInWorldSpace,
-    mipBlend: resolved.mipBlend,
-    mipScale: resolved.mipScale,
-    mipThreshold: resolved.mipThreshold,
-    mipLevelFactor: resolved.mipLevelFactor,
-    levels: resolved.levels,
-    qualityPermutation: resolved.qualityPermutation,
-    spatialFilter: resolved.spatialFilter,
-    temporalFilter: resolved.temporalFilter,
-    downsample: resolved.downsample,
-    useNormals: resolved.useNormals,
-    execution: gtaoState.executionOverride,
-    falloffEnd: resolved.falloffEnd,
-    thicknessBlend: resolved.thicknessBlend,
-    numAngles: resolved.numAngles,
-    filterWidth: resolved.filterWidth,
-    temporalBlendWeight: resolved.temporalBlendWeight,
-  });
-
   const buildDeferredAoSubmitOption = (renderTargetWorld: World, isDeferred: boolean) => {
     if (!isDeferred || !isAmbientOcclusionActive(renderTargetWorld, currentProfile, gtaoState)) {
       return undefined;
     }
     const resolved = readEffectiveAmbientOcclusion(renderTargetWorld, currentProfile);
-    if (!resolved.allowed) return undefined;
-    return buildScreenAoSubmitPayload(resolved);
+    return resolved.allowed
+      ? buildCompatScreenAoSubmitPayload(resolved, gtaoState.executionOverride)
+      : undefined;
   };
 
   const beginDrawHitCapture = (
@@ -2180,31 +2192,6 @@ export async function createKernelCompatRenderer(
     activeGraphTargetCaptureTicketId = ticketId;
     activeGraphTargetCaptureExecuted = false;
     return ticketId;
-  };
-
-  const buildForwardScreenShadowOption = (
-    renderTargetWorld: World,
-    forwardState: ReturnType<typeof resolveForwardAndGtaoState>,
-    pointShadowsPublished: boolean,
-  ) => {
-    if (!forwardState.forwardScreenEligibility.eligible || currentProfile.directOutput === true) {
-      return undefined;
-    }
-    return {
-      enabled: true,
-      ambientOcclusion: forwardState.forwardAoActive,
-      aoRadius: forwardState.forwardAoResolved?.radius ?? 2.0,
-      aoBias: forwardState.forwardAoResolved?.bias ?? 3.0,
-      aoIntensity: forwardState.forwardAoResolved?.intensity ?? 0.5,
-      aoStrength: worldHasIndirectAmbientSource(renderTargetWorld) ? 1.0 : 0.0,
-      gatherSpot:
-        (currentProfile as { readonly forwardShadowSpotFilter?: string })
-          .forwardShadowSpotFilter === 'gather',
-      viewFade:
-        (currentProfile as { readonly forwardShadowViewFade?: boolean }).forwardShadowViewFade ===
-        true,
-      pointShadowsPublished,
-    };
   };
 
   const finalizeDrawHitCapture = (
@@ -2375,8 +2362,13 @@ export async function createKernelCompatRenderer(
     forwardState: ReturnType<typeof resolveForwardAndGtaoState>,
     directCamera: EntityHandle | undefined,
   ) => {
-    if (!forwardState.isForwardStandardPath) return undefined;
-    const activeFwdSsr = readActiveDeferredSsr(renderTargetWorld, directCamera);
+    if (!forwardState.isForwardStandardPath || forwardState.activeFwdSsrRaw === undefined) {
+      return undefined;
+    }
+    const activeFwdSsr =
+      directCamera === undefined
+        ? forwardState.activeFwdSsrRaw
+        : readActiveDeferredSsr(renderTargetWorld, directCamera);
     if (activeFwdSsr === undefined) return undefined;
     const historyVersion = forwardState.useForwardInlineSsr
       ? resolveCameraHistoryVersion(renderTargetWorld, directCamera)
@@ -2400,34 +2392,10 @@ export async function createKernelCompatRenderer(
     ) {
       return undefined;
     }
-    return buildScreenAoSubmitPayload(forwardState.forwardAoResolved);
-  };
-
-  const buildCompactGbufferOptions = (renderTargetWorld: World, isDeferred: boolean) => {
-    if (!isDeferred || currentProfile.gbufferFormat !== 'default') return {};
-    return {
-      compactGbuffer: true,
-      ...(detectCompactReceiverChannels(renderTargetWorld) === 'channels'
-        ? { compactGbufferChannels: true }
-        : {}),
-    };
-  };
-
-  const buildSubmitRenderScaleOption = (
-    activeDrsScale: number,
-    width: number,
-    height: number,
-  ): { renderScale: number; fixedSceneScale?: true } => {
-    const cap = currentProfile.quality?.sceneShortSide ?? options.maxRenderShortSide ?? 0;
-    const effective = Math.min(
-      activeDrsScale,
-      currentProfile.quality?.resolutionScale ?? 1,
-      cap > 0 ? cap / Math.min(width, height) : 1,
+    return buildCompatScreenAoSubmitPayload(
+      forwardState.forwardAoResolved,
+      gtaoState.executionOverride,
     );
-    if (effective >= 0.999) return { renderScale: 1 };
-    return cap > 0 && effective === cap / Math.min(width, height)
-      ? { renderScale: effective, fixedSceneScale: true }
-      : { renderScale: effective };
   };
 
   const buildSubmitWorldOptions = (opts: {
@@ -2447,26 +2415,16 @@ export async function createKernelCompatRenderer(
     readonly geometryLane: 'automatic' | 'direct' | undefined;
     readonly ticketSet: ReceiptReadbackTicketSet | undefined;
     readonly targetFrame: PreparedCompatTargetFrame;
-  }) => {
+    readonly preReadAntialiasLabel?: string | undefined;
+  }): KernelRenderWorldOptions => {
     const { renderTargetWorld, isDeferred, forwardState } = opts;
-    const activeDrsScale = temporalTracker.resolveDrsScale(
-      renderTargetWorld,
-      resolveCameraAntialiasLabel(renderTargetWorld, undefined, effectiveDefaultAntialias()),
-    );
-    const deferredAo = buildDeferredAoSubmitOption(renderTargetWorld, isDeferred);
-    const deferredSsr = isDeferred ? readActiveDeferredSsr(renderTargetWorld) : undefined;
-    const forwardInlineSsr = buildForwardInlineSsrOption(
-      renderTargetWorld,
-      forwardState,
-      opts.display.directCamera,
-    );
-    const forwardFullDepthSsao = buildForwardFullDepthSsaoOption(forwardState);
-    const forwardScreenShadow = buildForwardScreenShadowOption(
-      renderTargetWorld,
-      forwardState,
-      opts.pointShadowsPublished,
-    );
-    return {
+    const defaultAa = effectiveDefaultAntialias();
+    const submitAntialiasLabel =
+      opts.preReadAntialiasLabel ??
+      (opts.display.directCamera !== undefined
+        ? readCameraEntityAntialiasLabel(renderTargetWorld, opts.display.directCamera, defaultAa)
+        : resolveCameraAntialiasLabel(renderTargetWorld, undefined, defaultAa));
+    return buildCompatSubmitWorldOptions({
       width: opts.width,
       height: opts.height,
       deviceGeneration,
@@ -2477,48 +2435,40 @@ export async function createKernelCompatRenderer(
       cameraEntity: opts.display.directCamera,
       displayCameraViews: opts.display.views,
       lightFunctionCameraPositions: opts.display.lightFunctionCameraPositions,
-      renderPath: currentProfile.renderPath,
-      ...(currentProfile.lightCount !== undefined
-        ? { maxLocalLights: currentProfile.lightCount }
-        : {}),
-      ...(currentProfile.subsurfaceQuality !== undefined
-        ? { subsurfaceQuality: currentProfile.subsurfaceQuality }
-        : {}),
-      ...(isDeferred && currentProfile.visibleSurface === true ? { visibleSurface: true } : {}),
-      forwardPrepass: currentProfile.forwardPrepass,
-      directOutput: currentProfile.directOutput,
-      ...(opts.sceneHdrFormat !== undefined ? { sceneHdrFormat: opts.sceneHdrFormat } : {}),
-      ...(forwardInlineSsr !== undefined ? { forwardInlineSsr } : {}),
-      ...(forwardFullDepthSsao !== undefined ? { forwardFullDepthSsao } : {}),
-      ...(opts.geometryLane !== undefined ? { geometryLane: opts.geometryLane } : {}),
-      ...(deferredAo !== undefined ? { deferredAo } : {}),
-      ...(deferredSsr !== undefined ? { deferredSsr } : {}),
-      ibl: currentProfile.ibl,
-      ...buildCompactGbufferOptions(renderTargetWorld, isDeferred),
-      ...(currentProfile.visibilityBuffer === true ? { visibilityBuffer: true } : {}),
-      ...(currentProfile.clusterLod !== undefined ? { clusterLod: currentProfile.clusterLod } : {}),
-      virtualShadowMap: currentProfile.virtualShadowMap,
-      ...(isDeferred && currentProfile.deferredDirectionalShadowReceiver === 'projected'
-        ? { projectedDirectionalShadow: true }
-        : {}),
-      ...(forwardScreenShadow !== undefined ? { forwardScreenShadow } : {}),
-      ...buildSubmitRenderScaleOption(activeDrsScale, opts.width, opts.height),
-      readbackTicketId: opts.ticketSet?.displayTicketId,
-      hdrReadbackTicketId: opts.ticketSet?.hdrTicketId,
-      ldrReadbackTicketId: opts.ticketSet?.ldrTicketId,
-      visibleSurfaceReadbackTicketId: opts.ticketSet?.visibleSurfaceTicketId,
-      geometryRoutingReadbackTicketId: opts.ticketSet?.geometryRoutingTicketId,
-      ...buildStandardOutputWorldOptions(
-        standardOutputPolicy,
-        currentProfile,
-        outputColorSpaceReport.effective,
+      profile: currentProfile,
+      maxRenderShortSide: options.maxRenderShortSide,
+      activeDrsScale: temporalTracker.resolveDrsScale(renderTargetWorld, submitAntialiasLabel),
+      isDeferred,
+      hasCompactChannels:
+        isDeferred &&
+        currentProfile.gbufferFormat === 'default' &&
+        detectCompactReceiverChannels(renderTargetWorld) === 'channels',
+      sceneHdrFormat: opts.sceneHdrFormat,
+      geometryLane: opts.geometryLane,
+      forwardInlineSsr: buildForwardInlineSsrOption(
+        renderTargetWorld,
+        forwardState,
+        opts.display.directCamera,
       ),
-      contactShadows: currentProfile.contactShadows,
+      forwardFullDepthSsao: buildForwardFullDepthSsaoOption(forwardState),
+      deferredAo: buildDeferredAoSubmitOption(renderTargetWorld, isDeferred),
+      deferredSsr: isDeferred ? readActiveDeferredSsr(renderTargetWorld) : undefined,
+      forwardScreenShadow: buildCompatForwardScreenShadowOption(
+        renderTargetWorld,
+        currentProfile,
+        forwardState.forwardScreenEligibility.eligible,
+        forwardState.forwardAoActive,
+        forwardState.forwardAoResolved,
+        opts.pointShadowsPublished,
+      ),
+      ticketSet: opts.ticketSet,
+      outputPolicy: standardOutputPolicy,
+      outputColorSpace: outputColorSpaceReport.effective,
       snapshotCopies:
         opts.targetFrame.snapshotCopies.length > 0 ? opts.targetFrame.snapshotCopies : undefined,
       extraReadbacks:
         opts.targetFrame.extraReadbacks.length > 0 ? opts.targetFrame.extraReadbacks : undefined,
-    };
+    });
   };
 
   const handleSubmitKernelWorldFailure = (
@@ -2532,7 +2482,7 @@ export async function createKernelCompatRenderer(
     prevWidth: number,
     prevHeight: number,
     prevGraphGeneration: number,
-  ): Result<SubmittedDisplayMapping | undefined, RenderError> => {
+  ): Result<never, RenderError> => {
     clearOptionalPostRenderSurfaceHook(host);
     if (batchStarted) host.abortFrameBatch();
     if (resized) {
@@ -2588,6 +2538,41 @@ export async function createKernelCompatRenderer(
     );
   };
 
+  const onDisplaySubmissionSettled = (): void => {
+    targetRegistry.drainRetiringTemporalBytes();
+  };
+
+  const finalizeSubmittedWorldDraw = (
+    renderTargetWorld: World,
+    world: World | undefined,
+    mapping: SubmittedDisplayMapping | undefined,
+    width: number,
+    height: number,
+    cameraEntityKey: number | undefined,
+    preReadCameraFacts?: ReturnType<typeof readCommittedCameraFacts>,
+  ): number => {
+    const afterStats = host.stats();
+    const shadowInfo = world !== undefined ? collectCommittedShadowInfo(world) : undefined;
+    const retentionCascades =
+      world === renderTargetWorld && shadowInfo !== undefined
+        ? shadowInfo.retentionCascadeCount
+        : undefined;
+    frameRetention.afterDraw(host, renderTargetWorld, assets, afterStats, retentionCascades);
+    if (shadowInfo !== undefined) {
+      commitSubmittedWorldState(
+        world,
+        mapping,
+        width,
+        height,
+        cameraEntityKey,
+        afterStats.objectCount,
+        shadowInfo,
+        preReadCameraFacts,
+      );
+    }
+    return afterStats.objectCount;
+  };
+
   const executeRenderTargetWorldDraw = (params: {
     readonly renderTargetWorld: World;
     readonly world: World | undefined;
@@ -2603,7 +2588,10 @@ export async function createKernelCompatRenderer(
     readonly ticketSet: ReceiptReadbackTicketSet | undefined;
     readonly targetFrame: PreparedCompatTargetFrame;
     readonly geometryLane?: 'automatic' | 'direct' | undefined;
-  }): Result<SubmittedDisplayMapping | undefined, RenderError> => {
+  }): Result<
+    { readonly mapping: SubmittedDisplayMapping | undefined; readonly objectCount: number },
+    RenderError
+  > => {
     let mapping: SubmittedDisplayMapping | undefined;
     const sceneValid = validateRenderTargetWorldScene(params.renderTargetWorld);
     if (!sceneValid.ok) return sceneValid;
@@ -2622,6 +2610,7 @@ export async function createKernelCompatRenderer(
     );
 
     let batchStarted = false;
+    let preReadCameraFacts: ReturnType<typeof readCommittedCameraFacts> | undefined;
     try {
       const display = prepareAndSubmitDisplayViews(
         params.renderTargetWorld,
@@ -2641,6 +2630,14 @@ export async function createKernelCompatRenderer(
       const compileCountBefore = renderGraphCompileCount();
       const collectHits = options.pickViewportHit === undefined && viewportHitRequests.collecting;
       let hitCapture: ViewportHitCapture | undefined;
+      preReadCameraFacts =
+        params.world === params.renderTargetWorld && display.value.directCamera === undefined
+          ? readCommittedCameraFacts(
+              params.renderTargetWorld,
+              params.cameraEntityKey,
+              effectiveDefaultAntialias(),
+            )
+          : undefined;
       const submitOptions = buildSubmitWorldOptions({
         onCameraExtracted(camera) {
           // Only the display submission owns this mapping. Offscreen views have their own cameras.
@@ -2662,6 +2659,7 @@ export async function createKernelCompatRenderer(
         geometryLane: params.geometryLane,
         ticketSet: params.ticketSet,
         targetFrame: params.targetFrame,
+        preReadAntialiasLabel: preReadCameraFacts?.antialiasLabel,
       });
 
       const kernelGraphCaptureTicketId = armGraphTargetCapture();
@@ -2685,6 +2683,7 @@ export async function createKernelCompatRenderer(
           displaySubmission = trackDisplaySubmission(
             submitRes.submission,
             onDisplaySubmissionFailure,
+            onDisplaySubmissionSettled,
           );
         }
       } finally {
@@ -2743,15 +2742,16 @@ export async function createKernelCompatRenderer(
       if (batchStarted) host.abortFrameBatch();
       throw e;
     }
-    frameRetention.afterDraw(host, params.renderTargetWorld, assets);
-    commitSubmittedWorldState(
+    const objectCount = finalizeSubmittedWorldDraw(
+      params.renderTargetWorld,
       params.world,
       mapping,
       params.width,
       params.height,
       params.cameraEntityKey,
+      preReadCameraFacts,
     );
-    return ok(mapping);
+    return ok({ mapping, objectCount });
   };
 
   const validateDeferredAntialiasForDraw = (
@@ -2925,8 +2925,16 @@ export async function createKernelCompatRenderer(
 
   const createFrameCompletionPromise = (
     submittedDeviceGen: number,
-  ): Promise<Result<void, RenderError>> =>
-    new Promise<Result<void, RenderError>>((resolve) => {
+  ): Promise<Result<void, RenderError>> => {
+    const activeSubmission = displaySubmission;
+    if (activeSubmission !== undefined) {
+      return activeSubmission.completed;
+    }
+    if (kernelRenderer.onSubmittedWorkDone === undefined) {
+      targetRegistry.drainRetiringTemporalBytes();
+      return Promise.resolve(ok(undefined));
+    }
+    return new Promise<Result<void, RenderError>>((resolve) => {
       let settled = false;
       const finish = (result: Result<void, RenderError>): void => {
         if (settled) return;
@@ -2939,9 +2947,7 @@ export async function createKernelCompatRenderer(
         finish(err(error));
       };
       pendingSubmissionAbort.add(onLoss);
-      const completed =
-        displaySubmission?.completed ??
-        createSubmissionCompletion(kernelRenderer.onSubmittedWorkDone);
+      const completed = createSubmissionCompletion(kernelRenderer.onSubmittedWorkDone);
       void completed.then((res) => {
         if (state !== 'alive' || deviceGeneration !== submittedDeviceGen) {
           finish(
@@ -2957,6 +2963,7 @@ export async function createKernelCompatRenderer(
         finish(res);
       });
     });
+  };
 
   const recordClusterWorkObservation = (
     renderTargetWorld: World | undefined,
@@ -3004,7 +3011,11 @@ export async function createKernelCompatRenderer(
     readonly ticketSet: ReceiptReadbackTicketSet | undefined;
     readonly targetFrame: PreparedCompatTargetFrame;
     readonly geometryLane: 'automatic' | 'direct' | undefined;
-  }): Result<SubmittedDisplayMapping | undefined, RenderError> => {
+    readonly inputHasCamera: boolean;
+  }): Result<
+    { readonly mapping: SubmittedDisplayMapping | undefined; readonly objectCount: number },
+    RenderError
+  > => {
     const ownedGpuDevice = kernelRenderer.ownedGpuDevice;
     const presentationTexture =
       sparseUiCompositor !== undefined ? kernelRenderer.getPresentationTexture?.() : undefined;
@@ -3019,8 +3030,9 @@ export async function createKernelCompatRenderer(
       params.ticketSet.displayTicketId = undefined;
     }
     const skipSceneForPendingUi =
-      useNativeSparseUi && (uiScenePipelinePending || !worldHasCamera(params.world));
+      useNativeSparseUi && (uiScenePipelinePending || !params.inputHasCamera);
     let mapping: SubmittedDisplayMapping | undefined;
+    let objectCount = 0;
     if (params.renderTargetWorld !== undefined && !skipSceneForPendingUi) {
       const execRes = executeRenderTargetWorldDraw({
         renderTargetWorld: params.renderTargetWorld,
@@ -3039,7 +3051,8 @@ export async function createKernelCompatRenderer(
         geometryLane: params.geometryLane,
       });
       if (!execRes.ok) return execRes;
-      mapping = execRes.value;
+      mapping = execRes.value.mapping;
+      objectCount = execRes.value.objectCount;
     }
     if (useNativeSparseUi && ownedGpuDevice !== undefined && presentationTexture != null) {
       const uiErr = encodeNativeSparseUiFrame(
@@ -3053,7 +3066,7 @@ export async function createKernelCompatRenderer(
       );
       if (uiErr !== undefined) return err(uiErr);
     }
-    return ok(mapping);
+    return ok({ mapping, objectCount });
   };
 
   const finalizeDrawnReceipt = (
@@ -3062,6 +3075,7 @@ export async function createKernelCompatRenderer(
     renderTargetWorld: World | undefined,
     domains: readonly CompatObservationDomain[] | undefined,
     mapping: SubmittedDisplayMapping | undefined,
+    objectCount: number,
     ticketSet: ReceiptReadbackTicketSet | undefined,
     targetFrame: PreparedCompatTargetFrame,
     publication: RenderPublicationMessage | undefined,
@@ -3079,6 +3093,7 @@ export async function createKernelCompatRenderer(
       mapping,
       completed,
       coldVolumePending,
+      objectCount,
     });
     if (activeHitFrameState !== undefined) {
       const primaryState = activeHitFrameState;
@@ -3108,17 +3123,19 @@ export async function createKernelCompatRenderer(
       height,
     );
     notifyPublishedFeatureCallbacks(input, publishedFeatures, receipt);
-    emit(
-      Object.freeze({
-        kind: 'frame-submitted',
-        frameId: receipt.frameId,
-        deviceGeneration: receipt.deviceGeneration,
-        ...(receipt.graphGeneration === undefined
-          ? {}
-          : { graphGeneration: receipt.graphGeneration }),
-        receipt,
-      }),
-    );
+    if (listeners.size > 0) {
+      emit(
+        Object.freeze({
+          kind: 'frame-submitted',
+          frameId: receipt.frameId,
+          deviceGeneration: receipt.deviceGeneration,
+          ...(receipt.graphGeneration === undefined
+            ? {}
+            : { graphGeneration: receipt.graphGeneration }),
+          receipt,
+        }),
+      );
+    }
     return receipt;
   };
 
@@ -3220,7 +3237,9 @@ export async function createKernelCompatRenderer(
       const aaError = validateDeferredAntialiasForDraw(world, cameraEntityKey);
       if (aaError !== undefined) return err(aaError);
 
-      const renderTargetWorld = resolveRenderTargetWorld(world);
+      const inputHasCamera =
+        options.ui !== undefined && world !== undefined ? worldHasCamera(world) : false;
+      const renderTargetWorld = resolveRenderTargetWorld(world, inputHasCamera);
       const dynInputError = validateSurfaceDynamicInputForDraw(renderTargetWorld);
       if (dynInputError !== undefined) return err(dynInputError);
 
@@ -3252,6 +3271,7 @@ export async function createKernelCompatRenderer(
         ticketSet,
         targetFrame,
         geometryLane,
+        inputHasCamera,
       });
       if (!drawRes.ok) return drawRes;
 
@@ -3261,7 +3281,8 @@ export async function createKernelCompatRenderer(
           world,
           renderTargetWorld,
           domains,
-          drawRes.value,
+          drawRes.value.mapping,
+          drawRes.value.objectCount,
           ticketSet,
           targetFrame,
           publication,
@@ -3652,12 +3673,6 @@ export async function createKernelCompatRenderer(
     ) {
       host.syncPublishedEntityExtras(world, entity, extras);
     },
-    syncPublishedCloudLayer(
-      world: World,
-      cloudLayer: Parameters<KernelRenderHost['syncPublishedCloudLayer']>[1],
-    ) {
-      host.syncPublishedCloudLayer(world, cloudLayer);
-    },
     setPublishedEditorAssistance(
       source: unknown,
       resolveAsset?: (
@@ -3707,7 +3722,8 @@ export async function createKernelCompatRenderer(
         frameId,
         deviceGeneration,
         graphGeneration,
-        pendingCompletionCount: pendingSubmissionAbort.size,
+        pendingCompletionCount:
+          pendingSubmissionAbort.size + (displaySubmission !== undefined ? 1 : 0),
         backendKind: kernelRenderer.backendKind,
         outputFormat: kernelRenderer.outputFormat,
         surfaceProfile: kernelRenderer.surfaceProfile,

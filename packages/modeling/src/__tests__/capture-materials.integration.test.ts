@@ -15,7 +15,7 @@ const PACK = (
   withMaterials: boolean,
 ) => `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { AssetGuid } from '@forgeax/engine-pack/source';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { textureFrom } from '@forgeax/engine-modeling/bake';
 import { Materials } from '@forgeax/engine-render';
 export default definePack({

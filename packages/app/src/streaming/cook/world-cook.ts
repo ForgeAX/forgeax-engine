@@ -1,10 +1,4 @@
 import { AssetGuid, isValidPackSourceKey, PackageId } from '@forgeax/engine-pack/guid';
-import {
-  Collider,
-  ColliderShapeValue,
-  RigidBody,
-  RigidBodyTypeValue,
-} from '@forgeax/engine-physics';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { streamingMaterialRejection } from '@forgeax/engine-render/internal';
 import { Mobility, MobilityKindValue, Transform } from '@forgeax/engine-scene';
@@ -18,6 +12,7 @@ import {
   type WorldAsset,
   type WorldAssetCell,
 } from '@forgeax/engine-types';
+import { getPhysicsDomainHooks } from '@forgeax/engine-types/internal/domain-hooks';
 import { LEVEL_STREAMING_SOURCE_COMPONENTS } from '../../levels/source-preflight';
 import { collectClosure, payloadBytes } from './asset-weights';
 import { splitCollision } from './collision-split';
@@ -134,13 +129,15 @@ export class WorldCookError extends Error {
   }
 }
 
-const STATIC_COMPONENTS = new Set(LEVEL_STREAMING_SOURCE_COMPONENTS.map(({ name }) => name));
-const STATIC_SHAPES = new Set<unknown>([
-  ColliderShapeValue.cuboid,
-  ColliderShapeValue.sphere,
-  ColliderShapeValue.capsule,
-  ColliderShapeValue.trimesh,
-]);
+function staticComponentNames(): Set<string> {
+  const names = new Set(LEVEL_STREAMING_SOURCE_COMPONENTS.map(({ name }) => name));
+  const hooks = getPhysicsDomainHooks();
+  if (hooks !== undefined) {
+    names.add(hooks.colliderName);
+    names.add(hooks.rigidBodyName);
+  }
+  return names;
+}
 
 type Components = Record<string, Record<string, unknown> | undefined>;
 
@@ -161,21 +158,17 @@ function isStatic(
       for (const member of Object.values(nested.entities))
         if (!isStatic(member, resolve, [...nesting, source])) return false;
   }
-  for (const name of Object.keys(components)) if (!STATIC_COMPONENTS.has(name)) return false;
+  const allowed = staticComponentNames();
+  for (const name of Object.keys(components)) if (!allowed.has(name)) return false;
   return isStaticBody(components) && drawsStatically(components, resolve);
 }
 
 /** A fixed body, static mobility and a solid collider of a shape static cells admit. */
 function isStaticBody(components: Components): boolean {
-  const body = components[RigidBody.name];
-  if (body !== undefined && body.type !== RigidBodyTypeValue.static) return false;
   const mobility = components[Mobility.name];
   if (mobility !== undefined && mobility.kind !== MobilityKindValue.static) return false;
-  const collider = components[Collider.name];
-  if (collider !== undefined) {
-    if (collider.isSensor === true) return false;
-    if (!STATIC_SHAPES.has(collider.shape ?? ColliderShapeValue.cuboid)) return false;
-  }
+  const hooks = getPhysicsDomainHooks();
+  if (hooks?.isStaticBody !== undefined) return hooks.isStaticBody(components);
   return true;
 }
 
@@ -310,15 +303,22 @@ function readSubtrees(input: WorldCookInput): Result<Subtree[], WorldCookError> 
     for (let next = stack.pop(); next !== undefined; next = stack.pop()) {
       const entity = scene.entities[next.key] as SceneEntity;
       const components = entity.components as Components;
+      const physicsHooks = getPhysicsDomainHooks();
+      const colliderComp =
+        physicsHooks === undefined ? undefined : components[physicsHooks.colliderName];
       for (const [subject, reference] of [
         [`${next.key}: ${MeshFilter.name}.assetHandle`, components[MeshFilter.name]?.assetHandle],
         [`${next.key}: instance.source`, entity.instance?.source],
-        [
-          `${next.key}: ${Collider.name}.mesh`,
-          components[Collider.name]?.shape === ColliderShapeValue.trimesh
-            ? components[Collider.name]?.mesh
-            : undefined,
-        ],
+        ...(physicsHooks === undefined
+          ? []
+          : ([
+              [
+                `${next.key}: ${physicsHooks.colliderName}.mesh`,
+                colliderComp?.shape === physicsHooks.trimeshColliderShapeValue
+                  ? colliderComp?.mesh
+                  : undefined,
+              ],
+            ] as const)),
       ] as const) {
         if (reference === undefined) continue;
         const guid = guidText(reference);
@@ -450,14 +450,17 @@ class Cook {
   }
 
   private splitCollider(key: string, world: Mat4): Result<void, WorldCookError> {
+    const physicsHooks = getPhysicsDomainHooks();
+    if (physicsHooks === undefined) return ok(undefined);
     const entity = this.input.scene.entities[key] as SceneEntity;
-    const collider = (entity.components as Components)[Collider.name];
-    if (collider?.shape !== ColliderShapeValue.trimesh) return ok(undefined);
+    const collider = (entity.components as Components)[physicsHooks.colliderName];
+    if (collider === undefined || collider.shape !== physicsHooks.trimeshColliderShapeValue)
+      return ok(undefined);
     const mesh = this.resolve(guidText(collider.mesh) as string);
     if (mesh?.kind !== 'mesh' || mesh.collision === undefined) return ok(undefined);
     const pieces = splitCollision(mesh.collision, world, this.input.cellSize);
     if (pieces.length < 2) return ok(undefined);
-    const { [Collider.name]: _collider, ...rest } = entity.components as Components;
+    const { [physicsHooks.colliderName]: _collider, ...rest } = entity.components as Components;
     this.stripped.set(key, { ...entity, components: rest });
     const stem = `${this.name}/collision/${fnv1a(key)}`;
     for (const piece of pieces) {
@@ -470,7 +473,7 @@ class Cook {
       cell.statics[`${key}/collision/${piece.x}_${piece.z}`] = {
         components: {
           [Transform.name]: { pos: [...piece.origin] },
-          [Collider.name]: { ...collider, mesh: this.guidOf(sourceKey) },
+          [physicsHooks.colliderName]: { ...collider, mesh: this.guidOf(sourceKey) },
         },
       };
       uniteBox(cell.bounds, piece.bounds);

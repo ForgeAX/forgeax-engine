@@ -30,7 +30,7 @@ flowchart LR
 
 | Import | Purpose | Maturity | Reference |
 |:--|:--|:--|:--|
-| `@forgeax/engine/modeling` (`.`) | Editable polygon sessions: `model()`, selectors, operators, `finish` to a `MeshAsset`, lightweight `assetStats`, and `batchMeshDeliveryParts`. Start here for game assets. | Default surface; the operator set is the one in the reference map | [operations](reference/operations.md) |
+| `@forgeax/engine/modeling` (`.`) | Stateless composable `Solid` API (`loadModeling`, `modelingScope`, 9 `FaceDir` selectors, batch `at: Vec3[]`, CSG/`smoothAdd`, `join`, 6 spatial checks, canonical interleaved `MeshAsset` export) alongside legacy editable polygon sessions (`model()`, `sel.*`, `finish`). | Default surface; composable `Solid` is the primary AI-facing API | [operations](reference/operations.md) |
 | `@forgeax/engine/modeling/bake` (`./bake`) | High-to-low texture baking (`bakeMaps`, `bakeMapsWithGpu`, `bakeCorrespond`, `evaluateBakeMaps`), surface composition, and procedural PBR texture/material generators. | Opt-in build-time baking & texturing subpath | [uv-bake](reference/uv-bake.md), [materials](reference/materials.md) |
 | `@forgeax/engine/modeling/surface` (`./surface`) | NURBS curves/surfaces, patch layouts, continuity analysis, and fairing helpers. | Opt-in NURBS surface subpath | [surfaces](reference/surfaces.md) |
 | `@forgeax/engine/modeling/quad` (`./quad`) | Triangle pairing with edge constraints, provenance and quality measurements. | Opt-in; exported from its own subpath and not wired into the default `.` surface | [triangle pairing](reference/voxels-remesh.md#pair-triangles-into-quads) |
@@ -40,7 +40,7 @@ flowchart LR
 ## Smallest useful example
 
 ```ts
-import { model, sel } from '@forgeax/engine/modeling';
+import { model, sel } from '@forgeax/engine/modeling/edit';
 import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 
 export default definePack({
@@ -75,13 +75,13 @@ operators still honor their existing backend selection.
 
 Node authoring and ScriptablePack Workers load the packaged WASM on the first
 operation that needs it (zero runtime WASM in shipped builds when cooked via `*.pack.ts`).
-In browser authoring or a browser Worker, prepare the lightweight polyhedral WASM kernel
+In browser authoring or a browser Worker, prepare the lightweight polyhedral/boolean WASM kernel
 via `loadModelingKernelPoly()` before running synchronous modeling operations (or call
-`loadModelingKernel()` when browser code also needs full-tier NURBS, voxel, remesh, or
-bake kernels):
+`loadModelingKernel()` when browser code also needs `bevel`, `shell`, `loft`, `cutPanelLine`,
+`uv.unwrap`/`uv.auto`, NURBS, voxel, remesh, or bake kernels):
 
 ```ts
-import { loadModelingKernelPoly, model } from '@forgeax/engine/modeling';
+import { loadModelingKernelPoly, model } from '@forgeax/engine/modeling/edit';
 
 await loadModelingKernelPoly();
 const part = model();

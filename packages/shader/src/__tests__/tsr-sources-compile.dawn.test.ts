@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import * as shader from '../index';
+import * as shader from '../tsr-source';
 
 // Every TSR stage source is a complete module on both lanes. A helper that reads a binding its
 // stage never declares (for example TsrParams in the opaque-guide stage) fails here, not in a frame.

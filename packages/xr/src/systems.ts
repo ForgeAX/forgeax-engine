@@ -1,4 +1,5 @@
 import { defineSystem, Update, type World } from '@forgeax/engine-ecs';
+import { definePlugin } from '@forgeax/engine-plugin/core';
 import { Transform } from '@forgeax/engine-scene';
 import {
   XR_FRAME_RESOURCE_KEY,
@@ -168,14 +169,24 @@ export function createXrPlugin(transport: XrTransport): XrWorldPlugin {
     },
   });
 
-  return {
-    name: '@forgeax/engine-xr',
-    install(world: World) {
-      world.insertResource(XR_TRANSPORT_RESOURCE_KEY, transport);
-      world.insertResource(XR_SESSION_RESOURCE_KEY, session);
-      world.insertResource(XR_FRAME_RESOURCE_KEY, scratch.frame);
-      world.addSystem(Update, XrFrameIngestSystem).unwrap();
-      world.addSystem(Update, XrRigSyncSystem).unwrap();
+  return definePlugin(
+    {
+      id: 'forgeax:xr',
+      displayName: 'OpenXR',
+      realm: 'world',
+      capabilities: ['xr'],
+      origin: 'engine',
+      summary: 'Ingests FXR1 OpenXR frames and synchronizes tracking-space rig transforms.',
     },
-  };
+    {
+      name: '@forgeax/engine-xr',
+      install(world: World) {
+        world.insertResource(XR_TRANSPORT_RESOURCE_KEY, transport);
+        world.insertResource(XR_SESSION_RESOURCE_KEY, session);
+        world.insertResource(XR_FRAME_RESOURCE_KEY, scratch.frame);
+        world.addSystem(Update, XrFrameIngestSystem).unwrap();
+        world.addSystem(Update, XrRigSyncSystem).unwrap();
+      },
+    },
+  );
 }

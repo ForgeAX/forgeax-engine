@@ -1,4 +1,5 @@
-import { type Model, model, type OpReport, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, type OpReport } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { buildPipeNetwork } from '@forgeax/engine-modeling/recipes';
 import { sectionDeviations, spine, spineDeviations } from '../../src/__tests__/weld-measure.ts';
 import type { SessionFactory } from '../case/record.ts';

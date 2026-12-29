@@ -3,6 +3,9 @@
     "empty": "Open an asset",
     "searchParameters": "Search parameters",
     "overridden": "Instance override",
+    "parameterColumn": "Parameter",
+    "overrideColumn": "Override",
+    "valueColumn": "Value",
     "parametersTruncated": "Only the first 256 parameters are shown.",
     "programFacts": "Cooked program and variants",
     "programFactsScope": "Registry-resolved static choices; rendered-frame adoption is reported by the Renderer observation.",
@@ -31,6 +34,8 @@
     "facts": "Asset facts",
     "loading": "Loading asset identity...",
     "copyGuid": "Copy GUID",
-    "cloudParametersUnavailable": "Material parameters and effect preview unavailable"
+    "cloudParametersUnavailable": "Material parameters and effect preview unavailable",
+    "readOnlyLibraryTitle": "Read-only library asset",
+    "readOnlyLibraryDescription": "External engine library source “{{source}}” is read-only and cannot be edited from this project."
   }
 }

@@ -1,26 +1,16 @@
+import { buildStandardTopologyKey } from '@forgeax/engine-shader/kernel-srp';
 import {
   addOpaqueFogPasses,
-  buildStandardTopologyKey,
   createOpaqueFogShaderCache,
   packAnalyticFogViewUniform,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-atmosphere-sky';
 import { describe, expect, it } from 'vitest';
 import { CMD_DEF_BINDING_SET, CMD_DRAW_FULLSCREEN } from '../command-stream.js';
 import {
   type BufferId,
   compileKernelRenderPipeline,
-  createAtmosphereSkyKernelFeature,
-  createAutoExposureKernelFeature,
-  createCameraPostEffectsKernelFeature,
-  createFroxelVolumetricFogFeature,
   createKernelStandardPipeline,
-  createLightShaftBloomKernelFeature,
-  createLightShaftOcclusionKernelFeature,
   createPipelineTargets,
-  createSceneVelocityKernelFeature,
-  createTaaKernelFeature,
-  createTsrKernelFeature,
-  DEFAULT_LIGHT_SHAFTS_PROFILE,
   type KernelStandardPipelineFrame as Frame,
   FrameRecorder,
   type KernelAssetApi,
@@ -33,24 +23,42 @@ import {
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
+  mountRenderPluginsSync,
+  ok,
+  RenderPluginSlotRegistry,
+  type SamplerId,
+  type ShaderProgramId,
+  type TextureId,
+} from '../index.js';
+import {
+  createAtmosphereSkyKernelFeature,
+  readGraphAtmosphereBundle,
+} from '../pipeline/features/atmosphere-sky-feature.js';
+import { createAutoExposureKernelFeature } from '../pipeline/features/auto-exposure-feature.js';
+import { createCameraPostEffectsKernelFeature } from '../pipeline/features/camera-post-effects-feature.js';
+import { createFroxelVolumetricFogFeature } from '../pipeline/features/froxel-volumetric-fog-feature.js';
+import {
+  createLightShaftBloomKernelFeature,
+  createLightShaftOcclusionKernelFeature,
+  DEFAULT_LIGHT_SHAFTS_PROFILE,
   LIGHT_SHAFT_BLOOM_FEATURE_NAME,
   LIGHT_SHAFT_OCCLUSION_EXTRA_KEY,
   LIGHT_SHAFT_OCCLUSION_FEATURE_NAME,
   LIGHT_SHAFT_PARAMS_BYTES,
   lightShaftScaledExtent,
   MAX_LIGHT_SHAFT_BLOOM_LIGHTS,
-  ok,
   packLightShaftParams,
   projectLightShaftOrigin,
-  readGraphAtmosphereBundle,
   resolveLightShaftBloomFormat,
   resolveLightShaftBlurFraction,
   resolveLightShaftEffectiveDirection,
   resolveLightShaftOcclusionFormat,
-  type SamplerId,
-  type ShaderProgramId,
-  type TextureId,
-} from '../index.js';
+} from '../pipeline/features/light-shafts-feature.js';
+import { createSceneVelocityKernelFeature } from '../pipeline/features/scene-velocity-feature.js';
+import { createTaaKernelFeature } from '../pipeline/features/taa-feature.js';
+import { createTsrKernelFeature } from '../pipeline/features/tsr-feature.js';
+import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
+import { motionBlurPlugin } from '../plugins/motion-blur.js';
 
 const camera = {
   viewProj: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0.1, 0]),
@@ -236,6 +244,9 @@ function setup() {
 }
 
 describe('Directional light shafts (Main TAA architecture)', () => {
+  // The graph publishes the 352-float View prefix, two incident lights and sky
+  // parameters (4 vec4s), then the two cloud projections (2 mat3x4s).
+  const atmosphereFrameFloats = 352 + 4 * 4 + 2 * 12;
   function atmosphereGraph(path: 'sky' | 'fog', supportsCompute: boolean) {
     const { assets, a, compile, shaders } = setup();
     const sky = createAtmosphereSkyKernelFeature(assets, { supportsCompute }).unwrap();
@@ -275,7 +286,7 @@ describe('Directional light shafts (Main TAA architecture)', () => {
     if (!bundle) throw new Error('missing atmosphere');
     // The final pass writes the last view uniform in this graph.
     expect(info.passes.at(-1)?.name).toBe('atmosphere-opaque-composition');
-    const out = new Float32Array(352);
+    const out = new Float32Array(atmosphereFrameFloats);
     for (const externalOpaqueFog of [true, false, undefined]) {
       const frame = {
         ...size,
@@ -334,7 +345,16 @@ describe('Directional light shafts (Main TAA architecture)', () => {
       }
       out.fill(-1);
       packAnalyticFogViewUniform(out, frame, inverse);
-      expect([...out.slice(320, 325)]).toEqual([mode === 'none' ? 0 : 0.25, 0, 0, 0, expected]);
+      // Analytic fog carries the directional start distance and exponent in its
+      // own uniform. Neither value can override the sun scattering strength.
+      expect([...out.slice(320, 326)]).toEqual([
+        mode === 'none' ? 0 : 0.25,
+        0,
+        0,
+        mode === 'none' ? 0 : 100,
+        expected,
+        mode === 'none' ? 0 : 4,
+      ]);
     }
   });
 
@@ -717,8 +737,10 @@ describe('Directional light shafts (Main TAA architecture)', () => {
               hasUiOverlay: false,
               hasReadback: false,
             };
+            const slots = new RenderPluginSlotRegistry();
+            mountRenderPluginsSync(slots, [deferredPipelinePlugin, motionBlurPlugin]);
             const compiled = compileKernelRenderPipeline(
-              createKernelStandardPipeline(topo, { opaqueFogShaders }),
+              createKernelStandardPipeline(topo, { opaqueFogShaders, slots }),
               features,
               { surfaceSize: { width: 128, height: 128 } },
             ).unwrap();
@@ -1070,7 +1092,7 @@ describe('Directional light shafts (Main TAA architecture)', () => {
       unjitteredViewProj: unjittered,
       jitterNdc: [0.125, 0] as const,
     };
-    const out = new Float32Array(352);
+    const out = new Float32Array(atmosphereFrameFloats);
     const frame = {
       ...size,
       camera: jitterCam,

@@ -9,6 +9,7 @@ import {
   perspective,
   TONEMAP_REINHARD_EXTENDED,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -75,6 +76,7 @@ describe('real Dawn GPU pass timing on KernelCompatRenderer', () => {
     if (!dawnAvailable) return;
 
     const created = await createKernelCompatRenderer(null, {
+      renderPlugins: [standard3dBrowserPlugin()],
       width: 128,
       height: 96,
       gpuPassTiming: { maxPassesPerFrame: 64, maxFramesInFlight: 4, retentionFrames: 4 },

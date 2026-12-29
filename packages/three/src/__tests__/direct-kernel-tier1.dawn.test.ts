@@ -75,6 +75,7 @@ import {
   vec4,
 } from '@forgeax/engine/three/tsl';
 import type { RenderKernelExecutionTarget } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { bloom } from 'three/examples/jsm/tsl/display/BloomNode.js';
 import { ao } from 'three/examples/jsm/tsl/display/GTAONode.js';
 import { describe, expect, it } from 'vitest';
@@ -96,6 +97,7 @@ function createDirectRenderer(size = 64): WebGPURenderer {
       mode: 'direct-kernel',
       headless: true,
       shadowMapSize: 256,
+      renderPlugins: [standard3dBrowserPlugin()],
     },
   });
   renderer.setSize(size, size, false);

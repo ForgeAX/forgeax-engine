@@ -1,4 +1,5 @@
-import { model, sel, type DesignedContact, type Model, type Tuple3 } from '@forgeax/engine/modeling';
+import { model, sel, type DesignedContact, type Model } from '@forgeax/engine/modeling/edit';
+import type { Tuple3 } from '@forgeax/engine/modeling';
 import { rotateMatrix, scaleMatrix, translateMatrix } from '@forgeax/engine/modeling/recipes';
 import { createPlayerRig, nativeJointName as native } from '../shared/player-rig.ts';
 import { CONVOY_LAYOUT, type ConvoyLayout } from '../shared/convoy-layout.ts';

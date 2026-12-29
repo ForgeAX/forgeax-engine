@@ -152,6 +152,64 @@ describe('display picking frame authority', () => {
       pickVertexOnEntityDisplay(world, 10, 10, undefined, 640, 360, 18 as never),
     ).toBeUndefined();
   });
+
+  it('freezes cloned camera matrix snapshots independently for Float32Array and number array inputs', () => {
+    const viewF32 = new Float32Array(16);
+    const projF32 = new Float32Array(16);
+    viewF32[0] = -0;
+    viewF32[12] = 3.5;
+    projF32[5] = Number.NaN;
+    projF32[15] = 1;
+    const snapF32 = freezeSubmittedDisplayMapping({
+      width: 320,
+      height: 180,
+      camera: {
+        projection: 'perspective',
+        far: 500,
+        viewMatrix: viewF32,
+        projectionMatrix: projF32,
+      },
+    });
+    viewF32[12] = 99;
+    projF32[15] = -1;
+    expect(Object.isFrozen(snapF32)).toBe(true);
+    expect(Object.isFrozen(snapF32.camera)).toBe(true);
+    expect(Object.isFrozen(snapF32.camera?.viewMatrix)).toBe(true);
+    expect(Object.isFrozen(snapF32.camera?.projectionMatrix)).toBe(true);
+    expect(Array.isArray(snapF32.camera?.viewMatrix)).toBe(true);
+    expect(Object.is(snapF32.camera?.viewMatrix[0], -0)).toBe(true);
+    expect(snapF32.camera?.viewMatrix[12]).toBe(3.5);
+    expect(Number.isNaN(snapF32.camera?.projectionMatrix[5])).toBe(true);
+    expect(snapF32.camera?.projectionMatrix[15]).toBe(1);
+    expect(Object.keys(snapF32)).toEqual(['width', 'height', 'camera']);
+    expect(Object.keys(snapF32.camera as object)).toEqual([
+      'projection',
+      'far',
+      'viewMatrix',
+      'projectionMatrix',
+    ]);
+
+    const viewArr = [1, 2, 3];
+    const projArr = new Array<number>(3);
+    projArr[0] = 4;
+    projArr[2] = 6;
+    const snapArr = freezeSubmittedDisplayMapping({
+      width: 64,
+      height: 64,
+      camera: {
+        projection: 'orthographic',
+        far: 100,
+        viewMatrix: viewArr,
+        projectionMatrix: projArr,
+      },
+    });
+    viewArr[0] = 42;
+    projArr[0] = 84;
+    expect(snapArr.camera?.viewMatrix).toEqual([1, 2, 3]);
+    expect(snapArr.camera?.projectionMatrix).toEqual([4, undefined, 6]);
+    expect(1 in (snapArr.camera?.projectionMatrix as object)).toBe(true);
+    expect(Object.isFrozen(snapArr.camera?.viewMatrix)).toBe(true);
+  });
 });
 
 describe('display vertex selection', () => {

@@ -2,11 +2,15 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { Skin } from '@forgeax/engine-geometry/skinning';
-import type { KernelSceneSource } from '@forgeax/engine-render-kernel';
+import {
+  type KernelSceneSource,
+  type KernelStandardRenderObjectInput,
+  ok,
+} from '@forgeax/engine-render-kernel';
 import { ChildOf, GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { SkeletonAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { EcsSkinSync } from '../../bridge/ecs-scene-bridge';
+import { EcsSceneBridge, EcsSkinSync } from '../../bridge/ecs-scene-bridge';
 import { MeshFilter, MeshRenderer } from '../../components/index';
 
 const JOINTS = 8;
@@ -127,6 +131,61 @@ function moveJoint(world: World, joint: EntityHandle, y: number, angle: number) 
 }
 
 describe('EcsSkinSync shared, change-driven palettes', () => {
+  it('updates CPU palettes and tracked transforms together across sparse and dense edits', () => {
+    const r = rig();
+    const writes = new Map<string | number, Float32Array>();
+    const parent = r.props[11] as EntityHandle;
+    const child = r.world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: ChildOf, data: { parent } },
+        { component: MeshFilter, data: { assetHandle: r.mesh } },
+        { component: MeshRenderer, data: { materials: [] } },
+      )
+      .unwrap();
+    const poses = new Map<number, number>();
+    const source = {
+      namespace: 'ecs',
+      supportsScene4Bgl: false,
+      ensureMaterial: () => ok(1),
+      setSkinPalette(key: string | number, matrices: Float32Array) {
+        writes.set(key, matrices.slice());
+        return 1;
+      },
+      syncIncremental({ upserts }: { upserts?: readonly KernelStandardRenderObjectInput[] }) {
+        for (const row of upserts ?? []) poses.set(row.entityId, row.worldMatrix[13] ?? NaN);
+        return ok({ hasTransparent: false, skinnedObjectCount: 3 });
+      },
+      getObjectId: () => undefined,
+      getObjectByObjectId: () => undefined,
+    } as unknown as KernelSceneSource;
+    const bridge = new EcsSceneBridge<World>(source, { autoSyncAssets: false });
+    const sync = () => {
+      writes.clear();
+      poses.clear();
+      bridge.sync(r.world).unwrap();
+      return bridge.skinning.inspect()?.lastSync;
+    };
+    sync();
+    const key = bridge.skinning.skinKeyOf(r.body);
+    if (key === undefined) throw new Error('missing CPU palette');
+    const rowId = bridge.resolveMemberEntityId(child, 0, 0);
+    if (rowId === undefined) throw new Error('missing child row');
+    const leaf = r.joints[JOINTS - 1] as EntityHandle;
+    for (const index of [JOINTS - 1, 2, 0]) {
+      moveJoint(r.world, r.joints[index] as EntityHandle, 0.25, 0.02 * (index + 1));
+      moveJoint(r.world, parent, index + 1, 0);
+      moveJoint(r.world, r.body, index + 1, 0);
+      expect(sync()?.jointReads).toBe(2 * (JOINTS - index));
+      expect(poses.get(rowId)).toBe(index + 1);
+      expect(writes.get(key)).toEqual(expectedLinear(r.world, r.joints, r.ibm));
+      expect(sync()?.jointReads).toBe(0);
+      expect(writes.size).toBe(0);
+    }
+    moveJoint(r.world, leaf, 1, 0);
+    expect(sync()?.jointReads).toBe(2);
+  });
+
   it('shares one palette and one upload between meshes with the same binding', () => {
     const r = rig();
     const first = r.frame();

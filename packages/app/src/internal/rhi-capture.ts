@@ -6,15 +6,35 @@ import type {
   RhiDebugError,
   TapeArtifact,
 } from '@forgeax/engine-rhi-debug';
-import { createRhiDebugError } from '@forgeax/engine-rhi-debug';
-import {
-  type BrowserArtifactRef,
-  type BrowserCaptureError,
-  type BrowserCaptureOptions,
-  uploadTape,
+import type {
+  BrowserArtifactRef,
+  BrowserCaptureError,
+  BrowserCaptureOptions,
 } from '@forgeax/engine-rhi-debug/browser';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { getRhiDebugHostHooks } from '@forgeax/engine-types/internal/domain-hooks';
 import type { FrameLoopHandle } from './frame-loop';
+
+/** Construct a structured RHI Debug error without statically pulling `@forgeax/engine-rhi-debug`. */
+export function makeRhiDebugError(
+  code: 'capture-busy' | 'capture-unavailable',
+  detail: { readonly stage: 'capture'; readonly cause: string },
+): RhiDebugError {
+  const hook = getRhiDebugHostHooks()?.createRhiDebugError;
+  if (hook !== undefined) return hook(code, detail) as RhiDebugError;
+  return {
+    code,
+    expected:
+      code === 'capture-busy'
+        ? 'one active RHI capture transaction at a time'
+        : 'an attached RHI Debug recorder',
+    hint:
+      code === 'capture-busy'
+        ? 'wait for the active capture transaction to finish before starting another'
+        : `${detail.cause}; install rhiDebugPlugin() or enable FORGEAX_ENGINE_RHI_DEBUG=1`,
+    detail: { code, ...detail },
+  } as unknown as RhiDebugError;
+}
 
 /** A captured `.rhitape`: streamable chunks, lazy `digest` and `bytes`. */
 export interface RhiTapeArtifactRef extends TapeArtifact {
@@ -62,7 +82,18 @@ export function uploadRhiTape(
   artifact: RhiTapeArtifactRef,
   options: BrowserCaptureOptions = {},
 ): Promise<Result<BrowserArtifactRef, BrowserCaptureError>> {
-  return uploadTape(artifact, options);
+  const uploader = getRhiDebugHostHooks()?.uploadTape;
+  if (uploader === undefined) {
+    return Promise.resolve(
+      err({
+        code: 'browser-capture-transport-unavailable',
+        expected: 'an installed RHI Debug upload hook',
+        hint: 'install rhiDebugPlugin() or enable FORGEAX_ENGINE_RHI_DEBUG=1 before uploading a tape',
+        detail: { stage: 'status', cause: 'rhi-debug upload hook is not installed' },
+      } as unknown as BrowserCaptureError),
+    );
+  }
+  return uploader(artifact, options) as Promise<Result<BrowserArtifactRef, BrowserCaptureError>>;
 }
 
 type CaptureResult = Result<EncodedTape, RhiDebugError>;
@@ -82,7 +113,7 @@ export function createRhiCapture(attachment: RecorderAttachment): RhiCapture {
       if (activeCapture !== undefined)
         return Promise.resolve(
           err(
-            createRhiDebugError('capture-busy', {
+            makeRhiDebugError('capture-busy', {
               stage: 'capture',
               cause: 'another App capture transaction is active',
             }),
@@ -137,7 +168,7 @@ async function captureWithAppFrame(
   const state = driver.getState();
   if (state !== 'running' && state !== 'paused')
     return err(
-      createRhiDebugError('capture-unavailable', {
+      makeRhiDebugError('capture-unavailable', {
         stage: 'capture',
         cause: `App capture requires a running or paused frame loop, received '${state}'`,
       }),
@@ -150,7 +181,7 @@ async function captureWithAppFrame(
     const suspended = driver.suspendScheduling();
     if (!suspended.ok)
       return err(
-        createRhiDebugError('capture-unavailable', {
+        makeRhiDebugError('capture-unavailable', {
           stage: 'capture',
           cause: `App capture could not suspend frame scheduling: ${describeFailure(suspended.error)}`,
         }),
@@ -171,7 +202,7 @@ async function captureWithAppFrame(
     options?.signal?.removeEventListener('abort', abortFromUser);
     resumeScheduling?.();
     return err(
-      createRhiDebugError('capture-unavailable', {
+      makeRhiDebugError('capture-unavailable', {
         stage: 'capture',
         cause: `App capture could not arm the recorder: ${describeFailure(cause)}`,
       }),
@@ -206,7 +237,7 @@ async function captureWithAppFrame(
       const resumed = resumeScheduling?.() ?? ok(undefined);
       resumeScheduling = undefined;
       if (!resumed.ok) {
-        transactionError = createRhiDebugError('capture-unavailable', {
+        transactionError = makeRhiDebugError('capture-unavailable', {
           stage: 'capture',
           cause: `App capture could not restore frame scheduling: ${describeFailure(resumed.error)}`,
         });
@@ -215,7 +246,7 @@ async function captureWithAppFrame(
       } else if (driver.getState() === 'running') {
         result = await captureResult;
       } else {
-        transactionError = createRhiDebugError('capture-unavailable', {
+        transactionError = makeRhiDebugError('capture-unavailable', {
           stage: 'capture',
           cause: 'App lifecycle changed while the capture snapshot was pending',
         });
@@ -225,7 +256,7 @@ async function captureWithAppFrame(
     } else {
       const stepped = driver.stepFrame(0);
       if (!stepped.ok) {
-        transactionError = createRhiDebugError('capture-unavailable', {
+        transactionError = makeRhiDebugError('capture-unavailable', {
           stage: 'capture',
           cause: `App capture frame failed: ${describeFailure(stepped.error)}`,
         });
@@ -236,7 +267,7 @@ async function captureWithAppFrame(
       }
     }
   } catch (cause: unknown) {
-    transactionError = createRhiDebugError('capture-unavailable', {
+    transactionError = makeRhiDebugError('capture-unavailable', {
       stage: 'capture',
       cause: `App capture transaction failed: ${describeFailure(cause)}`,
     });
@@ -248,7 +279,7 @@ async function captureWithAppFrame(
     if (resumeScheduling !== undefined) {
       const resumed = resumeScheduling();
       if (!resumed.ok && transactionError === undefined)
-        transactionError = createRhiDebugError('capture-unavailable', {
+        transactionError = makeRhiDebugError('capture-unavailable', {
           stage: 'capture',
           cause: `App capture could not restore frame scheduling: ${describeFailure(resumed.error)}`,
         });

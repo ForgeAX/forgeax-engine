@@ -117,7 +117,7 @@ function extractFunction(source: string, name: string): string {
   return source.slice(start, end);
 }
 
-it('uses UE 5.8 ParticipatingMediaCommon SchlickPhase in water-underwater.wgsl', async () => {
+it('uses direct anisotropy Schlick phase function in water-underwater.wgsl', async () => {
   const source = readFileSync(
     new URL('../../../water/src/shaders/water-underwater.wgsl', import.meta.url),
     'utf8',
@@ -181,7 +181,7 @@ ${schlickFn}
     readback.unmap();
     expect(errors).toEqual([]);
     for (const [index, { g, cosine }] of samples.entries()) {
-      const k = 1.55 * g - 0.55 * g ** 3;
+      const k = Math.max(-0.99, Math.min(0.99, g));
       const factor = Math.max(1 + k * cosine, 1e-4);
       const expected = (1 - k * k) / (4 * Math.PI * factor * factor);
       expect(actual[index * 4]).toBeCloseTo(expected, 6);

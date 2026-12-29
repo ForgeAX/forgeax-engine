@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 /// <reference types="@webgpu/types" />
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
@@ -373,6 +374,7 @@ async function captureWebGpuVisibilityRun(
   let recorder: RecorderAttachment | undefined;
   const host = unwrapResult(
     await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       renderBackend: 'webgpu',
       width: VIEW_SIZE,
       height: VIEW_SIZE,
@@ -473,7 +475,7 @@ function unwrap(res) {
 }
 
 async function loadModules() {
-  const [ecs, geom, render, rhiDebug, scene, compat, readyMod] = await Promise.all([
+  const [ecs, geom, render, rhiDebug, scene, compat, readyMod, renderPluginsMod] = await Promise.all([
     import(ORIGIN + '/packages/ecs/dist/index.mjs'),
     import(ORIGIN + '/packages/geometry/dist/index.mjs'),
     import(ORIGIN + '/packages/render/src/index.ts'),
@@ -481,8 +483,9 @@ async function loadModules() {
     import(ORIGIN + '/packages/scene/dist/index.mjs'),
     import(ORIGIN + '/packages/runtime/src/index.ts'),
     import(ORIGIN + '/scripts/test/ready-render-frame.mjs'),
+    import(ORIGIN + '/packages/render-kernel/src/plugins/standard-3d-browser.ts'),
   ]);
-  return { ecs, geom, render, rhiDebug, scene, compat, readyMod };
+  return { ecs, geom, render, rhiDebug, scene, compat, readyMod, renderPluginsMod };
 }
 
 function buildScene(world, assets, mods) {
@@ -521,7 +524,7 @@ function buildScene(world, assets, mods) {
 
 async function runDedicatedEngineWorker(msg) {
   const mods = await loadModules();
-  const { ecs, render, rhiDebug, scene, compat, readyMod } = mods;
+  const { ecs, render, rhiDebug, scene, compat, readyMod, renderPluginsMod } = mods;
   const surface = msg.canvas.getContext('webgpu') ?? undefined;
   let recorder;
   const profile = {
@@ -531,7 +534,7 @@ async function runDedicatedEngineWorker(msg) {
     ambientOcclusion: { enabled: false, method: 'gtao' },
     visibilityBuffer: true,
   };
-  const host = unwrap(await compat.createKernelCompatRenderer(msg.canvas, {
+  const host = unwrap(await compat.createKernelCompatRenderer(msg.canvas, { renderPlugins: [renderPluginsMod.standard3dBrowserPlugin()],
     renderBackend: 'webgpu',
     width: msg.size,
     height: msg.size,
@@ -583,7 +586,7 @@ async function runDedicatedEngineWorker(msg) {
 
 async function runSplitEnginePublisherWorker(msg) {
   const mods = await loadModules();
-  const { ecs, render, scene, compat } = mods;
+  const { ecs, render, scene, compat, renderPluginsMod } = mods;
   const port = msg.port;
   const waitRenderMsg = (expectedKind) => new Promise((resolve, reject) => {
     const onMsg = (ev) => {
@@ -601,7 +604,7 @@ async function runSplitEnginePublisherWorker(msg) {
 
   const ready = await waitRenderMsg('split-render-ready');
   const localCanvas = new OffscreenCanvas(msg.size, msg.size);
-  const localHost = unwrap(await compat.createKernelCompatRenderer(localCanvas, {
+  const localHost = unwrap(await compat.createKernelCompatRenderer(localCanvas, { renderPlugins: [renderPluginsMod.standard3dBrowserPlugin()],
     renderBackend: 'webgpu',
     width: msg.size,
     height: msg.size,
@@ -641,7 +644,7 @@ async function runSplitEnginePublisherWorker(msg) {
 
 async function runSplitRenderReceiverWorker(msg) {
   const mods = await loadModules();
-  const { render, rhiDebug, compat } = mods;
+  const { render, rhiDebug, compat, renderPluginsMod } = mods;
   const port = msg.port;
   const surface = msg.canvas.getContext('webgpu') ?? undefined;
   let recorder;
@@ -652,7 +655,7 @@ async function runSplitRenderReceiverWorker(msg) {
     ambientOcclusion: { enabled: false, method: 'gtao' },
     visibilityBuffer: true,
   };
-  const host = unwrap(await compat.createKernelCompatRenderer(msg.canvas, {
+  const host = unwrap(await compat.createKernelCompatRenderer(msg.canvas, { renderPlugins: [renderPluginsMod.standard3dBrowserPlugin()],
     renderBackend: 'webgpu',
     width: msg.size,
     height: msg.size,
@@ -867,6 +870,7 @@ describe('Visibility Buffer browser and Worker acceptance', () => {
     const webglCanvas = createDomCanvas(VIEW_SIZE);
     const webglHost = unwrapResult(
       await createKernelCompatRenderer(webglCanvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         renderBackend: 'webgl2',
         width: VIEW_SIZE,
         height: VIEW_SIZE,

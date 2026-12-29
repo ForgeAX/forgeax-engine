@@ -86,6 +86,16 @@ export function showErrorNotice(input: ErrorNoticeInput): number {
   return id;
 }
 
+export function updateErrorNotice(id: number, patch: Partial<ErrorNoticeInput>) {
+  let changed = false;
+  notices = notices.map((notice) => {
+    if (notice.id !== id) return notice;
+    changed = true;
+    return { ...notice, ...patch };
+  });
+  if (changed) emit();
+}
+
 export function dismissErrorNotice(id: number) {
   const timer = timers.get(id);
   if (timer !== undefined) {

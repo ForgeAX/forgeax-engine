@@ -1,4 +1,5 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { testAssets } from './helpers/runtime-assets';
@@ -139,6 +140,7 @@ describe('feat-20260531 M3 w13: AC-08 parent moves -> child follows (dawn)', () 
     let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
       host = await createKernelCompatRenderer(mockCanvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         outputFormat: 'rgba8unorm',
         bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,

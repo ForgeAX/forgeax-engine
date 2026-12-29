@@ -145,8 +145,9 @@ describe('Atmosphere + Skylight IBL SH & GGX PMREM pipeline', () => {
     });
     const atmo = createAtmosphereSkyKernelFeature(assets, { supportsCompute: true }).unwrap();
     try {
+      let cloudSignature = 'cloud-sig-v1';
       atmo.setCloudSkyCaptureSource?.({
-        getSignature: () => 'cloud-sig-v1',
+        getSignature: () => cloudSignature,
         prepare: () => ({ shader: 1 as ShaderProgramId, bindings: 1 as BindingSetId }),
       });
 
@@ -160,6 +161,7 @@ describe('Atmosphere + Skylight IBL SH & GGX PMREM pipeline', () => {
       let nextHandle = 1;
       const builder = {
         importTexture: () => ok(nextHandle++ as unknown as KernelGraphTextureHandle),
+        createTexture: () => ok(nextHandle++ as unknown as KernelGraphTextureHandle),
         importBuffer: () => ok(nextHandle++ as never),
         addRasterPass: (
           name: string,
@@ -208,125 +210,182 @@ describe('Atmosphere + Skylight IBL SH & GGX PMREM pipeline', () => {
       expect(frame2?.binding?.skySh?.[3]).toBeCloseTo(0.42, 5);
       expect(frame2?.binding?.skySh?.[7]).toBeCloseTo(0.58, 5);
       expect(frame2?.binding?.skySh?.[11]).toBeCloseTo(0.91, 5);
+      const previous = frame2?.binding?.skySh;
+      expect(atmo.syncIbl?.(true, 'atmo-sig-2').binding?.skySh).toBeUndefined();
+      atmo.iblFeature?.onFrameSubmitted?.();
+      // Returning to an already verified static sky must restore its SH on this frame.
+      expect(atmo.syncIbl?.(true, 'atmo-sig-1').binding?.skySh).toBe(previous);
+      // A changed cloud on the first frame of B cannot borrow A's irradiance.
+      cloudSignature = 'cloud-sig-v2';
+      expect(atmo.syncIbl?.(true, 'atmo-sig-1').binding?.skySh).toBeUndefined();
+      expect(whenFinal?.({} as KernelStandardPipelineFrame)).toBe(true);
+      atmo.iblFeature?.onFrameSubmitted?.();
+      cloudSignature = 'cloud-sig-v1';
+      expect(atmo.syncIbl?.(true, 'atmo-sig-1').binding?.skySh).toBe(previous);
+      expect(whenFinal?.({} as KernelStandardPipelineFrame)).toBe(true);
+      atmo.iblFeature?.onFrameSubmitted?.();
+      expect(atmo.syncIbl?.(true, 'atmo-sig-1').binding?.skySh).toBe(previous);
+      expect(whenFinal?.({} as KernelStandardPipelineFrame)).toBe(false);
+      const original = {
+        position: [0, 0, 0] as const,
+        lowerHemisphereColor: undefined,
+        cloudResolutionDivider: 2,
+        realTimeCapture: false,
+        timeSlice: false,
+      };
+      // The component defaults to time slicing, while an absent light uses
+      // the fallback settings. This toggle never changes a static cube.
+      const staticSky = { ...original, timeSlice: true };
+      expect(atmo.syncIbl?.(true, 'atmo-sig-1', true, staticSky).binding?.skySh).toBe(previous);
+      expect(whenFinal?.({} as KernelStandardPipelineFrame)).toBe(false);
+      expect(atmo.syncIbl?.(false, 'atmo-sig-1').binding).toBeUndefined();
+      expect(atmo.syncIbl?.(true, 'atmo-sig-1', true, staticSky).binding?.skySh).toBe(previous);
+      expect(whenFinal?.({} as KernelStandardPipelineFrame)).toBe(false);
+      for (const changed of [
+        { ...original, position: [10, 3, 0] as const },
+        { ...original, lowerHemisphereColor: [0.1, 0.2, 0.3] as const },
+        { ...original, cloudResolutionDivider: 4 },
+      ]) {
+        expect(atmo.syncIbl?.(true, 'atmo-sig-1', true, changed).binding?.skySh).toBeUndefined();
+        atmo.iblFeature?.onFrameSubmitted?.();
+        expect(atmo.syncIbl?.(true, 'atmo-sig-1', true, original).binding?.skySh).toBe(previous);
+      }
     } finally {
       atmo.dispose();
     }
   });
 
-  it('uses scalar solar luminance for upper Rayleigh sky and UE 5.9 GI-aware sunlit ground bounce in SkyLight capture', () => {
-    expect(ATMOSPHERE_CUBEMAP_WGSL).toContain('atmosphere_sun_luminance(view.lightColor)');
-    expect(ATMOSPHERE_CUBEMAP_WGSL).not.toContain('SKY_IBL_CAPTURE_GAIN');
-
-    const assets = makeStubAssets();
-    const atmo = createAtmosphereSkyKernelFeature(assets, {
-      supportsCompute: true,
-      groundColor: [0.392, 0.054, 0.011],
-    }).unwrap();
+  it.each([
+    true,
+    false,
+  ])('separates lower-hemisphere and cloud pass labels on compute=%s', (supportsCompute) => {
+    const atmo = createAtmosphereSkyKernelFeature(makeStubAssets(), { supportsCompute }).unwrap();
+    let next = 1;
+    const names: string[] = [];
+    const register = (name: string) => {
+      names.push(name);
+      return ok(undefined);
+    };
+    const builder = {
+      createTexture: () => ok(next++),
+      importTexture: () => ok(next++),
+      importBuffer: () => ok(next++),
+      addRasterPass: register,
+      addComputePass: register,
+      addMipGenPass: register,
+    } as unknown as KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+    const install = () => {
+      names.length = 0;
+      atmo.syncIbl?.(true, 'sky', false, {
+        realTimeCapture: false,
+        timeSlice: false,
+        cloudResolutionDivider: 2,
+        position: [0, 0, 0],
+        lowerHemisphereColor: [0, 0, 0],
+      });
+      atmo.iblFeature?.install(builder, { extras: {} } as KernelPipelineTargets).unwrap();
+    };
     try {
-      atmo.syncIbl?.(true, 'golden-hour-sig');
-      let face0Prepare:
-        | ((frame: KernelStandardPipelineFrame, res: Record<string, unknown>) => void)
-        | undefined;
-      let nextHandle = 1;
-      const builder = {
-        importTexture: () => ok(nextHandle++ as unknown as KernelGraphTextureHandle),
-        importBuffer: () => ok(nextHandle++ as never),
-        addRasterPass: (
-          name: string,
-          desc: {
-            readonly prepare?: (
-              frame: KernelStandardPipelineFrame,
-              res: Record<string, unknown>,
-            ) => void;
-          },
-        ) => {
-          if (name === 'kernel.atmosphere-sky.ibl-face-0') face0Prepare = desc.prepare;
-          return ok(undefined);
-        },
-        addComputePass: () => ok(undefined),
-        addMipGenPass: () => ok(undefined),
-      } as unknown as KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
-      atmo.iblFeature
-        ?.install(builder, { extras: {} } as unknown as KernelPipelineTargets)
-        .unwrap();
-      expect(face0Prepare).toBeDefined();
+      install();
+      expect(names.filter((name) => name.includes('.ibl-cloud-'))).toEqual([]);
+      for (let face = 0; face < 6; face++) {
+        expect(names).toContain(`kernel.atmosphere-sky.ibl-lower-hemisphere-${face}`);
+      }
+      atmo.setCloudSkyCaptureSource?.({
+        getSignature: () => 'medium',
+        prepare: () => ({ shader: 1 as ShaderProgramId, bindings: 1 as BindingSetId }),
+      });
+      install();
+      expect(names.some((name) => name.includes('.ibl-lower-hemisphere-'))).toBe(false);
+      for (let face = 0; face < 6; face++) {
+        expect(names).toContain(`kernel.atmosphere-sky.ibl-cloud-compose-${face}`);
+      }
+      expect(names.includes('kernel.atmosphere-sky.ibl-cloud-lut-aerial-360')).toBe(
+        supportsCompute,
+      );
+      expect(names).not.toContain('kernel.atmosphere-sky.ibl-lut-aerial-360');
+    } finally {
+      atmo.dispose();
+    }
+  });
 
-      let capturedUbo: Float32Array | undefined;
-      const stubRes = {
-        writeUniform: (bytes: Uint8Array) => {
-          capturedUbo = new Float32Array(
-            bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
-          );
-          return { offset: 0, length: bytes.byteLength };
-        },
-        beginBindingSet: () => ({
-          bindUniformSlice: () => {},
-          bindSampler: () => {},
-          finish: () => 1,
-        }),
-        bindTexture: () => {},
-      };
-
-      const makeFrame = (
-        sunDir: readonly [number, number, number],
-        overrides?: Partial<KernelStandardPipelineFrame>,
-      ) =>
-        ({
-          width: 1280,
-          height: 720,
-          camera: {
-            position: [0, 5, 0],
-            viewProj: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
-            near: 0.1,
-            far: 1000,
-          },
-          lights: [
-            {
-              kind: 'directional',
-              direction: sunDir,
-              color: [1.43, 0.92, 0.52],
-              intensity: 9.2,
-            },
-          ],
-          envCubeTint: [0.314, 0.456, 1.0],
-          postSampler: 1,
-          ...overrides,
-        }) as unknown as KernelStandardPipelineFrame;
-
-      // Golden-hour sun (~21.7° elevation, direction from light toward scene has y = -0.37) without GI:
-      face0Prepare?.(makeFrame([0.58, -0.37, 0.725]), stubRes);
-      expect(capturedUbo).toBeDefined();
-      // Raw OuterSpaceIlluminance RGB stays in view.lightColor (shader applies atmosphere_sun_luminance
-      // to upper Rayleigh sky), while Skylight.color tint is carried in view.ssrParams (floats 236..239):
-      expect(capturedUbo?.[20]).toBeCloseTo(1.43 * 9.2, 2);
-      expect(capturedUbo?.[21]).toBeCloseTo(0.92 * 9.2, 2);
-      expect(capturedUbo?.[22]).toBeCloseTo(0.52 * 9.2, 2);
-      expect(capturedUbo?.[236]).toBeCloseTo(0.314, 3);
-      expect(capturedUbo?.[237]).toBeCloseTo(0.456, 3);
-      expect(capturedUbo?.[238]).toBeCloseTo(1.0, 3);
-      expect(capturedUbo?.[239]).toBe(1);
-      // Lower-hemisphere bounce (0.08 direct, 0.28 sky) stays subordinate to the upper sky zenith:
-      expect(capturedUbo?.[324]).toBeCloseTo(0.28, 4);
-      expect(capturedUbo?.[347]).toBe(1);
-      expect(capturedUbo?.[344]).toBeGreaterThan(0.005);
-      expect(capturedUbo?.[344]).toBeLessThan(0.04);
-      expect(
-        (capturedUbo?.[344] ?? 0) / Math.max(capturedUbo?.[346] ?? 1e-6, 1e-6),
-      ).toBeGreaterThan(10);
-      const nonGiBounceR = capturedUbo?.[344] ?? 0;
-      // The capture and the visible atmosphere share the same ground albedo.
-      expect(capturedUbo?.[292 + 16]).toBeCloseTo(0.392, 3);
-
-      // With Lumen GI active, lower-hemisphere bounce stays at (0.08 direct, 0.28 sky) to avoid double-bounce:
-      face0Prepare?.(makeFrame([0.58, -0.37, 0.725], { lumenOpaqueIndirectActive: true }), stubRes);
-      expect(capturedUbo?.[324]).toBeCloseTo(0.28, 4);
-      expect(capturedUbo?.[347]).toBe(1);
-      expect(capturedUbo?.[344]).toBeCloseTo(nonGiBounceR, 4);
-
-      // Night sun below horizon (direction toward scene y = +0.3 -> sun elevation < 0):
-      face0Prepare?.(makeFrame([0, 0.3, 0.95]), stubRes);
-      expect(capturedUbo?.[347]).toBe(0);
-      expect(capturedUbo?.[344]).toBe(0);
+  it('renders a low-resolution cloud layer, swaps only completed captures and retries skipped submissions', () => {
+    const assets = makeStubAssets();
+    const atmo = createAtmosphereSkyKernelFeature(assets, { supportsCompute: true }).unwrap();
+    atmo.setCloudSkyCaptureSource?.({
+      getSignature: () => 'medium',
+      prepare: () => ({ shader: 1 as ShaderProgramId, bindings: 1 as BindingSetId }),
+    });
+    const capture = {
+      realTimeCapture: true,
+      timeSlice: true,
+      cloudResolutionDivider: 4,
+      position: [0, 1.5, 0] as const,
+      lowerHemisphereColor: undefined,
+    };
+    const sync = () => atmo.syncIbl?.(true, 'day', false, capture).binding;
+    const initial = sync();
+    expect(initial?.inverseExposure).toBe(256);
+    const scheduled = new Map<string, () => boolean>();
+    const low: number[] = [];
+    let id = 1;
+    const register = (name: string, pass: { when?: () => boolean }) => {
+      if (pass.when && !name.includes('.ibl-lut-')) scheduled.set(name, pass.when);
+      return ok(undefined);
+    };
+    const graph = {
+      createTexture: (name: string, desc: { width: number }) => {
+        if (name.includes('ibl-cloud-low')) low.push(desc.width);
+        return ok(++id);
+      },
+      importTexture: () => ok(++id),
+      importBuffer: () => ok(++id),
+      addRasterPass: register,
+      addComputePass: register,
+      addMipGenPass: (name: string, _texture: unknown, when: () => boolean) =>
+        register(name, { when }),
+    } as unknown as KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+    try {
+      atmo.iblFeature?.install(graph, { extras: {} } as KernelPipelineTargets).unwrap();
+      expect(low).toEqual([32, 32, 32, 32, 32, 32]);
+      const count = (prefix: string) =>
+        [...scheduled].filter(([name, when]) => name.includes(prefix) && when()).length;
+      expect(count('ibl-face-')).toBe(6);
+      expect(count('ibl-cloud-face-')).toBe(6);
+      expect(count('ibl-cloud-compose-')).toBe(6);
+      expect(count('ibl-cloud-lut-aerial-360')).toBe(1);
+      expect(count('ibl-pmrem-')).toBe(48);
+      expect(count('ibl-sh-')).toBe(2);
+      atmo.iblFeature?.onFrameSubmitted?.();
+      for (let step = 0; step < 16; step++) {
+        expect(sync()?.textureId).toBe(initial?.textureId);
+        const draws = () => [
+          count('ibl-face-'),
+          count('ibl-cloud-face-'),
+          count('ibl-cloud-compose-'),
+          count('ibl-cloud-lut-aerial-360'),
+          count('ibl-mipgen'),
+          count('ibl-pmrem-'),
+          count('ibl-sh-'),
+        ];
+        const expected = [
+          step < 3 ? 2 : 0,
+          step >= 3 && step < 6 ? 2 : 0,
+          step >= 3 && step < 6 ? 2 : 0,
+          step >= 3 && step < 6 ? 1 : 0,
+          step === 6 ? 1 : 0,
+          [0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 6, 6, 6, 12, 12, 0][step],
+          step === 15 ? 2 : 0,
+        ];
+        expect(draws()).toEqual(expected);
+        atmo.iblFeature?.onFrameDiscarded?.();
+        expect(sync()?.textureId).toBe(initial?.textureId);
+        expect(draws()).toEqual(expected);
+        atmo.iblFeature?.onFrameSubmitted?.();
+      }
+      expect(sync()?.textureId).not.toBe(initial?.textureId);
+      expect(count('ibl-face-')).toBe(2);
+      expect(ATMOSPHERE_CUBEMAP_WGSL).toContain('fn atmosphere_cubemap_compose');
     } finally {
       atmo.dispose();
     }

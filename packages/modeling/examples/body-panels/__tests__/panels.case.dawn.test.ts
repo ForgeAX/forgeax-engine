@@ -1,10 +1,11 @@
-import type { Region2 } from '@forgeax/engine-modeling';
+import type { Region2 } from '@forgeax/engine-modeling/edit';
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { MeshAsset } from '@forgeax/engine-types';
-import { type FaceSelector, type Model, model, sel, type Tuple3, region2d, type SurfacePatch } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, model, sel, region2d, type SurfacePatch } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { nurbs } from '@forgeax/engine-modeling/surface';
 import { type StandardMaterialOptions, type TextureSink, proceduralMaterials, studioEnvironment } from '@forgeax/engine-modeling/bake';
 import { PNG } from 'pngjs';

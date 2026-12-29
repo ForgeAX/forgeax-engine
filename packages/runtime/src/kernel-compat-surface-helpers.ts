@@ -8,6 +8,7 @@ import { createDynamicGeometryLifecycle } from './publication/dynamic-geometry';
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import {
   deriveVertexBufferLayout,
   deriveVertexBufferLayoutFromProjection,
@@ -32,6 +33,7 @@ import {
   type ExternalTextureSource,
   ExternalTextureStateInvalidError,
   type ExternalTextureStateInvalidReason,
+  Instances,
   isExternalTextureSource,
   MeshFilter,
   MeshRenderer,
@@ -1464,7 +1466,13 @@ export interface KernelFrameRetentionSnapshot {
 
 export interface KernelFrameRetentionTracker {
   beforeDraw(host: KernelRenderHost): void;
-  afterDraw(host: KernelRenderHost, world: World | undefined, fallbackAssets: AssetRegistry): void;
+  afterDraw(
+    host: KernelRenderHost,
+    world: World | undefined,
+    fallbackAssets: AssetRegistry,
+    statsOverride?: { readonly graphCompilations: number; readonly shadowCacheHits: number },
+    shadowCascadeCountOverride?: number,
+  ): void;
   snapshot(): KernelFrameRetentionSnapshot;
   reset(): void;
 }
@@ -1477,7 +1485,14 @@ const EMPTY_FRAME_RETENTION: KernelFrameRetentionSnapshot = Object.freeze({
   shadowCascadeCount: 0,
 });
 
-function readAssetRevision(registry: unknown, handle: AssetHandle): number {
+function readAssetRevision(
+  registry: unknown,
+  records: ReturnType<typeof runtimeAssets> | undefined,
+  handle: AssetHandle,
+): number {
+  if (records !== undefined) {
+    return records.revisionOf(handle as number) ?? 0;
+  }
   const candidate = registry as {
     readonly revision?: (assetHandle: AssetHandle) => Result<number, unknown>;
   };
@@ -1490,11 +1505,11 @@ function countWorldShadowCascades(world: World | undefined): number {
   if (world === undefined) return 0;
   const query = world.query({ read: [DirectionalLight] });
   if (!query.ok) return 0;
+  const read = world[worldRead];
   let cascades = 0;
   query.value.forEach((row) => {
-    const light = row.get(DirectionalLight);
-    if (!light.castShadow) return;
-    const raw = Number(light.cascadeCount ?? 3);
+    if (!read.getFieldValue(row.entity, DirectionalLight, 'castShadow')) return;
+    const raw = read.getFieldValue(row.entity, DirectionalLight, 'cascadeCount') ?? 3;
     cascades += Number.isFinite(raw) && raw > 0 ? Math.min(4, Math.trunc(raw)) : 3;
   });
   return cascades;
@@ -1512,15 +1527,19 @@ export function createKernelFrameRetentionTracker(): KernelFrameRetentionTracker
       prevGraphCompilations = stats.graphCompilations;
       prevShadowCacheHits = stats.shadowCacheHits;
     },
-    afterDraw(host, world, fallbackAssets) {
-      const stats = host.stats();
+    afterDraw(host, world, fallbackAssets, statsOverride, shadowCascadeCountOverride) {
+      const stats = statsOverride ?? host.stats();
       // Distinct materials of the rendered entities, as tracked by the scene source.
       const materialUse = host.ecsSource.materialUse;
       const registry = world?.assets ?? fallbackAssets;
+      const records =
+        registry !== null && typeof registry === 'object'
+          ? runtimeAssets(registry, 'direct-snapshot')
+          : undefined;
       let preparedAssemblyHits = 0;
       let dirtyMaterials = 0;
       for (const handle of materialUse.materials()) {
-        const revision = readAssetRevision(registry, handle as AssetHandle);
+        const revision = readAssetRevision(registry, records, handle as AssetHandle);
         if (prevMaterialRevisions.get(handle) === revision) {
           preparedAssemblyHits += 1;
         } else {
@@ -1540,7 +1559,7 @@ export function createKernelFrameRetentionTracker(): KernelFrameRetentionTracker
         deltaShadowCacheHits: Math.max(0, stats.shadowCacheHits - prevShadowCacheHits),
         preparedAssemblyHits,
         dirtyMaterials,
-        shadowCascadeCount: countWorldShadowCascades(world),
+        shadowCascadeCount: shadowCascadeCountOverride ?? countWorldShadowCascades(world),
       });
     },
     snapshot() {
@@ -1571,6 +1590,12 @@ function isFiniteBounds3(
 }
 
 function readExplicitMeshBounds(mesh: MeshAsset): RenderSceneBounds | undefined {
+  const aabb = (mesh as { readonly aabb?: ArrayLike<number> }).aabb;
+  if (aabb !== undefined && aabb.length >= 6) {
+    const min: [number, number, number] = [Number(aabb[0]), Number(aabb[1]), Number(aabb[2])];
+    const max: [number, number, number] = [Number(aabb[3]), Number(aabb[4]), Number(aabb[5])];
+    if (isFiniteBounds3(min, max)) return { min, max };
+  }
   const existing = (
     mesh as {
       readonly bounds?: {
@@ -1592,7 +1617,11 @@ function computeMeshLocalBounds(mesh: MeshAsset): RenderSceneBounds | undefined 
   if (explicit !== undefined) return explicit;
   const win = meshAttributeWindow(mesh, 'position');
   if (win === undefined || win.stride <= 0) return undefined;
-  const vertexCount = Math.floor((win.data.length - win.offset) / win.stride);
+  const available = Math.floor((win.data.length - win.offset) / win.stride);
+  const vertexCount =
+    typeof win.count === 'number' && Number.isFinite(win.count) && win.count >= 0
+      ? Math.min(Math.floor(win.count), available)
+      : available;
   if (vertexCount <= 0) return undefined;
   let minX = Infinity;
   let minY = Infinity;
@@ -1713,6 +1742,45 @@ function transformBoundsByMat4(
   return isFiniteBounds3(min, max) ? { min, max } : undefined;
 }
 
+function multiplyMat4Offset(
+  a: ArrayLike<number>,
+  b: ArrayLike<number>,
+  bOffset: number,
+): Float32Array {
+  const out = new Float32Array(16);
+  for (let col = 0; col < 4; col++) {
+    const b0 = Number(b[bOffset + col * 4]);
+    const b1 = Number(b[bOffset + col * 4 + 1]);
+    const b2 = Number(b[bOffset + col * 4 + 2]);
+    const b3 = Number(b[bOffset + col * 4 + 3]);
+    out[col * 4] = Number(a[0]) * b0 + Number(a[4]) * b1 + Number(a[8]) * b2 + Number(a[12]) * b3;
+    out[col * 4 + 1] =
+      Number(a[1]) * b0 + Number(a[5]) * b1 + Number(a[9]) * b2 + Number(a[13]) * b3;
+    out[col * 4 + 2] =
+      Number(a[2]) * b0 + Number(a[6]) * b1 + Number(a[10]) * b2 + Number(a[14]) * b3;
+    out[col * 4 + 3] =
+      Number(a[3]) * b0 + Number(a[7]) * b1 + Number(a[11]) * b2 + Number(a[15]) * b3;
+  }
+  return out;
+}
+
+function readGpuMeshLocalBounds(
+  registry: AssetRegistry,
+  handle: AssetHandle,
+): RenderSceneBounds | undefined {
+  try {
+    const draw = runtimeAssets(registry).meshDraw(handle as AssetHandle<'mesh'>);
+    if (!draw.ok) return undefined;
+    const aabb = draw.value.aabb;
+    if (!aabb || aabb.length < 6) return undefined;
+    const min: [number, number, number] = [Number(aabb[0]), Number(aabb[1]), Number(aabb[2])];
+    const max: [number, number, number] = [Number(aabb[3]), Number(aabb[4]), Number(aabb[5])];
+    return isFiniteBounds3(min, max) ? { min, max } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function computeEntityWorldBounds(
   world: World,
   entity: EntityHandle,
@@ -1721,17 +1789,45 @@ export function computeEntityWorldBounds(
 ): RenderSceneBounds | undefined {
   const filter = world.get(entity, MeshFilter);
   if (!filter.ok) return undefined;
-  const registry = (world.assets ?? fallbackAssets) as {
+  const handle = filter.value.assetHandle as AssetHandle;
+  const registry = (world.assets ?? fallbackAssets) as AssetRegistry & {
     readonly read?: (handle: AssetHandle) => Result<unknown, unknown>;
   };
-  if (typeof registry.read !== 'function') return undefined;
-  const meshRes = registry.read(filter.value.assetHandle as AssetHandle);
-  if (!meshRes.ok) return undefined;
-  const mesh = meshRes.value as MeshAsset | undefined;
-  if (mesh === undefined || mesh.kind !== 'mesh') return undefined;
-  const local = computeMeshLocalBounds(mesh);
+  let local: RenderSceneBounds | undefined;
+  if (typeof registry.read === 'function') {
+    const meshRes = registry.read(handle);
+    if (meshRes.ok) {
+      const mesh = meshRes.value as MeshAsset | undefined;
+      if (mesh !== undefined && mesh.kind === 'mesh') local = computeMeshLocalBounds(mesh);
+    }
+  }
+  if (local === undefined) local = readGpuMeshLocalBounds(registry, handle);
   if (local === undefined) return undefined;
   const matrix = matrixOverride ?? readEntityWorldMatrix(world, entity);
+  const instances = world.get(entity, Instances);
+  if (instances.ok && instances.value.transforms.length >= 16) {
+    const transforms = instances.value.transforms;
+    const base = matrix ?? new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    for (let at = 0; at + 16 <= transforms.length; at += 16) {
+      const box = transformBoundsByMat4(local, multiplyMat4Offset(base, transforms, at));
+      if (!box) continue;
+      minX = Math.min(minX, box.min[0]);
+      minY = Math.min(minY, box.min[1]);
+      minZ = Math.min(minZ, box.min[2]);
+      maxX = Math.max(maxX, box.max[0]);
+      maxY = Math.max(maxY, box.max[1]);
+      maxZ = Math.max(maxZ, box.max[2]);
+    }
+    const min: [number, number, number] = [minX, minY, minZ];
+    const max: [number, number, number] = [maxX, maxY, maxZ];
+    if (isFiniteBounds3(min, max)) return { min, max };
+  }
   if (matrix === undefined) return local;
   return transformBoundsByMat4(local, matrix);
 }

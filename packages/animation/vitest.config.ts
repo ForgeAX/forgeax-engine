@@ -9,7 +9,7 @@ export default defineProject({
   test: {
     name: '@forgeax/engine-animation',
     environment: 'node',
-    include: ['src/**/*.test.ts'],
+    include: ['src/**/*.test.{ts,mjs}'],
     typecheck: { enabled: true, tsconfig: './tsconfig.json' },
   },
 });

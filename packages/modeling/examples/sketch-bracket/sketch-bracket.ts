@@ -1,4 +1,4 @@
-import { type Model, model, type SketchConstraint, type SketchCurve, type SketchSolution, type SketchSpec, sketch } from '@forgeax/engine-modeling';
+import { type Model, model, type SketchConstraint, type SketchCurve, type SketchSolution, type SketchSpec, sketch } from '@forgeax/engine-modeling/edit';
 import type { SessionFactory } from '../case/record.ts';
 
 /**

@@ -246,8 +246,8 @@ function AssetPreviewFields() {
   const [opened, setOpened] = useState('');
   return <div style={{ width: '100%', maxWidth: 380, display: 'grid', gap: 8 }}>
     {[
-      { name: 'Astral Bloom', kind: 'mesh', state: 'ready' as const, src: new URL('./story-assets/astral-bloom.png', import.meta.url).href },
-      { name: 'Fantasy Azure', kind: 'material', state: 'ready' as const, src: new URL('./story-assets/fantasy-azure.png', import.meta.url).href },
+      { name: 'Astral Bloom', kind: 'mesh', state: 'ready' as const, src: new URL('./story-assets/astral-bloom.svg', import.meta.url).href },
+      { name: 'Fantasy Azure', kind: 'material', state: 'ready' as const, src: new URL('./story-assets/fantasy-azure.svg', import.meta.url).href },
       { name: 'Loading texture', kind: 'texture', state: 'loading' as const },
       { name: 'Failed preview', kind: 'mesh', state: 'failed' as const },
       { name: 'Unsupported preview', kind: 'audio', state: 'unsupported' as const },
@@ -341,7 +341,7 @@ export const MaterialSlots: Story = {
   render: () => <div style={{ width: 320, maxWidth: '100%' }}>
     {['Azure Flux', 'Violet Rift', 'Engine default'].map((name, index) => <MaterialSlot key={name} index={index} name={name} source="Mesh default">
       <AssetReferenceField value={index === 2 ? { name, kind: 'material' } : { guid: name, name: `material/${name.toLowerCase().replaceAll(' ', '-')}`, kind: 'material' }}
-        thumbnail={index === 0 ? { state: 'ready', src: new URL('./story-assets/fantasy-azure.png', import.meta.url).href } : { state: 'unsupported' }}
+        thumbnail={index === 0 ? { state: 'ready', src: new URL('./story-assets/fantasy-azure.svg', import.meta.url).href } : { state: 'unsupported' }}
         onOpen={index < 2 ? () => {} : undefined} onBrowse={index < 2 ? () => {} : undefined} />
     </MaterialSlot>)}
   </div>,

@@ -92,10 +92,10 @@ fn rad_resolve_sh_probe(
     return zero;
   }
   let nb_state_slot = nb_page.temporal.x;
-  if (nb_state_slot >= arrayLength(&s_page_state)) {
+  if (nb_state_slot >= (arrayLength(&s_page_state) >> 1u)) {
     return zero;
   }
-  let nb_last_rad_frame = s_page_state[nb_state_slot].y;
+  let nb_last_rad_frame = s_page_state[nb_state_slot * 2u].y;
   if (nb_last_rad_frame == 0u) {
     return zero;
   }
@@ -159,6 +159,11 @@ fn cs_main(
     return;
   }
 
+  if (tile.depth_min_max == SC_TILE_EMPTY_DEPTH) {
+    textureStore(out_sc_indirect, phys_coord, vec4<f32>(0.0));
+    return;
+  }
+
   let d = textureLoad(t_sc_depth, phys_coord, 0).r;
   if (d >= SC_DEPTH_INVALID) {
     textureStore(out_sc_indirect, phys_coord, vec4<f32>(0.0));
@@ -167,6 +172,15 @@ fn cs_main(
 
   let page = s_card_pages[tile.page_idx];
   let card = s_cards[page.card_meta.x];
+  let state_slot = page.temporal.x;
+  var hist_count = 1u;
+  var ind_temporal_idx = 0u;
+  if (state_slot < (arrayLength(&s_page_state) >> 1u)) {
+    let meta_idx = state_slot * 2u;
+    hist_count = max(s_page_state[meta_idx].z & 0xffffu, 1u);
+    ind_temporal_idx = s_page_state[meta_idx + 1u].y;
+  }
+
   let ltx = tile.page_tile_xy & 0xffffu;
   let lty = tile.page_tile_xy >> 16u;
   let texel_in_page_u = vec2<u32>((ltx << 3u) + lid.x, (lty << 3u) + lid.y);
@@ -174,7 +188,6 @@ fn cs_main(
   let wn = sc_decode_card_normal_world(card, raw_n);
   let wp = sc_reconstruct_world_pos(card, page, vec2<f32>(texel_in_page_u), d);
 
-  let frame_idx = max(u_sc_dir.params0.x, 1u);
   let probe_spacing = sc_rad_probe_spacing(u_sc_dir);
   let probe_shift = sc_rad_probe_shift(probe_spacing);
   let probes_per_tile_axis = 8u >> probe_shift;
@@ -186,7 +199,7 @@ fn cs_main(
   let coord_in_card = cur_page_coord * page_size_tex + texel_in_page_u;
 
   // UE 5.9.0 LumenRadiosity.usf:504-525 expanded bilinear in Card probe space (BilinearExpand = 1).
-  let jit = sc_rad_probe_jitter(frame_idx, tile.page_idx, probe_spacing);
+  let jit = sc_rad_probe_jitter(ind_temporal_idx, tile.page_idx, probe_spacing);
   let full_x = max(f32(coord_in_card.x) - f32(jit.x), 0.0);
   let full_y = max(f32(coord_in_card.y) - f32(jit.y), 0.0);
   let inv_spacing = 1.0 / f32(probe_spacing);
@@ -246,11 +259,6 @@ fn cs_main(
 
   // UE 5.9.0 LumenRadiosity.cpp:138, LumenRadiosity.usf:489,540: MaxFramesAccumulated = 4,
   // steady-state Alpha = 1 / (1 + 4) = 0.20 (with alpha = 1.0 on the first un-resampled frame).
-  let state_slot = page.temporal.x;
-  var hist_count = 1u;
-  if (state_slot < arrayLength(&s_page_state)) {
-    hist_count = max(s_page_state[state_slot].z & 0xffffu, 1u);
-  }
   let alpha = select(1.0 / (1.0 + min(f32(hist_count), 4.0)), 1.0, hist_count <= 1u);
 
   let prev_slot = tid * 64u + lidx;
@@ -262,10 +270,19 @@ fn cs_main(
     prev_e = max(vec3<f32>(rg.x, rg.y, b0.x), vec3<f32>(0.0));
   }
 
-  let blended_e = sc_make_finite3(mix(prev_e, new_e, alpha));
-  let pre_exp = u_sc_dir.cam_pos_pre_exp.w;
-  let rnd_q = fract(52.9829189 * fract(dot(vec2<f32>(phys_coord) + vec2<f32>(f32(frame_idx & 63u) * 5.588, f32(frame_idx & 63u) * 3.141), vec2<f32>(0.06711056, 0.00583715))));
-  let scaled_e = clamp(max(blended_e * pre_exp, vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(65000.0));
-  let q_e = bitcast<vec3<f32>>((bitcast<vec3<u32>>(scaled_e) + vec3<u32>(u32(rnd_q * 8192.0))) & vec3<u32>(0xffffe000u));
+  // Both `new_e` (from pre-exposed s_rad_probe_sh) and `prev_e` (from pre-exposed s_rad_prev_irr)
+  // are already in CachedLightingPreExposure space — no redundant late pre_exp multiply!
+  let safe_new_e = max(sc_make_finite3(new_e), vec3<f32>(0.0));
+  let safe_prev_e = max(sc_make_finite3(prev_e), vec3<f32>(0.0));
+  let blended_e = select(mix(safe_prev_e, safe_new_e, alpha), safe_new_e, alpha >= 0.9999);
+  let rnd_q = clamp(
+    fract(52.9829189 * fract(dot(vec2<f32>(phys_coord) + vec2<f32>(f32(ind_temporal_idx & 63u) * 5.588, f32(ind_temporal_idx & 63u) * 3.141), vec2<f32>(0.06711056, 0.00583715)))),
+    0.0,
+    0.999,
+  );
+  // Cap at 64000.0 so stochastic rounding up stays strictly finite in both rg11b10ufloat (B max 64512) and rgba16float (65504).
+  let scaled_e = clamp(sc_make_finite3(blended_e), vec3<f32>(0.0), vec3<f32>(64000.0));
+  let q_raw = bitcast<vec3<f32>>((bitcast<vec3<u32>>(scaled_e) + vec3<u32>(u32(rnd_q * 8192.0))) & vec3<u32>(0xffffe000u));
+  let q_e = select(vec3<f32>(0.0), q_raw, scaled_e > vec3<f32>(0.0));
   textureStore(out_sc_indirect, phys_coord, vec4<f32>(q_e, 1.0));
 }

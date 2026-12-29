@@ -16,6 +16,8 @@
     "noRun": "No independent Engine run was found for this project.",
     "notConnected": "Connect to view the current project’s independent Engine run.",
     "ended": "Run ended · showing the last captured image",
+    "runInactive": "The bound run is no longer active. Connect again to view the current run.",
+    "observationUnavailable": "Engine run observation is unavailable.",
     "captured": "Captured {{time}}",
     "frame": "Frame {{frame}}",
     "lastImage": "Last captured image",

@@ -170,3 +170,111 @@ export function hypot3(x: number, y: number, z: number): number {
 export function hypot2(x: number, y: number): number {
   return Math.sqrt(x * x + y * y);
 }
+
+export function hypot4(x: number, y: number, z: number, w: number): number {
+  return Math.sqrt(x * x + y * y + z * z + w * w);
+}
+
+export function acos(x: number): number {
+  if (Number.isNaN(x) || x < -1 || x > 1) return Number.NaN;
+  return atan2(Math.sqrt(1 - x * x), x);
+}
+
+export function cbrt(x: number): number {
+  if (x === 0 || !Number.isFinite(x)) return x;
+  const negative = x < 0;
+  let m = negative ? -x : x;
+  let scale = 1;
+  while (m >= 8) {
+    m /= 8;
+    scale *= 2;
+  }
+  while (m < 1) {
+    m *= 8;
+    scale /= 2;
+  }
+  let y = 1 + (m - 1) * 0.25;
+  for (let i = 0; i < 8; i++) {
+    y = (2 * y + m / (y * y)) / 3;
+  }
+  return negative ? -y * scale : y * scale;
+}
+
+const LN2 = Math.LN2;
+const SQRT2 = Math.SQRT2;
+const INV_SQRT2 = Math.SQRT1_2;
+
+function lnPositive(x: number): number {
+  let m = x;
+  let k = 0;
+  while (m > SQRT2) {
+    m *= 0.5;
+    k++;
+  }
+  while (m < INV_SQRT2) {
+    m *= 2;
+    k--;
+  }
+  const t = (m - 1) / (m + 1);
+  const t2 = t * t;
+  let term = t;
+  let sum = t;
+  for (let n = 3; n <= 25; n += 2) {
+    term *= t2;
+    sum += term / n;
+  }
+  return k * LN2 + 2 * sum;
+}
+
+function pow2Unsigned(exp: number): number {
+  let p = 1;
+  let rem = exp;
+  let factor = 2;
+  while (rem > 0) {
+    if ((rem & 1) !== 0) p *= factor;
+    rem >>= 1;
+    if (rem > 0) factor *= factor;
+  }
+  return p;
+}
+
+function expExact(x: number): number {
+  if (x === 0) return 1;
+  if (x > 709.782712893384) return Number.POSITIVE_INFINITY;
+  if (x < -745.1332191019412) return 0;
+  let k = Math.round(x / LN2);
+  const r = x - k * LN2;
+  let term = 1;
+  let sum = 1;
+  for (let n = 1; n <= 18; n++) {
+    term = (term * r) / n;
+    sum += term;
+  }
+  if (k === 0) return sum;
+  if (k > 0) {
+    if (k > 1023) {
+      sum *= 2;
+      k--;
+    }
+    return sum * pow2Unsigned(k);
+  }
+  let res = sum;
+  let rem = -k;
+  while (rem > 0) {
+    const chunk = rem > 512 ? 512 : rem;
+    res /= pow2Unsigned(chunk);
+    rem -= chunk;
+  }
+  return res;
+}
+
+export function pow(base: number, exponent: number): number {
+  if (exponent === 0) return 1;
+  if (Number.isNaN(base) || Number.isNaN(exponent)) return Number.NaN;
+  if (base === 1) return 1;
+  if (base === 0) return exponent > 0 ? 0 : Number.POSITIVE_INFINITY;
+  if (base > 0) return expExact(exponent * lnPositive(base));
+  if (!Number.isInteger(exponent)) return Number.NaN;
+  const mag = expExact(exponent * lnPositive(-base));
+  return exponent % 2 === 0 ? mag : -mag;
+}

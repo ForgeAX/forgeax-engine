@@ -13,10 +13,9 @@ __FX_TPL_3__  let delta = world_pos - fog_origin;
   let max_op = __FX_TPL_9__.fog_params2.x;
   var fog_f = 0.0;
   if (fog_mode == 1u) {
-    let rho = density * exp(clamp(-falloff * fog_origin.y, -60.0, 60.0));
-    let t_h = clamp(falloff * delta.y, -60.0, 60.0);
-    let h_int = select((1.0 - exp(-t_h)) / t_h, 1.0 - t_h * 0.5 + t_h * t_h / 6.0, abs(t_h) < 0.001);
-    fog_f = 1.0 - exp(-clamp(rho * dist * h_int, 0.0, 80.0));
+    if (f_far > 0.0 && dist > f_far) { return hdr_in; }
+    let rho = height_fog_density(density,-falloff * fog_origin.y);
+    fog_f = 1.0 - exp(-height_segment_depth(rho,dist,falloff*delta.y));
   } else if (fog_mode == 2u) {
     let dd = dist * density;
     fog_f = 1.0 - exp(-(dd * dd));
@@ -24,7 +23,7 @@ __FX_TPL_3__  let delta = world_pos - fog_origin;
     let t = saturate((dist - f_near) / (f_far - f_near));
     fog_f = t * t * (3.0 - 2.0 * t);
   }
-  fog_f = saturate(fog_f) * max_op;
+  fog_f = select(saturate(fog_f) * max_op,min(fog_f,max_op),fog_mode == 1u);
   // UE ExponentialHeightFog & Three.js fog_fragment: additive-blended surfaces fade toward
   // black (hdr_in * (1 - fog_f)) instead of adding fog in-scatter luminance.
   let fog_hdr = select(

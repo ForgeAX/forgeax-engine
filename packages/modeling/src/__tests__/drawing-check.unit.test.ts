@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { model } from '../index';
+import { model } from '../edit/index';
 import {
   attachDrawing,
   compareLines,

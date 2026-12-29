@@ -64,7 +64,6 @@ interface RigScratch {
   readonly pos: number[];
   readonly quat: number[];
   readonly scale: number[];
-  readonly partials: readonly { pos?: number[]; quat?: number[]; scale?: number[] }[];
 }
 
 const LANES = 17;
@@ -96,16 +95,6 @@ function rigScratch(world: World, joints: number): RigScratch {
       pos,
       quat,
       scale,
-      partials: [
-        {},
-        { pos },
-        { quat },
-        { pos, quat },
-        { scale },
-        { pos, scale },
-        { quat, scale },
-        { pos, quat, scale },
-      ],
     };
     scratchByWorld.set(world, scratch);
   }
@@ -800,7 +789,9 @@ export function commitRigPose(world: World, rig: RigState): number {
     if (changed(world, entity, 'quat', quat, stored)) fields |= 2;
     if (changed(world, entity, 'scale', scale, stored)) fields |= 4;
     if (fields === 0) continue;
-    world.set(entity, Transform as never, scratch.partials[fields] as never);
+    if (fields & 1) world.setArrayRange(entity, Transform, 'pos', 0, pos);
+    if (fields & 2) world.setArrayRange(entity, Transform, 'quat', 0, quat);
+    if (fields & 4) world.setArrayRange(entity, Transform, 'scale', 0, scale);
     writes += 1;
   }
   return writes;

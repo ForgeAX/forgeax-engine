@@ -95,9 +95,33 @@ export interface CompatTemporalTracker {
     height: number,
     cameraEntityKey?: number | undefined,
     measuredMs?: number | undefined,
+    preReadCamera?: { readonly viewIdentity: string; readonly historyVersion: number } | undefined,
   ): void;
   snapshot(): CompatTemporalSubmittedSnapshot | undefined;
   reset(): void;
+}
+
+const CAMERA_READ_QUERY = Object.freeze({ read: Object.freeze([Camera] as const) });
+const CAMERA_DRS_QUERY = Object.freeze({
+  read: Object.freeze([Camera, DynamicResolution] as const),
+});
+
+function isSameInactiveTemporalSnapshot(
+  current: CompatTemporalSubmittedSnapshot | undefined,
+  viewIdentity: string,
+  antialias: string,
+): boolean {
+  return (
+    current !== undefined &&
+    !current.active &&
+    current.viewIdentity === viewIdentity &&
+    current.antialias === antialias &&
+    current.frameIndex === 0 &&
+    !current.historyValid &&
+    current.status === 'off' &&
+    current.historyAttempt === 'idle' &&
+    current.resetReason === undefined
+  );
 }
 
 function readCameraIdentityAndHistoryVersion(
@@ -114,7 +138,7 @@ function readCameraIdentityAndHistoryVersion(
     (activeEntity !== undefined && world.hasComponent(activeEntity, Camera)
       ? Number(activeEntity)
       : undefined);
-  const q = world.query({ read: [Camera] });
+  const q = world.query(CAMERA_READ_QUERY);
   if (!q.ok) return { viewIdentity: 'primary', historyVersion: 0 };
   let viewIdentity = targetKey !== undefined ? `camera:${targetKey}` : 'primary';
   let historyVersion = 0;
@@ -153,7 +177,7 @@ export function createCompatTemporalTracker(): CompatTemporalTracker {
     | { readonly minScale: number; readonly maxScale: number; readonly targetGpuMs: number }
     | undefined {
     if (world === undefined || (antialias !== 'taa' && antialias !== 'tsr')) return undefined;
-    const q = world.query({ read: [Camera, DynamicResolution] });
+    const q = world.query(CAMERA_DRS_QUERY);
     if (!q.ok) return undefined;
     let found:
       | { readonly minScale: number; readonly maxScale: number; readonly targetGpuMs: number }
@@ -175,6 +199,59 @@ export function createCompatTemporalTracker(): CompatTemporalTracker {
     return found;
   }
 
+  function stepDrsState(
+    drsCfg:
+      | { readonly minScale: number; readonly maxScale: number; readonly targetGpuMs: number }
+      | undefined,
+    measuredMs: number | undefined,
+  ): void {
+    if (drsCfg === undefined) {
+      drsActivePrev = false;
+      drsCurrentScale = 1;
+      drsCooldownFrames = 0;
+      drsUnderBudgetStreak = 0;
+      return;
+    }
+    if (!drsActivePrev) {
+      drsActivePrev = true;
+      drsCurrentScale = drsCfg.maxScale;
+      drsCooldownFrames = 2;
+      drsUnderBudgetStreak = 0;
+      return;
+    }
+    const frameMs =
+      measuredMs !== undefined && Number.isFinite(measuredMs) && measuredMs > 0 ? measuredMs : 1.0;
+    if (Math.abs(drsCfg.maxScale - drsCfg.minScale) < 1e-4) {
+      drsCurrentScale = drsCfg.minScale;
+      drsUnderBudgetStreak = 0;
+    } else if (frameMs > drsCfg.targetGpuMs * 1.05) {
+      drsUnderBudgetStreak = 0;
+      if (drsCooldownFrames > 0) drsCooldownFrames -= 1;
+      else if (drsCurrentScale > drsCfg.minScale) {
+        drsCurrentScale = Math.max(
+          drsCfg.minScale,
+          Math.round((drsCurrentScale - 0.05) * 100) / 100,
+        );
+        drsCooldownFrames = 2;
+      }
+    } else if (frameMs < drsCfg.targetGpuMs * 0.85) {
+      drsUnderBudgetStreak += 1;
+      if (drsCooldownFrames > 0) drsCooldownFrames -= 1;
+      else if (drsUnderBudgetStreak >= 4 && drsCurrentScale < drsCfg.maxScale) {
+        drsCurrentScale = Math.min(
+          drsCfg.maxScale,
+          Math.round((drsCurrentScale + 0.05) * 100) / 100,
+        );
+        drsCooldownFrames = 4;
+        drsUnderBudgetStreak = 0;
+      }
+    } else {
+      drsUnderBudgetStreak = 0;
+      if (drsCooldownFrames > 0) drsCooldownFrames -= 1;
+    }
+    drsCurrentScale = Math.max(drsCfg.minScale, Math.min(drsCfg.maxScale, drsCurrentScale));
+  }
+
   return {
     resolveDrsScale(world, antialias) {
       const cfg = readDrsConfig(world, antialias);
@@ -182,59 +259,10 @@ export function createCompatTemporalTracker(): CompatTemporalTracker {
       if (!drsActivePrev) return cfg.maxScale;
       return Math.max(cfg.minScale, Math.min(cfg.maxScale, drsCurrentScale));
     },
-    afterDraw(world, antialias, width, height, cameraEntityKey, measuredMs) {
-      const drsCfg = readDrsConfig(world, antialias);
-      if (drsCfg === undefined) {
-        drsActivePrev = false;
-        drsCurrentScale = 1;
-        drsCooldownFrames = 0;
-        drsUnderBudgetStreak = 0;
-      } else if (!drsActivePrev) {
-        drsActivePrev = true;
-        drsCurrentScale = drsCfg.maxScale;
-        drsCooldownFrames = 2;
-        drsUnderBudgetStreak = 0;
-      } else {
-        const frameMs =
-          measuredMs !== undefined && Number.isFinite(measuredMs) && measuredMs > 0
-            ? measuredMs
-            : 1.0;
-        if (Math.abs(drsCfg.maxScale - drsCfg.minScale) < 1e-4) {
-          drsCurrentScale = drsCfg.minScale;
-          drsUnderBudgetStreak = 0;
-        } else if (frameMs > drsCfg.targetGpuMs * 1.05) {
-          drsUnderBudgetStreak = 0;
-          if (drsCooldownFrames > 0) {
-            drsCooldownFrames -= 1;
-          } else if (drsCurrentScale > drsCfg.minScale) {
-            drsCurrentScale = Math.max(
-              drsCfg.minScale,
-              Math.round((drsCurrentScale - 0.05) * 100) / 100,
-            );
-            drsCooldownFrames = 2;
-          }
-        } else if (frameMs < drsCfg.targetGpuMs * 0.85) {
-          drsUnderBudgetStreak += 1;
-          if (drsCooldownFrames > 0) {
-            drsCooldownFrames -= 1;
-          } else if (drsUnderBudgetStreak >= 4 && drsCurrentScale < drsCfg.maxScale) {
-            drsCurrentScale = Math.min(
-              drsCfg.maxScale,
-              Math.round((drsCurrentScale + 0.05) * 100) / 100,
-            );
-            drsCooldownFrames = 4;
-            drsUnderBudgetStreak = 0;
-          }
-        } else {
-          drsUnderBudgetStreak = 0;
-          if (drsCooldownFrames > 0) drsCooldownFrames -= 1;
-        }
-        drsCurrentScale = Math.max(drsCfg.minScale, Math.min(drsCfg.maxScale, drsCurrentScale));
-      }
-      const { viewIdentity, historyVersion: hv } = readCameraIdentityAndHistoryVersion(
-        world,
-        cameraEntityKey,
-      );
+    afterDraw(world, antialias, width, height, cameraEntityKey, measuredMs, preReadCamera) {
+      stepDrsState(readDrsConfig(world, antialias), measuredMs);
+      const { viewIdentity, historyVersion: hv } =
+        preReadCamera ?? readCameraIdentityAndHistoryVersion(world, cameraEntityKey);
       const isTemporal = antialias === 'taa' || antialias === 'tsr';
       if (!isTemporal) {
         wasTemporal = false;
@@ -242,16 +270,18 @@ export function createCompatTemporalTracker(): CompatTemporalTracker {
         lastHistoryVersion = undefined;
         lastWidth = width;
         lastHeight = height;
-        current = {
-          active: false,
-          viewIdentity,
-          antialias,
-          frameIndex: 0,
-          historyValid: false,
-          status: 'off',
-          historyAttempt: 'idle',
-          resetReason: undefined,
-        };
+        if (!isSameInactiveTemporalSnapshot(current, viewIdentity, antialias)) {
+          current = {
+            active: false,
+            viewIdentity,
+            antialias,
+            frameIndex: 0,
+            historyValid: false,
+            status: 'off',
+            historyAttempt: 'idle',
+            resetReason: undefined,
+          };
+        }
         return;
       }
       if (!wasTemporal) {

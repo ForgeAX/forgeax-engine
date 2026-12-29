@@ -36,6 +36,7 @@ export const STANDARD_MATERIAL_PARAM_SCHEMA: readonly ParamSchemaEntry[] = [
   { name: 'transmission', type: 'f32', default: 0 },
   { name: 'ior', type: 'f32', default: 1.5 },
   { name: 'thickness', type: 'f32', default: 0 },
+  { name: 'dispersion', type: 'f32', default: 0 },
   { name: 'attenuationColor', type: 'vec3', colorSpace: 'linear', default: [1, 1, 1] },
   { name: 'attenuationDistance', type: 'f32' },
   { name: 'baseColorTexture', type: 'texture2d' },

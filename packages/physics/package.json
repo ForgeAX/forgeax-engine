@@ -15,6 +15,26 @@
       "types": "./dist/rapier.d.ts",
       "import": "./dist/rapier.mjs"
     },
+    "./rigid-body": {
+      "types": "./dist/rigid-body.d.ts",
+      "import": "./dist/rigid-body.mjs"
+    },
+    "./character": {
+      "types": "./dist/character.d.ts",
+      "import": "./dist/character.mjs"
+    },
+    "./joints": {
+      "types": "./dist/joints.d.ts",
+      "import": "./dist/joints.mjs"
+    },
+    "./query": {
+      "types": "./dist/query.d.ts",
+      "import": "./dist/query.mjs"
+    },
+    "./debug": {
+      "types": "./dist/debug.d.ts",
+      "import": "./dist/debug.mjs"
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.mjs",

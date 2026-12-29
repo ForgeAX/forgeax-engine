@@ -32,6 +32,22 @@
       "types": "./dist/workspace-entry.d.ts",
       "import": "./dist/workspace-entry.mjs"
     },
+    "./levels": {
+      "types": "./dist/levels-entry.d.ts",
+      "import": "./dist/levels-entry.mjs"
+    },
+    "./streaming": {
+      "types": "./dist/streaming-entry.d.ts",
+      "import": "./dist/streaming-entry.mjs"
+    },
+    "./saves": {
+      "types": "./dist/saves-entry.d.ts",
+      "import": "./dist/saves-entry.mjs"
+    },
+    "./tool-preview": {
+      "types": "./dist/tool-preview-entry.d.ts",
+      "import": "./dist/tool-preview-entry.mjs"
+    },
     "./texture-view": {
       "types": "./dist/texture-view.d.ts",
       "import": "./dist/texture-view.mjs"
@@ -56,20 +72,15 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
-    "@forgeax/engine-animation": "workspace:*",
     "@forgeax/engine-assets-runtime": "workspace:*",
-    "@forgeax/engine-audio": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*",
     "@forgeax/engine-import": "workspace:*",
     "@forgeax/engine-input": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
-    "@forgeax/engine-physics": "workspace:*",
-    "@forgeax/engine-physics-rapier3d": "workspace:*",
     "@forgeax/engine-platform": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
-    "@forgeax/engine-profiler": "workspace:*",
     "@forgeax/engine-remote": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
@@ -79,6 +90,12 @@
     "@forgeax/engine-types": "workspace:*"
   },
   "devDependencies": {
+    "@forgeax/engine-animation": "workspace:*",
+    "@forgeax/engine-audio": "workspace:*",
+    "@forgeax/engine-physics": "workspace:*",
+    "@forgeax/engine-physics-rapier3d": "workspace:*",
+    "@forgeax/engine-profiler": "workspace:*",
+    "@forgeax/engine-terrain": "workspace:*",
     "@forgeax/engine-water": "workspace:*",
     "@types/ws": "^8.5.10",
     "@webgpu/types": "^0.1.74",

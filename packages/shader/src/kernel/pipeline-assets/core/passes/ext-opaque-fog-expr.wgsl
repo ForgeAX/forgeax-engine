@@ -192,9 +192,7 @@ __FX_ALPHA_HASH__
 __FX_CLIP_PLANES__
 __FX_TPL_36__
 __FX_DRAW_BASE__
-  let fb_filter_flags = u32(max(u_scene.shadow_params.z, 0.0) + 0.5);
-  let fb_extra_flags = u32(max(u_scene.shadow_pcss_params.z, 0.0) + 0.5);
-  let external_opaque_fog = __FX_TPL_26__;
+__FX_OPAQUE_FOG_SETUP__
 __FX_LIGHT_BEGIN__
 __FX_TPL_44__
   var n = geom_n;
@@ -203,7 +201,7 @@ __FX_TPL_37__
   var roughness = clamp(specularAntiAliasedRoughness(max(u_draw.pbr_params.x * mr_tex.g, 0.045), fb_normal_spread), 0.045, 1.0);
   let metallic = __FX_METALLIC__;
 __FX_TPL_27__
-  var ao = mix(1.0, occ_tex, u_draw.emissive_occ.w);
+  __FX_MATERIAL_AO__
 __FX_TPL_28__
   let emissive = u_draw.emissive_occ.rgb * emissive_tex;
 
@@ -211,7 +209,8 @@ __FX_TPL_28__
   let v_len = length(v_raw);
   let v_persp = select(vec3<f32>(0.0, 0.0, 1.0), v_raw / v_len, v_len > 1e-5);
   let vp_row3 = vec3<f32>(u_scene.view_proj[0].w, u_scene.view_proj[1].w, u_scene.view_proj[2].w);
-  let is_ortho = dot(vp_row3, vp_row3) < 1e-8;
+  const fb_prefiltered_perspective = __FX_PREFILTERED_PERSPECTIVE__;
+  let is_ortho = !fb_prefiltered_perspective && dot(vp_row3, vp_row3) < 1e-8;
   // Reverse-Z orthographic projection maps near -> 1 and far -> 0, so +row2(view_proj) points toward the camera.
   let ortho_raw = vec3<f32>(u_scene.view_proj[0].z, u_scene.view_proj[1].z, u_scene.view_proj[2].z);
   let ortho_len = length(ortho_raw);
@@ -249,9 +248,9 @@ __FX_TPL_41__
   let sky_i = u_scene.sky_color_intensity.w;
   var env_rad = u_scene.sky_color_intensity.rgb * sky_i;
   var env_irr = hemi * sky_i;
-  if (u_scene.fog_params2.y > 0.5) {
+  if (fb_prefiltered_perspective || u_scene.fog_params2.y > 0.5) {
     let max_mip = u_scene.fog_params2.z;
-    let is_pmrem = u_scene.fog_params2.y > 1.5;
+    let is_pmrem = fb_prefiltered_perspective || u_scene.fog_params2.y > 1.5;
     let spec_max_mip = select(max_mip, max(max_mip - 1.0, 0.0), is_pmrem);
     let r_clamped = saturate(roughness);
     let spec_mip = clamp(r_clamped * (1.7 - 0.7 * r_clamped) * spec_max_mip, 0.0, spec_max_mip);
@@ -260,7 +259,8 @@ __FX_TPL_41__
     env_irr = textureSampleLevel(t_env_cube, s_albedo, n, max_mip).rgb * ibl_scale;
   }
 __FX_TPL_32____FX_TPL_33__
-  var ambient = sum_ibl(eval_ibl_multiscatter_dfg(base, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, env_irr, __FX_UNIFORM_DFG__));
+  let _fb_horizon_ao = standardHorizonSpecularOcclusion(r_dir, geom_n);
+  var ambient = sum_ibl(eval_ibl_multiscatter_dfg(base, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad * _fb_horizon_ao, env_irr, env_irr, __FX_UNIFORM_DFG__));
   var emissive_out = emissive;
 __FX_TPL_42__
   lit_raw = (ambient + direct + emissive_out) * fb_exposure;

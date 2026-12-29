@@ -1,10 +1,10 @@
 import { halfFloat } from '@forgeax/engine-math';
 import {
+  computeTsrPrevAtomicBufferWords,
   TSR_COMPOSE_TRANSLUCENCY_FRAGMENT_WGSL,
   TSR_COMPOSE_TRANSLUCENCY_WGSL,
   TSR_OPAQUE_WGSL,
-} from '@forgeax/engine-shader';
-import { computeTsrPrevAtomicBufferWords } from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-tsr';
 import type { TextureFormat } from '@forgeax/engine-types';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import type { RhiDevice } from './test-rhi-types.fixture';

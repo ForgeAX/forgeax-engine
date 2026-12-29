@@ -13,7 +13,12 @@ import { terrainHeightAtlas, terrainHeightMipOffset } from './height-atlas.js';
 import { terrainSourceHeightRange } from './height-bounds.js';
 import { terrainHeightTexel, terrainWeightTexel } from './height-packing.js';
 import { cookTerrainIds } from './material-id.js';
-import { terrainFailure, terrainLayerPeriodsShared, validateTerrain } from './validation.js';
+import {
+  terrainFailure,
+  terrainLayerIdsProjectionValid,
+  terrainLayerPeriodsShared,
+  validateTerrain,
+} from './validation.js';
 
 export interface CookedTerrainSection
   extends Pick<TerrainSection, 'x' | 'z' | 'minHeight' | 'maxHeight' | 'activeLayers'> {
@@ -30,13 +35,27 @@ function materialEncodingFailure(
 ): Result<never, TerrainError> | undefined {
   if (!materialEncoding || !['weights', 'ids'].includes(materialEncoding.kind))
     return terrainFailure('terrain-layer-invalid', 'materialEncoding', 'weights or budgeted IDs');
-  if (materialEncoding.kind === 'ids' && source.weightDetail !== undefined)
-    return terrainFailure('terrain-layer-invalid', 'weightDetail', 'weight control encoding');
+  if (
+    materialEncoding.kind === 'weights' &&
+    source.weightDetail !== undefined &&
+    source.layers.length > 4
+  )
+    return terrainFailure(
+      'terrain-layer-invalid',
+      'weightDetail',
+      'at most four layers for weights encoding with weightDetail; use ids encoding for >4 layers',
+    );
   if (materialEncoding.kind === 'ids' && !terrainLayerPeriodsShared(source.layers))
     return terrainFailure(
       'terrain-layer-invalid',
       'period',
       'one repeat period shared by every layer of an ID-encoded Terrain',
+    );
+  if (materialEncoding.kind === 'ids' && !terrainLayerIdsProjectionValid(source.layers))
+    return terrainFailure(
+      'terrain-layer-invalid',
+      'projection',
+      'shared triplanarSharpness across triplanar layers and shared macroPeriod/macroVariation across macro layers in ID encoding',
     );
   return undefined;
 }

@@ -87,6 +87,8 @@ export interface TerrainBakeLayerInput {
 export interface TerrainLayerBakeHostAdapter {
   readonly assets: KernelAssetApi & KernelOwnedAssetApi;
   readonly supportsCompute?: boolean | undefined;
+  readonly rgba16floatRenderable?: boolean | undefined;
+  readonly float16Filterable?: boolean | undefined;
   registerExternalTexture(key: KernelResourceKey, textureId: TextureId): void;
   unregisterExternalTexture(key: KernelResourceKey): boolean;
   installKernelFeature(
@@ -142,12 +144,28 @@ interface TrackedBakedAsset {
   readonly planeSigs: Map<number, string>;
 }
 
+function avoidGlesCubeTargetLayers(
+  width: number,
+  height: number,
+  layers: number,
+  avoidCubeTarget: boolean,
+): number {
+  const count = Math.max(2, layers);
+  // `wgpu-hal/gles` classifies any square `D2` texture whose `arrayLayerCount` is a multiple of 6
+  // (`6, 12, 18, ...`) as `TEXTURE_CUBE_MAP` / `TEXTURE_CUBE_MAP_ARRAY`, which breaks `2d-array`
+  // views on WebGL2. Pad by one unused slice on the raster fallback path so GL allocates `2D_ARRAY`.
+  return avoidCubeTarget && width === height && count >= 6 && count % 6 === 0 ? count + 1 : count;
+}
+
 /**
  * Packs unique source images into a transient RGBA8 `2d-array` staging texture with a 1-texel
  * periodic wrapped border on every plane so both hardware linear filtering and manual sRGB
  * bilinear filtering (`layer-bake-common.wgsl`) wrap cleanly across tile boundaries.
  */
-function buildWrappedStagingArray(images: readonly TerrainBakeSourceImage[]): {
+function buildWrappedStagingArray(
+  images: readonly TerrainBakeSourceImage[],
+  avoidCubeTarget: boolean,
+): {
   readonly width: number;
   readonly height: number;
   readonly layers: number;
@@ -160,9 +178,15 @@ function buildWrappedStagingArray(images: readonly TerrainBakeSourceImage[]): {
     maxH = Math.max(maxH, Math.max(1, img.height | 0));
   }
   // 1px wrapped border on all 4 sides, clamped so origin (1, 1) fits `image.z = 1 + 2048`.
-  const width = maxW + 2;
-  const height = maxH + 2;
   const layers = Math.max(2, images.length);
+  const height = maxH + 2;
+  // Break squareness by +1 column when `layers` is a multiple of 6 on WebGL2 so `wgpu-hal/gles`
+  // creates `TEXTURE_2D_ARRAY` instead of `TEXTURE_CUBE_MAP[_ARRAY]` (~0.4% overhead vs +1 slice).
+  const rawWidth = maxW + 2;
+  const width =
+    avoidCubeTarget && rawWidth === height && layers >= 6 && layers % 6 === 0
+      ? rawWidth + 1
+      : rawWidth;
   const bytes = new Uint8Array(width * height * layers * 4);
 
   for (let p = 0; p < images.length; p++) {
@@ -232,7 +256,10 @@ function packLayerBakeUniform(
  * `orm`, `emission`) over `KernelRenderGraph` with dirty-only plane rebaking and transient
  * staging cleanup after submission.
  */
-function computeTerrainBakeExtent(layers: readonly TerrainBakeLayerInput[]) {
+function computeTerrainBakeExtent(
+  layers: readonly TerrainBakeLayerInput[],
+  avoidCubeTarget: boolean,
+) {
   let width = 1;
   let height = 1;
   let maxIndex = -1;
@@ -249,7 +276,7 @@ function computeTerrainBakeExtent(layers: readonly TerrainBakeLayerInput[]) {
       height = Math.max(height, layer.height.height | 0);
     }
   }
-  const depth = Math.max(2, maxIndex + 2);
+  const depth = avoidGlesCubeTargetLayers(width, height, maxIndex + 2, avoidCubeTarget);
   return { width, height, depth, mipLevelCount: numMipLevels({ width, height }) };
 }
 
@@ -351,6 +378,18 @@ export class KernelTerrainLayerBaker {
         vertexEntryPoint: 'vs',
         fragmentEntryPoint: 'fs',
         layoutFamilyId: 0,
+        bindGroupLayouts: [
+          [
+            { binding: 0, visibility: 2, buffer: { type: 'uniform' } },
+            {
+              binding: 1,
+              visibility: 2,
+              texture: { sampleType: 'float', viewDimension: '2d-array' },
+            },
+            { binding: 2, visibility: 2, sampler: { type: 'filtering' } },
+            { binding: 7, visibility: 2, buffer: { type: 'uniform' } },
+          ],
+        ],
         colorFormats: ['rgba16float', 'rgba16float', 'rgba16float', 'rgba16float'],
         colorTargets: BAKE_NAMES.map(() => ({ format: 'rgba16float' as const })),
         label: 'terrain.layer-bake.raster',
@@ -401,7 +440,11 @@ export class KernelTerrainLayerBaker {
   ): BakedTerrainLayerArrays | undefined {
     if (!this.ensureResources() || this.layerSamplerId === undefined) return undefined;
 
-    const { width, height, depth, mipLevelCount } = computeTerrainBakeExtent(layers);
+    const avoidCubeTarget = this.bakeProgram?.kind === 'raster';
+    const { width, height, depth, mipLevelCount } = computeTerrainBakeExtent(
+      layers,
+      avoidCubeTarget,
+    );
 
     let tracked = this.assetsByKey.get(assetKey);
     let fullRebuild = false;
@@ -499,7 +542,7 @@ export class KernelTerrainLayerBaker {
         tracked.planeSigs.set(item.plane, layer.sig);
       }
 
-      const staging = buildWrappedStagingArray(uniqueImages);
+      const staging = buildWrappedStagingArray(uniqueImages, avoidCubeTarget);
       const stagingRes = this.host.assets.createTexture(
         {
           width: staging.width,

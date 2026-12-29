@@ -57,7 +57,9 @@ impl FrameBgSlot {
 pub(super) struct FrameBindingRetirements {
     buffers: Vec<u32>,
     textures: Vec<u32>,
+    samplers: Vec<u32>,
     mesh_vertices: Vec<u32>,
+    mesh_indices: Vec<u32>,
     skin_joints: bool,
     remap: Vec<usize>,
 }
@@ -68,12 +70,17 @@ impl FrameBindingRetirements {
         // external mesh buffers can alias resources absent from the key.
         match entry.kind {
             BINDING_KIND_MATERIAL_SLOT => {
-                entry.offset != 0 && (!self.buffers.is_empty() || !self.textures.is_empty())
+                entry.offset != 0
+                    && (!self.buffers.is_empty()
+                        || !self.textures.is_empty()
+                        || !self.samplers.is_empty())
             }
             BINDING_KIND_SCENE_SKIN_JOINTS => self.skin_joints,
             BINDING_KIND_MESH_VB => {
                 !self.buffers.is_empty() || self.mesh_vertices.binary_search(&entry.handle).is_ok()
             }
+            BINDING_KIND_MESH_IB => self.mesh_indices.binary_search(&entry.handle).is_ok(),
+            BINDING_KIND_SAMPLER => self.samplers.binary_search(&entry.handle).is_ok(),
             BINDING_KIND_SCENE_RT_TEX_TABLE => !self.textures.is_empty(),
             BINDING_KIND_BUFFER => self.buffers.binary_search(&entry.handle).is_ok(),
             BINDING_KIND_TEXTURE | BINDING_KIND_TEMP_TEXTURE | BINDING_KIND_DYNAMIC_TEXTURE => {
@@ -87,7 +94,9 @@ impl FrameBindingRetirements {
     fn flush<T>(&mut self, groups: &mut Vec<T>, index: &mut HashMap<FrameBgKey<'static>, usize>) {
         if self.buffers.is_empty()
             && self.textures.is_empty()
+            && self.samplers.is_empty()
             && self.mesh_vertices.is_empty()
+            && self.mesh_indices.is_empty()
             && !self.skin_joints
         {
             return;
@@ -99,7 +108,9 @@ impl FrameBindingRetirements {
         }
         self.buffers.sort_unstable();
         self.textures.sort_unstable();
+        self.samplers.sort_unstable();
         self.mesh_vertices.sort_unstable();
+        self.mesh_indices.sort_unstable();
         let mut remap = std::mem::take(&mut self.remap);
         index.retain(|key, slot| {
             if !key.entries.iter().any(|entry| self.affects(entry)) {
@@ -113,7 +124,9 @@ impl FrameBindingRetirements {
         });
         self.buffers.clear();
         self.textures.clear();
+        self.samplers.clear();
         self.mesh_vertices.clear();
+        self.mesh_indices.clear();
         self.skin_joints = false;
         if !remap.is_empty() {
             let mut live = 0;
@@ -143,6 +156,23 @@ impl WgpuKernelExecutor {
                 .binding_retirements
                 .mesh_vertices
                 .push(mesh_id);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn retire_mesh_index_binding(&mut self, mesh_id: u32) {
+        if !self.frame_bg_cache.is_empty() {
+            self.frame_batch
+                .binding_retirements
+                .mesh_indices
+                .push(mesh_id);
+        }
+    }
+
+    pub(super) fn invalidate_frame_sampler_bindings(&mut self, sampler_id: u32) {
+        self.frame_batch.binding_retirements.samplers.push(sampler_id);
+        if !self.frame_batch.is_active() {
+            self.flush_frame_binding_retirements();
         }
     }
 
@@ -220,11 +250,8 @@ impl WgpuKernelExecutor {
                         .features()
                         .contains(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY);
                     let rt_ids = self.scene_accel.rt_tex_ids();
-                    let target_len = if partially_bound {
-                        rt_ids.len().max(1)
-                    } else {
-                        crate::scene_accel::SCENE_RT_TEX_TABLE_SIZE
-                    };
+                    let target_len =
+                        rt_tex_table_target_len(partially_bound, &self.backend_name, rt_ids.len());
                     let mut views = Vec::with_capacity(target_len);
                     for &tid in rt_ids {
                         if let Some(tex) = self.textures.get(&tid) {
@@ -676,6 +703,22 @@ impl WgpuKernelExecutor {
         self.frame_bg_cache.push(bg);
         self.frame_bg_index.insert(key, idx);
         Some(idx)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn rt_tex_table_target_len(
+    partially_bound: bool,
+    backend_name: &str,
+    active_count: usize,
+) -> usize {
+    // On Metal, `wgpu-hal` allocates the bindless texture argument buffer with
+    // `BoundsCheckPolicy::Unchecked` sized to the bound slice length; pad to the
+    // full WGSL table size (4096 × 8B = 32 KiB) so any valid WGSL slot index is safe.
+    if partially_bound && backend_name != "Metal" {
+        active_count.max(1)
+    } else {
+        crate::scene_accel::SCENE_RT_TEX_TABLE_SIZE
     }
 }
 

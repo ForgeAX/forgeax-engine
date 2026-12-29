@@ -38,7 +38,12 @@ export interface TextureGenerationRasterPass {
   readonly kind: 'raster';
   /** Destination mip shared by the pass attachments. Omitted means mip zero. */
   readonly mipLevel?: number;
-  readonly program: { readonly module: string; readonly fragmentEntry: string };
+  readonly program: {
+    readonly module: string;
+    readonly fragmentEntry: string;
+    /** Optional inline WGSL fragment body for runtime-created generators without Pack cooking. */
+    readonly wgsl?: string;
+  };
   readonly reads: Readonly<Record<string, TextureGenerationRead>>;
   readonly writes: readonly string[];
 }
@@ -221,6 +226,34 @@ function validateOutputMipFilter(descriptor: Record<string, unknown>): Result<vo
   return invalid('a built-in mip filter with a compatible generated output and valid parameters');
 }
 
+const ALPHA_COVERAGE_GENERATED_FORMATS = new Set<string>([
+  'rgba8unorm',
+  'rgba8unorm-srgb',
+  'rgba16float',
+]);
+
+const OUTPUT_MIPS_EXPECTATION =
+  'none, generate, or bounded custom output mips and optional custom transient mips';
+
+function validateGeneratedOutputMips(
+  mips: Record<string, unknown>,
+  target: TextureShape,
+  format: unknown,
+): Result<void, AssetError> {
+  if (mips.kind === 'none') {
+    return only(mips, ['kind']) ? ok(undefined) : invalid(OUTPUT_MIPS_EXPECTATION);
+  }
+  if (!only(mips, ['kind', 'alphaCoverageThreshold'])) return invalid(OUTPUT_MIPS_EXPECTATION);
+  const t = mips.alphaCoverageThreshold;
+  if (t === undefined) return ok(undefined);
+  const validRange = typeof t === 'number' && Number.isFinite(t) && t > 0 && t < 1;
+  const validShape = target.viewDimension === '2d' || target.viewDimension === '2d-array';
+  if (!validRange || !validShape || !ALPHA_COVERAGE_GENERATED_FORMATS.has(String(format))) {
+    return invalid('alphaCoverageThreshold in (0, 1) on a 2D/2D-array RGBA generated texture');
+  }
+  return ok(undefined);
+}
+
 function validateGenerationMips(
   descriptor: Record<string, unknown>,
   output: boolean,
@@ -235,15 +268,14 @@ function validateGenerationMips(
       target.viewDimension === '3d'
     )
       return invalid('a finite custom mip count within the 2D target extent');
-  } else if (
-    output
-      ? !object(mips) || !only(mips, ['kind']) || !['none', 'generate'].includes(String(mips.kind))
-      : mips !== undefined
-  )
-    return invalid(
-      'none, generate, or bounded custom output mips and optional custom transient mips',
-    );
-  return ok(undefined);
+    return ok(undefined);
+  }
+  if (output) {
+    if (!object(mips) || (mips.kind !== 'none' && mips.kind !== 'generate'))
+      return invalid(OUTPUT_MIPS_EXPECTATION);
+    return validateGeneratedOutputMips(mips, target, descriptor.format);
+  }
+  return mips === undefined ? ok(undefined) : invalid(OUTPUT_MIPS_EXPECTATION);
 }
 
 function collectResources(
@@ -637,6 +669,15 @@ function hasPublishedGenerationModule(program: unknown): program is Record<strin
   return object(program) && isNonEmptyString(program.module);
 }
 
+function isValidRasterProgram(program: Record<string, unknown>): boolean {
+  return (
+    only(program, ['module', 'fragmentEntry', 'wgsl']) &&
+    typeof program.fragmentEntry === 'string' &&
+    program.fragmentEntry.length > 0 &&
+    (program.wgsl === undefined || isNonEmptyString(program.wgsl))
+  );
+}
+
 function validatePassShape(
   pass: unknown,
   resources: ReadonlyMap<string, unknown>,
@@ -664,13 +705,7 @@ function validatePassShape(
     pass.writes.length === 1
   )
     return ok(pass as unknown as TextureGenerationVolumePass);
-  if (
-    pass.kind === 'raster' &&
-    validMipIndex(pass.mipLevel) &&
-    only(pass.program, ['module', 'fragmentEntry']) &&
-    typeof pass.program.fragmentEntry === 'string' &&
-    pass.program.fragmentEntry.length > 0
-  )
+  if (pass.kind === 'raster' && validMipIndex(pass.mipLevel) && isValidRasterProgram(pass.program))
     return ok(pass as unknown as TextureGenerationRasterPass);
   return invalid('a raster pass or one compute volume target with no external reads');
 }

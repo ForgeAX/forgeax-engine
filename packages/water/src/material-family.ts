@@ -707,11 +707,13 @@ export function createCustomWaterMaterialAsset(
 export function createFarMeshWaterMaterialAsset(
   textures?: WaterProceduralTextureBindings,
   overrides?: Partial<WaterSurfaceNumericParameters>,
+  staticSwitches?: CreateWaterMaterialOptions['staticSwitches'],
 ): MaterialAsset {
   return createWaterMaterialAsset({
     kind: 'far-mesh',
     textures,
     overrides: { refractionDepthBiasM: 0.0, ...overrides, causticsMaxIntensity: 0.0 },
+    staticSwitches,
   });
 }
 

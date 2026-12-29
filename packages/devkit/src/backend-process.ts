@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
@@ -188,6 +188,18 @@ async function request(
   }
 }
 
+/** Lightweight synchronous check for whether a ready resident backend exists for this root. */
+export function hasReadyDevKitBackend(rootInput: string): boolean {
+  try {
+    const state = readState(resolve(rootInput));
+    return Boolean(
+      state && processAlive(state.pid) && state.phase === 'ready' && state.endpoint && state.token,
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Discover the active public owners without starting a backend or mounting a plugin. */
 export async function discoverDevKitBackendTools(
   root: string,
@@ -212,19 +224,101 @@ export async function discoverDevKitBackendTools(
   );
 }
 
+const BACKEND_TOOL_TIMEOUT_MS = 300_000;
+
+function errorMessageOf(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+function isHostRequestAbort(cause: unknown): boolean {
+  if (cause !== null && typeof cause === 'object') {
+    const candidate = cause as { readonly code?: unknown; readonly name?: unknown };
+    if (
+      candidate.code === 'host-assembly-request-aborted' ||
+      candidate.name === 'AbortError' ||
+      candidate.name === 'TimeoutError'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function backendToolFailureTerminal(
+  operation: string,
+  cause: unknown,
+  timedOut: boolean,
+  callerAborted: boolean,
+): ToolTerminal<unknown> {
+  const message = errorMessageOf(cause);
+  if (timedOut && !callerAborted) {
+    return {
+      outcome: 'failed',
+      artifacts: [],
+      failure: {
+        code: 'tool-run-timeout',
+        expected: `backend operation ${operation} to complete within ${BACKEND_TOOL_TIMEOUT_MS}ms`,
+        hint: `Backend operation "${operation}" timed out after ${BACKEND_TOOL_TIMEOUT_MS}ms; inspect backend status and logs.`,
+        detail: { deadlineMs: BACKEND_TOOL_TIMEOUT_MS },
+      },
+    };
+  }
+  if (callerAborted || isHostRequestAbort(cause)) {
+    return {
+      outcome: 'failed',
+      artifacts: [],
+      failure: {
+        code: 'tool-run-cancelled',
+        expected: `backend operation ${operation} to finish before cancellation or transport abort`,
+        hint: `Backend operation "${operation}" was cancelled or aborted before completing: ${message}`,
+        detail: { reason: `${operation}: ${message}` },
+      },
+    };
+  }
+  return {
+    outcome: 'failed',
+    artifacts: [],
+    failure: {
+      code: 'tool-run-disconnected',
+      expected: `the resident Engine backend to complete ${operation}`,
+      hint: message,
+      detail: { transport: `${operation}: ${message}` },
+    },
+  };
+}
+
 export async function runDevKitBackendTool(
   root: string,
   operation: string,
   args: unknown = {},
   signal?: AbortSignal,
 ): Promise<ToolTerminal<unknown>> {
-  return (await request(
-    readState(root),
-    'engine.backend.call',
-    { operation, args },
-    300_000,
-    signal,
-  )) as ToolTerminal<unknown>;
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => {
+    timeoutController.abort(new Error(`Backend tool ${operation} timed out`));
+  }, BACKEND_TOOL_TIMEOUT_MS);
+  const combined =
+    signal === undefined
+      ? timeoutController.signal
+      : AbortSignal.any([signal, timeoutController.signal]);
+  try {
+    return (await request(
+      readState(root),
+      'engine.backend.call',
+      { operation, args },
+      BACKEND_TOOL_TIMEOUT_MS + 5_000,
+      combined,
+    )) as ToolTerminal<unknown>;
+  } catch (cause) {
+    return backendToolFailureTerminal(
+      operation,
+      cause,
+      timeoutController.signal.aborted,
+      signal?.aborted === true,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function callDevKitBackend(root: string, operation: string, args: unknown = {}) {
@@ -269,21 +363,103 @@ export async function devKitBackendStatus(rootInput: string, signal?: AbortSigna
   }
 }
 
+async function isBackendDaemonPid(pid: number, root: string): Promise<boolean> {
+  if (process.platform === 'win32' || pid === process.pid) return false;
+  const canonical = canonicalProjectRoot(root);
+  const roots = canonical === root ? [root] : [root, canonical];
+  const command = await new Promise<string | undefined>((done) => {
+    execFile('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { timeout: 5_000 }, (err, out) =>
+      done(err && out.trim() !== '' ? undefined : out),
+    );
+  });
+  return (
+    Boolean(command?.includes('--__forgeax-backend')) &&
+    roots.some((candidate) => command?.includes(candidate))
+  );
+}
+
+async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (processAlive(pid)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((done) => setTimeout(done, 50));
+  }
+  return true;
+}
+
+async function forceStopBackendProcess(pid: number, root: string): Promise<boolean> {
+  if (!(await isBackendDaemonPid(pid, root))) return false;
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return true;
+    return false;
+  }
+  if (await waitForPidExit(pid, 5_000)) return true;
+  for (const target of [-pid, pid]) {
+    try {
+      process.kill(target, 'SIGKILL');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return false;
+    }
+  }
+  return waitForPidExit(pid, 3_000);
+}
+
+async function reapSpawnedSnapshotDaemons(root: string): Promise<void> {
+  try {
+    const [{ liveDevControl }, { liveDaemonOrphans, terminateLiveDaemon }, { runStateDirectory }] =
+      await Promise.all([
+        import('./live-dev.js'),
+        import('./live-dev-owner.js'),
+        import('./run-snapshot.js'),
+      ]);
+    const stateDir = runStateDirectory(root);
+    const hasRunState =
+      existsSync(join(stateDir, 'session.json')) || existsSync(join(stateDir, 'owner.json'));
+    if (hasRunState) {
+      await liveDevControl(root, 'stop', undefined, { snapshot: true }).catch(() => {});
+    }
+    const canonical = canonicalProjectRoot(root);
+    const roots = canonical === root ? [root] : [root, canonical];
+    const orphans = await liveDaemonOrphans(roots, 'snapshot');
+    await Promise.all(orphans.map((pid) => terminateLiveDaemon(pid).catch(() => false)));
+  } catch {
+    // Best-effort snapshot daemon cleanup; never mask backend stop errors.
+  }
+}
+
 export async function stopDevKitBackend(rootInput: string) {
   const root = resolve(rootInput);
   const state = readState(root);
-  if (!state) return { root, phase: 'stopped' };
-  if (!processAlive(state.pid)) {
-    removeState(root, state.id);
+  if (!state) {
+    await reapSpawnedSnapshotDaemons(root);
     return { root, phase: 'stopped' };
   }
-  await request(state, 'engine.backend.stop', undefined, 5000);
-  const deadline = Date.now() + 15_000;
+  if (!processAlive(state.pid)) {
+    removeState(root, state.id);
+    await reapSpawnedSnapshotDaemons(root);
+    return { root, phase: 'stopped' };
+  }
+  try {
+    await request(state, 'engine.backend.stop', undefined, 5000);
+  } catch {
+    // Backend may already be unresponsive or shutting down; proceed to wait and reap.
+  }
+  const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
-    if (!processAlive(state.pid) || readState(root)?.id !== state.id)
+    if (!processAlive(state.pid) || readState(root)?.id !== state.id) {
+      await reapSpawnedSnapshotDaemons(root);
       return { root, phase: 'stopped' };
+    }
     await new Promise((done) => setTimeout(done, 50));
   }
+  if (await forceStopBackendProcess(state.pid, root)) {
+    removeState(root, state.id);
+    await reapSpawnedSnapshotDaemons(root);
+    return { root, phase: 'stopped' };
+  }
+  await reapSpawnedSnapshotDaemons(root);
   throw new Error(
     `Engine backend is still stopping; inspect ${join(dirname(statePath(root)), 'backend.log')} and backend status.`,
   );
@@ -378,6 +554,7 @@ export async function startDevKitBackend(
       process.execPath,
       [fileURLToPath(new URL('./cli.mjs', import.meta.url)), '--__forgeax-backend', root, id],
       {
+        cwd: root,
         detached: true,
         stdio: ['ignore', log, log],
         env: backendHeapEnv(process.env, totalmem(), process.constrainedMemory()),
@@ -659,6 +836,7 @@ export async function runDevKitBackendProcess(root: string, id: string): Promise
   } finally {
     let cleanupError: unknown;
     try {
+      await reapSpawnedSnapshotDaemons(root);
       await traceBackendStartup('backend-dispose', async () => {
         await backend?.dispose();
       });

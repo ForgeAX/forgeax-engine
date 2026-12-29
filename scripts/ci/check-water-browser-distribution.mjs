@@ -28,7 +28,12 @@ const server = await createServer({
         import * as internalWater from '@forgeax/engine-water/internal';
         globalThis.__waterDistribution = {
           publicBuildPackOutputs: typeof publicWater.buildWaterPackOutputs,
-          internalSchema: internalWater.WATER_MESH_INSTANCE_SCHEMA_VERSION,
+          internalMeshView: typeof internalWater.waterDependencyMeshView,
+          internalValue: typeof internalWater.requireWaterValue,
+          sceneReferences: internalWater.waterBodyReferences({
+            collision: {},
+            riverSegmentMeshGuids: ['c39d406b-6e3c-4d5f-8248-87607adc1567'],
+          }, 'scene'),
         };
       `;
       },
@@ -66,7 +71,15 @@ try {
   }
   assert.deepEqual(await page.evaluate(() => globalThis.__waterDistribution), {
     publicBuildPackOutputs: 'function',
-    internalSchema: 8,
+    internalMeshView: 'function',
+    internalValue: 'function',
+    sceneReferences: [
+      {
+        guid: 'c39d406b-6e3c-4d5f-8248-87607adc1567',
+        kind: 'mesh',
+        field: 'riverSegmentMeshGuids[0]',
+      },
+    ],
   });
   assert.deepEqual(errors, []);
   console.log(

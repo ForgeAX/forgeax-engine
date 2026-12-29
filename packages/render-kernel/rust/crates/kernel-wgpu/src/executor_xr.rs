@@ -73,6 +73,10 @@ impl WgpuKernelExecutor {
             scene_accel_ever_used: false,
             #[cfg(not(target_arch = "wasm32"))]
             surface_cache: crate::surface_cache::SurfaceCacheState::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            runtime_card_template_builds: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            rt_sync_readbacks: 0,
             executed_frame_count: 0,
             surface: None,
             xr_presentation,
@@ -153,7 +157,14 @@ impl WgpuKernelExecutor {
             last_prewarmed_resource_gen: 0,
             last_prewarmed_object_count: 0,
             compiled_psos_this_frame: 0,
+            #[cfg(test)]
+            debug_bind_counts: std::cell::Cell::new((0, 0, 0)),
+            #[cfg(test)]
+            debug_compute_bg_binds: std::cell::Cell::new(0),
             mobile_post_trim_sync_frames: 0,
+            split_layout_intern: HashMap::new(),
+            next_split_layout_id: 1,
+            prewarm_scratch: super::executor_memory::PrewarmScratch::default(),
             frame_batch: FrameBatchState::default(),
             #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
             rhi_tape_recorder,

@@ -11,6 +11,7 @@ import {
   perspective,
   Skylight,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -30,7 +31,9 @@ async function scrolledCentre(renderPath: 'forward' | 'deferred'): Promise<reado
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 64;
   document.body.append(canvas);
-  const host = await createKernelCompatRenderer(canvas);
+  const host = await createKernelCompatRenderer(canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
+  });
   if (!host.ok) throw host.error;
   const { renderer } = host.value;
   const errors: unknown[] = [];

@@ -3,6 +3,9 @@ import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs'
 import { fileURLToPath } from 'node:url';
 import { emitSmokeReceipt } from '../../../shared/scripts/smoke-receipt.mjs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 const primitiveSourceCube = createPrimitiveMesh('cube').unwrap();
 
 
@@ -256,7 +259,7 @@ export async function runVisibilityDawnSmoke({ frames = 60 } = {}) {
     import('@forgeax/engine-assets-runtime'),
   ]);
   const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
-  const created = await createKernelCompatRenderer(canvas);
+  const created = await createKernelCompatRenderer(canvas, { renderPlugins: [standard3dBrowserPlugin()] });
   if (!created.ok) throw new Error(JSON.stringify(describeStructuredError(created.error)));
   const renderer = created.value.renderer;
   const assets = created.value.assets;

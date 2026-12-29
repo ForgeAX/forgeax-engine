@@ -1,5 +1,5 @@
 import { curveFairness, isoparm, type NurbsSurface, nurbs } from '@forgeax/engine-modeling/surface';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { BODY, buildRight, buildWrong, fittedPanels, fittedSingle, trace } from '../body';
 import { buildFromLayout } from '../layout';

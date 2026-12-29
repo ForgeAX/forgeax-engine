@@ -1,4 +1,5 @@
-import { type Model, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, type Point2, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { cutPanelLine, rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { localCoilSpring } from '../local-hardware.ts';
 import { cables, chamferRect, check, greebles, has, hose, hub, type Level, plate, ram, session, strut } from './kit.ts';

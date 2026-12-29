@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   BRDF_SUN_DISC_WGSL,
@@ -75,6 +77,7 @@ describe('Wave E 18 authoritative WGSL exports', () => {
       expect(wgsl).not.toMatch(/^\s*#(?:import|define_import_path|ifdef|ifndef|if|else|endif)\b/m);
       expect(wgsl).toContain('struct Surface');
       expect(wgsl).toContain('fn surfaceTriplanarWeights(');
+      expect(wgsl).toContain('fn surfaceSampleNormalWS(');
       expect(wgsl).toContain('fn surfacePerturbNormal(');
       expect(wgsl).not.toMatch(/\bdpdx\s*\(/);
     }
@@ -84,7 +87,7 @@ describe('Wave E 18 authoritative WGSL exports', () => {
     expect(withDeriv).toContain('dpdy(height)');
   });
 
-  it('routes surfacePerturbNormal away from compute visibility shading while allowing surfaceTriplanarWeights', () => {
+  it('routes surfacePerturbNormal away from compute visibility shading while allowing surfaceTriplanarWeights and surfaceSampleNormalWS', () => {
     const triplanarRes = analyzeCustomWgslForVisibilityShading(`
       fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
         let w = surfaceTriplanarWeights(input.vertexNormalWS, 4.0);
@@ -95,6 +98,15 @@ describe('Wave E 18 authoritative WGSL exports', () => {
     `);
     expect(triplanarRes.eligible).toBe(true);
 
+    const sampleNormalRes = analyzeCustomWgslForVisibilityShading(`
+      fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
+        var s = default_surface_data(input);
+        s.normalWS = surfaceSampleNormalWS(input, vec3<f32>(0.5, 0.5, 1.0), 1.0);
+        return s;
+      }
+    `);
+    expect(sampleNormalRes.eligible).toBe(true);
+
     const perturbRes = analyzeCustomWgslForVisibilityShading(`
       fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
         var s = default_surface_data(input);
@@ -103,5 +115,27 @@ describe('Wave E 18 authoritative WGSL exports', () => {
       }
     `);
     expect(perturbRes.eligible).toBe(false);
+  });
+
+  it('documents every procedural_v1 WGSL function signature and surfaceSampleNormalWS in custom-surface-shaders.md', () => {
+    const proceduralWgsl = readFileSync(
+      fileURLToPath(new URL('../procedural_v1.wgsl', import.meta.url)),
+      'utf8',
+    );
+    const customSurfaceDoc = readFileSync(
+      fileURLToPath(new URL('../../features/custom-surface-shaders.md', import.meta.url)),
+      'utf8',
+    );
+    const procFns = [...proceduralWgsl.matchAll(/^fn\s+(proc[A-Za-z0-9_]+)\s*\(/gm)].map(
+      (m) => m[1] as string,
+    );
+    expect(procFns.length).toBeGreaterThanOrEqual(25);
+    for (const fnName of procFns) {
+      expect(
+        customSurfaceDoc,
+        `custom-surface-shaders.md must document signature for ${fnName}`,
+      ).toContain(`fn ${fnName}(`);
+    }
+    expect(customSurfaceDoc).toContain('fn surfaceSampleNormalWS(');
   });
 });

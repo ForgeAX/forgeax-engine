@@ -7,6 +7,8 @@ import {
   UNIFORM_NO_CLIP,
   uniformUsesScreenMasks,
 } from '../kernel/forward-pass-variant.js';
+import { forwardDfgFlags } from './forward-dfg-lut.js';
+import { hasPassShaderDescriptor, resolveShaderForPass } from './pass-shader-resolution.js';
 import {
   dielectricReflectance,
   environmentScale,
@@ -14,6 +16,11 @@ import {
   resolveDefaultSheen,
   unitWeight,
 } from './shared-shaders.js';
+import {
+  canBatchFallbackDraws,
+  isFallbackDrawInstancingEligible,
+  usesOpaqueInstancePage,
+} from './standard-fallback-batches.js';
 import { bindFallbackMaterialSlots } from './standard-fallback-bindings.js';
 import {
   bindFallbackCustomSurfaceResources,
@@ -23,7 +30,7 @@ import {
   standardForwardTextureMask,
   usesDefaultUniformOpaqueInputs,
 } from './standard-material-features.js';
-import { sameUniformLayers } from './uniform-material-layers.js';
+import { fallbackVertexLayoutId } from './uniform-vertex-layout.js';
 
 // Internal pass-builder helpers for Standard 3D PBR RenderPipeline.
 // Holds shadow/sky/depth/forward/opaque/transparent/transmission/bloom/tonemap/FXAA/overlay
@@ -100,7 +107,6 @@ import {
   resolveFallbackSkinUniformSlice,
   type UniformSliceRef,
 } from './standard-fallback-depth-passes.js';
-import { SKIN_UNIFORM_TASK_BYTE_LENGTH } from './standard-fallback-uniforms.js';
 import { depthFormatHasStencil } from './standard-graph-present-passes.js';
 
 export {
@@ -118,6 +124,7 @@ export {
 } from './standard-graph-present-passes.js';
 
 import type {
+  KernelResourceKey,
   KernelStandardCustomDraw,
   KernelStandardLightInput,
   KernelStandardPipelineFrame,
@@ -142,6 +149,20 @@ export interface KernelStandardGraphTopology {
   readonly msaaTemporal?: boolean | undefined;
   readonly needsMsaaDepthResolve?: boolean | undefined;
   readonly hasVelocityFeature?: boolean | undefined;
+  /** Optional UE 5.9 `EVelocityOutputPass` timing override (`depth-pass` / `base-pass` / `after-base-pass`). */
+  readonly velocityOutputPass?:
+    | import('./features/velocity-pass-policy.js').VelocityOutputPass
+    | undefined;
+  /** True when a pre-BasePass compute AO pass requires full Early-Z depth before BasePass. */
+  readonly computeAoBeforeBasePass?: boolean | undefined;
+  /** True when selective BasePass outputs require full Early-Z depth (UE 5.9 `IsUsingSelectiveBasePassOutputs`). */
+  readonly selectiveBasePassOutputs?: boolean | undefined;
+  /** True when DBuffer decals read depth before BasePass (UE 5.9 `UseDBuffer`). */
+  readonly dbufferDecals?: boolean | undefined;
+  /** True when virtual texturing requires a full Early-Z depth prepass. */
+  readonly virtualTexturing?: boolean | undefined;
+  /** True when stencil LOD dither requires a full Early-Z depth prepass. */
+  readonly stencilLodDither?: boolean | undefined;
   readonly hasExternalOutputTarget?: boolean | undefined;
   readonly directTargetOutput?: boolean | undefined;
   readonly directOutputMergedPass?: boolean | undefined;
@@ -162,6 +183,11 @@ export interface KernelStandardGraphTopology {
   readonly hasSingleLayerMedium?: boolean | undefined;
   /** When true, camera is underwater: transparents run before `before-medium` (Water SLW) so submerged transparents enter the water refraction backdrop. */
   readonly waterUnderwater?: boolean | undefined;
+  readonly waterPossiblyIntersecting?: boolean | undefined;
+  /** Orthographic or stateless capture. The cloud pass targets scene color directly. */
+  readonly cloudDirect?: boolean | undefined;
+  /** Captures use the ordinary AP path even when the main view requests a second integration. */
+  readonly cloudReflection?: boolean | undefined;
   readonly supportsScene4Bgl: boolean;
   readonly hasShadowLight: boolean;
   readonly hasStaticShadowLayer?: boolean | undefined;
@@ -236,7 +262,7 @@ export interface KernelStandardGraphTopology {
   readonly hasLensFlare?: boolean | undefined;
   readonly lensFlareConsumerKind?: LensFlareConsumerKind | undefined;
   readonly lensFlarePortable?: boolean | undefined;
-  readonly localExposure?: 'fast' | 'full' | undefined;
+  readonly localExposure?: 'grid' | 'fast' | 'full' | undefined;
   readonly hasMotionBlur?: boolean | undefined;
   readonly surfaceWidth?: number | undefined;
   readonly surfaceHeight?: number | undefined;
@@ -254,6 +280,7 @@ export interface KernelStandardGraphTopology {
   readonly premultipliedAlpha?: boolean | undefined;
   readonly hasColorLut?: boolean | undefined;
   readonly bloomQuality?: 3 | 4 | 5 | undefined;
+  readonly bloomGaussianTier?: 0 | 1 | 2 | 3 | undefined;
   readonly forwardScreenRoute?: 'none' | 'route-a' | 'route-b' | undefined;
   readonly unfoggedOpaque?: boolean | undefined;
   readonly hasOpaqueFog?: boolean | undefined;
@@ -442,6 +469,7 @@ function packUniformDrawScratch(
   out: Float32Array,
   draw: KernelUniformFallbackDraw,
   skinSlot: number,
+  outU32?: Uint32Array,
 ): void {
   out.set(draw.worldMatrix, 0);
   const tint = draw.tint;
@@ -464,17 +492,25 @@ function packUniformDrawScratch(
   packFallbackUvTransform(out, draw);
   out[38] = skinSlot;
   out[39] = draw.skinInLocalSpace === true ? 1 : 0;
-  const u32 = new Uint32Array(out.buffer, out.byteOffset + 40 * 4, 4);
-  u32[0] = draw.lightingChannels === undefined ? 0xffff_ffff : draw.lightingChannels >>> 0;
   const specInt =
     draw.specularIntensity !== undefined && Number.isFinite(draw.specularIntensity)
       ? Math.max(0, Math.min(4, draw.specularIntensity))
       : 1.0;
-  u32[1] = Math.round(specInt * 1000);
-  u32[2] = 0;
-  u32[3] = 0;
+  const specMilli = Math.round(specInt * 1000);
+  if (outU32 !== undefined) {
+    outU32[40] = draw.lightingChannels === undefined ? 0xffff_ffff : draw.lightingChannels >>> 0;
+    outU32[41] = specMilli;
+    outU32[42] = 0;
+    outU32[43] = 0;
+  } else {
+    const u32 = new Uint32Array(out.buffer, out.byteOffset + 40 * 4, 4);
+    u32[0] = draw.lightingChannels === undefined ? 0xffff_ffff : draw.lightingChannels >>> 0;
+    u32[1] = specMilli;
+    u32[2] = 0;
+    u32[3] = 0;
+  }
   packUniformDrawPhysicalTail(out, draw);
-  const weight = Math.fround((u32[1] ?? 1000) * Math.fround(0.001));
+  const weight = Math.fround(specMilli * Math.fround(0.001));
   out[59] = dielectricReflectance(out[47] ?? 1.5) * weight;
 }
 
@@ -528,25 +564,15 @@ function fallbackDrawRenderStateBits(draw: KernelUniformFallbackDraw): number {
   return depthWrite | fallbackDrawDepthCompareBits(draw) | cull | fallbackDrawBlendBits(draw);
 }
 
-import { resolveUniformPbrFeatureFlags } from './standard-fallback-uniforms.js';
+import {
+  resolveFallbackPbrVariantKind,
+  resolveUniformPbrFeatureFlags,
+} from './standard-fallback-uniforms.js';
 
 export { resolveUniformPbrFeatureFlags };
 
 function uniformMaterialPlane(draw: KernelUniformFallbackDraw) {
   return draw.clippingPlane ?? draw.clippingPlanes?.[0];
-}
-
-function resolveFallbackPbrVariantKind(
-  draw: KernelUniformFallbackDraw,
-  routeBActive: boolean,
-): UniformPbrVariantKind {
-  if (draw.primitiveTopology === 'line-list') return 'line-list';
-  if (draw.primitiveTopology === 'line-strip') return 'line-strip';
-  if (draw.primitiveTopology === 'point-list') return 'points';
-  if (!draw.transparent && routeBActive) {
-    return draw.skinned === true ? 'forward-screen-skinned' : 'forward-screen';
-  }
-  return draw.skinned === true ? 'opaque-skinned' : 'opaque';
 }
 
 function selectLegacyFallbackShader(
@@ -564,6 +590,7 @@ function selectLegacyFallbackShader(
       return frame.shaders.uniformPbrForwardScreen ?? frame.shaders.uniformPbrOpaque;
     case 'forward-screen-skinned':
       return frame.shaders.uniformPbrForwardScreenSkinned ?? frame.shaders.uniformPbrOpaqueSkinned;
+    case 'opaque-single-matrix':
     case 'opaque-skinned':
       return frame.shaders.uniformPbrOpaqueSkinned;
     default:
@@ -589,7 +616,11 @@ function selectFallbackShader(
         )
       : (draw.depthBiasShaderId ?? (0 as ShaderProgramId));
   }
-  const kind = resolveFallbackPbrVariantKind(draw, frame.forwardScreenRoute === 'route-b');
+  const kind = resolveFallbackPbrVariantKind(
+    draw,
+    frame.forwardScreenRoute === 'route-b',
+    frame.independentSkinDepth === true,
+  );
   if (frame.getUniformPbrShader !== undefined) {
     return frame.getUniformPbrShader(
       kind,
@@ -856,9 +887,7 @@ const FALLBACK_DISABLED_PLANAR_BYTES = new Uint8Array(112);
 
 function bindFallbackWaveDResources(
   frame: KernelStandardPipelineFrame,
-  res: Parameters<
-    NonNullable<KernelGraphRasterPassDesc<KernelStandardPipelineFrame>['prepare']>
-  >[1],
+  res: KernelGraphFrameResources,
   builder: ReturnType<KernelGraphFrameResources['beginBindingSet']>,
   spotShadowDepth: KernelGraphTextureHandle | undefined,
   variantFlags: number,
@@ -920,11 +949,11 @@ function bindFallbackOptionalSsrAndAo(
   }
 }
 
+const CUBE_VIEW_OPTS: { readonly dimension: 'cube' } = Object.freeze({ dimension: 'cube' });
+
 function bindFallbackDrawResources(
   frame: KernelStandardPipelineFrame,
-  res: Parameters<
-    NonNullable<KernelGraphRasterPassDesc<KernelStandardPipelineFrame>['prepare']>
-  >[1],
+  res: KernelGraphFrameResources,
   draw: KernelUniformFallbackDraw,
   u: UniformSliceRef,
   sceneSlice: UniformSliceRef,
@@ -959,9 +988,11 @@ function bindFallbackDrawResources(
   } else if (instancePageSlice !== undefined) {
     builder.bindUniformSlice(11, instancePageSlice.offset, instancePageSlice.length);
   }
-  builder.bindTextureView(12, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
-    dimension: 'cube',
-  });
+  builder.bindTextureView(
+    12,
+    frame.envCubeTextureId ?? frame.defaultEnvCubeTexture,
+    CUBE_VIEW_OPTS,
+  );
   if (frame.fallbackClusterTexId !== undefined) {
     builder.bindDynamicTexture(13, frame.fallbackClusterTexId);
   }
@@ -999,8 +1030,8 @@ export function prepareFallbackOitDrawList(
   if (draws.length === 0) return [];
   const variantFlags = resolveUniformPbrFeatureFlags(frame, true);
   const scratch = new Float32Array(FALLBACK_UBO_FLOATS);
+  const scratchU32 = new Uint32Array(scratch.buffer);
   const bytes = new Uint8Array(scratch.buffer);
-  const skinScratchBytes = new Uint8Array(SKIN_UNIFORM_TASK_BYTE_LENGTH);
   const skinCache = createFallbackSkinSliceCache();
   const sceneSlice = res.writeUniform(frame.fallbackSceneUboBytes);
   const out: {
@@ -1010,9 +1041,9 @@ export function prepareFallbackOitDrawList(
   }[] = [];
   for (let i = 0; i < draws.length; i++) {
     const draw = draws[i] as KernelUniformFallbackDraw;
-    packUniformDrawScratch(scratch, draw, 0);
+    packUniformDrawScratch(scratch, draw, 0, scratchU32);
     const u = res.writeUniform(bytes);
-    const skinSlice = resolveFallbackSkinUniformSlice(res, draw, skinScratchBytes, skinCache);
+    const skinSlice = resolveFallbackSkinUniformSlice(res, draw, skinCache);
     const binding = bindFallbackDrawResources(
       frame,
       res,
@@ -1036,174 +1067,12 @@ export function prepareFallbackOitDrawList(
 }
 
 interface PreparedFallbackBatch {
-  readonly draw: KernelUniformFallbackDraw;
-  readonly binding: BindingSetId;
-  readonly instanceCount: number;
-  readonly instanced: boolean;
-  readonly variantFlags: number;
-}
-
-function hasWaveEFallbackPhysicalExtras(draw: KernelUniformFallbackDraw): boolean {
-  return (
-    draw.alphaHash === true ||
-    draw.hasBumpMap === true ||
-    draw.clippingPlane !== undefined ||
-    (draw.clippingPlanes?.length ?? 0) > 0 ||
-    (draw.clearcoat ?? 0) > 0 ||
-    (draw.sheen ?? 0) > 0 ||
-    draw.sheenColor !== undefined ||
-    (draw.iridescence ?? 0) > 0 ||
-    Math.abs(draw.anisotropy ?? 0) > 0
-  );
-}
-
-function isFallbackDrawInstancingEligible(draw: KernelUniformFallbackDraw): boolean {
-  return (
-    draw.skinned !== true &&
-    !hasWaveEFallbackPhysicalExtras(draw) &&
-    draw.customSurface === undefined &&
-    (draw.depthBiasShaderId === undefined || draw.depthBiasShaderId === 0) &&
-    (draw.primitiveTopology === undefined || draw.primitiveTopology === 'triangle-list')
-  );
-}
-
-function sameOptionalArray(
-  a: readonly number[] | undefined,
-  b: readonly number[] | undefined,
-  len: number,
-): boolean {
-  if (a === b) return true;
-  if (a === undefined || b === undefined) return false;
-  for (let i = 0; i < len; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function sameFallbackDrawGeometry(
-  a: KernelUniformFallbackDraw,
-  b: KernelUniformFallbackDraw,
-): boolean {
-  return (
-    a.meshId === b.meshId &&
-    a.indexCount === b.indexCount &&
-    a.vertexCount === b.vertexCount &&
-    a.isUint32Index === b.isUint32Index &&
-    a.firstIndex === b.firstIndex &&
-    a.baseVertex === b.baseVertex &&
-    a.firstVertex === b.firstVertex
-  );
-}
-
-function sameFallbackDrawRenderState(
-  a: KernelUniformFallbackDraw,
-  b: KernelUniformFallbackDraw,
-): boolean {
-  return (
-    a.transparent === b.transparent &&
-    a.additive === b.additive &&
-    a.blendMode === b.blendMode &&
-    a.premultipliedAlpha === b.premultipliedAlpha &&
-    a.mirroredFrontFace === b.mirroredFrontFace &&
-    a.masked === b.masked &&
-    a.alphaHash === b.alphaHash &&
-    a.alphaCutoff === b.alphaCutoff &&
-    a.doubleSided === b.doubleSided &&
-    a.cullMode === b.cullMode &&
-    a.depthWrite === b.depthWrite &&
-    a.depthTest === b.depthTest &&
-    a.depthCompare === b.depthCompare
-  );
-}
-
-function sameFallbackDrawCoreParams(
-  a: KernelUniformFallbackDraw,
-  b: KernelUniformFallbackDraw,
-): boolean {
-  return (
-    a.unlit === b.unlit &&
-    a.fog === b.fog &&
-    a.toneMapped === b.toneMapped &&
-    a.vertexColors === b.vertexColors &&
-    a.flatShading === b.flatShading &&
-    a.specularAa === b.specularAa &&
-    a.mobileBrdf === b.mobileBrdf &&
-    a.flipYBaseColor === b.flipYBaseColor &&
-    a.hasAlphaTexture === b.hasAlphaTexture &&
-    a.alphaTextureChannel === b.alphaTextureChannel &&
-    a.roughness === b.roughness &&
-    a.metallic === b.metallic &&
-    a.normalScale === b.normalScale &&
-    a.normalScaleY === b.normalScaleY &&
-    a.specularIntensity === b.specularIntensity &&
-    a.occlusionStrength === b.occlusionStrength &&
-    a.envMapIntensity === b.envMapIntensity &&
-    a.receiveShadow === b.receiveShadow &&
-    a.lightingChannels === b.lightingChannels
-  );
-}
-
-function sameFallbackDrawPhysicalParams(
-  a: KernelUniformFallbackDraw,
-  b: KernelUniformFallbackDraw,
-): boolean {
-  return (
-    a.hasBumpMap === b.hasBumpMap &&
-    a.bumpScale === b.bumpScale &&
-    a.clearcoat === b.clearcoat &&
-    a.clearcoatRoughness === b.clearcoatRoughness &&
-    a.sheen === b.sheen &&
-    a.sheenRoughness === b.sheenRoughness &&
-    a.ior === b.ior &&
-    a.iridescence === b.iridescence &&
-    a.iridescenceIor === b.iridescenceIor &&
-    a.iridescenceThicknessMin === b.iridescenceThicknessMin &&
-    a.iridescenceThicknessMax === b.iridescenceThicknessMax &&
-    a.anisotropy === b.anisotropy &&
-    a.anisotropyRotation === b.anisotropyRotation &&
-    sameOptionalArray(a.sheenColor, b.sheenColor, 3) &&
-    sameOptionalArray(a.clippingPlane, b.clippingPlane, 4)
-  );
-}
-
-function sameFallbackDrawMaterialParams(
-  a: KernelUniformFallbackDraw,
-  b: KernelUniformFallbackDraw,
-): boolean {
-  return sameFallbackDrawCoreParams(a, b) && sameFallbackDrawPhysicalParams(a, b);
-}
-
-function sameFallbackDrawMaterialBindings(
-  a: KernelUniformFallbackDraw,
-  b: KernelUniformFallbackDraw,
-): boolean {
-  return (
-    a.uniformStandardOnly === b.uniformStandardOnly &&
-    sameUniformLayers(a.uniformLayers, b.uniformLayers) &&
-    a.standardLayout?.textureMask === b.standardLayout?.textureMask &&
-    a.baseColorTexId === b.baseColorTexId &&
-    a.normalTexId === b.normalTexId &&
-    a.metallicRoughnessTexId === b.metallicRoughnessTexId &&
-    a.emissiveTexId === b.emissiveTexId &&
-    a.occlusionTexId === b.occlusionTexId &&
-    a.samplerId === b.samplerId &&
-    sameOptionalArray(a.baseColor, b.baseColor, 4) &&
-    sameOptionalArray(a.tint, b.tint, 4) &&
-    sameOptionalArray(a.emissive, b.emissive, 3) &&
-    sameOptionalArray(a.uvTransform, b.uvTransform, 6)
-  );
-}
-
-function canBatchFallbackDraws(
-  a: KernelUniformFallbackDraw,
-  b: KernelUniformFallbackDraw,
-): boolean {
-  return (
-    sameFallbackDrawGeometry(a, b) &&
-    sameFallbackDrawRenderState(a, b) &&
-    sameFallbackDrawMaterialParams(a, b) &&
-    sameFallbackDrawMaterialBindings(a, b)
-  );
+  draw: KernelUniformFallbackDraw;
+  binding: BindingSetId;
+  instanceCount: number;
+  instanced: boolean;
+  variantFlags: number;
+  shader: ShaderProgramId;
 }
 
 type TransmissionSceneStage = 'pre' | 'back' | 'front';
@@ -1416,13 +1285,9 @@ function encodeEzpmmSeededOpaqueDraws(
     emitRange(qMin, 2449);
   }
   emitRange(2450, 2450, pbrOpaqueShader);
-  const skinnedNoDiscard = frame.shaders.skinnedPbrOpaque;
-  if (
-    qMax >= 2490 &&
-    frame.skinnedObjectCount > 0 &&
-    skinnedNoDiscard !== undefined &&
-    skinnedNoDiscard !== 0
-  ) {
+  const skinnedNoDiscard =
+    qMax >= 2490 && frame.skinnedObjectCount > 0 ? frame.shaders.skinnedPbrOpaque : undefined;
+  if (skinnedNoDiscard !== undefined && skinnedNoDiscard !== 0) {
     if (hasUnfogged) {
       emitRange(2451, UNFOGGED_SKINNED_MASKED_QUEUE - 1);
       emitRange(UNFOGGED_SKINNED_MASKED_QUEUE, UNFOGGED_SKINNED_MASKED_QUEUE, skinnedNoDiscard);
@@ -1470,10 +1335,17 @@ function resolveRouteBOpaqueShaders(
   const useNoDiscardOpaque = ezpmmOk || (seeded && !hasOpaqueDiscardRisk(frame));
   const rigidBase = frame.shaders.pbrForwardScreen as ShaderProgramId;
   const rigidNoDiscard =
-    normalizeOptionalOverride(frame.shaders.pbrForwardScreenOpaque) ?? rigidBase;
-  const skinnedBase = normalizeOptionalOverride(frame.shaders.pbrForwardScreenSkinned);
+    useNoDiscardOpaque || ezpmmOk
+      ? (normalizeOptionalOverride(frame.shaders.pbrForwardScreenOpaque) ?? rigidBase)
+      : rigidBase;
+  const hasSkinned = frame.skinnedObjectCount > 0;
+  const skinnedBase = hasSkinned
+    ? normalizeOptionalOverride(frame.shaders.pbrForwardScreenSkinned)
+    : undefined;
   const skinnedNoDiscard =
-    normalizeOptionalOverride(frame.shaders.pbrForwardScreenOpaqueSkinned) ?? skinnedBase;
+    hasSkinned && (useNoDiscardOpaque || ezpmmOk)
+      ? (normalizeOptionalOverride(frame.shaders.pbrForwardScreenOpaqueSkinned) ?? skinnedBase)
+      : skinnedBase;
   return {
     mode: 'route-b',
     rigidOpaque: useNoDiscardOpaque ? rigidNoDiscard : rigidBase,
@@ -1513,9 +1385,12 @@ function resolveOpaque4BglShaders(
   ) {
     return resolveRouteBOpaqueShaders(frame, seeded, ezpmmOk);
   }
+  const hasSkinned = frame.skinnedObjectCount > 0;
   if (frame.forwardScreenRoute === 'route-a' && frame.shaders.pbrForwardSunShadow !== 0) {
     const rigid = frame.shaders.pbrForwardSunShadow;
-    const skinned = normalizeOptionalOverride(frame.shaders.pbrForwardSunShadowSkinned);
+    const skinned = hasSkinned
+      ? normalizeOptionalOverride(frame.shaders.pbrForwardSunShadowSkinned)
+      : undefined;
     return {
       mode: 'route-a',
       rigidOpaque: rigid,
@@ -1532,7 +1407,8 @@ function resolveOpaque4BglShaders(
     rigidMasked: ezpmmOk ? normalizeOptionalOverride(frame.shaders.pbrOpaque) : undefined,
     rigidCustom: undefined,
     skinnedOpaque: undefined,
-    skinnedMasked: ezpmmOk ? normalizeOptionalOverride(frame.shaders.skinnedPbrOpaque) : undefined,
+    skinnedMasked:
+      ezpmmOk && hasSkinned ? normalizeOptionalOverride(frame.shaders.skinnedPbrOpaque) : undefined,
     skinnedCustom: undefined,
   };
 }
@@ -1578,9 +1454,15 @@ function tryEmitDirectRowIndirectOpaqueRange(
   );
 }
 
+function hasCustomDepthPrepass(
+  entry: KernelStandardPipelineFrame['customShadowQueues'][number],
+): boolean {
+  return hasPassShaderDescriptor(entry.depthPrepassShaderKey, entry.depthPrepassShaderId);
+}
+
 function isUnprepassedMaskedCustomQueue(entry: { readonly queue: number }): boolean {
   const full = entry as KernelStandardPipelineFrame['customShadowQueues'][number];
-  return full.masked === true && full.depthPrepassShaderId === undefined;
+  return full.masked === true && !hasCustomDepthPrepass(full);
 }
 
 function hasUnprepassedMaskedInRange(
@@ -1594,7 +1476,7 @@ function hasUnprepassedMaskedInRange(
     if (
       e !== undefined &&
       e.masked === true &&
-      e.depthPrepassShaderId === undefined &&
+      !hasCustomDepthPrepass(e) &&
       e.queue >= minQ &&
       e.queue <= maxQ
     ) {
@@ -1700,7 +1582,7 @@ function emitOpaqueRangeWithOverride(
       if (
         e === undefined ||
         e.masked !== true ||
-        e.depthPrepassShaderId !== undefined ||
+        hasCustomDepthPrepass(e) ||
         e.queue < minQ ||
         e.queue > maxQ
       ) {
@@ -1755,7 +1637,9 @@ function collectCombinedCustomOpaqueQueues(
 
 interface ScreenShadowCustomQueueEntry {
   readonly queue: number;
+  readonly screenShadowShaderKey?: KernelResourceKey | undefined;
   readonly screenShadowShaderId?: ShaderProgramId | undefined;
+  readonly skinned?: boolean | undefined;
 }
 
 function appendScreenShadowCustomQueues(
@@ -1767,10 +1651,18 @@ function appendScreenShadowCustomQueues(
   for (let i = 0; i < list.length; i++) {
     const e = list[i];
     if (e === undefined || seen.has(e.queue)) continue;
-    const sh = e.screenShadowShaderId;
-    if (sh !== undefined && sh !== 0) {
+    if (hasPassShaderDescriptor(e.screenShadowShaderKey, e.screenShadowShaderId)) {
       seen.add(e.queue);
-      dst.push({ queue: e.queue, screenShadowShaderId: sh });
+      dst.push({
+        queue: e.queue,
+        ...(e.screenShadowShaderKey === undefined
+          ? {}
+          : { screenShadowShaderKey: e.screenShadowShaderKey }),
+        ...(e.screenShadowShaderId === undefined
+          ? {}
+          : { screenShadowShaderId: e.screenShadowShaderId }),
+        ...(e.skinned === true ? { skinned: true } : {}),
+      });
     }
   }
 }
@@ -2318,20 +2210,18 @@ function selectFallbackInstancedShader(
 
 function encodeFallbackDraws(
   pass: KernelGraphRasterEncoder,
-  frame: KernelStandardPipelineFrame,
   fallbackBatches: readonly PreparedFallbackBatch[],
+  batchCount: number,
 ): void {
   let activeShader: ShaderProgramId | undefined;
   let activeStateBits = -1;
-  for (let i = 0; i < fallbackBatches.length; i++) {
+  for (let i = 0; i < batchCount; i++) {
     const batch = fallbackBatches[i] as PreparedFallbackBatch;
     const draw = batch.draw;
-    const shader = batch.instanced
-      ? selectFallbackInstancedShader(frame, draw, batch.variantFlags)
-      : selectFallbackShader(frame, draw, batch.variantFlags);
+    const shader = batch.shader;
     const stateBits = fallbackDrawRenderStateBits(draw);
     if (activeShader !== shader || activeStateBits !== stateBits) {
-      pass.setShaderPipeline(shader, stateBits, 2, draw.skinned === true ? 2 : 1);
+      pass.setShaderPipeline(shader, stateBits, 2, fallbackVertexLayoutId(draw));
       activeShader = shader;
       activeStateBits = stateBits;
     }
@@ -2469,6 +2359,23 @@ function prepareClusterLodOpaqueBindings(
   }
 }
 
+function resolveDynamicTransparentSsrSources(
+  hzb: KernelGraphTextureHandle | undefined,
+  ssr: KernelGraphTextureHandle | undefined,
+  fallback: TransparentLumenSsrFallback | undefined,
+) {
+  if (fallback === undefined || fallback.isFrontLayerActive?.() !== false) return { hzb, ssr };
+  if (fallback.useInlineSsrFallback?.() === false) return { hzb: undefined, ssr: undefined };
+  return { hzb: fallback.hzb ?? hzb, ssr: fallback.ssrBackdrop ?? ssr };
+}
+
+interface TransparentLumenSsrFallback {
+  readonly hzb?: KernelGraphTextureHandle | undefined;
+  readonly ssrBackdrop?: KernelGraphTextureHandle | undefined;
+  readonly isFrontLayerActive?: (() => boolean) | undefined;
+  readonly useInlineSsrFallback?: (() => boolean) | undefined;
+}
+
 function sceneDrawCommands(
   transparent: boolean,
   shadowDepth: KernelGraphTextureHandle | undefined,
@@ -2484,17 +2391,52 @@ function sceneDrawCommands(
   transmissionStage?: TransmissionSceneStage,
   volumetricFog3d?: KernelGraphTextureHandle,
   seededRetest = false,
+  transparentSsrFallback?: TransparentLumenSsrFallback,
 ): Pick<KernelGraphRasterPassDesc<KernelStandardPipelineFrame>, 'prepare' | 'encode'> {
   let fallbackBytes: Uint8Array | undefined;
   let fallbackScratch: Float32Array | undefined;
-  let skinScratchBytes: Uint8Array | undefined;
+  let fallbackU32: Uint32Array | undefined;
   let pageScratch: Float32Array | undefined;
   let pageBytes: Uint8Array | undefined;
   const skinCache = createFallbackSkinSliceCache();
   const fallbackBatches: PreparedFallbackBatch[] = [];
+  let fallbackBatchCount = 0;
+  const opaqueSliceScratch: KernelUniformFallbackDraw[] = [];
+  const opaqueVisitedScratch = new Uint8Array(FALLBACK_INSTANCE_PAGE_SIZE);
+  const singleGroupScratch: KernelUniformFallbackDraw[] = [];
   const customBindings: BindingSetId[] = [];
   const clusterRowSliceBgs: BindingSetId[] = [];
   let passExtraBindSet: BindingSetId | 0 = 0;
+  const trimUnusedFallbackBatches = (): void => {
+    // Drop stale draw/binding/shader references when a frame emits fewer batches.
+    if (fallbackBatches.length > fallbackBatchCount) {
+      fallbackBatches.length = fallbackBatchCount;
+    }
+  };
+  const pushFallbackBatch = (
+    frame: KernelStandardPipelineFrame,
+    draw: KernelUniformFallbackDraw,
+    binding: BindingSetId,
+    instanceCount: number,
+    instanced: boolean,
+    variantFlags: number,
+  ): void => {
+    const shader = instanced
+      ? selectFallbackInstancedShader(frame, draw, variantFlags)
+      : selectFallbackShader(frame, draw, variantFlags);
+    const slot = fallbackBatches[fallbackBatchCount];
+    if (slot !== undefined) {
+      slot.draw = draw;
+      slot.binding = binding;
+      slot.instanceCount = instanceCount;
+      slot.instanced = instanced;
+      slot.variantFlags = variantFlags;
+      slot.shader = shader;
+    } else {
+      fallbackBatches.push({ draw, binding, instanceCount, instanced, variantFlags, shader });
+    }
+    fallbackBatchCount += 1;
+  };
   const ensurePageScratch = () => {
     pageScratch ??= new Float32Array(FALLBACK_INSTANCE_PAGE_SIZE * 16);
     pageBytes ??= new Uint8Array(pageScratch.buffer);
@@ -2509,34 +2451,86 @@ function sceneDrawCommands(
     sceneSlice: { readonly offset: number; readonly length: number },
     variantFlags: number,
     fbScratch: Float32Array,
+    fbU32: Uint32Array,
     fbBytes: Uint8Array,
   ): number | undefined => {
-    const slice: KernelUniformFallbackDraw[] = [];
+    let sliceLen = 0;
     let cursor = di;
-    while (slice.length < FALLBACK_INSTANCE_PAGE_SIZE && cursor < total) {
+    while (sliceLen < FALLBACK_INSTANCE_PAGE_SIZE && cursor < total) {
       const candidate = draws[cursor] as KernelUniformFallbackDraw;
       if (skipFallbackSceneDraw(candidate, false, fogSplit)) {
         cursor += 1;
         continue;
       }
       if (!isFallbackDrawInstancingEligible(candidate)) break;
-      slice.push(candidate);
+      opaqueSliceScratch[sliceLen++] = candidate;
       cursor += 1;
     }
-    if (slice.length <= 1) return undefined;
-    const groups = groupBatchableFallbackDraws(slice);
-    for (let gi = 0; gi < groups.length; gi++) {
-      const group = groups[gi] as KernelUniformFallbackDraw[];
-      const rep = group[0] as KernelUniformFallbackDraw;
-      packUniformDrawScratch(fbScratch, rep, 0);
+    if (sliceLen === 1) {
+      const rep = opaqueSliceScratch[0] as KernelUniformFallbackDraw;
+      opaqueSliceScratch.length = 0;
+      singleGroupScratch.length = 1;
+      singleGroupScratch[0] = rep;
+      const usePage = usesOpaqueInstancePage(singleGroupScratch, draws, di, cursor);
+      singleGroupScratch.length = 0;
+      if (!usePage) return undefined;
+      packUniformDrawScratch(fbScratch, rep, 0, fbU32);
+      const u = res.writeUniform(fbBytes);
+      const pg = ensurePageScratch();
+      pg.scratch.set(rep.worldMatrix, 0);
+      const pageSlice = res.writeUniform(pg.bytes);
+      const binding = bindFallbackDrawResources(
+        frame,
+        res,
+        rep,
+        u,
+        sceneSlice,
+        shadowDepth,
+        contactMask,
+        variantFlags,
+        undefined,
+        pageSlice,
+        forwardHzb,
+        forwardSsaoMask,
+        ssrHistoryRead,
+        spotShadowDepth,
+      );
+      pushFallbackBatch(frame, rep, binding, 1, true, variantFlags);
+      return cursor;
+    }
+    opaqueVisitedScratch.fill(0, 0, sliceLen);
+    for (let si = 0; si < sliceLen; si++) {
+      if (opaqueVisitedScratch[si] !== 0) continue;
+      const rep = opaqueSliceScratch[si] as KernelUniformFallbackDraw;
+      opaqueVisitedScratch[si] = 1;
+      let groupLen = 1;
+      for (let sj = si + 1; sj < sliceLen; sj++) {
+        if (opaqueVisitedScratch[sj] !== 0) continue;
+        const cand = opaqueSliceScratch[sj] as KernelUniformFallbackDraw;
+        if (!canBatchFallbackDraws(rep, cand)) continue;
+        if (groupLen === 1) {
+          const pg = ensurePageScratch();
+          pg.scratch.set(rep.worldMatrix, 0);
+        }
+        (pageScratch as Float32Array).set(cand.worldMatrix, groupLen * 16);
+        groupLen += 1;
+        opaqueVisitedScratch[sj] = 1;
+      }
+      packUniformDrawScratch(fbScratch, rep, 0, fbU32);
       const u = res.writeUniform(fbBytes);
       let pageSlice: { readonly offset: number; readonly length: number } | undefined;
-      if (group.length > 1) {
-        const pg = ensurePageScratch();
-        for (let mi = 0; mi < group.length; mi++) {
-          pg.scratch.set((group[mi] as KernelUniformFallbackDraw).worldMatrix, mi * 16);
+      if (groupLen > 1) {
+        pageSlice = res.writeUniform(pageBytes as Uint8Array);
+      } else {
+        singleGroupScratch.length = 1;
+        singleGroupScratch[0] = rep;
+        const usePage = usesOpaqueInstancePage(singleGroupScratch, draws, di, cursor);
+        singleGroupScratch.length = 0;
+        if (usePage) {
+          const pg = ensurePageScratch();
+          pg.scratch.set(rep.worldMatrix, 0);
+          pageSlice = res.writeUniform(pg.bytes);
         }
-        pageSlice = res.writeUniform(pg.bytes);
       }
       const binding = bindFallbackDrawResources(
         frame,
@@ -2554,14 +2548,9 @@ function sceneDrawCommands(
         ssrHistoryRead,
         spotShadowDepth,
       );
-      fallbackBatches.push({
-        draw: rep,
-        binding,
-        instanceCount: group.length,
-        instanced: group.length > 1,
-        variantFlags,
-      });
+      pushFallbackBatch(frame, rep, binding, groupLen, pageSlice !== undefined, variantFlags);
     }
+    opaqueSliceScratch.length = 0;
     return cursor;
   };
   const tryBatchTransparentRun = (
@@ -2574,6 +2563,7 @@ function sceneDrawCommands(
     sceneSlice: { readonly offset: number; readonly length: number },
     variantFlags: number,
     fbScratch: Float32Array,
+    fbU32: Uint32Array,
     fbBytes: Uint8Array,
   ): number | undefined => {
     let count = 1;
@@ -2601,7 +2591,7 @@ function sceneDrawCommands(
       pg.scratch.set(member.worldMatrix, packed * 16);
       packed += 1;
     }
-    packUniformDrawScratch(fbScratch, draw, 0);
+    packUniformDrawScratch(fbScratch, draw, 0, fbU32);
     const u = res.writeUniform(fbBytes);
     const pageSlice = res.writeUniform(pg.bytes);
     const binding = bindFallbackDrawResources(
@@ -2620,13 +2610,7 @@ function sceneDrawCommands(
       undefined,
       spotShadowDepth,
     );
-    fallbackBatches.push({
-      draw,
-      binding,
-      instanceCount: count,
-      instanced: true,
-      variantFlags,
-    });
+    pushFallbackBatch(frame, draw, binding, count, true, variantFlags);
     return cursor;
   };
   return {
@@ -2645,6 +2629,11 @@ function sceneDrawCommands(
           fogSplit,
           clusterRowSliceBgs,
         );
+        const dynSsr = resolveDynamicTransparentSsrSources(
+          forwardHzb,
+          ssrHistoryRead,
+          transparentSsrFallback,
+        );
         const extra = prepareScene4BglBindings(
           frame,
           res,
@@ -2652,19 +2641,19 @@ function sceneDrawCommands(
           shadowDepth,
           backdropTex,
           contactMask,
-          forwardHzb,
-          ssrHistoryRead,
+          dynSsr.hzb,
+          dynSsr.ssr,
           forwardSsaoMask,
           volumetricFog3d,
         );
         passExtraBindSet = extra;
         return;
       }
-      fallbackBatches.length = 0;
+      fallbackBatchCount = 0;
       clearFallbackSkinSliceCache(skinCache);
       fallbackScratch ??= new Float32Array(FALLBACK_UBO_FLOATS);
+      fallbackU32 ??= new Uint32Array(fallbackScratch.buffer);
       fallbackBytes ??= new Uint8Array(fallbackScratch.buffer);
-      skinScratchBytes ??= new Uint8Array(SKIN_UNIFORM_TASK_BYTE_LENGTH);
       let sceneSlice: { readonly offset: number; readonly length: number } | undefined;
       const viewFlags = resolveUniformPbrFeatureFlags(
         frame,
@@ -2686,7 +2675,8 @@ function sceneDrawCommands(
           continue;
         }
         const variantFlags =
-          uniformMaterialPlane(draw) === undefined ? viewFlags : viewFlags & ~UNIFORM_NO_CLIP;
+          (uniformMaterialPlane(draw) === undefined ? viewFlags : viewFlags & ~UNIFORM_NO_CLIP) |
+          forwardDfgFlags(frame, draw, viewFlags);
         sceneSlice ??= res.writeUniform(frame.fallbackSceneUboBytes);
         if (canPage && isFallbackDrawInstancingEligible(draw)) {
           const nextIdx = !transparent
@@ -2699,6 +2689,7 @@ function sceneDrawCommands(
                 sceneSlice,
                 variantFlags,
                 fallbackScratch,
+                fallbackU32,
                 fallbackBytes,
               )
             : tryBatchTransparentRun(
@@ -2711,6 +2702,7 @@ function sceneDrawCommands(
                 sceneSlice,
                 variantFlags,
                 fallbackScratch,
+                fallbackU32,
                 fallbackBytes,
               );
           if (nextIdx !== undefined) {
@@ -2718,9 +2710,9 @@ function sceneDrawCommands(
             continue;
           }
         }
-        packUniformDrawScratch(fallbackScratch, draw, 0);
+        packUniformDrawScratch(fallbackScratch, draw, 0, fallbackU32);
         const u = res.writeUniform(fallbackBytes);
-        const skinSlice = resolveFallbackSkinUniformSlice(res, draw, skinScratchBytes, skinCache);
+        const skinSlice = resolveFallbackSkinUniformSlice(res, draw, skinCache);
         const binding = bindFallbackDrawResources(
           frame,
           res,
@@ -2737,9 +2729,10 @@ function sceneDrawCommands(
           transparent ? undefined : ssrHistoryRead,
           spotShadowDepth,
         );
-        fallbackBatches.push({ draw, binding, instanceCount: 1, instanced: false, variantFlags });
+        pushFallbackBatch(frame, draw, binding, 1, false, variantFlags);
         di += 1;
       }
+      trimUnusedFallbackBatches();
     },
     encode(pass, frame) {
       applyPassViewportScissor(pass, frame);
@@ -2793,7 +2786,7 @@ function sceneDrawCommands(
           );
         }
       } else {
-        encodeFallbackDraws(pass, frame, fallbackBatches);
+        encodeFallbackDraws(pass, fallbackBatches, fallbackBatchCount);
       }
       encodeCustomDraws(pass, customDraws, customBindings, false);
     },
@@ -2974,6 +2967,7 @@ export function addUnifiedDepthPrepass(
           frame.clusterLodMainPlan?.draws,
           clusterPrepassRowBgs,
         );
+        return;
       }
       prepareFallbackDepthDraws(
         frame,
@@ -3019,7 +3013,7 @@ export function addUnifiedDepthPrepass(
       // prepass so alpha=0 cutout texels never pre-write depth and leave black halos in the color pass.
       const excludeFromDefaultPrepass = (entry: { readonly queue: number }) => {
         const full = entry as KernelStandardPipelineFrame['customShadowQueues'][number];
-        return full.depthPrepassShaderId !== undefined || full.masked === true;
+        return hasCustomDepthPrepass(full) || full.masked === true;
       };
       const rigidDrawFlags = resolveUnifiedPrepassDrawFlags(frame, occlusionEnabled);
       emitUnifiedDepthPrepassRigidUnfogged(
@@ -3080,15 +3074,18 @@ export function addUnifiedDepthPrepass(
       for (let q = 0; q < frame.customShadowQueues.length; q++) {
         const entry = frame.customShadowQueues[q];
         if (entry === undefined || entry.queue > 2500) continue;
-        // Skinned custom-shadow queues (2451..2490) without a dedicated skinned depth-prepass
-        // shader are handled by the skinned depth-prepass block below; never bind a rigid shader
-        // to an 80-byte skinned vertex buffer.
-        if (isSkinnedOpaqueQueue(entry.queue) && entry.depthPrepassShaderId === undefined) {
-          continue;
-        }
-        if (!isSkinnedOpaqueQueue(entry.queue) && entry.depthPrepassShaderId === undefined) {
-          continue;
-        }
+        const skinnedQueue = isSkinnedOpaqueQueue(entry.queue);
+        if (skinnedQueue && frame.skinnedObjectCount <= 0) continue;
+        if (!hasCustomDepthPrepass(entry)) continue;
+        const resolved = resolveShaderForPass(frame, {
+          shaderKey: entry.depthPrepassShaderKey,
+          shaderId: entry.depthPrepassShaderId,
+          fallback: () =>
+            skinnedQueue
+              ? frame.shaders.depthPrepassMaskedSkinned
+              : frame.shaders.depthPrepassMasked,
+        });
+        if (resolved.shaderId === undefined) continue;
         pass.drawRenderers({
           cullId: frame.mainCullId,
           passTag: PASS_TAG_DEPTH_PREPASS,
@@ -3099,7 +3096,7 @@ export function addUnifiedDepthPrepass(
           layerMask: mask,
           viewUniformOffset: frame.viewUniformOffset,
           viewUniformLength: frame.viewUniformLength,
-          overrideShader: entry.depthPrepassShaderId ?? frame.shaders.depthPrepassMasked,
+          overrideShader: resolved.shaderId,
           passAttachmentId: 1,
         });
       }
@@ -3287,11 +3284,18 @@ export function ensurePostProcessCoveragePass(
       for (let q = 0; q < frame.customShadowQueues.length; q++) {
         const entry = frame.customShadowQueues[q];
         if (entry === undefined || entry.queue > 2500) continue;
-        const shader =
-          entry.depthPrepassShaderId ??
-          (isSkinnedOpaqueQueue(entry.queue)
-            ? frame.shaders.depthPrepassMaskedSkinned
-            : frame.shaders.depthPrepassMasked);
+        const skinnedQueue = isSkinnedOpaqueQueue(entry.queue);
+        if (skinnedQueue && frame.skinnedObjectCount <= 0) continue;
+        const resolved = resolveShaderForPass(frame, {
+          shaderKey: entry.depthPrepassShaderKey,
+          shaderId: entry.depthPrepassShaderId,
+          fallback: () =>
+            skinnedQueue
+              ? frame.shaders.depthPrepassMaskedSkinned
+              : frame.shaders.depthPrepassMasked,
+        });
+        if (resolved.shaderId === undefined) continue;
+        const shader = resolved.shaderId;
         if (!tryIndirectCoverage(entry.queue, entry.queue, shader)) {
           pass.drawRenderers({
             cullId: frame.mainCullId,
@@ -3352,26 +3356,6 @@ export function addForwardDepthPrepass(
     usePositionOnly,
     compositeOnly,
   );
-}
-
-function groupBatchableFallbackDraws(
-  slice: readonly KernelUniformFallbackDraw[],
-): KernelUniformFallbackDraw[][] {
-  const groups: KernelUniformFallbackDraw[][] = [];
-  for (let si = 0; si < slice.length; si++) {
-    const item = slice[si] as KernelUniformFallbackDraw;
-    let placed = false;
-    for (let gi = 0; gi < groups.length; gi++) {
-      const g = groups[gi] as KernelUniformFallbackDraw[];
-      if (canBatchFallbackDraws(g[0] as KernelUniformFallbackDraw, item)) {
-        g.push(item);
-        placed = true;
-        break;
-      }
-    }
-    if (!placed) groups.push([item]);
-  }
-  return groups;
 }
 
 function emitForwardScreenShadowQueueRange(
@@ -3480,7 +3464,7 @@ export function addForwardScreenShadowOpaquePass(
       const screenShadowQueues = collectCustomScreenShadowQueues(frame);
       const hasCustomScreenShadow = (entry: { readonly queue: number }) => {
         const full = entry as ScreenShadowCustomQueueEntry;
-        return full.screenShadowShaderId !== undefined && full.screenShadowShaderId !== 0;
+        return hasPassShaderDescriptor(full.screenShadowShaderKey, full.screenShadowShaderId);
       };
       forEachUnexcludedQueueRange(
         0,
@@ -3515,7 +3499,18 @@ export function addForwardScreenShadowOpaquePass(
       for (let q = 0; q < screenShadowQueues.length; q++) {
         const entry = screenShadowQueues[q];
         if (entry === undefined || entry.queue > 2500) continue;
-        if (entry.screenShadowShaderId === undefined || entry.screenShadowShaderId === 0) continue;
+        if (
+          (entry.skinned === true || isSkinnedOpaqueQueue(entry.queue)) &&
+          frame.skinnedObjectCount <= 0
+        ) {
+          continue;
+        }
+        const resolved = resolveShaderForPass(frame, {
+          shaderKey: entry.screenShadowShaderKey,
+          shaderId: entry.screenShadowShaderId,
+          fallback: () => frame.shaders.forwardScreenShadowReceiver,
+        });
+        if (resolved.shaderId === undefined) continue;
         emitForwardScreenShadowQueueRange(
           pass,
           frame,
@@ -3525,7 +3520,7 @@ export function addForwardScreenShadowOpaquePass(
           entry.queue,
           entry.queue,
           SORT_MATERIAL_PSO,
-          entry.screenShadowShaderId,
+          resolved.shaderId,
         );
       }
       forEachUnexcludedQueueRange(
@@ -3952,6 +3947,10 @@ export function addOpaqueScenePass(
 export interface TransparentLumenExtras {
   readonly hzb?: KernelGraphTextureHandle | undefined;
   readonly ssrBackdrop?: KernelGraphTextureHandle | undefined;
+  readonly fallbackHzb?: KernelGraphTextureHandle | undefined;
+  readonly fallbackSsrBackdrop?: KernelGraphTextureHandle | undefined;
+  readonly isFrontLayerActive?: (() => boolean) | undefined;
+  readonly useInlineSsrFallback?: (() => boolean) | undefined;
   readonly translucencyGi?: KernelGraphTextureHandle | undefined;
   readonly volumetricFog3d?: KernelGraphTextureHandle | undefined;
 }
@@ -3997,14 +3996,16 @@ export function addTransparentScenePass(
   appendUniqueTextureRead(reads, opaqueColorSnapshot);
   appendUniqueTextureRead(reads, lumenExtras?.hzb);
   appendUniqueTextureRead(reads, lumenExtras?.ssrBackdrop);
+  appendUniqueTextureRead(reads, lumenExtras?.fallbackHzb);
+  appendUniqueTextureRead(reads, lumenExtras?.fallbackSsrBackdrop);
   appendUniqueTextureRead(reads, lumenExtras?.translucencyGi);
   appendUniqueTextureRead(reads, lumenExtras?.volumetricFog3d);
   return builder.addRasterPass(passName, {
     reads,
-    ...(when !== undefined
-      ? { when: (frame) => !frame.compositeOnly && when(frame) }
-      : compositeOnly
-        ? { when: () => false }
+    ...(compositeOnly
+      ? { when: () => false }
+      : when !== undefined
+        ? { when: (frame) => !frame.compositeOnly && when(frame) }
         : {}),
     colorAttachments: colorTargets.map((target, idx) => {
       const resolveTarget = resolveTargets?.[idx];
@@ -4043,6 +4044,15 @@ export function addTransparentScenePass(
       'all',
       transmissionStage,
       lumenExtras?.volumetricFog3d,
+      false,
+      lumenExtras?.isFrontLayerActive === undefined
+        ? undefined
+        : {
+            hzb: lumenExtras.fallbackHzb,
+            ssrBackdrop: lumenExtras.fallbackSsrBackdrop,
+            isFrontLayerActive: lumenExtras.isFrontLayerActive,
+            useInlineSsrFallback: lumenExtras.useInlineSsrFallback,
+          },
     ),
   });
 }

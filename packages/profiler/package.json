@@ -38,6 +38,7 @@
     "test:perf": "node ../../scripts/bench/profiler-overhead.mjs"
   },
   "dependencies": {
+    "@forgeax/engine-plugin": "workspace:*",
     "ajv": "^8.17.1"
   },
   "devDependencies": {

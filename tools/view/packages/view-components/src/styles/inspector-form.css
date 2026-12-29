@@ -184,7 +184,7 @@
   font: var(--fx-type-caption-font-weight) var(--fx-type-caption-font-size)/var(--fx-type-caption-line-height) var(--fx-type-code-font-family);
 }
 .fx-inspector-form__color-hex { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.fx-inspector-form__color-mode { flex: 0 0 auto; width: 80px; max-width: 45%; height: var(--fx-component-control-height-compact); padding: 0 var(--fx-ref-space-4); border: 0; background: transparent; color: var(--fx-color-text-secondary); font-size: var(--fx-type-caption-font-size); cursor: pointer; }
+.fx-inspector-form__color-mode { flex: 0 0 auto; min-width: 96px; width: auto; max-width: 55%; height: var(--fx-component-control-height-compact); padding: 0 var(--fx-ref-space-4); border: 0; background: transparent; color: var(--fx-color-text-secondary); font-size: var(--fx-type-caption-font-size); white-space: nowrap; cursor: pointer; }
 
 .fx-asset-ref {
   display: flex;

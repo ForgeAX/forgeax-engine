@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, createSphereGeometry } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { attachGpuDeviceRecorder, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import {
@@ -25,7 +26,7 @@ import {
   VSM_PAGE_FLAG_REQ_PRIMARY,
   VSM_SLOT_FLAG_OCCUPIED,
   VSM_TABLE_ENTRIES,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-vsm';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { encodePng } from '../../../../image/src/png-encoder';
@@ -334,6 +335,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
       },
     });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
       shadowMapSize: 2048,
@@ -724,6 +726,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
     const height = 160;
     const kernel = await createOwnedHeadlessKernel();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
       shadowMapSize: 1024,
@@ -958,6 +961,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
     const height = 120;
     const kernel = await createOwnedHeadlessKernel();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
       shadowMapSize: 1024,
@@ -1414,6 +1418,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
       const height = 96;
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 1024,

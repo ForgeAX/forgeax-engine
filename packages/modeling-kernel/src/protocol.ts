@@ -581,7 +581,7 @@ export function createWasmModelingProtocolTransport(
         throw new KernelError(
           'kernel-capability-unavailable',
           'wasm',
-          'modeling kernel WASM is not initialized; call loadModelingKernel() first',
+          'modeling kernel WASM is not initialized; call await loadModelingKernel() (full kernel, including bevel/shell/loft/UV) or await loadModelingKernelPoly() (lightweight polyhedral/boolean tier) first',
         );
       }
       boundWasm = wasm;

@@ -1,7 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { defineSystem, Update } from '@forgeax/engine/ecs';
 import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine/input';
-import { loadModelingKernelPoly, model } from '@forgeax/engine/modeling';
+import { loadModelingKernelPoly, model } from '@forgeax/engine/modeling/edit';
 import { captureModels, decodeSnapshot } from '@forgeax/engine/modeling/recipes';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine/render';
 import type { AssetHandle, MeshAsset } from '@forgeax/engine/types';

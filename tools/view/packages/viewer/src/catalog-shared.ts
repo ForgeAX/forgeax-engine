@@ -1,17 +1,15 @@
 import type { ViewFrontendConfig } from './config.ts';
 import type { EngineWorkspaceProvider } from '@forgeax/engine/app/workspace';
-import type { ViewPlatform, CarrierCapabilities } from '@forgeax/view-plugin-display/carrier-contract';
 import type { ViewWorkspaceBroker } from '@forgeax/view-workspace-core/broker';
 import type { ViewFrontendRole } from '@forgeax/view-workspace-core/frontend-contract';
 export type { ViewFrontendRole } from '@forgeax/view-workspace-core/frontend-contract';
 export type ViewBackendProductConfig = {
-  platform?: ViewPlatform; capabilities?: Partial<CarrierCapabilities>; workspaceEngine?: EngineWorkspaceProvider;
+  workspaceEngine?: EngineWorkspaceProvider;
   workspaceAccessToken?: string; workspaceAuthorize?: NonNullable<ConstructorParameters<typeof ViewWorkspaceBroker>[0]>['authorize'];
   packSources?: NonNullable<ConstructorParameters<typeof ViewWorkspaceBroker>[0]>['packSources'];
 };
 import buildRevision from './build-identity.ts';
 import * as display from '@forgeax/view-plugin-display/identity';
-import * as plugins from '@forgeax/view-plugin-plugins/identity';
 import * as inspector from '@forgeax/view-plugin-inspector/identity';
 import * as contentBrowser from '@forgeax/view-plugin-content-browser/identity';
 import * as sceneTree from '@forgeax/view-plugin-scene-tree/identity';
@@ -53,7 +51,6 @@ export const VIEW_PRODUCT_PLUGINS = Object.freeze([
   display,
   viewport,
   contentBrowser,
-  plugins,
   inspector,
   sceneTree,
   material,
@@ -79,21 +76,15 @@ export function createViewProductPlan({ backendConfig, frontendConfig, disabledP
     if (!pages.has(page)) throw new TypeError(`Unknown View page: ${page}`);
   }
   const disabled = new Set(disabledPages);
-  const displayBackendConfig = {
-    platform: backendConfig?.platform,
-    capabilities: backendConfig?.capabilities,
-  };
   const workspaceBackendConfig = {
     workspaceEngine: backendConfig?.workspaceEngine,
     workspaceAccessToken: backendConfig?.workspaceAccessToken,
     workspaceAuthorize: backendConfig?.workspaceAuthorize,
     packSources: backendConfig?.packSources,
-    capabilities: backendConfig?.capabilities,
   };
   const backend = [
     { id: VIEW_WORKSPACE_CORE.BACKEND_PLUGIN_ID, module: VIEW_WORKSPACE_CORE.BACKEND_MODULE, config: workspaceBackendConfig },
-    { id: display.BACKEND_PLUGIN_ID, module: display.BACKEND_MODULE, config: displayBackendConfig },
-    { id: plugins.BACKEND_PLUGIN_ID, module: plugins.BACKEND_MODULE, config: {} },
+    { id: display.BACKEND_PLUGIN_ID, module: display.BACKEND_MODULE, config: {} },
   ];
   const shellFrontend = [
     { id: SHELL_PLUGIN_ID, module: SHELL_MODULE },

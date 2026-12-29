@@ -1,4 +1,4 @@
-import { uniformUsesScreenMasks } from '../kernel/forward-pass-variant.js';
+import { uniformUsesFittedDfg, uniformUsesScreenMasks } from '../kernel/forward-pass-variant.js';
 import {
   coatTextureCount,
   SHARED_CLEARCOAT_MAP,
@@ -141,6 +141,7 @@ export function admittedCoatMap(
   if (!layers || layers.coat === 'none' || mask === undefined) return 'none';
   // Cascades, spots, environment cube and light grid are always bound.
   let count = 4 + countOptionalFlagTextures(flags) + (uniformUsesScreenMasks(flags) ? 2 : 0);
+  if (uniformUsesFittedDfg(flags)) count++;
   for (let slots = standardBoundTextureMask(mask); slots; slots &= slots - 1) count++;
   return count + coatTextureCount(layers.coat) <= 16 ? layers.coat : 'none';
 }

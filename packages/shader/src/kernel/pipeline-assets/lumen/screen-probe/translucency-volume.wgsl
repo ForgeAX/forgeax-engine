@@ -48,8 +48,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let vol_origin = floor((u_lumen.cam_pos_maxdist.xyz - vec3<f32>(24.0)) / 1.5) * 1.5;
   if (has_vol_buf && px.x == 0 && px.y == 0) {
-    // Store translated-world origin + inv_extent so volume-integrate aligns with LWC/preViewTranslation.
-    let tw_origin = vol_origin + u_lumen.rc_origin1.xyz;
+    // vol_origin is already in translated-world space (matches volume-integrate LWC space).
+    let tw_origin = vol_origin;
     out_translucency_gi_vol[32768u] = vec4<u32>(
       bitcast<u32>(tw_origin.x),
       bitcast<u32>(tw_origin.y),

@@ -94,3 +94,37 @@ function PageTabsDemo() {
 export const Default: StoryObj = {
   render: () => <PageTabsDemo />,
 };
+
+export const OverflowManyTabs: StoryObj = {
+  name: '多标签溢出自动滚入激活页',
+  render: () => {
+    const initial: PageTabItem[] = [
+      { id: 'scene', title: '场景', typeId: 'scene', closable: false },
+      { id: 'display', title: '运行观察', typeId: 'display', closable: false },
+      { id: 'mesh-1', title: '[网格] hero_knight_body', typeId: 'mesh' },
+      { id: 'mat-1', title: '[材质] fountain_stone_pbr', typeId: 'material' },
+      { id: 'tex-1', title: '[纹理] impulse_noise_3d', typeId: 'texture' },
+      { id: 'cloud-1', title: '[云材质] cumulus_stratiform_layer', typeId: 'asset' },
+      { id: 'html-1', title: 'hud.ui.html', typeId: 'html' },
+      { id: 'history', title: '操作历史', typeId: 'history' },
+      { id: 'profiler', title: 'CPU 性能分析器', typeId: 'profiler' },
+      { id: 'rhi', title: 'RHI 调试', typeId: 'rhi-debug' },
+    ];
+    const [pages, setPages] = useState(initial);
+    const [activePageId, setActivePageId] = useState('rhi');
+    return (
+      <div style={{ width: 680 }}>
+        <PageTabStrip
+          pages={pages}
+          activePageId={activePageId}
+          onSelect={setActivePageId}
+          onClose={(id) => {
+            setPages((current) => current.filter((page) => page.id !== id));
+            if (activePageId === id) setActivePageId('scene');
+          }}
+          newPageTypes={NEW_TYPES}
+        />
+      </div>
+    );
+  },
+};

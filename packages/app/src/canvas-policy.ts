@@ -28,17 +28,18 @@ export function canvasAspectPlugin(readSize: () => CanvasDrawingBufferSize): Plu
   };
 }
 
+const CAMERA_WITH_QUERY = Object.freeze({ with: Object.freeze([Camera] as const) });
+
 /** Keep host-owned perspective camera aspect policy in one execution-tier seam. */
 export function syncCameraAspect(world: World, canvasW: number, canvasH: number): void {
   if (canvasW <= 0 || canvasH <= 0) return;
   const aspect = canvasW / canvasH;
-  const query = world.query({ with: [Camera] }).unwrap();
+  const camera = world[worldRead];
+  const query = world.query(CAMERA_WITH_QUERY).unwrap();
   for (const querySpan of query.spans().unwrap()) {
     const queryEntities = querySpan.entities;
     for (let queryIndex = 0; queryIndex < querySpan.length; queryIndex++) {
       const queriedEntity = queryEntities[queryIndex] as EntityHandle;
-
-      const camera = world[worldRead];
       if (camera.getFieldValue(queriedEntity, Camera, 'autoAspect') !== 1) continue;
       if (
         camera.getFieldValue(queriedEntity, Camera, 'projection') !== CAMERA_PROJECTION_PERSPECTIVE

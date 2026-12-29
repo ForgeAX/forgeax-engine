@@ -1,3 +1,5 @@
+import { mountRenderPluginsSync } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 // Real Dawn WebGPU + RHI Debug verification for VSM Stage 3 (Special Topic 25):
 // - Step 1 & 2: Multi-level directional clipmap (32m near + 64m / 16,384-texel middle + outer
 //   sharing 1,024 physical pages / 64 MiB), single-frame correlated per-pixel wantedLevel,
@@ -586,6 +588,7 @@ describe.skipIf(SKIP_DAWN)(
           },
         });
         const host = KernelRenderHost.create(kernel, {
+          renderPlugins: [standard3dBrowserPlugin()],
           headless: true,
           hdrFormat: 'rgba16float',
           outputFormat: 'rgba8unorm',
@@ -969,6 +972,7 @@ describe.skipIf(SKIP_DAWN)(
         validation: true,
       });
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         hdrFormat: 'rgba16float',
         outputFormat: 'rgba8unorm',
@@ -976,6 +980,7 @@ describe.skipIf(SKIP_DAWN)(
         autoSyncEcsFeatures: true,
       }).unwrap();
       const refHost = KernelRenderHost.create(refKernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         hdrFormat: 'rgba16float',
         outputFormat: 'rgba8unorm',
@@ -1272,6 +1277,7 @@ describe.skipIf(SKIP_DAWN)(
         outputFormat: 'rgba8unorm',
         shadowMapSize: 1024,
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
       try {
         const box = createBoxGeometry(1, 1, 1).unwrap();
@@ -1652,6 +1658,7 @@ describe.skipIf(SKIP_DAWN)(
     it('verifies R3-01 Dawn pending-readback convergence, R3-02 4-way GPU rollback vs pool shortage, and R3-03 active-level mask consistency across Regular and Cluster LOD', async () => {
       const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         hdrFormat: 'rgba16float',
         outputFormat: 'rgba8unorm',
@@ -1990,6 +1997,7 @@ describe.skipIf(SKIP_DAWN)(
             outputFormat: 'rgba8unorm',
             shadowMapSize: 1024,
           }).unwrap();
+          mountRenderPluginsSync(maskRenderer.slots, [standard3dBrowserPlugin()]);
           try {
             maskRenderer
               .ensureMesh({
@@ -2252,6 +2260,7 @@ describe.skipIf(SKIP_DAWN)(
       });
       native.pushErrorScope('validation');
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         hdrFormat: 'rgba16float',
         outputFormat: 'rgba8unorm',
@@ -2383,6 +2392,7 @@ describe.skipIf(SKIP_DAWN)(
           validation: true,
         });
         const d2Host = KernelRenderHost.create(d2Kernel, {
+          renderPlugins: [standard3dBrowserPlugin()],
           headless: true,
           hdrFormat: 'rgba16float',
           outputFormat: 'rgba8unorm',

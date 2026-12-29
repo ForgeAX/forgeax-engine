@@ -4,7 +4,11 @@ import type { ViewWorkspaceClient } from '@forgeax/view-workspace-core/client';
 import type { ResourceAssetActionResolver } from '@forgeax/view-workspace-core/frontend-contract';
 import { VIEW_WORKSPACE_TAB_ID } from '@forgeax/view-workspace-core/contract';
 import { unwrapWorkspaceInspection } from '@forgeax/view-workspace-core/inspection-presentation';
-import { selectWorkspaceResourcePreview, selectWorkspaceResourceSubject } from '@forgeax/view-workspace-core/resource-open';
+import {
+  selectWorkspaceResourcePreview,
+  selectWorkspaceResourceSubject,
+  workspaceAssetFreshnessKey,
+} from '@forgeax/view-workspace-core/resource-open';
 import { createWorkspaceObservation, createWorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
 import { resourceAssetName } from '@forgeax/view-workspace-core/page-title';
 import { RESOURCE_KINDS } from '../identity.ts';
@@ -48,12 +52,20 @@ function LiveProperties({ client, assetActions }: { client: ViewWorkspaceClient;
   const selectedPreview = selectWorkspaceResourcePreview(workspace, subject?.guid);
   const previewTarget = selectedPreview?.target;
   const binding = selectedPreview?.assetBinding;
-  const inspectionKey = JSON.stringify([projectId, subject?.guid, workspace?.browserGeneration, previewTarget?.targetId, previewTarget?.generation]);
+  const freshness = workspaceAssetFreshnessKey(workspace, subject?.guid);
+  const inspectionKey = JSON.stringify([projectId, subject?.guid, workspace?.browserGeneration, previewTarget?.targetId, previewTarget?.generation, freshness]);
   const [inspection, setInspection] = useState<{ key: string; value: Record<string, unknown> | null } | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
+  const subjectGuid = subject?.guid;
+  const assetWithdrawnFromCatalog =
+    Array.isArray(workspace?.assets)
+    && typeof subjectGuid === 'string'
+    && subjectGuid.length > 0
+    && !subjectGuid.startsWith('runtime:')
+    && !workspace.assets.some((entry) => entry.guid === subjectGuid);
 
   useEffect(() => {
-    if (!visible || !subject?.guid || !projectId || binding) {
+    if (!visible || !subject?.guid || !projectId || binding || assetWithdrawnFromCatalog) {
       setInspection(null);
       setFailed(null);
       return undefined;
@@ -64,6 +76,7 @@ function LiveProperties({ client, assetActions }: { client: ViewWorkspaceClient;
       projectId,
       tabId: VIEW_WORKSPACE_TAB_ID,
       signal: controller.signal,
+      reportError: false,
     }).then((result: unknown) => {
       if (controller.signal.aborted) return;
       setInspection({ key: inspectionKey, value: unwrapWorkspaceInspection(result) });
@@ -75,7 +88,7 @@ function LiveProperties({ client, assetActions }: { client: ViewWorkspaceClient;
       }
     });
     return () => controller.dispose();
-  }, [client, reader, inspectionKey, Boolean(binding), visible]);
+  }, [client, reader, inspectionKey, Boolean(binding), visible, assetWithdrawnFromCatalog]);
 
   if (!subject) {
     return (

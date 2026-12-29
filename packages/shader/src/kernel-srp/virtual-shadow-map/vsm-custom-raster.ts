@@ -61,6 +61,12 @@ export function canUseStandardVsmRasterForCustomShadow(
   return true;
 }
 
+// Match the original template conversion on the first read only for non-scalar inputs.
+function splitKeyValue(value: unknown, initial?: number | string): number | string {
+  if (typeof value === 'number' || typeof value === 'string') return value;
+  return initial ?? `${value}`;
+}
+
 function resolveMaskedSplitRasterLayout(
   mesh: CachedMeshRecord,
 ): VsmRasterMeshLayoutSpec | undefined {
@@ -80,22 +86,45 @@ function resolveMaskedSplitRasterLayout(
     const uvAttr = st?.attributes.find((a) => a.shaderLocation === 2);
     if (st === undefined || uvAttr === undefined) continue;
     const mask = (1 << 0) | (1 << sIdx);
+    // Preserve the original key reads and coercions before reading the bound attributes.
+    const firstPositionStride = splitKeyValue(posStream.arrayStride);
+    const firstPositionOffset = splitKeyValue(posAttr.offset);
+    const firstUvStride = splitKeyValue(st.arrayStride);
+    const firstUvOffset = splitKeyValue(uvAttr.offset);
+    const firstUvFormat = splitKeyValue(uvAttr.format);
+
+    const positionStride = posStream.arrayStride;
+    const positionOffset = posAttr.offset;
+    const positionFormat = posAttr.format;
+    const uvStride = st.arrayStride;
+    const uvOffset = uvAttr.offset;
+    const uvFormat = uvAttr.format;
+
+    const pStride = splitKeyValue(positionStride, firstPositionStride);
+    const pOffset = splitKeyValue(positionOffset, firstPositionOffset);
+    const uStride = splitKeyValue(uvStride, firstUvStride);
+    const uOffset = splitKeyValue(uvOffset, firstUvOffset);
+    const uFormat = splitKeyValue(uvFormat, firstUvFormat);
+    const suffix =
+      positionFormat === 'float32x3' || typeof positionFormat !== 'string'
+        ? ''
+        : `:${positionFormat}`;
     return {
-      key: `mk:sp:${mask}:${posStream.arrayStride}:${posAttr.offset}:${st.arrayStride}:${uvAttr.offset}:${uvAttr.format}`,
+      key: `mk:sp:${mask}:${pStride}:${pOffset}:${uStride}:${uOffset}:${uFormat}${suffix}`,
       masked: true,
       skinned: false,
       vertexLayoutId: 1,
       vertexStreamMask: mask,
       layouts: [
         {
-          arrayStride: posStream.arrayStride,
+          arrayStride: positionStride,
           stepMode: 'vertex',
-          attributes: [{ shaderLocation: 0, offset: posAttr.offset, format: posAttr.format }],
+          attributes: [{ shaderLocation: 0, offset: positionOffset, format: positionFormat }],
         },
         {
-          arrayStride: st.arrayStride,
+          arrayStride: uvStride,
           stepMode: 'vertex',
-          attributes: [{ shaderLocation: 2, offset: uvAttr.offset, format: uvAttr.format }],
+          attributes: [{ shaderLocation: 2, offset: uvOffset, format: uvFormat }],
         },
       ],
     };

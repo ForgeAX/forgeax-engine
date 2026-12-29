@@ -1,11 +1,11 @@
 ---
 name: forgeax-view-start
 description: >-
-  Optional ForgeaX View startup from an installed SDK. Use when opening View,
+  Optional ForgeAX View startup from an installed SDK. Use when opening View,
   browsing game assets or scenes interactively, or diagnosing View startup.
 ---
 
-# Open ForgeaX View
+# Open ForgeAX View
 
 [Simplified Chinese](SKILL.zh-CN.md)
 
@@ -77,7 +77,7 @@ not a live status report; follow the page for the accepted project and readiness
 After readiness, use [View operations](../forgeax-view-cli/SKILL.md) to discover
 the selected Host's capabilities. Low-level `view start` requires an already
 running compatible Backend; it is a separate advanced operation. Missing View
-commands in cold `forgeax help` do not mean the startup file is unavailable.
+commands in cold `pnpm exec forgeax help` do not mean the startup file is unavailable.
 
 ## Failure and handoff
 

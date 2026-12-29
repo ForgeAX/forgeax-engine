@@ -8,7 +8,7 @@ const meta = {
     docs: {
       description: {
         component:
-          'ForgeaX View UI 的总设计原则。主题、token 和组件都必须服从这些边界，而不是把装饰样式当成规范。',
+          'ForgeAX View UI 的总设计原则。主题、token 和组件都必须服从这些边界，而不是把装饰样式当成规范。',
       },
     },
   },
@@ -28,7 +28,7 @@ export const Principles: Story = {
   },
   render: () => (
     <SpecSection
-      title="ForgeaX 界面设计原则"
+      title="ForgeAX 界面设计原则"
       description="浅色默认，深色保持同一信息结构，让配置、编辑和预览保持清楚的主次关系。"
     >
       <div style={specimenGrid}>

@@ -43,7 +43,7 @@ import {
   TEXTURE_FORMAT_RGBA8_UNORM,
   type TextureFormatCode,
 } from '../kernel-primitives.js';
-import { kernelMat4Invert, resolveRenderScaledExtent } from '../math.js';
+import { kernelMat4Invert, projectionFar, resolveRenderScaledExtent } from '../math.js';
 import type { KernelStandardPipelineFrame } from '../pipeline-types.js';
 import {
   commitTemporalViewHistory,
@@ -52,6 +52,13 @@ import {
   evaluateTemporalViewResetReason,
   type TemporalViewEvaluationInput,
 } from '../temporal-view-math.js';
+import {
+  INSTALL_AFTER_BASE_PASS_VELOCITY_META_KEY,
+  resolveVelocityPassPlan,
+  VELOCITY_PREPASS_POLICY_META_KEY,
+  VelocityOutputPass,
+  type VelocityPassPolicyInput,
+} from './velocity-pass-policy.js';
 
 const GPU_TEX_COPY_SRC = 0x01;
 const GPU_TEX_COPY_DST = 0x02;
@@ -74,42 +81,40 @@ export function getRegisteredSceneVelocitySource(
   return registeredVelocitySourceByTargets.get(targets);
 }
 
-export const FEATURE_SCENE_VELOCITY = 'kernel.scene-velocity';
-const SCENE_VELOCITY_EXTRA_SLOT = 'sceneVelocity';
+import {
+  PREPASS_CENTER_DEPTH_EXTRA_KEY as EARLY_DEPTH_CENTER_EXTRA_SLOT,
+  PREPASS_DISABLED_EXTRA_KEY as EARLY_DEPTH_DISABLED_EXTRA_SLOT,
+  PREPASS_DEPTH_PRIMED_EXTRA_KEY as EARLY_DEPTH_PRIMED_EXTRA_SLOT,
+  FEATURE_SCENE_VELOCITY,
+  SCENE_COVERAGE_EXTRA_KEY as SCENE_COVERAGE_EXTRA_SLOT,
+  SCENE_TEMPORAL_MSAA_EXTRA_KEY as SCENE_TEMPORAL_MSAA_EXTRA_SLOT,
+  SCENE_VELOCITY_DEPTH_EXTRA_KEY as SCENE_VELOCITY_DEPTH_EXTRA_SLOT,
+  SCENE_VELOCITY_EXTRA_KEY as SCENE_VELOCITY_EXTRA_SLOT,
+  TSR_MATERIAL_CLASS_EXTRA_KEY as TSR_MATERIAL_CLASS_EXTRA_SLOT,
+} from '../feature-keys.js';
 
-export { SCENE_VELOCITY_EXTRA_SLOT as SCENE_VELOCITY_EXTRA_KEY };
-
-const SCENE_VELOCITY_DEPTH_EXTRA_SLOT = 'sceneVelocityDepth';
-
-export { SCENE_VELOCITY_DEPTH_EXTRA_SLOT as SCENE_VELOCITY_DEPTH_EXTRA_KEY };
-
-const SCENE_COVERAGE_EXTRA_SLOT = 'sceneCoverage';
-
-export { SCENE_COVERAGE_EXTRA_SLOT as SCENE_COVERAGE_EXTRA_KEY };
-
-const TSR_MATERIAL_CLASS_EXTRA_SLOT = 'tsrMaterialClass';
-
-export { TSR_MATERIAL_CLASS_EXTRA_SLOT as TSR_MATERIAL_CLASS_EXTRA_KEY };
-
-const SCENE_SECONDARY_REACTIVITY_EXTRA_SLOT = 'secondaryReactivity';
-
-export { SCENE_SECONDARY_REACTIVITY_EXTRA_SLOT as SCENE_SECONDARY_REACTIVITY_EXTRA_KEY };
-
-const SCENE_TEMPORAL_MSAA_EXTRA_SLOT = 'msaaTemporal';
-
-export { SCENE_TEMPORAL_MSAA_EXTRA_SLOT as SCENE_TEMPORAL_MSAA_EXTRA_KEY };
-
-const EARLY_DEPTH_CENTER_EXTRA_SLOT = 'prepassCenterDepth';
-
-export { EARLY_DEPTH_CENTER_EXTRA_SLOT as PREPASS_CENTER_DEPTH_EXTRA_KEY };
-
-const EARLY_DEPTH_PRIMED_EXTRA_SLOT = 'prepassDepthPrimed';
-
-export { EARLY_DEPTH_PRIMED_EXTRA_SLOT as PREPASS_DEPTH_PRIMED_EXTRA_KEY };
-
-const EARLY_DEPTH_DISABLED_EXTRA_SLOT = 'prepassDisabled';
-
-export { EARLY_DEPTH_DISABLED_EXTRA_SLOT as PREPASS_DISABLED_EXTRA_KEY };
+export {
+  FEATURE_SCENE_VELOCITY,
+  PREPASS_CENTER_DEPTH_EXTRA_KEY,
+  PREPASS_DEPTH_PRIMED_EXTRA_KEY,
+  PREPASS_DISABLED_EXTRA_KEY,
+  SCENE_COVERAGE_EXTRA_KEY,
+  SCENE_SECONDARY_REACTIVITY_EXTRA_KEY,
+  SCENE_TEMPORAL_MSAA_EXTRA_KEY,
+  SCENE_VELOCITY_DEPTH_EXTRA_KEY,
+  SCENE_VELOCITY_EXTRA_KEY,
+  TSR_MATERIAL_CLASS_EXTRA_KEY,
+} from '../feature-keys.js';
+export {
+  type FullDepthPrepassInput,
+  INSTALL_AFTER_BASE_PASS_VELOCITY_META_KEY,
+  resolveVelocityPassPlan,
+  shouldForceFullDepthPrepass,
+  VELOCITY_PREPASS_POLICY_META_KEY,
+  VelocityOutputPass,
+  type VelocityPassPlan,
+  type VelocityPassPolicyInput,
+} from './velocity-pass-policy.js';
 /** Matches `struct View` in `packages/shader/src/common.wgsl` (without optional light-function tail). */
 export const SCENE_VELOCITY_VIEW_BYTES = 1408;
 
@@ -119,6 +124,8 @@ interface VelocityVariantShaderSet {
   readonly depthPrepass: ShaderProgramId;
   readonly velocityR32: ShaderProgramId;
   readonly velocityRg32: ShaderProgramId | undefined;
+  readonly velocityR32ReadOnly: ShaderProgramId | undefined;
+  readonly velocityRg32ReadOnly: ShaderProgramId | undefined;
   readonly coverage: ShaderProgramId | undefined;
   readonly msaaTemporal: ShaderProgramId | undefined;
 }
@@ -130,9 +137,29 @@ function depthTargetHasStencil(format: GPUTextureFormat | undefined): boolean {
 function buildVelocityDepthAttachment(
   depthTarget: KernelPipelineTargets['sceneDepth'],
   loadOp: 'clear' | 'load',
+  readOnly = false,
 ) {
   if (depthTarget === undefined) return {};
   const hasStencil = depthTargetHasStencil(depthTarget.format);
+  if (readOnly) {
+    // UE 5.9 `FExclusiveDepthStencil::DepthRead_StencilWrite` (`VelocityRendering.cpp:484-492`):
+    // depth is bound read-only while stencil remains writable when a stencil aspect is present.
+    return {
+      depthAttachment: {
+        target: depthTarget,
+        loadOp: 'load' as const,
+        storeOp: 'store' as const,
+        readOnly: true,
+        ...(hasStencil
+          ? {
+              stencilLoadOp: 'load' as const,
+              stencilStoreOp: 'store' as const,
+              stencilReadOnly: false,
+            }
+          : {}),
+      },
+    };
+  }
   if (loadOp === 'clear') {
     return {
       depthAttachment: {
@@ -269,6 +296,8 @@ export interface SceneVelocityDrawItem {
   readonly sceneJointOffset?: number | undefined;
   readonly prevJointsBuf?: BufferId | undefined;
   readonly jointCount?: number | undefined;
+  /** True when `currModel`/`prevModel` left-multiplies the affine blended skin matrix (matching `skin-matrix.wgsl` `params1.z > 0.5`). */
+  readonly skinInLocalSpace?: boolean | undefined;
   /** Optional alpha-masked cutout threshold (`> 0` enables alpha-masked velocity/depth discard). */
   readonly alphaCutoff?: number | undefined;
   /** Optional albedo/baseColor texture bound for alpha-masked velocity discard (`.a`). */
@@ -298,6 +327,8 @@ export interface SceneVelocityDrawItem {
 export interface SceneVelocityKernelFeatureOptions {
   /** When false (WebGL2), skinned velocity uses bounded 128-joint uniform palettes instead of storage buffers. */
   readonly supportsCompute?: boolean | undefined;
+  /** Optional UE 5.9 `EVelocityOutputPass` timing override (`depth-pass` / `base-pass` / `after-base-pass`). */
+  readonly velocityOutputPass?: VelocityOutputPass | undefined;
 }
 
 export interface SceneVelocityKernelFeatureHandle {
@@ -305,6 +336,8 @@ export interface SceneVelocityKernelFeatureHandle {
   setDraws(draws: readonly SceneVelocityDrawItem[], useIndirect?: boolean): void;
   setActive(active: boolean): boolean;
   isActive(): boolean;
+  /** Controls optional UE 5.9 `EVelocityOutputPass` timing override (`undefined` uses graph policy default). */
+  setVelocityOutputPass?(pass: VelocityOutputPass | undefined): boolean;
   /** Controls whether output-res `standard-scene-coverage` is emitted at `renderScale < 1` (true for TAAU, false for TSR). */
   setEmitCoverage(emit: boolean): boolean;
   /** Controls on-demand input-resolution `tsrMaterialClass` emission when compute thin-geometry detection is active. */
@@ -482,6 +515,66 @@ function resolveVelocitySurfaceMipBias(frame: KernelStandardPipelineFrame): numb
   return 0;
 }
 
+function registerReadOnlyVelocityVariants(
+  assets: KernelAssetApi,
+  spec: {
+    readonly code: string;
+    readonly vertexEntryPoint: string;
+    readonly velocityFragmentEntryPoint: string;
+    readonly vertexBufferLayouts: readonly GPUVertexBufferLayout[];
+    readonly maxVertexStreamCount?: number | undefined;
+    readonly depthFormat: GPUTextureFormat;
+    readonly cullMode: GPUCullMode;
+    readonly labelPrefix: string;
+  },
+): {
+  readonly velocityR32ReadOnly: ShaderProgramId | undefined;
+  readonly velocityRg32ReadOnly: ShaderProgramId | undefined;
+} {
+  // UE 5.9 `TStaticDepthStencilState<false, CF_DepthNearOrEqual>` (`VelocityRendering.cpp:1407-1419`).
+  const readOnlyDepthStencil = {
+    format: spec.depthFormat,
+    depthWriteEnabled: false,
+    depthCompare: 'greater-equal' as const,
+  };
+  const streamOpt =
+    spec.maxVertexStreamCount === undefined
+      ? {}
+      : { maxVertexStreamCount: spec.maxVertexStreamCount };
+  const r32RoRes = assets.registerShaderProgram({
+    code: spec.code,
+    vertexEntryPoint: spec.vertexEntryPoint,
+    fragmentEntryPoint: spec.velocityFragmentEntryPoint,
+    layoutFamilyId: 0,
+    vertexBufferLayouts: spec.vertexBufferLayouts,
+    ...streamOpt,
+    colorTargets: [{ format: 'r32uint' }],
+    depthStencil: readOnlyDepthStencil,
+    sampleCount: 1,
+    cullMode: spec.cullMode,
+    primitiveTopology: 'triangle-list',
+    label: `${spec.labelPrefix}.writer-ro`,
+  });
+  const rg32RoRes = assets.registerShaderProgram({
+    code: spec.code,
+    vertexEntryPoint: spec.vertexEntryPoint,
+    fragmentEntryPoint: spec.velocityFragmentEntryPoint,
+    layoutFamilyId: 0,
+    vertexBufferLayouts: spec.vertexBufferLayouts,
+    ...streamOpt,
+    colorTargets: [{ format: 'rg32uint' }],
+    depthStencil: readOnlyDepthStencil,
+    sampleCount: 1,
+    cullMode: spec.cullMode,
+    primitiveTopology: 'triangle-list',
+    label: `${spec.labelPrefix}.writer-rg32-ro`,
+  });
+  return {
+    velocityR32ReadOnly: r32RoRes.ok ? r32RoRes.value : undefined,
+    velocityRg32ReadOnly: rg32RoRes.ok ? rg32RoRes.value : undefined,
+  };
+}
+
 function registerVelocityVariantShaders(
   assets: KernelAssetApi,
   spec: {
@@ -586,10 +679,13 @@ function registerVelocityVariantShaders(
     primitiveTopology: 'triangle-list',
     label: `${spec.labelPrefix}.msaa-temporal`,
   });
+  const roVariants = registerReadOnlyVelocityVariants(assets, spec);
   return {
     depthPrepass: depthRes.value,
     velocityR32: velRes.value,
     velocityRg32: rg32Res.ok ? rg32Res.value : undefined,
+    velocityR32ReadOnly: roVariants.velocityR32ReadOnly,
+    velocityRg32ReadOnly: roVariants.velocityRg32ReadOnly,
     coverage: covRes.ok ? covRes.value : undefined,
     msaaTemporal: msaaRes.ok ? msaaRes.value : undefined,
   };
@@ -603,16 +699,24 @@ function destroyVelocityVariantShaders(
   assets.destroyShaderProgram(set.depthPrepass);
   assets.destroyShaderProgram(set.velocityR32);
   if (set.velocityRg32 !== undefined) assets.destroyShaderProgram(set.velocityRg32);
+  if (set.velocityR32ReadOnly !== undefined) assets.destroyShaderProgram(set.velocityR32ReadOnly);
+  if (set.velocityRg32ReadOnly !== undefined) assets.destroyShaderProgram(set.velocityRg32ReadOnly);
   if (set.coverage !== undefined) assets.destroyShaderProgram(set.coverage);
   if (set.msaaTemporal !== undefined) assets.destroyShaderProgram(set.msaaTemporal);
 }
 
 function selectVariantShaderForMode(
   set: VelocityVariantShaderSet,
-  mode: 'depth' | 'vel-r32' | 'vel-rg32' | 'coverage' | 'msaa',
+  mode: 'depth' | 'vel-r32' | 'vel-rg32' | 'vel-r32-ro' | 'vel-rg32-ro' | 'coverage' | 'msaa',
 ): ShaderProgramId {
   if (mode === 'depth') return set.depthPrepass;
   if (mode === 'vel-rg32') return set.velocityRg32 ?? set.velocityR32;
+  if (mode === 'vel-r32-ro') return set.velocityR32ReadOnly ?? set.velocityR32;
+  if (mode === 'vel-rg32-ro') {
+    return (
+      set.velocityRg32ReadOnly ?? set.velocityRg32 ?? set.velocityR32ReadOnly ?? set.velocityR32
+    );
+  }
   if (mode === 'coverage') return set.coverage ?? set.velocityR32;
   if (mode === 'msaa') return set.msaaTemporal ?? set.velocityR32;
   return set.velocityR32;
@@ -634,6 +738,50 @@ function emitVelocityIndexedOrIndirect(
   } else {
     pass.drawIndexed(it.indexCount, instCount, it.firstIndex ?? 0, 0, 0);
   }
+}
+
+function resolveFeatureVelocityPlan(
+  targets: KernelPipelineTargets,
+  opts: {
+    readonly hasCoveragePass: boolean;
+    readonly emitMaterialClassification: boolean;
+    readonly prepassCenterDepth: KernelPipelineTargets['sceneDepth'];
+    readonly prepassDisabled: boolean;
+    readonly msaaTemporalTarget: KernelPipelineTargets['sceneDepth'];
+    readonly useIndirectDraws: boolean;
+    readonly velocityOutputPass: VelocityOutputPass | undefined;
+  },
+) {
+  const graphPolicy = targets.extraMeta?.[VELOCITY_PREPASS_POLICY_META_KEY] as
+    | VelocityPassPolicyInput
+    | undefined;
+  return resolveVelocityPassPlan({
+    ...graphPolicy,
+    basePassOutputsVelocity:
+      targets.extras?.deferredGbufVelocity !== undefined ||
+      graphPolicy?.basePassOutputsVelocity === true,
+    earlyMaskingOrCoverage:
+      opts.hasCoveragePass ||
+      opts.emitMaterialClassification ||
+      graphPolicy?.earlyMaskingOrCoverage === true,
+    prepassCenterDepth:
+      opts.prepassCenterDepth !== undefined || graphPolicy?.prepassCenterDepth === true,
+    prepassDisabled: opts.prepassDisabled || graphPolicy?.prepassDisabled === true,
+    hasMsaaTemporalTarget:
+      opts.msaaTemporalTarget !== undefined || graphPolicy?.hasMsaaTemporalTarget === true,
+    hasSceneDepth: targets.sceneDepth !== undefined,
+    gpuDrivenVelocity: opts.useIndirectDraws || graphPolicy?.gpuDrivenVelocity === true,
+    requestedVelocityOutputPass:
+      opts.velocityOutputPass ?? graphPolicy?.requestedVelocityOutputPass,
+  });
+}
+
+function isVelocityDrawDrawable(
+  item: SceneVelocityDrawItem | undefined,
+  cullMask: number,
+): item is SceneVelocityDrawItem {
+  if (item === undefined || (item.indexCount <= 0 && item.vertexCount <= 0)) return false;
+  return item.renderLayers === undefined || (item.renderLayers & cullMask) >>> 0 !== 0;
 }
 
 export function createSceneVelocityKernelFeature(
@@ -751,10 +899,23 @@ export function createSceneVelocityKernelFeature(
     ? coverageShaderRes.value
     : undefined;
 
+  const defaultRoVariants = registerReadOnlyVelocityVariants(assets, {
+    code: SCENE_VELOCITY_WRITER_WGSL,
+    vertexEntryPoint: 'vs_scene_velocity',
+    velocityFragmentEntryPoint: 'fs_scene_velocity',
+    vertexBufferLayouts: VELOCITY_VERTEX_LAYOUTS,
+    maxVertexStreamCount: 1,
+    depthFormat: 'depth32float',
+    cullMode: 'none',
+    labelPrefix: 'kernel.scene-velocity',
+  });
+
   const rigidShaders: VelocityVariantShaderSet = {
     depthPrepass: depthPrepassShader,
     velocityR32: velocityShader,
     velocityRg32: velocityRg32Shader,
+    velocityR32ReadOnly: defaultRoVariants.velocityR32ReadOnly,
+    velocityRg32ReadOnly: defaultRoVariants.velocityRg32ReadOnly,
     coverage: coverageShader,
     msaaTemporal: msaaTemporalShader,
   };
@@ -1008,6 +1169,7 @@ export function createSceneVelocityKernelFeature(
   };
 
   let active = false;
+  let velocityOutputPass: VelocityOutputPass | undefined = options.velocityOutputPass;
   let emitCoverage = true;
   let emitDepthVelocity = false;
   let emitMaterialClassification = false;
@@ -1173,7 +1335,9 @@ export function createSceneVelocityKernelFeature(
         drawUboF32[96] = item.flipY === true ? 1 : 0;
         drawUboF32[97] = item.alphaMaskTextureId !== undefined ? 1 : 0;
         drawUboF32[98] =
-          ((item.alphaTextureChannel ?? 3) & 3) | (((item.materialClass ?? 0) & 7) << 2);
+          ((item.alphaTextureChannel ?? 3) & 3) |
+          (((item.materialClass ?? 0) & 7) << 2) |
+          (item.skinInLocalSpace === true ? 32 : 0);
         drawUboF32[99] = item.hasPixelAnimation === true ? 1 : 0;
         drawUboF32[100] = item.sceneJointOffset ?? 0;
       };
@@ -1338,23 +1502,22 @@ export function createSceneVelocityKernelFeature(
         defaultMaterialSampler: SamplerId | undefined,
         currElapsed: number,
         prevElapsed: number,
+        dynamicOnly = false,
       ): void => {
         const invRw = 1 / Math.max(1, rw);
         const invRh = 1 / Math.max(1, rh);
-        const separateCovBg = hasCoveragePass && (rw !== outW || rh !== outH);
+        const separateCovBg = !dynamicOnly && hasCoveragePass && (rw !== outW || rh !== outH);
         const invOutW = 1 / Math.max(1, outW);
         const invOutH = 1 / Math.max(1, outH);
         const clPlan = frame.clusterLodMainPlan;
         indexClusterDraws(clPlan);
         for (let i = 0; i < draws.length; i++) {
           const item = draws[i];
-          if (item === undefined || (item.indexCount <= 0 && item.vertexCount <= 0)) continue;
-          if (item.renderLayers !== undefined && (item.renderLayers & cullMask) >>> 0 === 0) {
-            continue;
-          }
+          if (!isVelocityDrawDrawable(item, cullMask)) continue;
           const clDraw = item.objectId !== undefined ? clDrawsByObj.get(item.objectId) : undefined;
           if (clDraw === null) continue;
           if (clDraw !== undefined) {
+            if (dynamicOnly && !needsVelocity(item)) continue;
             const effMotionValid = item.motionValid && !clDraw.cutChanged;
             const effWriteVel = item.writeVelocity || clDraw.cutChanged;
             const meshField = clDraw.hasSplitStreams
@@ -1424,6 +1587,7 @@ export function createSceneVelocityKernelFeature(
             selected.clusterDraw = fallback.clusterDraw = clDraw;
             continue;
           }
+          if (dynamicOnly && !needsVelocity(item)) continue;
           const kind = classifyVelocityDrawKind(item);
           emitPreparedVelEntry(
             res,
@@ -1528,6 +1692,7 @@ export function createSceneVelocityKernelFeature(
       const prepareDraws = (
         frame: KernelStandardPipelineFrame,
         res: KernelGraphFrameResources,
+        dynamicOnly = false,
       ): void => {
         preparedStatic.length = 0;
         if (instanceDepth) instanceDepth.length = 0;
@@ -1565,7 +1730,7 @@ export function createSceneVelocityKernelFeature(
         kernelMat4Invert(jitteredVp, invVpScratch);
 
         const near = frame.camera.near ?? 0.1;
-        const rawFar = frame.camera.far ?? 1000;
+        const rawFar = projectionFar(frame.camera) ?? 1000;
         const isOrtho =
           frame.camera.projection === 'orthographic' || (frame.camera.proj?.[15] ?? 0) > 0.5;
         const safeFar = Number.isFinite(rawFar) ? rawFar : isOrtho ? near + 1000 : 0;
@@ -1603,9 +1768,10 @@ export function createSceneVelocityKernelFeature(
           frame.defaultMaterialSampler,
           currElapsed,
           prevElapsed,
+          dynamicOnly,
         );
         prepareDynamicIndirectArgs();
-        prepareCoverageIndirectArgs();
+        if (!dynamicOnly) prepareCoverageIndirectArgs();
 
         pendingUnjitteredVp.set(unjitteredVp);
         pendingElapsedSeconds = currElapsed;
@@ -1683,7 +1849,7 @@ export function createSceneVelocityKernelFeature(
       const emitList = (
         pass: KernelGraphRasterEncoder,
         list: readonly PreparedVelDraw[],
-        mode: 'depth' | 'vel-r32' | 'vel-rg32' | 'msaa',
+        mode: 'depth' | 'vel-r32' | 'vel-rg32' | 'vel-r32-ro' | 'vel-rg32-ro' | 'msaa',
         depthFormat: GPUTextureFormat,
         indirect: boolean,
         recovery = false,
@@ -2032,6 +2198,81 @@ export function createSceneVelocityKernelFeature(
         });
       };
 
+      const installAfterBasePassVelocityPass = (): Result<void, KernelError> => {
+        const velTexRes = builder.importTexture(
+          'standard-scene-velocity',
+          {
+            format: useRg32 ? 'rg32uint' : 'r32uint',
+            ...extentDesc,
+          },
+          (frame) => ensureVelocityTex(frame, useRg32),
+        );
+        if (!velTexRes.ok) return velTexRes;
+        const velTex = velTexRes.value;
+        targets.setExtra?.(SCENE_VELOCITY_EXTRA_SLOT, velTex);
+        registeredVelocitySourceByTargets.set(targets, {
+          getVelocityViewBytes: () => viewUboBytes,
+          isHistoryValid: () => frameHistoryValid,
+        });
+        const depthTarget = targets.sceneDepth;
+        const depthFormat: GPUTextureFormat = depthTarget?.format ?? 'depth32float';
+        return builder.addRasterPass('standard-depth-velocity', {
+          when: (frame) => !frame.compositeOnly && active,
+          colorAttachments: [
+            {
+              target: velTex,
+              loadOp: 'clear',
+              storeOp: 'store',
+              clearColor: [0, 0, 0, 0],
+            },
+          ],
+          ...buildVelocityDepthAttachment(depthTarget, 'load', true),
+          prepare(frame, res) {
+            if (!active) return;
+            prepareDraws(frame, res, true);
+          },
+          encode(pass, frame) {
+            if (!active) return;
+            const { width: rw, height: rh } = resolveRenderScaledExtent(
+              frame.width,
+              frame.height,
+              frame.renderScale,
+              frame.fixedSceneScale,
+            );
+            pass.setViewport(0, 0, rw, rh, 0, 1);
+            pass.setScissor(0, 0, rw, rh);
+            emitList(
+              pass,
+              preparedDynamic,
+              useRg32 ? 'vel-rg32-ro' : 'vel-r32-ro',
+              depthFormat,
+              useIndirectDraws,
+            );
+            pendingCommitReady = true;
+          },
+        });
+      };
+
+      const velocityPlan = resolveFeatureVelocityPlan(targets, {
+        hasCoveragePass,
+        emitMaterialClassification,
+        prepassCenterDepth,
+        prepassDisabled,
+        msaaTemporalTarget,
+        useIndirectDraws,
+        velocityOutputPass,
+      });
+      if (velocityPlan.outputPass === VelocityOutputPass.BasePass) {
+        return ok(undefined);
+      }
+      if (velocityPlan.useAfterBasePassReadOnly) {
+        targets.setExtraMeta?.(
+          INSTALL_AFTER_BASE_PASS_VELOCITY_META_KEY,
+          installAfterBasePassVelocityPass,
+        );
+        return ok(undefined);
+      }
+
       // Case 3a (WebGPU 4x MSAA with temporal/motionBlur): write 4x sceneDepth + 4x rgba16float
       // `scene-temporal-msaa` in one pass, then `forward-screen-depth-resolve` resolves depth + motion.
       const primaryRes =
@@ -2074,6 +2315,7 @@ export function createSceneVelocityKernelFeature(
               frame.width,
               frame.height,
               frame.renderScale,
+              frame.fixedSceneScale,
             );
             pass.setViewport(0, 0, rw, rh, 0, 1);
             pass.setScissor(0, 0, rw, rh);
@@ -2143,6 +2385,11 @@ export function createSceneVelocityKernelFeature(
     },
     isActive(): boolean {
       return active;
+    },
+    setVelocityOutputPass(next: VelocityOutputPass | undefined): boolean {
+      if (velocityOutputPass === next) return false;
+      velocityOutputPass = next;
+      return true;
     },
     setEmitCoverage(emit: boolean): boolean {
       if (emitCoverage === emit) return false;

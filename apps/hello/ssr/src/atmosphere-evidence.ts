@@ -1,6 +1,6 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { cloudMaterialDecoder, cloudMaterialKind, createCloudCookers } from '@forgeax/engine-render/authoring';
-import { ok } from '@forgeax/engine-types';
+import { cloudMaterialKind, cloudMaterialInstanceKind } from '@forgeax/engine-render/authoring';
+import { skyMaterialGuid } from '../assets/sky.pack.ts';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 
 import { ANTIALIAS_NONE, ANTIALIAS_TAA, Atmosphere, Camera, CameraView, DynamicResolution, VolumetricCloudLayer, DirectionalLight, Fog, Materials, MeshFilter, MeshRenderer, VolumetricFog } from '@forgeax/engine-render';
@@ -24,56 +24,43 @@ export interface AtmosphereEvidenceSettings {
 export async function atmosphereEvidenceControls(world: World, assets: AssetRegistry, scene: {
   atmosphere?: EntityHandle; sun?: EntityHandle; camera?: EntityHandle;
 }) {
-  const unexpectedCloudCompile = async (): Promise<never> => {
-    throw new Error('Uniform cloud preparation does not compile shaders');
+  const loadCloud = async () => {
+    const material = (await assets.load(assets.parseGuid(skyMaterialGuid), cloudMaterialKind)).unwrap();
+    try {
+      const { parameterIdentity } = assets.read(material).unwrap();
+      const instance = assets.create(cloudMaterialInstanceKind, {
+        kind: 'cloud-material-instance', version: 2, material: skyMaterialGuid,
+        parameterIdentity, overrides: {},
+      }).unwrap();
+      return { material, materialInstance: instance };
+    } catch (error) {
+      assets.release(material).unwrap();
+      throw error;
+    }
   };
-  const [cloudCooker] = createCloudCookers({
-    loadSource: unexpectedCloudCompile,
-    compilerIdentity: unexpectedCloudCompile,
-    compile: unexpectedCloudCompile,
-  });
-  const cloudDraft = await cloudCooker.cook({
-    guid: '019a50a5-0000-7000-8000-000000000004',
-    sourcePath: 'environment-cloud.pack.ts',
-    source: {
-      version: 1,
-      model: { kind: 'uniform', sample: {
-        extinctionPerMeter: 0.00012,
-        albedo: [1, 1, 1],
-        emissivePerMeter: [0, 0, 0],
-        materialAO: 1,
-      } },
-      parameters: {},
-    },
-  });
-  const uniformCloud = (await cloudMaterialDecoder.decoder.decode({
-    envelope: { guid: cloudDraft.guid, kind: cloudDraft.payload.kind, payload: cloudDraft.payload, refs: cloudDraft.refs, artifacts: {} },
-    artifacts: { read: async () => ok(new Uint8Array()) },
-    signal: new AbortController().signal,
-  })).unwrap();
-
-  assets.installDecoder(cloudMaterialKind, cloudMaterialDecoder.decoder);
-  const cloudMaterial = assets.create(cloudMaterialKind, uniformCloud).unwrap();
+  let cloud: Awaited<ReturnType<typeof loadCloud>> | undefined;
   const cubeHandle = assets.create(BUILTIN_CUBE).unwrap();
   let secondCamera: EntityHandle | undefined;
   let panel: EntityHandle | undefined;
   let volume: EntityHandle | undefined;
   let elevation=60, azimuth=0;
-  return (settings: AtmosphereEvidenceSettings) => {
+  const setMultipleViews = (camera: EntityHandle, enabled?: boolean) => {
+    if (enabled === undefined) return;
+    if (secondCamera !== undefined) { world.despawn(secondCamera).unwrap(); secondCamera = undefined; }
+    if (world.hasComponent(camera, CameraView)) world.removeComponent(camera, CameraView).unwrap();
+    if (enabled) {
+      world.addComponent(camera, { component: CameraView, data: { viewport: [0, 0, 0.5, 1] } }).unwrap();
+      secondCamera = world.spawn(
+        { component: Transform, data: { pos: [0, 2000, 0] } },
+        { component: Camera, data: { ...world.get(camera, Camera).unwrap() } },
+        { component: CameraView, data: { viewport: [0.5, 0, 0.5, 1], order: 1 } },
+      ).unwrap();
+    }
+  };
+  return async (settings: AtmosphereEvidenceSettings) => {
     const {atmosphere, sun, camera}=scene;
     if (atmosphere===undefined || sun===undefined || camera===undefined) throw new Error('Use fixture=atmosphere');
-    if (settings.multipleViews !== undefined) {
-      if (secondCamera !== undefined) { world.despawn(secondCamera).unwrap(); secondCamera = undefined; }
-      if (world.hasComponent(camera, CameraView)) world.removeComponent(camera, CameraView).unwrap();
-      if (settings.multipleViews) {
-        world.addComponent(camera, { component: CameraView, data: { viewport: [0, 0, 0.5, 1] } }).unwrap();
-        secondCamera = world.spawn(
-          { component: Transform, data: { pos: [0, 2000, 0] } },
-          { component: Camera, data: { ...world.get(camera, Camera).unwrap() } },
-          { component: CameraView, data: { viewport: [0.5, 0, 0.5, 1], order: 1 } },
-        ).unwrap();
-      }
-    }
+    setMultipleViews(camera, settings.multipleViews);
     if (settings.cameraCut) world.set(camera, Camera, { historyVersion: world.get(camera, Camera).unwrap().historyVersion + 1 }).unwrap();
     if (settings.dynamicScale !== undefined) {
       if (world.hasComponent(camera, DynamicResolution)) world.removeComponent(camera, DynamicResolution).unwrap();
@@ -100,11 +87,27 @@ export async function atmosphereEvidenceControls(world: World, assets: AssetRegi
     if (settings.orthographic!==undefined) world.set(camera,Camera,{projection:settings.orthographic?1:0,left:-500,right:500,bottom:-500,top:500}).unwrap();
     if (settings.shadows!==undefined) world.set(sun,DirectionalLight,{castShadow:settings.shadows,shadowDistance:25000,mapSize:1024}).unwrap();
     if (settings.mie!==undefined) world.set(atmosphere,Atmosphere,{mieScattering:settings.mie}).unwrap();
-    if (settings.clouds!==undefined) {
-      if (settings.clouds) world.addComponent(atmosphere,{component:VolumetricCloudLayer,data:{material:cloudMaterial,bottomMeters:1200,thicknessMeters:800,extinctionOverridePerMeter:.00012*.55}}).unwrap();
-      else world.removeComponent(atmosphere,VolumetricCloudLayer).unwrap();
+    if (settings.clouds && !cloud) {
+      const handles = await loadCloud();
+      const added = world.addComponent(atmosphere, {
+        component: VolumetricCloudLayer, data: { ...handles, bottomMeters: 1200, thicknessMeters: 800 },
+      });
+      if (!added.ok) {
+        assets.release(handles.materialInstance).unwrap();
+        assets.release(handles.material).unwrap();
+        throw added.error;
+      }
+      cloud = handles;
+    } else if (settings.clouds === false && cloud) {
+      world.removeComponent(atmosphere, VolumetricCloudLayer).unwrap();
+      assets.release(cloud.materialInstance).unwrap();
+      assets.release(cloud.material).unwrap();
+      cloud = undefined;
     }
-    if (settings.cloudCoverage!==undefined) world.set(atmosphere,VolumetricCloudLayer,{extinctionOverridePerMeter:.00012*settings.cloudCoverage}).unwrap();
+    if (settings.cloudCoverage !== undefined) {
+      if (!cloud) throw new Error('Enable the cloud before setting coverage');
+      assets.update(cloud.materialInstance, { overrides: { coverage: settings.cloudCoverage } }).unwrap();
+    }
     if (settings.fog!==undefined) {
       if (settings.fog) world.addComponent(atmosphere,{component:Fog,data:{color:[0,0,0],density:.00004,heightFalloff:.001,maxOpacity:.9}}).unwrap();
       else world.removeComponent(atmosphere,Fog).unwrap();

@@ -490,6 +490,8 @@ interface ResolvedCookerCacheState {
   readonly keys: readonly string[];
   readonly identities: ReadonlyMap<string, string | undefined>;
   readonly scoped: ReadonlyMap<string, NonNullable<NativeCooker['cacheScope']>>;
+  readonly emptyScopeOf: Map<string, Promise<readonly string[] | undefined>>;
+  readonly scopeIdentities: Map<string, Promise<string | undefined>>;
 }
 
 async function resolveCookerCacheState(
@@ -511,7 +513,45 @@ async function resolveCookerCacheState(
     }),
   );
   const keys = [...identities.keys()].sort();
-  return { keys, identities, scoped };
+  return {
+    keys,
+    identities,
+    scoped,
+    emptyScopeOf: new Map(),
+    scopeIdentities: new Map(),
+  };
+}
+
+function memoizedScopeIdentity(
+  state: ResolvedCookerCacheState,
+  key: string,
+  scope: NonNullable<NativeCooker['cacheScope']>,
+  items: readonly string[],
+): Promise<string | undefined> {
+  const memoKey = `${key}\0${JSON.stringify(items)}`;
+  let pending = state.scopeIdentities.get(memoKey);
+  if (pending === undefined) {
+    pending = Promise.resolve()
+      .then(() => scope.identity(items))
+      .catch(() => undefined);
+    state.scopeIdentities.set(memoKey, pending);
+  }
+  return pending;
+}
+
+function memoizedEmptyScopeOf(
+  state: ResolvedCookerCacheState,
+  key: string,
+  scope: NonNullable<NativeCooker['cacheScope']>,
+): Promise<readonly string[] | undefined> {
+  let pending = state.emptyScopeOf.get(key);
+  if (pending === undefined) {
+    pending = Promise.resolve()
+      .then(() => scope.of([]))
+      .catch(() => undefined);
+    state.emptyScopeOf.set(key, pending);
+  }
+  return pending;
 }
 
 async function cookerCacheMatches(
@@ -529,9 +569,7 @@ async function cookerCacheMatches(
     if (scope !== undefined && Object.hasOwn(record.cookerScopes, key)) {
       const items = record.cookerScopes[key];
       if (items === undefined) return false;
-      const scopeId = await Promise.resolve()
-        .then(() => scope.identity(items))
-        .catch(() => undefined);
+      const scopeId = await memoizedScopeIdentity(current, key, scope, items);
       if (scopeId === undefined || scopeId !== record.cookerScopeIdentities[key]) return false;
     } else {
       const currentId = current.identities.get(key);
@@ -561,16 +599,19 @@ async function captureCookerCacheEvidence(
   );
   for (const [key, scope] of cookerState.scoped) {
     const matching = prepared.product.product.assets.filter((asset) => asset.kind === key);
-    const items = await Promise.resolve()
-      .then(() =>
-        scope.of(matching.map((asset) => ({ payload: asset.payload, artifacts: asset.artifacts }))),
-      )
-      .catch(() => undefined);
+    const items =
+      matching.length === 0
+        ? await memoizedEmptyScopeOf(cookerState, key, scope)
+        : await Promise.resolve()
+            .then(() =>
+              scope.of(
+                matching.map((asset) => ({ payload: asset.payload, artifacts: asset.artifacts })),
+              ),
+            )
+            .catch(() => undefined);
     if (items !== undefined) {
       const sorted = [...new Set(items)].sort();
-      const id = await Promise.resolve()
-        .then(() => scope.identity(sorted))
-        .catch(() => undefined);
+      const id = await memoizedScopeIdentity(cookerState, key, scope, sorted);
       cookerScopes[key] = sorted;
       cookerScopeIdentities[key] = id;
       if (id === undefined) cacheable = false;
@@ -666,12 +707,38 @@ function wrapAuthoredCookers(
     return workspaceTimingEnabled() ? timeAuthoredPackRecipe(stage, key, input, invoke) : invoke();
   };
   return rawCookers.map((cooker) => {
-    const { discover, cacheIdentity } = cooker;
+    const { discover, cacheIdentity, cacheScope } = cooker;
+    // Memoize cache identity & scope identities within one single publication generation
+    // so cooker state resolution, product cache lookup, and evidence capture share one hash pass.
+    let cachedIdentity: ReturnType<NonNullable<NativeCooker['cacheIdentity']>> | undefined;
+    const scopeIdentityMemo = new Map<string, Promise<string>>();
+    const wrappedScope =
+      cacheScope === undefined
+        ? undefined
+        : {
+            of: cacheScope.of.bind(cacheScope),
+            identity: (scope: readonly string[]) => {
+              const memoKey = JSON.stringify(scope);
+              let pending = scopeIdentityMemo.get(memoKey);
+              if (pending === undefined) {
+                pending = Promise.resolve().then(() => cacheScope.identity(scope));
+                scopeIdentityMemo.set(memoKey, pending);
+              }
+              return pending;
+            },
+          };
     return {
       key: cooker.key,
       ...(cooker.concurrency === undefined ? {} : { concurrency: cooker.concurrency }),
-      ...(cacheIdentity === undefined ? {} : { cacheIdentity: () => cacheIdentity.call(cooker) }),
-      ...(cooker.cacheScope === undefined ? {} : { cacheScope: cooker.cacheScope }),
+      ...(cacheIdentity === undefined
+        ? {}
+        : {
+            cacheIdentity: () => {
+              cachedIdentity ??= cacheIdentity.call(cooker);
+              return cachedIdentity;
+            },
+          }),
+      ...(wrappedScope === undefined ? {} : { cacheScope: wrappedScope }),
       ...(discover === undefined
         ? {}
         : {
@@ -881,6 +948,9 @@ async function produceDirtyScriptableBatch(
       ...(context.opts.ddc?.buildCacheSeedRoot === undefined
         ? {}
         : { buildCacheSeedRoot: context.opts.ddc.buildCacheSeedRoot }),
+      ...(context.opts.ddc?.buildCacheSharedRoot === undefined
+        ? {}
+        : { buildCacheSharedRoot: context.opts.ddc.buildCacheSharedRoot }),
       ...(context.opts.ddc?.identityRoot === undefined
         ? {}
         : { cacheIdentityRoot: context.opts.ddc.identityRoot }),

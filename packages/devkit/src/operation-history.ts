@@ -11,7 +11,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   type ArtifactRef,
@@ -25,6 +25,10 @@ import { sha256 } from '@forgeax/engine-types';
 import { createEvidenceHistoryTools } from './evidence-reference.js';
 import { writeFileAtomic } from './filesystem-path.js';
 
+export type OperationHistoryArtifact = ArtifactRef & {
+  available: boolean;
+  unavailableReason?: string;
+};
 export interface OperationHistoryEntry {
   schemaVersion: 1;
   id: string;
@@ -37,7 +41,7 @@ export interface OperationHistoryEntry {
   args: JsonValue;
   result?: JsonValue;
   failure?: JsonValue;
-  artifacts: (ArtifactRef & { available: boolean; unavailableReason?: string })[];
+  artifacts: OperationHistoryArtifact[];
 }
 export type OperationHistorySummary = Omit<
   OperationHistoryEntry,
@@ -58,7 +62,149 @@ const MAX_IMAGE = 32 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES = 200;
 const DEFAULT_MAX_BYTES = 256 * 1024 * 1024;
 const DATA_PNG_PREFIX = 'data:image/png;base64,';
+const PNG_MAGIC_HEX = '89504e470d0a1a0a';
 const digest = (bytes: Uint8Array) => `sha256:${sha256(bytes)}`;
+
+interface ExtractedInlinePng {
+  readonly bytes: Buffer;
+  readonly digest: string;
+  readonly dataUrl: string;
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function isPreviewCaptureOperation(operation: string, args: unknown): boolean {
+  if (operation === 'view.workspace.preview.capture' || operation === 'engine.preview.capture') {
+    return true;
+  }
+  if (operation !== 'view.workspace.call') return false;
+  return asPlainRecord(args)?.operation === 'preview.capture';
+}
+
+function readPreviewCaptureOptions(
+  operation: string,
+  args: unknown,
+): { readonly includeImage: boolean; readonly output?: string } {
+  const rootArgs = asPlainRecord(args);
+  const nested = operation === 'view.workspace.call' ? asPlainRecord(rootArgs?.args) : rootArgs;
+  const includeImage = nested?.includeImage === true;
+  const rawOutput = typeof nested?.output === 'string' ? nested.output.trim() : '';
+  return rawOutput.length > 0 ? { includeImage, output: rawOutput } : { includeImage };
+}
+
+function extractInlinePngFromResult(result: unknown): ExtractedInlinePng | undefined {
+  const rec = asPlainRecord(result);
+  const rawPng = rec?.png;
+  if (typeof rawPng !== 'string' || !rawPng.startsWith(DATA_PNG_PREFIX)) return undefined;
+  const b64 = rawPng.slice(DATA_PNG_PREFIX.length);
+  if (b64.length > Math.ceil((MAX_IMAGE * 4) / 3) + 8) return undefined;
+  const bytes = Buffer.from(b64, 'base64');
+  if (bytes.length === 0 || bytes.length > MAX_IMAGE) return undefined;
+  if (bytes.subarray(0, 8).toString('hex') !== PNG_MAGIC_HEX) return undefined;
+  return { bytes, digest: digest(bytes), dataUrl: rawPng };
+}
+
+function collectEntryArtifacts<T>(terminal: ToolTerminal<T>): OperationHistoryArtifact[] {
+  const sourceArtifacts = terminal.artifacts.slice(0, 64);
+  const inlinePng =
+    terminal.outcome === 'succeeded' ? extractInlinePngFromResult(terminal.result) : undefined;
+  if (
+    inlinePng !== undefined &&
+    !sourceArtifacts.some((ref) => ref.mediaType === 'image/png' || ref.kind === 'png')
+  ) {
+    sourceArtifacts.push({
+      kind: 'png',
+      uri: inlinePng.dataUrl,
+      mediaType: 'image/png',
+      digest: inlinePng.digest,
+    });
+  }
+  return sourceArtifacts.slice(0, 64).map((ref) => ({ ...ref, available: false }));
+}
+
+async function finalizePreviewCaptureTerminal<T>(
+  root: string,
+  operation: string,
+  args: unknown,
+  entry: OperationHistoryEntry,
+  terminal: ToolTerminal<T>,
+): Promise<ToolTerminal<T>> {
+  if (terminal.outcome !== 'succeeded') return terminal;
+  const inlinePng = extractInlinePngFromResult(terminal.result);
+  const resultRecord = asPlainRecord(terminal.result);
+  if (
+    inlinePng === undefined ||
+    resultRecord === undefined ||
+    !isPreviewCaptureOperation(operation, args)
+  ) {
+    return terminal;
+  }
+  const compacted = await compactPreviewCaptureResult(
+    root,
+    operation,
+    args,
+    entry,
+    resultRecord,
+    inlinePng,
+  );
+  entry.result = project(compacted.nextResult);
+  return {
+    ...terminal,
+    result: compacted.nextResult as T,
+    artifacts: compacted.artifacts.length > 0 ? compacted.artifacts : terminal.artifacts,
+  };
+}
+
+async function compactPreviewCaptureResult(
+  root: string,
+  operation: string,
+  args: unknown,
+  entry: OperationHistoryEntry,
+  result: Record<string, unknown>,
+  inlinePng: ExtractedInlinePng,
+): Promise<{ readonly nextResult: Record<string, unknown>; readonly artifacts: ArtifactRef[] }> {
+  const { includeImage, output } = readPreviewCaptureOptions(operation, args);
+  let outputPath: string | undefined;
+  if (output !== undefined) {
+    outputPath = resolve(root, output);
+    await mkdir(dirname(outputPath), { recursive: true });
+    await writeFileAtomic(outputPath, inlinePng.bytes);
+  }
+  const persistedIndex = Math.max(
+    0,
+    entry.artifacts.findIndex((item) => item.available && item.digest === inlinePng.digest),
+  );
+  const persisted = entry.artifacts[persistedIndex];
+  const historyUri = persisted?.uri ?? `artifacts/${persistedIndex}.png`;
+  const artifactSummary: Record<string, unknown> = {
+    artifactId: `${entry.id}:${persistedIndex}`,
+    operationId: entry.id,
+    index: persistedIndex,
+    uri: outputPath ?? historyUri,
+    historyUri,
+    mediaType: 'image/png',
+    digest: inlinePng.digest,
+    byteLength: inlinePng.bytes.byteLength,
+    ...(typeof result.width === 'number' ? { width: result.width } : {}),
+    ...(typeof result.height === 'number' ? { height: result.height } : {}),
+    ...(outputPath === undefined ? {} : { outputPath }),
+  };
+  const { png: _omittedPng, ...rest } = result;
+  const nextResult: Record<string, unknown> = {
+    ...rest,
+    historyId: entry.id,
+    artifact: artifactSummary,
+    ...(includeImage ? { png: inlinePng.dataUrl } : { pngOmitted: true }),
+  };
+  const artifacts: ArtifactRef[] = entry.artifacts
+    .filter((item) => item.available)
+    .map(({ available: _available, unavailableReason: _reason, ...ref }) => ref);
+  return { nextResult, artifacts };
+}
 
 function positiveBound(value: number | undefined, envKey: string, fallback: number, min: number) {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= min) return value;
@@ -388,9 +534,7 @@ export async function createOperationHistoryStore(
       entry.durationMs = Date.now() - started;
       if (terminal.outcome === 'succeeded') entry.result = project(terminal.result);
       else entry.failure = project(terminal.failure);
-      entry.artifacts = terminal.artifacts
-        .slice(0, 64)
-        .map((ref) => ({ ...ref, available: false }));
+      entry.artifacts = collectEntryArtifacts(terminal);
       for (const [index, artifact] of entry.artifacts.entries()) {
         if (artifact.mediaType !== 'image/png' && artifact.kind !== 'png') continue;
         try {
@@ -411,7 +555,7 @@ export async function createOperationHistoryStore(
             if (bytes.length > MAX_IMAGE) throw new Error('Screenshot exceeds 32 MiB');
           }
           if (digest(bytes) !== artifact.digest) throw new Error('Producer image digest mismatch');
-          if (bytes.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a')
+          if (bytes.subarray(0, 8).toString('hex') !== PNG_MAGIC_HEX)
             throw new Error('Producer image is not PNG');
           const folder = join(directory, entry.id, 'artifacts');
           await mkdir(folder, { recursive: true });
@@ -425,6 +569,7 @@ export async function createOperationHistoryStore(
           artifact.unavailableReason = error instanceof Error ? error.message : String(error);
         }
       }
+      terminal = await finalizePreviewCaptureTerminal(root, operation, args, entry, terminal);
       await save(entry);
       await enforceRetention(entry.id).catch(() => {});
       onRecorded?.(entry.id);

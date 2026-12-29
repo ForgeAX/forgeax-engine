@@ -2164,6 +2164,7 @@ export abstract class RapierDerivedWorld extends RapierNativeQueries {
   }
 
   protected publishDerivedCandidates(): void {
+    if (this.derivedCandidates.size === 0) return;
     // Publish queued preparation slots that still own their Body.
     for (const candidate of this.derivedCandidates.values()) {
       if (candidate.state !== 'queued') continue;
@@ -2188,6 +2189,7 @@ export abstract class RapierDerivedWorld extends RapierNativeQueries {
   }
 
   protected retireDerivedBodies(): void {
+    if (this.retiredDerivedBodies.length === 0) return;
     for (const body of this.retiredDerivedBodies.splice(0)) {
       const retained = new Set(
         this.derivedBodies.get(body.entity)?.shapes.flatMap(derivedShapeHandles),

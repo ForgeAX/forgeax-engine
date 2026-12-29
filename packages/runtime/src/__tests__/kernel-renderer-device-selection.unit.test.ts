@@ -32,7 +32,8 @@ vi.mock('../asset-contributions', () => ({
   installDefaultAssetDecoders: mocks.installDefaultAssetDecoders,
 }));
 
-import { createKernelRenderer } from '../createKernelRenderer';
+import { createKernelRenderer, type KernelFrameTimingHandle } from '../createKernelRenderer';
+import { createCompatTimingRetentionController } from '../kernel-compat-timings';
 
 function makeOwnedHost(backend: 'webgpu' | 'webgl2') {
   return {
@@ -73,6 +74,115 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe('GPU timing pool and receipt retention', () => {
+  it.each([
+    {},
+    { maxFramesInFlight: 3, maxPassesPerFrame: 64, retentionFrames: 3 },
+  ])('keeps every admitted ticket while prior reads are pending with %o', async (gpuPassTiming) => {
+    const capacity = gpuPassTiming.maxFramesInFlight ?? 8;
+    const passCapacity = gpuPassTiming.maxPassesPerFrame ?? 256;
+    const owned = makeOwnedHost('webgpu');
+    const enablePassTiming = vi.fn(() => true);
+    const takeFrameTiming = vi.fn<() => KernelFrameTimingHandle | undefined>();
+    mocks.createKernelRenderHostForCanvas.mockResolvedValue(
+      ok({
+        ...owned,
+        host: {
+          ...owned.host,
+          inspectGraph: () => ({ passes: [{ name: 'standard-depth-velocity' }] }),
+        },
+        timestampPeriodNanoseconds: 1,
+        enablePassTiming,
+        takeFrameTiming,
+      }),
+    );
+    const renderer = (
+      await createKernelRenderer(null, { renderBackend: 'webgpu', gpuPassTiming })
+    ).unwrap();
+    const timings = createCompatTimingRetentionController({
+      gpuPassTiming,
+      getKernelRenderer: () => renderer,
+      getHost: () => renderer.host,
+      getState: () => 'alive',
+      getDeviceGeneration: () => 1,
+      getGraphGeneration: () => 1,
+    });
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const release = vi.fn();
+    const read = vi.fn(async (frameId: number) => {
+      await gate;
+      const invertedTicks = frameId === 3;
+      return ok({
+        timestampPeriodNanoseconds: 1,
+        passCapacity,
+        droppedPassCount: 0,
+        passes: [
+          {
+            labelId: 1,
+            passKind: 'raster' as const,
+            executionIndex: 0,
+            beginningTick: 1n,
+            endTick: invertedTicks ? 0n : BigInt(frameId + 1),
+            durationNanoseconds: invertedTicks ? 0 : frameId,
+            equalTicks: false,
+            invertedTicks,
+          },
+        ],
+      });
+    });
+    const completed = Promise.resolve(ok(undefined));
+    const observe = (frameId: number) =>
+      timings.observeForReceipt({
+        frameId,
+        deviceGeneration: 1,
+        completed,
+        presentation: 'ready',
+      });
+    try {
+      const frames = Array.from({ length: capacity }, (_, i) => i + 1);
+      for (const frame of frames) {
+        takeFrameTiming.mockReturnValueOnce({ resolve: () => read(frame), release });
+        timings.captureDisplayViewPart();
+        timings.retainFrame(frame, completed);
+        await completed;
+        expect(read).toHaveBeenCalledTimes(frame);
+      }
+      const pending = frames.map(observe);
+      expect(release).not.toHaveBeenCalled();
+      finish();
+      expect(await Promise.all(pending)).toMatchObject(
+        frames.map((frameId) =>
+          frameId === 3
+            ? {
+                status: 'partial',
+                frame: { frameId, measuredPassCount: 0 },
+                reason: { code: 'timestamp-range-invalid' },
+              }
+            : { status: 'complete', frame: { frameId, measuredPassNanoseconds: frameId } },
+        ),
+      );
+      expect(read).toHaveBeenCalledTimes(capacity);
+      expect(enablePassTiming).toHaveBeenCalledWith(passCapacity, capacity);
+      timings.retainFrame(capacity + 1, completed);
+      expect(await observe(capacity + 1)).toMatchObject({
+        status: 'failed',
+        error: { code: 'timestamp-readback-failed' },
+      });
+      expect(await observe(1)).toMatchObject({
+        status: 'failed',
+        error: { code: 'timing-retention-expired' },
+      });
+    } finally {
+      finish();
+      timings.clearAll();
+      renderer.dispose();
+    }
+  });
 });
 
 describe('createKernelRenderer single device decision per creation attempt', () => {
@@ -407,6 +517,31 @@ describe('createKernelRenderer single device decision per creation attempt', () 
     expect(postBindFailure.ok).toBe(false);
     expect(requestAdapter).toHaveBeenCalledTimes(1);
     expect(attempts).toEqual([{ backend: 'webgpu', captureTwin: false }]);
+  });
+  it.each([
+    undefined,
+    0,
+    96 * 1024 * 1024,
+  ])('keeps the same static shadow budget (%s bytes) on owned and explicit devices', async (staticShadowBudgetBytes) => {
+    stubNavigator({ gpu: { requestAdapter: async () => ({}) } });
+    const owned = makeOwnedHost('webgpu');
+    mocks.createKernelRenderHostForCanvas.mockResolvedValueOnce(ok(owned));
+    mocks.createKernelRenderHost.mockReturnValueOnce(ok(makeOwnedHost('webgpu').host));
+    const options = staticShadowBudgetBytes === undefined ? {} : { staticShadowBudgetBytes };
+    const web = await createKernelRenderer(null, { ...options, renderBackend: 'webgpu' });
+    const explicit = await createKernelRenderer(null, {
+      ...options,
+      kernel: owned.kernel as unknown as NonNullable<
+        Parameters<typeof createKernelRenderer>[1]
+      >['kernel'],
+    });
+    if (web.ok) web.value.dispose();
+    if (explicit.ok) explicit.value.dispose();
+    expect(web.ok && explicit.ok).toBe(true);
+    expect([
+      mocks.createKernelRenderHostForCanvas.mock.calls[0]?.[1].staticShadowBudgetBytes,
+      mocks.createKernelRenderHost.mock.calls[0]?.[1].staticShadowBudgetBytes,
+    ]).toEqual([staticShadowBudgetBytes, staticShadowBudgetBytes]);
   });
   it('presents to native swapchain (headless: false) when explicit kernel has a canvas and stays headless when canvas is null', async () => {
     const observedHeadless: boolean[] = [];

@@ -1,8 +1,4 @@
 import { World } from '@forgeax/engine-ecs';
-import {
-  SUBSURFACE_DIFFUSION_COMPACT_WGSL,
-  SUBSURFACE_DIFFUSION_WGSL,
-} from '@forgeax/engine-shader';
 import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
 import {
   ANALYTIC_FOG_1X_WGSL,
@@ -20,33 +16,21 @@ import {
   ANALYTIC_FOG_REVERSE_Z_LINEAR_DEPTH_WGSL as KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL,
   linearizeAnalyticFogReverseZDepth as linearizeReverseZDepth,
   packAnalyticFogViewUniform,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-atmosphere-sky';
+import {
+  SUBSURFACE_DIFFUSION_COMPACT_WGSL,
+  SUBSURFACE_DIFFUSION_WGSL,
+} from '@forgeax/engine-shader/srp-sss';
 import { describe, expect, it } from 'vitest';
 import {
   type EcsAmbientOcclusionInput,
   type EcsAutowireHostAdapter,
   EcsAutowireSync,
 } from '../../../render/src/bridge/feature-syncers.js';
-import {
-  buildCloudComposeInPlaceWgsl,
-  buildCloudDepthMinMaxHalfWgsl,
-  CLOUD_DEPTH_MINMAX_HALF_PASS,
-  CLOUD_DEPTH_MINMAX_QUARTER_PASS,
-  CLOUD_IN_PLACE_RESOLVE_BLEND_STATE,
-  CLOUD_KERNEL_FEATURE,
-  CLOUD_KERNEL_SHADOW_FEATURE,
-  type CloudKernelLayer,
-  createCloudKernelFeature,
-  standardCloudCompositesInPlace,
-} from '../../../render/src/cloud/kernel-feature.js';
-import { CLOUD_FRAME } from '../../../render/src/cloud/kernel-wgsl.js';
-import {
-  type CloudSyncHostAdapter,
-  EcsCloudSync,
-} from '../../../render/src/cloud/syncer/cloud-sync.js';
+import { cloudCaps, volumeLayer } from '../../../render/src/cloud/__tests__/volume.fixture.js';
+import { createCloudKernelFeature } from '../../../render/src/cloud/kernel-feature.js';
 import { AmbientOcclusion } from '../../../render/src/components/ambient-occlusion.js';
 import { DirectionalLight, SpotLight } from '../../../render/src/components/index.js';
-import { VolumetricCloudLayer } from '../../../render/src/components/volumetric-cloud-layer.js';
 import { VolumetricFog } from '../../../render/src/volume/component.js';
 import type {
   KernelAssetApi,
@@ -55,7 +39,7 @@ import type {
   KernelShaderProgramDesc,
   KernelTextureDesc,
 } from '../contract.js';
-import { TEXTURE_FORMAT_RGBA16_FLOAT, TEXTURE_FORMAT_RGBA32_FLOAT } from '../dynamic-texture.js';
+import { TEXTURE_FORMAT_RGBA32_FLOAT } from '../dynamic-texture.js';
 import { ok } from '../errors.js';
 import { createPipelineTargets, KernelRenderGraphBuilder } from '../graph/builder.js';
 import { TemporalHistoryPool } from '../graph/temporal-history.js';
@@ -77,7 +61,6 @@ import type {
 import {
   ATMOSPHERE_BACKGROUND_PASS_NAME,
   ATMOSPHERE_BACKGROUND_PRE_OPAQUE_EXTRA_KEY,
-  ATMOSPHERE_CLOUD_SOURCES_EXTRAS_KEY,
   ATMOSPHERE_COMPOSITION_PASS_NAME,
   ATMOSPHERE_EXTRAS_KEY,
   ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_KEY,
@@ -117,32 +100,39 @@ function createMockAssets() {
   const buffers: (KernelBufferDesc & { readonly id: BufferId })[] = [];
   const textures: (KernelTextureDesc & { readonly id: TextureId })[] = [];
 
-  const assets: KernelAssetApi & KernelOwnedAssetApi = {
+  function unexpectedResource(): never {
+    throw new Error('A lighting pass unexpectedly requested a material or dynamic texture');
+  }
+  const assets = {
+    createMaterial: unexpectedResource,
+    destroyMaterial: unexpectedResource,
+    createDynamicTexture: unexpectedResource,
+    uploadDynamicTexture: unexpectedResource,
+    destroyDynamicTexture: unexpectedResource,
     createMesh: () => ok(1 as MeshId),
-    updateMesh: () => ok(undefined),
-    destroyMesh: () => {},
+    destroyMesh: () => ok(undefined),
     createTexture: (desc) => {
       const id = ++nextTexture as TextureId;
       textures.push({ ...desc, id });
       return ok(id);
     },
-    destroyTexture: () => {},
+    destroyTexture: () => ok(undefined),
     createSampler: () => ok(++nextSampler as SamplerId),
-    destroySampler: () => {},
+    destroySampler: () => ok(undefined),
     createBuffer: (desc) => {
       const id = ++nextBuffer as BufferId;
       buffers.push({ ...desc, id });
       return ok(id);
     },
     writeBuffer: () => ok(undefined),
-    destroyBuffer: () => {},
+    destroyBuffer: () => ok(undefined),
     registerShaderProgram: (desc) => {
       const id = ++nextShader as ShaderProgramId;
       shaders.push({ ...desc, id });
       return ok(id);
     },
-    destroyShaderProgram: () => {},
-  };
+    destroyShaderProgram: () => ok(undefined),
+  } satisfies KernelAssetApi & KernelOwnedAssetApi;
 
   return { assets, shaders, buffers, textures };
 }
@@ -269,7 +259,7 @@ function createCapturingBuilder() {
         ) => void;
       },
     ) {
-      computePasses.push({ name, desc });
+      computePasses.push(desc ? { name, desc } : { name });
       return ok(undefined);
     },
     addCopyTexturePass: () => ok(undefined),
@@ -290,9 +280,9 @@ function runPassPrepareAndEncode(pass: CapturedRasterPass, frame: KernelStandard
   const scissors: number[][] = [];
   const draws: Array<{ readonly shader: ShaderProgramId; readonly bg: BindingSetId }> = [];
 
-  const resources: KernelGraphFrameResources = {
+  const resources = {
     writeUniform(bytes) {
-      uniforms.push(new Uint8Array(bytes));
+      uniforms.push(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice());
       return { offset: 0, length: bytes.byteLength };
     },
     beginBindingSet() {
@@ -307,18 +297,12 @@ function runPassPrepareAndEncode(pass: CapturedRasterPass, frame: KernelStandard
         bindBuffer: () => b,
         finish: () => 42 as BindingSetId,
       };
-      return b;
+      return b as unknown as ReturnType<KernelGraphFrameResources['beginBindingSet']>;
     },
     bindTexture(_b, slot, ref) {
       boundGraphTextures.set(slot, ref);
     },
-    bindTextureView(_b, slot, ref) {
-      boundGraphTextures.set(slot, ref);
-    },
-    resolveTextureId: () => 1 as TextureId,
-    resolveTempTextureId: () => 0 as never,
-    resolveBufferId: () => 1 as BufferId,
-  };
+  } satisfies Partial<KernelGraphFrameResources> as KernelGraphFrameResources;
 
   pass.desc.prepare?.(frame, resources);
   pass.desc.encode(
@@ -744,7 +728,9 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
     const injectPass = cap.computePasses[0];
     injectPass?.desc?.prepare?.(fogInfFrame, {
       writeUniform(bytes) {
-        writtenUniforms.push(new Uint8Array(bytes));
+        writtenUniforms.push(
+          new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice(),
+        );
         return { offset: 0, length: bytes.byteLength };
       },
       beginBindingSet() {
@@ -756,14 +742,10 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
           bindBuffer: () => b,
           finish: () => 1 as BindingSetId,
         };
-        return b;
+        return b as unknown as ReturnType<KernelGraphFrameResources['beginBindingSet']>;
       },
       bindTexture() {},
-      bindTextureView() {},
-      resolveTextureId: () => 1 as TextureId,
-      resolveTempTextureId: () => 0 as never,
-      resolveBufferId: () => 1 as BufferId,
-    });
+    } satisfies Partial<KernelGraphFrameResources> as unknown as KernelGraphFrameResources);
     expect(writtenUniforms.length).toBeGreaterThan(0);
     for (const buf of writtenUniforms) {
       const f32 = new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / 4));
@@ -941,257 +923,68 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
   });
 });
 
-describe('Stream B3: Volumetric Cloud (E-P0-10)', () => {
-  it('uses kernel.volumetric-cloud naming, ordering, depth-minmax pyramid, in-place resolve, and atmosphereCloudSources', () => {
-    expect(CLOUD_KERNEL_FEATURE).toBe('kernel.volumetric-cloud');
-    expect(CLOUD_KERNEL_SHADOW_FEATURE).toBe('kernel.volumetric-cloud.shadow');
-    expect(standardCloudCompositesInPlace()).toBe(true);
-    expect(standardCloudCompositesInPlace({ samplesMotionInput: true })).toBe(false);
-
+describe('Volume cloud graph', () => {
+  it.each([
+    [
+      0,
+      false,
+      [
+        'cloud-scene-depth-checker',
+        'cloud-layer-trace',
+        'cloud-layer-transport',
+        'cloud-layer-resolve',
+      ],
+    ],
+    [1, false, ['cloud-scene-depth-checker', 'cloud-layer-trace', 'cloud-layer-resolve']],
+    [2, false, ['cloud-layer-trace', 'cloud-layer-transport', 'cloud-layer-resolve']],
+    [3, false, ['cloud-layer-trace', 'cloud-layer-resolve']],
+    [
+      0,
+      true,
+      [
+        'cloud-scene-depth-minmax-half',
+        'cloud-scene-depth-minmax-quarter',
+        'cloud-layer-transport',
+        'cloud-layer-resolve',
+      ],
+    ],
+  ] as const)('installs a single trace for VRT %s and compute=%s', (mode, compute, passes) => {
     const { assets, shaders } = createMockAssets();
-    const historyPool = new TemporalHistoryPool(assets);
+    const pool = new TemporalHistoryPool(assets);
     const cloud = createCloudKernelFeature(assets, {
-      historyPool,
-      hdrFormat: 'rgba16float',
-      supportsMsaaDepth: false,
+      historyPool: pool,
+      capabilities: { ...cloudCaps, rg16floatStorageLoad: compute },
     }).unwrap();
-
-    expect(cloud.feature.name).toBe('kernel.volumetric-cloud');
-    expect(cloud.shadowFeature.name).toBe('kernel.volumetric-cloud.shadow');
-    expect(cloud.feature.stage).toBe('after-opaque');
-    expect(cloud.feature.after).toEqual([
-      'kernel.subsurface-scatter',
-      'kernel.ssr',
-      'kernel.atmosphere-sky.aerial',
-      'kernel.opaque-fog',
-    ]);
-    expect(cloud.feature.before).toEqual(['kernel.points-lines', 'kernel.water-advanced']);
-
-    // In-place compose shader omits t_color and registers premultiplied transmittance blend.
-    expect(buildCloudComposeInPlaceWgsl(false)).not.toContain('var t_color');
-    const inPlaceShader = shaders.find(
-      (s) => s.label === 'kernel.volumetric-cloud.compose.in-place',
-    );
-    expect(inPlaceShader?.colorTargets?.[0]?.blendState).toEqual(
-      CLOUD_IN_PLACE_RESOLVE_BLEND_STATE,
-    );
-
     const cap = createCapturingBuilder();
     const sceneColor = cap.makeHandle('scene-color', 'rgba16float');
-    const sceneDepth = cap.makeHandle('scene-depth', 'depth32float');
-    const atmoTrans = cap.makeHandle('atmo-trans', 'rgba16float');
-    const atmoDistant = cap.makeHandle('atmo-distant', 'rgba16float');
     const targets = createPipelineTargets({
       sceneColor,
-      sceneDepth,
+      sceneDepth: cap.makeHandle('scene-depth', 'depth32float'),
       outputTarget: cap.makeHandle('out', 'rgba8unorm'),
-      extras: {
-        [ATMOSPHERE_CLOUD_SOURCES_EXTRAS_KEY]: {
-          transmittance: atmoTrans,
-          distantSkyLight: atmoDistant,
-        } as unknown as KernelGraphTextureHandle,
-      },
+      sceneExtent: { width: 1287, height: 724 },
     });
-
-    cloud.shadowFeature.install(cap.builder, targets).unwrap();
+    cloud.setLayer(volumeLayer({}, { mode })).unwrap();
     cloud.feature.install(cap.builder, targets).unwrap();
-
-    const passNames = cap.rasterPasses.map((p) => p.name);
-    expect(passNames).toEqual([
-      'cloud-layer-shadow',
-      'cloud-layer-shadow-filter',
-      'cloud-layer-shadow-filter-2',
-      'cloud-layer-shadow-filter-3',
-      'cloud-layer-shadow-filter-4',
-      CLOUD_DEPTH_MINMAX_HALF_PASS,
-      CLOUD_DEPTH_MINMAX_QUARTER_PASS,
-      'cloud-sampled-trace',
-      'cloud-analytic-trace',
-      'cloud-mode0-probe',
-      'cloud-layer-transport',
-      'cloud-layer-resolve',
-    ]);
-
-    // Depth min/max textures are rg16float half and quarter; NO full-res cloud output texture allocated!
-    expect(cap.createdTextures).toContainEqual(
-      expect.objectContaining({
-        name: CLOUD_DEPTH_MINMAX_HALF_PASS,
-        format: 'rg16float',
-        scale: 0.5,
-      }),
-    );
-    expect(cap.createdTextures).toContainEqual(
-      expect.objectContaining({
-        name: CLOUD_DEPTH_MINMAX_QUARTER_PASS,
-        format: 'rg16float',
-        scale: 0.25,
-      }),
-    );
-    expect(cap.createdTextures.some((t) => t.name.endsWith('.output'))).toBe(false);
-
-    // In-place resolve blends directly onto sceneColor with loadOp='load' and does not read sceneColor.
-    const resolvePass = requireDefined(
-      cap.rasterPasses.find((p) => p.name === 'cloud-layer-resolve'),
-      'cloud-layer-resolve pass',
-    );
-    expect(resolvePass.desc.colorAttachments[0]?.target).toBe(sceneColor);
-    expect(resolvePass.desc.colorAttachments[0]?.loadOp).toBe('load');
-    expect(resolvePass.desc.reads).not.toContain(sceneColor);
-    expect(targets.currentColor).toBe(sceneColor);
-
-    // Trace pass reads quarter depth min/max + atmosphereCloudSources.
-    const tracePass = requireDefined(
-      cap.rasterPasses.find((p) => p.name === 'cloud-sampled-trace'),
-      'cloud-sampled-trace pass',
-    );
-    expect(tracePass.desc.reads).toEqual(expect.arrayContaining([atmoTrans, atmoDistant]));
-
-    // EcsCloudSync forwards atmosphereSources into CloudKernelLayer and toggles 'kernel.volumetric-cloud'.
-    const world = new World();
-    world.spawn({ component: VolumetricCloudLayer, data: { enabled: true } }).unwrap();
-    const toggled: Array<{ name: string; enabled: boolean }> = [];
-    let syncedLayer: unknown;
-    const syncHost: CloudSyncHostAdapter = {
-      enableCloudLayer: () =>
-        ok({
-          ...cloud,
-          setLayer(layer) {
-            syncedLayer = layer;
-            return cloud.setLayer(layer);
-          },
-        }),
-      setFeatureEnabled(name, enabled) {
-        toggled.push({ name, enabled });
-        return true;
-      },
-      resolveCloudTexture: () => undefined,
-      surfaceCloudShadow: true,
-    };
-    const ecsCloudSync = new EcsCloudSync();
-    ecsCloudSync.sync(
-      world,
-      syncHost,
-      { towardSun: [0, 0.7, 0.7], color: [1, 1, 1], intensity: 2 },
-      [0.3, 0.4, 0.5],
-      undefined,
-      { transmittance: 501 as TextureId, distantSkyLight: 502 as TextureId },
-    );
-    expect(toggled).toContainEqual({ name: 'kernel.volumetric-cloud', enabled: true });
-    expect((syncedLayer as { atmosphereSources?: unknown })?.atmosphereSources).toEqual({
-      transmittance: 501,
-      distantSkyLight: 502,
+    expect(cap.rasterPasses.map((p) => p.name)).toEqual(passes);
+    expect(cap.computePasses.map((p) => p.name)).toEqual(compute ? ['cloud-layer-trace'] : []);
+    expect(shaders.filter((s) => s.label?.includes('.trace.'))).toHaveLength(1);
+    const inputs = cap.createdTextures.filter((t) => t.name.startsWith('cloud.trace.'));
+    expect(inputs).toHaveLength(compute ? 3 : 2);
+    expect(inputs[0]).toMatchObject({
+      width: [322, 644, 322, 1287][mode],
+      height: [181, 362, 181, 724][mode],
     });
-
-    // R1-P0-7 & R1-P1-4 checks:
-    // 1. MSAA depth min/max reduces across ALL 4 samples (`0..3`), not just sample 0.
-    const msaaMinMaxWgsl = buildCloudDepthMinMaxHalfWgsl(true);
-    expect(msaaMinMaxWgsl).toContain('for (var s = 0; s < 4; s += 1)');
-    expect(msaaMinMaxWgsl).toContain('textureLoad(opaqueDepth, px, s)');
-
-    // 2. Dynamic pass name switching (`cloud-sampled-trace` vs `cloud-analytic-trace`) via setLayer().
-    const sampledPass = requireDefined(
-      cap.rasterPasses.find((p) => p.name === 'cloud-sampled-trace'),
-      'cloud-sampled-trace',
-    );
-    const analyticPass = requireDefined(
-      cap.rasterPasses.find((p) => p.name === 'cloud-analytic-trace'),
-      'cloud-analytic-trace',
-    );
-    const baseCloudLayer: CloudKernelLayer = {
-      medium: 'sampled',
-      bottomMeters: 1500,
-      thicknessMeters: 2000,
-      entryLimitMeters: 50000,
-      traceLimitMeters: 50000,
-      layoutScaleMeters: 20000,
-      coverageBias: 0,
-      extinctionPerMeter: 0.01,
-      albedo: [0.9, 0.9, 0.9, 1],
-      weights: [1, 1, 1, 1, 0.2],
-      windOffsetMeters: [0, 0, 0],
-      useDetail: false,
-      skipEmpty: true,
-      viewSampleCountScale: 1,
-      viewMinSamples: 2,
-      viewDistanceToMaxSamplesMeters: 15000,
-      viewTraceDownsample: 4,
-      stopTransmittance: 0.01,
-      viewBlueNoise: false,
-      phase: [0.5, -0.2, 0.5],
-      multipleScattering: [0.5, 0.5, 0.5, 1],
-      selfShadow: false,
-      shadowSamples: 4,
-      shadowDistanceMeters: 1000,
-      skyRadiance: [0.2, 0.3, 0.4],
-      skyLight: true,
-      directionToLight: [0, 0.7, 0.7],
-      sunIlluminance: [3, 3, 3],
-      emissivePerMeter: [0, 0, 0],
-      diagnosticMode: 1,
-      groundSolarTransmittance: [0.8, 0.6, 0.4],
-      historyEpoch: 1,
-    };
-    cloud.setLayer(baseCloudLayer).unwrap();
-    expect(sampledPass.desc.when?.(makeDummyFrame())).toBe(true);
-    expect(analyticPass.desc.when?.(makeDummyFrame())).toBe(false);
-    // Trace shader replaces stub AtmosphereMedium with real Bruneton transmittance LUT lookup!
-    const traceShader = shaders.find((s) => s.label === 'kernel.volumetric-cloud.trace.sampled');
-    expect(traceShader?.code).toContain('originRadius: vec4f');
-    expect(traceShader?.code).toContain('textureSampleLevel(transmittance, filtering, subUv, 0.0)');
-    // !supportsCompute uses rgba16float probe texture & shader (zero rgba32float)!
-    const probeShader = shaders.find((s) => s.label === 'kernel.volumetric-cloud.probe.sampled');
-    expect(probeShader?.colorFormats).toEqual(['rgba16float']);
-    expect(
-      cap.importedTextures.find((t) => t.name === 'kernel.volumetric-cloud.probe')?.format,
-    ).toBe('rgba16float');
-    // Execute trace prepare to verify AtmosphereMedium + groundSolar packed into CloudFrame UBO.
-    const traceExec = runPassPrepareAndEncode(sampledPass, makeDummyFrame());
-    const cloudUboBytes = requireDefined(traceExec.uniforms[0], 'cloud frame uniform');
-    const cloudUboF32 = new Float32Array(
-      cloudUboBytes.buffer,
-      cloudUboBytes.byteOffset,
-      CLOUD_FRAME.floats,
-    );
-    expect(cloudUboF32[CLOUD_FRAME.skyAmbient + 3]).toBe(1);
-    expect(cloudUboF32[CLOUD_FRAME.environment]).toBe(1);
-    expect(cloudUboF32[CLOUD_FRAME.groundSolar]).toBeCloseTo(0.8, 5);
-    expect(cloudUboF32[CLOUD_FRAME.atmosphereOriginRadius + 3]).toBeCloseTo(6360, 3);
-    expect(cloudUboF32[CLOUD_FRAME.atmosphereGeometry]).toBeCloseTo(60, 3);
-
-    cloud.setLayer({ ...baseCloudLayer, medium: 'analytic' }).unwrap();
-    expect(sampledPass.desc.when?.(makeDummyFrame())).toBe(false);
-    expect(analyticPass.desc.when?.(makeDummyFrame())).toBe(true);
-
-    // 3. Odd sceneExtent (`1365x769`) sizes minmax half (`683x385`) and quarter (`342x193`) explicitly.
-    const oddMock = createMockAssets();
-    const oddPool = new TemporalHistoryPool(oddMock.assets);
-    const oddCloud = createCloudKernelFeature(oddMock.assets, {
-      historyPool: oddPool,
-      supportsCompute: false,
-      supportsMsaaDepth: false,
-    }).unwrap();
-    const oddCap = createCapturingBuilder();
-    const oddTargets = createPipelineTargets({
-      sceneColor: oddCap.makeHandle('scene-color', 'rgba16float'),
-      sceneDepth: oddCap.makeHandle('scene-depth', 'depth32float'),
-      outputTarget: oddCap.makeHandle('out', 'rgba8unorm'),
-      sceneExtent: { width: 1365, height: 769 },
+    expect(cap.importedTextures).toHaveLength(mode === 0 || mode === 2 ? (compute ? 6 : 4) : 0);
+    const resolve = cap.rasterPasses.at(-1)?.desc;
+    expect(resolve?.colorAttachments[0]).toMatchObject({ target: sceneColor, loadOp: 'load' });
+    expect(resolve?.reads).not.toContain(sceneColor);
+    expect(shaders.at(-1)?.colorTargets?.[0]?.blendState?.color).toEqual({
+      operation: 'add',
+      srcFactor: 'one',
+      dstFactor: 'src-alpha',
     });
-    oddCloud.feature.install(oddCap.builder, oddTargets).unwrap();
-    expect(oddCap.createdTextures).toContainEqual(
-      expect.objectContaining({ name: CLOUD_DEPTH_MINMAX_HALF_PASS, width: 683, height: 385 }),
-    );
-    expect(oddCap.createdTextures).toContainEqual(
-      expect.objectContaining({ name: CLOUD_DEPTH_MINMAX_QUARTER_PASS, width: 342, height: 193 }),
-    );
-    oddCloud.setLayer({ ...baseCloudLayer, diagnosticMode: 1 }).unwrap();
-    expect(oddMock.textures.some((t) => t.format === TEXTURE_FORMAT_RGBA32_FLOAT)).toBe(false);
-    expect(oddMock.textures.some((t) => t.format === TEXTURE_FORMAT_RGBA16_FLOAT)).toBe(true);
-    oddCloud.dispose();
-    oddPool.dispose();
-
     cloud.dispose();
-    historyPool.dispose();
+    pool.dispose();
   });
 });
 
@@ -1214,6 +1007,13 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
       outputTarget: cap.makeHandle('out', 'rgba8unorm'),
     });
     atmo.feature.install(cap.builder, targets).unwrap();
+    if (supportsCompute) {
+      expect(
+        cap.computePasses
+          .map((p) => p.name)
+          .filter((name) => name.startsWith('atmosphere-aerial-perspective')),
+      ).toEqual(['atmosphere-aerial-perspective-fast']);
+    }
     const bundle = readGraphAtmosphereBundle(targets);
     const ubo = new Float32Array(352);
     bundle?.packViewUniform(ubo, makeDummyFrame({}));
@@ -1262,7 +1062,6 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
       'atmosphere-distant-sky-light',
       'atmosphere-sky-view',
       'atmosphere-aerial-perspective',
-      'atmosphere-aerial-perspective-fast',
     ]);
     expect(compCap.rasterPasses.map((p) => p.name)).toEqual([]);
     expect(buildPreOpaqueAtmosphereBackgroundWgsl()).not.toContain('atmosphereDepth');
@@ -1319,7 +1118,7 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
       active(
         makeDummyFrame({
           fog: {
-            mode: 'height',
+            mode: 'exp',
             color: [0.5, 0.6, 0.7],
             density: 0.02,
             heightFalloff: 0.1,
@@ -1401,15 +1200,60 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
         'atmosphere-sky-view-fragment',
         'atmosphere-packed-medium-fragment',
         'atmosphere-packed-aerial-fragment',
+        'atmosphere-packed-aerial-fast-fragment',
         ATMOSPHERE_BACKGROUND_PASS_NAME,
       ]),
     );
+    expect(glMock.textures).toContainEqual(
+      expect.objectContaining({
+        label: expect.stringMatching(/\.lut-packed-aerial-fast$/),
+        width: 32,
+        height: 32 * 16,
+        format: TEXTURE_FORMAT_RGBA16_FLOAT,
+      }),
+    );
+    expect(glCap.importedTextures).toContainEqual({
+      name: expect.stringMatching(/\.lut-packed-aerial-fast$/),
+      format: 'rgba16float',
+    });
     expect(glMock.textures.some((t) => t.format === TEXTURE_FORMAT_RGBA32_FLOAT)).toBe(false);
     expect(glCap.importedTextures.some((t) => t.format === 'rgba32float')).toBe(false);
     expect(
       glMock.shaders.some((s) => s.colorTargets?.some((ct) => ct.format === 'rgba32float')),
     ).toBe(false);
     atmoGl.dispose();
+  });
+
+  it('invalidates medium LUTs on in-place optics changes but keeps the existing rounding', () => {
+    const mock = createMockAssets();
+    const sky = createAtmosphereSkyKernelFeature(mock.assets, { supportsCompute: false }).unwrap();
+    const cap = createCapturingBuilder();
+    const targets = createPipelineTargets({
+      sceneColor: cap.makeHandle('scene-color', 'rgba16float'),
+      sceneDepth: cap.makeHandle('scene-depth', 'depth32float'),
+      outputTarget: cap.makeHandle('out', 'rgba8unorm'),
+    });
+    sky.feature.install(cap.builder, targets).unwrap();
+    const pass = requireDefined(
+      cap.rasterPasses.find((p) => p.name === 'atmosphere-transmittance-fragment'),
+      'transmittance',
+    );
+    const frame = makeDummyFrame();
+    const enabled = () => pass.desc.when?.(frame);
+    const color: [number, number, number] = [0.1, 0.2, 0.3];
+    sky.setParams({ groundColor: color, planetRadius: 6360000 });
+    expect(enabled()).toBe(true);
+    runPassPrepareAndEncode(pass, frame);
+    expect(enabled()).toBe(false);
+    sky.setParams({ sunIntensity: 1000, planetRadius: 6360000.001 });
+    expect(enabled()).toBe(false);
+    color[1] = 0.4;
+    expect(enabled()).toBe(true);
+    color[1] = 0.2;
+    expect(enabled()).toBe(false);
+    sky.setParams({ planetRadius: 6360000.01 });
+    expect(enabled()).toBe(true);
+    sky.dispose();
   });
 
   it('addOpaqueFogPasses handles standalone 1x/4x MSAA analytic-fog, full atmosphere fast/RGB, forwardOpaqueFogSplit, and infinite Reverse-Z', () => {
@@ -1500,7 +1344,7 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
         far: Number.POSITIVE_INFINITY,
       },
       fog: {
-        mode: 'height',
+        mode: 'exp',
         color: [0.5, 0.6, 0.7],
         density: 0.02,
         heightFalloff: 0.1,
@@ -1635,7 +1479,7 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
     const historyPool = new TemporalHistoryPool(fogMock.assets);
     const cloud = createCloudKernelFeature(fogMock.assets, {
       historyPool,
-      supportsMsaaDepth: false,
+      capabilities: cloudCaps,
     }).unwrap();
     graphBuilder
       .installFeatures(

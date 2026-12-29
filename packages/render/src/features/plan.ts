@@ -1,8 +1,48 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, ScheduleWorkScope, World } from '@forgeax/engine-ecs';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { meshAttributeWindow } from '@forgeax/engine-geometry';
 import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
-import * as K from '@forgeax/engine-render-kernel';
+import {
+  type AdaptRenderFeatureOptions,
+  adaptKernelRenderFeature,
+  collectKernelProjectedDecalInputs,
+  createKernelFeatureBridgeWorldHooks,
+  createKernelFullscreenRenderFeature,
+  type FeatureTextureReadbackResult,
+  type FrameDomainObservation,
+  type KernelAdaptableFeatureLike,
+  KernelAdaptedRenderFeatureHost,
+  type KernelAssetApi,
+  type KernelDeclarativeExtractContext,
+  type KernelDeclarativeExtractView,
+  type KernelDeclarativeFrameContext,
+  type KernelDeclarativePlanContext,
+  type KernelDeclarativePlanView,
+  type KernelDeclarativeRenderFeature,
+  type KernelError,
+  type KernelOwnedAssetApi,
+  type KernelRenderFeatureGraphResourceState,
+  type KernelStandardSceneRenderer,
+  type MotionBlurParams,
+  type ProjectedDecalDrawInput,
+  type RenderError,
+  type RenderExtent,
+  type RenderFeatureCapabilityKey,
+  type RenderFeatureCapturePolicy,
+  type RenderFeatureCompletion,
+  type RenderFeatureLogicalTarget,
+  type RenderFeatureMaterialShaderContract,
+  type RenderFeatureNativePlanBuilder,
+  type RenderFeaturePlacement,
+  type RenderFeatureShaderModuleMode,
+  type RenderFeatureViewContext,
+  type AdaptedRenderFeatureRuntime as RK_AdaptedRenderFeatureRuntime,
+  type FullscreenRenderFeatureOptions as RK_FullscreenRenderFeatureOptions,
+  type Result as RK_Result,
+  type resolveKernelCapabilities,
+  type SceneDataCatalog,
+} from '@forgeax/engine-render-kernel';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import {
   type Asset,
@@ -13,7 +53,6 @@ import {
   type Result,
 } from '@forgeax/engine-types';
 import type { EcsSceneBridge } from '../bridge/ecs-scene-bridge';
-import type { ExtractedCloudLayer } from '../cloud/extract';
 import {
   DirectionalLight,
   Fog,
@@ -96,68 +135,64 @@ export {
   validRenderFeatureTemporalStage,
 } from '@forgeax/engine-render-kernel';
 
-export type AdaptedRenderFeatureRuntime = K.AdaptedRenderFeatureRuntime<World>;
-export type RenderFeatureGraphResourceState = K.KernelRenderFeatureGraphResourceState;
-export type RenderFeaturePlanView = K.KernelDeclarativePlanView<
-  K.MotionBlurParams,
-  K.RenderExtent,
-  K.RenderFeatureLogicalTarget,
-  K.SceneDataCatalog
+export type AdaptedRenderFeatureRuntime = RK_AdaptedRenderFeatureRuntime<World>;
+export type RenderFeatureGraphResourceState = KernelRenderFeatureGraphResourceState;
+export type RenderFeaturePlanView = KernelDeclarativePlanView<
+  MotionBlurParams,
+  RenderExtent,
+  RenderFeatureLogicalTarget,
+  SceneDataCatalog
 >;
-export type RenderFeaturePlanContext = K.KernelDeclarativePlanContext<
+export type RenderFeaturePlanContext = KernelDeclarativePlanContext<
   ScheduleWorkScope,
-  K.RenderFeatureNativePlanBuilder,
+  RenderFeatureNativePlanBuilder,
   Asset,
   RenderResourceScope['resolveMaterialTemplate'],
   MaterialCookRasterContext,
   RenderFeaturePlanView,
-  K.RenderFeatureMaterialShaderContract
+  RenderFeatureMaterialShaderContract
 >;
-export type RenderFeatureFrameContext = K.KernelDeclarativeFrameContext<
-  ExtractedCloudLayer,
-  K.RenderFeatureViewContext
->;
+export type RenderFeatureFrameContext = KernelDeclarativeFrameContext<RenderFeatureViewContext>;
 export interface RenderFeatureHiddenEntityReport {
   readonly entity: EntityHandle;
 }
-export type RenderFeatureExtractView = K.KernelDeclarativeExtractView<
+export type RenderFeatureExtractView = KernelDeclarativeExtractView<
   RenderFeatureFrameContext,
   CameraSnapshot
 >;
-export type RenderFeatureExtractContext = K.KernelDeclarativeExtractContext<
+export type RenderFeatureExtractContext = KernelDeclarativeExtractContext<
   World,
   RenderFeatureExtractView,
   MaterialCookRasterContext,
   VisibilitySnapshot,
   EntityHandle,
-  K.RenderError,
+  RenderError,
   ScheduleWorkScope,
   Asset
 >;
 export type FullscreenRenderFeatureOptions =
-  K.FullscreenRenderFeatureOptions<RenderFeatureExtractContext>;
-export type RenderFeature<FrameData> = K.KernelDeclarativeRenderFeature<
+  RK_FullscreenRenderFeatureOptions<RenderFeatureExtractContext>;
+export type RenderFeature<FrameData> = KernelDeclarativeRenderFeature<
   FrameData,
   RenderFeatureExtractContext,
   RenderFeaturePlanContext,
-  K.RenderError,
-  K.RenderFeatureCapturePolicy,
-  K.RenderFeatureCompletion,
-  K.FrameDomainObservation,
+  RenderError,
+  RenderFeatureCapturePolicy,
+  RenderFeatureCompletion,
+  FrameDomainObservation,
   FrameReceipt,
-  K.FeatureTextureReadbackResult,
-  K.RenderFeatureCapabilityKey,
-  K.RenderFeatureShaderModuleMode,
-  K.RenderFeaturePlacement
+  FeatureTextureReadbackResult,
+  RenderFeatureCapabilityKey,
+  RenderFeatureShaderModuleMode,
+  RenderFeaturePlacement
 > & { readonly source?: RenderFeature<unknown> };
 
 export function createFullscreenRenderFeature(
   options: FullscreenRenderFeatureOptions,
 ): RenderFeature<boolean | undefined> {
-  return K.createKernelFullscreenRenderFeature<
-    RenderFeatureExtractContext,
-    RenderFeaturePlanContext
-  >(options) as RenderFeature<boolean | undefined>;
+  return createKernelFullscreenRenderFeature<RenderFeatureExtractContext, RenderFeaturePlanContext>(
+    options,
+  ) as RenderFeature<boolean | undefined>;
 }
 
 export function captureFeatureSourceAssetVersion(
@@ -201,7 +236,7 @@ export function captureFeatureSourceAssetVersion(
   }
 }
 
-const ECS_FEATURE_BRIDGE_HOOKS = K.createKernelFeatureBridgeWorldHooks({
+const ECS_FEATURE_BRIDGE_HOOKS = createKernelFeatureBridgeWorldHooks({
   PostProcessParams,
   Fog,
   DirectionalLight,
@@ -213,36 +248,37 @@ const ECS_FEATURE_BRIDGE_HOOKS = K.createKernelFeatureBridgeWorldHooks({
   Visibility,
   Instances,
   hiddenVisibilityValue: VisibilityStateValue.hidden,
+  getWorldRead: (w) => (w as World)[worldRead],
   meshPositionWindow: (mesh) => meshAttributeWindow(mesh, 'position'),
 });
 export function adaptRenderFeatureToKernel<TFrame = unknown>(
   feature: RenderFeature<TFrame>,
-  assets: K.KernelAssetApi & Partial<K.KernelOwnedAssetApi>,
+  assets: KernelAssetApi & Partial<KernelOwnedAssetApi>,
   hdrFormat: GPUTextureFormat,
-  options?: K.AdaptRenderFeatureOptions,
+  options?: AdaptRenderFeatureOptions,
 ): AdaptedRenderFeatureRuntime {
-  return K.adaptKernelRenderFeature<TFrame, World>(
-    feature as unknown as K.KernelAdaptableFeatureLike<TFrame>,
+  return adaptKernelRenderFeature<TFrame, World>(
+    feature as unknown as KernelAdaptableFeatureLike<TFrame>,
     assets,
     hdrFormat,
     { ...options, worldHooks: ECS_FEATURE_BRIDGE_HOOKS },
   );
 }
 
-export class AdaptedRenderFeatureHost extends K.KernelAdaptedRenderFeatureHost<World> {
+export class AdaptedRenderFeatureHost extends KernelAdaptedRenderFeatureHost<World> {
   constructor() {
     super(undefined, ECS_FEATURE_BRIDGE_HOOKS);
   }
   install<FD>(
     feature: RenderFeature<FD>,
-    renderer: K.KernelStandardSceneRenderer,
-    assets: K.KernelAssetApi & K.KernelOwnedAssetApi,
+    renderer: KernelStandardSceneRenderer,
+    assets: KernelAssetApi & KernelOwnedAssetApi,
     hdrFormat: GPUTextureFormat,
     outputFormat: GPUTextureFormat,
-    caps: ReturnType<typeof K.resolveKernelCapabilities>,
-  ): K.Result<void, K.KernelError> {
+    caps: ReturnType<typeof resolveKernelCapabilities>,
+  ): RK_Result<void, KernelError> {
     return this.installFeature(
-      feature as unknown as K.KernelAdaptableFeatureLike<unknown> & { readonly identity: string },
+      feature as unknown as KernelAdaptableFeatureLike<unknown> & { readonly identity: string },
       renderer,
       assets,
       hdrFormat,
@@ -255,13 +291,24 @@ export class AdaptedRenderFeatureHost extends K.KernelAdaptedRenderFeatureHost<W
 export function collectProjectedDecalInputs(
   world: World,
   ecsSource: EcsSceneBridge<World>,
-  renderer: K.KernelStandardSceneRenderer,
-): K.ProjectedDecalDrawInput[] {
-  const vis = resolveVisibility(world);
-  return K.collectKernelProjectedDecalInputs({
+  renderer: KernelStandardSceneRenderer,
+): ProjectedDecalDrawInput[] {
+  const dc = world.components.resolve(ProjectedDecal.name) ?? ProjectedDecal;
+  const dq = world.query({ read: [dc] });
+  if (!dq.ok) return [];
+  let hasDecal = false;
+  dq.value.forEach(() => {
+    hasDecal = true;
+  });
+  if (!hasDecal) return [];
+  let vis: VisibilitySnapshot | undefined;
+  return collectKernelProjectedDecalInputs({
     world: world as never,
     comps: { ProjectedDecal, Transform, GlobalTransform },
-    isHidden: (e) => vis.effective(e as EntityHandle) === 'hidden',
+    isHidden: (e) => {
+      vis ??= resolveVisibility(world);
+      return vis.effective(e as EntityHandle) === 'hidden';
+    },
     readMaterialAsset: (mh) =>
       ecsSource.assets?.materialCache.read(world, mh as AssetHandle)?.asset,
     resolveTexId: (v, mh) => {

@@ -24,13 +24,11 @@ Connection options:
   --endpoint <ws-url>   or FORGEAX_VIEW_WORKSPACE_ENDPOINT
   --token <token>       or FORGEAX_VIEW_WORKSPACE_TOKEN
   --client-id <id>      or FORGEAX_VIEW_CLIENT_ID (default: unique per process)
-  --follow              keep plugins.watch subscribed until disconnect or abort
 
 The JSON passed to --args is sent unchanged to the Engine-owned API. This
 command does not implement project, asset, scene, or camera behavior locally.
 Use --batch to keep one authenticated client connection for a camera
-begin/update/commit transaction. Inspector watch requires --follow so the
-authenticated subscription remains alive after the watch response.
+begin/update/commit transaction.
 `;
 
 const OPERATIONS = new Set<string>(VIEW_WORKSPACE_OPERATIONS);
@@ -44,7 +42,7 @@ function valueAfter(argv: readonly string[], index: number, flag: string) {
 }
 
 type CliCall = { operation: string; args: Record<string, unknown> };
-type CliArguments = { help: true } | ({ endpoint: string; token: string; clientId: string; follow: boolean } & (CliCall | { batch: CliCall[] }));
+type CliArguments = { help: true } | ({ endpoint: string; token: string; clientId: string } & (CliCall | { batch: CliCall[] }));
 function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = process.env): CliArguments {
   let endpoint = env.FORGEAX_VIEW_WORKSPACE_ENDPOINT;
   let token = env.FORGEAX_VIEW_WORKSPACE_TOKEN;
@@ -53,7 +51,6 @@ function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = process.env
   let input = '{}';
   let inputSeen = false;
   let batchInput: string | undefined;
-  let follow = false;
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (flag === '--help' || flag === '-h') return { help: true };
@@ -76,8 +73,6 @@ function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = process.env
     } else if (flag === '--batch') {
       batchInput = valueAfter(argv, index, flag);
       index += 1;
-    } else if (flag === '--follow') {
-      follow = true;
     } else if (flag === 'workspace' || flag === 'call') {
       // Keep the command prefix explicit but allow the operation to be the
       // first positional for a short shell form.
@@ -90,9 +85,6 @@ function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = process.env
   if (batchInput !== undefined && (operation !== undefined || inputSeen))
     throw new Error('--operation/--args cannot be combined with --batch');
   if (operation === undefined && batchInput === undefined) throw new Error('workspace operation is required');
-  if (follow && (batchInput !== undefined || operation !== 'plugins.watch')) {
-    throw new Error('--follow is only supported for plugins.watch');
-  }
   if (typeof endpoint !== 'string' || endpoint.trim() === '') {
     throw new Error('View workspace endpoint is required (--endpoint or FORGEAX_VIEW_WORKSPACE_ENDPOINT)');
   }
@@ -117,9 +109,6 @@ function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = process.env
     }
     return candidate;
   };
-  if (operation === 'plugins.watch' && !follow && batchInput === undefined) {
-    throw new Error('plugins.watch requires --follow to keep the subscription alive');
-  }
   const client = clientId ?? `forgeax-cli-${randomUUID()}`;
   if (batchInput !== undefined) {
     let batch: unknown;
@@ -138,7 +127,7 @@ function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = process.env
         args: entry.args === undefined ? {} : parseObject(JSON.stringify(entry.args), `--batch item ${index}.args`),
       };
     });
-    return { endpoint, token, clientId: client, batch: calls, follow: false };
+    return { endpoint, token, clientId: client, batch: calls };
   }
   return {
     endpoint,
@@ -146,7 +135,6 @@ function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = process.env
     clientId: client,
     operation: parseOperation(operation),
     args: parseObject(input, '--args'),
-    follow,
   };
 }
 
@@ -165,7 +153,7 @@ function resultError(error: unknown) {
 
 /** Execute one thin CLI request; all domain semantics stay in View/Engine API. */
 export async function runViewWorkspaceCli(argv: readonly string[], { connect = connectViewWorkspace, signal }: { connect?: typeof connectViewWorkspace; signal?: AbortSignal } = {}) {
-  let options;
+  let options: ReturnType<typeof parseArgs> | undefined;
   try {
     options = parseArgs(argv);
     if ('help' in options) return { exitCode: 0, value: HELP };
@@ -183,28 +171,6 @@ export async function runViewWorkspaceCli(argv: readonly string[], { connect = c
         for (const call of options.batch)
           values.push(await client.call(call.operation, call.args, { signal }));
         value = values;
-      }
-      if (options.follow) {
-        const events: unknown[] = [];
-        const unsubscribe = client.subscribeInspector?.((event) => events.push(event));
-        await new Promise<void>((resolve) => {
-          if (signal?.aborted) {
-            resolve();
-            return;
-          }
-          const onAbort = () => {
-            signal?.removeEventListener('abort', onAbort);
-            removeDisconnect?.();
-            resolve();
-          };
-          const removeDisconnect = client.onDisconnect?.(() => {
-            signal?.removeEventListener('abort', onAbort);
-            resolve();
-          });
-          signal?.addEventListener('abort', onAbort, { once: true });
-        });
-        unsubscribe?.();
-        return { exitCode: 0, value: { ok: true, value, events } };
       }
       return { exitCode: 0, value: { ok: true, value } };
     } finally {

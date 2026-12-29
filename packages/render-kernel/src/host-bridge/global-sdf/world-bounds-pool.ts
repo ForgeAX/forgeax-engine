@@ -1,4 +1,4 @@
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
+import { RENDER_SDF_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-sdf';
 import { ok } from '@forgeax/engine-types';
 import { rayReferenceFailure } from './scene.js';
 import { SDF_INSTANCE_STRIDE } from './sdf-query.js';

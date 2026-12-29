@@ -2,6 +2,7 @@ import { World } from '@forgeax/engine-ecs';
 import { createSphereGeometry } from '@forgeax/engine-geometry';
 import {
   Atmosphere,
+  AUTO_EXPOSURE_MIDDLE_GREY,
   Camera,
   DirectionalLight,
   Materials,
@@ -10,6 +11,7 @@ import {
   Skylight,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -56,7 +58,10 @@ it('renders right-side-up Atmosphere IBL and non-black mipmapped metallic reflec
   canvas.width = canvas.height = size;
   document.body.append(canvas);
 
-  const created = await createKernelCompatRenderer(canvas, { renderBackend: 'webgl2' });
+  const created = await createKernelCompatRenderer(canvas, {
+    renderBackend: 'webgl2',
+    renderPlugins: [standard3dBrowserPlugin()],
+  });
   if (!created.ok) throw created.error;
   const init = await created.value.initialization;
   if (!init.ok) throw init.error;
@@ -133,7 +138,7 @@ it('renders right-side-up Atmosphere IBL and non-black mipmapped metallic reflec
         data: { mieScattering: 1.998e-6, mieAbsorption: 0.222e-6 },
       })
       .unwrap();
-    world.spawn({ component: Skylight, data: { intensity: 1 } }).unwrap();
+    const sky = world.spawn({ component: Skylight, data: { intensity: 1 } }).unwrap();
 
     const lease = renderer.attach(world).unwrap();
     const captureSphere = async () => {
@@ -175,7 +180,17 @@ it('renders right-side-up Atmosphere IBL and non-black mipmapped metallic reflec
       world
         .set(sphereEntity, MeshRenderer, { materials: [roughMat], lightingChannels: 1 })
         .unwrap();
+      const blackGround = await captureSphere();
+      expect(blackGround.top[2]).toBeGreaterThan(50);
+      expect(blackGround.top[2]).toBeGreaterThan(blackGround.top[0] * 1.15);
+      expect(blackGround.top[2]).toBeGreaterThan(blackGround.bot[2] * 1.05);
+      // A black lower hemisphere has no chromaticity. Its rough reflection
+      // contains blue sky leaking across the horizon through the GGX filter.
+      // Supply a neutral grey reference for the sky/ground colour-ratio test.
+      const grey = AUTO_EXPOSURE_MIDDLE_GREY;
+      world.set(sky, Skylight, { lowerHemisphereColor: [grey, grey, grey] }).unwrap();
       const rough = await captureSphere();
+      expect(rough.bot[0]).toBeGreaterThan(blackGround.bot[0]);
       expect(rough.top[2], 'rough metallic top sky blue from mip > 1').toBeGreaterThan(50);
       expect(rough.top[2], 'rough metallic top blue > red').toBeGreaterThan(rough.top[0] * 1.15);
       expect(rough.top[2], 'rough metallic top brighter than bottom').toBeGreaterThan(

@@ -353,6 +353,10 @@ function copyTextureSlices(
   slices: readonly TextureSliceCopyPlan[],
 ): void {
   for (const { stagingOffset, byteOffset, rows, rowBytes, alignedRowBytes } of slices) {
+    if (alignedRowBytes === rowBytes) {
+      output.set(fullBytes.subarray(stagingOffset, stagingOffset + rows * rowBytes), byteOffset);
+      continue;
+    }
     for (let y = 0; y < rows; y++) {
       const srcOffset = stagingOffset + y * alignedRowBytes;
       output.set(fullBytes.subarray(srcOffset, srcOffset + rowBytes), byteOffset + y * rowBytes);

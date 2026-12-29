@@ -875,21 +875,30 @@ export class DeformableManager {
     return false;
   }
 
+  private shouldScanKind(world: World, poseComp: Component): boolean {
+    if (world.components.resolve(poseComp.name) === undefined) return false;
+    if (this.records.size > 0) return true;
+    const read = world[worldRead];
+    return read === undefined || read.getComponentEpoch(poseComp) > 0;
+  }
+
   sync(world: World, globalTransform: Component): void {
     const activeEntities = this.activeScratch;
-    activeEntities.clear();
-    this.failures.clear();
-    const hasDeformable = world.components.resolve(Deformable.name) !== undefined;
-    if (hasDeformable) {
-      const hasCloth = world.components.resolve(Cloth.name) !== undefined;
-      const hasFlesh = world.components.resolve(Flesh.name) !== undefined;
-      if (hasCloth) this.syncKind(world, globalTransform, 'cloth', activeEntities);
-      if (hasFlesh) this.syncKind(world, globalTransform, 'flesh', activeEntities);
+    if (activeEntities.size > 0) activeEntities.clear();
+    if (this.failures.size > 0) this.failures.clear();
+    if (this.shouldScanKind(world, Deformable)) {
+      if (this.shouldScanKind(world, Cloth)) {
+        this.syncKind(world, globalTransform, 'cloth', activeEntities);
+      }
+      if (this.shouldScanKind(world, Flesh)) {
+        this.syncKind(world, globalTransform, 'flesh', activeEntities);
+      }
     }
+    if (this.records.size === 0) return;
     for (const [entityId, record] of this.records) {
       if (!activeEntities.has(entityId)) this.retire(record);
     }
-    this.applyWind(world);
+    if (this.records.size > 0) this.applyWind(world);
   }
 
   private readonly activeScratch = new Set<number>();

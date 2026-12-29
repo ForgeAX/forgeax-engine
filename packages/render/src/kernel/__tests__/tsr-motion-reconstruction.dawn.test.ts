@@ -4,6 +4,7 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { halfFloat, quat } from '@forgeax/engine-math';
 import type { ShaderSourceProviderLike } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset, TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -241,6 +242,7 @@ describe('TSR 10 (P1 & P2) Motion Reconstruction A/B Ablations & Phase 3 Cost / 
   }, async () => {
     const kernel = await createOwnedHeadlessKernel();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -589,6 +591,7 @@ describe('TSR 10 (P1 & P2) Motion Reconstruction A/B Ablations & Phase 3 Cost / 
     {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -617,6 +620,7 @@ describe('TSR 10 (P1 & P2) Motion Reconstruction A/B Ablations & Phase 3 Cost / 
     const runReprojVariant = async (reprojectionField: boolean) => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -869,6 +873,7 @@ describe('TSR 10 (P1 & P2) Motion Reconstruction A/B Ablations & Phase 3 Cost / 
     {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -897,6 +902,7 @@ describe('TSR 10 (P1 & P2) Motion Reconstruction A/B Ablations & Phase 3 Cost / 
     const runAnimVariant = async (pixelAnimationClamping: boolean) => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -1082,6 +1088,7 @@ describe('TSR 10 (P1 & P2) Motion Reconstruction A/B Ablations & Phase 3 Cost / 
     {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -1114,6 +1121,7 @@ describe('TSR 10 (P1 & P2) Motion Reconstruction A/B Ablations & Phase 3 Cost / 
     }) => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -1315,6 +1323,7 @@ describe('TSR 10 (P1 & P2) Motion Reconstruction A/B Ablations & Phase 3 Cost / 
     ) => {
       const { kernel, native } = await createOwnedHeadlessKernelWithDevice();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -1476,6 +1485,7 @@ describe('TSR 10 (P1 & P2) Motion Reconstruction A/B Ablations & Phase 3 Cost / 
   it('preserves sibling explicit TSR camera history across default-camera non-TSR submissions', async () => {
     const kernel = await createOwnedHeadlessKernel();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();

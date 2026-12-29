@@ -2,8 +2,13 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadModelingKernel, loadModelingKernelPoly, model, sel } from '@forgeax/engine-modeling';
 import { bakeMaps, composeSurface } from '@forgeax/engine-modeling/bake';
+import {
+  loadModelingKernel,
+  loadModelingKernelPoly,
+  model,
+  sel,
+} from '@forgeax/engine-modeling/edit';
 import { captureModels, decodeSnapshot } from '@forgeax/engine-modeling/recipes';
 import {
   createModelingProtocolClient,
@@ -87,7 +92,7 @@ describe('unified @forgeax/engine/modeling poly browser bundle & capability gate
 
   it('bundles @forgeax/engine/modeling/poly and browser runtime consumers with esbuild without pulling full modeling_kernel.wasm', async () => {
     const virtualEntry = `
-      import { loadModelingKernelPoly, model, sel } from '@forgeax/engine/modeling';
+      import { loadModelingKernelPoly, model, sel } from '@forgeax/engine/modeling/edit';
       import { captureModels, decodeSnapshot } from '@forgeax/engine/modeling/recipes';
       import { composeSurface } from '@forgeax/engine/modeling/surface';
       export { captureModels, composeSurface, decodeSnapshot, loadModelingKernelPoly, model, sel };

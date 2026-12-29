@@ -1,6 +1,6 @@
 import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
-import { type Model, model, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
-
+import { type Model, model, type Point2, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 /** Standard metric bolt size labels used by example scenes. */
 export type MetricSize = 'M3' | 'M4' | 'M5' | 'M6' | 'M8' | 'M10' | 'M12' | 'M16' | 'M20';
 

@@ -1,4 +1,6 @@
-import '@forgeax/modeling-kernel/wasm/auto';
+import { enableModelingKernelAutoInit } from '@forgeax/modeling-kernel/wasm/auto';
+
+enableModelingKernelAutoInit();
 
 import { err, ok } from '@forgeax/engine-types';
 import { type ArrayOptions, computeArrayPlacements } from '../array';

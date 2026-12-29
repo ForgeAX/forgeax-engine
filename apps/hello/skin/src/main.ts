@@ -37,6 +37,7 @@ import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine-input';
 // smoke for the full skin path.
 
 import { createApp } from '@forgeax/engine-app/browser';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { ENTITY_NULL_RAW, type EntityHandle, World } from '@forgeax/engine-ecs';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { Skin, skinningPlugin } from '@forgeax/engine-geometry/skinning';
@@ -129,9 +130,10 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   hideTimestampQuery();
   const appOptions =
     gpuPassTimingVisualMode === 'off'
-      ? { plugins: [skinningPlugin()] }
+      ? { plugins: [skinningPlugin()], renderPlugins: [standard3dBrowserPlugin()] }
       : {
           plugins: [skinningPlugin()],
+          renderPlugins: [standard3dBrowserPlugin()],
           gpuPassTiming: GPU_PASS_TIMING_OPTIONS,
         };
   const appRes = await createApp(target, { ...appOptions, ...(runtimeBinding === undefined ? {} : { assetRuntimeBinding: runtimeBinding }) }, bundler);

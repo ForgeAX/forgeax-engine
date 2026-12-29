@@ -5,6 +5,7 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { Disabled, type EntityHandle, World } from '@forgeax/engine-ecs';
 import { meshAttributeWindow } from '@forgeax/engine-geometry';
+import type { Profiler, RecorderSession } from '@forgeax/engine-profiler';
 import {
   DynamicGeometryError,
   type FrameReceipt,
@@ -54,8 +55,8 @@ import {
   ok,
   type Result,
 } from '@forgeax/engine-types';
-import { PREPARED_MEMBERS_PER_STEP } from '../levels/candidate-render-source';
 import type { AppWater } from '../types';
+import { PREPARED_MEMBERS_PER_STEP } from './level-work-constants';
 import {
   createWorkerGpuViewportHitController,
   type WorkerGpuHitMeshEntry,
@@ -84,6 +85,8 @@ export interface KernelPublishedRendererAdapterParams {
   readonly features?: readonly RenderFeature<unknown>[] | undefined;
   /** The bootstrap's water; it reconciles water on the received World. */
   readonly water?: AppWater | undefined;
+  /** Render-Worker profiler for recording canonical `render/*` phases during published draws. */
+  readonly profiler?: Profiler | undefined;
 }
 
 export interface KernelPublishedRendererAdapter {
@@ -283,10 +286,29 @@ function evaluatePublishedFeatureFeedback(
  * `PublishedRenderFrameInput` draws, mesh residency transfers, entity bounds,
  * and closed-level row staging execute on `KernelRenderHost`.
  */
+function renderProfilePhase<T>(
+  session: RecorderSession | undefined,
+  phase: string,
+  action: () => T,
+): T {
+  const opened = session?.beginPhase('render', phase).ok ?? false;
+  try {
+    return action();
+  } finally {
+    if (opened) {
+      try {
+        session?.endPhase();
+      } catch {
+        // Profiling is observational and never changes render execution.
+      }
+    }
+  }
+}
+
 export function createKernelPublishedRendererAdapter(
   params: KernelPublishedRendererAdapterParams,
 ): KernelPublishedRendererAdapter {
-  const { baseRenderer, assets, identity } = params;
+  const { baseRenderer, assets, identity, profiler } = params;
   const activeFeatures = new Map<string, RenderFeature<unknown>>(
     (params.features ?? []).map((feature) => [feature.identity, feature]),
   );
@@ -592,79 +614,95 @@ export function createKernelPublishedRendererAdapter(
     if (packet.revision <= acceptedRevision && !packet.baseline) {
       return err(makeKernelPublicationError('revision', 'non-monotonic publication revision'));
     }
+    const profileFrame = (input as { readonly profileFrame?: RenderFrameInput['profileFrame'] })
+      .profileFrame;
+    const profileSession = profileFrame === undefined ? undefined : profiler?.activeSession();
     acceptedRevision = packet.revision;
     acceptedMetadata = packet.metadata;
-    syncPacketTargets(packet);
-    // A patch can be the first to name an asset a closed Level holds: register it on use,
-    // as a row's reference does.
-    const assetsSynced = received.accept(packet, heldOrLocal);
-    if (!assetsSynced.ok) return err(assetsSynced.error as unknown as RenderError);
-    if (packet.canvasFrames !== undefined && packet.canvasFrames.length > 0) {
-      hooks.syncPublishedCanvasFrames?.(packet.canvasFrames);
-    }
-    syncPacketVideoFrames(packet);
-    const synced = syncPacketScene(packet);
-    if (!synced.ok) return synced;
-    syncPacketEditorAssistance(packet);
-    const adaptedIdentities = hooks.setPublishedFeatures?.(packet.features) ?? new Set<string>();
-    input.onPublicationAccepted?.({
-      source: packet.source,
-      epoch: packet.epoch,
-      revision: packet.revision,
-    });
-    const nonAdaptedPacket: RenderPublication =
-      adaptedIdentities.size === 0
-        ? packet
-        : {
-            ...packet,
-            features: packet.features.filter((row) => !adaptedIdentities.has(row.identity)),
-          };
-    const featureFeedback = evaluatePublishedFeatureFeedback(
-      nonAdaptedPacket,
-      activeFeatures,
-      lastDrawnFrameId + 1,
-    );
-    const observeReq = (input as { readonly observe?: unknown }).observe;
-    const drawn = rawBaseDraw({
-      source: replicaLease,
-      sampleTimeSeconds: packet.sampleTimeSeconds,
-      ...(packet.temporalReset ? { temporalReset: true } : {}),
-      ...(observeReq === undefined ? {} : { observe: observeReq as never }),
-    });
-    if (drawn.ok) {
-      const receipt = drawn.value;
-      const displayFrameId = input.displayFrameId ?? receipt.frameId;
-      lastDrawnFrameId = displayFrameId;
-      recordDrawnMeshes(receipt.frameId);
-      gpuHit?.notifyFrameDrawn(displayFrameId);
-      // Every accepted feature row is acknowledged, preferring live adapted feature feedback.
-      const adaptedFeedback = hooks.collectFeatureSourceFeedback?.() ?? [];
-      const adaptedByIdentity = new Map(adaptedFeedback.map((row) => [row.identity, row] as const));
-      const feedbackByIdentity = new Map(
-        featureFeedback.map((row) => [row.identity, row.feedback] as const),
-      );
-      for (const row of packet.features) {
-        if (row.failure !== undefined) continue;
-        const adapted = adaptedByIdentity.get(row.identity);
-        if (adapted !== undefined) {
-          input.onFeatureSourceSubmitted?.(row.identity, adapted.feedback, adapted.submission);
-        } else {
-          input.onFeatureSourceSubmitted?.(row.identity, feedbackByIdentity.get(row.identity), {
-            works: [],
-          });
-        }
+    const extracted = renderProfilePhase(profileSession, 'extract', () => {
+      syncPacketTargets(packet);
+      // A patch can be the first to name an asset a closed Level holds: register it on use,
+      // as a row's reference does.
+      const assetsSynced = received.accept(packet, heldOrLocal);
+      if (!assetsSynced.ok) return err(assetsSynced.error as unknown as RenderError);
+      if (packet.canvasFrames !== undefined && packet.canvasFrames.length > 0) {
+        hooks.syncPublishedCanvasFrames?.(packet.canvasFrames);
       }
-      input.onFeatureSourceCompleted?.(
-        {
-          frameId: receipt.frameId,
-          deviceGeneration: receipt.deviceGeneration,
-          ...(receipt.graphGeneration === undefined
-            ? {}
-            : { graphGeneration: receipt.graphGeneration }),
-        },
-        receipt.completed.then((result) => (result.ok ? ok([]) : result)),
-        () => {},
+      syncPacketVideoFrames(packet);
+      const synced = syncPacketScene(packet);
+      if (!synced.ok) return synced;
+      syncPacketEditorAssistance(packet);
+      return ok(undefined);
+    });
+    if (!extracted.ok) return extracted;
+    const featureFeedback = renderProfilePhase(profileSession, 'features', () => {
+      const adaptedIdentities = hooks.setPublishedFeatures?.(packet.features) ?? new Set<string>();
+      input.onPublicationAccepted?.({
+        source: packet.source,
+        epoch: packet.epoch,
+        revision: packet.revision,
+      });
+      const nonAdaptedPacket: RenderPublication =
+        adaptedIdentities.size === 0
+          ? packet
+          : {
+              ...packet,
+              features: packet.features.filter((row) => !adaptedIdentities.has(row.identity)),
+            };
+      return evaluatePublishedFeatureFeedback(
+        nonAdaptedPacket,
+        activeFeatures,
+        lastDrawnFrameId + 1,
       );
+    });
+    const observeReq = (input as { readonly observe?: unknown }).observe;
+    const drawn = renderProfilePhase(profileSession, 'record', () =>
+      rawBaseDraw({
+        source: replicaLease,
+        sampleTimeSeconds: packet.sampleTimeSeconds,
+        ...(packet.temporalReset ? { temporalReset: true } : {}),
+        ...(profileFrame === undefined ? {} : { profileFrame }),
+        ...(observeReq === undefined ? {} : { observe: observeReq as never }),
+      }),
+    );
+    if (drawn.ok) {
+      renderProfilePhase(profileSession, 'submission/receipt-issue', () => {
+        const receipt = drawn.value;
+        const displayFrameId = input.displayFrameId ?? receipt.frameId;
+        lastDrawnFrameId = displayFrameId;
+        recordDrawnMeshes(receipt.frameId);
+        gpuHit?.notifyFrameDrawn(displayFrameId);
+        // Every accepted feature row is acknowledged, preferring live adapted feature feedback.
+        const adaptedFeedback = hooks.collectFeatureSourceFeedback?.() ?? [];
+        const adaptedByIdentity = new Map(
+          adaptedFeedback.map((row) => [row.identity, row] as const),
+        );
+        const feedbackByIdentity = new Map(
+          featureFeedback.map((row) => [row.identity, row.feedback] as const),
+        );
+        for (const row of packet.features) {
+          if (row.failure !== undefined) continue;
+          const adapted = adaptedByIdentity.get(row.identity);
+          if (adapted !== undefined) {
+            input.onFeatureSourceSubmitted?.(row.identity, adapted.feedback, adapted.submission);
+          } else {
+            input.onFeatureSourceSubmitted?.(row.identity, feedbackByIdentity.get(row.identity), {
+              works: [],
+            });
+          }
+        }
+        input.onFeatureSourceCompleted?.(
+          {
+            frameId: receipt.frameId,
+            deviceGeneration: receipt.deviceGeneration,
+            ...(receipt.graphGeneration === undefined
+              ? {}
+              : { graphGeneration: receipt.graphGeneration }),
+          },
+          receipt.completed.then((result) => (result.ok ? ok([]) : result)),
+          () => {},
+        );
+      });
     }
     return drawn;
   };

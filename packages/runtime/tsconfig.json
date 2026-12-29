@@ -19,9 +19,6 @@
   ],
   "references": [
     {
-      "path": "../animation"
-    },
-    {
       "path": "../assets-runtime"
     },
     {
@@ -49,9 +46,6 @@
       "path": "../types"
     },
     {
-      "path": "../terrain"
-    },
-    {
       "path": "../rhi-debug"
     },
     {
@@ -67,9 +61,6 @@
       "path": "../plugin"
     },
     {
-      "path": "../vfx"
-    },
-    {
       "path": "../vite-plugin-shader"
     },
     {
@@ -77,9 +68,6 @@
     },
     {
       "path": "../scene"
-    },
-    {
-      "path": "../audio"
     }
   ]
 }

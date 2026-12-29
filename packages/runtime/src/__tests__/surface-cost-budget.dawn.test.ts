@@ -7,6 +7,7 @@ import type {
   SurfaceDynamicInputMemberIdentity,
 } from '@forgeax/engine-render';
 import { ReadonlyDynamicInputPage, type Renderer } from '@forgeax/engine-render';
+import { cloudSyncPlugin } from '@forgeax/engine-render/cloud';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
@@ -409,6 +410,7 @@ describe('Surface water bounded cost budget', () => {
     publicationServer = await startSurfaceMaterialPublicationServer();
     const manifest = await buildEngineShaderTemplateManifest();
     canvas = createBudgetCanvas(RESOLUTIONS[0] as Resolution);
+    cloudSyncPlugin.install();
     const constructed = await constructRuntimeRendererHost(
       canvas,
       {

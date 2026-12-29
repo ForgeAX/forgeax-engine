@@ -36,10 +36,8 @@
   "dependencies": {
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
-    "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/modeling-kernel": "workspace:*",
-    "earcut": "3.2.4",
     "@forgeax/engine-plugin": "workspace:*"
   },
   "forgeax": {
@@ -67,7 +65,5 @@
       }
     }
   },
-  "devDependencies": {
-    "@types/earcut": "3.0.0"
-  }
+  "devDependencies": {}
 }

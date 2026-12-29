@@ -7,6 +7,7 @@ import {
   DirectionalShadowFilterValue,
   type RenderResult,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
@@ -34,6 +35,7 @@ it('light shadow settings: PCF1 collapses the PCSS penumbra and castShadow false
   timeout: 240_000,
 }, async () => {
   const host = await createKernelCompatRenderer(null, {
+    renderPlugins: [standard3dBrowserPlugin()],
     width: SIZE,
     height: SIZE,
     bundler: { shaderManifestUrl: manifestUrl },

@@ -11,12 +11,15 @@
   let ior = max(u_mat.physical0.w, 1.0);
   let ior_r = (ior - 1.0) / (ior + 1.0);
   var f0_dielectric = __FX_DIELECTRIC__;
+  var f0_metallic = base;
+  var f0_dielectric_ibl = f0_dielectric;
+  var f0_metallic_ibl = f0_metallic;
   let spec_f90 = mix(saturate(specular_intensity), 1.0, metallic);
-  var f0 = mix(f0_dielectric, base, metallic);
+  var f0 = mix(f0_dielectric, f0_metallic, metallic);
   let base_diff = __FX_BASE_DIFF__;
 __FX_SHARED_DFG__
   let _direct_ess = __FX_TPL_0__;
-  let ms_comp = vec3<f32>(1.0) + f0 * max(1.0 / max(_direct_ess, 1e-4) - 1.0, 0.0);
+  var ms_comp = vec3<f32>(1.0) + f0 * max(1.0 / max(_direct_ess, 1e-4) - 1.0, 0.0);
   var direct_diffuse = vec3<f32>(0.0);
   var direct_specular = vec3<f32>(0.0);
   var min_shadow_vis = 1.0;

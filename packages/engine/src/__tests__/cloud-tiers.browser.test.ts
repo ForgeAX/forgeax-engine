@@ -1,7 +1,10 @@
 import { type BrowserFrameCompleted, FORGEAX_FRAME_COMPLETED_EVENT } from '@forgeax/engine-app';
 import { createApp } from '@forgeax/engine-app/browser';
+import { cloudSyncPlugin } from '@forgeax/engine-render/cloud';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
+import { EngineContent, SIMPLE_VOLUMETRIC_CLOUD_PRESETS } from '../content/index';
 import { cloudTiersPlugin } from './cloud-tiers.fixture';
 
 interface FeatureDiagnostic {
@@ -10,7 +13,19 @@ interface FeatureDiagnostic {
   readonly inspection?: {
     readonly active?: boolean;
     readonly issue?: unknown;
-    readonly feature?: { readonly medium?: string };
+    readonly feature?: {
+      readonly views: Readonly<
+        Record<
+          string,
+          {
+            readonly frame: number;
+            readonly materialGuid?: string;
+            readonly instanceGuid?: string;
+            readonly materialValues: Readonly<Record<string, unknown>>;
+          }
+        >
+      >;
+    };
   };
 }
 
@@ -35,7 +50,15 @@ async function rendersCloudLayer(tier: Tier): Promise<void> {
   const local =
     tier === 'local'
       ? (
-          await createApp(canvas, { plugins: [cloudTiersPlugin], assetRuntimeBinding }, bundler)
+          await createApp(
+            canvas,
+            {
+              plugins: [cloudTiersPlugin],
+              renderPlugins: [standard3dBrowserPlugin(), cloudSyncPlugin],
+              assetRuntimeBinding,
+            },
+            bundler,
+          )
         ).unwrap()
       : undefined;
   const remote =
@@ -81,9 +104,13 @@ async function rendersCloudLayer(tier: Tier): Promise<void> {
       diagnostics = await read();
     }
     expect(cloudOf()?.status, JSON.stringify(cloudOf()).slice(0, 800)).toBe('active');
-    // A layer whose material did not arrive falls back to the built-in procedural medium and
-    // still reports active; the authored uniform material renders as the analytic medium.
-    expect(cloudOf()?.inspection?.feature?.medium).toBe('analytic');
+    const view = Object.values(cloudOf()?.inspection?.feature?.views ?? {})[0];
+    expect(view?.frame).toBeGreaterThan(0);
+    expect(view?.materialGuid).toBe(EngineContent.clouds.material);
+    expect(view?.instanceGuid).toBe(EngineContent.clouds.stratocumulus);
+    expect(view?.materialValues.coverage).toBe(
+      SIMPLE_VOLUMETRIC_CLOUD_PRESETS.stratocumulus.coverage,
+    );
     expect(errors).toEqual([]);
   } finally {
     removeErrors();

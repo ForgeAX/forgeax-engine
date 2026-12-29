@@ -1,3 +1,4 @@
+import { makeCompositeBackend } from '@forgeax/engine-input';
 import { expect, test, vi } from 'vitest';
 import { createNativeInput } from '../player-input.js';
 
@@ -140,4 +141,142 @@ test('routes multi-touch contacts with distinct pointerIds and switches controlM
   expect(observe).toHaveBeenCalledTimes(2);
   stop();
   input.detach();
+});
+
+test('retains old sample snapshots unchanged, returns unaliased Sets immune to Set.prototype poisoning, and tracks duplicate logical keys', () => {
+  const input = createNativeInput({ pointer: () => false, cancel: () => {} });
+  const other = createNativeInput({ pointer: () => false, cancel: () => {} });
+  input.setInputAllowed?.(true);
+  other.setInputAllowed?.(true);
+
+  const poisoned = input.sample();
+  const setFields = [
+    'downKeys',
+    'upKeys',
+    'pressedKeys',
+    'downCodes',
+    'pressedCodes',
+    'upCodes',
+  ] as const;
+  for (const field of setFields) {
+    Set.prototype.add.call(poisoned[field], `poison-${field}`);
+  }
+  const idle0 = input.sample();
+  const otherIdle = other.sample();
+  for (const field of setFields) {
+    expect(poisoned[field]?.size).toBe(1);
+    expect(idle0[field]?.size).toBe(0);
+    expect(otherIdle[field]?.size).toBe(0);
+    expect(idle0[field]).not.toBe(poisoned[field]);
+    expect(otherIdle[field]).not.toBe(poisoned[field]);
+    expect(otherIdle[field]).not.toBe(idle0[field]);
+  }
+  other.detach();
+
+  input.accept({ kind: 'key-down', code: 'ShiftLeft', key: 'Shift', repeat: false }, 1);
+  input.accept({ kind: 'pointer-down', button: 'left', x: 12, y: 34 }, 1);
+  const frame1 = input.sample();
+  expect(Array.from(frame1.downKeys)).toEqual(['Shift']);
+  expect(Array.from(frame1.downCodes ?? [])).toEqual(['ShiftLeft']);
+  expect(Array.from(frame1.pressedKeys ?? [])).toEqual(['Shift']);
+  expect(frame1.buttons).toEqual([true, false, false]);
+  expect(frame1.pressedButtons).toEqual([true, false, false]);
+
+  // Second physical key mapping to the same logical key must not re-fire pressedKeys or release Shift early.
+  input.accept({ kind: 'key-down', code: 'ShiftRight', key: 'Shift', repeat: false }, 1);
+  const frame2 = input.sample();
+  expect(Array.from(frame2.downCodes ?? []).sort()).toEqual(['ShiftLeft', 'ShiftRight']);
+  expect(Array.from(frame2.pressedCodes ?? [])).toEqual(['ShiftRight']);
+  expect(frame2.pressedKeys?.size).toBe(0);
+
+  input.accept({ kind: 'key-up', code: 'ShiftLeft', key: 'Shift', repeat: false }, 1);
+  input.accept({ kind: 'pointer-up', button: 'left', x: 12, y: 34 }, 1);
+  const frame3 = input.sample();
+  expect(Array.from(frame3.downKeys)).toEqual(['Shift']);
+  expect(frame3.upKeys.size).toBe(0);
+  expect(Array.from(frame3.upCodes ?? [])).toEqual(['ShiftLeft']);
+  expect(frame3.buttons).toEqual([false, false, false]);
+  expect(frame3.releasedButtons).toEqual([true, false, false]);
+
+  input.accept({ kind: 'key-up', code: 'ShiftRight', key: 'Shift', repeat: false }, 1);
+  const frame4 = input.sample();
+  expect(frame4.downKeys.size).toBe(0);
+  expect(Array.from(frame4.upKeys)).toEqual(['Shift']);
+
+  // Earlier retained snapshots remain intact across subsequent frames and focus loss.
+  input.accept({ kind: 'focus', focused: false }, 1);
+  const frame5 = input.sample();
+  expect(frame5.focused).toBe(false);
+  expect(idle0.downKeys.size).toBe(0);
+  expect(Array.from(frame1.downKeys)).toEqual(['Shift']);
+  expect(Array.from(frame1.pressedKeys ?? [])).toEqual(['Shift']);
+  expect(frame1.buttons).toEqual([true, false, false]);
+  expect(frame1.pressedButtons).toEqual([true, false, false]);
+  expect(Array.from(frame2.downCodes ?? []).sort()).toEqual(['ShiftLeft', 'ShiftRight']);
+  expect(frame3.releasedButtons).toEqual([true, false, false]);
+  expect(Array.from(frame4.upKeys)).toEqual(['Shift']);
+  input.detach();
+});
+
+test('works cleanly with makeCompositeBackend, empty gamepad polls, and 3-finger touch', () => {
+  const pointer = vi.fn(() => true);
+  let padList:
+    | readonly { index: number; buttons: readonly number[]; axes: readonly number[] }[]
+    | null = [];
+  const native = createNativeInput({ pointer, cancel: () => {} }, undefined, {
+    touchCapable: true,
+    gamepads: () => padList,
+  });
+  native.setInputAllowed?.(true);
+  const composite = makeCompositeBackend(native);
+
+  // Empty and null gamepad polls remain valid and produce no spurious slots.
+  const c0 = composite.sample();
+  expect(c0.downKeys.size).toBe(0);
+  expect(c0.gamepads).toEqual([]);
+  padList = null;
+  expect(composite.sample().gamepads).toEqual([]);
+
+  // Human + synthetic injection merge cleanly while preserving earlier retained samples.
+  native.accept({ kind: 'key-down', code: 'KeyW', key: 'w', repeat: false }, 1);
+  composite.press('d');
+  composite.press('w');
+  const c1 = composite.sample();
+  expect(Array.from(c1.downKeys).sort()).toEqual(['d', 'w']);
+  expect(Array.from(c1.pressedKeys ?? []).sort()).toEqual(['d', 'w']);
+
+  native.accept({ kind: 'touch', phase: 'down', pointerId: 10, x: 100, y: 200 }, 2);
+  native.accept({ kind: 'touch', phase: 'down', pointerId: 20, x: 300, y: 400 }, 2);
+  native.accept({ kind: 'touch', phase: 'down', pointerId: 30, x: 500, y: 600 }, 2);
+  native.accept({ kind: 'touch', phase: 'up', pointerId: 20, x: 300, y: 400 }, 2);
+  expect(pointer.mock.calls).toEqual([
+    [{ phase: 'down', pointerId: 10, x: 50, y: 100, pointerType: 'touch' }],
+    [{ phase: 'down', pointerId: 20, x: 150, y: 200, pointerType: 'touch' }],
+    [{ phase: 'down', pointerId: 30, x: 250, y: 300, pointerType: 'touch' }],
+    [{ phase: 'up', pointerId: 20, x: 150, y: 200, pointerType: 'touch' }],
+  ]);
+
+  // Connect and disconnect gamepad after empty polls.
+  padList = [{ index: 0, buttons: [1], axes: [0, 0.5] }];
+  const c2 = composite.sample();
+  expect(c2.gamepads?.[0]?.justPressed.has(0)).toBe(true);
+  padList = [];
+  const c3 = composite.sample();
+  expect(c3.gamepads).toEqual([]);
+  // Releasing only the human KeyW hands 'w' back to the still-held synthetic injection.
+  composite.release('d');
+  native.accept({ kind: 'key-up', code: 'KeyW', key: 'w', repeat: false }, 1);
+  const c4 = composite.sample();
+  expect(Array.from(c4.downKeys)).toEqual(['w']);
+  expect(Array.from(c4.upKeys).sort()).toEqual(['d', 'w']);
+  composite.release('w');
+  const c5 = composite.sample();
+  expect(c5.downKeys.size).toBe(0);
+  expect(Array.from(c5.upKeys)).toEqual(['w']);
+
+  // Earlier composite snapshots remain intact.
+  expect(c0.downKeys.size).toBe(0);
+  expect(Array.from(c1.downKeys).sort()).toEqual(['d', 'w']);
+  expect(c2.gamepads?.[0]?.justPressed.has(0)).toBe(true);
+  native.detach();
 });

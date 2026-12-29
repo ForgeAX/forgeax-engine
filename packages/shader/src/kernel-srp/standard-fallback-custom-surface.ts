@@ -1,17 +1,13 @@
 import { injectMeshUvInputs } from '../kernel/core-pipeline-wgsl.js';
-import { PIPELINE_WGSL_ASSETS } from '../kernel/pipeline-wgsl-assets.js';
 import { UNIFORM_PBR_PROGRAM_MASK } from '../kernel/shared-pbr-wgsl.js';
+import { CORE_WGSL_ASSETS } from '../kernel/wgsl-slices/core.js';
 import type {
   KernelAssetApi,
   KernelBindGroupLayoutEntry,
   KernelGraphFrameResources,
 } from './kernel-interfaces.js';
 import type { SamplerId, ShaderProgramId, TextureId } from './kernel-primitives.js';
-import {
-  buildKernelUniformPbrWgsl,
-  KERNEL_VERTEX_LAYOUT_SKINNED,
-  KERNEL_VERTEX_LAYOUT_STANDARD,
-} from './shaders.js';
+import { buildKernelUniformPbrWgsl } from './shaders.js';
 import {
   UNIFORM_PBR_FLAG_INLINE_SSR,
   UNIFORM_PBR_FLAG_PLANAR_REFLECTION,
@@ -33,6 +29,7 @@ import type {
   KernelUniformFallbackSurfaceSpec,
 } from './types.js';
 import { countOptionalFlagTextures } from './uniform-material-layers.js';
+import { uniformVertexLayout, usesSingleWeightVertices } from './uniform-vertex-layout.js';
 
 const STAGE_FRAGMENT = 2;
 const STAGE_VERTEX_FRAGMENT = 3;
@@ -155,13 +152,13 @@ function injectCustomSurfaceVertex(wgsl: string, spec: KernelUniformFallbackSurf
     );
   }
   if (spec.vsDeformWgsl !== undefined || spec.vsExtraVaryingsWgsl !== undefined) {
-    const vsTarget = PIPELINE_WGSL_ASSETS['core/vs-target'];
+    const vsTarget = CORE_WGSL_ASSETS['core/vs-target'];
     const deformBlock = spec.vsDeformWgsl ?? '';
     const extraBlock =
       spec.vsExtraVaryingsWgsl === undefined
         ? ''
         : `\n${spec.vsExtraVaryingsWgsl.replace(/\bout\./g, 'o.')}`;
-    const vsReplacement = PIPELINE_WGSL_ASSETS['core/vs-replacement']
+    const vsReplacement = CORE_WGSL_ASSETS['core/vs-replacement']
       .replaceAll('__FX_TPL_0__', String(deformBlock))
       .replaceAll('__FX_TPL_1__', String(extraBlock));
     out = out.replace(vsTarget, vsReplacement);
@@ -172,6 +169,7 @@ function injectCustomSurfaceVertex(wgsl: string, spec: KernelUniformFallbackSurf
 export function buildKernelUniformCustomSurfaceWgsl(options: {
   readonly spec: KernelUniformFallbackSurfaceSpec;
   readonly skinned: boolean;
+  readonly singleWeightVertices?: boolean | undefined;
   readonly ltcManualBilinear: boolean;
   readonly featureFlags: number;
   readonly routeB: boolean;
@@ -180,6 +178,7 @@ export function buildKernelUniformCustomSurfaceWgsl(options: {
   const { spec, skinned, ltcManualBilinear, featureFlags, routeB } = options;
   const vec4Count = Math.max(1, spec.extraVec4Count);
   const baseWgsl = buildKernelUniformPbrWgsl({
+    singleWeightVertices: options.singleWeightVertices,
     skinned,
     ltcManualBilinear,
     featureFlags,
@@ -212,7 +211,7 @@ export function buildKernelUniformCustomSurfaceWgsl(options: {
       '  var metallic = saturate(u_draw.pbr_params.y * mr_tex.b);',
     );
 
-  const discardTail = PIPELINE_WGSL_ASSETS['core/discard-tail'];
+  const discardTail = CORE_WGSL_ASSETS['core/discard-tail'];
 
   if (spec.unlit === true) {
     wgsl = wgsl.replace(
@@ -339,12 +338,14 @@ export function getOrRegisterFallbackBiasedOrCustomShader(
   const uvLayout = stream
     ? `${stream.arrayStride}/${stream.attributes.map((a) => `${a.shaderLocation}@${a.offset}`).join(',')}`
     : '';
-  const key = `fallback-cs:${spec.key}:${uvLayout}:${textureMask}:${Number(useRouteB)}:${Number(skinned)}:${flags}:${host.hdrFormat}:${Number(depth.depthWriteEnabled)}:${depth.depthCompare}:${depth.depthBias}:${depth.depthBiasSlopeScale}:${depth.depthBiasClamp}`;
+  const singleWeightVertices = usesSingleWeightVertices(draw);
+  const key = `fallback-cs:${singleWeightVertices ? 'sw52:' : ''}${spec.key}:${uvLayout}:${textureMask}:${Number(useRouteB)}:${Number(skinned)}:${flags}:${host.hdrFormat}:${Number(depth.depthWriteEnabled)}:${depth.depthCompare}:${depth.depthBias}:${depth.depthBiasSlopeScale}:${depth.depthBiasClamp}`;
   const existing = cache.get(key);
   if (existing !== undefined) return existing;
-  const baseLayout = skinned ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD;
+  const baseLayout = uniformVertexLayout(skinned, singleWeightVertices);
   const res = host.assets.registerShaderProgram({
     code: buildKernelUniformCustomSurfaceWgsl({
+      singleWeightVertices,
       spec,
       skinned,
       ltcManualBilinear: !host.float16Filterable,

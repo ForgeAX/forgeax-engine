@@ -11,15 +11,9 @@ export function unattendedRootBrowser(): boolean {
   return needsChromiumPrivilegeDrop() && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
 }
 
-export function liveDevBrowserHeadless(
-  headless: boolean | undefined,
-  hasCarrier: boolean,
-): boolean {
+export function liveDevBrowserHeadless(headless: boolean | undefined): boolean {
   const configured = process.env.FORGEAX_DEV_HEADLESS;
-  return (
-    headless ??
-    (configured === undefined ? !hasCarrier && unattendedRootBrowser() : configured === 'true')
-  );
+  return headless ?? (configured === undefined ? unattendedRootBrowser() : configured === 'true');
 }
 
 function browserIdentity(passwd: string, invokingUid: string | undefined) {

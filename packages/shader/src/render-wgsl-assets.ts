@@ -1,144 +1,23 @@
-import R_assembly_ui_compositor from './render-assets/assembly/ui-compositor.wgsl?raw';
-import R_assembly_viewport_hit_proxy from './render-assets/assembly/viewport-hit-proxy.wgsl?raw';
-import R_cloud_authoring_evaluate_cloud_medium from './render-assets/cloud/authoring/evaluate-cloud-medium.wgsl?raw';
-import R_cloud_authoring_reference_probe from './render-assets/cloud/authoring/reference-probe.wgsl?raw';
-import R_cloud_authoring_slot from './render-assets/cloud/authoring/slot.wgsl?raw';
-import R_cloud_kernel_analytic_medium from './render-assets/cloud/kernel/analytic-medium.wgsl?raw';
-import R_cloud_kernel_cloud_compose from './render-assets/cloud/kernel/cloud-compose.wgsl?raw';
-import R_cloud_kernel_cloud_shadow_filter from './render-assets/cloud/kernel/cloud-shadow-filter.wgsl?raw';
-import R_cloud_kernel_depth_minmax_quarter from './render-assets/cloud/kernel/depth-minmax-quarter.wgsl?raw';
-import R_cloud_kernel_depth_size from './render-assets/cloud/kernel/depth-size.wgsl?raw';
-import R_cloud_kernel_frame from './render-assets/cloud/kernel/frame.wgsl?raw';
-import R_cloud_kernel_ibl_cube from './render-assets/cloud/kernel/ibl-cube.wgsl?raw';
-import R_cloud_kernel_kernel_real_atmosphere from './render-assets/cloud/kernel/kernel-real-atmosphere.wgsl?raw';
-import R_cloud_kernel_medium from './render-assets/cloud/kernel/medium.wgsl?raw';
-import R_cloud_kernel_medium_bindings from './render-assets/cloud/kernel/medium-bindings.wgsl?raw';
-import R_cloud_kernel_msaa_depth_resolve from './render-assets/cloud/kernel/msaa-depth-resolve.wgsl?raw';
-import R_cloud_kernel_probe_atmo_bindings from './render-assets/cloud/kernel/probe-atmo-bindings.wgsl?raw';
-import R_cloud_kernel_procedural_medium from './render-assets/cloud/kernel/procedural-medium.wgsl?raw';
-import R_cloud_kernel_program_medium_adapter from './render-assets/cloud/kernel/program-medium-adapter.wgsl?raw';
-import R_cloud_kernel_reconstruct_output from './render-assets/cloud/kernel/reconstruct-output.wgsl?raw';
-import R_cloud_kernel_single_sample_depth_resolve from './render-assets/cloud/kernel/single-sample-depth-resolve.wgsl?raw';
-import R_cloud_kernel_source_pixel from './render-assets/cloud/kernel/source-pixel.wgsl?raw';
-import R_cloud_kernel_trace_extra_bindings from './render-assets/cloud/kernel/trace-extra-bindings.wgsl?raw';
-import R_cloud_kernel_trace_ray from './render-assets/cloud/kernel/trace-ray.wgsl?raw';
-import R_deformation_deform from './render-assets/deformation/deform.wgsl?raw';
-import R_deformation_endpoint from './render-assets/deformation/endpoint.wgsl?raw';
-import R_deformation_load_vector from './render-assets/deformation/load-vector.wgsl?raw';
-import R_deformation_projected from './render-assets/deformation/projected.wgsl?raw';
-import R_ecs_custom_surface_build_legacy_module_full from './render-assets/ecs/custom-surface/build-legacy-module-full.wgsl?raw';
-import R_ecs_custom_surface_fx_legacy_vs_ecs_custom_surface_sync from './render-assets/ecs/custom-surface/fx-legacy-vs-ecs-custom-surface-sync.wgsl?raw';
-import R_ecs_custom_surface_fx_legacy_vs_extract_custom_clip_vertex from './render-assets/ecs/custom-surface/fx-legacy-vs-extract-custom-clip-vertex.wgsl?raw';
-import R_ecs_custom_surface_fx_legacy_vs_out from './render-assets/ecs/custom-surface/fx-legacy-vs-out.wgsl?raw';
-import R_ecs_custom_surface_fx_surface_params_build_params_struct_and_unpacker from './render-assets/ecs/custom-surface/fx-surface-params-build-params-struct-and-unpacker.wgsl?raw';
-import R_ecs_custom_surface_fx_surface_params_forgeax_custom_surface_params from './render-assets/ecs/custom-surface/fx-surface-params-forgeax-custom-surface-params.wgsl?raw';
-import R_ecs_custom_surface_legacy_fs_helpers from './render-assets/ecs/custom-surface/legacy-fs-helpers.wgsl?raw';
-import R_ecs_custom_surface_legacy_spherical_map_helper from './render-assets/ecs/custom-surface/legacy-spherical-map-helper.wgsl?raw';
-import R_ecs_custom_surface_legacy_tbn_helper from './render-assets/ecs/custom-surface/legacy-tbn-helper.wgsl?raw';
-import R_ecs_external_texture_external_unlit from './render-assets/ecs/external-texture/external-unlit.wgsl?raw';
-import R_ecs_gpu_texture_fs_volume_slice_fragment from './render-assets/ecs/gpu-texture/fs-volume-slice-fragment.wgsl?raw';
-import R_ecs_gpu_texture_fs_volume_slice_volume_slice_params from './render-assets/ecs/gpu-texture/fs-volume-slice-volume-slice-params.wgsl?raw';
-import R_ecs_gpu_texture_fullscreen_vertex from './render-assets/ecs/gpu-texture/fullscreen-vertex.wgsl?raw';
-import R_ecs_gpu_texture_volume_rgba8_unpack from './render-assets/ecs/gpu-texture/volume-rgba8-unpack.wgsl?raw';
-import R_ecs_gpu_texture_volume_unpack from './render-assets/ecs/gpu-texture/volume-unpack.wgsl?raw';
-import R_ecs_material_variants_parallax_helpers from './render-assets/ecs/material-variants/parallax-helpers.wgsl?raw';
-import R_ecs_material_variants_view_normal_helpers from './render-assets/ecs/material-variants/view-normal-helpers.wgsl?raw';
-import R_ecs_medium_surface_comps from './render-assets/ecs/medium-surface/comps.wgsl?raw';
-import R_ecs_medium_surface_mapped from './render-assets/ecs/medium-surface/mapped.wgsl?raw';
-import R_ecs_medium_surface_medium_extra_group1 from './render-assets/ecs/medium-surface/medium-extra-group1.wgsl?raw';
-import R_ecs_medium_surface_medium_optical_helpers from './render-assets/ecs/medium-surface/medium-optical-helpers.wgsl?raw';
-import R_ecs_medium_surface_single_layer_medium_v1_preamble from './render-assets/ecs/medium-surface/single-layer-medium-v1-preamble.wgsl?raw';
-import R_ecs_medium_surface_single_layer_medium_v2_preamble from './render-assets/ecs/medium-surface/single-layer-medium-v2-preamble.wgsl?raw';
-import R_ecs_scene_depth_feature_scene_depth from './render-assets/ecs/scene-depth/feature-scene-depth.wgsl?raw';
-import R_ecs_terrain_baked_bindings from './render-assets/ecs/terrain/baked-bindings.wgsl?raw';
-import R_ecs_terrain_layer_sampling from './render-assets/ecs/terrain/layer-sampling.wgsl?raw';
-import R_raytracing_global_sdf_compose from './render-assets/raytracing/global-sdf/compose.wgsl?raw';
-import R_raytracing_sdf_instance_instance_accessors from './render-assets/raytracing/sdf-instance/instance-accessors.wgsl?raw';
-import R_raytracing_sdf_instance_sdf_instance from './render-assets/raytracing/sdf-instance/sdf-instance.wgsl?raw';
-import R_raytracing_sdf_query_sdf_sample from './render-assets/raytracing/sdf-query/sdf-sample.wgsl?raw';
-import R_raytracing_world_bounds_pool from './render-assets/raytracing/world-bounds/pool.wgsl?raw';
-import R_viewport_output_rc_probe_spheres from './render-assets/viewport-output/rc-probe-spheres.wgsl?raw';
-import R_viewport_output_sc_atlas_vis from './render-assets/viewport-output/sc-atlas-vis.wgsl?raw';
-import R_viewport_output_sc_card_bounds_obb from './render-assets/viewport-output/sc-card-bounds-obb.wgsl?raw';
-import R_viewport_output_sc_card_quads_build from './render-assets/viewport-output/sc-card-quads-build.wgsl?raw';
-import R_viewport_output_sc_card_quads_draw from './render-assets/viewport-output/sc-card-quads-draw.wgsl?raw';
-import R_viewport_output_sc_cards_3d_vis from './render-assets/viewport-output/sc-cards-3d-vis.wgsl?raw';
-import R_viewport_output_viewport_output_vis from './render-assets/viewport-output/viewport-output-vis.wgsl?raw';
+import { RENDER_CLOUD_WGSL_ASSETS } from './render-assets-cloud.js';
+import { RENDER_CORE_WGSL_ASSETS } from './render-assets-core.js';
+import {
+  GPU_TEXTURE_BUILTIN_FILTERS,
+  GPU_TEXTURE_PROC_COMMON_WGSL,
+  RENDER_GPU_TEXTURE_WGSL_ASSETS,
+} from './render-assets-gpu-texture.js';
+import { RENDER_MEDIUM_SURFACE_WGSL_ASSETS } from './render-assets-medium-surface.js';
+import { RENDER_SDF_WGSL_ASSETS } from './render-assets-sdf.js';
+import { RENDER_TERRAIN_WGSL_ASSETS } from './render-assets-terrain.js';
 
-/** Authoritative externalized `.wgsl` assets formerly inlined inside `packages/render/src/`. */
-export const RENDER_WGSL_ASSETS = {
-  'assembly/ui-compositor': R_assembly_ui_compositor,
-  'assembly/viewport-hit-proxy': R_assembly_viewport_hit_proxy,
-  'cloud/authoring/evaluate-cloud-medium': R_cloud_authoring_evaluate_cloud_medium,
-  'cloud/authoring/reference-probe': R_cloud_authoring_reference_probe,
-  'cloud/authoring/slot': R_cloud_authoring_slot,
-  'cloud/kernel/analytic-medium': R_cloud_kernel_analytic_medium,
-  'cloud/kernel/cloud-compose': R_cloud_kernel_cloud_compose,
-  'cloud/kernel/cloud-shadow-filter': R_cloud_kernel_cloud_shadow_filter,
-  'cloud/kernel/depth-minmax-quarter': R_cloud_kernel_depth_minmax_quarter,
-  'cloud/kernel/depth-size': R_cloud_kernel_depth_size,
-  'cloud/kernel/frame': R_cloud_kernel_frame,
-  'cloud/kernel/ibl-cube': R_cloud_kernel_ibl_cube,
-  'cloud/kernel/kernel-real-atmosphere': R_cloud_kernel_kernel_real_atmosphere,
-  'cloud/kernel/medium': R_cloud_kernel_medium,
-  'cloud/kernel/medium-bindings': R_cloud_kernel_medium_bindings,
-  'cloud/kernel/msaa-depth-resolve': R_cloud_kernel_msaa_depth_resolve,
-  'cloud/kernel/probe-atmo-bindings': R_cloud_kernel_probe_atmo_bindings,
-  'cloud/kernel/procedural-medium': R_cloud_kernel_procedural_medium,
-  'cloud/kernel/program-medium-adapter': R_cloud_kernel_program_medium_adapter,
-  'cloud/kernel/reconstruct-output': R_cloud_kernel_reconstruct_output,
-  'cloud/kernel/single-sample-depth-resolve': R_cloud_kernel_single_sample_depth_resolve,
-  'cloud/kernel/source-pixel': R_cloud_kernel_source_pixel,
-  'cloud/kernel/trace-extra-bindings': R_cloud_kernel_trace_extra_bindings,
-  'cloud/kernel/trace-ray': R_cloud_kernel_trace_ray,
-  'deformation/deform': R_deformation_deform,
-  'deformation/endpoint': R_deformation_endpoint,
-  'deformation/load-vector': R_deformation_load_vector,
-  'deformation/projected': R_deformation_projected,
-  'ecs/custom-surface/build-legacy-module-full': R_ecs_custom_surface_build_legacy_module_full,
-  'ecs/custom-surface/fx-legacy-vs-ecs-custom-surface-sync':
-    R_ecs_custom_surface_fx_legacy_vs_ecs_custom_surface_sync,
-  'ecs/custom-surface/fx-legacy-vs-extract-custom-clip-vertex':
-    R_ecs_custom_surface_fx_legacy_vs_extract_custom_clip_vertex,
-  'ecs/custom-surface/fx-legacy-vs-out': R_ecs_custom_surface_fx_legacy_vs_out,
-  'ecs/custom-surface/fx-surface-params-build-params-struct-and-unpacker':
-    R_ecs_custom_surface_fx_surface_params_build_params_struct_and_unpacker,
-  'ecs/custom-surface/fx-surface-params-forgeax-custom-surface-params':
-    R_ecs_custom_surface_fx_surface_params_forgeax_custom_surface_params,
-  'ecs/custom-surface/legacy-fs-helpers': R_ecs_custom_surface_legacy_fs_helpers,
-  'ecs/custom-surface/legacy-spherical-map-helper':
-    R_ecs_custom_surface_legacy_spherical_map_helper,
-  'ecs/custom-surface/legacy-tbn-helper': R_ecs_custom_surface_legacy_tbn_helper,
-  'ecs/external-texture/external-unlit': R_ecs_external_texture_external_unlit,
-  'ecs/gpu-texture/fs-volume-slice-fragment': R_ecs_gpu_texture_fs_volume_slice_fragment,
-  'ecs/gpu-texture/fs-volume-slice-volume-slice-params':
-    R_ecs_gpu_texture_fs_volume_slice_volume_slice_params,
-  'ecs/gpu-texture/fullscreen-vertex': R_ecs_gpu_texture_fullscreen_vertex,
-  'ecs/gpu-texture/volume-rgba8-unpack': R_ecs_gpu_texture_volume_rgba8_unpack,
-  'ecs/gpu-texture/volume-unpack': R_ecs_gpu_texture_volume_unpack,
-  'ecs/material-variants/parallax-helpers': R_ecs_material_variants_parallax_helpers,
-  'ecs/material-variants/view-normal-helpers': R_ecs_material_variants_view_normal_helpers,
-  'ecs/medium-surface/comps': R_ecs_medium_surface_comps,
-  'ecs/medium-surface/mapped': R_ecs_medium_surface_mapped,
-  'ecs/medium-surface/medium-extra-group1': R_ecs_medium_surface_medium_extra_group1,
-  'ecs/medium-surface/medium-optical-helpers': R_ecs_medium_surface_medium_optical_helpers,
-  'ecs/medium-surface/single-layer-medium-v1-preamble':
-    R_ecs_medium_surface_single_layer_medium_v1_preamble,
-  'ecs/medium-surface/single-layer-medium-v2-preamble':
-    R_ecs_medium_surface_single_layer_medium_v2_preamble,
-  'ecs/scene-depth/feature-scene-depth': R_ecs_scene_depth_feature_scene_depth,
-  'ecs/terrain/baked-bindings': R_ecs_terrain_baked_bindings,
-  'ecs/terrain/layer-sampling': R_ecs_terrain_layer_sampling,
-  'raytracing/global-sdf/compose': R_raytracing_global_sdf_compose,
-  'raytracing/sdf-instance/instance-accessors': R_raytracing_sdf_instance_instance_accessors,
-  'raytracing/sdf-instance/sdf-instance': R_raytracing_sdf_instance_sdf_instance,
-  'raytracing/sdf-query/sdf-sample': R_raytracing_sdf_query_sdf_sample,
-  'raytracing/world-bounds/pool': R_raytracing_world_bounds_pool,
-  'viewport-output/rc-probe-spheres': R_viewport_output_rc_probe_spheres,
-  'viewport-output/sc-atlas-vis': R_viewport_output_sc_atlas_vis,
-  'viewport-output/sc-card-bounds-obb': R_viewport_output_sc_card_bounds_obb,
-  'viewport-output/sc-card-quads-build': R_viewport_output_sc_card_quads_build,
-  'viewport-output/sc-card-quads-draw': R_viewport_output_sc_card_quads_draw,
-  'viewport-output/sc-cards-3d-vis': R_viewport_output_sc_cards_3d_vis,
-  'viewport-output/viewport-output-vis': R_viewport_output_viewport_output_vis,
-} as const;
+export { GPU_TEXTURE_BUILTIN_FILTERS, GPU_TEXTURE_PROC_COMMON_WGSL };
+
+/** Authoritative externalized `.wgsl` assets composed from domain slices. */
+export const RENDER_WGSL_ASSETS = /*#__PURE__*/ (() =>
+  ({
+    ...RENDER_CORE_WGSL_ASSETS,
+    ...RENDER_CLOUD_WGSL_ASSETS,
+    ...RENDER_MEDIUM_SURFACE_WGSL_ASSETS,
+    ...RENDER_GPU_TEXTURE_WGSL_ASSETS,
+    ...RENDER_TERRAIN_WGSL_ASSETS,
+    ...RENDER_SDF_WGSL_ASSETS,
+  }) as const)();

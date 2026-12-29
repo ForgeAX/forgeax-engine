@@ -493,10 +493,11 @@ describe('Native HWRT Lumen 4-mode matrix correctness (GatherMode x Reflections)
     const ifR1 = runCase('irradiance-field', true);
     if (!ifR1) return;
 
-    // Irradiance-field must skip all screen-probe passes, allocate less GPU memory
-    // than screen-probe, and still dispatch HWRT reflections (mirror parity with screen-probe).
+    // Irradiance-field must skip all screen-probe passes and still dispatch HWRT reflections
+    // (mirror parity with screen-probe). Under per-RC numMipmaps (SP uses 1-mip FinalRad, IF uses
+    // 3-mip FinalRad for cone-traced rough specular), SP saves ~28 MB at 256x192 so spR1 < ifR1.
     expect(ifR1.passes.some((p) => p.includes('.sp-'))).toBe(false);
-    expect(ifR1.gpuBytes).toBeLessThan(spR1.gpuBytes);
+    expect(spR1.gpuBytes).toBeLessThan(ifR1.gpuBytes);
     expect(Math.abs(ifR1.mirror.r - spR1.mirror.r)).toBeLessThan(0.12);
     expect(Math.abs(ifR1.mirror.g - spR1.mirror.g)).toBeLessThan(0.12);
     expect(Math.abs(ifR1.mirror.b - spR1.mirror.b)).toBeLessThan(0.12);
@@ -746,15 +747,19 @@ describe('Native HWRT Lumen 4-mode matrix correctness (GatherMode x Reflections)
       const s4 = stepMode('screen-probe', false, 12);
       const s5 = stepMode('screen-probe', true, 20);
 
-      // Memory reclamation on mode & reflection downgrade
-      expect(s2.gpuBytes).toBeLessThan(s1.gpuBytes);
+      // Mode & reflection switches: IF skips SP passes (and upgrades FinalRad to 3 mips),
+      // disabling reflections reclaims reflection buffers in both IF and SP modes.
       expect(s2.passes.some((p) => p.includes('.sp-'))).toBe(false);
       expect(s3.gpuBytes).toBeLessThan(s2.gpuBytes);
       expect(s3.passes.some((p) => p.includes('.refl-'))).toBe(false);
+      expect(s4.gpuBytes).toBeLessThan(s1.gpuBytes);
 
-      // Reflections-off retains opaque specular ownership (mirror stays dark, no sky leak)
-      expect(Math.max(s3.mirror.r, s3.mirror.g, s3.mirror.b)).toBeLessThan(0.06);
-      expect(Math.max(s4.mirror.r, s4.mirror.g, s4.mirror.b)).toBeLessThan(0.06);
+      // UE 5.9.0 LumenScreenProbeGather.cpp:2598: Reflections-off skips dedicated reflection ray
+      // passes while keeping Screen Probe Rough Specular active so metals stay lit instead of black,
+      // and retains opaque specular ownership (no unoccluded sky leak).
+      expect(s4.passes.some((p) => p.includes('.refl-'))).toBe(false);
+      expect(Math.max(s3.mirror.r, s3.mirror.g, s3.mirror.b)).toBeGreaterThan(0.05);
+      expect(Math.max(s4.mirror.r, s4.mirror.g, s4.mirror.b)).toBeGreaterThan(0.05);
 
       // Round-trip back to screen-probe + reflections matches initial state with no GPU memory leak
       expect(Math.abs(s5.backWall.g - s1.backWall.g)).toBeLessThan(0.03);

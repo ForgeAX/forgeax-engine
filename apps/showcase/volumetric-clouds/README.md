@@ -1,29 +1,43 @@
 # Volumetric Clouds Showcase
 
-A self-contained ForgeaX Engine volumetric cloud showcase demonstrating engine-owned `TextureGeneratorAsset` / `GpuTextureAsset` runtime GPU texture generation paired with the 4-texture `VolumetricCloudLayer`, `Atmosphere`, `Skylight`, `Fog`, and `DirectionalLight`.
+An interactive sky with four weather presets and five camera positions. This
+app uses a procedural Volume material and has no UE texture dependency.
 
-## Highlighted Engine Capabilities
+## How it works
 
-- **Zero-Offline-Bake `GpuTextureAsset` Pipeline** (`assets/clouds.pack.ts`, `assets/shaders/*.wgsl`): Declares all six procedural cloud textures via `gpuTextureOutputs(...)`—five 2D raster passes (`layout-pattern`, `layout-mask` reading `layout-pattern`, `height-profile`, `layout-cirrus`, `profile-cirrus`) plus one 3D `rgba8unorm` `compute-volume` pass (`body-noise`)—generated directly on the consuming GPU without shipping raw binary blobs.
-- **Cooked `cloud-material` & `cloud-material-instance` Variants** (`assets/clouds.pack.ts`, `assets/build.pack.ts`): Uses the canonical 4-texture `sampled` density pipeline with `SampledTextureAsset` (`texture` or `gpu-texture`) bindings, including live sunrise thin-sheet cirrus texture overrides and toggleable 3D micro-detail erosion (`useDetail`).
-- **Physical Optics & Lighting** (`assets/engine.pack.ts`, `assets/shared/presets.ts`): Dual-lobe Henyey-Greenstein silver lining (`phaseG` / `phaseG2` / `phaseBlend`), 2-octave multi-scattering, live Secondary Raymarch vs. Beer Shadow Map (`shadowMode: 0 | 1`) switching, atmospheric cloud shadows, distant sky light sampling, blue-noise temporal reconstruction, and continuous wind advection.
-- **Interactive Sky & Camera Controls** (`assets/frontend.pack.ts`):
-  - `1`–`4`: Sky presets (`Golden Hour Cumulus`, `Alpine Midday Cumulus`, `Sunrise Thin-Sheet Cirrus`, `Storm Break Anvil`)
-  - `F1`–`F5`: Camera viewpoints (`Golden Canyon`, `Above Cloud Sea`, `Inside Cloud Deck`, `Zenith Dome`, `Horizon Vista`)
-  - Drag + `WASD`/`QE` (`Shift` for boost): Free-fly camera navigation
-  - `H`: Toggle HUD visibility (`?hideUi=1` starts with HUD hidden)
+- `assets/clouds.pack.ts` declares five 2D textures and one 3D volume via
+  `gpuTextureOutputs`. The device runs the five raster passes and one compute
+  pass. Cirrus overrides the layout and height profile in the cooked instance.
+- `assets/reference-layout.wgsl` reads those deck profiles, masks and body
+  channels. `Materials.volume.cloud` cooks the ray-marched and Beer shadow
+  materials. The two materials share a parameter schema and have an independent
+  static detail switch. DevKit registers the Volume cookers.
+- `assets/engine.pack.ts` owns the loaded handles and edits private instances.
+  Coverage, wind, dual phase and multi-scattering controls belong to the
+  material. Camera cuts increment `Camera.historyVersion`. The material clock
+  uses `VolumetricCloudRendering.timeSeconds`. The directional light owns
+  the shadow extent, resolution, sample scale and receiver strengths.
+- The HUD matches the current material, detail switch and texture overrides to
+  the submitted cloud view. **Trace details** shows the observed resolution,
+  history, sample limits and resource IDs. If inspection is unavailable, the
+  HUD reports it. For transmittance and contours inspect the trace and
+  reconstruction attachments with [RHI Debug](../../../packages/rhi-debug/features/rhi-frame-debug.md).
+
+## Controls
+
+Use **1–4** for weather, **F1–F5** for camera presets, drag to look around and
+move with **WASD** and **QE**. Hold **Shift** for faster movement. Press **H**
+to hide the HUD or launch with `?hideUi=1`.
 
 ## Commands
 
-```bash
-# Start interactive dev preview (GPU generates all 6 cloud textures on first frame)
-pnpm --filter @forgeax/app-showcase-volumetric-clouds dev
+Initialize the Engine asset submodule before installing the workspace.
+The procedural library supplies the public parameter definitions.
 
-# Typecheck and unit tests
+```sh
+pnpm --filter @forgeax/app-showcase-volumetric-clouds dev
 pnpm --filter @forgeax/app-showcase-volumetric-clouds typecheck
 pnpm --filter @forgeax/app-showcase-volumetric-clouds test
-
-# Build release bundle and run 60-frame browser smoke
 pnpm --filter @forgeax/app-showcase-volumetric-clouds build
 pnpm --filter @forgeax/app-showcase-volumetric-clouds smoke:browser
 ```

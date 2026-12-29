@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 // shadow-csm-runtime-vary.dawn.test.ts - feat-20260613-csm-cascaded-shadow-maps-unique-shadow-path
 // M5 / w26: dynamic cascadeCount + mapSize via world.set dawn-node test.
@@ -119,7 +120,11 @@ function buildScene(initialCascadeCount: number, initialMapSize: number): SceneE
 async function createRenderer() {
   const host = await createKernelCompatRenderer(
     createMockCanvas() as unknown as HTMLCanvasElement,
-    { outputFormat: 'rgba8unorm', bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL } },
+    {
+      renderPlugins: [standard3dBrowserPlugin()],
+      outputFormat: 'rgba8unorm',
+      bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL },
+    },
   );
   if (!host.ok) throw host.error;
   const { renderer } = host.value;

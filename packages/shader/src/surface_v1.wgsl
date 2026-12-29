@@ -270,6 +270,43 @@ fn surfacePerturbNormal(
 #endif
 }
 
+// Decodes an OpenGL tangent-space normal-map RGB sample ([0, 1]) into a unit
+// world-space shading normal using `input.vertexNormalWS`, `input.tangentWS`
+// (xyz tangent + handedness in w), and `input.frontFacing`. Uses zero screen-space
+// derivatives (safe in Compute, Deferred, Forward, WebGL2, and Ray-Hit) and falls
+// back cleanly to the face-oriented vertex normal when tangents are degenerate.
+fn surfaceSampleNormalWS(
+  input : SurfaceInput,
+  normalMapRgb : vec3<f32>,
+  strength : f32,
+) -> vec3<f32> {
+  let nLen2 = dot(input.vertexNormalWS, input.vertexNormalWS);
+  let n0 = select(
+    vec3<f32>(0.0, 1.0, 0.0),
+    input.vertexNormalWS * inverseSqrt(nLen2),
+    nLen2 > 1e-12,
+  );
+  let faceSign = select(-1.0, 1.0, input.frontFacing);
+  let xy = normalMapRgb.xy * 2.0 - vec2<f32>(1.0);
+  let z = sqrt(clamp(1.0 - dot(xy, xy), 0.0, 1.0));
+  let scaled = vec3<f32>(xy * strength, z);
+  let tn = select(vec3<f32>(0.0, 0.0, 1.0), scaled, dot(scaled, scaled) >= 1e-20);
+  if (abs(input.tangentWS.w) > 1e-4) {
+    let tProj = input.tangentWS.xyz - dot(input.tangentWS.xyz, n0) * n0;
+    let tLen2 = dot(tProj, tProj);
+    if (tLen2 > 1e-10) {
+      let t0 = tProj * inverseSqrt(tLen2);
+      let bSign = select(-1.0, 1.0, input.tangentWS.w >= 0.0);
+      let b0 = cross(n0, t0) * bSign;
+      let perturbed = t0 * tn.x + b0 * tn.y + n0 * tn.z;
+      let pLen2 = dot(perturbed, perturbed);
+      let worldN = select(n0, perturbed * inverseSqrt(pLen2), pLen2 > 1e-12);
+      return worldN * faceSign;
+    }
+  }
+  return n0 * faceSign;
+}
+
 // Scaling each edge before the cross preserves the plane normal at every
 // representable world scale, including magnified microscopic geometry.
 // Raster callers evaluate derivatives before clipping or alpha discard.

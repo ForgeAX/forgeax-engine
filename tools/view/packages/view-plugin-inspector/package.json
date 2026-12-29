@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "ForgeaX View product plugin: object/asset inspector.",
+  "description": "ForgeAX View product plugin: object/asset inspector.",
   "exports": {
     ".": "./src/index.ts",
     "./frontend": "./src/frontend.ts",

@@ -9,6 +9,7 @@ import {
   type ToolJsonSchema,
   type ToolTerminal,
 } from '@forgeax/engine-tool-runtime';
+import { coerceSchemaArgs } from './cli-fast-path.js';
 import { compactCliResult } from './cli-presentation.js';
 import { discoverRhiDebugOperations } from './rhi-debug/manifest.js';
 import { createToolClient, type ToolClient } from './tools/client.js';
@@ -210,55 +211,7 @@ function coerceNamedArgs(
   args: Record<string, unknown>,
   schema: ToolJsonSchema | undefined,
 ): Record<string, unknown> {
-  if (schema === undefined || schema.type !== 'object') return args;
-  const properties = schema.properties ?? {};
-  const output: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(args)) {
-    const property = properties[key];
-    if (property === undefined)
-      throw new Error(
-        `unknown command flag --${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`,
-      );
-    if (typeof value !== 'string') {
-      output[key] = value;
-      continue;
-    }
-    if (
-      value === 'null' &&
-      (property.type === 'null' || (Array.isArray(property.type) && property.type.includes('null')))
-    ) {
-      output[key] = null;
-      continue;
-    }
-    if (property.type === 'boolean') {
-      if (value !== 'true' && value !== 'false') throw new Error(`--${key} expects true or false`);
-      output[key] = value === 'true';
-    } else if (property.type === 'number' || property.type === 'integer') {
-      const number = Number(value);
-      const valid =
-        property.type === 'number' ? Number.isFinite(number) : Number.isSafeInteger(number);
-      if (!valid)
-        throw new Error(
-          `--${key} expects ${property.type === 'number' ? 'a number' : 'an integer'}`,
-        );
-      output[key] = number;
-    } else if (property.type === 'array' || property.type === 'object') {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(value);
-      } catch {
-        throw new Error(`--${key} expects JSON`);
-      }
-      const array = Array.isArray(parsed);
-      if (property.type === 'array' && !array) throw new Error(`--${key} expects a JSON array`);
-      if (property.type === 'object' && (parsed === null || typeof parsed !== 'object' || array))
-        throw new Error(`--${key} expects a JSON object`);
-      output[key] = parsed;
-    } else {
-      output[key] = value;
-    }
-  }
-  return output;
+  return coerceSchemaArgs(args, schema);
 }
 
 function strictInputSchema(schema: ToolJsonSchema | undefined): ToolJsonSchema | undefined {
@@ -328,9 +281,14 @@ export async function runUnifiedCli(
       projectRoot,
       context: startup.context,
       includeModeling,
+      includeBackendTools: true,
       projectDiscovery: async () => [],
     });
-    if (!isOwnerControl(parsed) && !namesBuiltinCommand(client, parsed)) {
+    if (
+      !isOwnerControl(parsed) &&
+      !namesBuiltinCommand(client, parsed) &&
+      !namesKnownHelpLeaf(client, parsed)
+    ) {
       await client.dispose?.().catch(() => {});
       client = await createToolClient({ projectRoot, context: startup.context, includeModeling });
     }
@@ -369,6 +327,21 @@ function namesBuiltinCommand(builtins: ToolClient, parsed: ParsedCli): boolean {
   const { path, leaf } = resolveInvocation(builtins, parsed.path);
   if (leaf === undefined) return false;
   return path.length === parsed.path.length || positionalNames.has(path.join(' '));
+}
+
+/**
+ * True when a help query targets an exact view/live-backend leaf that does not require
+ * project plugin or Host Pack discovery (preserving `help backend *` and `help dev *` discovery).
+ */
+function namesKnownHelpLeaf(client: ToolClient, parsed: ParsedCli): boolean {
+  if ((!parsed.helpRequested && parsed.args.help !== true) || parsed.path.length === 0)
+    return false;
+  if (parsed.path[0] === 'backend' || parsed.path[0] === 'dev') return false;
+  try {
+    return client.help(parsed.path, parsed.tree).leaf !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 /** The longest command prefix owns the remaining positional inputs. */

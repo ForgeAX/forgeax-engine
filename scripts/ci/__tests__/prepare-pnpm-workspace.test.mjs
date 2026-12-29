@@ -7,7 +7,11 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { pnpmCommand } from '../../lib/pnpm-command.mjs';
-import { cleanRetiredModelingSubmoduleCheckout } from '../prepare-pnpm-workspace.mjs';
+import {
+  cleanRetiredModelingSubmoduleCheckout,
+  cleanRetiredViewSubmoduleCheckout,
+  preparePnpmWorkspace,
+} from '../prepare-pnpm-workspace.mjs';
 import { isRootRuntimeInstall } from '../workspace-install-scope.mjs';
 
 const script = resolve('scripts/ci/prepare-pnpm-workspace.mjs');
@@ -66,6 +70,38 @@ test('removes only an untracked retired Modeling submodule from its own CI works
       ]).status,
       0,
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cleans retired View submodule metadata when tools/view is tracked in-tree', () => {
+  const root = mkdtempSync(join(tmpdir(), 'forgeax-retired-view-checkout-'));
+  const workspaceEnvironment = { GITHUB_ACTIONS: 'true', GITHUB_WORKSPACE: root };
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+
+  try {
+    git('init', '-q');
+    git('config', 'user.name', 'CI test');
+    git('config', 'user.email', 'ci@example.invalid');
+    const view = join(root, 'tools/view');
+    mkdirSync(view, { recursive: true });
+    writeFileSync(join(view, 'package.json'), '{"name":"@forgeax/view"}\n');
+    git('add', 'tools/view/package.json');
+    git('commit', '-qm', 'in-tree view');
+    writeFileSync(join(view, '.git'), 'gitdir: ../../.git/modules/tools/view\n');
+    writeFileSync(join(view, 'stale-submodule-file.txt'), 'stale\n');
+    git('config', '--local', 'submodule.tools/view.url', 'https://example.invalid/view.git');
+
+    assert.equal(cleanRetiredViewSubmoduleCheckout(root, workspaceEnvironment), true);
+    assert.equal(existsSync(join(view, '.git')), false);
+    assert.equal(existsSync(join(view, 'stale-submodule-file.txt')), false);
+    assert.equal(existsSync(join(view, 'package.json')), true);
+    assert.deepEqual(preparePnpmWorkspace(root), { path: 'tools/view', status: 'in-tree' });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

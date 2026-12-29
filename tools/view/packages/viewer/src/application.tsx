@@ -33,7 +33,7 @@ export function mountViewApplication(platform: FrontendPlatform, { panels, prese
 
 
   const root = document.getElementById('root');
-  if (!root) throw new Error('ForgeaX View viewer requires #root');
+  if (!root) throw new Error('ForgeAX View viewer requires #root');
   root.toggleAttribute('data-forgeax-codex-browser', isCodexBrowser(document));
 
   window.__forgeaxViewSlotRegistry = createViewSlotRegistry(document);

@@ -496,3 +496,54 @@ it('owns concurrent preview allocations without losing earlier targets or cleanu
   expect(runtime.previews).toEqual([]);
   expect(closes.map((close) => close.mock.calls.length)).toEqual([1, 1, 1]);
 });
+
+it('forwards dynamic play.failure getter after startPlay transitions to failed', async () => {
+  let phase: 'starting' | 'failed' = 'starting';
+  let failure: unknown;
+  const game: EngineWorkspacePlay = {
+    target: {
+      targetId: 'game',
+      sessionId: 'session',
+      worldId: 'world',
+      headed: true,
+      width: 320,
+      height: 240,
+    },
+    get phase() {
+      return phase;
+    },
+    get failure() {
+      return failure;
+    },
+    ready: async () => {},
+    getCamera: () => ({}),
+    close: async () => {},
+  };
+  const runtime = createEngineWorkspaceRuntime({
+    openProject: ({ root, generation }) => projectSession(root, generation),
+    closeProject() {},
+    listAssets: () => [],
+    openPreview: () => game,
+    startPlay: async () => game,
+  });
+  const project = await runtime.openProject({ root: '/project' });
+  const play = await runtime.startPlay?.(project);
+  assert(play);
+  expect(play.failure).toBeUndefined();
+  expect(snapshotEngineWorkspace(runtime).play?.failure).toBeUndefined();
+
+  phase = 'failed';
+  failure = {
+    code: 'plugin-startup-failed',
+    expected: 'the root and all required startup descendants to become ACTIVE',
+    hint: 'inspect native dependencies and domain residuals',
+    detail: { code: 'asset-package-invalid', reason: 'missing verified Catalog source' },
+  };
+  expect(play.phase).toBe('failed');
+  expect(play.failure).toEqual(failure);
+  expect(snapshotEngineWorkspace(runtime).play).toMatchObject({
+    phase: 'failed',
+    failure: { code: 'plugin-startup-failed' },
+  });
+  await runtime.dispose().catch(() => {});
+});

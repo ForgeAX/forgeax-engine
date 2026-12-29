@@ -15,10 +15,198 @@
       "types": "./dist/kernel-wgsl.d.ts",
       "import": "./dist/kernel-wgsl.mjs"
     },
+    "./internal/render-assets-cloud": {
+      "types": "./dist/render-assets-cloud.d.ts",
+      "import": "./dist/render-assets-cloud.mjs"
+    },
+    "./embedded/cloud": {
+      "types": "./dist/embedded/cloud.d.ts",
+      "import": "./dist/embedded/cloud.mjs"
+    },
+    "./internal/render-assets-core": {
+      "types": "./dist/render-assets-core.d.ts",
+      "import": "./dist/render-assets-core.mjs"
+    },
+    "./internal/render-assets-gpu-texture": {
+      "types": "./dist/render-assets-gpu-texture.d.ts",
+      "import": "./dist/render-assets-gpu-texture.mjs"
+    },
+    "./internal/render-assets-medium-surface": {
+      "types": "./dist/render-assets-medium-surface.d.ts",
+      "import": "./dist/render-assets-medium-surface.mjs"
+    },
+    "./internal/render-assets-sdf": {
+      "types": "./dist/render-assets-sdf.d.ts",
+      "import": "./dist/render-assets-sdf.mjs"
+    },
+    "./internal/render-assets-terrain": {
+      "types": "./dist/render-assets-terrain.d.ts",
+      "import": "./dist/render-assets-terrain.mjs"
+    },
+    "./srp-water": {
+      "types": "./dist/srp-water.d.ts",
+      "import": "./dist/srp-water.mjs"
+    },
     "./package.json": "./package.json",
     "./kernel-srp": {
       "types": "./dist/kernel-srp.d.ts",
       "import": "./dist/kernel-srp.mjs"
+    },
+    "./srp-atmosphere-sky": {
+      "types": "./dist/srp-atmosphere-sky.d.ts",
+      "import": "./dist/srp-atmosphere-sky.mjs"
+    },
+    "./srp-auto-exposure": {
+      "types": "./dist/srp-auto-exposure.d.ts",
+      "import": "./dist/srp-auto-exposure.mjs"
+    },
+    "./srp-bloom": {
+      "types": "./dist/srp-bloom.d.ts",
+      "import": "./dist/srp-bloom.mjs"
+    },
+    "./srp-baked-field": {
+      "types": "./dist/srp-baked-field.d.ts",
+      "import": "./dist/srp-baked-field.mjs"
+    },
+    "./srp-camera-post-effects": {
+      "types": "./dist/srp-camera-post-effects.d.ts",
+      "import": "./dist/srp-camera-post-effects.mjs"
+    },
+    "./srp-capsule-shadow": {
+      "types": "./dist/srp-capsule-shadow.d.ts",
+      "import": "./dist/srp-capsule-shadow.mjs"
+    },
+    "./srp-debug-draw": {
+      "types": "./dist/srp-debug-draw.d.ts",
+      "import": "./dist/srp-debug-draw.mjs"
+    },
+    "./srp-decals": {
+      "types": "./dist/srp-decals.d.ts",
+      "import": "./dist/srp-decals.mjs"
+    },
+    "./srp-dof": {
+      "types": "./dist/srp-dof.d.ts",
+      "import": "./dist/srp-dof.mjs"
+    },
+    "./srp-gtao": {
+      "types": "./dist/srp-gtao.d.ts",
+      "import": "./dist/srp-gtao.mjs"
+    },
+    "./srp-hzb": {
+      "types": "./dist/srp-hzb.d.ts",
+      "import": "./dist/srp-hzb.mjs"
+    },
+    "./srp-light-shafts": {
+      "types": "./dist/srp-light-shafts.d.ts",
+      "import": "./dist/srp-light-shafts.mjs"
+    },
+    "./srp-lumen-hwrt": {
+      "types": "./dist/srp-lumen-hwrt.d.ts",
+      "import": "./dist/srp-lumen-hwrt.mjs"
+    },
+    "./srp-morph-geometry": {
+      "types": "./dist/srp-morph-geometry.d.ts",
+      "import": "./dist/srp-morph-geometry.mjs"
+    },
+    "./srp-occlusion-cull": {
+      "types": "./dist/srp-occlusion-cull.d.ts",
+      "import": "./dist/srp-occlusion-cull.mjs"
+    },
+    "./srp-oit": {
+      "types": "./dist/srp-oit.d.ts",
+      "import": "./dist/srp-oit.mjs"
+    },
+    "./srp-planar-reflection": {
+      "types": "./dist/srp-planar-reflection.d.ts",
+      "import": "./dist/srp-planar-reflection.mjs"
+    },
+    "./srp-points-lines": {
+      "types": "./dist/srp-points-lines.d.ts",
+      "import": "./dist/srp-points-lines.mjs"
+    },
+    "./srp-scene-velocity": {
+      "types": "./dist/srp-scene-velocity.d.ts",
+      "import": "./dist/srp-scene-velocity.mjs"
+    },
+    "./srp-ssgi": {
+      "types": "./dist/srp-ssgi.d.ts",
+      "import": "./dist/srp-ssgi.mjs"
+    },
+    "./srp-ssr": {
+      "types": "./dist/srp-ssr.d.ts",
+      "import": "./dist/srp-ssr.mjs"
+    },
+    "./srp-sss": {
+      "types": "./dist/srp-sss.d.ts",
+      "import": "./dist/srp-sss.mjs"
+    },
+    "./srp-stereo-xr": {
+      "types": "./dist/srp-stereo-xr.d.ts",
+      "import": "./dist/srp-stereo-xr.mjs"
+    },
+    "./srp-taa": {
+      "types": "./dist/srp-taa.d.ts",
+      "import": "./dist/srp-taa.mjs"
+    },
+    "./srp-tsr": {
+      "types": "./dist/srp-tsr.d.ts",
+      "import": "./dist/srp-tsr.mjs"
+    },
+    "./srp-vfx": {
+      "types": "./dist/srp-vfx.d.ts",
+      "import": "./dist/srp-vfx.mjs"
+    },
+    "./srp-vis-buffer": {
+      "types": "./dist/srp-vis-buffer.d.ts",
+      "import": "./dist/srp-vis-buffer.mjs"
+    },
+    "./srp-vsm": {
+      "types": "./dist/srp-vsm.d.ts",
+      "import": "./dist/srp-vsm.mjs"
+    },
+    "./srp-volumetric-fog": {
+      "types": "./dist/srp-volumetric-fog.d.ts",
+      "import": "./dist/srp-volumetric-fog.mjs"
+    },
+    "./physical-material-registry": {
+      "types": "./dist/physical-material-registry.d.ts",
+      "import": "./dist/physical-material-registry.mjs"
+    },
+    "./srp-deferred": {
+      "types": "./dist/srp-deferred.d.ts",
+      "import": "./dist/srp-deferred.mjs"
+    },
+    "./srp-csm-shadow": {
+      "types": "./dist/srp-csm-shadow.d.ts",
+      "import": "./dist/srp-csm-shadow.mjs"
+    },
+    "./srp-ibl-pmrem": {
+      "types": "./dist/srp-ibl-pmrem.d.ts",
+      "import": "./dist/srp-ibl-pmrem.mjs"
+    },
+    "./srp-physical-clearcoat": {
+      "types": "./dist/srp-physical-clearcoat.d.ts",
+      "import": "./dist/srp-physical-clearcoat.mjs"
+    },
+    "./srp-physical-sheen": {
+      "types": "./dist/srp-physical-sheen.d.ts",
+      "import": "./dist/srp-physical-sheen.mjs"
+    },
+    "./srp-physical-anisotropy": {
+      "types": "./dist/srp-physical-anisotropy.d.ts",
+      "import": "./dist/srp-physical-anisotropy.mjs"
+    },
+    "./srp-physical-iridescence": {
+      "types": "./dist/srp-physical-iridescence.d.ts",
+      "import": "./dist/srp-physical-iridescence.mjs"
+    },
+    "./srp-physical-transmission": {
+      "types": "./dist/srp-physical-transmission.d.ts",
+      "import": "./dist/srp-physical-transmission.mjs"
+    },
+    "./srp-physical-hair-eye-cloth": {
+      "types": "./dist/srp-physical-hair-eye-cloth.d.ts",
+      "import": "./dist/srp-physical-hair-eye-cloth.mjs"
     }
   },
   "main": "./dist/index.mjs",
@@ -39,6 +227,7 @@
   },
   "dependencies": {
     "@forgeax/engine-codec": "workspace:*",
+    "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-platform": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@webgpu/types": "^0.1.74",

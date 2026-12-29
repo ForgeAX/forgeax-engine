@@ -3,7 +3,7 @@ import { validateMeshPayload } from '@forgeax/engine-geometry';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { batchMeshDeliveryParts, model } from '../index';
+import { batchMeshDeliveryParts, model } from '../edit/index';
 
 function buildBoxMesh(material: string, center: [number, number, number] = [0, 0, 0]): MeshAsset {
   const m = model();

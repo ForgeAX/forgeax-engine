@@ -1,7 +1,6 @@
 import { validateArtifactPath } from '@forgeax/engine-pack/artifact-path';
 import { findPublicationSibling, type RuntimePackEnvelope } from '@forgeax/engine-pack/runtime';
 import type { ShaderRegistry } from '@forgeax/engine-shader';
-import { terrainDerivedClosureFailure } from '@forgeax/engine-terrain';
 import type { PackageFetcher } from '@forgeax/engine-types';
 import {
   type Asset,
@@ -14,6 +13,7 @@ import {
   ok,
   type Result,
 } from '@forgeax/engine-types';
+import { getAssetDomainHandler } from '@forgeax/engine-types/internal/domain-hooks';
 import type { AssetRegistry } from './asset-registry.js';
 import type { CatalogSource } from './catalog-source.js';
 import { DecoderRegistry } from './internal/decoder-registry';
@@ -210,21 +210,16 @@ function validateTerrainClosure(
   prepared: ReadonlyMap<string, Asset>,
   dependencies: PublicationPreparationServices['dependencies'],
 ): void {
-  // Geometry is validated while all outputs are still private. A failed derived
-  // texture must not displace the currently accepted publication.
-  let closure: ReadonlyMap<string, Asset> = prepared;
-  for (const asset of prepared.values()) {
-    if (asset.kind !== 'terrain') continue;
-    if (closure === prepared && dependencies?.size) {
-      const complete = new Map(prepared);
-      // Candidate and retained GUIDs are disjoint, checked before any decoding.
-      for (const [guid, dependency] of dependencies) complete.set(guid, dependency.asset as Asset);
-      closure = complete;
+  const validator = getAssetDomainHandler('terrain')?.validatePublicationClosure;
+  if (validator === undefined) {
+    for (const asset of prepared.values()) {
+      if (asset.kind === 'terrain') {
+        throw new TypeError(
+          'terrain publication validation requires terrainAssetPlugin() or @forgeax/engine-terrain/assets',
+        );
+      }
     }
-    const failure = terrainDerivedClosureFailure(asset, closure);
-    if (failure !== undefined)
-      throw new TypeError(
-        `terrain derived geometry/height/control/layer closure differs from its author samples: ${failure}`,
-      );
+    return;
   }
+  validator(prepared, dependencies);
 }

@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { shaderManifestUrl as createShaderManifestUrl } from '../../../../packages/runtime/src/__tests__/shader-manifest-url.fixture';
@@ -167,7 +168,7 @@ describe('hello-scene-nesting w34 - dawn draw scene with mount (AC-33)', () => {
 
     let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await createKernelCompatRenderer(mockCanvas, {
+      host = await createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()],
         outputFormat: 'rgba8unorm',
         bundler: { shaderManifestUrl: MANIFEST_URL },
       });

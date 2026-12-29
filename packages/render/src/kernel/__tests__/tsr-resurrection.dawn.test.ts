@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 // TSR history resurrection on a real device: an object passes in front of thin, subpixel geometry
 // while the camera is still. The frame that reveals the geometry again is compared with the
 // converged picture from before the object arrived, with and without resurrection.
@@ -21,6 +22,7 @@ const WINDOW = { from: 88, to: 168 };
 async function createScene(resurrection: boolean) {
   const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba8unorm',
   }).unwrap();

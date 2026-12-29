@@ -46,46 +46,64 @@ export function buildCompatPointShadowInspection(pointShadows: number): PointSha
   });
 }
 
+function pushUniqueString(out: string[], name: string): void {
+  if (!out.includes(name)) out.push(name);
+}
+
+const SHADOW_CASCADE_PASS_NAMES = [
+  'shadowCascade0',
+  'shadowCascade1',
+  'shadowCascade2',
+  'shadowCascade3',
+] as const;
+
+function appendShadowPassNamesInto(
+  out: string[],
+  directionalCascades: number,
+  pointShadows: number,
+): void {
+  for (let i = 0; i < directionalCascades; i++) {
+    pushUniqueString(out, SHADOW_CASCADE_PASS_NAMES[i] ?? `shadowCascade${i}`);
+  }
+  if (directionalCascades > 0) {
+    pushUniqueString(out, 'directional-shadow-observation');
+  }
+  const admittedPoint = Math.min(pointShadows, SHADOW_ATLAS_DEFAULT_LAYERS);
+  for (let layer = 0; layer < admittedPoint; layer++) {
+    for (let face = 0; face < 6; face++) {
+      pushUniqueString(out, `point-shadow-${layer}-${face}`);
+    }
+  }
+}
+
 export function appendCompatShadowPassNames(
   basePasses: readonly string[],
   directionalCascades: number,
   pointShadows: number,
 ): readonly string[] {
   if (directionalCascades <= 0 && pointShadows <= 0) return basePasses;
-  const prefix: string[] = [];
-  for (let i = 0; i < directionalCascades; i++) {
-    prefix.push(`shadowCascade${i}`);
-  }
-  if (directionalCascades > 0) {
-    prefix.push('directional-shadow-observation');
-  }
-  const admittedPoint = Math.min(pointShadows, SHADOW_ATLAS_DEFAULT_LAYERS);
-  for (let layer = 0; layer < admittedPoint; layer++) {
-    for (let face = 0; face < 6; face++) {
-      prefix.push(`point-shadow-${layer}-${face}`);
+  let shadowIdx = -1;
+  for (let i = 0; i < basePasses.length; i++) {
+    const p = basePasses[i] as string;
+    if (p === 'standard-shadow-depth' || p.startsWith('standard-shadow-csm-')) {
+      shadowIdx = i;
+      break;
     }
   }
-  const shadowIdx = basePasses.findIndex(
-    (p) => p === 'standard-shadow-depth' || p.startsWith('standard-shadow-csm-'),
-  );
+  const out: string[] = [];
   if (shadowIdx >= 0) {
-    const out: string[] = [];
     for (let i = 0; i < shadowIdx; i++) {
-      const name = basePasses[i] as string;
-      if (!out.includes(name)) out.push(name);
+      pushUniqueString(out, basePasses[i] as string);
     }
-    for (const name of prefix) {
-      if (!out.includes(name)) out.push(name);
-    }
+    appendShadowPassNamesInto(out, directionalCascades, pointShadows);
     for (let i = shadowIdx; i < basePasses.length; i++) {
-      const name = basePasses[i] as string;
-      if (!out.includes(name)) out.push(name);
+      pushUniqueString(out, basePasses[i] as string);
     }
     return out;
   }
-  const out = [...prefix];
-  for (const name of basePasses) {
-    if (!out.includes(name)) out.push(name);
+  appendShadowPassNamesInto(out, directionalCascades, pointShadows);
+  for (let i = 0; i < basePasses.length; i++) {
+    pushUniqueString(out, basePasses[i] as string);
   }
   return out;
 }
@@ -178,10 +196,13 @@ export interface CompatSceneExtrasSnapshot {
   readonly instanceCapacity: number;
 }
 
+const EMPTY_INSTANCE_COLLECTIONS: readonly CompatInstanceCollectionInspection[] = Object.freeze([]);
+const INSTANCES_QUERY = Object.freeze({ read: Object.freeze([Instances] as const) });
+
 export function createCompatInstanceTracker() {
   const instanceHashes = new Map<number, number>();
   let lastSnapshot: CompatSceneExtrasSnapshot = {
-    instanceCollections: Object.freeze([]),
+    instanceCollections: EMPTY_INSTANCE_COLLECTIONS,
     instanceUploadBytes: 0,
     instanceCapacity: 64,
   };
@@ -189,22 +210,33 @@ export function createCompatInstanceTracker() {
   return {
     afterDraw(world: World | undefined, objectCount: number): void {
       if (world === undefined) {
-        lastSnapshot = {
-          instanceCollections: Object.freeze([]),
-          instanceUploadBytes: 0,
-          instanceCapacity: Math.max(64, objectCount),
-        };
+        const capacity = Math.max(64, objectCount);
+        if (
+          lastSnapshot.instanceCollections !== EMPTY_INSTANCE_COLLECTIONS ||
+          lastSnapshot.instanceUploadBytes !== 0 ||
+          lastSnapshot.instanceCapacity !== capacity
+        ) {
+          lastSnapshot = {
+            instanceCollections: EMPTY_INSTANCE_COLLECTIONS,
+            instanceUploadBytes: 0,
+            instanceCapacity: capacity,
+          };
+        }
         return;
       }
-      const collections: CompatInstanceCollectionInspection[] = [];
+      let collections: CompatInstanceCollectionInspection[] | undefined;
       let uploadBytes = 0;
       let totalInstances = 0;
-      const seenInstanceEntities = new Set<number>();
-      const iq = world.query({ read: [Instances] });
+      const trackSeen = instanceHashes.size > 0;
+      let seenInstanceEntities: Set<number> | undefined;
+      const iq = world.query(INSTANCES_QUERY);
       if (iq.ok) {
         iq.value.forEach((row) => {
           const key = Number(row.entity);
-          seenInstanceEntities.add(key);
+          if (trackSeen) {
+            seenInstanceEntities ??= new Set<number>();
+            seenInstanceEntities.add(key);
+          }
           const transforms = row.get(Instances).transforms;
           const count = Math.floor(transforms.length / 16);
           totalInstances += count;
@@ -213,17 +245,33 @@ export function createCompatInstanceTracker() {
           const bytes = prev === hash ? 0 : transforms.byteLength;
           instanceHashes.set(key, hash);
           uploadBytes += bytes;
+          collections ??= [];
           collections.push(Object.freeze({ count, uploadedBytes: bytes }));
         });
       }
-      for (const k of [...instanceHashes.keys()]) {
-        if (!seenInstanceEntities.has(k)) instanceHashes.delete(k);
+      if (trackSeen) {
+        for (const k of instanceHashes.keys()) {
+          if (seenInstanceEntities === undefined || !seenInstanceEntities.has(k)) {
+            instanceHashes.delete(k);
+          }
+        }
       }
 
+      const capacity = Math.max(64, objectCount, totalInstances);
+      if (
+        collections === undefined &&
+        uploadBytes === 0 &&
+        lastSnapshot.instanceCollections === EMPTY_INSTANCE_COLLECTIONS &&
+        lastSnapshot.instanceUploadBytes === 0 &&
+        lastSnapshot.instanceCapacity === capacity
+      ) {
+        return;
+      }
       lastSnapshot = {
-        instanceCollections: Object.freeze(collections),
+        instanceCollections:
+          collections === undefined ? EMPTY_INSTANCE_COLLECTIONS : Object.freeze(collections),
         instanceUploadBytes: uploadBytes,
-        instanceCapacity: Math.max(64, objectCount, totalInstances),
+        instanceCapacity: capacity,
       };
     },
     snapshot(): CompatSceneExtrasSnapshot {
@@ -232,7 +280,7 @@ export function createCompatInstanceTracker() {
     reset(): void {
       instanceHashes.clear();
       lastSnapshot = {
-        instanceCollections: Object.freeze([]),
+        instanceCollections: EMPTY_INSTANCE_COLLECTIONS,
         instanceUploadBytes: 0,
         instanceCapacity: 64,
       };

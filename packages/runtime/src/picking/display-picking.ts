@@ -47,6 +47,15 @@ export interface SubmittedDisplayMapping {
     | undefined;
 }
 
+function cloneFrozenMatrix(matrix: readonly number[] | Float32Array): readonly number[] {
+  const length = matrix.length;
+  const copy = new Array<number>(length);
+  for (let i = 0; i < length; i += 1) {
+    copy[i] = matrix[i] as number;
+  }
+  return Object.freeze(copy);
+}
+
 /** Return an immutable shallow copy (with cloned camera matrices) of a submitted mapping. */
 export function freezeSubmittedDisplayMapping(
   mapping: SubmittedDisplayMapping,
@@ -57,8 +66,8 @@ export function freezeSubmittedDisplayMapping(
       : Object.freeze({
           projection: mapping.camera.projection,
           far: mapping.camera.far,
-          viewMatrix: Object.freeze(Array.from(mapping.camera.viewMatrix)),
-          projectionMatrix: Object.freeze(Array.from(mapping.camera.projectionMatrix)),
+          viewMatrix: cloneFrozenMatrix(mapping.camera.viewMatrix),
+          projectionMatrix: cloneFrozenMatrix(mapping.camera.projectionMatrix),
         });
   return Object.freeze({
     width: mapping.width,

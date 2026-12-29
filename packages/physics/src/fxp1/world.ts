@@ -38,6 +38,7 @@ import {
   Fxp1SoftBody,
 } from './entities.js';
 import { Fxp1ActiveHooks, Fxp1MotorModel, Fxp1RigidBodyType } from './enums.js';
+import { readU32Le } from './little-endian.js';
 import {
   reconstructColliderShapeFromRust,
   runShapeCastRay,
@@ -105,13 +106,17 @@ import {
   Fxp1NarrowPhase,
   type QueryWorldContext,
   runCastRay,
+  runCastRayRaw,
   runCastRaysBatch,
+  runCastRayWithExcluded,
   runCastShape,
   runCastShapesBatch,
   runDebugRenderQuery,
   runIntersectionsWithRay,
   runIntersectionsWithShape,
   runKccMoveQuery,
+  runKccMoveQueryScalars,
+  runKccMoveQueryXYZ,
   runProjectPoint,
   runReadBodyStateQuery,
   runSoftBodyMetricQuery,
@@ -171,6 +176,18 @@ export interface PhysicsHooksLike {
   ) => boolean;
 }
 
+const EMPTY_EXCLUDED_BODIES: readonly number[] = Object.freeze([]);
+
+function collectExplicitExcludedBodies(
+  first: number,
+  second: number,
+): { excludedBodies: number[]; postFilterByPredicate: boolean } {
+  if (first === -1 && second === -1) return { excludedBodies: [], postFilterByPredicate: false };
+  if (second === -1) return { excludedBodies: [first], postFilterByPredicate: false };
+  if (first === -1) return { excludedBodies: [second], postFilterByPredicate: false };
+  return { excludedBodies: [first, second], postFilterByPredicate: false };
+}
+
 export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
   readonly isFxp1World = true as const;
   readonly dim: 3 = 3;
@@ -201,11 +218,23 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
   readonly narrowPhase: Fxp1NarrowPhase;
   readonly physicsPipeline = {
     raw: {
-      stepWithEvents: (...args: unknown[]) => {
-        const eventQueue = args[11] as Fxp1EventQueue | undefined;
-        const hookObj = args[12];
-        const fContact = args[13] as PhysicsHooksLike['filterContactPair'];
-        const fInter = args[14] as PhysicsHooksLike['filterIntersectionPair'];
+      stepWithEvents: (
+        _gravity: unknown,
+        _integrationParameters: unknown,
+        _broadPhase: unknown,
+        _narrowPhase: unknown,
+        _narrowPhase2: unknown,
+        _bodies: unknown,
+        _colliders: unknown,
+        _impulseJoints: unknown,
+        _multibodyJoints: unknown,
+        _softBodies: unknown,
+        _ccdSolver: unknown,
+        eventQueue?: Fxp1EventQueue,
+        hookObj?: unknown,
+        fContact?: PhysicsHooksLike['filterContactPair'],
+        fInter?: PhysicsHooksLike['filterIntersectionPair'],
+      ) => {
         this.execStepInternal(eventQueue, hookObj, fContact, fInter);
       },
     },
@@ -1040,6 +1069,18 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     this.emitFullBodyUpsertFromSlot(slot, handle, false);
   }
 
+  getBodyTranslationX(slot: number): number {
+    return this.bodyPosCol[slot * 3] as number;
+  }
+
+  getBodyTranslationY(slot: number): number {
+    return this.bodyPosCol[slot * 3 + 1] as number;
+  }
+
+  getBodyTranslationZ(slot: number): number {
+    return this.bodyPosCol[slot * 3 + 2] as number;
+  }
+
   getBodyTranslation(slot: number): Fxp1Vec3 {
     const p3 = slot * 3;
     return {
@@ -1059,6 +1100,51 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     };
   }
 
+  writeColliderWorldPose(
+    slot: number,
+    localPos: Fxp1Vec3,
+    localRot: Fxp1Quat,
+    outPos: Fxp1Vec3,
+    outRot: Fxp1Quat,
+  ): void {
+    const p3 = slot * 3;
+    const q4 = slot * 4;
+    const bpx = this.bodyPosCol[p3] as number;
+    const bpy = this.bodyPosCol[p3 + 1] as number;
+    const bpz = this.bodyPosCol[p3 + 2] as number;
+    const pqx = this.bodyQuatCol[q4] as number;
+    const pqy = this.bodyQuatCol[q4 + 1] as number;
+    const pqz = this.bodyQuatCol[q4 + 2] as number;
+    const pqw = this.bodyQuatCol[q4 + 3] as number;
+    const lpx = localPos.x;
+    const lpy = localPos.y;
+    const lpz = localPos.z;
+    const lqx = localRot.x;
+    const lqy = localRot.y;
+    const lqz = localRot.z;
+    const lqw = localRot.w;
+    if (lpx === 0 && lpy === 0 && lpz === 0 && lqx === 0 && lqy === 0 && lqz === 0 && lqw === 1) {
+      outPos.x = bpx;
+      outPos.y = bpy;
+      outPos.z = bpz;
+      outRot.x = pqx;
+      outRot.y = pqy;
+      outRot.z = pqz;
+      outRot.w = pqw;
+      return;
+    }
+    const tx = 2 * (pqy * lpz - pqz * lpy);
+    const ty = 2 * (pqz * lpx - pqx * lpz);
+    const tz = 2 * (pqx * lpy - pqy * lpx);
+    outPos.x = bpx + lpx + pqw * tx + pqy * tz - pqz * ty;
+    outPos.y = bpy + lpy + pqw * ty + pqz * tx - pqx * tz;
+    outPos.z = bpz + lpz + pqw * tz + pqx * ty - pqy * tx;
+    outRot.x = pqw * lqx + pqx * lqw + pqy * lqz - pqz * lqy;
+    outRot.y = pqw * lqy - pqx * lqz + pqy * lqw + pqz * lqx;
+    outRot.z = pqw * lqz + pqx * lqy - pqy * lqx + pqz * lqw;
+    outRot.w = pqw * lqw - pqx * lqx - pqy * lqy - pqz * lqz;
+  }
+
   private materializeAttachedColliderPoses(handle: number): void {
     const body = this.bodies.map.get(handle);
     if (!body || body.colliderHandles.length === 0) return;
@@ -1066,6 +1152,69 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
       const col = this.colliders.map.get(body.colliderHandles[i] as number);
       col?.ensureWorldPose();
     }
+  }
+
+  /** @internal Sets both immediate and next kinematic translation in one dirty entry without materializing stale colliders. */
+  _setBodyTranslationImmediateAndNext(
+    slot: number,
+    _handle: number,
+    x: number,
+    y: number,
+    z: number,
+    wakeUp: boolean,
+  ): void {
+    const bothMask = POSE_VEL_MASK.SET_POSITION | POSE_VEL_MASK.SET_NEXT_KINEMATIC_POSITION;
+    const dirty = this.dirtyMaskCol[slot] as number;
+    if (
+      (dirty & bothMask) === POSE_VEL_MASK.SET_NEXT_KINEMATIC_POSITION &&
+      this.bodyHasNextQuatCol[slot] !== 0
+    ) {
+      this.flushPoseVelBatchInto(this.cmdEncoder);
+    }
+    const p3 = slot * 3;
+    this.bodyPosCol[p3] = x;
+    this.bodyPosCol[p3 + 1] = y;
+    this.bodyPosCol[p3 + 2] = z;
+    this.bodyNextPosCol[p3] = x;
+    this.bodyNextPosCol[p3 + 1] = y;
+    this.bodyNextPosCol[p3 + 2] = z;
+    this.bodyHasNextPosCol[slot] = 1;
+    this.markKinematicQueued(slot);
+    if (wakeUp) this.bodyFlagsCol[slot] = (this.bodyFlagsCol[slot] as number) & ~BODY_FLAG_SLEEPING;
+    this.markBodyPoseVelDirty(slot, bothMask | (wakeUp ? POSE_VEL_MASK.WAKE : 0));
+  }
+
+  /** @internal Sets both immediate and next kinematic rotation in one dirty entry without materializing stale colliders. */
+  _setBodyRotationImmediateAndNext(
+    slot: number,
+    _handle: number,
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+    wakeUp: boolean,
+  ): void {
+    const bothMask = POSE_VEL_MASK.SET_POSITION | POSE_VEL_MASK.SET_NEXT_KINEMATIC_POSITION;
+    const dirty = this.dirtyMaskCol[slot] as number;
+    if (
+      (dirty & bothMask) === POSE_VEL_MASK.SET_NEXT_KINEMATIC_POSITION &&
+      this.bodyHasNextPosCol[slot] !== 0
+    ) {
+      this.flushPoseVelBatchInto(this.cmdEncoder);
+    }
+    const q4 = slot * 4;
+    this.bodyQuatCol[q4] = x;
+    this.bodyQuatCol[q4 + 1] = y;
+    this.bodyQuatCol[q4 + 2] = z;
+    this.bodyQuatCol[q4 + 3] = w;
+    this.bodyNextQuatCol[q4] = x;
+    this.bodyNextQuatCol[q4 + 1] = y;
+    this.bodyNextQuatCol[q4 + 2] = z;
+    this.bodyNextQuatCol[q4 + 3] = w;
+    this.bodyHasNextQuatCol[slot] = 1;
+    this.markKinematicQueued(slot);
+    if (wakeUp) this.bodyFlagsCol[slot] = (this.bodyFlagsCol[slot] as number) & ~BODY_FLAG_SLEEPING;
+    this.markBodyPoseVelDirty(slot, bothMask | (wakeUp ? POSE_VEL_MASK.WAKE : 0));
   }
 
   setBodyTranslation(
@@ -1702,9 +1851,11 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
 
   private flushPoseVelBatchInto(enc: Fxp1StreamEncoder): void {
     if (this.dirtyCount === 0) return;
+    const count = this.dirtyCount;
     const hdr = enc.beginRecord(FXP1_OP.SET_BODY_POSE_VEL_BATCH);
-    enc.putU32(this.dirtyCount >>> 0);
-    for (let i = 0; i < this.dirtyCount; i++) {
+    enc.ensure(4 + count * 60);
+    enc.putU32(count >>> 0);
+    for (let i = 0; i < count; i++) {
       const slot = this.dirtySlotsBuf[i] as number;
       const mask = this.dirtyMaskCol[slot] as number;
       this.dirtyMaskCol[slot] = 0;
@@ -1767,7 +1918,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
   private execRawCmdBytes(cmdBytes: Uint8Array): void {
     this.ffiCallCounters.execCalls += 1;
     const resp = this.host.physicsExecBatchFxp1(this.nativeHandle, cmdBytes);
-    this.fxprReader.read(resp);
+    this.fxprReader._readInternal(resp, this.batchMode === 'fine-grained');
   }
 
   private flushPendingMutations(updateCollisionPipeline: boolean): void {
@@ -1783,6 +1934,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     }
     if (this.cmdEncoder.recordCount === 0) return;
     this.execRawCmdBytes(this.cmdEncoder.finish());
+    this.fxprReader._clearPacket();
     this.cmdEncoder.reset(0);
   }
 
@@ -1944,9 +2096,9 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     hookObj: unknown,
     fContact: PhysicsHooksLike['filterContactPair'],
     fInter: PhysicsHooksLike['filterIntersectionPair'],
-  ): Array<{ k1: number; k2: number; kind: 0 | 1; val: number }> {
+  ): ReadonlyArray<{ k1: number; k2: number; kind: 0 | 1; val: number }> | undefined {
+    if (!fContact && !fInter) return undefined;
     const out: Array<{ k1: number; k2: number; kind: 0 | 1; val: number }> = [];
-    if (!fContact && !fInter) return out;
     const cols: Fxp1Collider[] = [];
     let anyHooked = false;
     const hookMask =
@@ -2014,7 +2166,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
       (eventQueue !== undefined ? FXP1_FLAG.EMIT_CONTACT_EVENTS : 0);
 
     if (this.batchMode === 'fine-grained') {
-      if (hookOverrides.length > 0) encodeSetHookOverrides(this.cmdEncoder, hookOverrides);
+      if (hookOverrides?.length) encodeSetHookOverrides(this.cmdEncoder, hookOverrides);
       this.stepFineGrained(responseFlags);
     } else {
       if (this.configDirty) {
@@ -2023,7 +2175,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
       }
       this.flushPoseVelBatchInto(this.cmdEncoder);
       this.flushForcesBatchInto(this.cmdEncoder);
-      if (hookOverrides.length > 0) encodeSetHookOverrides(this.cmdEncoder, hookOverrides);
+      if (hookOverrides?.length) encodeSetHookOverrides(this.cmdEncoder, hookOverrides);
       encodeStep(this.cmdEncoder, this.integrationParameters.dt, 1);
       this.cmdEncoder.addStreamFlags(responseFlags);
       this.execRawCmdBytes(this.cmdEncoder.finish());
@@ -2122,8 +2274,6 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
   }
 
   private applyFxprActivePoses(r: FxprResponseReader): void {
-    const u32 = r.u32;
-    const f32 = r.f32;
     const poseCount = r.activePoseCount;
     const hasVel = (r.sectionMask & FXPR_SECTION.VELOCITIES) !== 0;
 
@@ -2140,9 +2290,13 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     let packedOut = 0;
     const poseBase = r.posesWordOffset;
     const velBase = r.velocitiesWordOffset;
+    const raw = r.bytes;
+    const u32 = r.u32;
+    const f32 = r.f32;
+    const hasU32 = r.hasU32View;
     for (let i = 0; i < poseCount; i++) {
       const pw = poseBase + i * 8;
-      const bodyHandle = u32[pw] as number;
+      const bodyHandle = hasU32 ? (u32[pw] as number) : readU32Le(raw, pw << 2);
       const slot = this.handleToSlot.get(bodyHandle);
       if (slot === undefined) continue;
       const px = f32[pw + 1] as number;
@@ -2192,10 +2346,15 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
   private applyFxprSleepTransitions(r: FxprResponseReader): void {
     if ((r.sectionMask & FXPR_SECTION.SLEEP_TRANSITIONS) === 0) return;
     const u32 = r.u32;
+    const raw = r.bytes;
+    const useRaw = !r.hasU32View;
     const sb = r.sleepTransitionsWordOffset;
     for (let i = 0; i < r.sleepTransitionCount; i++) {
-      const key = u32[sb + i * 2] as number;
-      const sleeping = (u32[sb + i * 2 + 1] as number) !== 0;
+      const idx = sb + i * 2;
+      const key = useRaw ? readU32Le(raw, idx << 2) : (u32[idx] as number);
+      const sleeping = useRaw
+        ? readU32Le(raw, (idx + 1) << 2) !== 0
+        : (u32[idx + 1] as number) !== 0;
       const slot = this.handleToSlot.get(key);
       if (slot !== undefined) {
         if (sleeping) {
@@ -2266,20 +2425,26 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
 
   private applyFxprEvents(r: FxprResponseReader, eventQueue?: Fxp1EventQueue): void {
     if ((r.sectionMask & FXPR_SECTION.EVENTS) === 0) return;
+    const useRaw = !r.hasU32View;
+    const raw = r.bytes;
     const u32 = r.u32;
     const f32 = r.f32;
     const eb = r.eventsWordOffset;
     const dt = Math.max(1e-6, this.integrationParameters.dt);
-    const tornSoftKeys = new Set<number>();
+    let tornSoftKeys: Set<number> | undefined;
     for (let i = 0; i < r.eventCount; i++) {
       const ew = eb + i * 8;
-      const kind = u32[ew] as number;
+      const ebBytes = ew << 2;
+      const kind = useRaw ? readU32Le(raw, ebBytes) : (u32[ew] as number);
       if (kind === FXPR_EVENT_KIND.SOFT_BODY_TEAR) {
-        this.recordSoftTearEvent(u32[ew + 3] as number, u32[ew + 4] as number, tornSoftKeys);
+        if (tornSoftKeys === undefined) tornSoftKeys = new Set<number>();
+        const sk = useRaw ? readU32Le(raw, ebBytes + 12) : (u32[ew + 3] as number);
+        const edgeIdx = useRaw ? readU32Le(raw, ebBytes + 16) : (u32[ew + 4] as number);
+        this.recordSoftTearEvent(sk, edgeIdx, tornSoftKeys);
         continue;
       }
-      const ca = u32[ew + 1] as number;
-      const cb = u32[ew + 2] as number;
+      const ca = useRaw ? readU32Le(raw, ebBytes + 4) : (u32[ew + 1] as number);
+      const cb = useRaw ? readU32Le(raw, ebBytes + 8) : (u32[ew + 2] as number);
       if (!eventQueue || ca === 0xffffffff || cb === 0xffffffff) continue;
       if (kind === FXPR_EVENT_KIND.CONTACT_FORCE) {
         eventQueue.pushContactForce(ca, cb, f32[ew + 5] as number, (f32[ew + 6] as number) / dt);
@@ -2289,6 +2454,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
         eventQueue.pushCollision(ca, cb, started);
       }
     }
+    if (tornSoftKeys === undefined) return;
     for (const sk of tornSoftKeys) {
       const soft = this.softBodies.map.get(sk);
       if (soft) {
@@ -2300,12 +2466,16 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
 
   private applyFxprStateAndEvents(eventQueue?: Fxp1EventQueue): void {
     const r = this.fxprReader;
-    this.applyFxprActivePoses(r);
-    this.applyFxprSleepTransitions(r);
-    this.colliderPoseEpoch += 1;
-    this.applyFxprSoftVertices(r);
-    this.applyFxprEvents(r, eventQueue);
-    r.readCountersInto(this.lastStepCounters);
+    try {
+      this.applyFxprActivePoses(r);
+      this.applyFxprSleepTransitions(r);
+      this.colliderPoseEpoch += 1;
+      this.applyFxprSoftVertices(r);
+      this.applyFxprEvents(r, eventQueue);
+      r.readCountersInto(this.lastStepCounters);
+    } finally {
+      r._clearPacket();
+    }
   }
 
   writebackPackedPoses<B>(
@@ -2400,34 +2570,77 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     return this.execQueryStreamRaw(bytes);
   }
 
+  private classifyBodyPredicate(
+    body: Fxp1RigidBody,
+    filterPredicate: (col: Fxp1Collider) => boolean,
+  ): 'empty' | 'all' | 'partial' | 'none' {
+    const handles = body.colliderHandles;
+    if (handles.length === 0) return 'empty';
+    let allRejected = true;
+    let anyRejected = false;
+    for (let i = 0; i < handles.length; i++) {
+      const col = this.colliders.map.get(handles[i] as number);
+      if (!col) continue;
+      if (filterPredicate(col)) allRejected = false;
+      else anyRejected = true;
+    }
+    if (allRejected) return 'all';
+    return anyRejected ? 'partial' : 'none';
+  }
+
+  private collectPredicateExcludedBodies(
+    first: number,
+    second: number,
+    filterPredicate: (col: Fxp1Collider) => boolean,
+  ): { excludedBodies: number[]; postFilterByPredicate: boolean } {
+    let single = first !== -1 ? first : second;
+    let excluded: Set<number> | undefined;
+    if (first !== -1 && second !== -1) {
+      excluded = new Set<number>();
+      excluded.add(first);
+      excluded.add(second);
+    }
+    const addExcluded = (handle: number) => {
+      if (excluded !== undefined) {
+        excluded.add(handle);
+      } else if (single === -1 || single === handle) {
+        single = handle;
+      } else {
+        excluded = new Set<number>();
+        excluded.add(single);
+        excluded.add(handle);
+      }
+    };
+    let postFilterByPredicate = false;
+    for (const body of this.bodies.map.values()) {
+      const state = this.classifyBodyPredicate(body, filterPredicate);
+      if (state === 'all') addExcluded(body.handle);
+      else if (state === 'partial') postFilterByPredicate = true;
+    }
+    for (const col of this.colliders.map.values()) {
+      if (!col.parent() && !filterPredicate(col)) addExcluded(col.handle);
+    }
+    if (excluded !== undefined) {
+      return { excludedBodies: [...excluded], postFilterByPredicate };
+    }
+    if (single !== -1) {
+      return { excludedBodies: [single], postFilterByPredicate };
+    }
+    return { excludedBodies: [], postFilterByPredicate };
+  }
+
   collectExcludedBodies(
     excludeCollider?: Fxp1Collider | null,
     excludeRigidBody?: Fxp1RigidBody | null,
     filterPredicate?: (col: Fxp1Collider) => boolean,
   ): { excludedBodies: number[]; postFilterByPredicate: boolean } {
-    const excluded = new Set<number>();
-    if (excludeRigidBody) excluded.add(excludeRigidBody.handle);
-    if (excludeCollider && !excludeCollider.parent()) excluded.add(excludeCollider.handle);
-    let postFilterByPredicate = false;
-    if (filterPredicate) {
-      for (const body of this.bodies.map.values()) {
-        if (body.colliderHandles.length === 0) continue;
-        let allRejected = true;
-        let anyRejected = false;
-        for (const ch of body.colliderHandles) {
-          const col = this.colliders.map.get(ch);
-          if (!col) continue;
-          if (filterPredicate(col)) allRejected = false;
-          else anyRejected = true;
-        }
-        if (allRejected) excluded.add(body.handle);
-        else if (anyRejected) postFilterByPredicate = true;
-      }
-      for (const col of this.colliders.map.values()) {
-        if (!col.parent() && !filterPredicate(col)) excluded.add(col.handle);
-      }
-    }
-    return { excludedBodies: [...excluded], postFilterByPredicate };
+    const first = excludeRigidBody ? excludeRigidBody.handle : -1;
+    const second =
+      excludeCollider && !excludeCollider.parent() && excludeCollider.handle !== first
+        ? excludeCollider.handle
+        : -1;
+    if (!filterPredicate) return collectExplicitExcludedBodies(first, second);
+    return this.collectPredicateExcludedBodies(first, second, filterPredicate);
   }
 
   castRay(
@@ -2874,6 +3087,231 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
       const col = this.colliders.map.get(ock);
       if (col) callback(col);
     }
+  }
+
+  private resolveExcludedBodiesForUserData(
+    excludeRigidBody: Fxp1RigidBody | null,
+    excludeUserData: number,
+  ): number | readonly number[] {
+    const first = excludeRigidBody !== null ? excludeRigidBody.handle : -1;
+    let single = first;
+    let extra: number[] | undefined;
+    if ((excludeUserData | 0) === excludeUserData && excludeUserData !== -1) {
+      const col = this.bodyEntityCol;
+      const handles = this.bodyHandleCol;
+      const count = this.slotCount;
+      for (let slot = 0; slot < count; slot++) {
+        if (col[slot] !== excludeUserData) continue;
+        const h = handles[slot] as number;
+        if (extra !== undefined) extra.push(h);
+        else if (single === -1) single = h;
+        else if (single !== h) extra = [single, h];
+      }
+    } else {
+      for (const body of this.bodies.map.values()) {
+        if (body.userData !== excludeUserData) continue;
+        const h = body.handle;
+        if (extra !== undefined) extra.push(h);
+        else if (single === -1) single = h;
+        else if (single !== h) extra = [single, h];
+      }
+    }
+    return extra !== undefined ? extra : single;
+  }
+
+  private collectExcludedBodiesForUserData(
+    excludeRigidBody: Fxp1RigidBody | null,
+    excludeUserData: number,
+  ): readonly number[] {
+    const resolved = this.resolveExcludedBodiesForUserData(excludeRigidBody, excludeUserData);
+    if (typeof resolved !== 'number') return resolved;
+    return resolved === -1 ? EMPTY_EXCLUDED_BODIES : [resolved];
+  }
+
+  /** @internal Stateless zero-wrapper raycast path for 0- or 1-entity exclusions. Results are read from `queryReader.view`. */
+  _queryRaycastRaw(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxToi: number,
+    solid: boolean,
+    filterFlags: number | undefined,
+    filterGroups: number | undefined,
+    excludeUserData: number | undefined,
+  ): number | undefined {
+    if (excludeUserData === undefined) {
+      return runCastRayRaw(
+        this,
+        ox,
+        oy,
+        oz,
+        dx,
+        dy,
+        dz,
+        maxToi,
+        solid,
+        filterFlags,
+        filterGroups,
+        EMPTY_EXCLUDED_BODIES,
+        -1,
+      );
+    }
+    const excluded = this.resolveExcludedBodiesForUserData(null, excludeUserData);
+    return typeof excluded === 'number'
+      ? runCastRayRaw(
+          this,
+          ox,
+          oy,
+          oz,
+          dx,
+          dy,
+          dz,
+          maxToi,
+          solid,
+          filterFlags,
+          filterGroups,
+          undefined,
+          excluded,
+        )
+      : runCastRayRaw(
+          this,
+          ox,
+          oy,
+          oz,
+          dx,
+          dy,
+          dz,
+          maxToi,
+          solid,
+          filterFlags,
+          filterGroups,
+          excluded,
+          -1,
+        );
+  }
+
+  /** @internal Stateless fast path for single-entity excluded raycasts (no Set/closure/collider walk). */
+  _castRayExcludingUserData(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxToi: number,
+    solid: boolean,
+    withNormal: boolean,
+    filterFlags: number | undefined,
+    filterGroups: number | undefined,
+    excludeUserData: number,
+  ) {
+    const excluded = this.collectExcludedBodiesForUserData(null, excludeUserData);
+    return runCastRayWithExcluded(
+      this,
+      ox,
+      oy,
+      oz,
+      dx,
+      dy,
+      dz,
+      maxToi,
+      solid,
+      withNormal,
+      filterFlags,
+      filterGroups,
+      excluded,
+    );
+  }
+
+  /** @internal Stateless scalar KCC fast path for moveAndSlide (avoids allocating per-contact collision objects). */
+  _execKccMoveScalarsExcludingUserData(
+    kcc: Fxp1CharacterController,
+    collider: Fxp1Collider,
+    dx: number,
+    dy: number,
+    dz: number,
+    excludeUserData: number,
+    filterFlags?: number,
+    filterGroups?: number,
+  ): void {
+    const parentBody = collider.parent();
+    if (!parentBody) {
+      kcc._applyMoveScalars(dx, dy, dz, false);
+      return;
+    }
+    if (kcc.configDirty || kcc.boundBodyHandle !== parentBody.handle) {
+      encodeUpsertKcc(this.cmdEncoder, parentBody.handle, kcc.config);
+      kcc.boundBodyHandle = parentBody.handle;
+      kcc.configDirty = false;
+    }
+    const excluded = this.resolveExcludedBodiesForUserData(parentBody, excludeUserData);
+    const dt = this.integrationParameters.dt;
+    const applyImpulses = dt > 0 && kcc.config.applyImpulsesToDynamicBodies;
+    runKccMoveQueryScalars(
+      this,
+      parentBody.handle,
+      dt,
+      dx,
+      dy,
+      dz,
+      applyImpulses,
+      filterFlags,
+      filterGroups,
+      typeof excluded === 'number' ? undefined : excluded,
+      typeof excluded === 'number' ? excluded : -1,
+      collider.handle,
+      kcc,
+    );
+  }
+
+  /** @internal Stateless fast path for character KCC sweeps excluding the owning entity's userData. */
+  _execKccMoveExcludingUserData(
+    kcc: Fxp1CharacterController,
+    collider: Fxp1Collider,
+    dx: number,
+    dy: number,
+    dz: number,
+    excludeUserData: number,
+    filterFlags?: number,
+    filterGroups?: number,
+  ): KccMoveResult {
+    const parentBody = collider.parent();
+    if (!parentBody) {
+      const res: KccMoveResult = {
+        movement: { x: dx, y: dy, z: dz },
+        grounded: false,
+        isSlidingDownSlope: false,
+        collisions: [],
+      };
+      kcc._applyMoveResult(res);
+      return res;
+    }
+    if (kcc.configDirty || kcc.boundBodyHandle !== parentBody.handle) {
+      encodeUpsertKcc(this.cmdEncoder, parentBody.handle, kcc.config);
+      kcc.boundBodyHandle = parentBody.handle;
+      kcc.configDirty = false;
+    }
+    const excludedBodies = this.collectExcludedBodiesForUserData(parentBody, excludeUserData);
+    const dt = this.integrationParameters.dt;
+    const applyImpulses = dt > 0 && kcc.config.applyImpulsesToDynamicBodies;
+    const res = runKccMoveQueryXYZ(
+      this,
+      parentBody.handle,
+      dt,
+      dx,
+      dy,
+      dz,
+      applyImpulses,
+      filterFlags,
+      filterGroups,
+      excludedBodies,
+      collider.handle,
+    );
+    kcc._applyMoveResult(res);
+    return res;
   }
 
   execKccMove(

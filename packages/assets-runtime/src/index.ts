@@ -18,6 +18,7 @@ export type {
   TextureAsset,
 } from '@forgeax/engine-types';
 export { defineAssetKind } from './asset-kind.js';
+export type { TerrainHeightRange, TerrainOutputsBuilder } from './asset-registry';
 // ─── AssetRegistry + Asset / MeshAsset type aliases ─────────────────────────
 export type {
   AssetBatchLoadOptions,
@@ -50,11 +51,11 @@ export {
   DEFAULT_ASSET_BUDGET_BYTES,
   validateAssetBudgetBytes,
 } from './internal/asset-records.js';
+export { ASSETS_RUNTIME_KERNEL_PLUGIN_ID, assetsRuntimeKernelPlugin } from './kernel-plugin.js';
 export {
   gpuTextureContribution,
   iesProfileContribution,
   subsurfaceProfileContribution,
-  terrainContribution,
   textureGeneratorContribution,
 } from './loaders/contributions.js';
 export {
@@ -114,7 +115,6 @@ export {
 } from './registry/scene-publication-fence.js';
 export { retainAssetPublications } from './retain-publication.js';
 export type { MeshRange } from './runtime-mesh';
-export type { TerrainHeightRange, TerrainOutputsBuilder } from './runtime-terrain';
 // Public scene-pack boundary: editor/play hosts reuse the engine's canonical
 // structural SceneAsset reconstruction; component references bind at instantiate.
 export { parseScenePayload } from './scene-payload.js';

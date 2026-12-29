@@ -24,28 +24,7 @@
     "water",
     "xr"
   ],
-  "addonDependencies": {
-    "app": [
-      "animation",
-      "audio",
-      "physics",
-      "physics-rapier3d"
-    ],
-    "assets-runtime": [
-      "terrain"
-    ],
-    "render": [
-      "physics",
-      "terrain"
-    ],
-    "runtime": [
-      "animation",
-      "audio",
-      "physics",
-      "terrain",
-      "vfx"
-    ]
-  },
+  "addonDependencies": {},
   "compat": [
     "three"
   ],

@@ -1,7 +1,7 @@
 import type { MeshAsset } from '@forgeax/engine-types';
 import { buildLowpoly, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { BakeSettings } from '@forgeax/engine-modeling/bake';
-import { type Model, model, type NormalMode, sel } from '@forgeax/engine-modeling';
+import { type Model, model, type NormalMode, sel } from '@forgeax/engine-modeling/edit';
 import { check, HIGH, type Level, LOW } from './kit.ts';
 import { GROUPS, type Group, type GroupName, WAIST } from './mech.ts';
 import { SLOTS } from './palette.ts';

@@ -819,7 +819,9 @@ pub enum ColorAttachmentError {
     InvalidFormat(wgt::TextureFormat),
     #[error("The number of color attachments {given} exceeds the limit {limit}")]
     TooMany { given: usize, limit: usize },
-    #[error("The total number of bytes per sample in color attachments {total} exceeds the limit {limit}")]
+    #[error(
+        "The total number of bytes per sample in color attachments {total} exceeds the limit {limit}"
+    )]
     TooManyBytesPerSample { total: u32, limit: u32 },
     #[error("Depth slice must be less than {limit} but is {given}")]
     DepthSliceLimit { given: u32, limit: u32 },
@@ -827,7 +829,9 @@ pub enum ColorAttachmentError {
     MissingDepthSlice,
     #[error("Depth slice was provided but the color attachment's view is not 3D")]
     UnneededDepthSlice,
-    #[error("{view}'s subresource at mip {mip_level} and depth/array layer {depth_or_array_layer} is already attached to this render pass")]
+    #[error(
+        "{view}'s subresource at mip {mip_level} and depth/array layer {depth_or_array_layer} is already attached to this render pass"
+    )]
     SubresourceOverlap {
         view: ResourceErrorIdent,
         mip_level: u32,
@@ -838,7 +842,9 @@ pub enum ColorAttachmentError {
         `LoadOp::Clear` or `LoadOp::DontCare` (if it is available) and  `StoreOp::Discard`. Operations `{0:?}` were provided"
     )]
     InvalidTransientAttachmentOp((LoadOp<Color>, StoreOp)),
-    #[error("Color attachment's load op is `LoadOp::DontCare` but `InstanceFlags::STRICT_WEBGPU_COMPLIANCE` is set")]
+    #[error(
+        "Color attachment's load op is `LoadOp::DontCare` but `InstanceFlags::STRICT_WEBGPU_COMPLIANCE` is set"
+    )]
     LoadOpDontCareUnderStrictWebgpuCompliance,
 }
 
@@ -871,12 +877,16 @@ pub enum AttachmentError {
     ReadOnlyWithLoad,
     #[error("StoreOp must be None for read-only attachments")]
     ReadOnlyWithStore,
-    #[error("Depth `LoadOp` and `StoreOp` (`{ops:?}`) must be `None` for attachments (`{format:?}`) without depth aspect")]
+    #[error(
+        "Depth `LoadOp` and `StoreOp` (`{ops:?}`) must be `None` for attachments (`{format:?}`) without depth aspect"
+    )]
     DepthOpsWithoutAspect {
         format: wgt::TextureFormat,
         ops: (Option<LoadOp<Option<f32>>>, Option<StoreOp>),
     },
-    #[error("Stencil `LoadOp` and `StoreOp` (`{ops:?}`) must be `None` for attachments (`{format:?}`) without stencil aspect")]
+    #[error(
+        "Stencil `LoadOp` and `StoreOp` (`{ops:?}`) must be `None` for attachments (`{format:?}`) without stencil aspect"
+    )]
     StencilOpsWithoutAspect {
         format: wgt::TextureFormat,
         ops: (Option<LoadOp<Option<u32>>>, Option<StoreOp>),
@@ -921,7 +931,9 @@ pub enum RenderPassErrorInner {
     },
     #[error("The {location} is not valid, because the texture has `TRANSIENT_ATTACHMENT` usage")]
     InvalidTransientResolveTarget { location: AttachmentErrorLocation },
-    #[error("No color attachments or depth attachments were provided, at least one attachment of any kind must be provided")]
+    #[error(
+        "No color attachments or depth attachments were provided, at least one attachment of any kind must be provided"
+    )]
     MissingAttachments,
     #[error("The {location} is not renderable:")]
     TextureViewIsNotRenderable {
@@ -929,21 +941,27 @@ pub enum RenderPassErrorInner {
         #[source]
         reason: TextureViewNotRenderableReason,
     },
-    #[error("Attachments have differing sizes: the {expected_location} has extent {expected_extent:?} but is followed by the {actual_location} which has {actual_extent:?}")]
+    #[error(
+        "Attachments have differing sizes: the {expected_location} has extent {expected_extent:?} but is followed by the {actual_location} which has {actual_extent:?}"
+    )]
     AttachmentsDimensionMismatch {
         expected_location: AttachmentErrorLocation,
         expected_extent: wgt::Extent3d,
         actual_location: AttachmentErrorLocation,
         actual_extent: wgt::Extent3d,
     },
-    #[error("Attachments have differing sample counts: the {expected_location} has count {expected_samples:?} but is followed by the {actual_location} which has count {actual_samples:?}")]
+    #[error(
+        "Attachments have differing sample counts: the {expected_location} has count {expected_samples:?} but is followed by the {actual_location} which has count {actual_samples:?}"
+    )]
     AttachmentSampleCountMismatch {
         expected_location: AttachmentErrorLocation,
         expected_samples: u32,
         actual_location: AttachmentErrorLocation,
         actual_samples: u32,
     },
-    #[error("The resolve source, {location}, must be multi-sampled (has {src} samples) while the resolve destination must not be multisampled (has {dst} samples)")]
+    #[error(
+        "The resolve source, {location}, must be multi-sampled (has {src} samples) while the resolve destination must not be multisampled (has {dst} samples)"
+    )]
     InvalidResolveSampleCounts {
         location: AttachmentErrorLocation,
         src: u32,
@@ -969,14 +987,18 @@ pub enum RenderPassErrorInner {
     MissingDownlevelFlags(#[from] MissingDownlevelFlags),
     #[error("Indirect buffer offset {0:?} is not a multiple of 4")]
     UnalignedIndirectBufferOffset(BufferAddress),
-    #[error("Indirect draw arguments of {args_size} bytes (count = {count}) starting at {offset} would overrun buffer size of {buffer_size}")]
+    #[error(
+        "Indirect draw arguments of {args_size} bytes (count = {count}) starting at {offset} would overrun buffer size of {buffer_size}"
+    )]
     IndirectBufferOverrun {
         count: u32,
         offset: u64,
         args_size: u64,
         buffer_size: u64,
     },
-    #[error("Indirect draw count of {count_bytes} bytes starting at {begin_count_offset} would overrun buffer of size {count_buffer_size}")]
+    #[error(
+        "Indirect draw count of {count_bytes} bytes starting at {begin_count_offset} would overrun buffer of size {count_buffer_size}"
+    )]
     IndirectCountBufferOverrun {
         count_bytes: u64,
         begin_count_offset: u64,
@@ -1950,7 +1972,7 @@ impl CommandEncoder {
                             } => {
                                 return Err(RenderPassErrorInner::InvalidAttachment(
                                     AttachmentError::ReadOnlyTransientDepthAttachment,
-                                ))
+                                ));
                             }
                             _ => {}
                         }
@@ -1976,7 +1998,7 @@ impl CommandEncoder {
                             } => {
                                 return Err(RenderPassErrorInner::InvalidAttachment(
                                     AttachmentError::ReadOnlyTransientStencilAttachment,
-                                ))
+                                ));
                             }
                             _ => {}
                         }
@@ -2368,8 +2390,19 @@ pub(super) fn encode_render_pass(
     } else {
         None
     };
+    let metal_uses_as = is_metal
+        && base.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                ArcRenderCommand::SetBindGroup {
+                    bind_group: Some(bg),
+                    ..
+                } if !bg.used.acceleration_structures.is_empty()
+            )
+        });
     let pre_barriers_emitted = pre_scope.is_some();
-    let coalesce_in_open_cb = (can_coalesce_pass && is_metal) || pre_barriers_emitted;
+    let coalesce_in_open_cb =
+        (can_coalesce_pass && is_metal && !metal_uses_as) || pre_barriers_emitted;
 
     // On backends that require explicit pre-pass barriers (or passes with queries,
     // indirect validation, or pending discard init fixups), isolate the pass in its
@@ -3413,7 +3446,9 @@ fn draw_indexed(
     base_vertex: i32,
     first_instance: u32,
 ) -> Result<(), RenderPassErrorInner> {
-    api_log!("RenderPass::draw_indexed {index_count} {instance_count} {first_index} {base_vertex} {first_instance}");
+    api_log!(
+        "RenderPass::draw_indexed {index_count} {instance_count} {first_index} {base_vertex} {first_instance}"
+    );
 
     state.is_ready(DrawCommandFamily::DrawIndexed)?;
     state.flush_vertex_buffers()?;

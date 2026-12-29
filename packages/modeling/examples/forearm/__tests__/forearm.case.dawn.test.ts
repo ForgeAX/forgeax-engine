@@ -2,7 +2,7 @@ import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { createModelingTools } from '@forgeax/engine-modeling/tools';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { PNG } from 'pngjs';

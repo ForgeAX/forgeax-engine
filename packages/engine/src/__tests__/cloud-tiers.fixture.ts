@@ -1,7 +1,3 @@
-// One uniform cloud layer over an atmosphere for the execution tiers: the same plugin runs on
-// the Host and as an Engine Worker bootstrap, so a test can ask each tier whether the layer
-// rendered.
-
 import { quat } from '@forgeax/engine-math';
 import type { Plugin } from '@forgeax/engine-plugin';
 import {
@@ -11,18 +7,14 @@ import {
   perspective,
   VolumetricCloudLayer,
 } from '@forgeax/engine-render';
-import {
-  cloudMaterialDecoder,
-  cloudMaterialKind,
-  createCloudCookers,
-} from '@forgeax/engine-render/authoring';
+import { cloudMaterialInstanceKind, cloudMaterialKind } from '@forgeax/engine-render/authoring';
 import { Transform } from '@forgeax/engine-scene';
-import { ok } from '@forgeax/engine-types';
+import { EngineContent } from '../content/index';
 
 export const cloudTiersPlugin: Plugin = {
   name: 'cloud-tiers-fixture',
   inject: ['world', 'assets'],
-  apply(ctx) {
+  async apply(ctx) {
     const world = ctx.world;
     const assets = ctx.assets;
     if (assets === undefined) throw Error('Missing runtime asset owner');
@@ -52,59 +44,22 @@ export const cloudTiersPlugin: Plugin = {
         },
       )
       .unwrap();
-    const atmosphere = world.spawn({ component: Atmosphere, data: {} as never }).unwrap();
-    // A uniform medium needs no shader compile; its cook runs in whichever thread owns the World.
-    const refuseCompile = async (): Promise<never> => {
-      throw new Error('A uniform cloud material does not compile shaders');
-    };
-    const [cooker] = createCloudCookers({
-      loadSource: refuseCompile,
-      compilerIdentity: refuseCompile,
-      compile: refuseCompile,
-    });
-    if (cooker === undefined) throw Error('Missing cloud material cooker');
-    void (async () => {
-      const draft = await cooker.cook({
-        guid: '019a50a5-0000-7000-8000-000000000724',
-        sourcePath: 'cloud-tiers.pack.ts',
-        source: {
-          version: 1,
-          model: {
-            kind: 'uniform',
-            sample: {
-              extinctionPerMeter: 0.00012,
-              albedo: [1, 1, 1],
-              emissivePerMeter: [0, 0, 0],
-              materialAO: 1,
-            },
-          },
-          parameters: {},
-        },
-      });
+    const atmosphere = world.spawn({ component: Atmosphere, data: {} }).unwrap();
+    await ctx.effect(async function* () {
       const material = (
-        await cloudMaterialDecoder.decoder.decode({
-          envelope: {
-            guid: draft.guid,
-            kind: draft.payload.kind,
-            payload: draft.payload,
-            refs: draft.refs,
-            artifacts: {},
-          },
-          artifacts: { read: async () => ok(new Uint8Array()) },
-          signal: new AbortController().signal,
-        })
+        await assets.load(EngineContent.clouds.material, cloudMaterialKind)
       ).unwrap();
-      assets.installDecoder(cloudMaterialKind, cloudMaterialDecoder.decoder);
+      yield () => assets.release(material).unwrap();
+      const instance = (
+        await assets.load(EngineContent.clouds.stratocumulus, cloudMaterialInstanceKind)
+      ).unwrap();
+      yield () => assets.release(instance).unwrap();
       world
         .addComponent(atmosphere, {
           component: VolumetricCloudLayer,
-          data: {
-            material: assets.create(cloudMaterialKind, material).unwrap(),
-            bottomMeters: 1200,
-            thicknessMeters: 800,
-          },
+          data: { material, materialInstance: instance, bottomMeters: 1200, thicknessMeters: 800 },
         })
         .unwrap();
-    })();
+    });
   },
 };

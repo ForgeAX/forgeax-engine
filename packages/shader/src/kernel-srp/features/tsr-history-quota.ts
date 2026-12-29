@@ -181,6 +181,7 @@ export function computePersistentBytesForScale(params: {
   readonly leanTemporal: boolean;
   readonly hasTranslucentResponse: boolean;
   readonly resurrection: boolean;
+  readonly flickering?: boolean | undefined;
   readonly thinGeometryActive?: boolean | undefined;
 }): {
   readonly histW: number;
@@ -207,7 +208,8 @@ export function computePersistentBytesForScale(params: {
   const stabilityHistoryBytes = 2 * histPx * 4;
   const dilatedHistoryBytes = 2 * (params.leanTemporal ? inPx : histPx) * 8;
   const guideHistoryBytes = 2 * outPx * 8;
-  const moireHistoryBytes = 2 * (params.leanTemporal ? inPx : outPx) * 8;
+  const moireHistoryBytes =
+    params.flickering === false ? 0 : 2 * (params.leanTemporal ? inPx : outPx) * 8;
   const coverageHistoryBytes = params.thinGeometryActive === true ? 2 * outPx * 4 : 0;
   const translucentResponseHistoryBytes = 0;
   const resurrectionColorBytes = params.resurrection ? 2 * histPx * params.hdrBpp : 0;
@@ -253,6 +255,7 @@ export function resolveTsrEffectiveHistoryScale(params: {
   readonly leanTemporal: boolean;
   readonly hasTranslucentResponse: boolean;
   readonly resurrection: boolean;
+  readonly flickering?: boolean | undefined;
   readonly thinGeometryActive?: boolean | undefined;
   readonly maxTextureDimension2D?: number | undefined;
   readonly maxHistoryPersistentBytes?: number | undefined;
@@ -298,6 +301,7 @@ export function resolveTsrEffectiveHistoryScale(params: {
     leanTemporal: params.leanTemporal,
     hasTranslucentResponse: params.hasTranslucentResponse,
     resurrection: params.resurrection,
+    flickering: params.flickering,
     thinGeometryActive: params.thinGeometryActive,
   });
   const maxSingle =
@@ -351,6 +355,7 @@ export function buildTsrStructuralTopologyKey(params: {
   readonly useCompute: boolean;
   readonly hdrBpp: number;
   readonly resurrection: boolean;
+  readonly flickering?: boolean | undefined;
   readonly spatialActive: boolean;
   readonly thinGeometryActive: boolean;
   readonly emitHalfOutput: boolean;
@@ -368,6 +373,7 @@ export function buildTsrStructuralTopologyKey(params: {
     leanTemporal: params.useCompute,
     hasTranslucentResponse: params.hasTransparent,
     resurrection: params.resurrection,
+    flickering: params.flickering,
     thinGeometryActive: params.thinGeometryActive,
     maxTextureDimension2D: params.maxTextureDimension2D,
     maxHistoryPersistentBytes: params.maxHistoryPersistentBytes,
@@ -383,10 +389,11 @@ export function buildTsrStructuralTopologyKey(params: {
     leanTemporal: false,
     hasTranslucentResponse: params.hasTransparent,
     resurrection: params.resurrection,
+    flickering: params.flickering,
     thinGeometryActive: params.thinGeometryActive,
     maxTextureDimension2D: params.maxTextureDimension2D,
     maxHistoryPersistentBytes: params.maxHistoryPersistentBytes,
     maxSingleResourceBytes: params.maxSingleResourceBytes,
   }).effectiveHistoryScale;
-  return `h${sLean}${sFull}:sp${Number(params.spatialActive)}:th${Number(params.thinGeometryActive)}:hf${Number(params.emitHalfOutput)}`;
+  return `h${sLean}${sFull}:sp${Number(params.spatialActive)}:th${Number(params.thinGeometryActive)}:hf${Number(params.emitHalfOutput)}:fl${Number(params.flickering !== false)}:rs${Number(params.resurrection)}`;
 }

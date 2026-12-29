@@ -6,6 +6,7 @@ import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import {
   CollidingEntities,
+  installPhysicsDomainHooks,
   PhysicsDebugLines,
   PhysicsSet,
   PhysicsSimulation,
@@ -448,6 +449,7 @@ export const PhysicsDebugLinesSync: System<readonly []> = defineSystem({
 });
 
 export function registerPhysicsSystems(world: World): () => void {
+  installPhysicsDomainHooks();
   return registerRapierSystems(
     world,
     PhysicsSet,

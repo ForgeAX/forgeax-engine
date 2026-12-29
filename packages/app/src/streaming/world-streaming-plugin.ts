@@ -11,6 +11,7 @@ import {
 } from '@forgeax/engine-ecs';
 import type { AssetGuid } from '@forgeax/engine-pack/guid';
 import type { Plugin } from '@forgeax/engine-plugin';
+import { definePlugin, type PluginDescriptor } from '@forgeax/engine-plugin/core';
 import { GlobalTransform, worldDespawnScene, worldInstantiateScene } from '@forgeax/engine-scene';
 import type { AssetHandle, Result, WorldAsset } from '@forgeax/engine-types';
 import { err, ok } from '@forgeax/engine-types';
@@ -306,13 +307,21 @@ declare module '@forgeax/engine-plugin' {
   }
 }
 
-/**
- * Opens one cooked world in the World realm and streams its cells around every
- * `StreamingAnchor`. Provides `worldStreaming` for inspection. Deactivating the plugin unloads
- * the world.
- */
-export function worldStreamingPlugin(options: WorldStreamingPluginOptions): Plugin {
-  return {
+export const WORLD_STREAMING_PLUGIN_ID = 'forgeax.app.streaming';
+
+const WORLD_STREAMING_DESCRIPTOR: PluginDescriptor = {
+  id: WORLD_STREAMING_PLUGIN_ID,
+  displayName: 'World Streaming',
+  realm: 'world',
+  tier: 'domain',
+  dependsOn: ['forgeax.app.levels'],
+  origin: 'engine',
+  summary:
+    'Opens one cooked world and streams cells and persistent objects around StreamingAnchor entities.',
+};
+
+function makeWorldStreamingPlugin(options: WorldStreamingPluginOptions): Plugin {
+  return definePlugin(WORLD_STREAMING_DESCRIPTOR, {
     name: 'world-streaming',
     inject: ['world', 'levels', 'assets'],
     provide: 'worldStreaming',
@@ -334,5 +343,13 @@ export function worldStreamingPlugin(options: WorldStreamingPluginOptions): Plug
         };
       }, 'world-streaming/update');
     },
-  };
+  });
 }
+
+/**
+ * Opens one cooked world in the World realm and streams its cells around every
+ * `StreamingAnchor`. Provides `worldStreaming` for inspection. Deactivating the plugin unloads
+ * the world.
+ */
+export const worldStreamingPlugin: (options: WorldStreamingPluginOptions) => Plugin =
+  /*#__PURE__*/ definePlugin(WORLD_STREAMING_DESCRIPTOR, makeWorldStreamingPlugin);

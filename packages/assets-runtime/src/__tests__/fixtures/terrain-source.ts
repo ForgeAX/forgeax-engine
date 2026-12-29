@@ -5,9 +5,9 @@ import { packMeshBin } from '@forgeax/engine-import';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { createRuntimePackPublication } from '@forgeax/engine-pack/runtime';
 import { materialContribution, samplerContribution } from '@forgeax/engine-render';
+import { terrainContribution } from '@forgeax/engine-terrain/assets';
 import { type Asset, type CatalogDelta, type CatalogEntry, ok } from '@forgeax/engine-types';
 import { AssetRegistry } from '../../asset-registry';
-import { terrainContribution } from '../../terrain';
 
 /** Source fixtures serialize ordinary GUID closures through the actual Catalog transport. */
 export function terrainSourceFixture(

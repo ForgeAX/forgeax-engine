@@ -6,7 +6,7 @@ import {
   WGSL_LENS_FLARE_COMPOSITE,
   WGSL_LENS_FLARE_PREFILTER,
   WGSL_LENS_FLARE_WITH_BLOOM,
-} from '../kernel/index.js';
+} from '../kernel/features-wgsl/lens-post.js';
 // Shared `post-scene-color-half` downsample pass (`POST_SCENE_COLOR_HALF_WGSL`),
 // BarrelDistortion (`BARREL_DISTORTION_WGSL`), LensFlare (guard-band prefilter,
 // Vogel-spiral disc bokeh, 8-ghost optical glare + optional Bloom fusion),
@@ -19,6 +19,7 @@ import {
   STANDARD_OUTPUT_V2_WGSL,
   selectStandardOutputV2EntryPoint,
 } from '../embedded-wgsl.js';
+import { EMPTY_LENS_POST_HANDLES, type LensPostFrameHandles } from './feature-keys.js';
 import type {
   KernelAssetApi,
   KernelGraphBufferHandle,
@@ -99,36 +100,7 @@ export function resolveLensFlareConsumer(
   };
 }
 
-export interface LensPostFrameHandles {
-  readonly barrelShader: ShaderProgramId | 0;
-  readonly barrelBuf: BufferId | 0;
-  readonly fxaaHdrShader: ShaderProgramId | 0;
-  readonly outputEncodeShader: ShaderProgramId | 0;
-  /** Single shared `POST_SCENE_COLOR_HALF_WGSL` (4-texel clamped box filter) shader program. */
-  readonly halfSceneShader: ShaderProgramId | 0;
-  readonly flarePrefilterShader: ShaderProgramId | 0;
-  readonly flareBlurShader: ShaderProgramId | 0;
-  readonly flareCompositeShader: ShaderProgramId | 0;
-  readonly flareWithBloomShader: ShaderProgramId | 0;
-  readonly flareBuf: BufferId | 0;
-  readonly tonemapGlareLinearShader: ShaderProgramId | 0;
-  readonly tonemapGlareDisplayShader: ShaderProgramId | 0;
-}
-
-export const EMPTY_LENS_POST_HANDLES: LensPostFrameHandles = Object.freeze({
-  barrelShader: 0,
-  barrelBuf: 0,
-  fxaaHdrShader: 0,
-  outputEncodeShader: 0,
-  halfSceneShader: 0,
-  flarePrefilterShader: 0,
-  flareBlurShader: 0,
-  flareCompositeShader: 0,
-  flareWithBloomShader: 0,
-  flareBuf: 0,
-  tonemapGlareLinearShader: 0,
-  tonemapGlareDisplayShader: 0,
-});
+export { EMPTY_LENS_POST_HANDLES, type LensPostFrameHandles };
 
 function packLensFlareBytes(
   flare: KernelStandardLensFlareInput,

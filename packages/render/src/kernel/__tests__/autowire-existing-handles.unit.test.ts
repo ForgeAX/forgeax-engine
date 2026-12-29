@@ -20,6 +20,7 @@ import {
   type ShaderProgramId,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import {
@@ -121,7 +122,10 @@ function createCountingMockKernel(): {
 describe('KernelRenderHost autowire adoption of pre-enabled features', () => {
   it('holds distant static rows while moving the eye and isolates view origins', () => {
     const { kernel, counts } = createCountingMockKernel();
-    const host = createKernelRenderHost(kernel, { headless: true }).unwrap();
+    const host = createKernelRenderHost(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
+      headless: true,
+    }).unwrap();
     const scene = () => {
       const assets = new AssetRegistry();
       const world = new World({ assets });
@@ -265,6 +269,7 @@ describe('KernelRenderHost autowire adoption of pre-enabled features', () => {
   it('adopts explicitly enabled features without recompiling shaders or recreating buffers on subsequent frames', () => {
     const { kernel, counts } = createCountingMockKernel();
     const host = createKernelRenderHost(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       autoSyncAssets: true,
       autoSyncEcsFeatures: true,

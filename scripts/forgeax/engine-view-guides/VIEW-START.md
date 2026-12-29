@@ -3,7 +3,7 @@ name: forgeax-view-start
 description: Open the View bundled with Engine, inspect its selected project, and recover startup.
 ---
 
-# Open ForgeaX View
+# Open ForgeAX View
 
 [Simplified Chinese](SKILL.zh-CN.md)
 

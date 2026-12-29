@@ -1,4 +1,4 @@
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { executePackBuild } from '@forgeax/engine-pack/source';
 import { describe, expect, it } from 'vitest';
 import parts from '../parts.json' with { type: 'json' };

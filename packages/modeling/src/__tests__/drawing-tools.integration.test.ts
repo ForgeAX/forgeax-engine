@@ -9,7 +9,7 @@ let directory = '';
 
 // A hollow tube (nested section outlines), a lid and a pin: three tagged parts.
 const PACK = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { attachDrawing, extrudeDrawingContour, type Drawing } from '@forgeax/engine-modeling/recipes';
 export default definePack({
   schemaVersion: '2.0.0',

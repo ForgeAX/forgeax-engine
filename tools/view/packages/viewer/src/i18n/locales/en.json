@@ -29,18 +29,23 @@
       "publish": "Publishing asset catalog",
       "connecting": "Assets ready, connecting to scene",
       "failed": "Project preparation failed",
+      "packSyntaxError": "Pack source error",
+      "packGuidCollision": "Pack GUID collision",
+      "copyDiagnostics": "Copy diagnostics",
+      "copiedDiagnostics": "Copied",
       "offline": "Host offline, progress paused",
       "elapsed": "{{seconds}}s",
       "active": "{{count}} sources in progress",
       "expand": "Show preparation details",
       "collapse": "Hide preparation details",
+      "reopen": "Reopen project",
       "cached": "Cached",
       "task": { "cache": "Checking cache", "cook": "Cooking", "persist": "Writing", "import": "Importing", "shader": "Compiling shader" }
     },
     "dismissClipboardError": "Dismiss clipboard error",
     "resourceOpening": "Opening asset…",
     "resourceFailed": "Asset preview unavailable",
-    "appTitle": "ForgeaX View",
+    "appTitle": "ForgeAX View",
     "language": "Language",
     "theme": "Theme",
     "themeLight": "Light",
@@ -62,17 +67,28 @@
       "pinTab": "Pin tab",
       "unpinTab": "Unpin tab"
     },
+    "layoutMenu": {
+      "label": "Panels & Layout",
+      "panels": "Panels",
+      "resetLayout": "Reset default layout"
+    },
+    "sceneEmpty": {
+      "title": "No static scene open",
+      "description": "Click Play to run a code-driven scene, or open a scene asset from the Content Browser.",
+      "play": "Play",
+      "openContentBrowser": "Open Content Browser"
+    },
     "connection": {
-      "ariaLabel": "ForgeaX Host connection status",
-      "connectingTitle": "Connecting to ForgeaX Host",
+      "ariaLabel": "ForgeAX Host connection status",
+      "connectingTitle": "Connecting to ForgeAX Host",
       "connectingDescription": "Connecting to the existing Engine backend…",
-      "failedTitle": "ForgeaX Host not connected",
-      "failedLeadPre": "ForgeaX Host is the local daemon started by ",
+      "failedTitle": "ForgeAX Host not connected",
+      "failedLeadPre": "ForgeAX Host is the local daemon started by ",
       "failedLeadPost": ". It connects Engine, loads plugins, and serves workspace APIs to View.",
       "failedHint": "Run forgeax backend start, then forgeax view start in your workspace directory, and open the returned URL.",
       "retry": "Reconnect",
       "retryBusy": "Reconnecting…",
-      "unconfigured": "ForgeaX Host has not configured the Viewer frontend connection.",
+      "unconfigured": "ForgeAX Host has not configured the Viewer frontend connection.",
       "errors": {
         "invalidBootstrap": "The connection endpoint did not return Host configuration. The local Host is probably not running.",
         "network": "Unable to reach the local Host service."
@@ -96,16 +112,17 @@
       "busy": "Opening…"
     },
     "hostConnection": {
-      "connecting": "Connecting to ForgeaX Host",
+      "connecting": "Connecting to ForgeAX Host",
       "connectingHint": "Connecting to the existing Engine backend. Please wait.",
-      "connected": "ForgeaX Host connected",
+      "connected": "ForgeAX Host connected",
       "connectedHint": "Workspace, plugins, and Engine services are available through the local Host.",
-      "failed": "ForgeaX Host not connected",
-      "notConnected": "Not connected to ForgeaX Host",
-      "unconfiguredTitle": "ForgeaX Host not configured",
+      "failed": "ForgeAX Host not connected",
+      "notConnected": "Not connected to ForgeAX Host",
+      "unconfiguredTitle": "ForgeAX Host not configured",
       "disconnectedShort": "Host offline",
+      "browserOffline": "Browser network connection is offline. Reconnect once network access returns.",
       "failedHint": "Run forgeax backend start, then forgeax view start in your workspace directory, and open the returned URL.",
-      "wsClosed": "The WebSocket connection to ForgeaX Host was closed."
+      "wsClosed": "The WebSocket connection to ForgeAX Host was closed."
     },
     "pageTabs": {
       "openPages": "Open pages",
@@ -126,11 +143,16 @@
       "profiler": "CPU Profiler",
       "modeling": "Modeling",
       "rhiDebug": "RHI Debug",
+      "modularityMri": "Modularity MRI",
       "display": "Runtime observation",
-      "plugins": "Plugins",
       "material": "Material",
+      "cloud-material": "Cloud material",
+      "cloud-material-instance": "Cloud material instance",
       "mesh": "Mesh",
       "texture": "Texture",
+      "gpu-texture": "GPU texture",
+      "texture-generator": "Texture generator",
+      "cube-texture": "Cube texture",
       "image": "Image",
       "equirect": "Environment",
       "audio": "Audio",
@@ -141,7 +163,6 @@
       "history": "Operation history"
     },
     "slots": {
-      "plugins": "Plugins",
       "display": "Display",
       "viewport": "Viewport",
       "contentBrowser": "Content Browser",
@@ -159,13 +180,6 @@
       "parameters": "Runtime Parameter Settings",
       "htmlPreview": "HTML preview",
       "htmlInspector": "HTML source"
-    },
-    "plugins": {
-      "title": "Host plugins",
-      "filter": "Filter plugins, modules, entries, or services",
-      "stateAll": "All states",
-      "empty": "No plugin sources",
-      "unavailable": "Plugin inspection unavailable"
     },
     "inspector": {
       "title": "Inspector",
@@ -221,10 +235,32 @@
     "commandError": {
       "title": "Workspace command failed",
       "titleWithOperation": "Workspace command failed ({{operation}})",
+      "focusNoTransform": "This entity has no Transform and cannot be focused.",
       "close": "Dismiss error",
       "details": "Details",
       "copy": "Copy details",
       "copied": "Copied"
+    },
+    "deviceLost": {
+      "title": "WebGPU device lost",
+      "short": "GPU device lost",
+      "description": "The WebGPU graphics device was lost and rendering stopped. Restart to recover.",
+      "retry": "Restart rendering",
+      "retryPlay": "Restart Play",
+      "retrying": "Restarting…"
+    },
+    "playFailed": {
+      "title": "Play session failed",
+      "short": "Play failed",
+      "description": "The Play runtime could not start or stopped unexpectedly. Restart Play to recover.",
+      "retry": "Restart Play",
+      "retrying": "Restarting…"
+    },
+    "offlineOverlay": {
+      "title": "Connection interrupted",
+      "description": "The network or local Host connection is offline. Reconnect to resume rendering.",
+      "retry": "Reconnect",
+      "retrying": "Reconnecting…"
     },
     "themeSystem": "System (default)",
     "projectChooser": {
@@ -234,6 +270,7 @@
       "recent": "Recent",
       "all": "All known projects",
       "search": "Search projects",
+      "loading": "Loading known projects…",
       "empty": "No known projects. Choose a folder or enter a project path.",
       "unavailable": "Unavailable",
       "optionalPath": "Project path (optional)",
@@ -242,7 +279,7 @@
       "chooseFolder": "Choose this folder",
       "cancel": "Cancel",
       "start": "Start backend",
-      "next": "Next"
+      "next": "Open project"
     }
   }
 }

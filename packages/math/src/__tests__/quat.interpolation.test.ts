@@ -26,6 +26,12 @@ describe('quat.slerp endpoint fallback', () => {
     expectQuatClose(slerpOpposite, nlerpOpposite);
   });
 
+  it('preserves nlerp rounding at the slerp endpoint fallback', () => {
+    const a = quat.fromAxisAngle(quat.create(), [0, 1, 0], 0.15454856437947834);
+    const b = quat.fromAxisAngle(quat.create(), [0, 1, 0], 0.15455856437947835);
+    expect(quat.slerp(quat.create(), a, b, 0.37)).toEqual(quat.nlerp(quat.create(), a, b, 0.37));
+  });
+
   it('preserves aliasing-safe endpoint behavior', () => {
     const a = quat.fromAxisAngle(quat.create(), [1, 0, 0], 0.4);
     const b = quat.fromAxisAngle(quat.create(), [1, 0, 0], 0.4000001);

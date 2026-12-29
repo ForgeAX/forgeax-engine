@@ -10,7 +10,8 @@ import {
   UNIFORM_NO_CSM,
   UNIFORM_SINGLE_CSM,
 } from './forward-pass-variant.js';
-import { PIPELINE_WGSL_ASSETS } from './shader-deps.js';
+import { LTC_PLANAR_WGSL_ASSETS } from './wgsl-slices/ltc-planar.js';
+import { PBR_SHARED_WGSL_ASSETS } from './wgsl-slices/pbr-shared.js';
 // Shared WGSL building blocks for Waves B, C, and D core shaders:
 // - Reverse-Z 3-typed-array shadows (CSM 2d-array, Spot 2d-array, gated Point cube-array)
 //   with signed view-space Z cascade selection (`DTL-P0-6`) and GLES 4-tap `textureLoad` compare.
@@ -22,14 +23,14 @@ import { PIPELINE_WGSL_ASSETS } from './shader-deps.js';
 import { DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL, PLANAR_REFLECTION_WGSL } from './shader-deps.js';
 
 function cascadeLayer(splits: 'u_view.cascade_splits' | 'u_scene.cascade_splits'): string {
-  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/cascade-layer'].replaceAll(
+  return LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/cascade-layer'].replaceAll(
     '__FX_SPLITS__',
     splits,
   );
 }
 
 export function directionalCascadeReceiver(specialized = false): string {
-  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/cascade-receiver']
+  return LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/cascade-receiver']
     .replaceAll('__FX_CASCADE_LAYER__', cascadeLayer('u_view.cascade_splits'))
     .replaceAll('__FX_NO_CSM__', specialized ? FORWARD_PASS_NO_CSM_WGSL : 'false')
     .replaceAll('__FX_SINGLE_CSM__', specialized ? FORWARD_PASS_SINGLE_CSM_WGSL : 'false');
@@ -61,6 +62,9 @@ export const KERNEL_VIEW_CURRENT_FRAME_SSR_BIT = 32;
 
 /** Bit 6 of `ViewUniform.subsurface_profile_meta.w`: `t_scene_backdrop` carries VSM projected shadow (`.r` contact, `.gb` 16-bit VSM visibility). */
 export const KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT = 64;
+
+/** Bit 7 of `ViewUniform.subsurface_profile_meta.w`: `t_scene_backdrop` holds a populated linear-HDR transmission backdrop copy for this view. */
+export const KERNEL_VIEW_TRANSMISSION_BACKDROP_BIT = 128;
 
 /** Samples the 3D UE 5.9 IntegratedLightScattering froxel volume bound at `@group(2) @binding(30) t_volumetric_fog`. */
 // Single-exit, single-branch structure avoids a macOS MTLCompilerService backend crash
@@ -106,14 +110,14 @@ export const KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET = 182;
 
 /** Samples the 256x128 view-frustum 2-Band SH Lumen translucency GI volume from `t_ssao_mask` (without 2-clipmap RC reflections). */
 export const KERNEL_LUMEN_TRANSLUCENCY_GI_ONLY_WGSL: string =
-  PIPELINE_WGSL_ASSETS['lighting/ltc-planar/lumen-translucency-gi'];
+  LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/lumen-translucency-gi'];
 
 /** Samples the Lumen translucency 2-Band SH GI volume plus parallax-corrected 2-clipmap RC reflections from `t_ssao_mask`. */
-export const KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL: string = `${KERNEL_LUMEN_TRANSLUCENCY_GI_ONLY_WGSL}\n${PIPELINE_WGSL_ASSETS['lighting/ltc-planar/lumen-translucency-rc-refl']}`;
+export const KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL: string = `${KERNEL_LUMEN_TRANSLUCENCY_GI_ONLY_WGSL}\n${LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/lumen-translucency-rc-refl']}`;
 
 /** Zero-returning stub used when `forwardExtras` (`t_ssao_mask`) is unavailable. */
 export const KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL: string =
-  PIPELINE_WGSL_ASSETS['lighting/ltc-planar/lumen-translucency-gi-disabled'];
+  LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/lumen-translucency-gi-disabled'];
 
 const PLANAR_STRUCT_END = PLANAR_REFLECTION_WGSL.indexOf('fn skip_scene_captures(');
 const PLANAR_IMPLEMENTATION = PLANAR_REFLECTION_WGSL.indexOf('const PLANAR_GLOSSY_MAX_TAPS');
@@ -142,11 +146,11 @@ export const FORWARD_CAPTURE_FUNCS_WGSL =
 
 /** Infinite Reverse-Z safe depth linearizer (`DTL-P0-6`): `near / max(d + (1 - d) * (near / far), 1e-7)`. */
 export const KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL =
-  PIPELINE_WGSL_ASSETS['lighting/ltc-planar/reverse-z-linear-depth'];
+  LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/reverse-z-linear-depth'];
 
 /** Material 2D texture sampling helper honoring `View.surfaceMipBias` (`DTL-P0-5`). */
 export const KERNEL_SAMPLE_MATERIAL_BIASED_WGSL =
-  PIPELINE_WGSL_ASSETS['lighting/ltc-planar/sample-material-biased'];
+  LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/sample-material-biased'];
 
 /**
  * Authoritative Heitz LTC geometric core (`packages/shader/src/lighting-rect-area.wgsl:42-136`).
@@ -154,7 +158,7 @@ export const KERNEL_SAMPLE_MATERIAL_BIASED_WGSL =
  * `-half_w + half_h`, `+half_w + half_h`) shared by Three.js (`direct-camera-env.ts`) and ECS
  * (`ecs-extract.ts`), with optional two-sided hemisphere flip.
  */
-export const KERNEL_LTC_CORE_WGSL = PIPELINE_WGSL_ASSETS['lighting/ltc-planar/ltc-core'];
+export const KERNEL_LTC_CORE_WGSL = LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/ltc-core'];
 
 export interface KernelLtcRectAreaOptions {
   readonly manualBilinear?: boolean | undefined;
@@ -173,12 +177,12 @@ export function kernelLtcRectAreaWgsl(options: KernelLtcRectAreaOptions): string
   const ggxTex = options.ggxTex ?? 't_ltc_ggx';
   const sampleHelper =
     options.manualBilinear === true
-      ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/sample-helper-sample-ltc-lut-2d']
-      : PIPELINE_WGSL_ASSETS['lighting/ltc-planar/sample-helper-ltc'].replaceAll(
+      ? LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/sample-helper-sample-ltc-lut-2d']
+      : LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/sample-helper-ltc'].replaceAll(
           '__FX_TPL_0__',
           String(options.samplerIdent),
         );
-  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/sample-helper-eval-rect-area-ltc-diffuse']
+  return LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/sample-helper-eval-rect-area-ltc-diffuse']
     .replaceAll('__FX_TPL_0__', String(sampleHelper))
     .replaceAll('__FX_TPL_1__', String(lambertTex))
     .replaceAll('__FX_TPL_2__', String(ggxTex));
@@ -196,7 +200,7 @@ export function kernelSolarTransmittanceWgsl(
     viewUniform === 'u_view'
       ? `select(vec3<f32>(0.0), ${viewUniform}.translated_world_origin.xyz, ${viewUniform}.subsurface_profile_meta.z != 0u)`
       : `${viewUniform}.translated_world_origin.xyz`;
-  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/pvt-expr']
+  return LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/pvt-expr']
     .replaceAll('__FX_TPL_0__', String(fnName))
     .replaceAll('__FX_TPL_1__', String(fnName))
     .replaceAll('__FX_TPL_2__', String(viewUniform))
@@ -225,7 +229,7 @@ export function kernelSolarTransmittanceWgsl(
 // sampler in mixed GLSL shaders. Refer to the spot map directly when CSM
 // uses Gather, so raw depth loads retain their ordinary sampler type.
 function manualShadowCompare(spotOnly: boolean): string {
-  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/shadow-manual-compare-2-d-array']
+  return LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/shadow-manual-compare-2-d-array']
     .replaceAll('__FX_MAP_PARAM__', spotOnly ? '' : '  shadow_map: texture_depth_2d_array,\n')
     .replaceAll('__FX_DEPTH_MAP__', spotOnly ? 't_shadow_spot' : 'shadow_map');
 }
@@ -253,35 +257,38 @@ export function kernelReverseZTypedShadowWgsl(options: KernelReverseZTypedShadow
     ? 'shadow_sample_compare_2d_array_manual(shadow_map, uv, layer, depth_ref)'
     : `${compare}(shadow_map, s_shadow, uv, layer, depth_ref)`;
   const pointShadowWgsl = pointShadow
-    ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/point-shadow-sample-shadow-cube-vogel']
+    ? LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/point-shadow-sample-shadow-cube-vogel']
         .replaceAll('__FX_TPL_0__', String(compare))
         .replaceAll('__FX_TPL_1__', String(compare))
-    : PIPELINE_WGSL_ASSETS['lighting/ltc-planar/point-shadow-sample-point-shadow-pcf'];
+    : LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/point-shadow-sample-point-shadow-pcf'];
   const rawCsmHelpers =
     compare === 'textureSampleCompareLevel'
-      ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/raw-csm-helpers']
+      ? LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/raw-csm-helpers']
       : '';
   const dirSampleBody =
     compare === 'textureSampleCompareLevel'
-      ? PIPELINE_WGSL_ASSETS[
+      ? LTC_PLANAR_WGSL_ASSETS[
           'lighting/ltc-planar/dir-sample-body-compare-texture-sample-compare-level'
         ]
-      : PIPELINE_WGSL_ASSETS['lighting/ltc-planar/dir-sample-compare'];
+      : LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/dir-sample-compare'];
 
   // A zero default preserves unmodified draws, custom passes and older executors.
   const profile = 'select(raw_profile, 6u, raw_profile == 0u)';
   const [csmPre = '', csmMid = '', csmPost = ''] =
     options.directionalShadow === 'virtual'
       ? ['', '', '']
-      : PIPELINE_WGSL_ASSETS['lighting/ltc-planar/cascaded-directional'].split(
+      : LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/cascaded-directional'].split(
           '// __FX_CSM_SPLIT__\n',
         );
-  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/dir-sample-body-lighting-channels-match']
-    .replaceAll('__FX_CHANNELS_MATCH__', PIPELINE_WGSL_ASSETS['pbr/shared/lighting-channels-match'])
+  return LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/dir-sample-body-lighting-channels-match']
+    .replaceAll(
+      '__FX_CHANNELS_MATCH__',
+      PBR_SHARED_WGSL_ASSETS['pbr/shared/lighting-channels-match'],
+    )
     .replaceAll('__FX_TPL_6__', csmPre)
     .replaceAll(
       '__FX_RECEIVER_GRADIENT__',
-      PIPELINE_WGSL_ASSETS['lighting/ltc-planar/receiver-plane-gradient'],
+      LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/receiver-plane-gradient'],
     )
     .replaceAll('__FX_TPL_7__', csmMid)
     .replaceAll('__FX_TPL_8__', csmPost)
@@ -290,7 +297,7 @@ export function kernelReverseZTypedShadowWgsl(options: KernelReverseZTypedShadow
       '__FX_MOBILE_PCF3__',
       // All storage-buffer scene layouts bind raw depth at group 2, slot 28.
       // Pass specialization changes control flow, never the sampling method.
-      mobilePcf3Shader(PIPELINE_WGSL_ASSETS['lighting/ltc-planar/mobile-pcf3'], true),
+      mobilePcf3Shader(LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/mobile-pcf3'], true),
     )
     .replaceAll(
       '__FX_CSM_FILTER__',
@@ -319,7 +326,7 @@ function uniformDirFilterBody(
   return vec2<f32>(mobile_csm_pcf3(suv * dims_px, dims_px, layer, mobile_ref, u_scene.shadow_pcss_params.x, grad * texel), 1.0);`;
   if (onlyMobile) return mobile;
   const profile = specialized ? `${filter}u` : 'filter_flags & 0xfu';
-  const fallback = PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-dir-filter'];
+  const fallback = LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/fb-dir-filter'];
   const mobileBranch = includeMobile
     ? `  if (filter_profile == ${MOBILE_PCF3}u) {\n${mobile}\n  }\n`
     : '';
@@ -332,7 +339,7 @@ function uniformCascadeBody(flags: number): string {
     return `  let first = fb_sample_dir_cascade(0u, world_pos, geom_n, pixel_xy);
   return select(1.0, first.x, first.y > 0.5);`;
   }
-  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-cascade-multi'];
+  return LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/fb-cascade-multi'];
 }
 
 /**
@@ -353,10 +360,10 @@ export function kernelUniformFallbackReverseZShadowWgsl(filter = 0, flags = 0): 
   // still puts incompatible depth-load and sampling paths in its call graph.
   const filterBody = uniformDirFilterBody(filter, specialized, onlyMobile, includeMobile);
   const sampler = gather ? '' : '@group(0) @binding(9) var s_shadow: sampler_comparison;';
-  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-calc-receiver-plane-gradient']
+  return LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/fb-calc-receiver-plane-gradient']
     .replaceAll(
       '__FX_RECEIVER_GRADIENT__',
-      enabled ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/receiver-plane-gradient'] : '',
+      enabled ? LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/receiver-plane-gradient'] : '',
     )
     .replaceAll(
       '__FX_CASCADE_LAYER__',
@@ -365,12 +372,12 @@ export function kernelUniformFallbackReverseZShadowWgsl(filter = 0, flags = 0): 
     .replaceAll('__FX_CASCADE_BODY__', uniformCascadeBody(flags))
     .replaceAll(
       '__FX_DIR_PCSS__',
-      enabled && !onlyMobile ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-dir-pcss'] : '',
+      enabled && !onlyMobile ? LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/fb-dir-pcss'] : '',
     )
     .replaceAll(
       '__FX_DIR_CASCADE__',
       enabled
-        ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-dir-cascade'].replaceAll(
+        ? LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/fb-dir-cascade'].replaceAll(
             '__FX_DIR_FILTER__',
             filterBody,
           )
@@ -379,7 +386,7 @@ export function kernelUniformFallbackReverseZShadowWgsl(filter = 0, flags = 0): 
     .replaceAll(
       '__FX_TPL_2__',
       includeMobile
-        ? mobilePcf3Shader(PIPELINE_WGSL_ASSETS['lighting/ltc-planar/mobile-pcf3'], gather, 0, 9)
+        ? mobilePcf3Shader(LTC_PLANAR_WGSL_ASSETS['lighting/ltc-planar/mobile-pcf3'], gather, 0, 9)
         : '',
     )
     .replaceAll('__FX_SPOT_MAP_ARG__', gather ? '' : 't_shadow_spot, ')

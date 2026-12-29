@@ -238,7 +238,10 @@ it.each([
     const fixture = await writeLinkedDependency(project, '@forgeax/engine', packageRoot);
     const manifest = JSON.parse(await readFile(join(project, 'package.json'), 'utf8'));
     manifest.dependencies[dependency] = 'file:../assets';
-    const overrides = { [`snapshot-fixture>${dependency}`]: 'link:../assets' };
+    const overrides = {
+      [`snapshot-fixture>${dependency}`]: 'link:../assets',
+      [`@fixtures/other-project>${dependency}`]: 'link:../unrelated-assets',
+    };
     const lock = {
       ...fixture.lock,
       overrides,
@@ -558,6 +561,65 @@ it('verifies the implicit root workspace recorded by pnpm without admitting pack
     await expect(
       inspectRunDependencyClosure(fixture.project, binding, fixture.digest, '11.7.0'),
     ).rejects.toMatchObject({ code: 'project-pnpm-workspace-state-stale' });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('resolves a registry plugin Engine peer from its peer-qualified snapshot, never a workspace importer', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'engine-doctor-registry-peer-'));
+  try {
+    const { project, engine, packageRoot, digest } = await createStrictProject(directory);
+    const dependency = '@forgeax/engine';
+    const locator = '1.0.0(@forgeax/engine@0.0.0)';
+    const key = `driver@${locator}`;
+    const modules = join(project, 'node_modules');
+    const nested = join(modules, '.pnpm/driver@1.0.0_@forgeax+engine@0.0.0/node_modules');
+    const driver = join(nested, 'driver');
+    await mkdir(driver, { recursive: true });
+    await writeJson(join(driver, 'package.json'), {
+      name: 'driver',
+      version: '1.0.0',
+      peerDependencies: { [dependency]: '0.0.0' },
+    });
+    await symlink(driver, join(modules, 'driver'), 'junction');
+    await mkdir(join(nested, '@forgeax'));
+    await cp(packageRoot, join(nested, dependency), { recursive: true });
+    await writeJson(join(project, 'package.json'), {
+      name: 'snapshot-fixture',
+      version: '1.0.0',
+      packageManager: 'pnpm@11.7.0',
+      dependencies: { driver: '1.0.0' },
+    });
+    const check = async (version: string | undefined) => {
+      const lock = {
+        lockfileVersion: '9.0',
+        importers: { '.': { dependencies: { driver: { specifier: '1.0.0', version: locator } } } },
+        packages: { 'driver@1.0.0': {}, '@forgeax/engine@0.0.0': {} },
+        snapshots: {
+          [key]: { dependencies: { [dependency]: version } },
+          '@forgeax/engine@0.0.0': {},
+        },
+      };
+      await writeJson(join(project, 'pnpm-lock.yaml'), lock);
+      await writeJson(join(modules, '.pnpm/lock.yaml'), lock);
+      return inspectRunDependencyClosure(
+        project,
+        { schemaVersion: '1.0.0', path: engine },
+        digest,
+        '11.7.0',
+      );
+    };
+    await expect(check('0.0.0')).resolves.toBeUndefined();
+    await expect(check('0.1.0')).rejects.toMatchObject({ code: 'project-engine-version-mismatch' });
+    await expect(check(undefined)).rejects.toMatchObject({
+      code: 'project-pnpm-dependency-mismatch',
+    });
+    await rm(join(modules, 'driver'));
+    await cp(driver, join(modules, 'driver'), { recursive: true });
+    await expect(check('0.0.0')).rejects.toMatchObject({
+      code: 'project-dependency-identity-mismatch',
+    });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

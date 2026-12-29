@@ -68,6 +68,7 @@ export type {
   WorkspaceDisplayPick,
 } from './workspace-editor-assistance';
 export * from './workspace-material-preview';
+export { WORKSPACE_PLUGIN_ID, workspacePlugin } from './workspace-plugin';
 export {
   createWorkspaceMeshDisplay,
   workspaceMeshDisplayPlugin,

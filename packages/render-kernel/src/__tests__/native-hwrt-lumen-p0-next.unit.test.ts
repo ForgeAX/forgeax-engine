@@ -9,14 +9,16 @@
 //   (`cs_rt_wpo_deform` + `MakeFinite` NaN guard + `ALLOW_UPDATE` BLAS refit).
 
 import {
-  buildCustomRtHitEvalWgsl,
-  buildCustomRtWpoDeformWgsl,
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
   packKernelMeshChannels,
   packKernelMeshVertices,
 } from '@forgeax/engine-shader/kernel-srp';
+import {
+  buildCustomRtHitEvalWgsl,
+  buildCustomRtWpoDeformWgsl,
+} from '@forgeax/engine-shader/srp-lumen-hwrt';
 import { describe, expect, it } from 'vitest';
 import {
   createNativeStandardSceneRenderer,

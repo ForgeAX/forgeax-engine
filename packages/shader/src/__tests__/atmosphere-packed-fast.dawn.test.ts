@@ -11,6 +11,11 @@ it.each([
     source.indexOf('fn atmosphere_fast_packed_aerial_sample('),
   );
   expect(helpers).toContain('fn atmosphere_fast_packed_sample(');
+  const compose = readFileSync(new URL('../atmosphere-compose.wgsl', import.meta.url), 'utf8');
+  const sample = compose.slice(
+    compose.indexOf('fn atmosphere_fast_atlas_sample('),
+    compose.indexOf('fn atmosphere_packed_fast_air('),
+  );
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('Packed aerial sampling requires a Dawn adapter');
   const device = await adapter.requestDevice();
@@ -30,10 +35,32 @@ it.each([
       data[i] = (0x3000 + value) | ((0x3700 + ((value * 17) % 1024)) << 16);
     }
     device.queue.writeTexture({ texture: lut }, data, { bytesPerRow: width * 16 }, [width, height]);
+    // Use the identical binary16 samples, without the unrelated cluster rows.
+    const atlas = device.createTexture({
+      size: [32, 32 * depth],
+      format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    const planes = new Uint32Array(32 * 32 * depth * 2);
+    for (let i = 0; i < planes.length / 2; i++) {
+      const texel = (7 * width + i) * 4;
+      planes.set(data.subarray(texel, texel + 2), i * 2);
+    }
+    device.queue.writeTexture({ texture: atlas }, planes, { bytesPerRow: 32 * 8 }, [
+      32,
+      32 * depth,
+    ]);
     const axis = [-0.07, 0, 0.5 / 32, 0.214, 0.5, 0.918, 31.5 / 32, 1, 1.06];
     const uvw = axis.flatMap((x) =>
       axis.flatMap((y) =>
-        [0, 0.5 / depth, 0.092, 0.37, 0.75, 1 - 0.5 / depth, 1].map((z) => [x, y, z, 0]),
+        [
+          0,
+          0.092,
+          0.37,
+          0.75,
+          1,
+          ...Array.from({ length: depth }, (_, i) => (i + 0.5) / depth),
+        ].map((z) => [x, y, z, 0]),
       ),
     );
     const points = device.createBuffer({
@@ -42,7 +69,7 @@ it.each([
     });
     device.queue.writeBuffer(points, 0, new Float32Array(uvw.flat()));
     const output = device.createBuffer({
-      size: points.size,
+      size: points.size * 2,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
     });
     const readback = device.createBuffer({
@@ -53,6 +80,9 @@ it.each([
       code: `
      struct AtmosphereTransport { luminance:vec3<f32>, transmittance:vec3<f32> }
      ${helpers}
+     ${sample}
+     @group(0) @binding(3) var atlas:texture_2d<f32>;
+     @group(0) @binding(4) var filtering:sampler;
      @group(0) @binding(0) var table:texture_2d<u32>;
      @group(0) @binding(1) var<storage,read> points:array<vec4<f32>>;
      @group(0) @binding(2) var<storage,read_write> delta:array<vec4<f32>>;
@@ -60,7 +90,9 @@ it.each([
        if id.x>=arrayLength(&points) {return;}
        let p=points[id.x].xyz;
        let rgb=atmosphere_packed_aerial_sample(table,p,${depth}u);
-       delta[id.x]=abs(atmosphere_fast_packed_sample(table,p,${depth}u)-vec4<f32>(rgb.luminance,rgb.transmittance.r));
+       let reference=vec4<f32>(rgb.luminance,rgb.transmittance.r);
+       delta[id.x]=abs(atmosphere_fast_packed_sample(table,p,${depth}u)-reference);
+       delta[id.x+arrayLength(&points)]=abs(atmosphere_fast_atlas_sample(atlas,filtering,p,${depth}.0)-reference);
      }
    `,
     });
@@ -74,6 +106,11 @@ it.each([
         { binding: 0, resource: lut.createView() },
         { binding: 1, resource: { buffer: points } },
         { binding: 2, resource: { buffer: output } },
+        { binding: 3, resource: atlas.createView() },
+        {
+          binding: 4,
+          resource: device.createSampler({ minFilter: 'linear', magFilter: 'linear' }),
+        },
       ],
     });
     const encoder = device.createCommandEncoder();
@@ -87,7 +124,9 @@ it.each([
     await readback.mapAsync(GPUMapMode.READ);
     expect(await device.popErrorScope()).toBeNull();
     const errors = new Float32Array(readback.getMappedRange());
-    expect(Math.max(...errors)).toBeLessThanOrEqual(1e-6);
+    expect(Math.max(...errors.subarray(0, uvw.length * 4))).toBeLessThanOrEqual(1e-6);
+    // The filtered path permits sub-texel weight quantization, but no slab bleeding.
+    expect(Math.max(...errors.subarray(uvw.length * 4))).toBeLessThanOrEqual(1 / 1024);
     readback.unmap();
   } finally {
     device.destroy();
@@ -137,4 +176,43 @@ ${sampling.slice(sampling.indexOf('struct AtmosphereAerialCoordinate'), sampling
   for (const [i, value] of data.entries()) {
     expect(value).toBeCloseTo((99 + (i % 3)) * 0.001 + (i % 3 === 2 ? 1 : 0), 6);
   }
+});
+
+it('keeps the sky LUT and cube on the same fixed axis when capturing from an orthographic view', async () => {
+  const source = (name: string) =>
+    readFileSync(new URL(`../atmosphere-${name}.wgsl`, import.meta.url), 'utf8');
+  const coordinates = source('coordinates');
+  const forward = (name: string) => {
+    const expression = /let forward\s*=\s*([^;]+);/.exec(source(name))?.[1];
+    if (!expression) throw new Error(`Missing sky forward in ${name}`);
+    return expression;
+  };
+  // The capture retains the camera's orthographic matrix but does not use
+  // orthographic screen rays. Its capture bit lives in sampling.z.
+  const result = await evaluateF32(
+    9,
+    `
+${coordinates.slice(coordinates.indexOf('fn atmosphere_sky_forward('), coordinates.indexOf('fn atmosphere_sky_basis('))}
+struct View { worldViewProj: mat4x4f, inverseViewProj: mat4x4f, temporalProjection: vec4f }
+struct Scene { sampling: vec4f }
+@group(0) @binding(0) var<storage,read_write> result: array<f32>;
+@compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id: vec3u) {
+  var v: View;
+  v.worldViewProj = mat4x4f(vec4f(1,0,0,0), vec4f(0,1,0,0), vec4f(0,0,1,0), vec4f(0,0,0,1));
+  v.inverseViewProj = v.worldViewProj;
+  let capture = id.x < 6u;
+  v.temporalProjection.z = select(1.0, 0.0, capture);
+  let view = v;
+  var scene: Scene;
+  scene.sampling.z = select(0.0, 1.0, capture);
+  let lut = ${forward('table-kernels')};
+  let cube = ${forward('cubemap')};
+  result[id.x] = select(lut, cube, id.x < 3u)[id.x % 3u];
+}`,
+  );
+  // Normalize IEEE-754 -0.0 emitted by Lavapipe's select path while keeping exact 0/1 checks.
+  expect(result.slice(0, 6).map((value) => value + 0)).toEqual([1, 0, 0, 1, 0, 0]);
+  expect(result[6]).toBeCloseTo(0);
+  expect(result[7]).toBeCloseTo(0);
+  expect(result[8]).toBe(-1);
 });

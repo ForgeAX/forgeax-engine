@@ -32,7 +32,11 @@ describe('vite-plugin-pack public type surface', () => {
       | 'producerIdentity'
     >();
     expectTypeOf<keyof PluginPackDdcOptions>().toEqualTypeOf<
-      'buildCacheRoot' | 'buildCacheSeedRoot' | 'projectDdcRoot' | 'identityRoot'
+      | 'buildCacheRoot'
+      | 'buildCacheSeedRoot'
+      | 'buildCacheSharedRoot'
+      | 'projectDdcRoot'
+      | 'identityRoot'
     >();
     expectTypeOf<AssetHostRefreshPolicy>().toBeFunction();
   });

@@ -1,5 +1,5 @@
-import { type Model, model, path, sel } from '@forgeax/engine-modeling';
 import { bakeMaps } from '@forgeax/engine-modeling/bake';
+import { type Model, model, path, sel } from '@forgeax/engine-modeling/edit';
 import { arrayGeometry } from '@forgeax/engine-modeling/recipes';
 import type { ByteCache, MeshAsset } from '@forgeax/engine-types';
 import {

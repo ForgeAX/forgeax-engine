@@ -1,9 +1,11 @@
+import { cloudSyncPlugin } from '@forgeax/engine-render/cloud';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 // Cloud shadow with several views in one frame, through the public Renderer: two cameras a
 // hundred kilometres apart, each above its own sunlit floor under one overcast layer, drawn
 // side by side. The Beer map covers forty kilometres, so a map placed for one camera holds
 // nothing for the other.
 
-import { type EntityHandle, World } from '@forgeax/engine-ecs';
+import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import {
@@ -16,37 +18,32 @@ import {
   MeshRenderer,
   perspective,
   VolumetricCloudLayer,
+  VolumetricCloudRendering,
 } from '@forgeax/engine-render';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
-import { testAssets } from './helpers/runtime-assets';
+import { constantVolume } from './helpers/volume-material';
 
 const SIZE = 128;
 const SITES = [0, 100_000] as const;
 
-const LAYER = {
-  enabled: true,
-  bottomMeters: 800,
-  thicknessMeters: 2500,
-  extinctionOverridePerMeter: 0.0025,
-  coverageBias: 1,
-  shadowMode: 1,
-  shadowResolution: 128,
-  shadowMapSpatialPasses: 2,
-  shadowExtentMeters: 40000,
-  surfaceShadowStrength: 1,
-};
-
-function scene() {
-  const world = new World();
-  const assets = testAssets(world);
-  world
+async function scene() {
+  const { assets, material: volume } = await constantVolume(0.0025);
+  const world = new World({ assets });
+  const sun = world
     .spawn({
       component: DirectionalLight,
-      data: { direction: [-0.3, -0.75, -0.5], color: [1, 1, 1], intensity: 2 },
+      data: {
+        direction: [-0.3, -0.75, -0.5],
+        color: [1, 1, 1],
+        intensity: 2,
+        castCloudShadows: true,
+        cloudShadowExtentMeters: 40000,
+        cloudShadowOnSurfaceStrength: 1,
+      },
     })
     .unwrap();
   const mesh = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
@@ -76,8 +73,16 @@ function scene() {
       )
       .unwrap();
   });
-  const layer = world.spawn({ component: VolumetricCloudLayer, data: LAYER }).unwrap();
-  return { world, layer };
+  world
+    .spawn(
+      {
+        component: VolumetricCloudLayer,
+        data: { material: volume, bottomMeters: 800, thicknessMeters: 2500 },
+      },
+      { component: VolumetricCloudRendering, data: { shadowSpatialFiltering: 2 } },
+    )
+    .unwrap();
+  return { world, sun, assets };
 }
 
 /** Mean 8-bit brightness of the left and right halves of an 8-bit four-channel picture. */
@@ -101,17 +106,20 @@ it('shades the floor of each camera view by the cloud above that view', {
 }, async () => {
   const target = offscreenCanvas(SIZE);
   const built = await createKernelCompatRenderer(target.canvas, {
+    renderPlugins: [standard3dBrowserPlugin(), cloudSyncPlugin],
     standardProfile: { ...DEFAULT_STANDARD_PROFILE },
   });
   if (!built.ok) throw new Error(JSON.stringify(built.error));
   const renderer = built.value.renderer;
+  const { world, sun, assets } = await scene();
   try {
-    const { world, layer } = scene();
     const lease = renderer.attach(world);
     if (!lease.ok) throw lease.error;
     const picture = async (castCloudShadows: boolean) => {
       world
-        .set(layer as EntityHandle, VolumetricCloudLayer, { ...LAYER, castCloudShadows } as never)
+        .set(sun, DirectionalLight, {
+          castCloudShadows,
+        })
         .unwrap();
       for (let index = 0; index < 6; index++) {
         world.update(1 / 60).unwrap();
@@ -144,6 +152,7 @@ it('shades the floor of each camera view by the cloud above that view', {
     expect(Math.abs(cast[0] - cast[1]), values).toBeLessThan(2);
   } finally {
     renderer.dispose();
+    assets.dispose();
     target.destroy();
   }
 });

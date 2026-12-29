@@ -145,12 +145,13 @@ describe('standard PBR transmission material contract', () => {
     materials = [...registry.materialShaderManifestEntries()];
   }, 120_000);
 
-  it('declares the seven transmission and volume parameters once, separate from CPU and GPU evidence', () => {
+  it('declares the eight transmission and volume parameters once, separate from CPU and GPU evidence', () => {
     const entries = DEFAULT_STANDARD_PBR_PARAM_SCHEMA.filter((entry) =>
       [
         'transmission',
         'ior',
         'thickness',
+        'dispersion',
         'attenuationColor',
         'attenuationDistance',
         'transmissionTexture',
@@ -161,6 +162,7 @@ describe('standard PBR transmission material contract', () => {
       { name: 'transmission', type: 'f32', default: 0 },
       { name: 'ior', type: 'f32', default: 1.5 },
       { name: 'thickness', type: 'f32', default: 0 },
+      { name: 'dispersion', type: 'f32', default: 0 },
       { name: 'attenuationColor', type: 'vec3', colorSpace: 'linear', default: [1, 1, 1] },
       { name: 'attenuationDistance', type: 'f32' },
       { name: 'transmissionTexture', type: 'texture2d' },
@@ -175,6 +177,7 @@ describe('standard PBR transmission material contract', () => {
         'transmission',
         'ior',
         'thickness',
+        'dispersion',
         'attenuationColor',
         'attenuationDistance',
       ]),
@@ -187,7 +190,7 @@ describe('standard PBR transmission material contract', () => {
     expect(derived.samplerForTexture.get('thicknessTexture')).toBe('thicknessTexture_sampler');
   });
 
-  it('keeps the seven transmission inputs in the reflected UBO and coordinate contract', {
+  it('keeps the eight transmission inputs in the reflected UBO and coordinate contract', {
     timeout: 60_000,
   }, async () => {
     const derived = derive(DEFAULT_STANDARD_PBR_PARAM_SCHEMA);
@@ -195,6 +198,7 @@ describe('standard PBR transmission material contract', () => {
       'transmission',
       'ior',
       'thickness',
+      'dispersion',
       'attenuationColor',
       'attenuationDistance',
       'transmissionTexture',
@@ -202,10 +206,10 @@ describe('standard PBR transmission material contract', () => {
     ];
 
     expect(derived.numericMembers.map((member) => member.name)).toEqual(
-      expect.arrayContaining(transmissionNames.slice(0, 5)),
+      expect.arrayContaining(transmissionNames.slice(0, 6)),
     );
     expect(derived.coordinateRecords.map((record) => record.parameter)).toEqual(
-      expect.arrayContaining(transmissionNames.slice(5)),
+      expect.arrayContaining(transmissionNames.slice(6)),
     );
     expect(derived.resourceBindings.filter((binding) => binding.binding >= 13)).toEqual([
       {

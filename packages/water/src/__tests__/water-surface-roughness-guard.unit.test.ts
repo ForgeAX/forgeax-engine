@@ -14,6 +14,10 @@ const SLW_LOWERING_TS = readFileSync(
   'utf8',
 );
 const WATER_WAVES_WGSL = readFileSync(resolve(SHADER_DIR, 'water-waves.wgsl'), 'utf8');
+const WATER_ADVANCED_SAMPLING_WGSL = readFileSync(
+  resolve(SHADER_DIR, 'water-advanced-sampling.wgsl'),
+  'utf8',
+);
 const WATER_INFO_SYNC_TS = readFileSync(
   resolve(import.meta.dirname, '../render/water-info-sync.ts'),
   'utf8',
@@ -65,8 +69,15 @@ describe('Single-Layer Water anti-oscillation roughness and distant-wave guards'
     expect(WATER_SURFACE_WGSL).toContain(
       'let shoreFoamDriver = max(shoreTerm, obstacleProximity);',
     );
-    expect(WATER_SURFACE_WGSL).toContain('let contactDepthFade = select(');
-    expect(WATER_SURFACE_WGSL).toContain('let simContactFade = select(');
+    expect(WATER_SURFACE_WGSL).toContain(
+      'let contactDepthFade = clamp(rawThicknessM / max(material.foamDepthMinM, 1e-3), 0.0, 1.0);',
+    );
+    expect(WATER_SURFACE_WGSL).toContain(
+      'let simContactFade = clamp(rawThicknessM / max(material.simFoamDepthMinM, 1e-3), 0.0, 1.0);',
+    );
+    expect(WATER_SURFACE_WGSL).not.toContain('let contactDepthFade = select(');
+    expect(WATER_SURFACE_WGSL).not.toContain('let simContactFade = select(');
+    expect(WATER_ADVANCED_SAMPLING_WGSL).toContain('0.1');
   });
 
   it('locks standard 0.1656 distortion scale, vertical shallow-water refraction gate, un-refracted shore opacity, and 4.5m caustics envelope', () => {

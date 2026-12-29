@@ -168,6 +168,7 @@ struct StandardTransmissionParameters {
   thicknessSample : f32,
   attenuationColor : vec3<f32>,
   attenuationDistance : f32,
+  dispersion : f32,
 }
 
 fn evaluateStandardTransmission(uvs : PhysicalMaterialUvs) -> StandardTransmissionParameters {
@@ -208,12 +209,17 @@ fn evaluateStandardTransmission(uvs : PhysicalMaterialUvs) -> StandardTransmissi
   let transmissionFactor = saturate(
     finiteScalar(material.transmission, 0.0) * finiteScalar(transmissionSample, 1.0),
   );
+  var dispersionFactor = 0.0;
+#ifdef DISPERSION_AVAILABLE
+  dispersionFactor = max(finiteScalar(material.dispersion, 0.0), 0.0);
+#endif
   return StandardTransmissionParameters(
     transmissionFactor,
     finiteScalar(material.thickness, 0.0),
     finiteScalar(thicknessSample, 1.0),
     saturate(finiteColor(material.attenuationColor, vec3<f32>(1.0))),
     max(finiteScalar(material.attenuationDistance, 0.0), 0.0),
+    dispersionFactor,
   );
 }
 #endif

@@ -1,6 +1,37 @@
-import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { filesUnder } from './engine-package-lib.mjs';
+
+const execFileAsync = promisify(execFile);
+
+/** Resolve the authoritative View source commit for both in-tree and legacy gitlink checkouts. */
+export async function resolveViewSourceCommit({ root, viewRoot, allowDirty = false }) {
+  const execGit = async (args, cwd) =>
+    (await execFileAsync('git', args, { cwd, maxBuffer: 4 * 1024 * 1024 })).stdout.trim();
+  const entry = await execGit(['ls-tree', 'HEAD', '--', 'tools/view'], root);
+  if (entry.startsWith('040000 tree ')) {
+    const [rootTop, viewTop] = await Promise.all([
+      realpath(await execGit(['rev-parse', '--show-toplevel'], root)),
+      realpath(await execGit(['rev-parse', '--show-toplevel'], viewRoot)),
+    ]);
+    if (rootTop !== viewTop) throw new Error('engine-view-source-mismatch');
+    if (!allowDirty && (await execGit(['status', '--porcelain', '--', 'tools/view'], root)))
+      throw new Error('engine-view-source-mismatch');
+    return execGit(['rev-parse', 'HEAD'], root);
+  }
+  const gitlink = /^160000 commit ([0-9a-f]{40})\ttools\/view$/.exec(entry);
+  if (gitlink === null) throw new Error('engine-view-source-mismatch');
+  const pinnedCommit = gitlink[1];
+  const actualViewCommit = await execGit(['rev-parse', 'HEAD'], viewRoot);
+  if (
+    actualViewCommit !== pinnedCommit ||
+    (!allowDirty && (await execGit(['status', '--porcelain'], viewRoot)))
+  )
+    throw new Error('engine-view-source-mismatch');
+  return pinnedCommit;
+}
 
 const VIEW_CONSUMER_SKILLS = Object.freeze(['forgeax-view-cli', 'forgeax-view-start']);
 

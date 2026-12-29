@@ -1,13 +1,18 @@
+import { CLOUD_SHADOW_WGSL } from '../embedded/cloud-shadow.js';
+import { HEIGHT_FOG_INTEGRAL_WGSL } from '../embedded/core.js';
 import {
   FORWARD_NO_EXTRA_DIRECTIONALS,
   FORWARD_NO_LOCALS,
   FORWARD_PASS_LIGHTING_WGSL,
   FORWARD_PRIMARY_ONLY,
   UNIFORM_CSM_MASK,
+  UNIFORM_EXTERNAL_OPAQUE_FOG,
+  UNIFORM_FITTED_DFG,
   UNIFORM_GATHER_CSM,
   UNIFORM_NO_CLIP,
   UNIFORM_NO_SCREEN_MASKS,
   UNIFORM_PER_PIXEL_SUN,
+  UNIFORM_PREFILTERED_PERSPECTIVE,
   UNIFORM_PRIMARY_ONLY,
   UNIFORM_SCENE_COLOR_ONLY,
 } from './forward-pass-variant.js';
@@ -29,6 +34,7 @@ import {
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
+  KERNEL_VIEW_TRANSMISSION_BACKDROP_BIT,
   KERNEL_VIEW_VOLUMETRIC_FOG_3D_BIT,
   KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT,
   KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL,
@@ -46,17 +52,23 @@ import {
   DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL,
   ENVIRONMENT_MULTI_SCATTERING_WGSL,
   EVAL_DISTANCE_ATTENUATION_WGSL,
+  getPhysicalMaterialWgsl,
+  HORIZON_SPECULAR_OCCLUSION_WGSL,
   IBL_BOX_PROJECT_WGSL,
-  PHYSICAL_IRIDESCENCE_WGSL,
-  PIPELINE_WGSL_ASSETS,
   PMREM_ARRAY_SAMPLING_WGSL,
   STANDARD_TONEMAP_CORE_WGSL,
-  STANDARD_TRANSMISSION_WGSL,
   skinDualQuaternionWgsl,
   TANGENT_FRAME32_WGSL,
   TBN_NORMAL_BUMP_WGSL,
 } from './shader-deps.js';
 import { StandardMaterialLayer as Layer } from './standard-material-slots.js';
+import { uniformSkinVertex } from './uniform-skin-wgsl.js';
+import { CORE_WGSL_ASSETS } from './wgsl-slices/core.js';
+import { DEBUG_DRAW_WGSL_ASSETS } from './wgsl-slices/debug-draw.js';
+import { FORWARD_CONTACT_SHADOW_TEMPLATE_WGSL } from './wgsl-slices/forward-contact-shadow.js';
+import { FORWARD_SCREEN_SHADOW_WGSL_ASSETS } from './wgsl-slices/forward-screen-shadow.js';
+import { PBR_SHARED_WGSL_ASSETS } from './wgsl-slices/pbr-shared.js';
+import { STANDARD_MATERIAL_WGSL_ASSETS } from './wgsl-slices/standard-material.js';
 
 export {
   KERNEL_LTC_CORE_WGSL,
@@ -75,6 +87,7 @@ export {
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
+  KERNEL_VIEW_TRANSMISSION_BACKDROP_BIT,
   KERNEL_VIEW_VOLUMETRIC_FOG_3D_BIT,
   KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT,
   KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL,
@@ -130,51 +143,52 @@ export function debugLineVertexLayout(): readonly GPUVertexBufferLayout[] {
   ];
 }
 
-export const KERNEL_FULLSCREEN_OUTPUT = PIPELINE_WGSL_ASSETS['pbr/shared/fullscreen-output'];
+export const KERNEL_FULLSCREEN_OUTPUT = PBR_SHARED_WGSL_ASSETS['pbr/shared/fullscreen-output'];
 
-export const KERNEL_FULLSCREEN_VERTEX = PIPELINE_WGSL_ASSETS['pbr/shared/fullscreen-vertex'];
+export const KERNEL_FULLSCREEN_VERTEX = PBR_SHARED_WGSL_ASSETS['pbr/shared/fullscreen-vertex'];
 
 export const KERNEL_FULLSCREEN_TRIANGLE = /* wgsl */ `${KERNEL_FULLSCREEN_OUTPUT}
 ${KERNEL_FULLSCREEN_VERTEX}`;
 
-const KERNEL_VIEW_FIELDS = PIPELINE_WGSL_ASSETS['pbr/shared/view-fields'];
+const KERNEL_VIEW_FIELDS = PBR_SHARED_WGSL_ASSETS['pbr/shared/view-fields'];
 
-export const KERNEL_STANDARD_VIEW_UNIFORM = PIPELINE_WGSL_ASSETS[
+export const KERNEL_STANDARD_VIEW_UNIFORM = PBR_SHARED_WGSL_ASSETS[
   'pbr/shared/standard-view-uniform'
 ].replaceAll('__FX_TPL_0__', String(KERNEL_VIEW_FIELDS));
 
 export function kernelWgslInlineSsrHelper(samplerIdent: string): string {
-  return PIPELINE_WGSL_ASSETS['pbr/shared/ssr-linear-depth'].replaceAll(
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/ssr-linear-depth'].replaceAll(
     '__FX_TPL_0__',
     String(samplerIdent),
   );
 }
 
-export const KERNEL_WGSL_DIRECT_OUTPUT_ENCODE = PIPELINE_WGSL_ASSETS[
+export const KERNEL_WGSL_DIRECT_OUTPUT_ENCODE = PBR_SHARED_WGSL_ASSETS[
   'pbr/shared/direct-output-encode'
 ].replaceAll('__FX_TPL_0__', String(STANDARD_TONEMAP_CORE_WGSL));
 
 export const KERNEL_WGSL_EVAL_VIEW_LIGHT_PROBES =
-  PIPELINE_WGSL_ASSETS['pbr/shared/eval-view-light-probes'];
+  PBR_SHARED_WGSL_ASSETS['pbr/shared/eval-view-light-probes'];
 
-export const KERNEL_SCENE_OBJECT = PIPELINE_WGSL_ASSETS['pbr/shared/scene-object'];
+export const KERNEL_SCENE_OBJECT = PBR_SHARED_WGSL_ASSETS['pbr/shared/scene-object'];
 
 export const KERNEL_STANDARD_MATERIAL_UNIFORM =
-  PIPELINE_WGSL_ASSETS['pbr/shared/standard-material-uniform'];
+  PBR_SHARED_WGSL_ASSETS['pbr/shared/standard-material-uniform'];
 
-export const KERNEL_MATERIAL_CLIP_HELPER = PIPELINE_WGSL_ASSETS['pbr/shared/material-clip-helper'];
+export const KERNEL_MATERIAL_CLIP_HELPER =
+  PBR_SHARED_WGSL_ASSETS['pbr/shared/material-clip-helper'];
 
 // Vertex-only Reverse-Z depth=0.0 fullscreen triangle for clearing individual dirty tiles in a
 // persistent shadow map without wiping cached neighbor layers or tiles.
-export const WGSL_KERNEL_SHADOW_TILE_CLEAR = PIPELINE_WGSL_ASSETS['pbr/shared/shadow-tile-clear'];
+export const WGSL_KERNEL_SHADOW_TILE_CLEAR = PBR_SHARED_WGSL_ASSETS['pbr/shared/shadow-tile-clear'];
 
-const KERNEL_PBR_BINDINGS_BODY = PIPELINE_WGSL_ASSETS['pbr/shared/bindings-body']
+const KERNEL_PBR_BINDINGS_BODY = PBR_SHARED_WGSL_ASSETS['pbr/shared/bindings-body']
   .replaceAll('__FX_TPL_0__', String(KERNEL_SCENE_OBJECT))
   .replaceAll('__FX_TPL_1__', String(KERNEL_PLANAR_REFLECTION_STRUCT_WGSL));
 
-const KERNEL_POINT_SHADOW_BINDING = PIPELINE_WGSL_ASSETS['pbr/shared/point-shadow-binding'];
+const KERNEL_POINT_SHADOW_BINDING = PBR_SHARED_WGSL_ASSETS['pbr/shared/point-shadow-binding'];
 
-const KERNEL_SKIN_BINDING = PIPELINE_WGSL_ASSETS['pbr/shared/skin-binding'];
+const KERNEL_SKIN_BINDING = PBR_SHARED_WGSL_ASSETS['pbr/shared/skin-binding'];
 
 export function kernelPbrBindings(
   skinned: boolean,
@@ -183,7 +197,7 @@ export function kernelPbrBindings(
 ): string {
   const matStruct =
     extraVec4Count !== undefined && extraVec4Count > 0
-      ? PIPELINE_WGSL_ASSETS['pbr/shared/mat-struct'].replaceAll(
+      ? PBR_SHARED_WGSL_ASSETS['pbr/shared/mat-struct'].replaceAll(
           '__FX_TPL_0__',
           String(extraVec4Count),
         )
@@ -193,31 +207,45 @@ export function kernelPbrBindings(
   return `${matStruct}\n${KERNEL_PBR_BINDINGS_BODY}${pointB}${skinB}`;
 }
 
-export const KERNEL_STANDARD_TRANSMISSION_WGSL = STANDARD_TRANSMISSION_WGSL;
+export const KERNEL_STANDARD_TRANSMISSION_WGSL = '';
 
-export const KERNEL_REFLECTION_PROBE_ARRAY_WGSL = PIPELINE_WGSL_ASSETS[
+export function getKernelStandardTransmissionWgsl(): string {
+  return getPhysicalMaterialWgsl().transmission ?? '';
+}
+
+export const KERNEL_REFLECTION_PROBE_ARRAY_WGSL = PBR_SHARED_WGSL_ASSETS[
   'pbr/shared/reflection-probe-array'
 ]
   .replaceAll('__FX_TPL_0__', String(PMREM_ARRAY_SAMPLING_WGSL))
   .replaceAll('__FX_TPL_1__', String(IBL_BOX_PROJECT_WGSL));
 
 export const KERNEL_REFLECTION_PROBE_ARRAY_DISABLED_WGSL =
-  PIPELINE_WGSL_ASSETS['pbr/shared/reflection-probe-array-disabled'];
+  PBR_SHARED_WGSL_ASSETS['pbr/shared/reflection-probe-array-disabled'];
 
-export const KERNEL_WGSL_PERTURB_NORMAL_ARB = PIPELINE_WGSL_ASSETS[
+export const KERNEL_WGSL_PERTURB_NORMAL_ARB = PBR_SHARED_WGSL_ASSETS[
   'pbr/shared/perturb-normal-arb'
 ].replaceAll('__FX_TPL_0__', String(TBN_NORMAL_BUMP_WGSL));
 
 export const KERNEL_WGSL_IBL_MULTISCATTER = ENVIRONMENT_MULTI_SCATTERING_WGSL;
 
-export const KERNEL_WGSL_IBL_ENERGY_COMP = PIPELINE_WGSL_ASSETS['pbr/shared/ibl-energy-comp']
+const IBL_ENERGY_TEMPLATE = PBR_SHARED_WGSL_ASSETS['pbr/shared/ibl-energy-comp']
   .replaceAll('__FX_TPL_0__', String(KERNEL_WGSL_IBL_MULTISCATTER))
-  .replaceAll('__FX_TPL_1__', String(APPROXIMATE_DIRECT_DFG_WGSL));
+  .replaceAll('__FX_TPL_1__', String(APPROXIMATE_DIRECT_DFG_WGSL))
+  .replaceAll('__FX_TPL_2__', String(HORIZON_SPECULAR_OCCLUSION_WGSL));
 
-export const KERNEL_WGSL_HDR_GUARD = PIPELINE_WGSL_ASSETS['pbr/shared/hdr-guard-sanitize-hdr'];
+export const KERNEL_WGSL_IBL_ENERGY_COMP = IBL_ENERGY_TEMPLATE.replaceAll(
+  '__FX_IBL_UNOCCLUDED__',
+  'false',
+);
+export const UNIFORM_UNOCCLUDED_IBL = IBL_ENERGY_TEMPLATE.replaceAll(
+  '__FX_IBL_UNOCCLUDED__',
+  'true',
+);
+
+export const KERNEL_WGSL_HDR_GUARD = PBR_SHARED_WGSL_ASSETS['pbr/shared/hdr-guard-sanitize-hdr'];
 
 const [BRDF_STD_TPL, BRDF_PHYS_TPL = ''] =
-  PIPELINE_WGSL_ASSETS['pbr/shared/hdr-guard-d-ggx'].split('__FX_TPL_4__');
+  PBR_SHARED_WGSL_ASSETS['pbr/shared/hdr-guard-d-ggx'].split('__FX_TPL_4__');
 
 export const KERNEL_WGSL_PBR_BRDF_STANDARD = (BRDF_STD_TPL ?? '')
   .replaceAll('__FX_TPL_1__', String(BRDF_SUN_DISC_WGSL))
@@ -232,39 +260,42 @@ export function physicalBrdfWgsl(bits: number): string {
   const coat = (bits & Layer.clearcoat) !== 0;
   const irid = (bits & Layer.iridescence) !== 0;
   const common = irid
-    ? `${String(PHYSICAL_IRIDESCENCE_WGSL)}\n${KERNEL_WGSL_PBR_BRDF_STANDARD}`
+    ? `${String(getPhysicalMaterialWgsl().iridescence ?? '')}\n${KERNEL_WGSL_PBR_BRDF_STANDARD}`
     : KERNEL_WGSL_PBR_BRDF_STANDARD;
   if (!aniso && !sheen && !coat) return common;
   const physical = BRDF_PHYS_TPL.replace(
     '__FX_BRDF_ANISOTROPY__',
-    aniso ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-anisotropy'] : '',
+    aniso ? PBR_SHARED_WGSL_ASSETS['pbr/shared/brdf-anisotropy'] : '',
   )
-    .replace('__FX_BRDF_EXTENDED__', aniso ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-extended'] : '')
-    .replace('__FX_BRDF_SHEEN__', sheen ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-sheen'] : '')
+    .replace(
+      '__FX_BRDF_EXTENDED__',
+      aniso ? PBR_SHARED_WGSL_ASSETS['pbr/shared/brdf-extended'] : '',
+    )
+    .replace('__FX_BRDF_SHEEN__', sheen ? PBR_SHARED_WGSL_ASSETS['pbr/shared/brdf-sheen'] : '')
     .replace(
       '__FX_BRDF_SHEEN_LIGHTING__',
-      sheen ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-sheen-lighting'] : '',
+      sheen ? PBR_SHARED_WGSL_ASSETS['pbr/shared/brdf-sheen-lighting'] : '',
     )
     .replace(
       '__FX_BRDF_BASE__',
       aniso
-        ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-base']
+        ? PBR_SHARED_WGSL_ASSETS['pbr/shared/brdf-base']
         : '  var out = eval_pbr_brdf_standard(n,v,l,spec_l,spec_energy,base_diff,f0,spec_f90,roughness,ndotv,ms_comp,kd_f0_d,kd_one_minus_m);',
     )
     .replace(
       '__FX_BRDF_DIRECT_SHEEN__',
-      sheen ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-direct-sheen'] : '',
+      sheen ? PBR_SHARED_WGSL_ASSETS['pbr/shared/brdf-direct-sheen'] : '',
     )
     .replace(
       '__FX_BRDF_DIRECT_COAT__',
-      coat ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-direct-coat'] : '',
+      coat ? PBR_SHARED_WGSL_ASSETS['pbr/shared/brdf-direct-coat'] : '',
     );
   return `${common}\n${physical}`;
 }
 export const KERNEL_WGSL_PBR_BRDF = physicalBrdfWgsl(-1);
 
 export function kernelWgslTransformUv(matUniform: string, fnName = 'transform_mat_uv'): string {
-  return PIPELINE_WGSL_ASSETS['pbr/shared/fx-tpl-0']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/fx-tpl-0']
     .replaceAll('__FX_TPL_0__', String(fnName))
     .replaceAll('__FX_TPL_1__', String(matUniform))
     .replaceAll('__FX_TPL_2__', String(matUniform))
@@ -281,7 +312,7 @@ export function kernelWgslApplyFog(
 ): string {
   const mirrorOriginBlock =
     viewUniform === 'u_view'
-      ? PIPELINE_WGSL_ASSETS['pbr/shared/mirror-origin-block']
+      ? PBR_SHARED_WGSL_ASSETS['pbr/shared/mirror-origin-block']
           .replaceAll('__FX_TPL_0__', String(viewUniform))
           .replaceAll('__FX_TPL_1__', String(viewUniform))
           .replaceAll('__FX_TPL_2__', String(viewUniform))
@@ -291,19 +322,23 @@ export function kernelWgslApplyFog(
   let ortho_dist = abs((${viewUniform}.view_mat * vec4<f32>(world_pos, 1.0)).z);
   let dist = select(radial_dist, ortho_dist, ${viewUniform}.clip_meta.w > 0.5);`
     : `let dist = length(delta);`;
-  return PIPELINE_WGSL_ASSETS['pbr/shared/dist']
-    .replaceAll('__FX_TPL_0__', String(fnName))
-    .replaceAll('__FX_TPL_1__', String(viewUniform))
-    .replaceAll('__FX_TPL_2__', String(viewUniform))
-    .replaceAll('__FX_TPL_3__', String(mirrorOriginBlock))
-    .replaceAll('__FX_TPL_4__', String(distExpr))
-    .replaceAll('__FX_TPL_5__', String(viewUniform))
-    .replaceAll('__FX_TPL_6__', String(viewUniform))
-    .replaceAll('__FX_TPL_7__', String(viewUniform))
-    .replaceAll('__FX_TPL_8__', String(viewUniform))
-    .replaceAll('__FX_TPL_9__', String(viewUniform))
-    .replaceAll('__FX_TPL_10__', String(viewUniform))
-    .replaceAll('__FX_TPL_11__', String(viewUniform));
+  return (
+    HEIGHT_FOG_INTEGRAL_WGSL +
+    '\n' +
+    PBR_SHARED_WGSL_ASSETS['pbr/shared/dist']
+      .replaceAll('__FX_TPL_0__', String(fnName))
+      .replaceAll('__FX_TPL_1__', String(viewUniform))
+      .replaceAll('__FX_TPL_2__', String(viewUniform))
+      .replaceAll('__FX_TPL_3__', String(mirrorOriginBlock))
+      .replaceAll('__FX_TPL_4__', String(distExpr))
+      .replaceAll('__FX_TPL_5__', String(viewUniform))
+      .replaceAll('__FX_TPL_6__', String(viewUniform))
+      .replaceAll('__FX_TPL_7__', String(viewUniform))
+      .replaceAll('__FX_TPL_8__', String(viewUniform))
+      .replaceAll('__FX_TPL_9__', String(viewUniform))
+      .replaceAll('__FX_TPL_10__', String(viewUniform))
+      .replaceAll('__FX_TPL_11__', String(viewUniform))
+  );
 }
 
 export function kernelWgslApplyTransparentAerial(viewUniform: string, fnName: string): string {
@@ -311,7 +346,7 @@ export function kernelWgslApplyTransparentAerial(viewUniform: string, fnName: st
     viewUniform === 'u_view'
       ? `select(vec3<f32>(0.0), ${viewUniform}.translated_world_origin.xyz, ${viewUniform}.subsurface_profile_meta.z != 0u)`
       : `${viewUniform}.translated_world_origin.xyz`;
-  return PIPELINE_WGSL_ASSETS['pbr/shared/pvt-expr']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/pvt-expr']
     .replaceAll('__FX_TPL_0__', String(fnName))
     .replaceAll('__FX_TPL_1__', String(fnName))
     .replaceAll('__FX_TPL_2__', String(fnName))
@@ -344,9 +379,9 @@ export function kernelWgslApplyTransparentAerial(viewUniform: string, fnName: st
     .replaceAll('__FX_TPL_29__', String(viewUniform));
 }
 
-export const KERNEL_SKIN_INPUTS = PIPELINE_WGSL_ASSETS['pbr/shared/skin-inputs'];
+export const KERNEL_SKIN_INPUTS = PBR_SHARED_WGSL_ASSETS['pbr/shared/skin-inputs'];
 
-export const KERNEL_SKIN_MATRIX = PIPELINE_WGSL_ASSETS['pbr/shared/skin-matrix'].replaceAll(
+export const KERNEL_SKIN_MATRIX = PBR_SHARED_WGSL_ASSETS['pbr/shared/skin-matrix'].replaceAll(
   '__FX_TPL_0__',
   skinDualQuaternionWgsl(
     [
@@ -374,7 +409,7 @@ export function kernelPbrVertex(
   const tangentBlock = !tangent
     ? ''
     : withVertexColor
-      ? PIPELINE_WGSL_ASSETS['pbr/shared/tangent-block-with-vertex-color']
+      ? PBR_SHARED_WGSL_ASSETS['pbr/shared/tangent-block-with-vertex-color']
           .replaceAll(
             '__FX_VERTEX_COLOR__',
             color
@@ -382,11 +417,11 @@ export function kernelPbrVertex(
               : '',
           )
           .replaceAll('__FX_TPL_0__', String(transform))
-      : PIPELINE_WGSL_ASSETS['pbr/shared/tangent-block-without-vertex-color'].replaceAll(
+      : PBR_SHARED_WGSL_ASSETS['pbr/shared/tangent-block-without-vertex-color'].replaceAll(
           '__FX_TPL_0__',
           String(transform),
         );
-  return PIPELINE_WGSL_ASSETS['pbr/shared/tangent-block-vs-out']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/tangent-block-vs-out']
     .replaceAll('__FX_UV_OUT__', uv ? '  @location(2) uv: vec2<f32>,' : '')
     .replaceAll('__FX_UV_IN__', uv ? '  @location(2) uv: vec2<f32>,' : '')
     .replaceAll('__FX_UV_ASSIGN__', uv ? '  out.uv = uv;' : '')
@@ -415,10 +450,10 @@ export function kernelPbrVertex(
     .replaceAll('__FX_TPL_8__', String(tangentBlock));
 }
 
-export const KERNEL_CLUSTER_LOOKUP_WGSL = PIPELINE_WGSL_ASSETS['pbr/shared/cluster-lookup'];
+export const KERNEL_CLUSTER_LOOKUP_WGSL = PBR_SHARED_WGSL_ASSETS['pbr/shared/cluster-lookup'];
 
 export const KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL =
-  PIPELINE_WGSL_ASSETS['pbr/shared/light-function-fallback'];
+  PBR_SHARED_WGSL_ASSETS['pbr/shared/light-function-fallback'];
 
 /**
  * Replacement for {@link KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL} on an executor whose mesh-scene
@@ -426,7 +461,7 @@ export const KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL =
  * the projection helpers the modulation calls.
  */
 export function kernelSceneLightModulationWgsl(wgsl: string): string {
-  return PIPELINE_WGSL_ASSETS['pbr/shared/cloud-shadow'].replaceAll('__FX_TPL_0__', String(wgsl));
+  return [wgsl, CLOUD_SHADOW_WGSL, PBR_SHARED_WGSL_ASSETS['pbr/shared/cloud-shadow']].join('\n');
 }
 
 export interface KernelPbrLightingOptions {
@@ -450,7 +485,7 @@ export function kernelPbrLighting(
   options?: KernelPbrLightingOptions,
 ): string {
   const brdfWgsl =
-    options?.standardPbrOnly === true ? KERNEL_WGSL_PBR_BRDF_STANDARD : KERNEL_WGSL_PBR_BRDF;
+    options?.standardPbrOnly === true ? KERNEL_WGSL_PBR_BRDF_STANDARD : physicalBrdfWgsl(-1);
   if (options?.typedShadowArrays === true) {
     const typedShadows = kernelReverseZTypedShadowWgsl({
       passShadowFilter: options.passShadowFilter,
@@ -470,16 +505,19 @@ ${brdfWgsl}
 ${ltcWgsl}
 ${solarWgsl}`;
   }
-  return PIPELINE_WGSL_ASSETS['pbr/shared/solar']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/solar']
     .replaceAll('__FX_CASCADE_RECEIVER__', directionalCascadeReceiver(options?.passShadowFilter))
-    .replaceAll('__FX_CHANNELS_MATCH__', PIPELINE_WGSL_ASSETS['pbr/shared/lighting-channels-match'])
+    .replaceAll(
+      '__FX_CHANNELS_MATCH__',
+      PBR_SHARED_WGSL_ASSETS['pbr/shared/lighting-channels-match'],
+    )
     .replaceAll('__FX_TPL_0__', String(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL))
     .replaceAll('__FX_TPL_1__', String(DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL))
     .replaceAll(
       '__FX_TPL_2__',
       String(
         compare === 'textureSampleCompareLevel'
-          ? PIPELINE_WGSL_ASSETS['pbr/shared/shadow-dir-point-compare']
+          ? PBR_SHARED_WGSL_ASSETS['pbr/shared/shadow-dir-point-compare']
           : '',
       ),
     )
@@ -492,8 +530,11 @@ ${solarWgsl}`;
       '__FX_TPL_8__',
       String(
         compare === 'textureSampleCompareLevel'
-          ? PIPELINE_WGSL_ASSETS['pbr/shared/lighting'].replaceAll('__FX_TPL_0__', String(compare))
-          : PIPELINE_WGSL_ASSETS['pbr/shared/lighting-compare-sampler']
+          ? PBR_SHARED_WGSL_ASSETS['pbr/shared/lighting'].replaceAll(
+              '__FX_TPL_0__',
+              String(compare),
+            )
+          : PBR_SHARED_WGSL_ASSETS['pbr/shared/lighting-compare-sampler']
               .replaceAll('__FX_TPL_0__', String(compare))
               .replaceAll('__FX_TPL_1__', String(compare)),
       ),
@@ -520,7 +561,7 @@ function buildKernelPunctualShadowWgsl(typedShadowArrays: boolean): string {
   const spotCall = typedShadowArrays
     ? 'let sp = sample_spot_shadow_pcf(u32(spot_slot), _sh_world_pos, geom_n, l, sp_sh.y, sp_sh.z, in.pos.xy);'
     : 'let sp = sample_spot_shadow_pcf(u32(spot_slot), _sh_world_pos, geom_n, l, sp_sh.y, sp_sh.z);';
-  return PIPELINE_WGSL_ASSETS['pbr/shared/spot-call']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/spot-call']
     .replaceAll('__FX_TPL_0__', String(pointCall))
     .replaceAll('__FX_TPL_1__', String(spotCall));
 }
@@ -589,7 +630,7 @@ function buildKernelRectAreaBranchWgsl(
         }
       }`
     : '';
-  return PIPELINE_WGSL_ASSETS['pbr/shared/rect-call']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/rect-call']
     .replaceAll('__FX_TPL_0__', String(rectCall))
     .replaceAll('__FX_TPL_1__', rectShadowBlock);
 }
@@ -603,16 +644,16 @@ function buildKernelDirShadowBranchWgsl(
   if (!localShadows) {
     const legacyContact =
       physical && extendedLights
-        ? PIPELINE_WGSL_ASSETS['pbr/shared/legacy-contact-build-kernel-dir-shadow-branch']
+        ? PBR_SHARED_WGSL_ASSETS['pbr/shared/legacy-contact-build-kernel-dir-shadow-branch']
         : '';
-    return PIPELINE_WGSL_ASSETS['pbr/shared/legacy-contact-world-pos'].replaceAll(
+    return PBR_SHARED_WGSL_ASSETS['pbr/shared/legacy-contact-world-pos'].replaceAll(
       '__FX_TPL_0__',
       String(legacyContact),
     );
   }
   const primaryCheck =
     forwardScreenMode === 'route-a'
-      ? PIPELINE_WGSL_ASSETS['pbr/shared/primary-check']
+      ? PBR_SHARED_WGSL_ASSETS['pbr/shared/primary-check']
       : forwardScreenMode === 'route-b'
         ? `        if (is_primary_dir && !is_transparent && u_view.shadow_pcss_params.z > 0.5) {
           let dir_sh = decode_light_shadow_params(light.extra);
@@ -630,11 +671,11 @@ function buildKernelDirShadowBranchWgsl(
           : `        if (is_primary_dir || light.flags_meta.z > 0u) {`;
   const contactBlock =
     forwardScreenMode === 'route-b'
-      ? PIPELINE_WGSL_ASSETS['pbr/shared/contact-shadow-route-b']
+      ? PBR_SHARED_WGSL_ASSETS['pbr/shared/contact-shadow-route-b']
       : forwardScreenMode === 'route-a'
-        ? PIPELINE_WGSL_ASSETS['pbr/shared/contact-shadow-route-a']
+        ? PBR_SHARED_WGSL_ASSETS['pbr/shared/contact-shadow-route-a']
         : physical && extendedLights
-          ? PIPELINE_WGSL_ASSETS['pbr/shared/legacy-contact-build-kernel-dir-shadow-branch']
+          ? PBR_SHARED_WGSL_ASSETS['pbr/shared/legacy-contact-build-kernel-dir-shadow-branch']
           : '';
   const vsmProjectedFallback =
     forwardScreenMode === 'none' && physical && extendedLights
@@ -646,7 +687,7 @@ function buildKernelDirShadowBranchWgsl(
           atten = mix(1.0, _vsm_vis, dir_sh.x);
         }`
       : '';
-  return PIPELINE_WGSL_ASSETS['pbr/shared/contact-block']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/contact-block']
     .replaceAll('__FX_TPL_0__', String(primaryCheck))
     .replaceAll('__FX_TPL_1__', String(contactBlock))
     .replaceAll('__FX_TPL_2__', vsmProjectedFallback);
@@ -661,7 +702,7 @@ export function kernelLightWalkOpen(index: string, light: string, position: stri
   const node = `${index}_node`;
   const next = `${index}_next`;
   const at = `${index}_at`;
-  return PIPELINE_WGSL_ASSETS['pbr/shared/light-walk-open']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/light-walk-open']
     .replaceAll('__FX_TPL_0__', String(next))
     .replaceAll('__FX_TPL_1__', String(at))
     .replaceAll('__FX_TPL_2__', String(at))
@@ -696,7 +737,7 @@ export function kernelForwardLightTraversal(
   local: string,
   passLighting = false,
 ): string {
-  return PIPELINE_WGSL_ASSETS['pbr/shared/world-pos']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/world-pos']
     .replaceAll(
       '__FX_TPL_5__',
       passLighting ? `  let _light_variant = ${FORWARD_PASS_LIGHTING_WGSL};\n` : '',
@@ -730,12 +771,19 @@ function selectKernelPbrBrdfWgsl(
   }
   if (standardPbrOnly) {
     return {
-      physicalSetup: PIPELINE_WGSL_ASSETS['pbr/shared/physical-setup-standard'],
+      physicalSetup: PBR_SHARED_WGSL_ASSETS['pbr/shared/physical-setup-standard'],
       brdfCall: `eval_pbr_brdf_standard(n, v, l, spec_l, spec_energy, base, f0, spec_f90, roughness, ndotv, ms_comp, kd_f0_d, kd_one_minus_m)`,
     };
   }
+  const rawSetup = PBR_SHARED_WGSL_ASSETS['pbr/shared/physical-setup-clearcoat'];
+  const physicalSetup = getPhysicalMaterialWgsl().iridescence
+    ? rawSetup
+    : rawSetup.replace(
+        /let _ir_packed = [\s\S]*?let f0_irid_d = [^;]+;/,
+        'let f0_irid_d = f0_dielectric;',
+      );
   return {
-    physicalSetup: PIPELINE_WGSL_ASSETS['pbr/shared/physical-setup-clearcoat'],
+    physicalSetup,
     brdfCall: `eval_physical_brdf(n, v, l, spec_l, spec_energy, base, f0, spec_f90, roughness, metallic, ndotv, ms_comp, kd_f0_d, kd_one_minus_m, clearcoat, cc_rough, sheen, sheen_color, sheen_rough, transmission, anisotropy, aniso_t, aniso_b, cc_to_light, cc_source_ext)`,
   };
 }
@@ -767,12 +815,12 @@ function forwardDirectionalContribution({
     forwardScreenMode,
   );
   const solarModBlock = solarTransmittance
-    ? PIPELINE_WGSL_ASSETS['pbr/shared/solar-mod-block'].replaceAll(
+    ? PBR_SHARED_WGSL_ASSETS['pbr/shared/solar-mod-block'].replaceAll(
         '__FX_TPL_0__',
         String(KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE),
       )
     : '';
-  return PIPELINE_WGSL_ASSETS['pbr/shared/forward-directional']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/forward-directional']
     .replaceAll('__FX_DIRECTION_KIND__', options?.directDeltaWgsl ? '    const kind = 0u;\n' : '')
     .replaceAll(
       '__FX_TPL_5__',
@@ -808,7 +856,7 @@ function forwardLocalContribution({
     typedShadowArrays,
   );
   const decayBlock = extendedLights
-    ? PIPELINE_WGSL_ASSETS['pbr/shared/decay-block']
+    ? PBR_SHARED_WGSL_ASSETS['pbr/shared/decay-block']
     : `      let inv_rng_sq = select(0.0, 1.0 / (rng * rng), rng > 0.0 && rng < 1e8);
       atten = evalDistanceAttenuation(raw_dist_sq, inv_rng_sq, 2.0, 1e-4);`;
   const spotBlock = extendedLights
@@ -816,10 +864,10 @@ function forwardLocalContribution({
         let cone = smoothstep(outer_cos, inner_cos, cos_theta);`
     : `        let inner_cos = min(1.0, outer_cos + (1.0 - outer_cos) * 0.35);
         let cone = smoothstep(outer_cos, max(inner_cos, outer_cos + 0.001), cos_theta);`;
-  const channelFilter = extendedLights ? PIPELINE_WGSL_ASSETS['pbr/shared/channel-filter'] : '';
+  const channelFilter = extendedLights ? PBR_SHARED_WGSL_ASSETS['pbr/shared/channel-filter'] : '';
   const sourceExtentBlock =
-    physical && extendedLights ? PIPELINE_WGSL_ASSETS['pbr/shared/source-extent-block'] : '';
-  return PIPELINE_WGSL_ASSETS['pbr/shared/forward-local']
+    physical && extendedLights ? PBR_SHARED_WGSL_ASSETS['pbr/shared/source-extent-block'] : '';
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/forward-local']
     .replaceAll('__FX_FRONT_GUARD__', frontFaceLightGuard)
     .replaceAll('__FX_TPL_5__', channelFilter)
     .replaceAll('__FX_TPL_16__', (options?.projectedLocalShadow ?? '') + radiance)
@@ -832,7 +880,7 @@ function forwardLocalContribution({
       '__FX_TPL_13__',
       String(
         physical && extendedLights
-          ? PIPELINE_WGSL_ASSETS['pbr/shared/forward-sun-shadow-eval']
+          ? PBR_SHARED_WGSL_ASSETS['pbr/shared/forward-sun-shadow-eval']
           : '',
       ),
     );
@@ -856,7 +904,7 @@ export function kernelPbrDirectLighting(
       ? 'f0_dielectric'
       : 'f0_irid_d';
   const precompPhysical = physical
-    ? PIPELINE_WGSL_ASSETS['pbr/shared/precomp-physical']
+    ? PBR_SHARED_WGSL_ASSETS['pbr/shared/precomp-physical']
         .replaceAll('__FX_TPL_0__', dielectric)
         .replaceAll(
           '__FX_COMPENSATION__',
@@ -870,9 +918,9 @@ export function kernelPbrDirectLighting(
     ? `  var dir_shadow = 1.0;`
     : `  let dir_shadow = select(1.0, eval_shadow(in.world_pos, geom_n, cam_dist, in.pos.xy), in.obj_meta.x != 0u);`;
   const evaluation = options?.separateSheen
-    ? PIPELINE_WGSL_ASSETS['core/clearcoat']
+    ? CORE_WGSL_ASSETS['core/clearcoat']
     : `      direct = direct + ${brdfCall} * radiance;`;
-  const radiance = PIPELINE_WGSL_ASSETS['pbr/shared/direct-radiance']
+  const radiance = PBR_SHARED_WGSL_ASSETS['pbr/shared/direct-radiance']
     .replaceAll('__FX_DIRECT_EVAL__', evaluation)
     .replaceAll(
       '__FX_DIRECT_DELTA__',
@@ -901,7 +949,7 @@ ${local}
   // Keep the shared Fresnel terms live for IBL even when no direct light can
   // contribute. Direct-only BRDF preparation and traversal have the same scope.
   const guardDirect = standardPbrOnly && extendedLights && options?.defaultOpaque === true;
-  return PIPELINE_WGSL_ASSETS['pbr/shared/dir-shadow-setup']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/dir-shadow-setup']
     .replaceAll(
       '__FX_SHEEN_ACCUMULATOR__',
       options?.separateSheen ? '\n  var sheen_direct = vec3<f32>(0.0);' : '',
@@ -923,7 +971,7 @@ ${local}
     .replaceAll('__FX_TPL_4__', accumulation);
 }
 
-export const KERNEL_SHADOW_CASTER_PROJECT = PIPELINE_WGSL_ASSETS[
+export const KERNEL_SHADOW_CASTER_PROJECT = PBR_SHARED_WGSL_ASSETS[
   'pbr/shared/shadow-caster-project'
 ].replaceAll('__FX_TPL_0__', String(DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL));
 
@@ -932,7 +980,7 @@ function kernelShadowShader(
   matrixField: 'light_vp' | 'view_proj' = 'light_vp',
 ): string {
   const isShadow = matrixField === 'light_vp';
-  return PIPELINE_WGSL_ASSETS['pbr/shared/is-shadow']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/is-shadow']
     .replaceAll('__FX_TPL_0__', String(KERNEL_SCENE_OBJECT))
     .replaceAll('__FX_TPL_1__', String(skinned ? KERNEL_SKIN_BINDING : ''))
     .replaceAll('__FX_TPL_2__', String(isShadow ? KERNEL_SHADOW_CASTER_PROJECT : ''))
@@ -956,36 +1004,47 @@ export const WGSL_KERNEL_DEPTH_PREPASS = kernelShadowShader(false, 'view_proj');
 export const WGSL_KERNEL_DEPTH_PREPASS_SKINNED = kernelShadowShader(true, 'view_proj');
 
 function buildFallbackDepthSkinParts(
+  singleWeight: boolean,
   skinned: boolean,
   instanced: boolean,
 ): { readonly skinBind: string; readonly skinIn: string; readonly skinMat: string } {
   if (skinned) {
+    const skin = uniformSkinVertex(singleWeight, PBR_SHARED_WGSL_ASSETS['pbr/shared/skin-mat']);
     return {
-      skinBind: PIPELINE_WGSL_ASSETS['pbr/shared/skin-bind-fb-depth-load-bone'],
-      skinIn: PIPELINE_WGSL_ASSETS['pbr/shared/skin-inputs'],
-      skinMat: PIPELINE_WGSL_ASSETS['pbr/shared/skin-mat'],
+      skinBind: PBR_SHARED_WGSL_ASSETS['pbr/shared/skin-bind-fb-depth-load-bone'],
+      skinIn: skin.inputs,
+      skinMat: skin.transform,
     };
   }
   if (instanced) {
     return {
-      skinBind: PIPELINE_WGSL_ASSETS['pbr/shared/skin-bind-fallback-depth-instance-page'],
-      skinIn: PIPELINE_WGSL_ASSETS['pbr/shared/skin-in'],
+      skinBind: PBR_SHARED_WGSL_ASSETS['pbr/shared/skin-bind-fallback-depth-instance-page'],
+      skinIn: PBR_SHARED_WGSL_ASSETS['pbr/shared/skin-in'],
       skinMat: `  let model_mat = u_instances.worlds[inst_idx];`,
     };
   }
   return { skinBind: '', skinIn: '', skinMat: `  let model_mat = u_depth.world;` };
 }
 
-function kernelFallbackDepthShader(skinned: boolean, instanced = false, masked = false): string {
-  const { skinBind, skinIn, skinMat } = buildFallbackDepthSkinParts(skinned, instanced);
+export function kernelFallbackDepthShader(
+  skinned: boolean,
+  instanced = false,
+  masked = false,
+  singleWeight = false,
+): string {
+  const { skinBind, skinIn, skinMat } = buildFallbackDepthSkinParts(
+    singleWeight,
+    skinned,
+    instanced,
+  );
   if (!masked) {
-    return PIPELINE_WGSL_ASSETS['pbr/shared/vs-shadow-fallback-depth-uniform']
+    return PBR_SHARED_WGSL_ASSETS['pbr/shared/vs-shadow-fallback-depth-uniform']
       .replaceAll('__FX_TPL_0__', String(skinBind))
       .replaceAll('__FX_TPL_1__', String(KERNEL_SHADOW_CASTER_PROJECT))
       .replaceAll('__FX_TPL_2__', String(skinIn))
       .replaceAll('__FX_TPL_3__', String(skinMat));
   }
-  return PIPELINE_WGSL_ASSETS['pbr/shared/vs-shadow-fs-shadow-masked']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/vs-shadow-fs-shadow-masked']
     .replaceAll('__FX_TPL_0__', String(skinBind))
     .replaceAll('__FX_TPL_1__', String(kernelWgslTransformUv('u_depth', 'transform_mat_uv')))
     .replaceAll('__FX_TPL_2__', String(KERNEL_SHADOW_CASTER_PROJECT))
@@ -1003,12 +1062,12 @@ export const WGSL_KERNEL_FALLBACK_DEPTH_MASKED_SKINNED = kernelFallbackDepthShad
   true,
 );
 
-export const WGSL_KERNEL_CONTACT_SHADOW_MASK = PIPELINE_WGSL_ASSETS[
+export const WGSL_KERNEL_CONTACT_SHADOW_MASK = PBR_SHARED_WGSL_ASSETS[
   'pbr/shared/contact-shadow-mask'
 ].replaceAll('__FX_TPL_0__', String(KERNEL_FULLSCREEN_TRIANGLE));
 
 function kernelShadowMaskedShader(skinned: boolean): string {
-  return PIPELINE_WGSL_ASSETS['pbr/shared/vs-shadow-shadow-view-uniform']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/vs-shadow-shadow-view-uniform']
     .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_MATERIAL_UNIFORM))
     .replaceAll('__FX_TPL_1__', String(KERNEL_SCENE_OBJECT))
     .replaceAll('__FX_TPL_2__', String(skinned ? KERNEL_SKIN_BINDING : ''))
@@ -1023,18 +1082,18 @@ function kernelShadowMaskedShader(skinned: boolean): string {
 
 /** Texture-only caster used by the Three adapter when shadow culling differs from surface culling. */
 export function buildKernelUnbiasedShadowCullWgsl(skinned: boolean, alphaMap: boolean): string {
-  return PIPELINE_WGSL_ASSETS['pbr/shared/vs-shadow-fs-shadow']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/vs-shadow-fs-shadow']
     .replaceAll('__FX_TPL_0__', skinned ? KERNEL_SKIN_BINDING : '')
     .replaceAll('__FX_TPL_1__', skinned ? KERNEL_SKIN_INPUTS : '')
-    .replaceAll('__FX_TPL_2__', skinned ? PIPELINE_WGSL_ASSETS['pbr/shared/skinned'] : '')
+    .replaceAll('__FX_TPL_2__', skinned ? PBR_SHARED_WGSL_ASSETS['pbr/shared/skinned'] : '')
     .replaceAll('__FX_TPL_3__', skinned ? 'skin_mat' : 'obj.world')
     .replaceAll(
       '__FX_TPL_4__',
-      alphaMap ? PIPELINE_WGSL_ASSETS['pbr/shared/build-kernel-unbiased-shadow-cull'] : '',
+      alphaMap ? PBR_SHARED_WGSL_ASSETS['pbr/shared/build-kernel-unbiased-shadow-cull'] : '',
     )
     .replaceAll(
       '__FX_TPL_5__',
-      alphaMap ? PIPELINE_WGSL_ASSETS['pbr/shared/unbiased-shadow-alpha-occlusion'] : '',
+      alphaMap ? PBR_SHARED_WGSL_ASSETS['pbr/shared/unbiased-shadow-alpha-occlusion'] : '',
     );
 }
 
@@ -1058,7 +1117,7 @@ export function composeCustomDepthCoverage(
 ): string {
   const isShadowProjection = depthPass === 'shadow';
   const alpha = coverage
-    ? PIPELINE_WGSL_ASSETS['pbr/shared/rigid-surface-alpha']
+    ? PBR_SHARED_WGSL_ASSETS['pbr/shared/rigid-surface-alpha']
         .replaceAll(
           '__FX_FRAME_TIME__',
           coverage.timeSlot === undefined ? '0.0' : `u_mat.extra[${coverage.timeSlot}].x`,
@@ -1067,7 +1126,7 @@ export function composeCustomDepthCoverage(
           '__FX_MIP_BIAS__',
           isShadowProjection ? '0.0' : 'clamp(bitcast<f32>(u_view.view_flags.z), -16.0, 15.99)',
         )
-    : PIPELINE_WGSL_ASSETS['pbr/shared/depth-material-alpha'].replaceAll(
+    : PBR_SHARED_WGSL_ASSETS['pbr/shared/depth-material-alpha'].replaceAll(
         '__FX_TINT_ALPHA__',
         isShadowProjection ? 'in.alpha_mul' : 'in.tint_a',
       );
@@ -1091,7 +1150,7 @@ export function buildKernel4BglCustomShadowCasterWgsl(
   const { skinned, extraVec4Count, extraGroup1BindingsWgsl, helperWgsl, vsDeformWgsl } = options;
   const matStruct =
     extraVec4Count > 0
-      ? PIPELINE_WGSL_ASSETS['pbr/shared/mat-struct'].replaceAll(
+      ? PBR_SHARED_WGSL_ASSETS['pbr/shared/mat-struct'].replaceAll(
           '__FX_TPL_0__',
           String(extraVec4Count),
         )
@@ -1106,7 +1165,7 @@ export function buildKernel4BglCustomShadowCasterWgsl(
       ? `  var local_pos = pos;\n  var local_n = normal;\n${vsDeformWgsl}\n`
       : `  let local_pos = pos;\n`;
   return composeCustomDepthCoverage(
-    PIPELINE_WGSL_ASSETS['pbr/shared/deform-block'],
+    PBR_SHARED_WGSL_ASSETS['pbr/shared/deform-block'],
     'shadow',
     options.surfaceCoverage,
   )
@@ -1125,7 +1184,7 @@ export function buildKernel4BglCustomShadowCasterWgsl(
     .replaceAll('__FX_TPL_12__', String(deformBlock));
 }
 
-export const WGSL_KERNEL_SKYBOX = PIPELINE_WGSL_ASSETS['pbr/shared/skybox'].replaceAll(
+export const WGSL_KERNEL_SKYBOX = PBR_SHARED_WGSL_ASSETS['pbr/shared/skybox'].replaceAll(
   '__FX_TPL_0__',
   String(KERNEL_WGSL_DIRECT_OUTPUT_ENCODE),
 );
@@ -1136,7 +1195,7 @@ export function kernelFxaaShader(fixedMip: boolean): string {
     fixedMip
       ? `textureSampleLevel(t_ldr, s_ldr, ${uv}, 0.0)`
       : `textureSample(t_ldr, s_ldr, ${uv})`;
-  return PIPELINE_WGSL_ASSETS['pbr/shared/sample']
+  return PBR_SHARED_WGSL_ASSETS['pbr/shared/sample']
     .replaceAll('__FX_TPL_0__', String(fixedMip ? '' : ' // x=1/w, y=1/h'))
     .replaceAll('__FX_TPL_1__', String(KERNEL_FULLSCREEN_TRIANGLE))
     .replaceAll('__FX_TPL_2__', String(sample('in.uv + dir * (1.0 / 3.0 - 0.5)')))
@@ -1146,7 +1205,7 @@ export function kernelFxaaShader(fixedMip: boolean): string {
 }
 
 export function kernelDebugLinesShader(): string {
-  return PIPELINE_WGSL_ASSETS['pbr/shared/debug-view-uniform'];
+  return DEBUG_DRAW_WGSL_ASSETS['pbr/shared/debug-view-uniform'];
 }
 
 // Ground attenuation is already in the light row. Only an explicitly
@@ -1170,19 +1229,19 @@ export function kernelUniformDirectLighting(options: {
   readonly locals: boolean;
   readonly extraDirectionals: boolean;
 }): string {
-  const directional = PIPELINE_WGSL_ASSETS['core/passes/uniform-directional']
+  const directional = CORE_WGSL_ASSETS['core/passes/uniform-directional']
     .replaceAll('__FX_TPL_0__', options.contact ? '        atten = atten * fb_contact_vis;' : '')
     .replaceAll('__FX_SOLAR__', options.solar?.modulate ?? '')
     .replaceAll('__FX_TPL_2__', options.brdf);
   const local = options.locals
-    ? PIPELINE_WGSL_ASSETS['core/passes/uniform-local']
+    ? CORE_WGSL_ASSETS['core/passes/uniform-local']
         .replaceAll('__FX_TPL_0__', options.ltc)
         .replaceAll('__FX_TPL_1__', options.brdf)
     : '';
   const extra = options.extraDirectionals
-    ? PIPELINE_WGSL_ASSETS['core/passes/uniform-extra-directionals']
+    ? CORE_WGSL_ASSETS['core/passes/uniform-extra-directionals']
     : '';
-  return PIPELINE_WGSL_ASSETS['core/passes/uniform-direct']
+  return CORE_WGSL_ASSETS['core/passes/uniform-direct']
     .replaceAll('__FX_EXTRA_DIRECTIONALS__', extra)
     .replaceAll('__FX_TPL_0__', options.locals ? 'u_scene.cluster_grid.x > 0u' : 'false')
     .replaceAll('__FX_TPL_1__', directional)
@@ -1204,9 +1263,12 @@ export const UNIFORM_PBR_PROGRAM_MASK =
   UNIFORM_CSM_MASK |
   UNIFORM_GATHER_CSM |
   UNIFORM_PER_PIXEL_SUN |
+  UNIFORM_FITTED_DFG |
   UNIFORM_NO_SCREEN_MASKS |
   UNIFORM_PRIMARY_ONLY |
   UNIFORM_NO_CLIP |
+  UNIFORM_EXTERNAL_OPAQUE_FOG |
+  UNIFORM_PREFILTERED_PERSPECTIVE |
   UNIFORM_SCENE_COLOR_ONLY;
 export const UNIFORM_OIT_PROGRAM_MASK =
   UNIFORM_PBR_FLAGS_OIT_ALL | UNIFORM_GATHER_CSM | UNIFORM_PER_PIXEL_SUN;
@@ -1246,11 +1308,11 @@ export function formatMissingVertexLocationFailure(
   vertexEntryPoint: string,
 ): { readonly expected: string; readonly actual: string } {
   return {
-    expected: PIPELINE_WGSL_ASSETS['material/standard/expected'].replaceAll(
+    expected: STANDARD_MATERIAL_WGSL_ASSETS['material/standard/expected'].replaceAll(
       '__FX_TPL_0__',
       String(loc),
     ),
-    actual: PIPELINE_WGSL_ASSETS['material/standard/actual']
+    actual: STANDARD_MATERIAL_WGSL_ASSETS['material/standard/actual']
       .replaceAll('__FX_TPL_0__', String(loc))
       .replaceAll('__FX_TPL_1__', String(vertexEntryPoint)),
   };
@@ -1293,7 +1355,7 @@ export function buildCompactVsOutStructWgsl(cfg: CompactVsOutConfig = {}): strin
   let loc = 3;
   if (cfg.includeWorldPos === true) {
     lines.push(
-      PIPELINE_WGSL_ASSETS['material/standard/loc-world-pos'].replaceAll(
+      STANDARD_MATERIAL_WGSL_ASSETS['material/standard/loc-world-pos'].replaceAll(
         '__FX_TPL_0__',
         String(loc++),
       ),
@@ -1301,7 +1363,7 @@ export function buildCompactVsOutStructWgsl(cfg: CompactVsOutConfig = {}): strin
   }
   if (cfg.includeTangent === true) {
     lines.push(
-      PIPELINE_WGSL_ASSETS['material/standard/loc-build-compact-vs-out-struct'].replaceAll(
+      STANDARD_MATERIAL_WGSL_ASSETS['material/standard/loc-build-compact-vs-out-struct'].replaceAll(
         '__FX_TPL_0__',
         String(loc++),
       ),
@@ -1309,7 +1371,7 @@ export function buildCompactVsOutStructWgsl(cfg: CompactVsOutConfig = {}): strin
   }
   if (cfg.includeVertexColor === true) {
     lines.push(
-      PIPELINE_WGSL_ASSETS['material/standard/build-compact-vs-out-struct'].replaceAll(
+      STANDARD_MATERIAL_WGSL_ASSETS['material/standard/build-compact-vs-out-struct'].replaceAll(
         '__FX_TPL_0__',
         String(loc++),
       ),
@@ -1317,7 +1379,7 @@ export function buildCompactVsOutStructWgsl(cfg: CompactVsOutConfig = {}): strin
   }
   if (cfg.includeLocalPos === true) {
     lines.push(
-      PIPELINE_WGSL_ASSETS['material/standard/vs-out-local-pos'].replaceAll(
+      STANDARD_MATERIAL_WGSL_ASSETS['material/standard/vs-out-local-pos'].replaceAll(
         '__FX_TPL_0__',
         String(loc++),
       ),
@@ -1326,14 +1388,14 @@ export function buildCompactVsOutStructWgsl(cfg: CompactVsOutConfig = {}): strin
   const extraUvs = cfg.extraUvPairs ?? 0;
   for (let i = 1; i <= extraUvs; i++) {
     lines.push(
-      PIPELINE_WGSL_ASSETS['material/standard/extra-uvs-build-compact-vs-out-struct']
+      STANDARD_MATERIAL_WGSL_ASSETS['material/standard/extra-uvs-build-compact-vs-out-struct']
         .replaceAll('__FX_TPL_0__', String(loc++))
         .replaceAll('__FX_TPL_1__', String(i)),
     );
   }
   if (cfg.includeVelocityClipDelta === true) {
     lines.push(
-      PIPELINE_WGSL_ASSETS['material/standard/extra-uvs-velocity'].replaceAll(
+      STANDARD_MATERIAL_WGSL_ASSETS['material/standard/extra-uvs-velocity'].replaceAll(
         '__FX_TPL_0__',
         String(loc++),
       ),
@@ -1344,14 +1406,14 @@ export function buildCompactVsOutStructWgsl(cfg: CompactVsOutConfig = {}): strin
 }
 
 export function buildTangentFrame32VertexDecodeWgsl(): string {
-  return PIPELINE_WGSL_ASSETS['material/standard/reconstruct-world-bitangent'].replaceAll(
+  return STANDARD_MATERIAL_WGSL_ASSETS['material/standard/reconstruct-world-bitangent'].replaceAll(
     '__FX_TPL_0__',
     String(TANGENT_FRAME32_WGSL),
   );
 }
 
 export function buildCompressedSkinningVertexWgsl(jointArrayIdent = 'skin_joints'): string {
-  return PIPELINE_WGSL_ASSETS['material/standard/eval-compressed-skin-matrix']
+  return STANDARD_MATERIAL_WGSL_ASSETS['material/standard/eval-compressed-skin-matrix']
     .replaceAll('__FX_TPL_0__', String(jointArrayIdent))
     .replaceAll('__FX_TPL_1__', String(jointArrayIdent))
     .replaceAll('__FX_TPL_2__', String(jointArrayIdent))
@@ -1359,20 +1421,23 @@ export function buildCompressedSkinningVertexWgsl(jointArrayIdent = 'skin_joints
 }
 
 const FSD_FULLSCREEN_TRIANGLE_WGSL =
-  PIPELINE_WGSL_ASSETS['shadows/forward-screen/fsd-fullscreen-triangle'];
+  FORWARD_SCREEN_SHADOW_WGSL_ASSETS['shadows/forward-screen/fsd-fullscreen-triangle'];
 const FSD_DEPTH_SURFACE_RECONSTRUCT_WGSL =
-  PIPELINE_WGSL_ASSETS['shadows/forward-screen/fsd-depth-surface-reconstruct'];
+  FORWARD_SCREEN_SHADOW_WGSL_ASSETS['shadows/forward-screen/fsd-depth-surface-reconstruct'];
 
-export const WGSL_FORWARD_CONTACT_SHADOW = PIPELINE_WGSL_ASSETS[
-  'shadows/forward-screen/forward-contact-shadow'
-]
-  .replaceAll('__FX_TPL_0__', String(FSD_FULLSCREEN_TRIANGLE_WGSL))
-  .replaceAll('__FX_TPL_1__', String(FSD_DEPTH_SURFACE_RECONSTRUCT_WGSL))
-  .replaceAll('__FX_TPL_2__', String(CAPSULE_SHADOW_WGSL));
+export const WGSL_FORWARD_CONTACT_SHADOW = /*#__PURE__*/ (() =>
+  FORWARD_CONTACT_SHADOW_TEMPLATE_WGSL.replaceAll(
+    '__FX_TPL_0__',
+    String(FSD_FULLSCREEN_TRIANGLE_WGSL),
+  )
+    .replaceAll('__FX_TPL_1__', String(FSD_DEPTH_SURFACE_RECONSTRUCT_WGSL))
+    .replaceAll('__FX_TPL_2__', String(CAPSULE_SHADOW_WGSL)))();
 
-export const WGSL_FORWARD_SCREEN_COMPOSE = PIPELINE_WGSL_ASSETS[
-  'shadows/forward-screen/compose'
-].replaceAll('__FX_TPL_0__', String(FSD_FULLSCREEN_TRIANGLE_WGSL));
+export const WGSL_FORWARD_SCREEN_COMPOSE = /*#__PURE__*/ (() =>
+  FORWARD_SCREEN_SHADOW_WGSL_ASSETS['shadows/forward-screen/compose'].replaceAll(
+    '__FX_TPL_0__',
+    String(FSD_FULLSCREEN_TRIANGLE_WGSL),
+  ))();
 
 export const WGSL_FORWARD_SCREEN_DATA_BASEPASS_HELPERS =
-  PIPELINE_WGSL_ASSETS['shadows/forward-screen/data-basepass-helpers'];
+  FORWARD_SCREEN_SHADOW_WGSL_ASSETS['shadows/forward-screen/data-basepass-helpers'];

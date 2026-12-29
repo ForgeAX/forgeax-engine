@@ -2,7 +2,6 @@ import { Inject } from '@forgeax/engine-plugin';
 import type { Context, Plugin } from '@forgeax/engine-plugin';
 import type { ViewFrontendConfig } from './config.ts';
 import additionalPlugins from './frontend-plugins.ts';
-import { viewInspectorFrontendPlugin } from '@forgeax/view-plugin-plugins/runtime';
 import { createViewProductPlan, VIEW_FRONTEND_ROOT_PROGRAM, type ViewFrontendRole } from './catalog-shared.ts';
 import { VIEW_PRODUCT_FRONTEND_CATALOG } from './frontend-catalog.ts';
 import { viewportInputPlugin } from '@forgeax/view-plugin-viewport/input';
@@ -64,7 +63,6 @@ export function createViewFrontendRoot(browserConfig: ViewFrontendConfig = {}) {
         startProjectInput();
         return;
       }
-      ctx.plugin(viewInspectorFrontendPlugin, shared);
       for (const plugin of additionalPlugins) ctx.plugin(plugin, shared);
       if (deferred.length) {
         let started = false;

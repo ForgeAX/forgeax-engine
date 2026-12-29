@@ -373,6 +373,33 @@ fn resample_closed_ring(ring: &[Vec3], target_count: usize) -> Vec<Vec3> {
     out
 }
 
+fn loft_signed_volume(rings: &[Vec<Vec3>], pivot: Vec3) -> f64 {
+    let tet = |a: Vec3, b: Vec3, c: Vec3| -> f64 {
+        dot(sub(a, pivot), cross(sub(b, pivot), sub(c, pivot))) / 6.0
+    };
+    let mut vol = 0.0;
+    for r in 0..(rings.len() - 1) {
+        let count = rings[r].len();
+        for i in 0..count {
+            let j = (i + 1) % count;
+            let a = rings[r][i];
+            let b = rings[r][j];
+            let c = rings[r + 1][j];
+            let d = rings[r + 1][i];
+            vol += tet(a, b, c) + tet(a, c, d);
+        }
+    }
+    let start = &rings[0];
+    for i in 1..(start.len() - 1) {
+        vol += tet(start[0], start[i + 1], start[i]);
+    }
+    let end = rings.last().unwrap();
+    for i in 1..(end.len() - 1) {
+        vol += tet(end[0], end[i], end[i + 1]);
+    }
+    vol
+}
+
 pub fn append_loft(
     mesh: &mut EditMesh,
     sections: &[Vec<Vec3>],
@@ -386,7 +413,7 @@ pub fn append_loft(
         ));
     }
     let count = sections.iter().map(|s| s.len()).max().unwrap_or(0).max(3);
-    let resampled: Vec<Vec<Vec3>> = sections
+    let mut resampled: Vec<Vec<Vec3>> = sections
         .iter()
         .map(|s| {
             if s.len() == count {
@@ -396,6 +423,12 @@ pub fn append_loft(
             }
         })
         .collect();
+    // Ensure capped solid lofts are outward-facing regardless of caller ring winding (CW vs CCW).
+    if capped && loft_signed_volume(&resampled, resampled[0][0]) < 0.0 {
+        for ring in &mut resampled {
+            ring.reverse();
+        }
+    }
 
     let mut vert_rings = Vec::with_capacity(resampled.len());
     for ring in &resampled {

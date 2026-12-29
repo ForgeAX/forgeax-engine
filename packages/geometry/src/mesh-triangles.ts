@@ -1,8 +1,13 @@
 import { type AssetError, err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
-import { geometryError } from './contour';
+import { geometryError, type Vec3Point } from './geometry-error';
 import { type MeshAttributeWindow, meshAttributeWindow } from './mesh-storage';
-import { cross3 } from './polygon-mesh';
-import type { Vec3Point } from './procedural';
+
+const cross3 = (a: Vec3Point, b: Vec3Point): Vec3Point => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0],
+];
+
 import { decodeTangentFrame32 } from './tangent-frame32';
 
 /** Triangle-list data in mesh-local coordinates and draw order. */

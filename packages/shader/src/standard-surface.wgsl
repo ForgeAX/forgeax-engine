@@ -3,7 +3,7 @@
 #import forgeax_cloud::layer::{viewLinearSampler}
 
 #ifdef TRANSMISSION_AVAILABLE
-#import forgeax_pbr::standard_lighting::{standardRefraction, standardTransmissionThickness, standardBeerAttenuation, sampleStandardTransmissionBackdrop}
+#import forgeax_pbr::standard_lighting::{standardRefraction, standardTransmissionThickness, standardBeerAttenuation, sampleStandardTransmissionBackdrop, sampleStandardTransmissionDispersive}
 #endif
 #import forgeax_pbr::sky_sh_polynomial::{SkyShPolynomial}
 #import forgeax_material::texture_coordinates::{materialUvLinear, materialUvOffset}
@@ -52,6 +52,7 @@ struct Material {
   transmission                  : f32,
   ior                           : f32,
   thickness                     : f32,
+  dispersion                    : f32,
   attenuationColor              : vec3<f32>,
   attenuationDistance           : f32,
   baseColorTextureCoordinatesTransform : vec4<f32>,
@@ -435,12 +436,12 @@ fn evaluateStandardSurfaceWithNormalMode(
   let transmissionFactor = saturate(
     finiteScalar(material.transmission, 0.0) * finiteScalar(transmissionSample, 1.0),
   );
-  let ray = standardRefraction(n, v, finiteScalar(dot(n, v), 0.0), safeIor, dielectricF0, iblRoughness, transmissionFactor, metallic,
+  let ray = standardRefraction(n, v, safeIor, vec3<f32>(dielectricF0) * specularTint, 1.0, iblRoughness, transmissionFactor, metallic,
 #ifdef ENV_BRDF_LUT
     brdfLut, irradianceSampler,
 #endif
   );
-  diffuseAlbedo = albedo * (1.0 - ray.energy);
+  diffuseAlbedo = albedo * (vec3<f32>(1.0) - ray.energy);
 #endif
   let coatRoughness = specularAntiAliasedRoughness(max(factors.clearcoatRoughness, 0.04), normalSpread);
   let coatAlpha = coatRoughness * coatRoughness;
@@ -538,8 +539,11 @@ fn evaluateStandardSurfaceWithNormalMode(
   let backdropMipCount = textureNumLevels(transmissionBackdropTexture);
   let backdropMaxLod = max(f32(backdropMipCount) - 1.0, 0.0);
 #endif
-  let transmittedBackdrop = sampleStandardTransmissionBackdrop(transmissionBackdropTexture, transmissionBackdropSampler,
-    screenUv, in.worldPos, view.worldViewProj, ray, worldThickness, iblRoughness, backdropMaxLod);
+  let safeDispersion = max(finiteScalar(material.dispersion, 0.0), 0.0);
+  let transmittedBackdrop = sampleStandardTransmissionDispersive(transmissionBackdropTexture, transmissionBackdropSampler,
+    screenUv, in.worldPos, view.worldViewProj, mat3x3<f32>(localToWorld0, localToWorld1, localToWorld2), n, v, ray,
+    finiteScalar(material.thickness, 0.0), finiteScalar(thicknessSample, 1.0), worldThickness,
+    saturate(finiteScalar(factors.roughness, 0.5) * roughnessTex), safeIor, safeDispersion, backdropMaxLod);
   let safeAttenuationColor = saturate(
     finiteColor(material.attenuationColor, vec3<f32>(1.0)),
   );

@@ -112,6 +112,13 @@ export interface SceneInstanceParams {
 export interface SceneInstancedBatchInput {
   readonly objectId: RenderObjectId;
   readonly instanceCount: number;
+  /** CPU-only aggregate after all member transforms. Published corners must stay immutable. */
+  readonly shadowBounds?:
+    | {
+        readonly boundsMin: readonly [number, number, number];
+        readonly boundsMax: readonly [number, number, number];
+      }
+    | undefined;
   /** Mesh-local min.xyz and max.xyz, before applying any member transform. */
   readonly memberBounds?: ArrayLike<number> | undefined;
   readonly paramY?: number | undefined;
@@ -196,6 +203,14 @@ export class SceneDeltaWriter {
   private opCount = 0;
   private externalResize?: (minBytes: number) => Uint8Array;
   private clearedScene = false;
+  private slabPoseChanged = false;
+  /** Scoped to the current partition write. Never retained by a packet or its retry. */
+  onInstanceBatch?: ((batch: SceneInstancedBatchInput) => void) | undefined;
+
+  get hasSlabPoseChanges(): boolean {
+    return this.slabPoseChanged;
+  }
+
   private readonly rowOps: number[] = [];
 
   get isSceneClearDelta(): boolean {
@@ -246,6 +261,7 @@ export class SceneDeltaWriter {
     this.dv.setUint32(60, 0, true);
     this.byteCursor = SCENE_DELTA_HEADER_BYTES;
     this.opCount = 0;
+    this.slabPoseChanged = false;
     this.clearedScene = (flags & DELTA_FLAG_CLEAR_SCENE) !== 0;
     this.rowOps.length = 0;
     return this;
@@ -464,6 +480,7 @@ export class SceneDeltaWriter {
   /** Registers/updates `[slot, parentSlot, objectId]` triples inside Rust `SceneSlabs`. */
   slabUpsertNodes(nodes: Uint32Array, count = Math.floor(nodes.length / 3)): this {
     if (count <= 0) return this;
+    this.slabPoseChanged = true;
     const p = this.beginObjectRows(OP_SLAB_UPSERT_NODES, count, 12);
     this.u8.set(new Uint8Array(nodes.buffer, nodes.byteOffset, count * 12), p);
     return this;
@@ -472,6 +489,7 @@ export class SceneDeltaWriter {
   /** Frees transform slots inside Rust `SceneSlabs`. */
   slabFreeSlots(slots: Uint32Array, count = slots.length): this {
     if (count <= 0) return this;
+    this.slabPoseChanged = true;
     const p = this.beginObjectRows(OP_SLAB_FREE_SLOTS, count, 4);
     this.u8.set(new Uint8Array(slots.buffer, slots.byteOffset, count * 4), p);
     return this;
@@ -480,6 +498,7 @@ export class SceneDeltaWriter {
   /** Streams 12-float local TRS rows into Rust `SceneSlabs` and triggers `propagate_slabs_and_sync()`. */
   slabSetLocalTrs(slots: Uint32Array, rows: Float32Array, count = slots.length): this {
     if (count <= 0) return this;
+    this.slabPoseChanged = true;
     let p = this.beginObjectRows(OP_SLAB_SET_LOCAL_TRS, count, 52);
     for (let i = 0; i < count; i += 1) {
       this.dv.setUint32(p, (slots[i] ?? 0) >>> 0, true);
@@ -494,6 +513,7 @@ export class SceneDeltaWriter {
   slabComputeSkinJoints(bindings: readonly SlabSkinJointBindingInput[]): this {
     const count = bindings.length;
     if (count <= 0) return this;
+    this.slabPoseChanged = true;
     let p = this.beginObjectRows(OP_SLAB_COMPUTE_SKIN_JOINTS, count, 80);
     for (let i = 0; i < count; i += 1) {
       const b = bindings[i] as SlabSkinJointBindingInput;
@@ -549,6 +569,7 @@ export class SceneDeltaWriter {
     jointCount = Math.floor(matrices.length / 16),
   ): this {
     if (jointCount <= 0) return this;
+    this.slabPoseChanged = true;
     const payloadBytes = 8 + jointCount * 64;
     this.ensureCapacity(this.byteCursor + 8 + payloadBytes);
     let p = this.byteCursor;
@@ -958,6 +979,7 @@ export class SceneDeltaWriter {
     }
     this.byteCursor = p + 8 + payloadBytes;
     this.opCount += 1;
+    this.onInstanceBatch?.(input);
     return this;
   }
 

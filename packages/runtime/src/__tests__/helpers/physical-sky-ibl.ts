@@ -79,10 +79,18 @@ async function captureSkyWork(
   );
   expect(entries.filter((entry) => entry === 'atmosphere_cubemap_fs')).toHaveLength(ibl ? 6 : 0);
   expect(entries).not.toContain('atmosphere_irradiance_fs');
-  if (ibl) {
-    const cube = model.works.filter((work) =>
-      work.pipeline.shaders.some((shader) => shader.entryPoint === 'atmosphere_cubemap_fs'),
+  const stage = (...names: string[]) =>
+    model.works.filter((work) =>
+      work.pipeline.shaders.some(
+        (shader) => shader.entryPoint !== null && names.includes(shader.entryPoint),
+      ),
     );
+  const filters = stage('atmosphere_ibl_prefilter_fs');
+  const projection = stage('sky_sh_project', 'sky_sh_compute_project');
+  expect(filters).toHaveLength(ibl ? 6 * 8 : 0);
+  expect(projection).toHaveLength(ibl ? 1 : 0);
+  if (ibl) {
+    const cube = stage('atmosphere_cubemap_fs');
     const uniformIds = cube.map(
       (work) =>
         work.bindings.find((binding) => binding.groupIndex === 0 && binding.binding === 0)
@@ -90,27 +98,100 @@ async function captureSkyWork(
     );
     expect(uniformIds.every((id) => id !== undefined)).toBe(true);
     expect(new Set(uniformIds).size).toBe(1);
-    const sourceTexture = (id: string | undefined) => {
-      const resource = decoded.bootstrap.find((resource) => resource.handleId === id);
-      const created = resource?.create;
-      return created?.kind === 'createTextureView' ? created.sourceHandleId : undefined;
-    };
-    const cubeSources = cube.map((work) => sourceTexture(work.attachments.colorViewHandleIds[0]));
-    expect(cubeSources.every((id) => id !== undefined)).toBe(true);
-    expect(new Set(cubeSources).size).toBe(1);
-    const projection = model.works.filter((work) =>
-      work.pipeline.shaders.some((shader) =>
-        ['sky_sh_project', 'sky_sh_compute_project'].includes(shader.entryPoint),
-      ),
+    type Work = (typeof model.works)[number];
+    const resources = new Map<string, (typeof decoded.bootstrap)[number]['create']>(
+      decoded.bootstrap.map((resource) => [resource.handleId, resource.create]),
     );
-    expect(projection).toHaveLength(1);
-    for (const work of projection)
-      expect(
-        sourceTexture(
-          work.bindings.find((binding) => binding.groupIndex === 0 && binding.binding === 0)
-            ?.resourceId,
-        ),
-      ).toBe(cubeSources[0]);
+    const view = (id: string | null | undefined) => {
+      const resource = id && resources.get(id);
+      if (
+        !resource ||
+        resource.kind !== 'createTextureView' ||
+        typeof resource.sourceHandleId !== 'string'
+      )
+        throw new Error(`Missing sky cube view ${id}`);
+      return { sourceHandleId: resource.sourceHandleId, desc: resource.desc };
+    };
+    const output = (work: Work) => view(work.attachments?.colorViewHandleIds[0]);
+    const input = (work: Work) =>
+      view(
+        work.bindings.find((binding) => binding.groupIndex === 0 && binding.binding === 0)
+          ?.resourceId,
+      );
+    // A ring rollover can split mip generation across encoders. Compare
+    // submitted commands, including their position in a multi-encoder submit.
+    const order = new Map<string, number>();
+    for (const event of decoded.events) {
+      if (event.kind === 'submit')
+        for (const encoder of event.cmdHandleIds) order.set(encoder, order.size);
+    }
+    const submitted = (work: Work) => {
+      const pass = model.passes[work.passIndex];
+      const begin = pass && decoded.events[pass.beginEventIndex];
+      if (begin?.kind !== 'beginRenderPass' && begin?.kind !== 'beginComputePass')
+        throw new Error('Missing sky pass');
+      const index = order.get(begin.cmdHandleId);
+      if (index === undefined) throw new Error('Unsubmitted sky pass');
+      return index * decoded.events.length + work.eventIndex;
+    };
+    const checkFace = (work: Work, texture: string, mip: number, face: number) => {
+      const target = output(work);
+      expect(target.sourceHandleId).toBe(texture);
+      expect(target.desc).toMatchObject({
+        baseMipLevel: mip,
+        mipLevelCount: 1,
+        baseArrayLayer: face,
+        arrayLayerCount: 1,
+      });
+    };
+    if (!cube[0] || !filters[0] || !projection[0]) throw new Error('Incomplete sky capture');
+    const raw = output(cube[0]).sourceHandleId;
+    const filtered = output(filters[0]).sourceHandleId;
+    expect(filtered).not.toBe(raw);
+    for (const texture of [raw, filtered]) {
+      expect(resources.get(texture)).toMatchObject({
+        kind: 'createTexture',
+        desc: { mipLevelCount: 8, size: { width: 128, height: 128, depthOrArrayLayers: 6 } },
+      });
+    }
+    for (const [face, work] of cube.entries()) checkFace(work, raw, 0, face);
+    const generated = model.works.filter((work) => {
+      const pass = model.passes[work.passIndex];
+      const begin = pass && decoded.events[pass.beginEventIndex];
+      return (
+        begin?.kind === 'beginRenderPass' &&
+        begin.desc.label === 'kernel.mipgen.cube.pass' &&
+        output(work).sourceHandleId === raw
+      );
+    });
+    expect(generated).toHaveLength(7 * 6);
+    for (const [index, work] of generated.entries()) {
+      const mip = 1 + Math.floor(index / 6);
+      checkFace(work, raw, mip, index % 6);
+      expect(input(work)).toMatchObject({
+        sourceHandleId: raw,
+        desc: { baseMipLevel: mip - 1, mipLevelCount: 1, dimension: 'cube' },
+      });
+    }
+    // ReflectionEnvironmentRealTimeCapture.cpp:1301-1304 projects SH from
+    // the just-convolved cube. This includes mip 0 and the final diffuse mip.
+    const fullCube = {
+      baseMipLevel: 0,
+      mipLevelCount: 8,
+      dimension: 'cube',
+      baseArrayLayer: 0,
+      arrayLayerCount: 6,
+    };
+    for (const [index, work] of filters.entries()) {
+      checkFace(work, filtered, Math.floor(index / 6), index % 6);
+      expect(input(work)).toMatchObject({ sourceHandleId: raw, desc: fullCube });
+    }
+    expect(input(projection[0])).toMatchObject({
+      sourceHandleId: filtered,
+      desc: fullCube,
+    });
+    const chain = [...cube, ...generated, ...filters, ...projection].map(submitted);
+    expect(chain).toEqual([...chain].sort((a, b) => a - b));
   }
 
   expect(

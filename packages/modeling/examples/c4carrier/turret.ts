@@ -1,4 +1,4 @@
-import { type Model, model, type Point2, sel } from '@forgeax/engine-modeling';
+import { type Model, model, type Point2, sel } from '@forgeax/engine-modeling/edit';
 import { arrayGeometry, cutPanelLine, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { check, edgeDistances, offsetEdges, section, sector, stadiumSection } from './kit.ts';

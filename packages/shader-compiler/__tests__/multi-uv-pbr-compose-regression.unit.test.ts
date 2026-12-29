@@ -19,89 +19,16 @@
 //        Missing mesh sets remain byte-stable through clamp-to-last aliases. A
 //        custom 2-UV-set fixture below still pins the opt-in reflection path.
 
-import { compileShader, generateParameterModule, projectShaderConditionals } from '../src/index.js';
-import { DEFAULT_STANDARD_PBR_PARAM_SCHEMA } from '../../shader/src/material-schemas.js';
-import { derive } from '@forgeax/engine-types';
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { derive } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
+import { DEFAULT_STANDARD_PBR_PARAM_SCHEMA } from '../../shader/src/material-schemas.js';
+import { compileShader, generateParameterModule, projectShaderConditionals } from '../src/index.js';
+import { entryImports, readSrc } from './standard-test-composition.js';
 
 const GENERATED_STANDARD_INTERFACE = generateParameterModule(DEFAULT_STANDARD_PBR_PARAM_SCHEMA, {
   includeResources: false,
 });
-
-function loadEngineImports(): Record<string, string> {
-  const srcDir = join(import.meta.dirname, '..', '..', 'shader', 'src');
-  const read = (name: string) => readFileSync(join(srcDir, name), 'utf8');
-  return {
-    'forgeax_geometry::tangent_frame32': read('tangent-frame32.wgsl'),
-    'forgeax_material::displacement': read('standard-displacement.wgsl'),
-    'forgeax_material::texture_coordinates': read('texture-coordinates.wgsl'),
-    'forgeax_material::terrain_vertex': read('terrain-vertex.wgsl'),
-    'forgeax_material::terrain_layer_sampling': read('terrain-layer-sampling.wgsl'),
-    'forgeax_material::terrain_surface': read('terrain-surface.wgsl'),
-    'forgeax_material::surface_v1': read('surface_v1.wgsl'),
-    'forgeax_material::surface_sampling': read('surface-sampling.wgsl'),
-    'forgeax_material::default_standard_surface': read('default_standard_surface.wgsl'),
-    'forgeax_material::standard_physical_inputs': read('material/standard-physical-inputs.wgsl'),
-    'forgeax_material::standard_raster_surface': read('material/standard-raster-surface.wgsl'),
-    'forgeax_material::standard_surface_maps': read('material/standard-surface-maps.wgsl'),
-    'forgeax_material::slot::surface': read('default_standard_surface.wgsl').replace(
-      /^\s*#define_import_path\s+[^\n]+/m,
-      '#define_import_path forgeax_material::slot::surface',
-    ),
-    'forgeax_clipping::planes': read('clipping.wgsl'),
-    'forgeax_view::common': read('common.wgsl'),
-    forgeax_scene_temporal: read('scene-temporal.wgsl'),
-    'forgeax_view::fog': read('fog.wgsl'),
-    'forgeax_view::atmosphere': read('view-atmosphere.wgsl'),
-    'forgeax_atmosphere::table_access': read('atmosphere-table-access.wgsl'),
-    'forgeax_atmosphere::optics': read('atmosphere-optics.wgsl'),
-    'forgeax_atmosphere::visibility': read('atmosphere-visibility.wgsl'),
-    'forgeax_atmosphere::coordinates': read('atmosphere-coordinates.wgsl'),
-    'forgeax_atmosphere::sampling': read('atmosphere-sampling.wgsl'),
-    'forgeax_cloud::layer': read('cloud.wgsl'),
-    'forgeax_cloud::geometry': read('cloud/geometry.wgsl'),
-    'forgeax_cloud::shadow': read('cloud/shadow.wgsl'),
-    'forgeax_pbr::brdf': read('brdf.wgsl'),
-    'forgeax_pbr::specular_aa': read('specular-aa.wgsl'),
-    'forgeax_material::fragment_output': read('material/fragment-output.wgsl'),
-    'forgeax_view::tone_mapping': read('tone-mapping.wgsl'),
-    'forgeax_view::output_encoding': read('output-encoding.wgsl'),
-    'forgeax_material::alpha_hash': read('alpha-hash.wgsl'),
-    'forgeax_material::oit': read('oit.wgsl'),
-    'forgeax_depth_pyramid::sample': read('depth-pyramid-sample.wgsl'),
-    'forgeax_pbr::temporal': read('pbr-temporal.wgsl'),
-    'forgeax_pbr::ibl_shared': read('ibl-shared.wgsl'),
-    'forgeax_pbr::ibl_sampling': read('ibl-sampling.wgsl'),
-    'forgeax_pbr::pmrem': read('ibl-pmrem.wgsl'),
-    'forgeax_pbr::tbn': read('tbn.wgsl'),
-    'forgeax_pbr::lighting_directional': read('lighting-directional.wgsl'),
-    'forgeax_pbr::lighting_punctual': read('lighting-punctual.wgsl'),
-    'forgeax_pbr::sky_sh_polynomial': read('sky-sh-polynomial.wgsl'),
-    'forgeax_pbr::standard_lighting': read('standard-lighting.wgsl'),
-    'forgeax_pbr::gbuffer': read('standard-gbuffer.wgsl'),
-    'forgeax_pbr::gbuffer_output': read('standard-gbuffer-output.wgsl'),
-    'forgeax_pbr::lighting_spot_modifiers': read('lighting-spot-modifiers.wgsl'),
-    'forgeax_pbr::lighting_light_function': read('lighting-light-function.wgsl'),
-    'forgeax_pbr::lighting_ies_profile': read('lighting-ies-profile.wgsl'),
-    'forgeax_pbr::lighting_rect_area': read('lighting-rect-area.wgsl'),
-    'forgeax_pbr::lighting_attenuation': read('lighting-attenuation.wgsl'),
-    'forgeax_pbr::lighting_spot_projector': read('lighting-spot-projector.wgsl'),
-    'forgeax_standard::cluster_texture_data': read('cluster-texture-data.wgsl'),
-    'forgeax_standard::cluster': read('standard-cluster.wgsl'),
-    'forgeax_standard::cluster_layout': read('standard-cluster-layout.wgsl'),
-    'forgeax_pbr::shadow_pcf': read('shadow-pcf.wgsl'),
-    'forgeax_skin::task': read('skin-task.wgsl'),
-    'forgeax_pbr::clearcoat': read('material/physical/clearcoat.wgsl'),
-    'forgeax_pbr::anisotropy': read('material/physical/anisotropy.wgsl'),
-    'forgeax_pbr::sheen': read('material/physical/sheen.wgsl'),
-    'forgeax_material::thin_translucent': read('thin-translucent.wgsl'),
-    'forgeax_pbr::iridescence': read('material/physical/iridescence.wgsl'),
-  };
-}
-
-const engineImports = loadEngineImports();
 
 async function composePbr(file: string, defines: Record<string, boolean> = {}) {
   const srcDir = join(import.meta.dirname, '..', '..', 'shader', 'src');
@@ -112,9 +39,9 @@ async function composePbr(file: string, defines: Record<string, boolean> = {}) {
           await import('../src/stock-shader-families.js')
         ).stockShaderVariants(
           'default-standard-pbr.wgsl',
-          readFileSync(join(srcDir, 'default-standard-pbr.wgsl'), 'utf8'),
+          readSrc('default-standard-pbr.wgsl'),
         )?.find((variant) => variant.fileName === file)?.source
-      : readFileSync(srcPath, 'utf8');
+      : readSrc(file);
   if (rawSource === undefined) throw new Error(`Missing stock shader source for ${file}`);
   // Keep the Surface slot directive so compileShader exercises the same
   // lexical lowering path as the Vite manifest producer. Variant directives
@@ -135,7 +62,7 @@ async function composePbr(file: string, defines: Record<string, boolean> = {}) {
   };
   return compileShader(projectShaderConditionals(source, effectiveDefines), {
     id: srcPath,
-    imports: engineImports,
+    imports: entryImports(source),
     defines: effectiveDefines,
     ...(defines.VISIBLE_SURFACE_AVAILABLE ? { renderEntries: {
       vertex: defines.GPU_DRIVEN_SCENE_INDEX_AVAILABLE ? 'vs_scene_index' : 'vs_main',
@@ -255,15 +182,7 @@ describe('built-in standard-PBR single-UV + multi-UV pathway regression (F-3 + F
     // UV set 1. Single-UV content is byte-identical (selector defaults to 0 and
     // clamp-to-last aliases uv1 onto uv0). This replaces the pre-revert
     // single-UV-only assertion.
-    const srcPath = join(
-      import.meta.dirname,
-      '..',
-      '..',
-      'shader',
-      'src',
-      'default-standard-pbr.wgsl',
-    );
-    const source = readFileSync(srcPath, 'utf8');
+    const source = readSrc('default-standard-pbr.wgsl');
     // Each entry samples once before its coverage gate and shared lighting.
     expect(source).toMatch(
       /fn fs_main[^]*?prepareStandardForwardSurface\(capped, facing, false, array<vec4<f32>, 3>\(\)\);[^]*?surfaceAlphaRejected\(prepared\.surface\.opacity, prepared\.surface\.alphaClipThreshold\)[^]*?standardForwardRawLitSurface\(capped, facing, false, prepared\);/,
@@ -276,19 +195,13 @@ describe('built-in standard-PBR single-UV + multi-UV pathway regression (F-3 + F
     expect(fragmentStart).toBeGreaterThan(0);
     expect(fragmentEnd).toBeGreaterThan(fragmentStart);
     const fragmentBody = source.slice(fragmentStart, fragmentEnd);
-    const defaultSurface = readFileSync(
-      join(import.meta.dirname, '..', '..', 'shader', 'src', 'default_standard_surface.wgsl'),
-      'utf8',
-    );
+    const defaultSurface = readSrc('default_standard_surface.wgsl');
     // The authored material now carries one UV transform per texture slot;
     // the composed shader resolves each slot through that shared helper.
     expect(fragmentBody).toMatch(
       /evaluateStandardSurface\s*\(\s*in\s*,\s*(?:frontFacing|effFront)\s*,\s*geometricNormal\s*\)/,
     );
-    const surfaceMaps = readFileSync(
-      join(import.meta.dirname, '..', '..', 'shader', 'src', 'material/standard-surface-maps.wgsl'),
-      'utf8',
-    );
+    const surfaceMaps = readSrc('material/standard-surface-maps.wgsl');
     expect(surfaceMaps).toMatch(
       /surfaceSample\s*\(\s*baseColorTexture\s*,[^;]*materialValue\.baseColorTextureCoordinatesTransform/,
     );

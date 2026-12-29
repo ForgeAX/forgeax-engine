@@ -12,6 +12,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 const appRoot = resolve(import.meta.dirname, '..');
 const repoRoot = resolve(appRoot, '../../..');
@@ -220,7 +223,7 @@ try {
   const manifest = await shader.buildEngineShaderTemplateManifest({ pointShadows: true });
   const manifestUrl = URL.createObjectURL(new Blob([JSON.stringify(manifest)], { type: 'application/json' }));
   process.once('exit', () => URL.revokeObjectURL(manifestUrl));
-  const constructed = await runtime.createKernelCompatRenderer(mockCanvas, {
+  const constructed = await runtime.createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()],
     bundler: { shaderManifestUrl: manifestUrl },
   });
   if (!constructed.ok) throw constructed.error;

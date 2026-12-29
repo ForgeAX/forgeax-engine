@@ -3,11 +3,17 @@ import {
   parseHtmlAuthoring,
   UI_AUTHORING_PROFILE,
 } from '@forgeax/engine-ui/authoring';
-import { parseStyleDeclarations, UiClassList, UiStyleDeclaration } from './dom-style-classlist.js';
+import { dispatchNodeEvent, dispatchState, UiEvent } from './dom-events.js';
+import {
+  needsLowerCase,
+  parseStyleDeclarations,
+  UiClassList,
+  UiStyleDeclaration,
+} from './dom-style-classlist.js';
 
 export { parseStyleDeclarations } from './dom-style-classlist.js';
 
-export { UiClassList, UiStyleDeclaration };
+export { UiClassList, UiEvent, UiStyleDeclaration };
 
 import type { UiDocument } from '../pkg/ui-native.mjs';
 import {
@@ -50,19 +56,41 @@ export class UiDomError extends Error {
 }
 
 export function assertUiSupport(operation: string, diagnostics: UiDiagnostics): void {
-  if (diagnostics.some((entry) => entry.severity === 'error'))
-    throw new UiDomError(operation, 'Unsupported or invalid portable UI source', diagnostics);
+  for (let i = 0; i < diagnostics.length; i++) {
+    if (diagnostics[i]?.severity === 'error') {
+      throw new UiDomError(operation, 'Unsupported or invalid portable UI source', diagnostics);
+    }
+  }
 }
+
+const PORTABLE_CSS_STYLESHEET_OPTIONS = Object.freeze({
+  portableOnly: true,
+  context: 'stylesheet' as const,
+});
+const PORTABLE_CSS_DECL_LIST_OPTIONS = Object.freeze({
+  portableOnly: true,
+  context: 'declarationList' as const,
+});
+const PORTABLE_CSS_DECL_OPTIONS = Object.freeze({
+  portableOnly: true,
+  context: 'declaration' as const,
+});
+const STYLE_PROPERTY_SOURCE_PATH = '<ui-dom:style.setProperty>';
 
 function checkCss(
   source: string,
   operation: string,
   context: 'stylesheet' | 'declarationList' | 'declaration' = 'stylesheet',
 ): void {
-  assertUiSupport(
-    operation,
-    parseCssAuthoring(source, `<ui-dom:${operation}>`, { portableOnly: true, context }).diagnostics,
-  );
+  const options =
+    context === 'declaration'
+      ? PORTABLE_CSS_DECL_OPTIONS
+      : context === 'declarationList'
+        ? PORTABLE_CSS_DECL_LIST_OPTIONS
+        : PORTABLE_CSS_STYLESHEET_OPTIONS;
+  const sourcePath =
+    operation === 'style.setProperty' ? STYLE_PROPERTY_SOURCE_PATH : `<ui-dom:${operation}>`;
+  assertUiSupport(operation, parseCssAuthoring(source, sourcePath, options).diagnostics);
 }
 
 function checkHtml(source: string, operation: string, contextElement?: string): void {
@@ -75,90 +103,12 @@ function checkHtml(source: string, operation: string, contextElement?: string): 
   );
 }
 
+function domRectToJSON(this: DOMRect) {
+  return { x: this.x, y: this.y, width: this.width, height: this.height };
+}
+
 function escapeAttribute(value: string): string {
   return value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
-}
-
-export class UiEvent {
-  readonly type: string;
-  readonly bubbles: boolean;
-  readonly cancelable: boolean;
-  readonly composed: boolean;
-  readonly isTrusted = false;
-  readonly timeStamp: number;
-  target: UiNode | null = null;
-  currentTarget: UiNode | null = null;
-  eventPhase = 0;
-  defaultPrevented = false;
-  cancelBubble = false;
-  immediate = false;
-  passive = false;
-  dispatching = false;
-  path: UiNode[] = [];
-  readonly submitter?: UiElement;
-  relatedTarget?: UiElement | null;
-  exposed: Event | UiEvent = this;
-  nativePreventDefault?: () => void;
-  constructor(
-    type: string,
-    init: EventInit & {
-      timeStamp?: number;
-      submitter?: UiElement;
-      relatedTarget?: UiElement | null;
-    } = {},
-  ) {
-    this.type = type;
-    this.bubbles = init.bubbles ?? false;
-    this.cancelable = init.cancelable ?? false;
-    this.composed = init.composed ?? false;
-    this.timeStamp = init.timeStamp ?? 0;
-    if (init.submitter) this.submitter = init.submitter;
-    if ('relatedTarget' in init) this.relatedTarget = init.relatedTarget;
-  }
-  preventDefault(): void {
-    if (this.cancelable && !this.passive) {
-      this.defaultPrevented = true;
-      this.nativePreventDefault?.();
-    }
-  }
-  stopPropagation(): void {
-    this.cancelBubble = true;
-  }
-  stopImmediatePropagation(): void {
-    this.cancelBubble = this.immediate = true;
-  }
-  composedPath(): UiNode[] {
-    return [...this.path];
-  }
-}
-
-const dispatchStates = new WeakMap<Event, UiEvent>();
-function dispatchState(input: Event | UiEvent): UiEvent {
-  if (input instanceof UiEvent) return input;
-  const previous = dispatchStates.get(input);
-  if (previous) return previous;
-  const state = new UiEvent(input.type, input);
-  state.exposed = input;
-  state.defaultPrevented = input.defaultPrevented;
-  state.nativePreventDefault = input.preventDefault.bind(input);
-  for (const key of ['target', 'currentTarget', 'eventPhase', 'defaultPrevented'] as const) {
-    Object.defineProperty(input, key, { configurable: true, get: () => state[key] });
-  }
-  Object.defineProperties(input, {
-    cancelBubble: {
-      configurable: true,
-      get: () => state.cancelBubble,
-      set: (value: boolean) => {
-        if (value) state.cancelBubble = true;
-      },
-    },
-    preventDefault: { configurable: true, value: () => state.preventDefault() },
-    stopPropagation: { configurable: true, value: () => state.stopPropagation() },
-    stopImmediatePropagation: { configurable: true, value: () => state.stopImmediatePropagation() },
-    composedPath: { configurable: true, value: () => state.composedPath() },
-  });
-  dispatchStates.set(input, state);
-  return state;
 }
 
 export interface PointerCaptureController {
@@ -819,27 +769,38 @@ export class BlitzDocument {
   wrap(id: bigint, knownType?: number, knownTag?: string, knownShadowHost?: boolean): UiNode {
     const existing = this.nodes.get(id)?.deref();
     if (existing) return existing;
-    const type = knownType ?? this.read('nodeType', (core) => core.node_type(id));
-    const node =
-      type === 9
-        ? new UiDocumentNode(this, id)
-        : type === 1
-          ? this.customElements.create(
-              this,
-              id,
-              knownTag ?? this.read('localName', (core) => core.tag_name(id)),
-            )
-          : type === 8
-            ? new UiComment(this, '', id)
-            : type === 11
-              ? (
-                  knownShadowHost !== undefined
-                    ? !knownShadowHost
-                    : this.core.shadow_host(id) === 0n
-                )
-                ? new UiFragment(this, id)
-                : new UiShadowRoot(this, id)
-              : new UiNode(this, id);
+    let type = knownType;
+    if (type === undefined) {
+      if (this.disposed) throw new UiDomError('nodeType', 'UI document disposed');
+      try {
+        type = this.core.node_type(id);
+      } catch (cause) {
+        throw new UiDomError('nodeType', cause);
+      }
+    }
+    let node: UiNode;
+    if (type === 9) {
+      node = new UiDocumentNode(this, id);
+    } else if (type === 1) {
+      let tag = knownTag;
+      if (tag === undefined) {
+        if (this.disposed) throw new UiDomError('localName', 'UI document disposed');
+        try {
+          tag = this.core.tag_name(id);
+        } catch (cause) {
+          throw new UiDomError('localName', cause);
+        }
+      }
+      node = this.customElements.create(this, id, tag);
+    } else if (type === 8) {
+      node = new UiComment(this, '', id);
+    } else if (type === 11) {
+      node = (knownShadowHost !== undefined ? !knownShadowHost : this.core.shadow_host(id) === 0n)
+        ? new UiFragment(this, id)
+        : new UiShadowRoot(this, id);
+    } else {
+      node = new UiNode(this, id);
+    }
     node.primeNodeType(type);
     this.nodes.set(id, new WeakRef(node));
     this.nodeFinalizer?.register(node, id);
@@ -860,7 +821,13 @@ export class BlitzDocument {
         ? null
         : (this.wrap(this.cachedActiveModalId) as UiElement);
     }
-    const id = this.read('activeModal', (core) => core.active_modal());
+    if (this.disposed) throw new UiDomError('activeModal', 'UI document disposed');
+    let id: bigint;
+    try {
+      id = this.core.active_modal();
+    } catch (cause) {
+      throw new UiDomError('activeModal', cause);
+    }
     this.cachedActiveModalId = id;
     this.cachedActiveModalLayoutEpoch = this.layoutEpoch;
     return id === 0n ? null : (this.wrap(id) as UiElement);
@@ -1108,7 +1075,14 @@ export class UiNode {
   }
   get nodeType(): number {
     if (this.cachedNodeType !== undefined) return this.cachedNodeType;
-    const type = this.read('nodeType', (core) => core.node_type(this.coreId));
+    const realm = this.realm;
+    if (realm.isDisposed) throw new UiDomError('nodeType', 'UI document disposed');
+    let type: number;
+    try {
+      type = realm.core.node_type(this.coreId);
+    } catch (cause) {
+      throw new UiDomError('nodeType', cause);
+    }
     this.cachedNodeType = type;
     return type;
   }
@@ -1124,16 +1098,22 @@ export class UiNode {
             : '#text';
   }
   get parentNode(): UiNode | null {
-    const epoch = this.realm.topologyEpoch;
+    const realm = this.realm;
+    const epoch = realm.topologyEpoch;
     let id: bigint;
     if (this.cachedParentEpoch === epoch && this.cachedParentId !== undefined) {
       id = this.cachedParentId;
     } else {
-      id = this.read('parentNode', (core) => core.parent(this.coreId));
+      if (realm.isDisposed) throw new UiDomError('parentNode', 'UI document disposed');
+      try {
+        id = realm.core.parent(this.coreId);
+      } catch (cause) {
+        throw new UiDomError('parentNode', cause);
+      }
       this.cachedParentId = id;
       this.cachedParentEpoch = epoch;
     }
-    return id === 0n ? null : this.realm.wrap(id);
+    return id === 0n ? null : realm.wrap(id);
   }
   get parentElement(): UiElement | null {
     const parent = this.parentNode;
@@ -1229,24 +1209,33 @@ export class UiNode {
     this.realm.markTextCacheUsed();
     return text;
   }
-  private checkPortableTextContent(nextText: string): void {
-    if (!this.realm.portableCheck) return;
+  private checkPortableTextContent(nextText: string): UiNode | null | undefined {
+    if (!this.realm.portableCheck) return undefined;
     if (this instanceof UiElement && this.localName === 'style') {
       checkCss(nextText, 'textContent');
-    } else if (this.parentElement?.localName === 'style') {
+      return undefined;
+    }
+    if (this.cachedParentEpoch === this.realm.topologyEpoch && this.cachedParentId === 0n) {
+      return null;
+    }
+    const parent = this.parentNode;
+    if (parent?.nodeType === 1 && (parent as UiElement).localName === 'style') {
       checkCss(
-        this.parentElement.childNodes
-          .map((node) => (node === this ? nextText : node.textContent))
-          .join(''),
+        parent.childNodes.map((node) => (node === this ? nextText : node.textContent)).join(''),
         'textContent',
       );
     }
+    return parent;
   }
-  private finishLeafTextContentUpdate(nextText: string): void {
-    if (this.cachedParentId !== 0n) this.realm.bumpLayoutMutationEpoch();
+  private finishLeafTextContentUpdate(nextText: string, knownParent?: UiNode | null): void {
+    const realm = this.realm;
+    if (this.cachedParentId !== 0n) realm.bumpLayoutMutationEpoch();
     this.textCache = nextText;
-    this.textCacheEpoch = this.realm.textMutationEpoch;
-    if (this.realm.hasTextCacheUsed) this.parentNode?.clearAncestorTextCaches();
+    this.textCacheEpoch = realm.textMutationEpoch;
+    if (realm.hasTextCacheUsed) {
+      const parent = knownParent === undefined ? this.parentNode : knownParent;
+      parent?.clearAncestorTextCaches();
+    }
   }
   private finishStructuralTextContentUpdate(nextText: string): void {
     const connected = this.isConnected;
@@ -1261,6 +1250,24 @@ export class UiNode {
       this.realm.reconcileFocus();
     }
   }
+  private writeCoreTextContent(nextText: string): void {
+    const realm = this.realm;
+    if (realm.isDisposed) throw new UiDomError('textContent', 'UI document disposed');
+    try {
+      realm.core.set_text_content(this.coreId, nextText);
+    } catch (cause) {
+      throw new UiDomError('textContent', cause);
+    }
+  }
+  private readCoreChildrenForTextContent(): BigUint64Array {
+    const realm = this.realm;
+    if (realm.isDisposed) throw new UiDomError('textContent', 'UI document disposed');
+    try {
+      return realm.core.children(this.coreId);
+    } catch (cause) {
+      throw new UiDomError('textContent', cause);
+    }
+  }
   set textContent(value: string | null) {
     const nextText = value ?? '';
     if (
@@ -1270,19 +1277,19 @@ export class UiNode {
     ) {
       return;
     }
-    this.checkPortableTextContent(nextText);
+    const knownParent = this.checkPortableTextContent(nextText);
     const nodeType = this.nodeType;
     const isContainer = nodeType === 1 || nodeType === 11;
     this.clearVirtualComments();
     if (nodeType === 3 || (isContainer && this.knownLeafText && nextText !== '')) {
-      this.realm.read('textContent', (core) => core.set_text_content(this.coreId, nextText));
-      this.finishLeafTextContentUpdate(nextText);
+      this.writeCoreTextContent(nextText);
+      this.finishLeafTextContentUpdate(nextText, knownParent);
       return;
     }
     const inPlaceLeaf = this.setTextContentAndTrackDetached(nextText);
     if (isContainer) this.knownLeafText = nextText !== '';
     if (inPlaceLeaf) {
-      this.finishLeafTextContentUpdate(nextText);
+      this.finishLeafTextContentUpdate(nextText, knownParent);
       return;
     }
     this.finishStructuralTextContentUpdate(nextText);
@@ -1290,16 +1297,16 @@ export class UiNode {
   private setTextContentAndTrackDetached(nextText: string): boolean {
     const isContainer = this instanceof UiElement || this instanceof UiFragment;
     if (!isContainer) {
-      this.realm.read('textContent', (core) => core.set_text_content(this.coreId, nextText));
+      this.writeCoreTextContent(nextText);
       return false;
     }
     if (nextText === '') {
-      this.realm.read('textContent', (core) => core.set_text_content(this.coreId, nextText));
+      this.writeCoreTextContent(nextText);
       this.realm.markDetachedDirty();
       return false;
     }
-    const prevChildren = this.realm.read('textContent', (core) => core.children(this.coreId));
-    this.realm.read('textContent', (core) => core.set_text_content(this.coreId, nextText));
+    const prevChildren = this.readCoreChildrenForTextContent();
+    this.writeCoreTextContent(nextText);
     if (prevChildren.length === 0) {
       return true;
     }
@@ -1307,7 +1314,7 @@ export class UiNode {
       this.realm.markDetachedDirty();
       return false;
     }
-    const afterChildren = this.realm.read('textContent', (core) => core.children(this.coreId));
+    const afterChildren = this.readCoreChildrenForTextContent();
     if (afterChildren.length !== 1 || afterChildren[0] !== prevChildren[0]) {
       this.realm.markDetachedDirty();
       return false;
@@ -1790,114 +1797,54 @@ export class UiNode {
     for (const rows of this.subscriptions.values()) for (const row of rows) row.release?.();
     this.subscriptions.clear();
   }
-  private invoke(event: UiEvent, capture: boolean): void {
-    const rows = this.subscriptions.get(event.type) ?? [];
-    for (const row of [...rows]) {
-      if (event.immediate || this.realm.isDisposed) break;
-      if (row.capture !== capture || !this.subscriptions.get(event.type)?.includes(row)) continue;
-      if (row.once) this.removeEventListener(event.type, row.callback, { capture });
-      event.passive = row.passive;
-      try {
-        if (typeof row.callback === 'function')
-          row.callback.call(this as unknown as EventTarget, event.exposed as Event);
-        else row.callback.handleEvent(event.exposed as Event);
-      } catch (cause) {
-        this.realm.reportError(cause);
-      } finally {
-        event.passive = false;
-      }
+  private invokeRow(event: UiEvent, row: Subscription, capture: boolean): void {
+    if (row.once) this.removeEventListener(event.type, row.callback, { capture });
+    event.passive = row.passive;
+    try {
+      if (typeof row.callback === 'function')
+        row.callback.call(this as unknown as EventTarget, event.exposed as Event);
+      else row.callback.handleEvent(event.exposed as Event);
+    } catch (cause) {
+      this.realm.reportError(cause);
+    } finally {
+      event.passive = false;
     }
   }
+  /* package-internal */
+  invokeEvent(event: UiEvent, capture: boolean): void {
+    if (this.subscriptions.size === 0) return;
+    const rows = this.subscriptions.get(event.type);
+    if (rows === undefined || rows.length === 0) return;
+    if (rows.length === 1) {
+      const row = rows[0] as Subscription;
+      if (event.immediate || this.realm.isDisposed || row.capture !== capture) return;
+      this.invokeRow(event, row, capture);
+      return;
+    }
+    let hasPhase = false;
+    for (let i = 0; i < rows.length; i++) {
+      if ((rows[i] as Subscription).capture === capture) {
+        hasPhase = true;
+        break;
+      }
+    }
+    if (!hasPhase) return;
+    const snap = rows.slice();
+    for (let i = 0; i < snap.length; i++) {
+      if (event.immediate || this.realm.isDisposed) break;
+      const row = snap[i] as Subscription;
+      if (row.capture !== capture) continue;
+      const liveRows = this.subscriptions.get(event.type);
+      if (liveRows === undefined || liveRows.indexOf(row) === -1) continue;
+      this.invokeRow(event, row, capture);
+    }
+  }
+  /* package-internal */
+  dispatchEventWithInertCheck(input: UiEvent): 'inert' | 'accepted' | 'cancelled' {
+    return dispatchNodeEvent(this, input, true);
+  }
   dispatchEvent(input: Event | UiEvent): boolean {
-    const event = dispatchState(input);
-    if (event.dispatching || !event.type)
-      throw new UiDomError('dispatchEvent', 'InvalidStateError');
-    event.dispatching = true;
-    event.target = this;
-    event.path = [];
-    // Freeze both the path and each boundary's retarget before entering JS.
-    // A callback may remove/reparent the host without changing this dispatch.
-    const path: {
-      node: UiNode;
-      target: UiNode;
-      relatedTarget: UiElement | null | undefined;
-      atTarget: boolean;
-    }[] = [];
-    const related = event.relatedTarget;
-    const retarget = (
-      value: UiElement | null | undefined,
-      against: UiNode,
-    ): UiElement | null | undefined => {
-      while (value) {
-        const root = value.getRootNode();
-        if (!(root instanceof UiShadowRoot) || root === against || root.contains(against))
-          return value;
-        value = root.host;
-      }
-      return value;
-    };
-    let target: UiNode = this;
-    for (let node: UiNode | null = this; node; ) {
-      const relatedTarget = retarget(related, node);
-      if (relatedTarget === target) break;
-      path.push({ node, target, relatedTarget, atTarget: node === target });
-      if (node instanceof UiShadowRoot) {
-        if (!event.composed) break;
-        target = node.host;
-        node = target;
-      } else node = node.parentNode;
-    }
-    event.path = path.map((entry) => entry.node);
-    const activation =
-      event.type === 'click'
-        ? (event.path.find(
-            (node) =>
-              node instanceof UiElement &&
-              ['button', 'input', 'select', 'textarea', 'label', 'summary'].includes(
-                node.localName,
-              ),
-          ) as UiElement | undefined)
-        : undefined;
-    try {
-      const finishActivation = activation?.prepareActivation();
-      for (const entry of path.slice(1).reverse()) {
-        if (event.cancelBubble) break;
-        event.target = entry.target;
-        if (related !== undefined) event.relatedTarget = entry.relatedTarget ?? null;
-        event.currentTarget = entry.node;
-        event.eventPhase = entry.atTarget ? 2 : 1;
-        entry.node.invoke(event, true);
-      }
-      if (!event.cancelBubble) {
-        event.target = this;
-        if (related !== undefined) event.relatedTarget = related;
-        event.currentTarget = this;
-        event.eventPhase = 2;
-        this.invoke(event, true);
-        this.invoke(event, false);
-      }
-      for (const entry of path.slice(1)) {
-        if (event.cancelBubble) break;
-        if (!event.bubbles && !entry.atTarget) continue;
-        event.target = entry.target;
-        if (related !== undefined) event.relatedTarget = entry.relatedTarget ?? null;
-        event.currentTarget = entry.node;
-        event.eventPhase = entry.atTarget ? 2 : 3;
-        entry.node.invoke(event, false);
-      }
-      if (!this.realm.isDisposed) finishActivation?.(event.defaultPrevented);
-      if (!this.realm.isDisposed && !event.defaultPrevented) activation?.activate(event);
-      return !event.defaultPrevented;
-    } finally {
-      event.currentTarget = null;
-      event.eventPhase = 0;
-      event.path = [];
-      event.target = path.at(-1)?.target ?? this;
-      if (related !== undefined) event.relatedTarget = path.at(-1)?.relatedTarget ?? null;
-      if (!this.realm.isDisposed && event.target.getRootNode() instanceof UiShadowRoot)
-        event.target = null;
-      event.dispatching = event.cancelBubble = event.immediate = false;
-    }
+    return dispatchNodeEvent(this, dispatchState(input), false) === 'accepted';
   }
 }
 
@@ -2254,10 +2201,16 @@ export class UiShadowRoot extends UiFragment {
   }
 
   get host(): UiElement {
+    const realm = this.realm;
     if (this.cachedHostId === undefined) {
-      this.cachedHostId = this.read('host', (core) => core.shadow_host(this.coreId));
+      if (realm.isDisposed) throw new UiDomError('host', 'UI document disposed');
+      try {
+        this.cachedHostId = realm.core.shadow_host(this.coreId);
+      } catch (cause) {
+        throw new UiDomError('host', cause);
+      }
     }
-    return this.realm.wrap(this.cachedHostId) as UiElement;
+    return realm.wrap(this.cachedHostId) as UiElement;
   }
   get activeElement(): UiElement | null {
     const id = this.realm.getFocusedId();
@@ -2399,7 +2352,7 @@ function setElementEventHandler(
 }
 
 function isCacheableAttr(name: string): boolean {
-  return name !== 'value' && name !== 'checked' && name !== 'open' && name === name.toLowerCase();
+  return name !== 'value' && name !== 'checked' && name !== 'open' && !needsLowerCase(name);
 }
 
 const NON_VISUAL_METADATA_ATTRS = new Set([
@@ -2784,7 +2737,13 @@ export class UiElement extends UiNode {
     if (normPriority !== '' || nextVal === '' || !this.mayHaveImportantStyle) return null;
     if (this.getStylePriority(propKey) !== 'important') return null;
     const prevStyleAttr = this.getAttribute('style') ?? '';
-    this.read('style.setProperty', (core) => core.set_style(this.coreId, propKey, '', ''));
+    const realm = this.realm;
+    if (realm.isDisposed) throw new UiDomError('style.setProperty', 'UI document disposed');
+    try {
+      realm.core.set_style(this.coreId, propKey, '', '');
+    } catch (cause) {
+      throw new UiDomError('style.setProperty', cause);
+    }
     return prevStyleAttr;
   }
   private restoreIfImportantReplacementRejected(propKey: string, prevStyleAttr: string): boolean {
@@ -2794,15 +2753,6 @@ export class UiElement extends UiNode {
     if (checkBack !== '') return false;
     this.read('setAttribute', (core) => core.set_attribute(this.coreId, 'style', prevStyleAttr));
     return true;
-  }
-  private bumpStyleMutationEpoch(epochKind: 0 | 1 | 2): void {
-    if (!this.isConnected) {
-      this.cachedComputedStyles?.clear();
-      return;
-    }
-    if (epochKind === 0) this.realm.bumpLayoutMutationEpoch();
-    else if (epochKind === 2) this.realm.bumpTransformStyleEpoch();
-    else this.realm.bumpPaintOnlyStyleEpoch();
   }
   private recordStyleCacheWrite(
     propKey: string,
@@ -2840,7 +2790,9 @@ export class UiElement extends UiNode {
     }
     cache.set(propKey, cacheVal);
     this.styleReadCache?.clear();
-    this.attrCache?.delete('style');
+    if (this.attrCache?.has('style')) {
+      this.attrCache.delete('style');
+    }
   }
   /* package-internal */
   setStyleFast(
@@ -2857,8 +2809,11 @@ export class UiElement extends UiNode {
     if (this.styleCache?.get(propKey) === cacheVal) return;
     const realm = this.realm;
     if (realm.portableCheck && nextVal !== '') {
-      const suffix = normPriority ? ` !${normPriority}` : '';
-      checkCss(`${propKey}:${nextVal}${suffix}`, 'style.setProperty', 'declaration');
+      checkCss(
+        normPriority ? `${propKey}:${nextVal} !${normPriority}` : `${propKey}:${nextVal}`,
+        'style.setProperty',
+        'declaration',
+      );
     }
     if (normPriority === 'important' && nextVal !== '') this.mayHaveImportantStyle = true;
     const prevStyleAttr = this.clearReplacedImportantStyle(propKey, normPriority, nextVal);
@@ -2874,9 +2829,18 @@ export class UiElement extends UiNode {
     ) {
       return;
     }
-    this.bumpStyleMutationEpoch(epochKind);
+    const connected = this.isConnected;
+    if (!connected) {
+      this.cachedComputedStyles?.clear();
+    } else if (epochKind === 0) {
+      realm.bumpLayoutMutationEpoch();
+    } else if (epochKind === 2) {
+      realm.bumpTransformStyleEpoch();
+    } else {
+      realm.bumpPaintOnlyStyleEpoch();
+    }
     this.recordStyleCacheWrite(propKey, cacheVal, conflictGroup);
-    if (focusCheck && this.isConnected) this.realm.reconcileFocus(this, true);
+    if (focusCheck && connected) realm.reconcileFocus(this, true);
   }
   /* package-internal */
   getStyleFast(propKey: string): string {
@@ -2897,7 +2861,10 @@ export class UiElement extends UiNode {
   /* package-internal */
   getStylePriority(propKey: string): string {
     const raw = this.getAttribute('style');
-    if (!raw?.includes('!')) return '';
+    if (!raw?.includes('!')) {
+      this.mayHaveImportantStyle = false;
+      return '';
+    }
     const decls = parseStyleDeclarations(raw);
     let priority = '';
     for (let i = 0; i < decls.length; i++) {
@@ -2930,13 +2897,27 @@ export class UiElement extends UiNode {
   }
   get localName(): string {
     if (this.cachedLocalName !== undefined) return this.cachedLocalName;
-    const local = this.read('localName', (core) => core.tag_name(this.coreId));
+    const realm = this.realm;
+    if (realm.isDisposed) throw new UiDomError('localName', 'UI document disposed');
+    let local: string;
+    try {
+      local = realm.core.tag_name(this.coreId);
+    } catch (cause) {
+      throw new UiDomError('localName', cause);
+    }
     this.cachedLocalName = local;
     return local;
   }
   get namespaceURI(): string | null {
     if (this.cachedNamespaceURI !== undefined) return this.cachedNamespaceURI;
-    const ns = this.read('namespaceURI', (core) => core.namespace_uri(this.coreId)) ?? null;
+    const realm = this.realm;
+    if (realm.isDisposed) throw new UiDomError('namespaceURI', 'UI document disposed');
+    let ns: string | null;
+    try {
+      ns = realm.core.namespace_uri(this.coreId) ?? null;
+    } catch (cause) {
+      throw new UiDomError('namespaceURI', cause);
+    }
     this.cachedNamespaceURI = ns;
     return ns;
   }
@@ -2948,11 +2929,19 @@ export class UiElement extends UiNode {
     return tag;
   }
   getAttribute(name: string): string | null {
-    if (isCacheableAttr(name) && this.attrCache?.has(name)) {
+    const cacheable = isCacheableAttr(name);
+    if (cacheable && this.attrCache?.has(name)) {
       return this.attrCache.get(name) ?? null;
     }
-    const val = this.read('getAttribute', (core) => core.attribute(this.coreId, name)) ?? null;
-    if (isCacheableAttr(name)) {
+    const realm = this.realm;
+    if (realm.isDisposed) throw new UiDomError('getAttribute', 'UI document disposed');
+    let val: string | null;
+    try {
+      val = realm.core.attribute(this.coreId, name) ?? null;
+    } catch (cause) {
+      throw new UiDomError('getAttribute', cause);
+    }
+    if (cacheable) {
       this.attrCache ??= new Map();
       this.attrCache.set(name, val);
     }
@@ -3025,27 +3014,33 @@ export class UiElement extends UiNode {
     this.realm.reconcileFocus(this, needsSubtreeCheck);
   }
   setAttribute(name: string, value: string): void {
-    const attribute = name.toLowerCase();
+    const rawName = String(name);
+    const shouldLower = needsLowerCase(rawName);
+    const attribute = shouldLower ? rawName.toLowerCase() : rawName;
     const strVal = String(value);
-    const cacheable = isCacheableAttr(name);
-    if (cacheable && this.attrCache?.get(name) === strVal) return;
-    this.checkPortableSetAttribute(attribute, name, strVal);
+    const cacheable =
+      !shouldLower && rawName !== 'value' && rawName !== 'checked' && rawName !== 'open';
+    if (cacheable && this.attrCache?.get(rawName) === strVal) return;
+    this.checkPortableSetAttribute(attribute, rawName, strVal);
     const prevCachedClass = this.readPrevCachedClass(attribute);
-    this.read('setAttribute', (core) => core.set_attribute(this.coreId, name, strVal));
+    this.read('setAttribute', (core) => core.set_attribute(this.coreId, rawName, strVal));
     this.notifyAttributeEpochs(attribute, strVal, prevCachedClass);
-    this.syncAttributeCaches(attribute, name, cacheable, strVal);
+    this.syncAttributeCaches(attribute, rawName, cacheable, strVal);
     this.resizeCanvasForAttribute(attribute);
     this.reconcileFocusForAttribute(attribute, false);
   }
   removeAttribute(name: string): void {
-    const attribute = name.toLowerCase();
-    const cacheable = isCacheableAttr(name);
-    if (cacheable && this.attrCache?.has(name) && this.attrCache.get(name) === null) return;
-    const hadAttribute = Boolean(this.canvasBacking) && this.hasAttribute(name);
+    const rawName = String(name);
+    const shouldLower = needsLowerCase(rawName);
+    const attribute = shouldLower ? rawName.toLowerCase() : rawName;
+    const cacheable =
+      !shouldLower && rawName !== 'value' && rawName !== 'checked' && rawName !== 'open';
+    if (cacheable && this.attrCache?.has(rawName) && this.attrCache.get(rawName) === null) return;
+    const hadAttribute = Boolean(this.canvasBacking) && this.hasAttribute(rawName);
     const prevCachedClass = this.readPrevCachedClass(attribute);
-    this.read('removeAttribute', (core) => core.set_attribute(this.coreId, name, undefined));
+    this.read('removeAttribute', (core) => core.set_attribute(this.coreId, rawName, undefined));
     this.notifyAttributeEpochs(attribute, '', prevCachedClass);
-    this.syncAttributeCaches(attribute, name, cacheable, null);
+    this.syncAttributeCaches(attribute, rawName, cacheable, null);
     if (hadAttribute) this.resizeCanvasForAttribute(attribute);
     this.reconcileFocusForAttribute(attribute, true);
   }
@@ -3919,19 +3914,40 @@ export class UiElement extends UiNode {
     }
   }
   getBoundingClientRect(): DOMRect {
-    const epoch = this.realm.rectMutationEpoch;
-    let coords: [number, number, number, number];
+    const realm = this.realm;
+    const epoch = realm.rectMutationEpoch;
+    let x: number;
+    let y: number;
+    let width: number;
+    let height: number;
     if (this.cachedRectEpoch === epoch && this.cachedRect !== undefined) {
-      coords = this.cachedRect;
+      const coords = this.cachedRect;
+      x = coords[0];
+      y = coords[1];
+      width = coords[2];
+      height = coords[3];
     } else {
-      const [rx = 0, ry = 0, rw = 0, rh = 0] = this.read('getBoundingClientRect', (core) =>
-        core.rect(this.coreId),
-      );
-      coords = [rx, ry, rw, rh];
-      this.cachedRect = coords;
+      if (realm.isDisposed) throw new UiDomError('getBoundingClientRect', 'UI document disposed');
+      let raw: Float64Array;
+      try {
+        raw = realm.core.rect(this.coreId);
+      } catch (cause) {
+        throw new UiDomError('getBoundingClientRect', cause);
+      }
+      x = raw[0] ?? 0;
+      y = raw[1] ?? 0;
+      width = raw[2] ?? 0;
+      height = raw[3] ?? 0;
+      if (this.cachedRect !== undefined) {
+        this.cachedRect[0] = x;
+        this.cachedRect[1] = y;
+        this.cachedRect[2] = width;
+        this.cachedRect[3] = height;
+      } else {
+        this.cachedRect = [x, y, width, height];
+      }
       this.cachedRectEpoch = epoch;
     }
-    const [x, y, width, height] = coords;
     return {
       x,
       y,
@@ -3941,9 +3957,7 @@ export class UiElement extends UiNode {
       left: x,
       right: x + width,
       bottom: y + height,
-      toJSON() {
-        return { x, y, width, height };
-      },
+      toJSON: domRectToJSON,
     } as DOMRect;
   }
   click(): void {

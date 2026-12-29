@@ -263,6 +263,28 @@ export function borrowColumnArray(
   );
 }
 
+/** Return an owned copy of one physical row array without allocating a transient view. */
+export function sliceColumnArray(
+  store: ArrayStore,
+  column: Column,
+  row: number,
+  plan: ArrayFieldPlan,
+): FieldView {
+  const Ctor = plan.element.viewCtor;
+  if (plan.kind === 'fixed-array') {
+    const start = row * plan.arity;
+    if (column.view instanceof Ctor) return column.view.slice(start, start + plan.arity);
+    const out = new Ctor(plan.arity);
+    for (let i = 0; i < plan.arity; i++) out[i] = column.view[start + i] as number;
+    return out;
+  }
+  const base = row * ARRAY_FIELD_ARITY;
+  const count = column.view[base + 2] as number;
+  if (count === 0) return new Ctor(0);
+  const start = (column.view[base + 1] as number) / plan.element.byteSize;
+  return store.view(column.view[base] as number, Ctor).slice(start, start + count);
+}
+
 export function copyColumnArray(
   store: ArrayStore,
   column: Column,

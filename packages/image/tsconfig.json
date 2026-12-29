@@ -7,15 +7,37 @@
     "outDir": "./dist",
     "rootDir": "./src",
     "tsBuildInfoFile": "./dist/.tsbuildinfo",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "types": ["node", "@webgpu/types"]
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [
+      "node",
+      "@webgpu/types"
+    ]
   },
-  "include": ["src/**/*"],
+  "include": [
+    "src/**/*"
+  ],
   "references": [
-    { "path": "../codec" },
-    { "path": "../math" },
-    { "path": "../types" },
-    { "path": "../pack" },
-    { "path": "../import" }
+    {
+      "path": "../codec"
+    },
+    {
+      "path": "../math"
+    },
+    {
+      "path": "../types"
+    },
+    {
+      "path": "../pack"
+    },
+    {
+      "path": "../import"
+    },
+    {
+      "path": "../plugin"
+    }
   ]
 }

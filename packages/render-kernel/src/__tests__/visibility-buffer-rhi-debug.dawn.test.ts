@@ -21,6 +21,7 @@ import {
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   type KernelStandardFrameInput,
   KernelStandardSceneRenderer,
@@ -41,6 +42,7 @@ import {
   type VisibilityMaterialRejection,
   type VisibilityRequiredStageLimits,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const SKIP_DAWN = process.env.FORGEAX_SKIP_DAWN === '1';
@@ -294,6 +296,7 @@ async function captureVisibilityFrameTape(
     headless: true,
     outputFormat: 'rgba8unorm',
   }).unwrap() as VisibilitySceneRenderer;
+  mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
   try {
     if (attachedRecorder === undefined || capturedDevice === undefined) {

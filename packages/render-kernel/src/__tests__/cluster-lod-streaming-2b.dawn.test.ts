@@ -1,3 +1,5 @@
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 // Stage 2B (T07) real-GPU Dawn + real async file byte-range I/O acceptance & compression benchmark:
 // 1. Multi-distinct-asset over-budget streaming (6 distinct cooked assets > tight GPU budget)
 //    across startup -> enter -> leave -> return -> teleport, driven with real async `fs/promises`
@@ -433,6 +435,7 @@ describe('Stage 2B (T07): Over-budget multi-asset streaming, GPU multi-view requ
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       if (liveDevice === undefined) throw new Error('missing Dawn GPUDevice');
@@ -1147,6 +1150,7 @@ describe('Stage 2B (T07): Over-budget multi-asset streaming, GPU multi-view requ
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       if (liveDevice === undefined) throw new Error('missing Dawn GPUDevice');

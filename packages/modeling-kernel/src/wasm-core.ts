@@ -1,4 +1,5 @@
 import type {
+  ModelingKernelCoreWasmExports,
   ModelingKernelWasmExports,
   ModelingKernelWasmTier,
 } from './generated/modeling-kernel-abi';
@@ -27,6 +28,94 @@ const REQUIRED_CORE_EXPORTS = [
   'mk_live_surfaces',
   'mk_protocol_invoke',
 ] as const;
+
+const REQUIRED_SOLID_EXPORTS = [
+  'mk_scratch_ensure',
+  'mk_last_error_code',
+  'mk_last_error_field_ptr',
+  'mk_last_error_field_len',
+  'mk_last_error_reason_ptr',
+  'mk_last_error_reason_len',
+  'mk_last_error_site_ptr',
+  'mk_solid_live_count',
+  'mk_solid_scope_push',
+  'mk_solid_scope_pop',
+  'mk_solid_drop',
+  'mk_solid_box',
+  'mk_solid_csg',
+  'mk_solid_bevel',
+  'mk_solid_shell',
+  'mk_solid_inspect',
+  'mk_solid_export_render',
+] as const;
+
+/** Validate that a WebAssembly module implements the lean `runtime-core` solid ABI. */
+export function validateSolidKernelWasmExports(raw: WebAssembly.Exports): void {
+  const record = raw as Record<string, unknown>;
+  const missing: string[] = [];
+  if (!(record.memory instanceof WebAssembly.Memory)) {
+    missing.push('memory');
+  }
+  for (const name of REQUIRED_SOLID_EXPORTS) {
+    if (typeof record[name] !== 'function') {
+      missing.push(name);
+    }
+  }
+  if (missing.length > 0) {
+    throw new KernelError(
+      'kernel-invalid-value',
+      'wasm',
+      `WebAssembly module is missing required solid core ABI export(s): ${missing.join(', ')}.`,
+    );
+  }
+}
+
+/** Normalize `u32` pointer/length returns for the lean `runtime-core` solid ABI. */
+export function normalizeUnsignedSolidPointerExports(
+  raw: WebAssembly.Exports,
+): ModelingKernelCoreWasmExports {
+  const base = raw as unknown as ModelingKernelCoreWasmExports;
+  return {
+    ...base,
+    mk_scratch_ensure: (minLen: number) => base.mk_scratch_ensure(minLen) >>> 0,
+    mk_last_error_field_ptr: () => base.mk_last_error_field_ptr() >>> 0,
+    mk_last_error_field_len: () => base.mk_last_error_field_len() >>> 0,
+    mk_last_error_reason_ptr: () => base.mk_last_error_reason_ptr() >>> 0,
+    mk_last_error_reason_len: () => base.mk_last_error_reason_len() >>> 0,
+    mk_last_error_site_ptr: () => base.mk_last_error_site_ptr() >>> 0,
+  };
+}
+
+/** Verify that replacing the currently active `runtime-core` solid WASM instance will not orphan handles. */
+export function assertCanReplaceSolidWasmExports(): void {
+  const state = wasmSingletonState();
+  if (state.solidCachedExports === undefined) return;
+  const live = state.solidCachedExports.mk_solid_live_count();
+  if (live > 0) {
+    throw new KernelError(
+      'kernel-precondition',
+      'handles',
+      `Cannot replace solid modeling-kernel WASM while ${live} arena handle(s) remain allocated; dispose active handles first.`,
+    );
+  }
+}
+
+/** Install a validated `runtime-core` solid WASM instance into its dedicated singleton slot. */
+export function installSolidWasmExports(
+  raw: WebAssembly.Exports,
+  explicit: boolean,
+): ModelingKernelCoreWasmExports {
+  validateSolidKernelWasmExports(raw);
+  const state = wasmSingletonState();
+  const exports = normalizeUnsignedSolidPointerExports(raw);
+  if (state.solidCachedExports !== undefined) {
+    assertCanReplaceSolidWasmExports();
+  }
+  state.solidCachedExports = exports;
+  state.solidBundledLoad = undefined;
+  if (explicit) state.solidExplicitInitialization = true;
+  return exports;
+}
 
 /** Validate that a WebAssembly module implements the modeling-kernel core ABI and FXM1 protocol. */
 export function validateKernelWasmExports(raw: WebAssembly.Exports): void {

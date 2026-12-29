@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 // Stage 1 Real Dawn WebGPU verification for GPU-Driven Cluster LOD light-space selection in CSM:
 // 1. Off-screen casters behind the main camera AND upstream along the directional sun ray
 //    (relying on 5-plane cascadeCullVps + Reverse-Z near pancaking) cast matching shadows in
@@ -18,6 +19,7 @@ import {
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
+  mountRenderPluginsSync,
 } from '@forgeax/engine-render-kernel';
 import { attachGpuDeviceRecorder, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import { Transform } from '@forgeax/engine-scene';
@@ -206,6 +208,7 @@ describe.skipIf(SKIP_DAWN)(
         },
       });
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 1024,
@@ -610,6 +613,7 @@ describe.skipIf(SKIP_DAWN)(
         outputFormat: 'rgba8unorm',
         shadowMapSize: 512,
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
       try {
         const bridgeMesh = createCurvedIrregularBridgeMesh({

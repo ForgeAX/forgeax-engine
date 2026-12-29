@@ -246,7 +246,7 @@ for (const [owner, file, args, env = {}] of selected) {
           ...(cache !== undefined && cacheOwners.has(owner)
             ? { FORGEAX_BUILD_CACHE_DIR: cache }
             : {}),
-          FORGEAX_VIEW_ADDITIONAL_PAGES: '["rhi-debug","profiler"]',
+          FORGEAX_VIEW_ADDITIONAL_PAGES: '["rhi-debug","profiler","modularity-mri"]',
           FORGEAX_SKIP_HARNESS_SYNC: '1',
         },
       },

@@ -370,4 +370,16 @@ export async function createFrontendHost(options: FrontendHostOptions = {}): Pro
   }
   return host;
 }
+export {
+  attachDevCatalogHotReload,
+  DEV_CATALOG_PUBLISHED_TOPIC,
+  type DevCatalogHotReloadOptions,
+} from './catalog-hot-reload.js';
+export {
+  type WorkspacePlayExtentCanvas,
+  type WorkspacePlayExtentOptions,
+  type WorkspacePlayFirstFrameOptions,
+  waitForWorkspacePlayExtentFrame,
+  waitForWorkspacePlayFirstFrame,
+} from './play-extent.js';
 export { HostAssemblyError };

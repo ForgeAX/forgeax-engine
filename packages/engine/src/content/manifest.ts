@@ -84,7 +84,7 @@ export const EngineBaseContent = Object.freeze({
       ]),
     ) as Record<ContentSoundName, string>,
   ),
-  /** Built-in UE-aligned volumetric cloud material and preset instances (`VolumetricCloudLayer`). */
+  /** Built-in procedural Volume material and preset instances (`VolumetricCloudLayer`). */
   clouds: Object.freeze({
     material: text(CONTENT_PACKAGE_IDS.clouds, CONTENT_SOURCE_KEYS.cloudMaterial),
     ...(Object.fromEntries(

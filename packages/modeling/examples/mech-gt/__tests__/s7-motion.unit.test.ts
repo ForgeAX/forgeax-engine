@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs';
 import { decodeSnapshot } from '@forgeax/engine-modeling/recipes';
-import type { Pose } from '@forgeax/engine-modeling';
+import type { Pose } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { TRANSFORM } from '../pose';
 import { INTERNAL } from '../s5-chassis';

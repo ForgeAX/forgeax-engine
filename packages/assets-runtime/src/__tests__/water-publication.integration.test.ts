@@ -15,6 +15,7 @@ import {
   type WaterZoneAsset,
 } from '@forgeax/engine-types';
 import { describe, expect, it, onTestFinished } from 'vitest';
+import { registerWaterAssetExtensions } from '../../../water/src/asset-registration.js';
 import {
   buildWaterPackOutputs,
   WaterBodyInstance,
@@ -22,6 +23,9 @@ import {
   WaterZoneInstance,
   waterAssetDecoderContributions,
 } from '../../../water/src/index';
+
+registerWaterAssetExtensions();
+
 import { AssetRegistry } from '../asset-registry';
 import { createCatalogSource } from '../catalog-source';
 import { runtimeAssets } from '../internal/runtime-assets';

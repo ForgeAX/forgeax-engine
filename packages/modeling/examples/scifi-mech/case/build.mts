@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { computeTangentVec4 } from '@forgeax/engine-geometry';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { check, collectOps, COUNTS, HIGH, highUpTo, type Level, LOW, OPS, resetCounts, STAGES } from '../kit.ts';
 import { GROUPS } from '../mech.ts';
 import { buildGroup, buildLowSet, type Dump, exportDump, HIGH_NORMALS, LOW_NORMALS, merge, mirrorDump, tris, verts } from '../pipeline.ts';

@@ -38,7 +38,6 @@
     "@forgeax/view-plugin-html": "workspace:*",
     "@forgeax/view-plugin-texture": "workspace:*",
     "@forgeax/view-plugin-asset": "workspace:*",
-    "@forgeax/view-plugin-plugins": "workspace:*",
     "@forgeax/view-plugin-scene": "workspace:*",
     "@forgeax/view-plugin-scene-tree": "workspace:*",
     "@forgeax/view-plugin-viewport": "workspace:*",

@@ -99,6 +99,12 @@ export function viewItemKey(item: CBViewItem): string {
   return item.type === 'asset' ? item.guid : item.path;
 }
 
+/** Split card names at semantic separators so long paths wrap at token boundaries instead of mid-word. */
+export function splitReadableCardName(name: string): string[] {
+  const parts = name.split(/(?<=[/._-])/).filter(Boolean);
+  return parts.length > 0 ? parts : [name];
+}
+
 export function isResourceGroup(assetCount: number): boolean {
   return assetCount > 1;
 }

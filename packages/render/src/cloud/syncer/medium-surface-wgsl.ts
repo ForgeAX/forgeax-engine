@@ -9,9 +9,9 @@ import type {
 import { buildKernel4BglCustomSurfaceWgsl } from '@forgeax/engine-render-kernel';
 import {
   createMaterialProgramArtifactReceipt,
-  RENDER_WGSL_ASSETS,
   retainMaterialRuntimeArtifact,
 } from '@forgeax/engine-shader';
+import { RENDER_MEDIUM_SURFACE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-medium-surface';
 import { KERNEL_PLANAR_REFLECTION_FUNCS_WGSL } from '@forgeax/engine-shader/kernel-srp';
 import {
   deriveMaterialDynamicInputLayout,
@@ -325,7 +325,7 @@ export function buildSingleLayerMedium4BglOptions(input: {
       _slm_sample_dist = min(length(_slm_sample_ep - in.world_pos), _slm_sky_miss);
     }
   }
-  let _slm_inv_exp = 1.0 / max(u_view.camera_pos_exposure.w, 1e-4);
+  let _slm_inv_exp = 1.0 / select(1.0, u_view.camera_pos_exposure.w, u_view.camera_pos_exposure.w > 0.0);
   var _slm_path_len = _slm_sky_miss;
   var _slm_bg_rgb = vec3<f32>(0.0);
   if (_slm_sample_valid) {

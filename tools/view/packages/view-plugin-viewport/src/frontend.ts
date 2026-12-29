@@ -11,7 +11,7 @@ declare module '@forgeax/engine-plugin' {
   }
 }
 import { readEnginePresentation } from '@forgeax/view-workspace-core/engine-presentation';
-import { createBrowserPagePresentation, ViewWorkspaceInputController, ViewWorkspaceShell } from './workspace-shell.ts';
+import { ViewWorkspaceInputController, ViewWorkspaceShell } from './workspace-shell.ts';
 import { PAGE_TYPE, PANEL_CLOSABLE, PANEL_LAYOUT, FRONTEND_PLUGIN_ID, SLOT, TITLE_I18N_KEY } from './identity.ts';
 import { attachViewportRenderResizeSync } from './render-resize-sync.ts';
 import { attachViewportPageInputGate } from './page-input-gate.ts';
@@ -107,7 +107,6 @@ const viewportSurfacePlugin = {
       shell = new ViewWorkspaceShell({ document, element: mainSurface, mountId: element.id,
         api, presentation: {
           workspace: liveWorkspacePresentation(ctx, config, { api, document, container: mainSurface }),
-          display: createBrowserPagePresentation({ document }),
         },
         resourceBrowser: false, inspectorPanel: false, presentationOnly: true,
       });

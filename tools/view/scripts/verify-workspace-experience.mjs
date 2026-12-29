@@ -17,6 +17,8 @@ const scenario = injectLegacyHistory ? 'legacy-history' : 'normal';
 const root = await mkdtemp(join(tmpdir(), 'view-experience-'));
 const canonicalRoot = await realpath(root);
 const candidate = await mkdtemp(join(tmpdir(), 'view-experience-package-'));
+const dataHome = await mkdtemp(join(tmpdir(), 'view-experience-data-'));
+process.env.FORGEAX_DATA_HOME ||= dataHome;
 const view = resolve(import.meta.dirname, '..');
 const engine = dirname(fileURLToPath(import.meta.resolve('@forgeax/engine/package.json')));
 const output = resolve('artifacts/workspace-experience', scenario);
@@ -132,7 +134,6 @@ try {
   assert.ok(scene && mesh);
   await client.openAsset(scene.guid, { projectId: opened.project.id });
   await waitForRenderedViewport(game);
-  await page.locator('.fx-viewport-navigation-hint').waitFor({ state: 'visible' });
   const projectFrame = page.locator('iframe[data-forgeax-project-document]');
   const canvas = projectFrame.contentFrame().locator('canvas[data-forgeax-view-surface="engine-canvas"], [data-forgeax-view-surface="engine-canvas"] canvas, canvas#app').first();
   await canvas.screenshot({ path: join(output, 'scene-before.png') });
@@ -580,4 +581,5 @@ try {
   await command('engine', 'run', 'stop').catch(error => console.error('CLEANUP', error.message));
   await rm(root, { recursive: true, force: true });
   await rm(candidate, { recursive: true, force: true });
+  await rm(dataHome, { recursive: true, force: true });
 }

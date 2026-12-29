@@ -1,5 +1,6 @@
 import { defineComponent, type EntityHandle } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
+import { definePlugin } from '@forgeax/engine-plugin/core';
 import { blendDualQuaternionPosition, isDualQuaternionSlot } from './dual-quaternion.js';
 import { type SkinError, SkinJointPathUnresolvedError } from './errors.js';
 
@@ -13,16 +14,25 @@ export const Skin = defineComponent('Skin', {
 
 /** Install skeletal binding components in a World that consumes skinned scenes. */
 export function skinningPlugin(): Plugin {
-  return {
-    name: 'skinning',
-    inject: ['world'],
-    apply(ctx) {
-      ctx.effect(() => {
-        const lease = ctx.world.components.register(Skin).unwrap();
-        return () => lease.dispose();
-      }, 'skinning/components');
+  return definePlugin(
+    {
+      id: 'forgeax:skinning',
+      displayName: 'Skinning',
+      realm: 'world',
+      origin: 'engine',
+      summary: 'Registers the Skin component for skeletal mesh binding.',
     },
-  };
+    {
+      name: 'skinning',
+      inject: ['world'],
+      apply(ctx) {
+        ctx.effect(() => {
+          const lease = ctx.world.components.register(Skin).unwrap();
+          return () => lease.dispose();
+        }, 'skinning/components');
+      },
+    },
+  );
 }
 
 export function resolveSkinJoints(

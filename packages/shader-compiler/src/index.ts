@@ -146,3 +146,25 @@ export {
 } from './reflection.js';
 export { stockShaderVariants } from './stock-shader-families.js';
 export { createTextureGeneratorPackCooker } from './texture-generator-cooker.js';
+
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+
+/** Descriptor plugin for the WGSL/material shader compiler service. */
+export function shaderCompilerPlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.shader-compiler',
+      displayName: 'Shader Compiler',
+      realm: 'shared',
+      origin: 'engine',
+      summary:
+        'Build-time and optional runtime WGSL composition, reflection, and material cooking.',
+    },
+    {
+      name: 'shader-compiler',
+      apply() {
+        // Compiler initializes lazily when an un-cooked shader or template is requested.
+      },
+    },
+  );
+}

@@ -9,6 +9,7 @@ import {
 } from '../capabilities';
 import { createRhiDebugError, debugFailure, type RhiDebugError } from '../errors';
 import { buildFrameModel, type WorkEntry, type WorkPipeline } from '../frame-model';
+import { handleAccess } from '../protocol/event-semantics';
 import { buildTapeIndex } from '../protocol/tape-index';
 import type { BootstrapResource, RhiCallEvent, Tape } from '../protocol/types';
 import {
@@ -156,6 +157,69 @@ function resolveReplayBackend(input: ReplayBackend | GPUDevice): {
   };
 }
 
+interface BootstrapDependencyGraph {
+  readonly inDegree: Int32Array;
+  readonly dependents: number[][];
+  readonly ready: number[];
+}
+
+function buildBootstrapDependencyGraph(
+  bootstrap: readonly BootstrapResource[],
+): BootstrapDependencyGraph {
+  const byHandle = new Map<string, number>();
+  for (let idx = 0; idx < bootstrap.length; idx++) {
+    const resource = bootstrap[idx];
+    if (resource !== undefined && !byHandle.has(resource.handleId)) {
+      byHandle.set(resource.handleId, idx);
+    }
+  }
+  const inDegree = new Int32Array(bootstrap.length);
+  const dependents: number[][] = Array.from({ length: bootstrap.length }, () => []);
+  const ready: number[] = [];
+  for (let idx = 0; idx < bootstrap.length; idx++) {
+    const resource = bootstrap[idx];
+    if (resource === undefined) continue;
+    const deps = new Set<number>();
+    for (const depHandle of handleAccess(resource.create as unknown as RhiCallEvent).read) {
+      const depIdx = byHandle.get(depHandle);
+      if (depIdx !== undefined && depIdx !== idx) deps.add(depIdx);
+    }
+    inDegree[idx] = deps.size;
+    if (deps.size === 0) ready.push(idx);
+    else for (const depIdx of deps) dependents[depIdx]?.push(idx);
+  }
+  return { inDegree, dependents, ready };
+}
+
+function orderBootstrapResources(
+  bootstrap: readonly BootstrapResource[],
+): readonly { readonly resource: BootstrapResource; readonly bootstrapIndex: number }[] {
+  if (bootstrap.length <= 1) {
+    return bootstrap.map((resource, bootstrapIndex) => ({ resource, bootstrapIndex }));
+  }
+  const { inDegree, dependents, ready } = buildBootstrapDependencyGraph(bootstrap);
+  const ordered: { readonly resource: BootstrapResource; readonly bootstrapIndex: number }[] = [];
+  const emitted = new Uint8Array(bootstrap.length);
+  for (let cursor = 0; cursor < ready.length; cursor++) {
+    const idx = ready[cursor];
+    if (idx === undefined || emitted[idx] === 1) continue;
+    emitted[idx] = 1;
+    const resource = bootstrap[idx];
+    if (resource !== undefined) ordered.push({ resource, bootstrapIndex: idx });
+    for (const readerIdx of dependents[idx] ?? []) {
+      const next = (inDegree[readerIdx] ?? 1) - 1;
+      inDegree[readerIdx] = next;
+      if (next === 0) ready.push(readerIdx);
+    }
+  }
+  for (let idx = 0; idx < bootstrap.length; idx++) {
+    if (emitted[idx] === 1) continue;
+    const resource = bootstrap[idx];
+    if (resource !== undefined) ordered.push({ resource, bootstrapIndex: idx });
+  }
+  return ordered;
+}
+
 export async function openReplay(
   tape: Tape,
   backendOrDevice: ReplayBackend | GPUDevice,
@@ -167,11 +231,22 @@ export async function openReplay(
   const index = buildTapeIndex(tape);
   const model = buildFrameModel(tape);
   const retained = retainedReplayHandles(tape);
+  const orderedBootstrap = orderBootstrapResources(tape.bootstrap);
   const table = new ResourceTable(0);
   let disposed = false;
   let prepared = false;
   let kept: Set<string> | undefined;
   let steady: SteadySnapshot | undefined;
+  let operationQueue: Promise<unknown> = Promise.resolve();
+
+  const serialize = <T>(run: () => Promise<T>): Promise<T> => {
+    const next = operationQueue.then(run, run);
+    operationQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
 
   const context: ReplayExecutionContext = {
     device: backend.device,
@@ -198,15 +273,19 @@ export async function openReplay(
 
   const prepare = async (): Promise<Result<void, RhiDebugError>> => {
     if (prepared) return ok(undefined);
-    for (let idx = 0; idx < tape.bootstrap.length; idx++) {
-      const resource = tape.bootstrap[idx];
-      if (resource === undefined) continue;
-      if ((kept ?? retained).has(resource.handleId) && table.get(resource.handleId) !== undefined) {
+    const activeRetained = kept ?? retained;
+    for (const { resource, bootstrapIndex } of orderedBootstrap) {
+      if (activeRetained.has(resource.handleId) && table.get(resource.handleId) !== undefined) {
         continue;
       }
-      const created = await executeBootstrapResource(context, resource, idx, kept !== undefined);
+      const created = await executeBootstrapResource(
+        context,
+        resource,
+        bootstrapIndex,
+        kept !== undefined,
+      );
       if (!created.ok) return created;
-      const seeded = await seedBootstrapResource(context, resource, idx);
+      const seeded = await seedBootstrapResource(context, resource, bootstrapIndex);
       if (!seeded.ok) return seeded;
     }
     prepared = true;
@@ -261,108 +340,149 @@ export async function openReplay(
     get generation() {
       return table.generation;
     },
-    async inspectWork(workIndex, fields, signal) {
-      if (disposed || signal?.aborted) return positionError(workIndex, index.works.length);
-      const work = index.works[workIndex];
-      const modelWork = model.works[workIndex];
-      if (work === undefined || modelWork === undefined) {
-        return positionError(workIndex, index.works.length);
-      }
-      const ready = await resetAndPrepare();
-      if (!ready.ok) return ready;
-      const replayed = await replayThroughWork(context, index, work, retained, signal);
-      if (!replayed.ok) return replayed;
-      const outputs = workOutputs(modelWork);
-      const attachment = fields?.includes('pixels')
-        ? withWork(await readWorkAttachment(context, outputs), work.workIndex)
-        : undefined;
-      if (attachment !== undefined && !attachment.ok) return attachment;
-      const outputReads: WorkOutputRead[] = [];
-      if (fields?.includes('outputs')) {
-        for (const { request, ...output } of outputs) {
-          outputReads.push({
-            ...output,
-            result: withWork(await readOutput(context, request), work.workIndex),
-          });
+    inspectWork(workIndex, fields, signal) {
+      if (disposed || signal?.aborted)
+        return Promise.resolve(positionError(workIndex, index.works.length));
+      return serialize(async () => {
+        if (disposed || signal?.aborted) return positionError(workIndex, index.works.length);
+        const work = index.works[workIndex];
+        const modelWork = model.works[workIndex];
+        if (work === undefined || modelWork === undefined) {
+          return positionError(workIndex, index.works.length);
         }
-      }
-      return ok({
-        workIndex: work.workIndex,
-        eventIndex: work.eventIndex,
-        passIndex: work.passIndex,
-        attachment: attachment?.value,
-        ...(fields?.includes('outputs') ? { outputs: outputReads } : {}),
-        ...(fields?.includes('pipeline') ? { pipeline: modelWork.pipeline } : {}),
-        ...(fields?.includes('bindings')
-          ? {
-              bindings: modelWork.bindings,
-              vertexBuffers: modelWork.vertexBuffers,
-              indexBuffer: modelWork.indexBuffer,
-              shaders: modelWork.pipeline.shaders,
-              resourceIds: modelWork.bindings
-                .map((binding) => binding.resourceId)
-                .filter((resourceId): resourceId is string => resourceId !== null),
-            }
-          : {}),
+        const ready = await resetAndPrepare();
+        if (!ready.ok) return ready;
+        const replayed = await replayThroughWork(context, index, work, retained, signal);
+        if (!replayed.ok) return replayed;
+        const outputs = workOutputs(modelWork);
+        const attachment = fields?.includes('pixels')
+          ? withWork(await readWorkAttachment(context, outputs), work.workIndex)
+          : undefined;
+        if (attachment !== undefined && !attachment.ok) return attachment;
+        const outputReads: WorkOutputRead[] = [];
+        if (fields?.includes('outputs')) {
+          for (const { request, ...output } of outputs) {
+            outputReads.push({
+              ...output,
+              result: withWork(await readOutput(context, request), work.workIndex),
+            });
+          }
+        }
+        return ok({
+          workIndex: work.workIndex,
+          eventIndex: work.eventIndex,
+          passIndex: work.passIndex,
+          attachment: attachment?.value,
+          ...(fields?.includes('outputs') ? { outputs: outputReads } : {}),
+          ...(fields?.includes('pipeline') ? { pipeline: modelWork.pipeline } : {}),
+          ...(fields?.includes('bindings')
+            ? {
+                bindings: modelWork.bindings,
+                vertexBuffers: modelWork.vertexBuffers,
+                indexBuffer: modelWork.indexBuffer,
+                shaders: modelWork.pipeline.shaders,
+                resourceIds: modelWork.bindings
+                  .map((binding) => binding.resourceId)
+                  .filter((resourceId): resourceId is string => resourceId !== null),
+              }
+            : {}),
+        });
       });
     },
-    async readResource(resourceId, subresource, signal) {
-      if (disposed) return positionError(-1, 0);
+    readResource(resourceId, subresource, signal) {
+      if (disposed) return Promise.resolve(positionError(-1, 0));
       if (signal?.aborted) {
-        return debugFailure('readback-failed', {
-          stage: 'readback',
-          cause: 'readback was aborted',
-        });
+        return Promise.resolve(
+          debugFailure('readback-failed', {
+            stage: 'readback',
+            cause: 'readback was aborted',
+          }),
+        );
       }
-      const ready = await resetAndPrepare();
-      if (!ready.ok) return ready;
-      return readOutput(context, { resourceId, ...(subresource ? { subresource } : {}) });
+      return serialize(async () => {
+        if (disposed) return positionError(-1, 0);
+        if (signal?.aborted) {
+          return debugFailure('readback-failed', {
+            stage: 'readback',
+            cause: 'readback was aborted',
+          });
+        }
+        const ready = await resetAndPrepare();
+        if (!ready.ok) return ready;
+        return readOutput(context, { resourceId, ...(subresource ? { subresource } : {}) });
+      });
     },
-    async readResourceAtWork(resourceId, workIndex, subresource, signal) {
-      if (disposed) return positionError(workIndex, index.works.length);
+    readResourceAtWork(resourceId, workIndex, subresource, signal) {
+      if (disposed) return Promise.resolve(positionError(workIndex, index.works.length));
       if (signal?.aborted) {
-        return debugFailure('readback-failed', {
-          stage: 'readback',
-          cause: 'readback was aborted',
-        });
+        return Promise.resolve(
+          debugFailure('readback-failed', {
+            stage: 'readback',
+            cause: 'readback was aborted',
+          }),
+        );
       }
-      const work = index.works[workIndex];
-      if (work === undefined || model.works[workIndex] === undefined) {
-        return positionError(workIndex, index.works.length);
-      }
-      const ready = await resetAndPrepare();
-      if (!ready.ok) return ready;
-      const replayed = await replayThroughWork(context, index, work, retained, signal);
-      if (!replayed.ok) return replayed;
-      return withWork(
-        await readOutput(context, { resourceId, ...(subresource ? { subresource } : {}) }),
-        work.workIndex,
-      );
+      return serialize(async () => {
+        if (disposed) return positionError(workIndex, index.works.length);
+        if (signal?.aborted) {
+          return debugFailure('readback-failed', {
+            stage: 'readback',
+            cause: 'readback was aborted',
+          });
+        }
+        const work = index.works[workIndex];
+        if (work === undefined || model.works[workIndex] === undefined) {
+          return positionError(workIndex, index.works.length);
+        }
+        const ready = await resetAndPrepare();
+        if (!ready.ok) return ready;
+        const replayed = await replayThroughWork(context, index, work, retained, signal);
+        if (!replayed.ok) return replayed;
+        return withWork(
+          await readOutput(context, { resourceId, ...(subresource ? { subresource } : {}) }),
+          work.workIndex,
+        );
+      });
     },
-    async readAtWorks(requests, signal) {
-      if (disposed) return positionError(-1, index.works.length);
-      return readAtWorks(host, requests, signal);
+    readAtWorks(requests, signal) {
+      if (disposed) return Promise.resolve(positionError(-1, index.works.length));
+      return serialize(async () => {
+        if (disposed) return positionError(-1, index.works.length);
+        return readAtWorks(host, requests, signal);
+      });
     },
-    async timePasses(signal) {
-      if (disposed) return positionError(-1, index.works.length);
-      return timeReplayPasses(host, signal);
+    timePasses(signal) {
+      if (disposed) return Promise.resolve(positionError(-1, index.works.length));
+      return serialize(async () => {
+        if (disposed) return positionError(-1, index.works.length);
+        return timeReplayPasses(host, signal);
+      });
     },
-    async benchmarkPasses(options, signal) {
-      if (disposed) return positionError(-1, index.works.length);
-      return benchmarkReplayPasses(host, options, signal);
+    benchmarkPasses(options, signal) {
+      if (disposed) return Promise.resolve(positionError(-1, index.works.length));
+      return serialize(async () => {
+        if (disposed) return positionError(-1, index.works.length);
+        return benchmarkReplayPasses(host, options, signal);
+      });
     },
-    async compareWith(candidate, options, signal) {
-      if (disposed) return positionError(-1, index.works.length);
-      return compareReplays(session, candidate, options, signal);
+    compareWith(candidate, options, signal) {
+      if (disposed) return Promise.resolve(positionError(-1, index.works.length));
+      return serialize(async () => {
+        if (disposed) return positionError(-1, index.works.length);
+        return compareReplays(session, candidate, options, signal);
+      });
     },
-    async dispose() {
-      if (disposed) return ok(undefined);
-      if (steady !== undefined) destroySteadySnapshot(steady);
-      steady = undefined;
-      const result = table.dispose();
-      disposed = true;
-      prepared = false;
-      return result;
+    dispose() {
+      if (disposed) return Promise.resolve(ok(undefined));
+      return serialize(async () => {
+        if (disposed) return ok(undefined);
+        if (steady !== undefined) destroySteadySnapshot(steady);
+        steady = undefined;
+        const result = table.dispose();
+        disposed = true;
+        prepared = false;
+        return result;
+      });
     },
   };
 
@@ -622,6 +742,7 @@ async function seedTextureInitialData(
     extent.height,
     extent.layerCount,
     event.desc.mipLevelCount ?? 1,
+    event.desc.dimension,
   );
   if (layout === undefined) {
     return eventFailure(

@@ -23,3 +23,25 @@ export {
   reflectVfxRenderer,
   reflectVfxRendererV3,
 } from './reflection.js';
+
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+
+/** Descriptor plugin for the build-time code-first VFX compiler. */
+export function vfxCompilerPlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.vfx-compiler',
+      displayName: 'VFX Compiler',
+      realm: 'host',
+      capabilities: ['native-fs'],
+      origin: 'engine',
+      summary: 'Build-time GPU particle, ribbon, trail, and managed VFX shader program compiler.',
+    },
+    {
+      name: 'vfx-compiler',
+      apply() {
+        // Build-time compiler; zero runtime startup work.
+      },
+    },
+  );
+}

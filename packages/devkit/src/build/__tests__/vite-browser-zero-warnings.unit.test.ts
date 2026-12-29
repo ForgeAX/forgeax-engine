@@ -46,8 +46,12 @@ describe('Vite browser client boundary & Rapier WASM URL hygiene', () => {
     await mkdir(pkgDir, { recursive: true });
     await writeFile(join(pkgDir, 'rapier.wasm'), new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
     await writeFile(
+      join(pkgDir, 'rapier-simd.wasm'),
+      new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]),
+    );
+    await writeFile(
       join(pkgDir, 'rapier-simd.mjs'),
-      'export async function init(i){i===void 0&&(i=new URL("rapier_wasm3d_bg.wasm",import.meta.url));return i;}\n',
+      'export async function init(i){i===void 0&&(i=new URL("rapier_wasm3d_bg.wasm",import.meta.url));const s=new URL("./rapier-simd.wasm",import.meta.url);return [i,s];}\n',
     );
     await writeFile(
       join(pkgDir, 'rapier.mjs'),
@@ -97,6 +101,7 @@ describe('Vite browser client boundary & Rapier WASM URL hygiene', () => {
         const content = await readFile(resolve(ownerDir, rel), 'utf8').catch(() => null);
         if (content !== null) {
           expect(content).not.toMatch(/rapier_wasm(?:2d|3d)_bg\.wasm/);
+          expect(content).not.toMatch(/AGFzbQ/);
         }
       }
     }

@@ -1,13 +1,39 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { Materials } from '@forgeax/engine-render-kernel';
 import { terrainSampleHeight, terrainWeightsFromSlopeHeight } from '@forgeax/engine-terrain';
+import { installTerrainAssetHooks, terrainContribution } from '@forgeax/engine-terrain/assets';
 import { describe, expect, it } from 'vitest';
 import { installDefaultAssetDecoders } from '../asset-contributions.js';
 
-describe('default runtime asset decoders include synchronous Terrain cooker', () => {
-  it('creates a runtime Terrain asset via installDefaultAssetDecoders without manual terrainContribution override', () => {
+describe('default runtime asset decoders decouple Terrain cooker', () => {
+  it('requires terrainAssetPlugin() / terrainContribution before creating runtime Terrain assets', () => {
     const assets = new AssetRegistry();
     installDefaultAssetDecoders(assets);
+    try {
+      const grass = assets
+        .create(Materials.standard({ baseColor: [0.18, 0.45, 0.14, 1], roughness: 0.85 }))
+        .unwrap();
+      const missing = assets.create({
+        kind: 'terrain',
+        columns: 2,
+        rows: 2,
+        subsectionVertices: 2,
+        spacing: 2,
+        heights: new Float32Array([0, 0, 0, 0]),
+        weights: new Float32Array([1, 1, 1, 1]),
+        layers: [{ material: grass, blend: 'weight', period: 8 }],
+      });
+      expect(missing.ok).toBe(false);
+    } finally {
+      assets.dispose();
+    }
+  });
+
+  it('creates a runtime Terrain asset once terrainContribution and its hooks are installed', () => {
+    const assets = new AssetRegistry();
+    installTerrainAssetHooks();
+    installDefaultAssetDecoders(assets);
+    assets.installDecoder(terrainContribution.kind, terrainContribution.decoder);
     try {
       const grass = assets
         .create(Materials.standard({ baseColor: [0.18, 0.45, 0.14, 1], roughness: 0.85 }))

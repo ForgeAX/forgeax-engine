@@ -1,17 +1,17 @@
 import {
-  HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL,
-  HDRP_SSAO_DEPTH_CALC_MSAA_WGSL,
-  HDRP_SSAO_DEPTH_CALC_WGSL,
-} from '@forgeax/engine-shader';
-import { describe, expect, it } from 'vitest';
-import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
-import {
   buildGtaoApplyWgsl,
   buildGtaoDenoiseWgsl,
   buildGtaoHorizonWgsl,
-  createGtaoKernelFeature,
   type GtaoNormalEncoding,
   gtaoNormalEncodingCode,
+  HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL,
+  HDRP_SSAO_DEPTH_CALC_MSAA_WGSL,
+  HDRP_SSAO_DEPTH_CALC_WGSL,
+  WGSL_KERNEL_SSAO_FULL_DEPTH,
+} from '@forgeax/engine-shader/srp-gtao';
+import { describe, expect, it } from 'vitest';
+import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
+import {
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
   kernelMat4Multiply,
@@ -21,7 +21,7 @@ import {
   packViewUnprojectParams,
   TemporalHistoryPool,
 } from '../index.js';
-import { WGSL_KERNEL_SSAO_FULL_DEPTH } from '../pipeline/shaders.js';
+import { createGtaoKernelFeature } from '../pipeline/features/gtao-feature.js';
 
 async function renderOverhangCornerGtao(opts: {
   readonly normalEncoding: GtaoNormalEncoding;

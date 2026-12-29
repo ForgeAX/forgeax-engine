@@ -67,7 +67,6 @@ fn lumen_remap_clearcoat(
 
 fn lumen_eval_composite_specular(
   uv: vec2<f32>,
-  gi_p: vec2<i32>,
   wn: vec3<f32>,
   view_dir: vec3<f32>,
   bent_normal_occ: vec3<f32>,
@@ -81,13 +80,17 @@ fn lumen_eval_composite_specular(
   cc_f_env: f32,
   cc_base_atten: f32,
   refl_alpha: f32,
+  refl_on: bool,
   f0: vec3<f32>,
   dfg: vec2<f32>,
   brdf_spec: vec3<f32>,
   brdf_multi: vec3<f32>,
   gi_rgb: vec3<f32>,
 ) -> vec3<f32> {
-  let rough_spec_val = textureLoad(t_rough_spec, gi_p, 0).rgb;
+  let rs_dims = vec2<i32>(textureDimensions(t_rough_spec, 0));
+  let has_rough_spec = rs_dims.x > 1 || rs_dims.y > 1;
+  let rs_p = clamp(vec2<i32>(uv * vec2<f32>(rs_dims)), vec2<i32>(0), rs_dims - vec2<i32>(1));
+  let rough_spec_val = select(gi_rgb, textureLoad(t_rough_spec, rs_p, 0).rgb, has_rough_spec);
   // UE 5.9.0 DiffuseIndirectComposite.usf:205,649: directional cone-cone bent-normal SpecularOcclusion
   // is applied ONLY to RoughSpecularLighting, NEVER to dedicated ray-traced reflections (no double occlusion).
   let spec_ao = lumen_calc_specular_occlusion(wn, roughness, raw_short_ao, view_dir, bent_normal_occ) * mat_ao;
@@ -96,7 +99,7 @@ fn lumen_eval_composite_specular(
 
   var has_traced_refl = false;
   var traced_refl_rgb = rough_spec_occ;
-  if (refl_alpha > 0.001) {
+  if (refl_on && refl_alpha > 0.001) {
     let refl_dims = vec2<i32>(textureDimensions(t_refl, 0));
     let rp = clamp(vec2<i32>(uv * vec2<f32>(refl_dims)), vec2<i32>(0), refl_dims - vec2<i32>(1));
     let refl_tap = textureLoad(t_refl, rp, 0);
@@ -107,7 +110,11 @@ fn lumen_eval_composite_specular(
   }
 
   let gi_rad = gi_rgb * u_lumen.gi_params.x;
-  let eff_alpha = select(0.0, refl_alpha, has_traced_refl);
+  let eff_alpha = select(0.0, refl_alpha, refl_on && has_traced_refl);
+  // When dedicated reflections are disabled (GI=ON / Reflections=OFF), 100% of indirect specular comes
+  // smoothly from Screen Probe / RC rough specular scaled by GI intensity so metals are never pure black.
+  let spec_scale = select(u_lumen.gi_params.x, u_lumen.refl_params.x, refl_on);
+  let multi_scale = select(1.0, u_lumen.refl_params.x, refl_on);
   if (is_clearcoat) {
     // UE 5.9.0 ClearCoatCommon.ush:60-75 ClearCoatLayerCombine + DiffuseIndirectComposite.usf:261-264:
     // Bottom layer consumes occluded rough specular attenuated by (1 - F_cc); top layer consumes
@@ -115,12 +122,13 @@ fn lumen_eval_composite_specular(
     let cc_spec_ao = lumen_calc_specular_occlusion(wn, cc_rough, raw_short_ao, view_dir, bent_normal_occ) * mat_ao;
     let top_rad = mix(rough_spec_val * cc_spec_ao, traced_refl_rgb, eff_alpha);
     let bottom_spec = f0 * dfg.x + vec3<f32>(dfg.y * saturate(50.0 * f0.g) * (1.0 - cc_factor));
-    let bottom_lobe = rough_spec_occ * bottom_spec + gi_rad * brdf_multi * combined_ao;
-    let top_lobe = top_rad * cc_f_env;
-    return (bottom_lobe * cc_base_atten + top_lobe) * u_lumen.refl_params.x;
+    let bottom_lobe =
+      rough_spec_occ * bottom_spec * spec_scale + gi_rad * brdf_multi * combined_ao * multi_scale;
+    let top_lobe = top_rad * cc_f_env * spec_scale;
+    return bottom_lobe * cc_base_atten + top_lobe;
   }
   let spec_rad = mix(rough_spec_occ, traced_refl_rgb, eff_alpha);
-  return (spec_rad * brdf_spec + gi_rad * brdf_multi * combined_ao) * u_lumen.refl_params.x;
+  return spec_rad * brdf_spec * spec_scale + gi_rad * brdf_multi * combined_ao * multi_scale;
 }
 
 struct CompositeEval {
@@ -155,7 +163,7 @@ fn lumen_eval_composite(in: VsOut, separate_sss: bool) -> CompositeEval {
   }
   let wn = lumen_decode_normal(raw_n, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
   let wp = lumen_reconstruct_world(in.uv, depth, u_lumen.inv_view_proj);
-  let view_dir = normalize(u_lumen.cam_pos_maxdist.xyz - wp);
+  let view_dir = lumen_safe_normalize(u_lumen.cam_pos_maxdist.xyz - wp, wn);
   let shading_model = u32(max(raw_n4.w, 0.0) + 0.5);
 
   let diff_dims = vec2<i32>(textureDimensions(t_diffuse, 0));
@@ -193,7 +201,7 @@ fn lumen_eval_composite(in: VsOut, separate_sss: bool) -> CompositeEval {
   let cc_rough = clamp(aux.y, 0.04, 1.0);
   let max_rough = max(u_lumen.refl_params.y, 0.08);
   let trace_rough = select(roughness, cc_rough, is_clearcoat);
-  let refl_alpha = saturate((max_rough - trace_rough) / 0.12);
+  let refl_alpha = select(0.0, saturate((max_rough - trace_rough) / 0.12), refl_on);
 
   let ndv = max(dot(wn, view_dir), 0.0);
   var eff_albedo = albedo;
@@ -254,11 +262,13 @@ fn lumen_eval_composite(in: VsOut, separate_sss: bool) -> CompositeEval {
       out_rgb += gi_irr * diff_col;
     }
   }
-  if (refl_on && mode_code > 0u) {
+  // UE 5.9.0 DiffuseIndirectComposite.usf:257-269: whenever GI is active (mode_code > 0u),
+  // ALWAYS evaluate and composite Rough Specular; gate only dedicated ray-traced reflections behind refl_on.
+  if (mode_code > 0u) {
     out_rgb += lumen_eval_composite_specular(
-      in.uv, gi_p, wn, view_dir, bent_normal_occ, raw_short_ao, mat_ao, combined_ao,
+      in.uv, wn, view_dir, bent_normal_occ, raw_short_ao, mat_ao, combined_ao,
       roughness, is_clearcoat, cc_factor, cc_rough, cc_f_env, cc_base_atten, refl_alpha,
-      f0, dfg, brdf_spec, brdf_multi, gi_val.rgb,
+      refl_on, f0, dfg, brdf_spec, brdf_multi, gi_val.rgb,
     );
   }
   return CompositeEval(vec4<f32>(out_rgb, base_col.a), vec4<f32>(out_sss_diff, 0.0));

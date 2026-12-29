@@ -251,4 +251,64 @@ describe('generic Transform target playback', () => {
     world.update(0);
     expect([...world.get(target, Transform).unwrap().pos]).toEqual([0, 0, 0]);
   });
+
+  it('isolates reusable player buffers across varying slot counts and nested evaluations', async () => {
+    const world = new World({ assets: new AssetRegistry() });
+    await createWorldContext(world, [scenePlugin()]);
+    await createWorldContext(world, [animationPlugin()]);
+    const clipHandle = runtimeAssetRegistry(world.assets).create(transformClip()).unwrap();
+    const spawnActor = (slots: number, time: number) => {
+      const player = world
+        .spawn(
+          { component: Transform, data: {} },
+          { component: Name, data: { value: 'Root' } },
+          {
+            component: AnimationPlayer,
+            data: {
+              clips: Array.from({ length: slots }, () => clipHandle),
+              times: Array.from({ length: slots }, () => time),
+              weights: Array.from({ length: slots }, () => 1),
+              speeds: Array.from({ length: slots }, () => 1),
+              looping: false,
+            },
+          },
+        )
+        .unwrap() as EntityHandle;
+      const target = world
+        .spawn(
+          { component: Transform, data: {} },
+          { component: Name, data: { value: 'Hip' } },
+          { component: ChildOf, data: { parent: player } },
+          { component: AnimationTargetId, data: { value: TARGET_ID } },
+        )
+        .unwrap() as EntityHandle;
+      expect(bindAnimationTargets(world, player, [target]).ok).toBe(true);
+      return { player, target };
+    };
+    const two = spawnActor(2, 0.1);
+    const one = spawnActor(1, 0.25);
+    const three = spawnActor(3, 0.4);
+    world.update(0.1);
+    expect(world.get(two.player, AnimationPlayer).unwrap().times).toHaveLength(2);
+    expect(world.get(one.player, AnimationPlayer).unwrap().times).toHaveLength(1);
+    expect(world.get(three.player, AnimationPlayer).unwrap().times).toHaveLength(3);
+    expect(world.get(two.player, AnimationPlayer).unwrap().times[0]).toBeCloseTo(0.2);
+    expect(world.get(one.player, AnimationPlayer).unwrap().times[0]).toBeCloseTo(0.35);
+    expect(world.get(three.player, AnimationPlayer).unwrap().times[0]).toBeCloseTo(0.5);
+
+    // Shrinking a 3-slot player to 1 slot still advances times accurately without leaking old slots.
+    world
+      .set(three.player, AnimationPlayer, {
+        clips: [clipHandle],
+        times: [0.2],
+        weights: [1],
+        speeds: [1],
+        looping: false,
+      })
+      .unwrap();
+    world.update(0.1);
+    expect(world.get(three.player, AnimationPlayer).unwrap().times).toHaveLength(1);
+    expect(world.get(three.player, AnimationPlayer).unwrap().times[0]).toBeCloseTo(0.3);
+    expect(world.get(two.player, AnimationPlayer).unwrap().times[0]).toBeCloseTo(0.3);
+  });
 });

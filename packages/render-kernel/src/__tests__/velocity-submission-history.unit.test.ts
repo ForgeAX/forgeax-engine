@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   type BufferId,
-  createSceneVelocityKernelFeature,
   FrameRecorder,
   KernelCustomVelocityTracker,
   type KernelPipelineTargets,
@@ -12,6 +11,7 @@ import {
   ok,
   type SkinVelBufferApi,
 } from '../index.js';
+import { createSceneVelocityKernelFeature } from '../pipeline/features/scene-velocity-feature.js';
 
 function makeIdentityMat4(): Float32Array {
   return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -158,7 +158,7 @@ describe('Velocity submission history and batch settlement', () => {
   });
 
   it('StandardSceneRenderer: defers onFrameSubmitted until outermost endFrameBatch and skips on abort/pending-pipelines', () => {
-    const { kernel, setNextStatus } = makeMockKernel();
+    const { kernel, setNextStatus, raw } = makeMockKernel();
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       headless: true,
       outputFormat: 'rgba8unorm',
@@ -220,6 +220,23 @@ describe('Velocity submission history and batch settlement', () => {
       renderer.endFrameBatch().unwrap();
       expect(submitted).toHaveBeenCalledTimes(1);
       expect(discarded).toHaveBeenCalledTimes(3);
+
+      // A pending receipt for the aborted view must not block the next batch.
+      const submit = raw.submitFrame.getMockImplementation();
+      if (!submit) throw new Error('Missing submitFrame fixture');
+      renderer.beginFrameBatch();
+      raw.submitFrame.mockImplementationOnce(() => {
+        renderer.abortFrameBatch();
+        renderer.beginFrameBatch();
+        return submit();
+      });
+      setNextStatus('pending-pipelines');
+      renderer.renderCompositeFrame({ width: 16, height: 16, camera: cam }).unwrap();
+      setNextStatus('ready');
+      renderer.renderCompositeFrame({ width: 16, height: 16, camera: cam }).unwrap();
+      renderer.endFrameBatch().unwrap();
+      expect(discarded).toHaveBeenCalledTimes(4);
+      expect(submitted).toHaveBeenCalledTimes(2);
     } finally {
       renderer.dispose();
     }

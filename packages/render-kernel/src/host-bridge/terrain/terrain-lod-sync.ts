@@ -4,20 +4,27 @@
 
 import type { AssetHandle, TerrainAsset } from '@forgeax/engine-types';
 import {
+  computeTerrainSectionLodPlan,
+  type TerrainSectionLodPlan,
+  terrainLodDistanceScale,
+  terrainMaxLodForSubsection,
+} from './terrain-lod-mesh.js';
+import {
   collectSubmittedTerrainSections,
   getKernelTerrainHooks,
   type SubmittedTerrainSectionLike as SubmittedTerrainSection,
 } from './terrain-sync.js';
 
-type World = Parameters<typeof collectSubmittedTerrainSections>[0];
+export {
+  buildTerrainSectionLodMeshData,
+  computeTerrainSectionLodPlan,
+  type TerrainSectionLodPlan,
+  terrainLodDistanceScale,
+  terrainMaxLodForSubsection,
+  terrainSectionSeamMask,
+} from './terrain-lod-mesh.js';
 
-export interface TerrainSectionLodPlan {
-  readonly sectionIndex: number;
-  readonly lod: number;
-  /** Clamped neighbor LODs in `[north (-Z), east (+X), south (+Z), west (-X)]` order. */
-  readonly neighbors: readonly [number, number, number, number];
-  readonly distanceToCamera: number;
-}
+type World = Parameters<typeof collectSubmittedTerrainSections>[0];
 
 interface AssetSnapshotLike {
   read<T>(handle: number): { readonly ok: true; readonly value: T } | { readonly ok: false };
@@ -43,95 +50,18 @@ function readTerrainAsset(world: World, handle: AssetHandle): TerrainAsset | und
   }
 }
 
-/** Computes the maximum supported power-of-two LOD for a section vertex grid `n`. */
-export function terrainMaxLodForSubsection(subsectionVertices: number): number {
-  const n = Math.max(2, subsectionVertices | 0);
-  return Math.max(0, Math.floor(Math.log2(n - 1)) - 1);
-}
-
-/**
- * Selects per-section camera-distance LODs and enforces the 4-neighbor crack-free invariant
- * (`|lod(a) - lod(b)| <= 1`) across all sections of a `TerrainAsset`.
- */
-export function computeTerrainSectionLodPlan(
-  asset: TerrainAsset,
-  translation: readonly [number, number, number],
-  cameraPos: readonly [number, number, number],
-  lodDistanceScale = 1.0,
-): readonly TerrainSectionLodPlan[] {
-  const step = Math.max(1, (asset.subsectionVertices | 0) - 1);
-  const cols = Math.max(1, Math.round(Math.max(1, (asset.columns | 0) - 1) / step));
-  const rows = Math.max(1, Math.round(Math.max(1, (asset.rows | 0) - 1) / step));
-  const sectionWidth = Math.max(1, step * asset.spacing);
-  const maxLod = terrainMaxLodForSubsection(asset.subsectionVertices);
-  const count = asset.sections.length;
-  const rawLods = new Int32Array(count);
-  const dists = new Float32Array(count);
-  const scale = Number.isFinite(lodDistanceScale) && lodDistanceScale > 0 ? lodDistanceScale : 1;
-
-  for (let i = 0; i < count; i++) {
-    const sec = asset.sections[i];
-    if (sec === undefined) continue;
-    const cx = translation[0] + sec.x + sectionWidth * 0.5;
-    const cz = translation[2] + sec.z + sectionWidth * 0.5;
-    const dist = Math.hypot(cameraPos[0] - cx, cameraPos[2] - cz);
-    dists[i] = dist;
-    const ratio = dist / (sectionWidth * 1.5 * scale);
-    const desired = ratio <= 1 ? 0 : Math.floor(Math.log2(ratio));
-    rawLods[i] = Math.max(0, Math.min(maxLod, desired));
-  }
-
-  const readNeighbor = (idx: number, fallback: number): number =>
-    idx >= 0 && idx < count ? (rawLods[idx] as number) : fallback;
-
-  // Iterative neighbor relaxation guarantees adjacent sections differ by at most 1 LOD level.
-  for (let pass = 0; pass < maxLod; pass++) {
-    let changed = false;
-    for (let i = 0; i < count; i++) {
-      const gx = i % cols;
-      const gz = Math.floor(i / cols);
-      let cur = rawLods[i] as number;
-      if (gz > 0) cur = Math.min(cur, readNeighbor((gz - 1) * cols + gx, cur) + 1);
-      if (gx + 1 < cols) cur = Math.min(cur, readNeighbor(gz * cols + gx + 1, cur) + 1);
-      if (gz + 1 < rows) cur = Math.min(cur, readNeighbor((gz + 1) * cols + gx, cur) + 1);
-      if (gx > 0) cur = Math.min(cur, readNeighbor(gz * cols + gx - 1, cur) + 1);
-      if (cur < (rawLods[i] as number)) {
-        rawLods[i] = cur;
-        changed = true;
-      }
-    }
-    if (!changed) break;
-  }
-
-  const plans: TerrainSectionLodPlan[] = [];
-  for (let i = 0; i < count; i++) {
-    const gx = i % cols;
-    const gz = Math.floor(i / cols);
-    const selfLod = rawLods[i] as number;
-    const nLod = gz > 0 ? readNeighbor((gz - 1) * cols + gx, selfLod) : selfLod;
-    const eLod = gx + 1 < cols ? readNeighbor(gz * cols + gx + 1, selfLod) : selfLod;
-    const sLod = gz + 1 < rows ? readNeighbor((gz + 1) * cols + gx, selfLod) : selfLod;
-    const wLod = gx > 0 ? readNeighbor(gz * cols + gx - 1, selfLod) : selfLod;
-    plans.push({
-      sectionIndex: i,
-      lod: selfLod,
-      neighbors: [nLod, eLod, sLod, wLod],
-      distanceToCamera: dists[i] as number,
-    });
-  }
-  return plans;
-}
-
 /**
  * Enhances `collectSubmittedTerrainSections(world)` with camera-distance LOD and 4-neighbor
- * LOD tuples so `querySubmittedTerrainHeight` matches live terrain LOD state on `KernelRenderHost`.
+ * `[west, east, north, south]` LOD tuples matching `EcsTerrainSync`'s exact LOD gating so
+ * `querySubmittedTerrainHeight` aligns with live rendered terrain on `KernelRenderHost`.
  */
 export function collectSubmittedTerrainSectionsWithLod(
   world: World,
   cameraPos: readonly [number, number, number],
+  enableLod = true,
 ): readonly SubmittedTerrainSection[] {
   const base = collectSubmittedTerrainSections(world);
-  if (base.length === 0) return base;
+  if (base.length === 0 || !enableLod) return base;
 
   const plansByEntity = new Map<number, readonly TerrainSectionLodPlan[]>();
   const tc =
@@ -140,14 +70,29 @@ export function collectSubmittedTerrainSectionsWithLod(
   const q = world.query({ read: [tc] });
   if (q.ok) {
     q.value.forEach((row) => {
-      const handle = row.get(tc).asset as unknown as AssetHandle;
+      const comp = row.get(tc) as {
+        readonly asset: number;
+        readonly lod0Diameter?: number;
+        readonly forcedLod?: number;
+      };
+      const handle = comp.asset as unknown as AssetHandle;
       const asset = readTerrainAsset(world, handle);
       if (asset === undefined) return;
+      const forcedLod = comp.forcedLod ?? -1;
+      const maxLod = terrainMaxLodForSubsection(asset.subsectionVertices);
+      const multiSection = asset.sections.length > 1;
+      if (maxLod <= 0 || (forcedLod < 0 && !multiSection)) return;
       const matching = base.find((sec) => sec.entity === Number(row.entity));
       const translation = matching?.translation ?? ([0, 0, 0] as const);
       plansByEntity.set(
         Number(row.entity),
-        computeTerrainSectionLodPlan(asset, translation, cameraPos),
+        computeTerrainSectionLodPlan(
+          asset,
+          translation,
+          cameraPos,
+          terrainLodDistanceScale(comp.lod0Diameter),
+          forcedLod,
+        ),
       );
     });
   }

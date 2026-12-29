@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { definePackageId, executePackBuild } from '@forgeax/engine-pack/source';
-import { type Model, sel } from '@forgeax/engine-modeling';
+import { type Model, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, recordingSessions } from '../../case/record';
 import { BRACKET_DEFAULTS, buildBracket } from '../bracket';

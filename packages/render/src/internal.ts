@@ -102,7 +102,7 @@ export {
   validateGraphTargetCaptureReadback,
 } from '@forgeax/engine-render-kernel';
 export { renderMaterialContext } from './bridge/asset-bridge';
-export { type ExtractedCloudLayer, extractStandardCloudLayer } from './cloud/extract';
+export { activeCloudOwner } from './cloud/extract';
 export { MESH_DRAW_PARAMETER_FLOATS, validateChannelMask } from './components/index';
 export {
   captureFeatureSourceAssetVersion,

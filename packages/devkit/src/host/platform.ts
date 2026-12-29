@@ -92,12 +92,17 @@ export async function writeBrowserClipboard(
 /** Browser document ownership, independent of panel placement. */
 export function createBrowserFrame(document: Document, url: string): FrontendFrame {
   const element = document.createElement('iframe');
-  element.allow = 'autoplay; fullscreen';
+  element.allow = 'autoplay; fullscreen; cross-origin-isolated';
   element.src = url;
   return {
     element,
     ready: Promise.resolve(),
     async dispose() {
+      try {
+        element.src = 'about:blank';
+      } catch {
+        /* Fake DOM elements in tests may reject navigation assignments. */
+      }
       element.remove();
     },
   };

@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 
@@ -134,6 +135,7 @@ describe('transparent distance sort (dawn)', () => {
     let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
       host = await createKernelCompatRenderer(mockCanvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         outputFormat: 'rgba8unorm',
         bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL },
       });

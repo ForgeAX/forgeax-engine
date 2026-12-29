@@ -1,5 +1,5 @@
 import { addSupportLoops, rotateMatrix } from '@forgeax/engine-modeling/recipes';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 
 /**
  * C-114 subdivision route: a 40 degree crease across a panel, subdivided twice with

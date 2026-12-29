@@ -13,6 +13,8 @@ import {
   perspective,
   type RenderFeature,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
+import { installRhiDebugHostHooks } from '@forgeax/engine-rhi-debug';
 import { MorphWeights, Transform } from '@forgeax/engine-scene';
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import { ok, type MaterialAsset } from '@forgeax/engine-types';
@@ -46,7 +48,9 @@ const entry: ExecutionBootstrapEntry = (data) => {
     },
   };
   return {
+    installRhiDebug: installRhiDebugHostHooks,
     features: [feature],
+    renderPlugins: [standard3dBrowserPlugin()],
     configureRenderer(renderer) {
       renderer.subscribe((event) => {
         if (event.kind === 'error' && renderErrors.length < 10)

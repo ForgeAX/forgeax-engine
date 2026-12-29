@@ -1,4 +1,3 @@
-__FX_TPL_0__
 @group(2) @binding(8) var t_light_function_atlas: texture_2d<f32>;
 @group(2) @binding(9) var<storage, read> s_light_function_info: array<LightFunctionAtlasLightInfo>;
 struct SceneLightModifier {
@@ -12,39 +11,33 @@ struct SceneLightModifier {
 @group(2) @binding(12) var<storage, read> s_light_modifiers: array<SceneLightModifier>;
 @group(2) @binding(13) var s_light_modifier: sampler;
 @group(2) @binding(15) var t_cloud_shadow: texture_2d<f32>;
-// Beer-Lambert transmittance of the cloud layer toward the light it shadows, at a surface point.
-// The map column is (front depth km, mean extinction per m, total optical depth); see
-// forgeax_cloud::shadow in the shader package, whose receiver this follows.
-fn kernel_cloud_shadow(to_light: vec3<f32>, world_pos: vec3<f32>) -> f32 {
-  let strength = u_view.cloud_shadow_up.w;
-  let map_dir = u_view.cloud_shadow_dir.xyz;
-  if (__FX_SIMPLE_VIEW__ || strength <= 0.0 || dot(to_light, map_dir) < 0.999) {
-    return 1.0;
+// The larger square is on the left of the two-light atlas. A single map
+// keeps its explicit basis. A pair shares the same directional projection
+// construction as projectCloudMap in the renderer.
+fn kernel_cloud_shadow(to_light: vec3f, world_pos: vec3f) -> f32 {
+  let origin = u_view.cloud_shadow_origin;
+  let direction = u_view.cloud_shadow_dir;
+  if direction.w <= 0.0 {
+    if u_view.cloud_shadow_up.w <= 0.0 || dot(to_light,direction.xyz) < 0.999 { return 1.0; }
+    return cloud_shadow_visibility(t_cloud_shadow,world_pos,
+      vec4f(origin.xyz,u_view.cloud_shadow_right.w),
+      u_view.cloud_shadow_right.xyz,u_view.cloud_shadow_up.xyz,origin.w,u_view.cloud_shadow_up.w);
   }
-  let offset = world_pos - u_view.cloud_shadow_origin.xyz;
-  let uv = vec2<f32>(dot(offset, u_view.cloud_shadow_right.xyz), dot(offset, u_view.cloud_shadow_up.xyz))
-    / u_view.cloud_shadow_origin.w + vec2<f32>(0.5);
-  if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
-    return 1.0;
-  }
-  let dims = vec2<i32>(textureDimensions(t_cloud_shadow));
-  let texel = uv * vec2<f32>(dims) - vec2<f32>(0.5);
-  let base = vec2<i32>(floor(texel));
-  let frac = fract(texel);
-  let last = dims - vec2<i32>(1);
-  let a = textureLoad(t_cloud_shadow, clamp(base, vec2<i32>(0), last), 0).xyz;
-  let b = textureLoad(t_cloud_shadow, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last), 0).xyz;
-  let c = textureLoad(t_cloud_shadow, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last), 0).xyz;
-  let d = textureLoad(t_cloud_shadow, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last), 0).xyz;
-  // 65024 in the first lane marks a column the map could not encode: no occlusion known.
-  if (max(max(a.x, b.x), max(c.x, d.x)) >= 65024.0) {
-    return 1.0;
-  }
-  let column = mix(mix(a, b, frac.x), mix(c, d, frac.x), frac.y);
-  let depth_m = clamp(dot(offset, -map_dir), 0.0, max(u_view.cloud_shadow_right.w, 0.0));
-  let path_m = max(0.0, depth_m - column.x * 1000.0);
-  let tau = min(column.z, column.y * path_m);
-  return mix(1.0, exp(-tau), saturate(strength));
+  let second = dot(to_light,direction.xyz) > dot(to_light,u_view.cloud_shadow_right.xyz);
+  let light = select(u_view.cloud_shadow_right,direction,second);
+  if dot(to_light,light.xyz) < 0.999 { return 1.0; }
+  let placement = select(origin,u_view.cloud_shadow_up,second);
+  let reference = select(vec3f(0,1,0),vec3f(1,0,0),abs(light.y)>0.99);
+  let right = normalize(cross(reference,light.xyz));
+  let up = cross(light.xyz,right);
+  let delta = world_pos-placement.xyz;
+  let uv = cloud_shadow_uv(delta,right,up,placement.w);
+  let dims = vec2i(textureDimensions(t_cloud_shadow));
+  let x = select(0,dims.y,second);
+  let size = select(dims.y,dims.x-dims.y,second);
+  let column = cloud_shadow_load_region(t_cloud_shadow,uv,vec2i(x,0),vec2i(size));
+  let tau = cloud_shadow_optical_depth(column,clamp(dot(delta,-light.xyz),0.0,placement.w));
+  return saturate(mix(1.0,exp(-tau),light.w));
 }
 fn kernel_light_function(light_index: u32, world_pos: vec3<f32>) -> vec3<f32> {
   let index = light_index + 1u;

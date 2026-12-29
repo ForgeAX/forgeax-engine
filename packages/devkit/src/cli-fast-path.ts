@@ -1,6 +1,12 @@
+import { readFileSync } from 'node:fs';
 import { lstat, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import type { ArtifactRef, ToolCommandHelp, ToolJsonSchema } from '@forgeax/engine-tool-runtime';
+import type {
+  ArtifactRef,
+  ToolCommandHelp,
+  ToolJsonSchema,
+  ToolTerminal,
+} from '@forgeax/engine-tool-runtime';
 import { animationPlaybackSchema } from './animation-playback.js';
 import { compactCliResult } from './cli-presentation.js';
 import { executionWorkersSchema } from './execution-workers.js';
@@ -104,15 +110,16 @@ const objSchema = (
 const rootProp = { root: strSchema };
 const rootOnlySchema = objSchema(rootProp);
 const rootJsonSchema = objSchema({ ...rootProp, json: boolSchema });
+const readyTimeoutMsSchema: ToolJsonSchema = {
+  type: 'integer',
+  minimum: 0,
+  description:
+    'Wait up to this many milliseconds for a reloading, replaced, or busy live runtime before running; 0 fails immediately. Default 120000.',
+};
 const liveReadyProps: Readonly<Record<string, ToolJsonSchema>> = {
   ...rootProp,
   revision: strSchema,
-  readyTimeoutMs: {
-    type: 'integer',
-    minimum: 0,
-    description:
-      'Wait up to this many milliseconds for a reloading, replaced, or busy live runtime before running; 0 fails immediately. Default 120000.',
-  },
+  readyTimeoutMs: readyTimeoutMsSchema,
 };
 const readyLiveOnlySchema = objSchema(liveReadyProps);
 const cameraVecSchema: ToolJsonSchema = { type: 'array', items: numSchema, minItems: 3 };
@@ -520,6 +527,59 @@ const STATIC_BUILTIN_HELP: Readonly<Record<string, ToolCommandHelp>> = {
     ),
     { example: { kind: 'scene', guid: '<scene guid from asset list --type scene>' } },
   ),
+  'rhi capture': staticLeafHelp(
+    'rhi capture',
+    'rhi.capture',
+    'Capture the next frame and return one rhi-tape ArtifactRef.',
+    'host',
+    objSchema({
+      ...rootProp,
+      readyTimeoutMs: readyTimeoutMsSchema,
+      output: strSchema,
+      json: boolSchema,
+    }),
+  ),
+  'profile capture': staticLeafHelp(
+    'profile capture',
+    'Profile capture',
+    'Captures one bounded CPU profile from a live App host.',
+    'host',
+    objSchema({
+      ...rootProp,
+      readyTimeoutMs: readyTimeoutMsSchema,
+      ...propMap(strSchema, 'output revision'),
+      ...propMap(intSchema, 'frameLimit eventLimit'),
+      json: boolSchema,
+    }),
+  ),
+  'backend start': staticLeafHelp(
+    'backend start',
+    'Engine backend start',
+    'start the Engine workspace backend independently of browsers and runs.',
+    'build',
+    objSchema({ ...rootProp, hostPack: strSchema }),
+  ),
+  'backend status': staticLeafHelp(
+    'backend status',
+    'Engine backend status',
+    'status the Engine workspace backend independently of browsers and runs.',
+    'build',
+    rootOnlySchema,
+  ),
+  'backend stop': staticLeafHelp(
+    'backend stop',
+    'Engine backend stop',
+    'stop the Engine workspace backend independently of browsers and runs.',
+    'build',
+    rootOnlySchema,
+  ),
+  'project view': staticLeafHelp(
+    'project view',
+    'Open project in View',
+    'Starts the installed Engine View and opens the selected project.',
+    'build',
+    rootOnlySchema,
+  ),
 };
 
 function parseSwitchValue(inline: string | undefined): boolean | undefined {
@@ -870,4 +930,512 @@ export async function runFastPathCli(
   } finally {
     await ignoreProjectStateFast(parsed.root);
   }
+}
+
+interface ParsedResidentCli {
+  readonly path: readonly string[];
+  readonly root: string;
+  readonly json: boolean;
+  readonly tree: boolean;
+  readonly detail: boolean;
+  readonly helpRequested: boolean;
+  readonly input?: unknown;
+  readonly args: Record<string, unknown>;
+}
+
+function camelFlagKey(flag: string): string {
+  return flag.slice(2).replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
+}
+
+function parseResidentInput(raw: string, root: string, named: boolean): unknown {
+  if (named) throw new Error('--input cannot be combined with named command flags');
+  let source = raw === '-' ? readFileSync(0, 'utf8') : raw;
+  try {
+    if (raw !== '-') return JSON.parse(source) as unknown;
+  } catch {
+    source = readFileSync(resolve(root, raw), 'utf8');
+  }
+  if (source.trim().length === 0) throw new Error('JSON input is empty');
+  return JSON.parse(source) as unknown;
+}
+
+interface ResidentCliState {
+  readonly path: string[];
+  readonly args: Record<string, unknown>;
+  readonly switches: { json: boolean; tree: boolean; detail: boolean };
+  root: string;
+  inputRaw: string | undefined;
+  named: boolean;
+}
+
+function consumeResidentFlagToken(
+  token: string,
+  following: string | undefined,
+  helpRequested: boolean,
+  state: ResidentCliState,
+): number {
+  const equals = token.indexOf('=');
+  const flag = equals < 0 ? token : token.slice(0, equals);
+  const inline = equals < 0 ? undefined : token.slice(equals + 1);
+  if (flag === '--help') {
+    state.args.help = parseBoolSwitch(flag, inline);
+    return 0;
+  }
+  const key = flag.slice(2);
+  if (Object.hasOwn(state.switches, key)) {
+    state.switches[key as keyof typeof state.switches] = parseBoolSwitch(flag, inline);
+    return 0;
+  }
+  const selectsInput = flag === '--root' || flag === '--input';
+  if (helpRequested && !selectsInput) throw new Error(`unknown help flag ${flag}`);
+  const value = inline ?? (following?.startsWith('--') ? undefined : following);
+  const consumedNext = inline === undefined && value !== undefined ? 1 : 0;
+  if (selectsInput) {
+    if (value === undefined) throw new Error(`${flag} requires a value`);
+    if (flag === '--root') state.root = value;
+    else state.inputRaw = value;
+  } else {
+    state.args[camelFlagKey(flag)] = value ?? true;
+    state.named = true;
+  }
+  return consumedNext;
+}
+
+function parseResidentCliArgs(argv: readonly string[]): ParsedResidentCli {
+  const helpRequested = argv[0] === 'help';
+  const state: ResidentCliState = {
+    path: [],
+    args: {},
+    switches: { json: false, tree: false, detail: false },
+    root: process.cwd(),
+    inputRaw: undefined,
+    named: false,
+  };
+  for (let index = helpRequested ? 1 : 0; index < argv.length; index++) {
+    const token = argv[index] as string;
+    if (token === '-h') {
+      state.args.help = true;
+      continue;
+    }
+    if (!token.startsWith('--')) {
+      if (helpRequested) state.path.push(...token.split(/\s+/).filter(Boolean));
+      else state.path.push(token);
+      continue;
+    }
+    index += consumeResidentFlagToken(token, argv[index + 1], helpRequested, state);
+  }
+  return {
+    path: state.path,
+    args: state.args,
+    root: resolve(state.root),
+    ...state.switches,
+    helpRequested,
+    ...(state.inputRaw === undefined
+      ? {}
+      : { input: parseResidentInput(state.inputRaw, state.root, state.named) }),
+  };
+}
+
+function strictSchema(schema: ToolJsonSchema | undefined): ToolJsonSchema | undefined {
+  if (schema === undefined) return undefined;
+  if (
+    schema.type !== 'object' ||
+    schema.properties === undefined ||
+    schema.additionalProperties !== undefined
+  )
+    return schema;
+  return { ...schema, additionalProperties: false };
+}
+
+function propertyAcceptsNull(property: ToolJsonSchema): boolean {
+  return (
+    property.type === 'null' || (Array.isArray(property.type) && property.type.includes('null'))
+  );
+}
+
+function coerceStructuredJsonArg(
+  key: string,
+  value: string,
+  expected: 'array' | 'object',
+): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error(`--${key} expects JSON`);
+  }
+  const isArr = Array.isArray(parsed);
+  if (expected === 'array' && !isArr) throw new Error(`--${key} expects a JSON array`);
+  if (expected === 'object' && (parsed === null || typeof parsed !== 'object' || isArr)) {
+    throw new Error(`--${key} expects a JSON object`);
+  }
+  return parsed;
+}
+
+function coerceStringSchemaArg(key: string, value: string, property: ToolJsonSchema): unknown {
+  if (value === 'null' && propertyAcceptsNull(property)) return null;
+  if (property.type === 'boolean') {
+    if (value !== 'true' && value !== 'false') throw new Error(`--${key} expects true or false`);
+    return value === 'true';
+  }
+  if (property.type === 'number' || property.type === 'integer') {
+    const num = Number(value);
+    const valid = property.type === 'number' ? Number.isFinite(num) : Number.isSafeInteger(num);
+    if (!valid) {
+      throw new Error(`--${key} expects ${property.type === 'number' ? 'a number' : 'an integer'}`);
+    }
+    return num;
+  }
+  if (property.type === 'array' || property.type === 'object') {
+    return coerceStructuredJsonArg(key, value, property.type);
+  }
+  return value;
+}
+
+export function coerceSchemaArgs(
+  args: Record<string, unknown>,
+  schema: ToolJsonSchema | undefined,
+): Record<string, unknown> {
+  if (schema === undefined || schema.type !== 'object' || schema.properties === undefined) {
+    return args;
+  }
+  const properties = schema.properties ?? {};
+  const output: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args)) {
+    const property = properties[key];
+    if (property === undefined) {
+      throw new Error(
+        `unknown command flag --${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`,
+      );
+    }
+    output[key] = typeof value === 'string' ? coerceStringSchemaArg(key, value, property) : value;
+  }
+  return output;
+}
+
+function terminalToCliResult(command: string, terminal: ToolTerminal<unknown>): UnifiedCliResult {
+  if (terminal.outcome === 'succeeded') {
+    return { ok: true, command, value: terminal.result, artifacts: terminal.artifacts };
+  }
+  return {
+    ok: false,
+    command,
+    artifacts: terminal.artifacts,
+    error: {
+      code:
+        terminal.failure.code === 'tool-domain-failed'
+          ? terminal.failure.detail.code
+          : terminal.failure.code,
+      expected: terminal.failure.expected,
+      hint: terminal.failure.hint,
+      detail:
+        terminal.failure.code === 'tool-domain-failed'
+          ? terminal.failure.detail.payload
+          : terminal.failure.detail,
+    },
+  };
+}
+
+function parseErrorResult(error: unknown, command: string): UnifiedCliResult {
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    ok: false,
+    command,
+    error: {
+      code: 'cli-parse-error',
+      expected: 'a valid command path and input object',
+      hint: message,
+      detail: { message },
+    },
+  };
+}
+
+function fastFailInvalidHelpPath(
+  path: readonly string[],
+  joined: string,
+): UnifiedCliResult | undefined {
+  const invalidSegment = path.find((segment) => !/^[a-z][a-z0-9-]*$/.test(segment));
+  if (invalidSegment === undefined) return undefined;
+  const suggestedSegments = path
+    .flatMap((segment) => segment.split('.'))
+    .filter((segment) => segment.length > 0)
+    .map((segment) => segment.toLowerCase());
+  const hasDot = path.some((segment) => segment.includes('.'));
+  const suggestion =
+    hasDot && suggestedSegments.every((segment) => /^[a-z][a-z0-9-]*$/.test(segment))
+      ? `forgeax help ${suggestedSegments.join(' ')}`
+      : undefined;
+  return {
+    ok: false,
+    command: joined,
+    error: {
+      code: 'tool-command-invalid-path',
+      expected:
+        'lower-case space-separated command path segments (e.g. "help view workspace scene pick")',
+      hint:
+        suggestion !== undefined
+          ? `Command paths use space-separated words instead of dots. Try "${suggestion}".`
+          : `Invalid command path segment "${invalidSegment}": command paths must contain lower-case name segments separated by spaces.`,
+      detail: {
+        path: joined,
+        invalidSegment,
+        ...(suggestion === undefined ? {} : { suggestion }),
+      },
+    },
+  };
+}
+
+type PresentCliResult = (result: UnifiedCliResult, args?: unknown) => UnifiedCliResult;
+
+const DIRECT_DAEMON_COMMANDS = new Set([
+  'backend status',
+  'backend stop',
+  'rhi capture',
+  'profile capture',
+]);
+
+async function runDirectDaemonFastPath(
+  joined: string,
+  parsed: ParsedResidentCli,
+  present: PresentCliResult,
+): Promise<UnifiedCliResult> {
+  let coerced: Record<string, unknown>;
+  try {
+    const leafSchema = strictSchema(
+      STATIC_BUILTIN_HELP[joined]?.leaf?.inputSchema as ToolJsonSchema | undefined,
+    );
+    const namedArgs =
+      leafSchema?.properties?.root === undefined
+        ? parsed.args
+        : { ...parsed.args, root: parsed.args.root ?? parsed.root };
+    coerced = coerceSchemaArgs(namedArgs, leafSchema);
+    if (leafSchema?.properties?.json !== undefined) coerced.json = parsed.json;
+    if (leafSchema !== undefined) {
+      const { parseToolJsonSchema } = await import('@forgeax/engine-tool-runtime');
+      const checked = parseToolJsonSchema(coerced, leafSchema);
+      if (!checked.ok) return parseErrorResult(new Error(checked.error), joined);
+    }
+  } catch (error) {
+    return parseErrorResult(error, joined);
+  }
+  try {
+    if (joined === 'backend status' || joined === 'backend stop') {
+      const backend = await import('./backend-process.js');
+      const value =
+        joined === 'backend status'
+          ? await backend.devKitBackendStatus(parsed.root)
+          : await backend.stopDevKitBackend(parsed.root);
+      return present({ ok: true, command: joined, value, artifacts: [] }, coerced);
+    }
+    const { liveDevControl } = await import('./live-dev.js');
+    const raw = (await liveDevControl(
+      parsed.root,
+      joined === 'rhi capture' ? 'rhi/capture' : 'profile/capture',
+      coerced,
+    )) as RawCommandOutcome;
+    return present(
+      raw.ok
+        ? {
+            ok: true,
+            command: joined,
+            value: raw.value,
+            ...(raw.artifacts === undefined ? {} : { artifacts: raw.artifacts }),
+          }
+        : {
+            ok: false,
+            command: joined,
+            ...(raw.artifacts === undefined ? {} : { artifacts: raw.artifacts }),
+            error: raw.error ?? { code: 'cli-error', hint: 'command failed' },
+          },
+      coerced,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      command: joined,
+      error: {
+        code: 'cli-error',
+        expected: 'the ForgeAX command to complete',
+        hint: message,
+        detail: { message },
+      },
+    };
+  } finally {
+    await ignoreProjectStateFast(parsed.root);
+  }
+}
+
+function findLongestResidentCommand(
+  registry: { help(path: readonly string[]): ToolCommandHelp },
+  path: readonly string[],
+):
+  | { readonly commandPath: readonly string[]; readonly leaf: NonNullable<ToolCommandHelp['leaf']> }
+  | undefined {
+  for (let length = path.length; length > 0; length--) {
+    const candidate = path.slice(0, length);
+    try {
+      const resolved = registry.help(candidate);
+      if (resolved.leaf !== undefined) return { commandPath: candidate, leaf: resolved.leaf };
+    } catch {
+      // Shorten path to check prefix match.
+    }
+  }
+  return undefined;
+}
+
+function resolveResidentCommandArgs(
+  parsed: ParsedResidentCli,
+  commandPath: readonly string[],
+  leaf: NonNullable<ToolCommandHelp['leaf']>,
+  parseToolJsonSchema: (
+    input: unknown,
+    schema: ToolJsonSchema,
+  ) => { readonly ok: boolean; readonly error?: string },
+): { readonly args: unknown; readonly selectedRoot: string } {
+  const command = commandPath.join(' ');
+  if (parsed.path.length > commandPath.length) {
+    throw new Error(
+      `unexpected positional argument for ${command}: ${parsed.path[commandPath.length]}`,
+    );
+  }
+  const effectiveSchema = strictSchema(leaf.inputSchema as ToolJsonSchema | undefined);
+  const namedArgs =
+    effectiveSchema?.properties?.root === undefined
+      ? parsed.args
+      : { ...parsed.args, root: parsed.args.root ?? parsed.root };
+  const args =
+    parsed.input === undefined ? coerceSchemaArgs(namedArgs, effectiveSchema) : parsed.input;
+  const isObjectArgs = args !== null && typeof args === 'object' && !Array.isArray(args);
+  if (effectiveSchema?.properties?.json !== undefined && isObjectArgs) {
+    Object.assign(args, { json: parsed.json });
+  }
+  if (effectiveSchema !== undefined) {
+    const checked = parseToolJsonSchema(args, effectiveSchema);
+    if (!checked.ok) throw new Error(checked.error);
+  }
+  const selectedRoot =
+    isObjectArgs && typeof (args as Record<string, unknown>).root === 'string'
+      ? ((args as Record<string, unknown>).root as string)
+      : parsed.root;
+  return { args, selectedRoot };
+}
+
+function formatResidentCommandError(command: string, error: unknown): UnifiedCliResult {
+  if (
+    error !== null &&
+    typeof error === 'object' &&
+    (error as { code?: unknown }).code === 'operation-history-write-failed'
+  ) {
+    const candidate = error as { expected?: unknown; hint?: unknown; detail?: unknown };
+    return {
+      ok: false,
+      command,
+      error: {
+        code: 'operation-history-write-failed',
+        expected: String(candidate.expected),
+        hint: String(candidate.hint),
+        detail: candidate.detail,
+      },
+    };
+  }
+  return parseErrorResult(error, command);
+}
+
+async function runResidentBackendCommand(
+  parsed: ParsedResidentCli,
+  joined: string,
+  isHelp: boolean,
+  present: PresentCliResult,
+): Promise<UnifiedCliResult | undefined> {
+  const backend = await import('./backend-process.js');
+  if (!backend.hasReadyDevKitBackend(parsed.root)) return undefined;
+
+  let liveContributions: readonly import('@forgeax/engine-tool-runtime').ToolContribution[];
+  try {
+    liveContributions = await backend.discoverDevKitBackendTools(parsed.root);
+  } catch {
+    return undefined;
+  }
+  if (liveContributions.length === 0) return undefined;
+
+  const { createToolCommandRegistry, parseToolJsonSchema } = await import(
+    '@forgeax/engine-tool-runtime'
+  );
+  const registry = createToolCommandRegistry(liveContributions);
+
+  if (isHelp) {
+    try {
+      return present({
+        ok: true,
+        command: joined,
+        value: registry.help(parsed.path, parsed.tree),
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  const matched = findLongestResidentCommand(registry, parsed.path);
+  if (matched === undefined) return undefined;
+  const command = matched.commandPath.join(' ');
+  const contribution = registry.get(matched.commandPath);
+  if (contribution === undefined) return undefined;
+
+  try {
+    const { args, selectedRoot } = resolveResidentCommandArgs(
+      parsed,
+      matched.commandPath,
+      matched.leaf,
+      parseToolJsonSchema,
+    );
+    const { createOperationHistoryStore } = await import('./operation-history.js');
+    const history = await createOperationHistoryStore(selectedRoot);
+    const terminal = await history.track(contribution.descriptor.id, args, () =>
+      backend.runDevKitBackendTool(parsed.root, contribution.descriptor.id, args),
+    );
+    return present(terminalToCliResult(command, terminal), args);
+  } catch (error) {
+    return formatResidentCommandError(command, error);
+  } finally {
+    await ignoreProjectStateFast(parsed.root);
+  }
+}
+
+/**
+ * Direct fast-path for `backend status/stop`, `rhi capture`, `profile capture`,
+ * and live resident-backend commands/help (`view ...`, `engine ...`, `help view ...`).
+ * Avoids Cordis Host startup and project `.pack.ts` scanning when the target owner
+ * is already addressable directly.
+ */
+export async function runResidentFastPathCli(
+  argv: readonly string[],
+  options: UnifiedCliOptions = {},
+): Promise<UnifiedCliResult | undefined> {
+  if (argv.length === 0) return undefined;
+  let parsed: ParsedResidentCli;
+  try {
+    parsed = parseResidentCliArgs(argv);
+  } catch {
+    // Let unified-cli produce the canonical parse error for non-fast-path invocations.
+    return undefined;
+  }
+  if (parsed.path.length === 0) return undefined;
+
+  const present: PresentCliResult = (result, args) =>
+    options.presentation === 'compact' && !parsed.detail
+      ? compactCliResult(result, { root: parsed.root, args, tree: parsed.tree })
+      : result;
+
+  const joined = parsed.path.join(' ');
+  const isHelp = parsed.helpRequested || parsed.args.help === true;
+
+  if (isHelp) {
+    const invalidHelp = fastFailInvalidHelpPath(parsed.path, joined);
+    if (invalidHelp !== undefined) return invalidHelp;
+  }
+  if (!isHelp && parsed.input === undefined && DIRECT_DAEMON_COMMANDS.has(joined)) {
+    return runDirectDaemonFastPath(joined, parsed, present);
+  }
+  return runResidentBackendCommand(parsed, joined, isHelp, present);
 }

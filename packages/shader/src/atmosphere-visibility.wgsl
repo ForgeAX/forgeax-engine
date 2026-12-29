@@ -1,7 +1,7 @@
 #define_import_path forgeax_atmosphere::visibility
 #import forgeax_view::common::{AtmosphereMedium, View}
 #import forgeax_pbr::shadow_pcf::{shadow_sample_compare}
-#import forgeax_cloud::shadow::{cloud_shadow_map_load_rgba, cloud_shadow_receiver_beer_factor, cloud_shadow_uv}
+#import forgeax_cloud::shadow::{cloud_shadow_visibility}
 #ifdef ATMOSPHERE_UTILITY_SHADOWS
 @group(1) @binding(0) var visibilityShadow: texture_depth_2d_array;
 @group(1) @binding(1) var visibilityCompare: sampler_comparison;
@@ -51,24 +51,9 @@ fn atmosphere_directional_visibility(v:View,m:AtmosphereMedium,p:vec3<f32>,depth
 fn atmosphere_visibility_sample(v:View, m:AtmosphereMedium, p:vec3<f32>, depth:texture_depth_2d_array, comparison:sampler_comparison, cloud:texture_2d<f32>, filtering:sampler)->f32 {
   var visibility=atmosphere_directional_visibility(v,m,p,depth,comparison);
   let world=(p-vec3<f32>(0.0,m.originRadius.w,0.0)+m.originRadius.xyz)*1000.0;
-  let strength=select(v.cloudShadowProjection.y,v.cloudShadowRight.w,v.cloudShadowProjection.w>0.5);
-  if strength>0.0 && v.cloudShadowProjection.z<0.5 && v.cloudShadowProjection.x>0.0 {
-    let offset=world-v.cloudShadowOrigin.xyz;
-    let uv=cloud_shadow_uv(offset,v.cloudShadowRight.xyz,v.cloudShadowUp.xyz,v.cloudShadowProjection.x);
-    if v.cloudShadowProjection.w>0.5 {
-      let depthMeters=dot(offset,-normalize(cross(v.cloudShadowRight.xyz,v.cloudShadowUp.xyz)));
-      let farMeters=select(0.0,v.cloudShadowOrigin.w,v.cloudShadowProjection.w>1.5);
-      visibility*=cloud_shadow_receiver_beer_factor(cloud,uv,depthMeters,farMeters,strength);
-    } else if all(uv>=vec2<f32>(0.0)) && all(uv<=vec2<f32>(1.0)) {
-      let column=cloud_shadow_map_load_rgba(cloud,uv,false);
-      var factor=saturate(column.r);
-      if v.cloudShadowRight.w>0.0 && column.r<1.0 {
-        let height=(world.y-v.cloudShadowOrigin.w)/v.cloudShadowRight.w;
-        let remaining=saturate((column.b-height)/max(column.b-column.g,0.0001));
-        factor=exp(-max(column.a,0.0)*remaining);
-      }
-      visibility*=factor;
-    }
+  if v.cloudShadowProjection.z<0.5 {
+    visibility*=cloud_shadow_visibility(cloud,world,v.cloudShadowOrigin,v.cloudShadowRight.xyz,
+      v.cloudShadowUp.xyz,v.cloudShadowProjection.x,v.cloudShadowRight.w);
   }
   return visibility;
 }

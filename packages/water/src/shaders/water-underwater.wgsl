@@ -115,16 +115,35 @@ fn sanitizeHdrColor(color: vec3<f32>) -> vec3<f32> {
   return select(vec3<f32>(0.0), min(color, vec3<f32>(UNDERWATER_HDR_MAX_FINITE)), color >= vec3<f32>(0.0));
 }
 
-fn unprojectNdcToWorld(ndcXY: vec2<f32>, deviceZ: f32) -> vec3<f32> {
-  let clip = vec4<f32>(ndcXY.x, ndcXY.y, deviceZ, 1.0);
-  let worldH = params.invViewProj * clip;
+fn loadSceneDeviceZ(depthPx: vec2<i32>) -> f32 {
+#ifdef WATER_UNDERWATER_MSAA_DEPTH
+  let sampleCount = i32(textureNumSamples(sceneDepthTex));
+  var nearest = 0.0;
+  for (var sampleIndex: i32 = 0; sampleIndex < sampleCount; sampleIndex = sampleIndex + 1) {
+    nearest = max(nearest, textureLoad(sceneDepthTex, depthPx, sampleIndex));
+  }
+  return nearest;
+#else
+  return textureLoad(sceneDepthTex, depthPx, 0);
+#endif
+}
+
+fn unprojectNdcToWorldH(ndcXY: vec2<f32>, deviceZ: f32) -> vec4<f32> {
+  return params.invViewProj * vec4<f32>(ndcXY.x, ndcXY.y, deviceZ, 1.0);
+}
+
+fn perspectiveDivideWorldH(worldH: vec4<f32>) -> vec3<f32> {
   let invW = select(1.0 / worldH.w, 1e6, abs(worldH.w) < 1e-7);
   return worldH.xyz * invW;
 }
 
-// ParticipatingMediaCommon:107-117 — SchlickPhase(G, CosTheta)
-fn evaluateSchlickPhase(g: f32, cosTheta: f32) -> f32 {
-  let k = 1.55 * g - 0.55 * g * g * g;
+fn unprojectNdcToWorld(ndcXY: vec2<f32>, deviceZ: f32) -> vec3<f32> {
+  return perspectiveDivideWorldH(unprojectNdcToWorldH(ndcXY, deviceZ));
+}
+
+// Schlick phase function with direct anisotropy parameter k = Anisotropy
+fn evaluateSchlickPhase(anisotropy: f32, cosTheta: f32) -> f32 {
+  let k = clamp(anisotropy, -0.99, 0.99);
   let factor = max(1.0 + k * cosTheta, 1e-4);
   return (1.0 - k * k) / (UNDERWATER_FOUR_PI * factor * factor);
 }
@@ -240,6 +259,14 @@ fn evaluateWaterSurfaceAtWorldXZ(worldXZ: vec2<f32>) -> WaterSurfaceSample {
     body.fixedVelocityAndZOffset.w;
   var waterDepthM = select(params.waterLevelAndDepthsM.y, body.depthsAndHeight.z, hasBody);
   var flowVelocityXZ = body.fixedVelocityAndZOffset.xz;
+  var hasWaterCoverage = true;
+  let hasBodyBounds = params.wetHardnessAndBodyIndex.z > 0.5;
+  let inFootprint = !hasBodyBounds || (
+    worldXZ.x >= params.bodyBoundsXZ.x &&
+    worldXZ.x <= params.bodyBoundsXZ.z &&
+    worldXZ.y >= params.bodyBoundsXZ.y &&
+    worldXZ.y <= params.bodyBoundsXZ.w
+  );
 
   if (useWaterInfo) {
     let insideZone = abs(localXZ.x) <= extentXZ.x * 0.5 && abs(localXZ.y) <= extentXZ.y * 0.5;
@@ -253,8 +280,9 @@ fn evaluateWaterSurfaceAtWorldXZ(worldXZ: vec2<f32>) -> WaterSurfaceSample {
 
       if (!useFixedZ) {
         if (infoSample.z <= 0.0) {
-          // WaterDataFunctions:203 — empty/excluded texel pushed 2.56 m below GroundHeight
+          // Empty/excluded WaterInfo texel pushed 2.56 m below GroundHeight
           baseWaterYM = groundYM - UNDERWATER_EMPTY_INFO_OFFSET_M;
+          hasWaterCoverage = false;
         } else {
           baseWaterYM = infoSample.z * (waterMax - waterMin) + waterMin +
             body.fixedVelocityAndZOffset.w;
@@ -267,15 +295,11 @@ fn evaluateWaterSurfaceAtWorldXZ(worldXZ: vec2<f32>) -> WaterSurfaceSample {
         let maxVel = select(10.24, body.depthsAndHeight.w, body.depthsAndHeight.w > 0.0);
         flowVelocityXZ = (infoSample.xy - vec2<f32>(0.5)) * (2.0 * maxVel);
       }
-    }
-  } else if (params.wetHardnessAndBodyIndex.z > 0.5) {
-    let inFootprint = worldXZ.x >= params.bodyBoundsXZ.x &&
-      worldXZ.x <= params.bodyBoundsXZ.z &&
-      worldXZ.y >= params.bodyBoundsXZ.y &&
-      worldXZ.y <= params.bodyBoundsXZ.w;
-    if (!inFootprint) {
+    } else if (!inFootprint) {
       return WaterSurfaceSample(baseWaterYM - UNDERWATER_EMPTY_INFO_OFFSET_M, false);
     }
+  } else if (!inFootprint) {
+    return WaterSurfaceSample(baseWaterYM - UNDERWATER_EMPTY_INFO_OFFSET_M, false);
   }
 
   // Evaluate Gerstner wave height at worldXZ (always references @binding(6) waterWaves)
@@ -305,7 +329,7 @@ fn evaluateWaterSurfaceAtWorldXZ(worldXZ: vec2<f32>) -> WaterSurfaceSample {
     }
   }
 
-  return WaterSurfaceSample(baseWaterYM + rawWaveHeightM, waterDepthM > -0.24);
+  return WaterSurfaceSample(baseWaterYM + rawWaveHeightM, hasWaterCoverage);
 }
 
 @fragment
@@ -324,7 +348,7 @@ fn fs_main(input: UnderwaterVertexOutput) -> @location(0) vec4<f32> {
 
   // underwater post-process volume material Exp[110, 111]: unaltered screen UV (0 UV refraction!)
   let rawSceneColor = textureLoad(sceneColorTex, colorPx, 0);
-  let deviceZ = textureLoad(sceneDepthTex, depthPx, 0);
+  let deviceZ = loadSceneDeviceZ(depthPx);
 
   let blendWeight = clamp(params.absorptionAndBlendWeight.w, 0.0, 1.0);
   if (blendWeight <= 1e-5) {
@@ -343,59 +367,76 @@ fn fs_main(input: UnderwaterVertexOutput) -> @location(0) vec4<f32> {
   let screenUv = clamp((input.position.xy - vpMin) / max(vpSize, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
   let ndcXY = vec2<f32>(screenUv.x * 2.0 - 1.0, 1.0 - screenUv.y * 2.0);
 
-  // Reverse-Z planar near-clip world position (z_ndc = 1.0) & ray direction via z_ndc = 0.5
-  let nearWorldPos = unprojectNdcToWorld(ndcXY, 1.0);
-  let midWorldPos = unprojectNdcToWorld(ndcXY, 0.5);
+  // Camera forward axis & virtual observation plane at fixed nearPlaneM (default 0.10 m)
+  let centerNearWS = unprojectNdcToWorld(vec2<f32>(0.0), 1.0);
+  let centerMidWS = unprojectNdcToWorld(vec2<f32>(0.0), 0.5);
+  let centerFwdVec = centerMidWS - centerNearWS;
+  let centerFwdLenSq = dot(centerFwdVec, centerFwdVec);
+  let camFwdWS = select(
+    vec3<f32>(0.0, 0.0, -1.0),
+    centerFwdVec * inverseSqrt(max(centerFwdLenSq, 1e-12)),
+    centerFwdLenSq > 1e-12,
+  );
+
+  let worldNearH = unprojectNdcToWorldH(ndcXY, 1.0);
+  let worldMidH = unprojectNdcToWorldH(ndcXY, 0.5);
+  let hwNearWorldPos = perspectiveDivideWorldH(worldNearH);
+  let midWorldPos = perspectiveDivideWorldH(worldMidH);
   let cameraPosWS = params.cameraPosAndNearM.xyz;
-  let rayVec = midWorldPos - nearWorldPos;
+  let nearPlaneM = max(params.cameraPosAndNearM.w, 1e-3);
+  let rayVec = midWorldPos - hwNearWorldPos;
   let rayLenSq = dot(rayVec, rayVec);
   let rayDir = select(
-    vec3<f32>(0.0, 0.0, -1.0),
+    camFwdWS,
     rayVec * inverseSqrt(max(rayLenSq, 1e-12)),
     rayLenSq > 1e-12,
   );
-  let nearDistM = length(nearWorldPos - cameraPosWS);
+  let rayCos = max(dot(rayDir, camFwdWS), 1e-4);
+  let isPerspective = abs(worldNearH.w - worldMidH.w) > 1e-6;
+  let orthoNearAlongFwdM = dot(hwNearWorldPos - cameraPosWS, camFwdWS);
+  let nearWorldPos = select(
+    hwNearWorldPos + camFwdWS * (nearPlaneM - orthoNearAlongFwdM),
+    cameraPosWS + rayDir * (nearPlaneM / rayCos),
+    isPerspective,
+  );
 
-  // Evaluate exact water surface height at planar near-plane world XZ
+  // Evaluate exact water surface height at virtual near-plane world XZ
   let surfaceSample = evaluateWaterSurfaceAtWorldXZ(nearWorldPos.xz);
   let waterSurfaceYM = surfaceSample.surfaceYM;
 
   let bandWidthM = max(params.meniscusParamsM.x, 1e-5);
   let bandOffset = params.meniscusParamsM.y;
   let wetAlphaM = max(params.meniscusParamsM.z, 1e-5);
-  // V3-NEW-10 fix: never multiply wetRadiusM by length(cam_forward.xz) (preserves meniscus at +-90 deg pitch)
-  let wetRadiusM = max(params.meniscusParamsM.w, 1e-5);
+  let wetRadiusM = max(params.meniscusParamsM.w, 1e-5) * length(camFwdWS.xz);
   let wetHardness = clamp(params.wetHardnessAndBodyIndex.x, 0.0, 0.999);
   let maxDepthM = max(params.fogAmbientColorAndMaxDepthM.w, 1.0);
 
   let submergedNearM = waterSurfaceYM - nearWorldPos.y;
-  let cameraSubmergedM = waterSurfaceYM - cameraPosWS.y;
 
-  // Scene hit distance from camera eye (deviceZ == 0 in Reverse-Z means sky / far clear)
+  // Linear view-plane depth ViewZ (deviceZ == 0 in Reverse-Z means sky / far clear)
   var sceneDistM = maxDepthM;
   if (deviceZ > 1e-7) {
     let hitWorldPos = unprojectNdcToWorld(ndcXY, deviceZ);
-    sceneDistM = length(hitWorldPos - cameraPosWS);
+    sceneDistM = max(dot(hitWorldPos - cameraPosWS, camFwdWS), 0.0);
   }
 
-  // underwater post-process volume material Exp[40, 57, 58] + V3-NEW-10 shallow-dive upward-view guard:
-  // Cap ray distance in water when looking upward out of the water surface so sky/above-water geometry
-  // never accumulates infinite underwater absorption.
+  // Trust post-water sceneDepth when deviceZ > 1e-7 outside near-clip surface crossings;
+  // apply horizontal-plane exitViewZM fallback only for open-sky pixels (deviceZ <= 1e-7)
+  // or when the upward water-surface exit lies at or behind the hardware near clip plane.
+  let hwNearViewZM = max(dot(hwNearWorldPos - cameraPosWS, camFwdWS), nearPlaneM);
+
   var underwaterAlpha = 0.0;
   var inWaterDistM = 0.0;
-  if (submergedNearM >= -wetAlphaM) {
+  if (surfaceSample.valid && submergedNearM >= -wetAlphaM) {
     underwaterAlpha = clamp((submergedNearM + wetAlphaM) / wetAlphaM, 0.0, 1.0);
     var cappedDistM = sceneDistM;
-    if (waterSurfaceYM > nearWorldPos.y && rayDir.y > 1e-4) {
-      let exitDistM = nearDistM + (waterSurfaceYM - nearWorldPos.y) / rayDir.y;
-      cappedDistM = min(cappedDistM, exitDistM);
+    if (rayDir.y > 1e-4) {
+      let exitViewZM = (max(waterSurfaceYM - cameraPosWS.y, 0.0) / rayDir.y) * rayCos;
+      if ((deviceZ <= 1e-7) || (exitViewZM <= hwNearViewZM)) {
+        cappedDistM = min(cappedDistM, exitViewZM);
+      }
     }
     inWaterDistM = clamp(cappedDistM, 0.0, maxDepthM);
-  } else if (cameraSubmergedM > 0.0 && rayDir.y > 1e-4) {
-    // V3-NEW-10: shallow dive (< nearPlaneM) looking steeply upward where nearWorldPos.y > waterSurfaceYM
-    underwaterAlpha = clamp((cameraSubmergedM + wetAlphaM) / wetAlphaM, 0.0, 1.0);
-    let eyeToSurfaceDistM = cameraSubmergedM / rayDir.y;
-    inWaterDistM = clamp(min(sceneDistM, eyeToSurfaceDistM), 0.0, maxDepthM);
   }
 
   // SchlickPhase(dot(SkyAtmosphereLightDirection0, CameraVectorWS), ScatteringAniso = 0.2)
@@ -418,8 +459,8 @@ fn fs_main(input: UnderwaterVertexOutput) -> @location(0) vec4<f32> {
   let fogAmbientColor = params.fogAmbientColorAndMaxDepthM.xyz;
   let absorptionPerM = max(params.absorptionAndBlendWeight.xyz, vec3<f32>(0.0));
 
-  let preExposure = select(1.0, params.reserved.x, params.reserved.x > 0.0);
-  let fogColor = (phase * fogScatterColor + fogAmbientColor) * preExposure;
+  // Post-tonemap display domain (POST_PROCESS_MATERIAL_BEFORE_TONEMAP = 0): no preExposure scaling
+  let fogColor = phase * fogScatterColor + fogAmbientColor;
   let absorbedScene = rawSceneColor.rgb * exp(-inWaterDistM * absorptionPerM);
   let fogTransmittance = exp(-inWaterDistM * fogPerM);
   let underwaterColor = mix(fogColor, absorbedScene, fogTransmittance);
@@ -430,11 +471,15 @@ fn fs_main(input: UnderwaterVertexOutput) -> @location(0) vec4<f32> {
   let bandColor = params.bandColorAndOpacity.xyz;
   let bandOpacity = clamp(params.bandColorAndOpacity.w, 0.0, 1.0);
   let bandRamp = clamp((nearWorldPos.y - waterSurfaceYM) / bandWidthM + bandOffset, 0.0, 1.0);
-  let meniscusColor = mix(0.5 * bandColor, 2.0 * bandColor, bandRamp) * phase * preExposure;
-  let sphereMask = clamp(
-    (1.0 - abs(submergedNearM) / wetRadiusM) / max(1.0 - wetHardness, 1e-5),
+  let meniscusColor = mix(0.5 * bandColor, 2.0 * bandColor, bandRamp) * phase;
+  let sphereMask = select(
     0.0,
-    1.0,
+    clamp(
+      (1.0 - abs(submergedNearM) / max(wetRadiusM, 1e-6)) / max(1.0 - wetHardness, 1e-5),
+      0.0,
+      1.0,
+    ),
+    wetRadiusM > 1e-6,
   );
   let bandAlpha = select(0.0, clamp(sphereMask * bandOpacity, 0.0, 1.0), surfaceSample.valid);
 

@@ -16,6 +16,9 @@ import {
   summarizeHiddenObservation,
   summarizeLodObservation,
 } from './lod-acceptance-evidence.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const appRoot = resolve(here, '..');
@@ -118,7 +121,7 @@ let cameraIds;
 let finalLodEvidence;
 let lastLodEvidenceFailure;
 try {
-  const constructed = await createKernelCompatRenderer(shim.mockCanvas, { standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: 'deferred', gpuOcclusion: true }, bundler: {
+  const constructed = await createKernelCompatRenderer(shim.mockCanvas, { renderPlugins: [standard3dBrowserPlugin()], standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: 'deferred', gpuOcclusion: true }, bundler: {
       shaderManifestUrl,
     } });
   if (!constructed.ok) throw constructed.error;

@@ -24,13 +24,17 @@ export function createWorkspaceObservation(reader: WorkspaceStateReader, isCurre
 }
 
 /** A subscription owns its transport lease; snapshots remain Engine/View API results. */
-export function createWorkspaceStateReader(client: WorkspaceStateClient | undefined): WorkspaceStateReader {
+export function createWorkspaceStateReader(
+  client: WorkspaceStateClient | undefined,
+  options: { readonly notifyOnRevisionChange?: boolean } = {},
+): WorkspaceStateReader {
   if (!client || typeof client.subscribe !== 'function') {
     return { getSnapshot: () => null, subscribe: () => () => {}, dispose() {} };
   }
   let snapshot: WorkspaceState | null = null;
   let published: WorkspaceState | null = null;
   let publishedFingerprint = '';
+  let publishedRevision: number | undefined;
   const listeners = new Set<() => void>();
   let transportUnsubscribe: (() => void) | undefined;
   let generation = 0;
@@ -46,8 +50,13 @@ export function createWorkspaceStateReader(client: WorkspaceStateClient | undefi
       if (snapshot !== null && (next.revision ?? 0) < (snapshot.revision ?? 0)) return;
       snapshot = next;
       const fingerprint = workspaceUiFingerprint(next);
-      if (fingerprint === publishedFingerprint) return;
+      const revisionAdvanced =
+        options.notifyOnRevisionChange === true &&
+        next.revision !== undefined &&
+        next.revision !== publishedRevision;
+      if (fingerprint === publishedFingerprint && !revisionAdvanced) return;
       publishedFingerprint = fingerprint;
+      publishedRevision = next.revision;
       published = next;
       for (const listener of listeners) listener();
     };
@@ -64,6 +73,6 @@ export function createWorkspaceStateReader(client: WorkspaceStateClient | undefi
         if (listeners.size === 0) stop();
       };
     },
-    dispose() { stop(); listeners.clear(); snapshot = null; published = null; publishedFingerprint = ''; },
+    dispose() { stop(); listeners.clear(); snapshot = null; published = null; publishedFingerprint = ''; publishedRevision = undefined; },
   };
 }

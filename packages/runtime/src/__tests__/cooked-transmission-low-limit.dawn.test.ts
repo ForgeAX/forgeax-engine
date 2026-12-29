@@ -4,6 +4,7 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import { Camera, MeshFilter, MeshRenderer, perspective } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
 import { createServer, loadConfigFromFile } from 'vite';
@@ -97,6 +98,7 @@ it('renders a cooked transmission material at a 16 sampled-texture limit', {
   try {
     const host = renderValue(
       await createKernelCompatRenderer(canvas as unknown as HTMLCanvasElement, {
+        renderPlugins: [standard3dBrowserPlugin()],
         bundler: {
           shaderManifestUrl: new URL('shaders/manifest.json', baseUrl).href,
           importTransport: createDevImportTransport(liveBinding),

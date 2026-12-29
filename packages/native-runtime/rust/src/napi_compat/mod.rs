@@ -85,6 +85,42 @@ pub struct JsReadbackTicket {
 }
 
 #[napi(object)]
+pub struct JsSurfaceCacheStats {
+    pub atlas_size: u32,
+    pub mesh_cards_count: u32,
+    pub cards_count: u32,
+    pub pages_count: u32,
+    pub captured_this_frame: u32,
+    pub culled_cards: u32,
+    pub downgraded_cards: u32,
+    pub evicted_pages: u32,
+    pub feedback_requests_received: u32,
+    pub feedback_hires_upgrades: u32,
+    pub feedback_hires_downgrades: u32,
+    pub exposure_epoch_recaches: u32,
+    pub occupied_texels: f64,
+    pub total_texels: f64,
+    pub estimated_atlas_vram_bytes: f64,
+    pub atlas_occupancy: f64,
+    pub oversubscribed: bool,
+}
+
+#[napi(object)]
+pub struct JsSkinnedRtStats {
+    pub active_pose_count: u32,
+    pub skinned_vb_bytes: f64,
+    pub total_vertex_dispatches: f64,
+    pub total_triangle_dispatches: f64,
+    pub total_dynamic_blas_builds: f64,
+    pub total_blas_refits: f64,
+    pub total_periodic_rebuilds: f64,
+    pub total_raw_tri_dispatches: f64,
+    pub total_wpo_dispatches: f64,
+    pub total_dynamic_blas_skipped: f64,
+    pub total_dynamic_primitives_skipped: f64,
+}
+
+#[napi(object)]
 pub struct JsThreadStats {
     pub submitted_frames: f64,
     pub completed_frames: f64,
@@ -132,13 +168,17 @@ pub struct JsThreadStats {
     pub shader_f16: bool,
     pub ray_query: bool,
     pub texture_atomic64: bool,
+    pub float16_storage_load_mask: u32,
     pub max_blas_primitive_count: u32,
     pub max_blas_geometry_count: u32,
     pub max_tlas_instance_count: u32,
     pub rt_blas_count: u32,
     pub rt_compacted_blas_count: u32,
     pub rt_tlas_instance_count: u32,
+    pub rt_far_field_instance_count: u32,
     pub rt_triangle_count: u32,
+    pub surface_cache: JsSurfaceCacheStats,
+    pub skinned_rt: JsSkinnedRtStats,
 }
 
 #[napi]
@@ -270,6 +310,7 @@ impl NativeRenderKernelHandle {
 impl NativeRenderKernelHandle {
     #[napi(constructor, catch_unwind)]
     pub fn new(max_in_flight: Option<u32>, window_options_json: Option<String>) -> Result<Self> {
+        crate::abi_impl::init_native_error_logger();
         let depth = max_in_flight.unwrap_or(2) as usize;
         if let Some(win_json) = window_options_json {
             let win_opts: NativeWindowOptions = serde_json::from_str(&win_json)
@@ -972,13 +1013,48 @@ impl NativeRenderKernelHandle {
             shader_f16: s.shader_f16,
             ray_query: s.ray_query,
             texture_atomic64: s.texture_atomic64,
+            float16_storage_load_mask: s.float16_storage_load_mask,
             max_blas_primitive_count: s.max_blas_primitive_count,
             max_blas_geometry_count: s.max_blas_geometry_count,
             max_tlas_instance_count: s.max_tlas_instance_count,
             rt_blas_count: s.rt_blas_count,
             rt_compacted_blas_count: s.rt_compacted_blas_count,
             rt_tlas_instance_count: s.rt_tlas_instance_count,
+            rt_far_field_instance_count: s.rt_far_field_instance_count,
             rt_triangle_count: s.rt_triangle_count,
+            surface_cache: JsSurfaceCacheStats {
+                atlas_size: s.surface_cache.atlas_size,
+                mesh_cards_count: s.surface_cache.mesh_cards_count,
+                cards_count: s.surface_cache.cards_count,
+                pages_count: s.surface_cache.pages_count,
+                captured_this_frame: s.surface_cache.captured_this_frame,
+                culled_cards: s.surface_cache.culled_cards,
+                downgraded_cards: s.surface_cache.downgraded_cards,
+                evicted_pages: s.surface_cache.evicted_pages,
+                feedback_requests_received: s.surface_cache.feedback_requests_received,
+                feedback_hires_upgrades: s.surface_cache.feedback_hires_upgrades,
+                feedback_hires_downgrades: s.surface_cache.feedback_hires_downgrades,
+                exposure_epoch_recaches: s.surface_cache.exposure_epoch_recaches,
+                occupied_texels: s.surface_cache.occupied_texels as f64,
+                total_texels: s.surface_cache.total_texels as f64,
+                estimated_atlas_vram_bytes: s.surface_cache.estimated_atlas_vram_bytes as f64,
+                atlas_occupancy: f64::from(s.surface_cache.atlas_occupancy),
+                oversubscribed: s.surface_cache.oversubscribed,
+            },
+            skinned_rt: JsSkinnedRtStats {
+                active_pose_count: s.skinned_rt.active_pose_count,
+                skinned_vb_bytes: s.skinned_rt.skinned_vb_bytes as f64,
+                total_vertex_dispatches: s.skinned_rt.total_vertex_dispatches as f64,
+                total_triangle_dispatches: s.skinned_rt.total_triangle_dispatches as f64,
+                total_dynamic_blas_builds: s.skinned_rt.total_dynamic_blas_builds as f64,
+                total_blas_refits: s.skinned_rt.total_blas_refits as f64,
+                total_periodic_rebuilds: s.skinned_rt.total_periodic_rebuilds as f64,
+                total_raw_tri_dispatches: s.skinned_rt.total_raw_tri_dispatches as f64,
+                total_wpo_dispatches: s.skinned_rt.total_wpo_dispatches as f64,
+                total_dynamic_blas_skipped: s.skinned_rt.total_dynamic_blas_skipped as f64,
+                total_dynamic_primitives_skipped: s.skinned_rt.total_dynamic_primitives_skipped
+                    as f64,
+            },
         })
     }
 

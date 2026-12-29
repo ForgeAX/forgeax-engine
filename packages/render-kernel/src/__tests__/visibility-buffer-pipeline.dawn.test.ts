@@ -8,6 +8,7 @@ import {
   summarizePasses,
 } from '@forgeax/engine-rhi-debug';
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   type KernelStandardFrameInput,
   type KernelStandardLightInput,
@@ -19,6 +20,7 @@ import {
   packKernelMeshChannels,
   packKernelMeshVertices,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 import {
   buildVisibilityBenchmarkWorkload,
@@ -272,6 +274,7 @@ describe('Visibility Buffer v1 — Real Engine Units 1-4 Dawn WebGPU & RHI Verif
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const width = 96;
@@ -569,6 +572,7 @@ describe('Visibility Buffer v1 — Real Engine Units 1-4 Dawn WebGPU & RHI Verif
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const readBuf = kernel.assets.readBuffer?.bind(kernel.assets);
 
     try {
@@ -775,6 +779,7 @@ describe('Visibility Buffer v1 — Real Engine Units 1-4 Dawn WebGPU & RHI Verif
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const workload = buildVisibilityBenchmarkWorkload('multi-material-showcase', {
@@ -1094,6 +1099,7 @@ describe('Visibility Buffer v1 — Real Engine Units 1-4 Dawn WebGPU & RHI Verif
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const cam = buildCameraMatrices([0, 0, 2.6], [0, 0, 0], 1);

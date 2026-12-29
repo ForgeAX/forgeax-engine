@@ -85,6 +85,7 @@ it('settles in the task of the browser completion promise on webgpu', async () =
       kernel.submitFrame(rec).unwrap();
       browserPromises.length = 0;
       const completed = kernel.onSubmittedWorkDone();
+      expect(browserPromises, `frame ${frame}`).toHaveLength(1);
       const browser = browserPromises.at(-1);
       if (browser === undefined) throw new Error('the kernel asked the browser for nothing');
       let laterTaskRan = false;

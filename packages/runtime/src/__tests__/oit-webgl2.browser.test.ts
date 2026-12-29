@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import { expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -17,6 +18,7 @@ it.each([
   canvas.width = canvas.height = OIT_SIZE;
   document.body.append(canvas);
   const constructed = await createKernelCompatRenderer(canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     renderBackend: 'webgl2',
     bundler: { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
   });

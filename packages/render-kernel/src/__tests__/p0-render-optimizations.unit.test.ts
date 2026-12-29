@@ -14,9 +14,9 @@ import {
   MOTION_BLUR_TILE_COUNT,
   MOTION_BLUR_TILE_GRID_DIM,
   MOTION_BLUR_UBO_FLOATS,
-  packMotionBlurUniform,
   updateBloomBlurParams,
 } from '@forgeax/engine-shader/kernel-srp';
+import { packMotionBlurUniform } from '@forgeax/engine-shader/srp-scene-velocity';
 import { describe, expect, it } from 'vitest';
 import { DRAW_FLAG_DYNAMIC_ONLY, DRAW_FLAG_STATIC_ONLY } from '../command-stream.js';
 import type { MaterialId, MeshId } from '../handles.js';

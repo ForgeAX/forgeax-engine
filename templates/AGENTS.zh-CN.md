@@ -9,11 +9,11 @@
 
 ## 快速参考（按需查阅）
 
-先看**特性树**快速建立引擎能力地图，再按当前任务打开所需的 1–3 篇单特性文档即可，写代码前无需通读文档或先写规划文件：
+**尽快进入编码**：只打开当前任务真正需要的 **2–3 篇**单特性文档（**不要**批量通读 `feature-catalog.md` 中的所有文档，也无需写代码前先写冗长规划），并将符号查询合并为 **1–2 次** `pnpm exec forgeax api "Sym1,Sym2,..."` 调用（或使用 `pnpm exec forgeax api --search <term>`，可同时检索 TS API 与 WGSL `proc*` 函数）：
 
 - **特性树与单特性文档（首选入口）**：[特性目录](skills/forgeax-engine-authoring/references/feature-catalog.md)（按层级列出全部引擎特性，并直链 `skills/forgeax-engine-authoring/references/features/` 下的独立特性契约）
 - **引擎能力与默认行为**：[引擎概览](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md)
-- **导入路径与签名**：`pnpm exec forgeax api "SymA,SymB" [--values]`（支持点分成员、逗号批量查询、`--search`、`--wgsl`）或 [API 索引](skills/forgeax-engine-authoring/references/api-index.md)
+- **导入路径与签名**：`pnpm exec forgeax api "SymA,SymB" [--values]`（支持点分成员、逗号批量查询、`--search <term>` 同时检索 TS API 与 WGSL `proc*` 函数、`--wgsl`）或 [API 索引](skills/forgeax-engine-authoring/references/api-index.md)
 - **CLI 命令与参数**：`pnpm exec forgeax help --tree --json` 或 `pnpm exec forgeax help <command> --json`
 
 ## 引擎视角与小天（Skye）

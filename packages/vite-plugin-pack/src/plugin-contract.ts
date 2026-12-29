@@ -25,6 +25,7 @@ export type PluginPackProgress = { readonly generation: number } & (
   | {
       readonly kind: 'stage';
       readonly stage: 'inventory' | 'publish' | 'ready' | 'failed' | 'cancelled';
+      readonly error?: unknown;
     }
   | { readonly kind: 'source'; readonly source: PluginPackSourceProgress }
 );
@@ -98,6 +99,7 @@ export interface PluginPackOptions extends Pick<PackageFinalizePolicy, 'material
 export interface PluginPackDdcOptions {
   readonly buildCacheRoot?: string | undefined;
   readonly buildCacheSeedRoot?: string | undefined;
+  readonly buildCacheSharedRoot?: string | undefined;
   readonly projectDdcRoot?: string | undefined;
   /**
    * Project root that build-cache keys spell source paths relative to, so an

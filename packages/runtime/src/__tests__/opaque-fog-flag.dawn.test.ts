@@ -1,6 +1,7 @@
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -68,7 +69,9 @@ it('opaque renderState.fog:false skips analytic fog on the forward path', {
   timeout: 180_000,
 }, async () => {
   const target = offscreenCanvas(TRANSLUCENT_FOG_SIZE);
-  const built = await createKernelCompatRenderer(target.canvas);
+  const built = await createKernelCompatRenderer(target.canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
+  });
   if (!built.ok) throw new Error(JSON.stringify(built.error));
   const host = built.value;
   try {

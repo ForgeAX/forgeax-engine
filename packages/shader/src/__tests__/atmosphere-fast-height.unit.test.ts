@@ -19,7 +19,8 @@ describe('Fast aerial perspective composition', () => {
       const before = view.slice();
       expect(prepareFastComposition(view)).toBe('fast-height');
       before[325] =
-        (before[287] ?? 0) * Math.exp(Math.max(-60, Math.min(60, -(before[288] ?? 0) * y)));
+        (before[287] ?? 0) *
+        Math.exp(Math.max(-125 * Math.LN2, Math.min(126 * Math.LN2, -(before[288] ?? 0) * y)));
       expect(view).toEqual(before);
     }
     expect(fastCompositionEntry('fast-height', false)).toBe('atmosphere_packed_fast_height_fs');

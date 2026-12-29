@@ -71,6 +71,7 @@
     "three": "0.184.0"
   },
   "devDependencies": {
+    "@forgeax/engine-render-kernel": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@types/node": "^20.14.0",
     "@webgpu/types": "^0.1.74",

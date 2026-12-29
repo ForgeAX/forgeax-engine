@@ -149,6 +149,31 @@ describe('@forgeax/engine-platform-native contracts', () => {
     expect(withFacts(8, 3.5)).toMatchObject({ observedLogicalCores: 8, memoryGiB: 3.5 });
   });
 
+  it('admits the Android display clock only with a cancellable frame source', () => {
+    const globals = createTestV8HostGlobals();
+    const requestAnimationFrame = vi.fn(() => 0);
+    const cancelAnimationFrame = vi.fn();
+    const android = {
+      ...globals,
+      __forgeaxHost: { ...globals.__forgeaxHost, platform: 'android' as const },
+      requestAnimationFrame,
+    };
+    expect(createV8HostSpi(android).displayClock).toBeUndefined();
+    expect(createV8HostSpi({ ...android, cancelAnimationFrame }).displayClock).toEqual({
+      requestAnimationFrame,
+      cancelAnimationFrame,
+    });
+    for (const platform of ['ios', 'linux', 'win32', 'darwin'] as const) {
+      expect(
+        createV8HostSpi({
+          ...android,
+          cancelAnimationFrame,
+          __forgeaxHost: { ...android.__forgeaxHost, platform },
+        }).displayClock,
+      ).toBeUndefined();
+    }
+  });
+
   it('supports native record, file, preference, and package storage without global emulation', async () => {
     const dataStore = new Map<string, Uint8Array>();
     const assetStore = new Map<string, Uint8Array>([

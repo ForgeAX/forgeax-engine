@@ -1,6 +1,6 @@
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { type FaceSelector, model, sel } from '../index';
+import { type FaceSelector, model, sel } from '../edit/index';
 import { regen } from '../recipes/index';
 
 function beamBoundsX(mesh: MeshAsset): readonly [number, number, number] {

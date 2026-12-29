@@ -2,11 +2,13 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { Materials } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import {
   Atmosphere,
   Camera,
+  DirectionalLight,
   Fog,
   MeshFilter,
   MeshRenderer,
@@ -21,6 +23,7 @@ import { createOwnedHeadlessKernelWithDevice } from './owned-kernel.fixture';
 it('excludes the occupied view depth from analytical height fog as the receiver moves', async () => {
   const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba8unorm',
     shadowMapSize: 128,
@@ -153,11 +156,13 @@ it('excludes the occupied view depth from analytical height fog as the receiver 
   }
 });
 
-it('keeps the 60 m plane fixed in view depth for moving opaque receivers at the default height profile', {
-  timeout: 120_000,
-}, async () => {
+it.each([
+  false,
+  true,
+])('keeps the 60 m plane fixed for moving receivers at the default height profile (sun=%s)', async (sun) => {
   const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba8unorm',
     shadowMapSize: 128,
@@ -179,6 +184,20 @@ it('keeps the 60 m plane fixed in view depth for moving opaque receivers at the 
       .unwrap();
     const mesh = assets.create(createBoxGeometry(150, 300, 1).unwrap()).unwrap();
     world.spawn({ component: Atmosphere, data: {} }).unwrap();
+    // Same overhead source as height-fog.dawn.test.ts. Its direction is
+    // tangent to the receiver faces, so it illuminates the air without
+    // adding a diffuse term on the Standard card.
+    if (sun) {
+      world
+        .spawn({
+          component: DirectionalLight,
+          data: {
+            direction: Float32Array.of(0, -1, 0),
+            intensity: 4,
+          },
+        })
+        .unwrap();
+    }
     const materials = [
       Materials.unlit([1, 1, 1, 1]),
       Materials.standard({ baseColor: [1, 1, 1, 1] }),
@@ -232,23 +251,29 @@ it('keeps the 60 m plane fixed in view depth for moving opaque receivers at the 
     world.spawn({ component: Fog, data: {} }).unwrap();
     const independent = await move();
     // Each row contains unlit and Standard pixels above, on and below the horizon.
-    // Crossing the plane changes only the remaining segment for both materials.
+    // With neither a sun nor authored fog luminance the analytic segment
+    // only attenuates the white card. The dark card has no incident sky
+    // radiance to scatter. Both still receive the same finite front volume.
     const evidence = JSON.stringify({ finite, paired, independent });
     const beyond = (rows: number[][], lane: number) => rows[2]?.[lane] ?? 0;
     for (const index of [0, 1, 3, 4]) expect(paired[index], evidence).toEqual(finite[index]);
     for (const lane of [0, 2, 4]) {
       expect(beyond(paired, lane), evidence).toBeLessThan(beyond(finite, lane));
-      expect(beyond(paired, lane + 1), evidence).toBeGreaterThan(beyond(finite, lane + 1));
+      const standard = expect(beyond(paired, lane + 1), evidence);
+      if (sun) standard.toBeGreaterThan(beyond(finite, lane + 1));
+      else standard.toBe(beyond(finite, lane + 1));
     }
     expect(beyond(finite, 4) - beyond(paired, 4), evidence).toBeGreaterThan(
       beyond(finite, 0) - beyond(paired, 0),
     );
     expect(independent[1]?.[2], evidence).toBeLessThan(paired[1]?.[2] ?? 0);
-    expect(independent[1]?.[3], evidence).toBeGreaterThan(paired[1]?.[3] ?? 0);
+    const independentStandard = expect(independent[1]?.[3], evidence);
+    if (sun) independentStandard.toBeGreaterThan(paired[1]?.[3] ?? 0);
+    else independentStandard.toBe(paired[1]?.[3]);
     expect(await native.popErrorScope()).toBeNull();
   } finally {
     host.dispose();
     kernel.dispose();
     assets.dispose();
   }
-});
+}, 120_000);

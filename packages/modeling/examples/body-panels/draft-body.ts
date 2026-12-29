@@ -1,4 +1,4 @@
-import type { Point2 } from '@forgeax/engine-modeling';
+import type { Point2 } from '@forgeax/engine-modeling/edit';
 import { resolveCurveSpec } from '@forgeax/engine-modeling/recipes';
 
 /**

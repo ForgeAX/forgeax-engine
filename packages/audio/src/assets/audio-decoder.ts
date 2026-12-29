@@ -1,4 +1,6 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
+import type { Plugin } from '@forgeax/engine-plugin';
+import { definePlugin } from '@forgeax/engine-plugin/core';
 import type {
   ArtifactDescriptor,
   AssetHandle,
@@ -169,3 +171,32 @@ export const audioContribution: AssetDecoderContribution<AudioClipAsset, 'audio'
     },
   },
 };
+
+/** Register the audio clip decoder contribution onto the realm AssetRegistry. */
+export function audioDecoderPlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax:audio-decoder',
+      displayName: 'Audio Decoder',
+      realm: 'shared',
+      origin: 'engine',
+      summary: 'Installs the audio asset decoder contribution on AssetRegistry.',
+    },
+    {
+      name: 'audio-decoder',
+      inject: ['assets'],
+      apply(ctx) {
+        const assets = ctx.get('assets', false) as
+          | {
+              installDecoder(kind: unknown, decoder: unknown): { dispose(): void } | void;
+            }
+          | undefined;
+        if (!assets) return;
+        const lease = assets.installDecoder(audioContribution.kind, audioContribution.decoder);
+        if (lease && typeof lease.dispose === 'function') {
+          ctx.effect(() => () => lease.dispose(), 'audio/decoder');
+        }
+      },
+    },
+  );
+}

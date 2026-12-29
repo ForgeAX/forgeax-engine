@@ -299,6 +299,19 @@ export function installEdgeDrawer(
     }
   };
 
+  const syncEdgeTabExpanded = () => {
+    for (const group of edgeGroups(api)) {
+      const isOpen = openGroup === group;
+      const tabs = group.element.querySelectorAll('.dv-tab:not(.fx-edge-preview-tab)');
+      tabs.forEach((tab, index) => {
+        const panel = group.panels[index];
+        const expanded = isOpen && (panel ? group.activePanel === panel : group.panels.length === 1);
+        tab.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        tab.setAttribute('data-fx-edge-open', expanded ? 'true' : 'false');
+      });
+    }
+  };
+
   const forceClose = () => {
     const prev = openGroup;
     if (prev) {
@@ -306,6 +319,7 @@ export function installEdgeDrawer(
       prev.element.classList.remove(OPEN_CLASS, ANIM_CLASS);
       openGroup = null;
     }
+    syncEdgeTabExpanded();
   };
 
   const suspendForPage = () => {
@@ -347,6 +361,7 @@ export function installEdgeDrawer(
     positionDrawer(group);
     portalDrawerFlyout(group);
     kickAnim(group);
+    syncEdgeTabExpanded();
   };
 
   const close = () => {
@@ -511,6 +526,33 @@ export function installEdgeDrawer(
     });
   };
 
+  const resolvePanelForTab = (group: DockviewApi['groups'][number], tabEl: Element) => {
+    const container = tabEl.closest('.dv-tabs-container');
+    let tabs = container ? Array.from(container.querySelectorAll(':scope > .dv-tab:not(.fx-edge-preview-tab)')) : [];
+    if (tabs.length === 0 && container) {
+      tabs = Array.from(container.querySelectorAll('.dv-tab:not(.fx-edge-preview-tab)'));
+    }
+    const index = tabs.indexOf(tabEl);
+    return (index >= 0 ? group.panels[index] : undefined) ?? group.activePanel ?? group.panels[0];
+  };
+
+  const toggleTabDrawer = (group: DockviewApi['groups'][number], tabEl: Element) => {
+    const panel = resolvePanelForTab(group, tabEl);
+    const wasActive = panel != null && group.activePanel === panel;
+    if (panel) {
+      try {
+        panel.api.setActive();
+      } catch {
+        /* noop */
+      }
+    }
+    if (openGroup === group && wasActive) close();
+    else if (openGroup === group && !wasActive) {
+      kickAnim(group);
+      syncEdgeTabExpanded();
+    } else open(group);
+  };
+
   const onClickCapture = (event: MouseEvent) => {
     const target = event.target as Element | null;
     const tabEl = target?.closest('.dv-tab');
@@ -529,21 +571,22 @@ export function installEdgeDrawer(
       if (panel) togglePin(group, panel);
       return;
     }
-    const container = tabEl.closest('.dv-tabs-container');
-    const tabs = container ? Array.from(container.querySelectorAll(':scope > .dv-tab:not(.fx-edge-preview-tab)')) : [];
-    const index = tabs.indexOf(tabEl);
-    const panel = index >= 0 ? group.panels[index] : undefined;
-    const wasActive = panel != null && group.activePanel === panel;
-    if (panel) {
-      try {
-        panel.api.setActive();
-      } catch {
-        /* noop */
-      }
-    }
-    if (openGroup === group && wasActive) close();
-    else if (openGroup === group && !wasActive) kickAnim(group);
-    else open(group);
+    toggleTabDrawer(group, tabEl);
+  };
+
+  const onKeyDownCapture = (event: KeyboardEvent) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const target = event.target as Element | null;
+    if (target?.closest('.fx-dock-tab-close, .fx-edge-pin, button, input, textarea, select')) return;
+    const tabEl = target?.closest('.dv-tab');
+    if (!tabEl || tabEl.classList.contains('fx-edge-preview-tab')) return;
+    const groupEl = tabEl.closest('.dv-groupview-edge');
+    if (!groupEl || !root.contains(groupEl)) return;
+    const group = edgeGroups(api).find((g) => g.element === groupEl);
+    if (!group) return;
+    event.preventDefault();
+    event.stopPropagation();
+    toggleTabDrawer(group, tabEl);
   };
 
   const onOutside = (event: MouseEvent) => {
@@ -631,8 +674,10 @@ export function installEdgeDrawer(
   }
   syncEmptyEdges();
   syncBottomSpan();
+  syncEdgeTabExpanded();
 
   root.addEventListener('click', onClickCapture, true);
+  root.addEventListener('keydown', onKeyDownCapture, true);
   document.addEventListener('pointerdown', onOutside, true);
   document.addEventListener('dragend', onDragEnd, true);
   document.addEventListener('drop', onDragEnd, true);
@@ -692,6 +737,7 @@ export function installEdgeDrawer(
       portaledFlyout = null;
       grip.remove();
       root.removeEventListener('click', onClickCapture, true);
+      root.removeEventListener('keydown', onKeyDownCapture, true);
       document.removeEventListener('pointerdown', onOutside, true);
       document.removeEventListener('dragend', onDragEnd, true);
       document.removeEventListener('drop', onDragEnd, true);

@@ -147,7 +147,7 @@ function writePlane(
   }
 }
 
-function aabbIntersectsFrustum(
+export function aabbIntersectsFrustum(
   minX: number,
   minY: number,
   minZ: number,
@@ -369,6 +369,8 @@ export interface ShadowCacheEvaluation {
   readonly clearFullStaticAtlas: boolean;
   readonly staticAtlasBytes: number;
   readonly slotReasons: readonly (ShadowViewInvalidationReason | undefined)[];
+  /** True when `skipShadowRender` preserved the previous atlas without consuming pending bounds. */
+  readonly skipped?: boolean | undefined;
 }
 
 function sameMat4(a: Float32Array, b: Float32Array): boolean {
@@ -409,6 +411,8 @@ export class KernelShadowCacheController {
   private cadenceFrame = 0;
   private activeSlotCount = 0;
   private lastUseStaticLayer = false;
+  private lastHasFeatureShadowDraws = false;
+  private pendingUntrackedChange = false;
   private staticSettleCountdown = 0;
   private lastStaticAtlasBytes = 0;
   private lastStaticBudgetBytes = DEFAULT_STATIC_SHADOW_BUDGET_BYTES;
@@ -435,6 +439,8 @@ export class KernelShadowCacheController {
   invalidate(): void {
     this.valid = false;
     this.lastUseStaticLayer = false;
+    this.lastHasFeatureShadowDraws = false;
+    this.pendingUntrackedChange = false;
     this.staticSettleCountdown = 0;
     this.stale.fill(false);
   }
@@ -497,22 +503,36 @@ export class KernelShadowCacheController {
     }
 
     const fullMask = ((1 << slotCount) - 1) >>> 0;
-    const wantStaticLayer = this.updateStaticSettleState(input, slotCount);
-
     if (this.canSkipShadowRender(input, slotCount)) {
+      const revChanged =
+        (input.externalRev !== undefined && input.externalRev !== this.lastExternalRev) ||
+        input.internalRev !== this.lastInternalRev;
+      if (revChanged && !input.staticChanges.hasChanges && !input.dynamicChanges.hasChanges) {
+        this.pendingUntrackedChange = true;
+      }
+      const keepStaticLayer =
+        input.allowStaticCache &&
+        !input.hasFeatureShadowDraws &&
+        input.staticAtlasValid &&
+        this.lastUseStaticLayer &&
+        admitStaticShadowAtlas(input.atlasWidth, input.atlasHeight, 4, input.staticBudgetBytes)
+          .admitted;
       for (let c = 0; c < slotCount; c++) this.recordSlotDecision(c, undefined);
       this.totalHits += 1;
       return {
         dirtySlotMask: 0,
         staticDirtySlotMask: 0,
-        useStaticLayer: wantStaticLayer && input.staticAtlasValid && this.lastUseStaticLayer,
+        useStaticLayer: keepStaticLayer,
         renderShadowPass: false,
         clearFullAtlas: false,
         clearFullStaticAtlas: false,
-        staticAtlasBytes: this.lastStaticAtlasBytes,
+        staticAtlasBytes: keepStaticLayer ? this.lastStaticAtlasBytes : 0,
         slotReasons: this.slotReasons,
+        skipped: true,
       };
     }
+
+    const wantStaticLayer = this.updateStaticSettleState(input, slotCount);
 
     const hardReason = this.resolveHardInvalidationReason(input, slotCount);
     if (hardReason !== undefined) {
@@ -579,7 +599,7 @@ export class KernelShadowCacheController {
     input: ShadowCacheEvaluateInput,
     slotCount: number,
   ): ShadowViewInvalidationReason | undefined {
-    if (input.hasFeatureShadowDraws) return 'feature-draws';
+    if (input.hasFeatureShadowDraws || this.lastHasFeatureShadowDraws) return 'feature-draws';
     if (!input.allowStaticCache) return 'uncached';
     const configChanged =
       !this.valid ||
@@ -612,6 +632,8 @@ export class KernelShadowCacheController {
     this.lastAtlasHeight = input.atlasHeight;
     this.lastExternalRev = input.externalRev;
     this.lastInternalRev = input.internalRev;
+    this.lastHasFeatureShadowDraws = input.hasFeatureShadowDraws;
+    this.pendingUntrackedChange = false;
     this.cadenceFrame = 0;
     this.valid = true;
     this.lastUseStaticLayer = wantStaticLayer;
@@ -640,7 +662,9 @@ export class KernelShadowCacheController {
       input.externalRev !== undefined && input.externalRev !== this.lastExternalRev;
     const internalRevChanged = input.internalRev !== this.lastInternalRev;
     const hasLocalBounds = input.staticChanges.hasChanges || input.dynamicChanges.hasChanges;
-    const untrackedContentChange = (externalRevChanged || internalRevChanged) && !hasLocalBounds;
+    const untrackedContentChange =
+      this.pendingUntrackedChange ||
+      ((externalRevChanged || internalRevChanged) && !hasLocalBounds);
     const staticLayerBootstrap =
       wantStaticLayer && (!input.staticAtlasValid || !this.lastUseStaticLayer);
 
@@ -666,6 +690,8 @@ export class KernelShadowCacheController {
 
     this.lastExternalRev = input.externalRev;
     this.lastInternalRev = input.internalRev;
+    this.lastHasFeatureShadowDraws = input.hasFeatureShadowDraws;
+    this.pendingUntrackedChange = false;
     this.lastUseStaticLayer = wantStaticLayer;
     this.cadenceFrame = nextCadenceFrame;
     this.recordIncrementalFrameTotals(dirtySlotMask, staticDirtySlotMask, wantStaticLayer);

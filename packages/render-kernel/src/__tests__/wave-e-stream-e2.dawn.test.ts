@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
-  createSubsurfaceScatterKernelFeature,
   type KernelShadingModel,
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
@@ -8,6 +8,8 @@ import {
   kernelMat4Perspective,
   packKernelMeshVertices,
 } from '../index.js';
+import { createSubsurfaceScatterKernelFeature } from '../pipeline/features/subsurface-scatter-feature.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const QUAD_VERTS = packKernelMeshVertices(
@@ -56,6 +58,7 @@ describe('Wave E Stream E2 Dawn GPU end-to-end material suite', { timeout: 120_0
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const size = 32;
@@ -229,6 +232,7 @@ describe('Wave E Stream E2 Dawn GPU end-to-end material suite', { timeout: 120_0
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const size = 32;
@@ -346,6 +350,7 @@ describe('Wave E Stream E2 Dawn GPU end-to-end material suite', { timeout: 120_0
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const sss = createSubsurfaceScatterKernelFeature(kernel.assets).unwrap();
     renderer.registerFeature(sss.feature);
 

@@ -1,4 +1,5 @@
-import { type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { SurfaceQuery } from '@forgeax/engine-modeling/surface';
 import { HEAD_PLAN, headCage, TURNS } from './head-plan.ts';
 

@@ -1,4 +1,4 @@
-import { toShared } from '@forgeax/engine-types';
+import { AssetError, err, ok, toShared } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { type Component, defineComponent } from '../component';
 import { World } from '../world';
@@ -111,5 +111,91 @@ describe('partial component writes', () => {
     expect(world.sharedRefs.refcount(handle)).toBe(2);
     world.despawn(entity).unwrap();
     expect(world.sharedRefs.refcount(handle)).toBe(1);
+  });
+
+  it('skips asset hooks for non-asset patches while still validating asset fields', () => {
+    const retainCalls: number[] = [];
+    const releaseCalls: number[] = [];
+    const owner = {
+      attach: () => ok(undefined),
+      validate: () => ok(undefined),
+      retain: (handle: number) => {
+        retainCalls.push(handle);
+        if (handle === 82) {
+          return err(
+            new AssetError({
+              code: 'asset-reference-invalid',
+              expected: 'a live clip',
+              hint: 'select a replacement',
+            }),
+          );
+        }
+        return ok(undefined);
+      },
+      release: (handle: number) => {
+        releaseCalls.push(handle);
+        return ok(undefined);
+      },
+    };
+    const Data = defineComponent('MixedAssetPatch', {
+      clips: 'array<asset<animation-clip>>',
+      fallback: 'asset<animation-clip>',
+      times: 'array<f64>',
+    });
+    const world = new World({ assets: owner as never });
+    const entity = world
+      .spawn({ component: Data, data: { clips: [42 as never], times: [0] } })
+      .unwrap();
+    retainCalls.length = 0;
+    releaseCalls.length = 0;
+
+    // Updating only the non-asset field must not retain/release assets.
+    world.set(entity, Data, { times: [0.5] }).unwrap();
+    expect(retainCalls).toEqual([]);
+    expect(releaseCalls).toEqual([]);
+
+    // Updating the asset field still validates and runs retain/release.
+    const bad = world.set(entity, Data, { clips: [-1 as never] });
+    expect(bad.ok).toBe(false);
+    expect(bad).toMatchObject({
+      error: {
+        code: 'asset-reference-invalid',
+        expected: expect.stringContaining('MixedAssetPatch.clips[0]'),
+      },
+    });
+
+    // Malformed input is rejected before taking any temporary holds.
+    const rejected = world.set(entity, Data, { clips: [61 as never], fallback: -1 as never });
+    expect(rejected).toMatchObject({
+      ok: false,
+      error: {
+        code: 'asset-reference-invalid',
+        expected: expect.stringContaining('MixedAssetPatch.fallback'),
+        hint: expect.stringContaining('unwrapped'),
+      },
+    });
+    expect(retainCalls).toEqual([]);
+    expect(releaseCalls).toEqual([]);
+
+    // The owner can still reject a handle after validation. Only the
+    // successful temporary hold is released and the old row stays live.
+    const stale = world.set(entity, Data, { clips: [61 as never], fallback: 82 as never });
+    expect(stale).toMatchObject({
+      ok: false,
+      error: {
+        code: 'asset-reference-invalid',
+        expected: 'MixedAssetPatch.fallback: a live clip (handle=82)',
+        hint: 'select a replacement',
+      },
+    });
+    expect(retainCalls).toEqual([61, 82]);
+    expect(releaseCalls).toEqual([61]);
+    expect(Array.from(world.get(entity, Data).unwrap().clips)).toEqual([42]);
+    retainCalls.length = 0;
+    releaseCalls.length = 0;
+
+    world.set(entity, Data, { clips: [77 as never] }).unwrap();
+    expect(retainCalls).toEqual([77, 77]);
+    expect(releaseCalls).toEqual([42, 77]);
   });
 });

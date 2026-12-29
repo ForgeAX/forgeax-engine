@@ -1,4 +1,5 @@
-import { type Model, model, type Point2, sel, type SurfacePatch, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, type Point2, sel, type SurfacePatch } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { resolveCurveSpec } from '@forgeax/engine-modeling/recipes';
 import { type NurbsCurve, nurbs } from '@forgeax/engine-modeling/surface';
 import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';

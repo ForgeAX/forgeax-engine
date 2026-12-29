@@ -1,4 +1,5 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { afterAll, expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -23,6 +24,7 @@ const TOLERANCE = 0.03;
 const nativeDevices = observeNativeDeviceRequests();
 async function createFogHost() {
   const host = await createKernelCompatRenderer(null, {
+    renderPlugins: [standard3dBrowserPlugin()],
     width: TRANSLUCENT_FOG_SIZE,
     height: TRANSLUCENT_FOG_SIZE,
     surfaceAlphaMode: 'premultiplied',

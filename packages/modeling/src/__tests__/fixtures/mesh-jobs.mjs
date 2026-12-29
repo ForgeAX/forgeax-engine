@@ -1,6 +1,6 @@
 // Assets jobs for the mesh-job Worker tests: plain JavaScript, so any Node imports them.
 import { appendFileSync } from 'node:fs';
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 import { err, ok } from '@forgeax/engine-types';
 
 const module = import.meta.url;

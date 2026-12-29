@@ -78,16 +78,16 @@ fn ss_line_box_tmax(p0: vec3<f32>, p1: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f3
 }
 
 // UE 5.9.0 HZBTracing.ush:34-244 Stackless Multi-Mip Closest-HZB DDA Screen-Space Ray Trace.
-// Traverses exact cell boundaries across Closest-HZB mips 0..5 down to full-res depth (mip -1),
-// intersecting both XY cell planes and the Z tile plane so coarse mips NEVER skip over walls or
-// ceilings and `cleared_dist` (LastAboveSurfaceTime) strictly precedes every potential occluder.
-fn trace_screen_space_hzb_ex(
+// Traverses exact cell boundaries across Closest-HZB mips 0..5 (and optionally down to full-res
+// scene depth mip -1 when include_full_res is true, matching HZB_TRACE_INCLUDE_FULL_RES_DEPTH = 1).
+fn trace_screen_space_hzb_impl(
   origin_w: vec3<f32>,
   ray_dir: vec3<f32>,
   max_dist: f32,
   jitter: f32,
   steps: i32,
   edge_margin: f32,
+  include_full_res: bool,
   u: LumenUniforms,
   t_depth: texture_depth_2d,
   t_hzb: texture_2d<f32>,
@@ -97,6 +97,7 @@ fn trace_screen_space_hzb_ex(
   let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
   let hzb0_dims = vec2<i32>(textureDimensions(t_hzb, 0));
   let hzb_f = vec2<f32>(hzb0_dims);
+  let step_res = select(hzb_f, vec2<f32>(d_dims), include_full_res);
   let p0 = u.view_proj * vec4<f32>(origin_w, 1.0);
   let p1_raw = u.view_proj * vec4<f32>(origin_w + ray_dir * max_dist, 1.0);
   if (p0.w <= 0.05) {
@@ -141,7 +142,7 @@ fn trace_screen_space_hzb_ex(
   }
   let ray_end_uvz = ray_start_uvz + (ray_end_unclipped - ray_start_uvz) * clip_scale;
   let ray_dir_uvz = ray_end_uvz - ray_start_uvz;
-  let total_px = length(ray_dir_uvz.xy * hzb_f);
+  let total_px = length(ray_dir_uvz.xy * step_res);
   if (total_px < 0.5) {
     return res;
   }
@@ -157,27 +158,36 @@ fn trace_screen_space_hzb_ex(
     select(1.0 + 0.005, -0.005, ray_dir_uvz.y < 0.0),
   );
 
-  // Step out of the starting mip-0 texel without hit test to avoid self-intersection (HZBTracing.ush:95-106).
-  let init_xy_plane = (floor(ray_start_uvz.xy * hzb_f) + floor_offset) / hzb_f;
+  // Step out of the starting base-mip texel without hit test to avoid self-intersection (HZBTracing.ush:95-106).
+  let init_xy_plane = (floor(ray_start_uvz.xy * step_res) + floor_offset) / step_res;
   let init_t_xy = (init_xy_plane - ray_start_uvz.xy) * inv_ray_dir_uvz.xy;
   var cur_t = max(min(init_t_xy.x, init_t_xy.y), 0.0);
   var last_above_t = 0.0;
   var ray_uvz = ray_start_uvz + cur_t * ray_dir_uvz;
 
-  // UE 5.9.0 HZBTracing.ush:8,76 (HZB_TRACE_INCLUDE_FULL_RES_DEPTH = 0):
-  // Traverse Closest-HZB mips max_mip..0 (opaque-only HZB, avoiding both the incoherent full-res
-  // depth branch inside the inner loop and SLW water wave-crest self-intersection against water depth).
-  let base_mip = 0;
+  // UE 5.9.0 HZBTracing.ush:76,128-146: BaseMipLevel = -1 when HZB_TRACE_INCLUDE_FULL_RES_DEPTH = 1,
+  // 0 otherwise (opaque-only Closest-HZB for Screen Probe Gather and SLW secondary reflections).
+  let base_mip = select(0, -1, include_full_res);
   let max_mip = min(i32(textureNumLevels(t_hzb)) - 1, 5);
-  var mip = 0;
+  var mip = base_mip;
   let iter_cap = max(steps, 16);
   var num_iters = 0;
 
   // Stackless HZB DDA traversal (UE 5.9.0 HZBTracing.ush:117-177).
   while (mip >= base_mip && num_iters < iter_cap && cur_t < 1.0) {
-    let mip_res = vec2<f32>(ss_hzb_mip_dims(t_hzb, mip, max_mip));
-    // UE 5.9.0 HZBTracing.ush:149: small conservative bias along ray prevents false self-hits on grazing surfaces.
-    let tile_z = ss_hzb_load_mip(t_hzb, ray_uvz.xy, mip, max_mip).y * saturate(mix(0.99, 1.09, cur_t));
+    var mip_res = vec2<f32>(d_dims);
+    var tile_z = 0.0;
+    if (mip < 0) {
+      let dp = clamp(vec2<i32>(ray_uvz.xy * mip_res), vec2<i32>(0), d_dims - vec2<i32>(1));
+      tile_z = textureLoad(t_depth, dp, 0);
+    } else {
+      mip_res = vec2<f32>(ss_hzb_mip_dims(t_hzb, mip, max_mip));
+      tile_z = ss_hzb_load_mip(t_hzb, ray_uvz.xy, mip, max_mip).y;
+      if (!include_full_res) {
+        // UE 5.9.0 HZBTracing.ush:149: conservative bias when not refining down to full-res depth.
+        tile_z *= saturate(mix(0.99, 1.09, cur_t));
+      }
+    }
 
     let xy_plane = (floor(ray_uvz.xy * mip_res) + floor_offset) / mip_res;
     let t_xy = (xy_plane - ray_start_uvz.xy) * inv_ray_dir_uvz.xy;
@@ -213,10 +223,16 @@ fn trace_screen_space_hzb_ex(
     res.cleared_dist = end_t * t_frac_clear;
   }
 
-  // Exact Closest-HZB mip 0 hit verification (UE 5.9.0 HZBTracing.ush:180-198).
+  // Exact base-mip (full-res depth or Closest-HZB mip 0) hit verification (UE 5.9.0 HZBTracing.ush:180-198).
   if (mip < base_mip && cur_t < 1.0 && num_iters > 0) {
     let hit_uv = clamp(ray_uvz.xy, vec2<f32>(uv_lo), vec2<f32>(uv_hi));
-    let sd = ss_hzb_load_mip(t_hzb, hit_uv, 0, max_mip).y;
+    var sd = 0.0;
+    if (include_full_res) {
+      let hit_dp = clamp(vec2<i32>(hit_uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
+      sd = textureLoad(t_depth, hit_dp, 0);
+    } else {
+      sd = ss_hzb_load_mip(t_hzb, hit_uv, 0, max_mip).y;
+    }
     if (sd > 0.0) {
       let s_hit = saturate(cur_t * clip_scale);
       let t_frac = (s_hit * p0.w) / max(mix(p1.w, p0.w, s_hit), 1e-5);
@@ -243,6 +259,122 @@ fn trace_screen_space_hzb_ex(
       let end_dp = clamp(vec2<i32>(end_uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
       if (textureLoad(t_depth, end_dp, 0) <= 0.0) {
         res.hit_sky = true;
+      }
+    }
+  }
+  return res;
+}
+
+// Backward-compatible Closest-HZB mip 0 entrypoint (used by gather.wgsl and SLW secondary reflections).
+fn trace_screen_space_hzb_ex(
+  origin_w: vec3<f32>,
+  ray_dir: vec3<f32>,
+  max_dist: f32,
+  jitter: f32,
+  steps: i32,
+  edge_margin: f32,
+  u: LumenUniforms,
+  t_depth: texture_depth_2d,
+  t_hzb: texture_2d<f32>,
+) -> SsTraceResult {
+  return trace_screen_space_hzb_impl(origin_w, ray_dir, max_dist, jitter, steps, edge_margin, false, u, t_depth, t_hzb);
+}
+
+// UE 5.9.0 HZB_TRACE_INCLUDE_FULL_RES_DEPTH = 1 reflection entrypoint (refines down to mip -1 full-res depth).
+fn trace_screen_space_hzb_fullres(
+  origin_w: vec3<f32>,
+  ray_dir: vec3<f32>,
+  max_dist: f32,
+  jitter: f32,
+  steps: i32,
+  edge_margin: f32,
+  u: LumenUniforms,
+  t_depth: texture_depth_2d,
+  t_hzb: texture_2d<f32>,
+) -> SsTraceResult {
+  return trace_screen_space_hzb_impl(origin_w, ray_dir, max_dist, jitter, steps, edge_margin, true, u, t_depth, t_hzb);
+}
+
+// UE 5.9.0 LumenScreenTracing.ush:137-213 DistantScreenTrace:
+// 16-step linear Furthest-HZB screen trace up to 2000m for distant geometry beyond near-field TLAS.
+fn trace_distant_screen_linear(
+  origin_w: vec3<f32>,
+  ray_dir: vec3<f32>,
+  start_radius: f32,
+  max_dist: f32,
+  step_noise: f32,
+  u: LumenUniforms,
+  t_hzb: texture_2d<f32>,
+) -> SsTraceResult {
+  var res = SsTraceResult(false, false, vec2<f32>(0.0), max_dist, origin_w, 0.0, 0.0);
+  var start_pos = origin_w;
+  var rem_dist = min(max_dist, 2000.0);
+  if (start_radius > 0.0) {
+    let rel = origin_w - u.cam_pos_maxdist.xyz;
+    let b = dot(rel, ray_dir);
+    let c = dot(rel, rel) - start_radius * start_radius;
+    let disc = b * b - c;
+    if (disc > 0.0) {
+      let sq = sqrt(disc);
+      let t0 = -b - sq;
+      let t1 = -b + sq;
+      if (t0 < 0.0 && t1 > 0.0) {
+        // UE LumenReflectionHardwareRayTracing.usf:315 pullback inside start sphere.
+        let pull = max((32.0 / 31.0) * t1 - (1.0 / 31.0) * rem_dist, 0.0);
+        start_pos = origin_w + ray_dir * pull;
+        rem_dist = max(rem_dist - pull, 0.0);
+      }
+    }
+  }
+  if (rem_dist <= 1.0) {
+    return res;
+  }
+  let p0 = u.view_proj * vec4<f32>(start_pos, 1.0);
+  if (p0.w <= 0.05 || abs(p0.x) > p0.w || abs(p0.y) > p0.w) {
+    return res;
+  }
+  let p1_raw = u.view_proj * vec4<f32>(start_pos + ray_dir * rem_dist, 1.0);
+  var p1 = p1_raw;
+  if (p1_raw.w <= 0.05) {
+    let denom = p0.w - p1_raw.w;
+    if (denom <= 1e-4) {
+      return res;
+    }
+    let scale = saturate((p0.w - 0.08) / denom);
+    p1 = mix(p0, p1_raw, scale);
+  }
+  let ndc0 = p0.xyz / p0.w;
+  let ndc1 = p1.xyz / p1.w;
+  let start_uvz = vec3<f32>(ndc0.x * 0.5 + 0.5, 0.5 - ndc0.y * 0.5, ndc0.z);
+  let end_unclipped = vec3<f32>(ndc1.x * 0.5 + 0.5, 0.5 - ndc1.y * 0.5, ndc1.z);
+  let clip_scale = ss_line_box_tmax(start_uvz, end_unclipped, vec3<f32>(0.0), vec3<f32>(1.0));
+  if (clip_scale < 1e-4) {
+    return res;
+  }
+  let end_uvz = start_uvz + (end_unclipped - start_uvz) * clip_scale;
+  let max_mip = min(i32(textureNumLevels(t_hzb)) - 1, 5);
+  let sample_mip = min(1, max_mip);
+  let num_steps = 16;
+  for (var i = 0; i < num_steps; i = i + 1) {
+    let s = (f32(i) + saturate(step_noise)) / f32(num_steps);
+    let uvz = mix(start_uvz, end_uvz, s);
+    let hzb_z = ss_hzb_load_mip(t_hzb, uvz.xy, sample_mip, max_mip).x;
+    if (hzb_z > 0.0 && uvz.z < hzb_z) {
+      let hit_wp = lumen_reconstruct_world(uvz.xy, hzb_z, u.inv_view_proj);
+      let ray_wp = lumen_reconstruct_world(uvz.xy, uvz.z, u.inv_view_proj);
+      let hit_cam_d = length(hit_wp - u.cam_pos_maxdist.xyz);
+      let ray_cam_d = length(ray_wp - u.cam_pos_maxdist.xyz);
+      let dist_tol = max(hit_cam_d * 0.15, 2.0);
+      if (ray_cam_d >= hit_cam_d && (ray_cam_d - hit_cam_d) < dist_tol) {
+        let hit_dist = length(hit_wp - origin_w);
+        if (hit_dist > 0.5 && dot(hit_wp - origin_w, ray_dir) > 0.0) {
+          res.hit = true;
+          res.uv = uvz.xy;
+          res.hit_dist = hit_dist;
+          res.hit_pos = hit_wp;
+          res.hit_device_z = hzb_z;
+          return res;
+        }
       }
     }
   }

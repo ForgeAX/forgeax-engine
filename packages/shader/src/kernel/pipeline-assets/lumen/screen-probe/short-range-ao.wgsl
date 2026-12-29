@@ -108,8 +108,8 @@ fn gtao_eval_slice(
   let slice_uv_dir = vec2<f32>(c_phi, -s_phi);
   let slice_w_raw = cam_right * c_phi + cam_up * s_phi;
   let slice_ortho = slice_w_raw - view_dir * dot(slice_w_raw, view_dir);
-  let slice_t = select(cam_right, normalize(slice_ortho), dot(slice_ortho, slice_ortho) > 1e-6);
-  let slice_axis = normalize(cross(slice_t, view_dir));
+  let slice_t = lumen_safe_normalize(slice_ortho, cam_right);
+  let slice_axis = lumen_safe_normalize(cross(slice_t, view_dir), cam_up);
 
   let proj_n = wn - slice_axis * dot(wn, slice_axis);
   let proj_n_len = max(length(proj_n), 1e-4);
@@ -214,9 +214,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let cam_right = normalize(u_lumen.inv_view[0].xyz);
-  let cam_up = normalize(u_lumen.inv_view[1].xyz);
-  let cam_fwd = -normalize(u_lumen.inv_view[2].xyz);
+  let cam_right = lumen_safe_normalize(u_lumen.inv_view[0].xyz, vec3<f32>(1.0, 0.0, 0.0));
+  let cam_up = lumen_safe_normalize(u_lumen.inv_view[1].xyz, vec3<f32>(0.0, 1.0, 0.0));
+  let cam_fwd = -lumen_safe_normalize(u_lumen.inv_view[2].xyz, vec3<f32>(0.0, 0.0, 1.0));
   let scene_depth = max(dot(wp - cam_pos, cam_fwd), 0.1);
   let inv_fg_dist = 1.0 / max(scene_depth * SHORT_AO_FG_REJECT_FRACTION, 1e-4);
 
@@ -258,7 +258,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (want_bent_normal) {
     let bent_len = length(bent_sum);
     bent_n = select(wn, bent_sum / bent_len, bent_len > 1e-4);
-    bent_n = normalize(mix(wn, bent_n, eff_strength));
+    bent_n = lumen_safe_normalize(mix(wn, bent_n, eff_strength), wn);
   }
   textureStore(out_short_ao_raw, px, vec4<f32>(oct_encode(bent_n), final_ao, cam_dist));
 }

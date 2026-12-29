@@ -19,6 +19,7 @@ import {
   type GpuPassTimingPassIdentity,
   summarizeGpuPassTimingIntervals,
 } from '../../core-index.js';
+import { SkyPass } from '../../gpu-pass-timing.js';
 import type * as C from './index.js';
 import type {
   Antialias,
@@ -203,135 +204,7 @@ export interface EnvironmentInspection {
     | undefined;
 }
 
-type CloudShadowFormat = 'rg11b10ufloat' | 'rgba16float' | 'rgba32float';
-/** Evidence level for bytes owned by the prepared GPU path. */
-export type CloudGpuResourceEvidence = 'unavailable' | 'declared' | 'measured';
-
-export interface CloudLayerResourceFacts {
-  readonly generation: number;
-  /** CPU-side packed formation payload; this is not GPU residency. */
-  readonly cacheBytes: number;
-  /** Measured GPU bytes, or zero when no prepared-owner receipt was supplied. */
-  readonly shadowBytes: number;
-  readonly historyBytes: number;
-  readonly inFlightBytes: number;
-  readonly residentBytes: number;
-  readonly resourceCount: number;
-  /** Whether the GPU byte fields are measured, only graph-declared, or unknown. */
-  readonly gpuEvidence: CloudGpuResourceEvidence;
-  /** Descriptor-derived allocation sizes, independent from physical residency. */
-  readonly declaredShadowBytes: number;
-  readonly declaredHistoryBytes: number;
-  readonly declaredResidentBytes: number;
-  readonly declaredResourceCount: number;
-  /** Measured GPU resource count, kept separate from logical declarations. */
-  readonly measuredGpuResourceCount: number;
-  readonly cacheResolution: number;
-  readonly shadowResolution: number;
-}
-
-export type CloudTemporalResetReason =
-  | 'authoring-generation'
-  | 'camera-cut'
-  | 'resize'
-  | 'recovery'
-  | 'time-discontinuity'
-  | 'cloud-shadow-revision'
-  | 'device-generation'
-  | 'history-missing'
-  | 'reprojection-outside'
-  | 'scene-depth-disocclusion';
-
-export type CloudLayerInspectionStatus = 'off' | 'available' | 'unavailable' | 'degraded';
-export type CloudLayerResourceStage = 'none' | 'candidate' | 'accepted' | 'lkg' | 'recovering';
-/** Physical-adapter evidence is explicit; RHI backend labels cannot prove it. */
-export type CloudPhysicalGpuEvidence = 'unknown' | 'available' | 'unavailable';
-
-export interface CloudLayerBudgetObservation {
-  readonly measured: boolean;
-  readonly physicalGpu: CloudPhysicalGpuEvidence;
-  readonly gpuTimestamp: boolean;
-  readonly quality: 'low' | 'medium' | 'high' | undefined;
-  readonly warmupFrames: number;
-  readonly sampleFrames: number;
-  readonly p50GpuMs: number | undefined;
-  readonly p95GpuMs: number | undefined;
-  readonly coldGenerationMs: number | undefined;
-  readonly frameBudgetMs: number | undefined;
-  readonly reason?: string;
-}
-
-/**
- * Detached effective inputs of cloud work recorded for this view and confirmed
- * by the exact ready Renderer receipt. Missing keys carry no claim.
- */
-export interface CloudCompletedAdoption {
-  readonly requestRevision: number;
-  readonly worldIdentity: string;
-  readonly entity: number;
-  readonly frameId: number;
-  readonly deviceGeneration: number;
-  /** Submitted FrameReceipt graph identity; the compositor for camera-view output. */
-  readonly graphGeneration: number;
-  readonly path: 'analytic' | 'sampled' | 'program';
-  readonly materialGuid?: string;
-  readonly instanceGuid?: string;
-  readonly cookIdentity: string;
-  readonly programIdentity?: string;
-  readonly values: Readonly<Record<string, unknown>>;
-  /** Custom material uniforms and static switches, separate from engine layer fields. */
-  readonly materialValues?: Readonly<Record<string, unknown>>;
-  readonly unavailableFields: Readonly<Record<string, 'inactive' | 'unsupported'>>;
-}
-
-export interface CloudLayerInspection {
-  readonly completedAdoption?: CloudCompletedAdoption;
-  readonly mode0?: {
-    readonly viewId: string;
-    readonly deviceGeneration: number;
-    readonly materialIdentity: string;
-    readonly historyValid: boolean;
-    readonly preparedPhase: number;
-    readonly acceptedFrame: number | undefined;
-    readonly acceptedPhase: number | undefined;
-    readonly resetReasons: readonly string[];
-    /** Shadow attachments and midpoint budget declared for this view. */
-    readonly shadowMap?: {
-      readonly format: CloudShadowFormat;
-      readonly rawResolution: number;
-      readonly filteredResolution: number;
-      readonly spatialPasses: number;
-      readonly traceSamples: number;
-      readonly originMeters: readonly [number, number, number];
-      readonly fullWidthMeters: number;
-    };
-    readonly diagnostic?: {
-      readonly mode: number;
-      readonly status: 'inactive' | 'display' | 'probe' | 'unsupported';
-      readonly reason?: string;
-    };
-  };
-  readonly status: CloudLayerInspectionStatus;
-  /** Renderer requirement that the selected view or device cannot satisfy. */
-  readonly unavailableReason?: string;
-  readonly resourceStage: CloudLayerResourceStage;
-  readonly sourceKey: string | undefined;
-  readonly generation: number | undefined;
-  readonly candidateGeneration: number | undefined;
-  readonly lkgGeneration: number | undefined;
-  readonly shadowRevision: number | undefined;
-  readonly temporalResets: number;
-  readonly lastTemporalReset: CloudTemporalResetReason | undefined;
-  readonly resourceFacts: CloudLayerResourceFacts | undefined;
-  readonly capability: {
-    readonly compute: boolean;
-    readonly storageBuffer: boolean;
-    readonly rgba16floatRenderable: boolean;
-    readonly physicalGpu: CloudPhysicalGpuEvidence;
-    readonly timestampQuery: boolean;
-  };
-  readonly budget: CloudLayerBudgetObservation;
-}
+export type * from './cloud-inspection.js';
 
 export interface TransmissionBackdropExtent {
   readonly width: number;
@@ -1636,20 +1509,26 @@ export type SkyGpuPassTimingGroup =
 
 export interface SkyGpuPassTimingSummary {
   readonly completeSky: SkyGpuPassTimingGroup;
+  /** All cloud-specific passes, including shadows and cloud work in sky capture. */
   readonly cloud: SkyGpuPassTimingGroup;
+  /** Trace + reconstruction + resolve. Missing phases are not reported as zero. */
+  readonly mainCloud: SkyGpuPassTimingGroup;
+  readonly cloudDepth: SkyGpuPassTimingGroup;
+  readonly cloudShadow: SkyGpuPassTimingGroup;
+  readonly cloudSkyAO: SkyGpuPassTimingGroup;
+  readonly skyCapture: SkyGpuPassTimingGroup;
+  readonly volumetricFog: SkyGpuPassTimingGroup;
 }
 
-const SKY_CLOUD_PASSES: ReadonlySet<string> = new Set([
-  'cloud-layer-shadow',
-  'cloud-layer-shadow-filter',
-  'cloud-layer-shadow-filter-2',
-  'cloud-layer-shadow-filter-3',
-  'cloud-layer-shadow-filter-4',
-  'cloud-analytic-trace',
-  'cloud-sampled-trace',
-  'cloud-mode0-history-clear',
-  'cloud-layer-transport',
-  'cloud-layer-resolve',
+const CLOUD_MAIN: ReadonlySet<string> = new Set([
+  SkyPass.cloudTrace,
+  SkyPass.cloudReconstruction,
+  SkyPass.cloudResolve,
+]);
+const CLOUD_DEPTH: ReadonlySet<string> = new Set([
+  SkyPass.cloudDepthChecker,
+  SkyPass.cloudDepthHalf,
+  SkyPass.cloudDepthQuarter,
 ]);
 
 const SKY_ATMOS_FOG_PASSES: ReadonlySet<string> = new Set([
@@ -1690,6 +1569,8 @@ function summarizeSkyGroup(
   if (passes.length === 0) return { status: 'unavailable', reason: 'no-selected-passes' };
   const unmeasured = passes.find((pass) => pass.status === 'unmeasured');
   if (unmeasured !== undefined) return { status: 'unavailable', reason: unmeasured.reason.code };
+  if (passes.some((p) => p.status === 'measured' && p.durationNanoseconds === 0))
+    return { status: 'unavailable', reason: 'timestamp-resolution' };
   const summary = summarizeGpuPassTimingIntervals(passes, timestampPeriodNanoseconds);
   if (!summary.ok) return { status: 'unavailable', reason: summary.error.code };
   const milliseconds = summary.value.unionNanoseconds / 1_000_000;
@@ -1697,28 +1578,90 @@ function summarizeSkyGroup(
   return { status: 'ready', milliseconds, passCount: summary.value.measuredPassCount };
 }
 
-export function summarizeSkyGpuPassTiming(frame: GpuPassTimingFrame): SkyGpuPassTimingSummary {
+function isAuxiliaryCloudPass(name: string): boolean {
+  return (
+    name === SkyPass.cloudEmptySpace ||
+    name === SkyPass.cloudRefraction ||
+    name === SkyPass.cloudAerialPerspective ||
+    name.startsWith('kernel.atmosphere-sky.ibl-cloud-')
+  );
+}
+
+function summarizeMainCloud(
+  main: readonly GpuPassTimingEntry[],
+  period: number,
+): SkyGpuPassTimingGroup {
+  const present = new Set(main.map((pass) => pass.passName));
+  const oneView = main.every((pass) => pass.viewId === main[0]?.viewId);
+  return !oneView || main.length > CLOUD_MAIN.size
+    ? { status: 'unavailable', reason: 'ambiguous-main-cloud-view' }
+    : present.size === CLOUD_MAIN.size
+      ? summarizeSkyGroup(main, period)
+      : { status: 'unavailable', reason: 'incomplete-main-cloud-passes' };
+}
+
+export function summarizeSkyGpuPassTiming(
+  frame: GpuPassTimingFrame,
+  viewId?: number,
+): SkyGpuPassTimingSummary {
   if (frame.droppedPassCount !== 0 || frame.passes.length !== frame.executedPassCount) {
     const dropped: SkyGpuPassTimingGroup = {
       status: 'unavailable',
       reason: 'query-budget-exceeded',
     };
-    return { completeSky: dropped, cloud: dropped };
+    return {
+      completeSky: dropped,
+      cloud: dropped,
+      mainCloud: dropped,
+      cloudDepth: dropped,
+      cloudShadow: dropped,
+      cloudSkyAO: dropped,
+      skyCapture: dropped,
+      volumetricFog: dropped,
+    };
   }
   const sky: GpuPassTimingEntry[] = [];
   const cloud: GpuPassTimingEntry[] = [];
+  const main: GpuPassTimingEntry[] = [];
+  const depth: GpuPassTimingEntry[] = [];
+  const shadow: GpuPassTimingEntry[] = [];
+  const ao: GpuPassTimingEntry[] = [];
+  const capture: GpuPassTimingEntry[] = [];
+  const fog: GpuPassTimingEntry[] = [];
   for (const pass of frame.passes) {
-    if (pass.viewId === undefined) continue;
-    if (SKY_CLOUD_PASSES.has(pass.passName)) {
+    if (viewId !== undefined && pass.viewId !== viewId) continue;
+    const name = pass.passName;
+    // Raster batching may combine adjacent sky-only draws into one timestamp interval.
+    if (name.includes(' + ') && name.split(' + ').every((part) => SKY_ATMOS_FOG_PASSES.has(part))) {
       sky.push(pass);
-      cloud.push(pass);
-    } else if (SKY_ATMOS_FOG_PASSES.has(pass.passName)) {
-      sky.push(pass);
+      continue;
     }
+    const ibl = name.startsWith('kernel.atmosphere-sky.ibl-');
+    const volume = name.startsWith('volume-');
+    if (ibl) capture.push(pass);
+    if (volume) fog.push(pass);
+    if (CLOUD_MAIN.has(name)) main.push(pass);
+    else if (CLOUD_DEPTH.has(name)) depth.push(pass);
+    else if (name.startsWith('cloud-shadow-')) shadow.push(pass);
+    else if (name.startsWith('cloud-sky-ao-')) ao.push(pass);
+    else if (!isAuxiliaryCloudPass(name)) {
+      if (ibl || volume || SKY_ATMOS_FOG_PASSES.has(name)) sky.push(pass);
+      continue;
+    }
+    sky.push(pass);
+    cloud.push(pass);
   }
+  const summarize = (passes: readonly GpuPassTimingEntry[]) =>
+    summarizeSkyGroup(passes, frame.timestampPeriodNanoseconds);
   return {
-    completeSky: summarizeSkyGroup(sky, frame.timestampPeriodNanoseconds),
-    cloud: summarizeSkyGroup(cloud, frame.timestampPeriodNanoseconds),
+    completeSky: summarize(sky),
+    cloud: summarize(cloud),
+    mainCloud: summarizeMainCloud(main, frame.timestampPeriodNanoseconds),
+    cloudDepth: summarize(depth),
+    cloudShadow: summarize(shadow),
+    cloudSkyAO: summarize(ao),
+    skyCapture: summarize(capture),
+    volumetricFog: summarize(fog),
   };
 }
 
@@ -1802,9 +1745,11 @@ export type RenderInspectionCore<TShaderTemplates, TRhiCaps, TWaterGraph> = Read
   readonly surface: 'available' | 'released';
   readonly profile: C.StandardProfile;
   readonly capabilities: Readonly<TRhiCaps>;
+  /** Sorted optional render plugin slots currently registered on the renderer's slot host. */
+  readonly installedPluginSlots?: readonly import('../../graph/render-plugin-host.js').RenderPluginSlotName[];
   readonly limits?: Readonly<Record<string, number>>;
   readonly volumetricFog?: C.VolumetricFogInspection;
-  readonly cloudLayer?: Readonly<Record<string, C.CloudLayerInspection>>;
+  readonly cloudLayer?: Readonly<Record<string, C.CloudViewInspection>>;
   readonly featureDiagnostics: readonly C.RenderFeatureDiagnostics[];
   readonly featureHost?: C.RenderFeatureHostInspection;
   readonly featureGraph?: C.RenderFeatureGraphInspection;

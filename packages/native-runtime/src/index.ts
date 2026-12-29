@@ -32,3 +32,25 @@ export function nativeAddonFileName(target: NativeRuntimeTarget): string {
 export function legacyRenderKernelAddonFileName(target: NativeRuntimeTarget): string {
   return `forgeax-render-kernel.${target}.node`;
 }
+
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+
+/** Descriptor plugin for the native C-ABI / N-API runtime addon bridge. */
+export function nativeRuntimePlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.native-runtime',
+      displayName: 'Native Runtime Bridge',
+      realm: 'host',
+      capabilities: ['native-fs'],
+      origin: 'engine',
+      summary: 'Native C-ABI addon manifest, batch encoding, and host extension bridge.',
+    },
+    {
+      name: 'native-runtime',
+      apply() {
+        // Native addon loads explicitly on native hosts only.
+      },
+    },
+  );
+}

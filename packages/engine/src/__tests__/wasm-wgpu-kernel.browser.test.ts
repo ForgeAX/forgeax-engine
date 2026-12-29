@@ -9,12 +9,14 @@ import {
   kernelMat4Multiply,
   kernelMat4Perspective,
   type MeshId,
+  mountRenderPluginsSync,
   packKernelMeshVertices,
   type SamplerId,
   type ShaderProgramId,
   type WasmWgpuKernelModule,
   WasmWgpuRenderKernel,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { ensureReady } from '@forgeax/engine-render-wasm';
 import { expect, it } from 'vitest';
 
@@ -272,6 +274,7 @@ it('executes full KernelStandardSceneRenderer (Skybox + 3D PBR + Bloom + Tonemap
     headless: false,
     outputFormat: 'rgba8unorm',
   }).unwrap();
+  mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
   const WEBGL_GRADE_WGSL = /* wgsl */ `
 struct Grade { mul: vec4<f32> };
@@ -401,6 +404,7 @@ it('filters camera layers and blends transparent draws back to front on WebGL2',
   const renderer = KernelStandardSceneRenderer.create(kernel, {
     outputFormat: 'rgba8unorm',
   }).unwrap();
+  mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
   try {
     expect(renderer.supportsScene4Bgl).toBe(false);
     const vertices = packKernelMeshVertices(

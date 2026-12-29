@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { sha256 as contentSha256 } from '@forgeax/engine-types';
+import type { BrowserExecutionTarget } from './browser-capture.js';
 import { isFilesystemPathWithin } from './filesystem-path.js';
 import type { LookRegion, LookRegionData } from './look-regions.js';
 import {
@@ -9,7 +10,6 @@ import {
   renderLuminanceHeatmap,
 } from './luminance-heatmap.js';
 import { parsePlayViewports } from './play-input-page.js';
-import type { BrowserExecutionTarget } from './tools/display-carrier.js';
 
 /** A fixed observation camera for one look, in `dev camera set` form. */
 export interface LookCamera {

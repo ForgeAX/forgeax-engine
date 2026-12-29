@@ -120,7 +120,12 @@ fn sampleGrid(uv: vec2<f32>, l: f32) -> vec2<f32> {
   let uv = p.xy / vec2<f32>(textureDimensions(source));
   let logLum = sceneLog(color);
   let pair = sampleGrid(uv,logLum);
-  let low = textureSampleLevel(blurred,linearClamp,uv,0.0).r;
+  // The half-resolution grid can miss an isolated bright pixel. With no blur,
+  // its fallback is zero log luminance, equivalent to sampling a black texture.
+  var low = 0.0;
+  if (params.contrast.w > 0.0) {
+    low = textureSampleLevel(blurred,linearClamp,uv,0.0).r;
+  }
   var bilateral = low;
   if (pair.y >= 0.001) { bilateral = pair.x / pair.y; }
   let base = mix(bilateral,low,params.contrast.w);

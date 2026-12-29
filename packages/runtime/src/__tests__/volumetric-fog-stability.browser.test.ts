@@ -13,10 +13,17 @@ import {
   VolumetricFog,
 } from '@forgeax/engine-render';
 import { propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
+import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { makeVolumetricDensity } from '../../../../apps/hello/volumetric-fog/src/volumetric-density-importer';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { createRenderer } from '../createRenderer';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
+
+async function createRenderer(...args: Parameters<typeof constructRuntimeRendererHost>) {
+  const r = await constructRuntimeRendererHost(...args);
+  return r.ok ? ok(r.value.renderer) : r;
+}
+
 import { testAssets } from './helpers/runtime-assets';
 
 // One device, 128-square output, no external assets or per-frame PNG encoding.

@@ -1,4 +1,5 @@
 import { createApp } from '@forgeax/engine-app/browser';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { defineSystem, Time, Update } from '@forgeax/engine/ecs';
 import {
@@ -27,7 +28,9 @@ async function start() {
   const app = (
     await createApp(
       canvas,
-      { plugins: [rapier3dPlugin],
+      {
+        plugins: [rapier3dPlugin],
+        renderPlugins: [standard3dBrowserPlugin()],
         pointerLockAllowed: () => false,
         ...(runtimeBinding ? { assetRuntimeBinding: runtimeBinding } : {}),
       },

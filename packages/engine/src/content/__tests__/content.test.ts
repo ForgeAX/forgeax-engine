@@ -1,6 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { createDefaultCloudCookers } from '@forgeax/engine-devkit';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
+import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
 import {
   linearChannelToSrgb,
   type MeshAsset,
@@ -32,6 +34,7 @@ import {
   EngineBaseContent,
   EngineContent,
   SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS,
+  SIMPLE_VOLUMETRIC_CLOUD_PRESETS,
 } from '../index';
 
 import { impulseNoiseReference } from './impulse-noise-reference';
@@ -162,7 +165,7 @@ describe('Engine Content', () => {
     }
   });
 
-  it('publishes built-in UE-aligned volumetric cloud material and presets through EngineContent.clouds', async () => {
+  it('publishes built-in procedural volumetric cloud material and presets through EngineContent.clouds', async () => {
     const clouds = await outputs(cloudsPack);
     expect([...clouds.keys()].sort()).toEqual(Object.values(EngineContent.clouds).sort());
     const material = clouds.get(EngineContent.clouds.material);
@@ -170,8 +173,9 @@ describe('Engine Content', () => {
       kind: 'cloud-material',
       execution: 'cooked',
       source: {
-        version: 1,
-        model: { kind: 'program', source: 'simple-volumetric-cloud.wgsl' },
+        version: 2,
+        source: 'simple-volumetric-cloud.wgsl',
+        settings: { overrideAO: true },
         parameters: SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS,
       },
     });
@@ -180,10 +184,46 @@ describe('Engine Content', () => {
         kind: 'cloud-material-instance',
         execution: 'cooked',
         source: {
-          version: 1,
+          version: 2,
           material: EngineContent.clouds.material,
+          overrides: SIMPLE_VOLUMETRIC_CLOUD_PRESETS[preset],
           parameters: SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS,
         },
+      });
+    }
+  });
+
+  it('cooks both built-in Volume permutations and every instance against the same parameters', async () => {
+    const registry = new NativeCookerRegistry();
+    for (const cooker of createDefaultCloudCookers()) registry.register(cooker);
+    const sourcePath = resolve(import.meta.dirname, '../../../content/assets/clouds.pack.ts');
+    const clouds = await outputs(cloudsPack);
+    const cook = async (kind: string, guid: string) =>
+      (
+        await registry.runDraft<{ parameterIdentity: string }>(kind, {
+          guid,
+          sourcePath,
+          source: clouds.get(guid)?.source,
+        })
+      ).unwrap();
+    const material = await cook('cloud-material', EngineContent.clouds.material);
+    expect(material.payload).toMatchObject({
+      version: 3,
+      settings: { overrideAO: true },
+      variants: [{ staticValues: { detail: false } }, { staticValues: { detail: true } }],
+    });
+    expect(Object.values(material.artifacts).map((a) => a.mediaType)).toEqual([
+      'text/wgsl',
+      'text/wgsl',
+    ]);
+    expect(material.refs).toEqual([]);
+    for (const preset of CONTENT_CLOUD_PRESET_NAMES) {
+      const instance = await cook('cloud-material-instance', EngineContent.clouds[preset]);
+      expect(instance.refs).toEqual([material.guid]);
+      expect(instance.payload.parameterIdentity).toBe(material.payload.parameterIdentity);
+      expect(instance.payload).toMatchObject({
+        version: 2,
+        overrides: SIMPLE_VOLUMETRIC_CLOUD_PRESETS[preset],
       });
     }
   });

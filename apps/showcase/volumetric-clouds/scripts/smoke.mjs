@@ -76,5 +76,16 @@ export default async function smoke(play) {
     timeoutMs: inputTimeoutMs,
   });
 
+  const shadow = play.page.getByRole('button', { name: /^Shadow:/ });
+  const detail = play.page.getByRole('button', { name: /^3D Detail:/ });
+  await shadow.click();
+  const beer = await play.waitFor(s => s.shadowMode === 1, { read });
+  assert.notEqual(beer.materialGuid, start.materialGuid);
+  await detail.click();
+  await play.waitFor(s => !s.useDetail, { read });
+  await waitForReadyFrames(play.page, 5, inputTimeoutMs);
+  await detail.click();
+  await shadow.click();
+  await play.waitFor(s => s.useDetail && s.materialGuid === start.materialGuid, { read });
   await waitForReadyFrames(play.page, 60, frameSequenceTimeoutMs);
 }

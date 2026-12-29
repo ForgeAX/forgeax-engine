@@ -6,6 +6,24 @@
 // Single authority consumed by both `KernelStandardSceneRenderer` and Three.js Direct `GTAONode`.
 
 import {
+  buildGtaoApplyWgsl,
+  buildGtaoDenoiseWgsl,
+  buildGtaoHorizonWgsl,
+  GTAO_DENOISE_H_WGSL,
+  GTAO_DENOISE_V_WGSL,
+} from '../../kernel/features-wgsl/gtao.js';
+import {
+  buildCoarseForwardSsaoWgsl,
+  buildFullDepthForwardSsaoUpsampleWgsl,
+  buildFullDepthForwardSsaoWgsl,
+  buildScaledForwardSsaoResolveWgsl,
+  buildScaledForwardSsaoWgsl,
+  type ForwardSsaoHzbEncoding,
+  HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL,
+  toCompactAoNormalLayoutWgsl,
+  toPortableGtaoRasterWgsl,
+} from '../../kernel/features-wgsl/ssao.js';
+import {
   HDRP_SCREEN_GTAO_DEPTH_COMPUTE_WGSL,
   HDRP_SCREEN_GTAO_DEPTH_RASTER_WGSL,
   HDRP_SCREEN_GTAO_NORMAL_COMPUTE_WGSL,
@@ -24,25 +42,7 @@ import {
   HDRP_SCREEN_SSAO_SETUP_DEPTH_WGSL,
   HDRP_SCREEN_SSAO_SETUP_WGSL,
   HDRP_SCREEN_SSAO_SMOOTH_WGSL,
-} from '../../hzb-ssr-ssao-wgsl.js';
-import {
-  buildCoarseForwardSsaoWgsl,
-  buildFullDepthForwardSsaoUpsampleWgsl,
-  buildFullDepthForwardSsaoWgsl,
-  buildGtaoApplyWgsl,
-  buildGtaoDenoiseWgsl,
-  buildGtaoHorizonWgsl,
-  buildScaledForwardSsaoResolveWgsl,
-  buildScaledForwardSsaoWgsl,
-  type ForwardSsaoHzbEncoding,
-  GTAO_DENOISE_H_WGSL,
-  GTAO_DENOISE_V_WGSL,
-  type GtaoNormalEncoding,
-  gtaoNormalEncodingCode,
-  HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL,
-  toCompactAoNormalLayoutWgsl,
-  toPortableGtaoRasterWgsl,
-} from '../../kernel/index.js';
+} from '../../ssao-gtao-wgsl.js';
 import {
   addKernelDepthPyramidPasses,
   buildKernelDepthPyramidPlan,
@@ -55,6 +55,7 @@ import {
   SHARED_VIEW_HZB_EXTRA_KEY,
   standardAoHzbLevels,
 } from '../depth-pyramid.js';
+import { type GtaoNormalEncoding, gtaoNormalEncodingCode } from '../feature-keys.js';
 import {
   FORWARD_SCREEN_DATA_EXTRA_KEY,
   FORWARD_SCREEN_SURFACE_EXTRA_KEY,
@@ -1135,6 +1136,10 @@ export interface KernelHdrpAoShaders {
   readonly screenGtaoResolve: ShaderProgramId;
   /** Retired post-opaque HDR modulate shader ID (always `0`; Forward AO runs pre-opaque). */
   readonly forwardModulate: ShaderProgramId;
+  readonly addPreOpaqueScreenSsaoPass?: typeof addKernelPreOpaqueScreenSsaoPass;
+  readonly addScreenGtaoPasses?: typeof addKernelDeferredGtaoPasses;
+  readonly addDeferredSsaoPasses?: typeof addKernelDeferredSsaoPasses;
+  readonly writeForwardScreenAoUniform?: typeof writeForwardScreenAoUniform;
   dispose(): void;
 }
 
@@ -1481,6 +1486,10 @@ export function createKernelHdrpAoShaders(
     screenGtaoNormalCompute,
     screenGtaoNormalComputeCompact,
     forwardModulate: zero,
+    addPreOpaqueScreenSsaoPass: addKernelPreOpaqueScreenSsaoPass,
+    addScreenGtaoPasses: addKernelDeferredGtaoPasses,
+    addDeferredSsaoPasses: addKernelDeferredSsaoPasses,
+    writeForwardScreenAoUniform,
     dispose() {
       // Shader programs are owned by `assets` and released when the renderer disposes.
     },

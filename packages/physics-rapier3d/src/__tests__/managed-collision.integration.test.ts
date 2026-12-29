@@ -11,6 +11,7 @@ import {
 } from '@forgeax/engine-physics';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
+import { installTerrainAssetHooks, terrainContribution } from '@forgeax/engine-terrain/assets';
 import { buildTerrainAssets } from '@forgeax/engine-terrain/cook';
 import { expect, it, vi } from 'vitest';
 import { samplerContribution } from '../../../render/src/assets/asset-decoders';
@@ -21,7 +22,9 @@ import { describeDualBackend } from './support/dual-backend.js';
 
 describeDualBackend('managed-collision', () => {
   async function fixture() {
+    installTerrainAssetHooks();
     const assets = new AssetRegistry({ terrainBuilder: buildTerrainAssets });
+    assets.installDecoder(terrainContribution.kind, terrainContribution.decoder);
     assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
     const world = new World({ assets });
     for (const token of [Transform, GlobalTransform, Terrain])

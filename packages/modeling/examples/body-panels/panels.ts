@@ -1,5 +1,6 @@
-import type { Region2 } from '@forgeax/engine-modeling';
-import { type Model, model, type Point2, region2d, type SurfacePatch, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import type { Region2 } from '@forgeax/engine-modeling/edit';
+import { type Model, model, type Point2, region2d, type SurfacePatch, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { type NurbsCurve, type NurbsSurface, nurbs } from '@forgeax/engine-modeling/surface';
 import { proceduralMaterials, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling/bake';
 import { textRegion } from '@forgeax/engine-modeling/recipes';

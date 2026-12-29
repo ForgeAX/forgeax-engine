@@ -1,6 +1,6 @@
 #define_import_path forgeax_atmosphere::sampling
-#import forgeax_view::common::{View, view_atmosphere_aerial_enabled, view_atmosphere_fast_ap, view_atmosphere_fast_ap_depth, view_atmosphere_ue5}
-#import forgeax_atmosphere::optics::{AtmosphereTransport, atmosphere_integrate, atmosphere_sun_luminance}
+#import forgeax_view::common::{View, view_atmosphere_aerial_enabled, view_atmosphere_fast_ap, view_atmosphere_fast_ap_depth}
+#import forgeax_atmosphere::optics::{AtmosphereTransport, atmosphere_integrate}
 #import forgeax_atmosphere::coordinates::{atmosphere_observer, atmosphere_view_ray}
 
 // AP Start skips a physical prefix. Distance scale changes optical thickness,
@@ -28,7 +28,7 @@ texture_2d<f32>
 , filtering: sampler, count: u32) -> AtmosphereTransport {
   let start=v.atmosphere.geometry.z;
   if distance<=start || v.atmosphere.geometry.w<=0.0 {return AtmosphereTransport(vec3<f32>(0.0),vec3<f32>(1.0));}
-  return atmosphere_integrate(v.atmosphere,origin+direction*start,direction,distance-start,normalize(-v.lightDir),atmosphere_sun_luminance(v.lightColor),transmittance,multiple,filtering,count,v.atmosphere.geometry.w);
+  return atmosphere_integrate(v.atmosphere,origin+direction*start,direction,distance-start,normalize(-v.lightDir),v.lightColor,transmittance,multiple,filtering,count,v.atmosphere.geometry.w);
 }
 
 struct AtmosphereAerialCoordinate {
@@ -74,7 +74,7 @@ fn atmosphere_aerial_coordinate(v:View, worldPosition:vec3<f32>, dimensions:vec3
   return AtmosphereAerialCoordinate(origin,ray.direction,vec3<f32>(uv,sqrt(max((distance-start)/range,0.0))),distance,saturate((distance-start)/max(first-start,1e-6)),exactWeight);
 }
 fn atmosphere_aerial_finish(v:View, point:AtmosphereAerialCoordinate, sampled:AtmosphereTransport, exact:AtmosphereTransport)->AtmosphereTransport {
-  let luminance=sampled.luminance*atmosphere_sun_luminance(v.lightColor)*point.nearWeight;
+  let luminance=sampled.luminance*point.nearWeight;
   let transmittance=mix(vec3<f32>(1.0),sampled.transmittance,point.nearWeight);
   return AtmosphereTransport(mix(luminance,exact.luminance,point.exactWeight),mix(transmittance,exact.transmittance,point.exactWeight));
 }
@@ -82,44 +82,30 @@ struct FastAerialCoordinate {
   uvw: vec3<f32>,
   weight: f32,
 };
-fn atmosphere_fast_aerial_coordinate(v:View, world:vec3<f32>, layers:f32)->FastAerialCoordinate {
+// Forward materials start from a world position. Fullscreen composition already
+// has the source pixel and must not project the reconstructed position again.
+fn atmosphere_fast_world_uv(v:View, world:vec3<f32>)->vec2<f32> {
   let clip=v.worldViewProj*vec4<f32>(world,1.0);
-  let uv=clip.xy/clip.w*vec2<f32>(0.5,-0.5)+vec2<f32>(0.5);
-  let ray=atmosphere_view_ray(v,uv);
-  let distance=length(world-ray.origin)*0.001-v.atmosphere.geometry.z;
+  return clip.xy/clip.w*vec2<f32>(0.5,-0.5)+vec2<f32>(0.5);
+}
+fn atmosphere_fast_aerial_coordinate(v:View, uv:vec2<f32>, offset:vec3<f32>, layers:f32)->FastAerialCoordinate {
+  let distance=length(offset)*0.001-v.atmosphere.geometry.z;
   let linear=max(0.0,distance/v.atmosphereControl.z);
   let halfSlice=0.5/layers;
-  // UE SkyAtmosphereCommon.ush fades a quadratic volume to identity before
-  // sqrt(0.5) slices. Preserve the original desktop fast near weighting.
-  let weight=select(saturate(linear*4.0*layers*layers),
-    saturate(linear*2.0*layers*layers)*saturate(distance*100000.0),layers==4.0);
+  let weight = saturate(linear * 2.0 * layers * layers) * saturate(distance * 100000.0);
   return FastAerialCoordinate(vec3<f32>(uv,clamp(sqrt(linear),halfSlice,1.0-halfSlice)),weight);
 }
 fn atmosphere_fast_finish(v:View, sample:vec4<f32>, weight:f32)->AtmosphereTransport {
   return AtmosphereTransport(
-    sample.rgb*atmosphere_sun_luminance(v.lightColor)*weight,
+    sample.rgb*weight,
     vec3<f32>(mix(1.0,sample.a,weight)));
 }
-fn atmosphere_fast_aerial_sample(v:View, world:vec3<f32>, lut:texture_3d<f32>, filtering:sampler)->AtmosphereTransport {
+fn atmosphere_fast_aerial_sample(v:View, uv:vec2<f32>, offset:vec3<f32>, lut:texture_3d<f32>, filtering:sampler)->AtmosphereTransport {
   if !view_atmosphere_aerial_enabled(v) {return AtmosphereTransport(vec3<f32>(0.0),vec3<f32>(1.0));}
-  let point=atmosphere_fast_aerial_coordinate(v,world,f32(textureDimensions(lut).z));
+  let point=atmosphere_fast_aerial_coordinate(v,uv,offset,f32(textureDimensions(lut).z));
   if point.weight==0.0 {return AtmosphereTransport(vec3<f32>(0.0),vec3<f32>(1.0));}
   return atmosphere_fast_finish(v,textureSampleLevel(lut,filtering,point.uvw,0.0),point.weight);
 }
-fn atmosphere_ue5_sample_ap(v: View, worldPosition: vec3f, volume: texture_3d<f32>,
-  filtering: sampler) -> AtmosphereTransport {
-  let clip = v.worldViewProj * vec4f(worldPosition, 1.0);
-  let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
-  let ray = atmosphere_view_ray(v, uv);
-  let depthKm = length(worldPosition - ray.origin) * 0.001 - v.atmosphere.geometry.z;
-  if depthKm <= 0.0 { return AtmosphereTransport(vec3f(0.0), vec3f(1.0)); }
-  let w = sqrt(depthKm / v.atmosphereControl.z);
-  let slice = w * f32(textureDimensions(volume).z);
-  let weight = saturate(2.0 * slice * slice) * saturate(depthKm * 100000.0);
-  let sample = textureSampleLevel(volume, filtering, vec3f(uv, min(w, 1.0)), 0.0);
-  return AtmosphereTransport(sample.rgb * weight, vec3f(mix(1.0, sample.a, weight)));
-}
-
 fn atmosphere_aerial_sample(v:View, worldPosition:vec3<f32>, transmittance:
 #ifdef STORAGE_BUFFER_AVAILABLE
 texture_2d<f32>
@@ -142,8 +128,10 @@ texture_2d<f32>
 #endif
 , luminance:texture_3d<f32>, extinction:texture_3d<f32>, filtering:sampler)->AtmosphereTransport {
   if !view_atmosphere_aerial_enabled(v) {return AtmosphereTransport(vec3<f32>(0.0),vec3<f32>(1.0));}
-  if view_atmosphere_ue5(v.atmosphereControl) { return atmosphere_ue5_sample_ap(v, worldPosition, luminance, filtering); }
-  if view_atmosphere_fast_ap(v) {return atmosphere_fast_aerial_sample(v,worldPosition,luminance,filtering);}
+  if view_atmosphere_fast_ap(v) {
+    let uv=atmosphere_fast_world_uv(v,worldPosition);
+    return atmosphere_fast_aerial_sample(v,uv,worldPosition-atmosphere_view_ray(v,uv).origin,luminance,filtering);
+  }
   let point=atmosphere_aerial_coordinate(v,worldPosition,vec3<f32>(textureDimensions(luminance)));
   if point.distance<=v.atmosphere.geometry.z {return AtmosphereTransport(vec3<f32>(0.0),vec3<f32>(1.0));}
   var exact=AtmosphereTransport(vec3<f32>(0.0),vec3<f32>(1.0));
@@ -190,13 +178,14 @@ fn atmosphere_fast_packed_sample(lut:texture_2d<u32>, uvw:vec3<f32>, layers:u32)
   let x=vec4<i32>(lo.x,hi.x,lo.x,hi.x)+32*vec4<i32>(lo.y,lo.y,hi.y,hi.y);
   let base=i32(textureDimensions(lut).y)-i32(layers);
   let a=atmosphere_fast_packed_slice(lut,x,base+lo.z,w.xy);
+  if lo.z==hi.z || w.z==0.0 {return a;}
   let b=atmosphere_fast_packed_slice(lut,x,base+hi.z,w.xy);
   return mix(a,b,w.z);
 }
-fn atmosphere_fast_packed_aerial_sample(v:View, world:vec3<f32>, lut:texture_2d<u32>)->AtmosphereTransport {
+fn atmosphere_fast_packed_aerial_sample(v:View, uv:vec2<f32>, offset:vec3<f32>, lut:texture_2d<u32>)->AtmosphereTransport {
   if !view_atmosphere_aerial_enabled(v) {return AtmosphereTransport(vec3<f32>(0.0),vec3<f32>(1.0));}
   let layers=view_atmosphere_fast_ap_depth(v);
-  let point=atmosphere_fast_aerial_coordinate(v,world,f32(layers));
+  let point=atmosphere_fast_aerial_coordinate(v,uv,offset,f32(layers));
   if point.weight==0.0 {return AtmosphereTransport(vec3<f32>(0.0),vec3<f32>(1.0));}
   let sample=atmosphere_fast_packed_sample(lut,point.uvw,layers);
   return atmosphere_fast_finish(v,sample,point.weight);
@@ -223,7 +212,10 @@ texture_2d<f32>
 #endif
 , lut:texture_2d<u32>, filtering:sampler)->AtmosphereTransport {
   if !view_atmosphere_aerial_enabled(v) {return AtmosphereTransport(vec3<f32>(0.0),vec3<f32>(1.0));}
-  if view_atmosphere_fast_ap(v) {return atmosphere_fast_packed_aerial_sample(v,worldPosition,lut);}
+  if view_atmosphere_fast_ap(v) {
+    let uv=atmosphere_fast_world_uv(v,worldPosition);
+    return atmosphere_fast_packed_aerial_sample(v,uv,worldPosition-atmosphere_view_ray(v,uv).origin,lut);
+  }
   let point=atmosphere_aerial_coordinate(v,worldPosition,vec3<f32>(32.0));
   if point.distance<=v.atmosphere.geometry.z {return AtmosphereTransport(vec3<f32>(0.0),vec3<f32>(1.0));}
   var exact=AtmosphereTransport(vec3<f32>(0.0),vec3<f32>(1.0));

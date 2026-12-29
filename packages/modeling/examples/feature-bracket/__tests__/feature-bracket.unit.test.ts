@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { regen } from '@forgeax/engine-modeling/recipes';
 import { customSelector } from '@forgeax/engine-modeling/recipes';
-import { sel } from '@forgeax/engine-modeling';
+import { sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, recordingSessions } from '../../case/record';
 import { buildFeatureBracket, FEATURE_BRACKET_SETS } from '../body';

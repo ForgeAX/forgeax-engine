@@ -309,14 +309,16 @@ fn mapTone(sample : vec3<f32>, exposure : f32, whitePoint : f32, mode : u32, out
   let exposed : vec3<f32> = sample * exposure;
   var mapped : vec3<f32>;
   switch (mode) {
-    case 1u: { mapped = tonemapReinhardExtended(exposed, whitePoint); }
-    case 2u: { mapped = toneMapLinearLdr(exposed, outputGamut); }
-    case 3u: { mapped = tonemapCineon(exposed); }
-    case 4u: { mapped = tonemapAcesFilmic(exposed); }
-    case 5u: { mapped = tonemapAgx(exposed); }
-    case 6u: { mapped = tonemapNeutral(exposed); }
-    case 7u: { mapped = tonemapReinhard(exposed); }
-    case 8u: { mapped = tonemapFilmic(exposed); }
+    // Native engine curves (0..15; 0 = none handled by default, 2..15 reserved).
+    case 1u: { mapped = tonemapFilmic(exposed); }
+    // Three.js / legacy compatibility curves (16..).
+    case 16u: { mapped = toneMapLinearLdr(exposed, outputGamut); }
+    case 17u: { mapped = tonemapReinhard(exposed); }
+    case 18u: { mapped = tonemapReinhardExtended(exposed, whitePoint); }
+    case 19u: { mapped = tonemapCineon(exposed); }
+    case 20u: { mapped = tonemapAcesFilmic(exposed); }
+    case 21u: { mapped = tonemapAgx(exposed); }
+    case 22u: { mapped = tonemapNeutral(exposed); }
     // Mode 0 uses the explicit linear HDR to linear LDR identity/clamp.
     default: { mapped = toneMapLinearLdr(sample, outputGamut); }
   }

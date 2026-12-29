@@ -1,7 +1,7 @@
 // Compile-time material & custom-surface eligibility classifier for Visibility Buffer compute shading,
 // call-graph WGSL reachability + traceable affine vertex-UV analyzer, and full-equality ShadingBin table.
 
-import { analyzeSurfaceV1Module } from '../../kernel/index.js';
+import { analyzeSurfaceV1Module } from '../../kernel/standard-material-lobes-wgsl.js';
 import type { KernelShadingModel } from '../standard-material-contract.js';
 import { DEFERRED_ELIGIBLE_MODELS, FORWARD_ONLY_LAYERS } from '../standard-material-features.js';
 import {

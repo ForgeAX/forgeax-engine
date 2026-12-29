@@ -268,7 +268,10 @@ async function isFile(path: string): Promise<boolean> {
 
 /** The build owner retains one snapshot; a later build always starts a new one. */
 export function createScriptablePackSourceSnapshot(
-  options: { readonly metadataCache?: ScriptablePackMetadataCache | undefined } = {},
+  options: {
+    readonly metadataCache?: ScriptablePackMetadataCache | undefined;
+    readonly metadataKeyPath?: ((path: string) => string) | undefined;
+  } = {},
 ): ScriptablePackSourceSnapshot {
   const aliases = new Map<string, Promise<string>>();
   const files = new Map<string, Promise<SourceFile>>();
@@ -360,7 +363,13 @@ export function createScriptablePackSourceSnapshot(
   const sharedMetadataKey = async (sourcePath: string): Promise<string | undefined> => {
     if (options.metadataCache === undefined) return undefined;
     try {
-      return JSON.stringify([sourcePath, await snapshot.inventory(sourcePath)]);
+      const keyPath = options.metadataKeyPath;
+      const entries = await snapshot.inventory(sourcePath);
+      if (keyPath === undefined) return JSON.stringify([sourcePath, entries]);
+      return JSON.stringify([
+        keyPath(sourcePath),
+        entries.map((entry) => ({ path: keyPath(entry.path), digest: entry.digest })),
+      ]);
     } catch {
       return undefined;
     }

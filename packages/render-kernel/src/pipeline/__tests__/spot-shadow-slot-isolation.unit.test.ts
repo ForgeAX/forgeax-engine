@@ -16,6 +16,7 @@ import { describe, expect, it } from 'vitest';
 import { FrameRecorder } from '../../command-stream.js';
 import type { KernelAssetApi, RenderKernelExecutionTarget } from '../../contract.js';
 import { ok } from '../../errors.js';
+import { mountRenderPluginsSync } from '../../graph/render-plugin-host.js';
 import type {
   BufferId,
   CullId,
@@ -26,6 +27,7 @@ import type {
   ShaderProgramId,
   TextureId,
 } from '../../handles.js';
+import { csmShadowPlugin } from '../../plugins/csm-shadow.js';
 import { VIEW_UNIFORM_BYTES, VIEW_UNIFORM_SLOT_STRIDE } from '../../pso-key.js';
 import { SceneDeltaWriter } from '../../scene-delta.js';
 import { WGSL_KERNEL_4BGL_PBR, WGSL_KERNEL_4BGL_PBR_SKINNED } from '../shaders.js';
@@ -200,6 +202,7 @@ describe('SpotLight shadow slot isolation (RC-E1)', () => {
       shadowMapSize: 1024,
       headless: true,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [csmShadowPlugin]);
     try {
       const camera = createCamera();
       const lights: KernelStandardLightInput[] = [
@@ -358,6 +361,7 @@ describe('SpotLight shadow slot isolation (RC-E1)', () => {
       shadowMapSize: 1024,
       headless: true,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [csmShadowPlugin]);
     try {
       const camera = createCamera();
       const lights: KernelStandardLightInput[] = [];

@@ -1,9 +1,14 @@
 import { resourcePreviewRequestId } from '@forgeax/view-workspace-core/resource-open';
 import type { PreviewOwner, ViewPresentation as PreviewPresentation } from '@forgeax/view-workspace-core/engine-presentation';
-import { EmptyState, IconButton, Toolbar, Tooltip, usePanelVisible, ViewportOutputMenu } from '@forgeax/view-components';
-import { RotateCcw } from 'lucide-react';
+import { Button, EmptyState, IconButton, Toolbar, Tooltip, useClipboardAction, usePanelVisible, ViewportOutputMenu } from '@forgeax/view-components';
+import { AlertTriangle, Check, Copy, RefreshCw, RotateCcw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { bindWorkspacePreviewSurface } from '@forgeax/view-workspace-core/preview-surface';
+import {
+  clearRendererHealth,
+  getRendererHealth,
+  subscribeRendererHealth,
+} from '@forgeax/view-workspace-core/renderer-health';
 import {
   selectWorkspaceResourcePreview,
   selectWorkspaceResourceSubject,
@@ -20,6 +25,12 @@ import {
 import { attachMaterialRotation } from '../preview-navigation.ts';
 import { MaterialPreviewMeshControls } from './MaterialPreviewMeshControls';
 import { PAGE_TYPE, RESOURCE_KINDS } from '../identity.ts';
+import {
+  extractMaterialPreviewFailure,
+  formatPreviewFailureCopyText,
+  normalizeMaterialPreviewError,
+  type MaterialPreviewFailure,
+} from '../preview-failure.ts';
 import { useTranslation } from '../i18n/useTranslation';
 import './material.css';
 
@@ -86,14 +97,18 @@ function LivePreview({
   inputControllerFactory?: () => InputControllerFactory | undefined;
 }) {
   const { t } = useTranslation();
+  const writeClipboard = useClipboardAction();
   const reader = useMemo(() => createWorkspaceStateReader(client), [client]);
   const visible = usePanelVisible();
   const workspace = useSyncExternalStore(reader.subscribe, reader.getSnapshot, reader.getSnapshot);
+  const rendererHealth = useSyncExternalStore(subscribeRendererHealth, getRendererHealth, getRendererHealth);
   const subject = selectWorkspaceResourceSubject(workspace, RESOURCE_KINDS);
   const preview = selectWorkspaceResourcePreview(workspace, subject?.guid);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<InputController | null>(null);
-  const [failure, setFailure] = useState<{ hint?: string; expected?: string }>();
+  const [failure, setFailure] = useState<MaterialPreviewFailure>();
+  const [copiedError, setCopiedError] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [initialPose, setInitialPose] = useState<unknown>(null);
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState('');
@@ -105,6 +120,18 @@ function LivePreview({
   const busyRef = useRef(false);
   const targetId = preview?.target?.targetId;
   const targetGeneration = preview?.target?.generation;
+  const bindingFailure = extractMaterialPreviewFailure(workspace, preview, subject);
+  const deviceLostFailure: MaterialPreviewFailure | undefined =
+    rendererHealth?.kind === 'device-lost'
+      && (!rendererHealth.targetId || !targetId || rendererHealth.targetId === String(targetId))
+      ? {
+          code: rendererHealth.code,
+          hint: rendererHealth.reason,
+          details: rendererHealth.details,
+          deviceLost: true,
+        }
+      : undefined;
+  const activeFailure = failure ?? bindingFailure ?? deviceLostFailure;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -130,7 +157,7 @@ function LivePreview({
       sceneTargetId: workspace?.scenePreview?.target?.targetId,
     });
     if (!bound.ok) {
-      setFailure(bound.error);
+      setFailure(normalizeMaterialPreviewError(bound.error) ?? bound.error);
       setInitialPose(null);
       observation.dispose();
       return undefined;
@@ -144,6 +171,34 @@ function LivePreview({
       const active = document?.documentElement?.dataset?.forgeaxViewActivePage;
       return active === undefined || active === PAGE_TYPE;
     };
+    const inspectFrameRendererError = () => {
+      if (cancelled || signal.aborted || !document) return;
+      const frames = document.querySelectorAll<HTMLIFrameElement>(
+        `iframe[data-forgeax-preview-target="${CSS.escape(String(target.targetId))}"], iframe[data-forgeax-asset-preview="${CSS.escape(String(target.targetId))}"]`,
+      );
+      for (const frame of frames) {
+        try {
+          const win = frame.contentWindow as (Window & {
+            __forgeaxGameInspection?: { renderer?: () => { rendererError?: unknown; lastError?: unknown } | undefined };
+          }) | null;
+          const rendererState = win?.__forgeaxGameInspection?.renderer?.();
+          const detected = normalizeMaterialPreviewError(rendererState?.rendererError ?? rendererState?.lastError, true);
+          if (detected) {
+            setFailure(detected);
+            return;
+          }
+        } catch {
+          /* Cross-origin preview frames cannot be inspected synchronously. */
+        }
+      }
+    };
+    const onRenderError = (event: Event) => {
+      if (cancelled || signal.aborted) return;
+      const detail = (event as CustomEvent<unknown>).detail;
+      const detected = normalizeMaterialPreviewError(detail, true);
+      if (detected) setFailure(detected);
+    };
+    container.addEventListener('forgeax:render-error', onRenderError);
     const detachInput = () => {
       const remove = removeInput;
       removeInput = undefined;
@@ -176,9 +231,19 @@ function LivePreview({
       });
     };
     signal.addEventListener('abort', detachInput, { once: true });
+    let frameErrorTimer: ReturnType<typeof setTimeout> | undefined;
     void (async () => {
-      await bound.ready;
+      try {
+        await bound.ready;
+      } catch (error: unknown) {
+        if (!signal.aborted && !cancelled) {
+          setFailure(normalizeMaterialPreviewError(error, true) ?? { hint: String(error), compile: true });
+        }
+        return;
+      }
       if (signal.aborted) return;
+      inspectFrameRendererError();
+      frameErrorTimer = setTimeout(inspectFrameRendererError, 800);
       const capabilities = await client.capabilities({ signal });
       if (signal.aborted) return;
       const operations = capabilities && typeof capabilities === 'object' && 'operations' in capabilities && Array.isArray(capabilities.operations) ? capabilities.operations : [];
@@ -187,10 +252,28 @@ function LivePreview({
         || !['get', 'set', 'rotate', 'reset'].every(action => operations.includes(`preview.material.${action}`))) {
         setRestoreError(t('material.meshUnavailable')); return;
       }
-      const info = await client.call<MaterialPreviewState>('preview.material.get', {
-        targetId: target.targetId, targetGeneration: target.generation,
-      }, { signal });
+      let info: MaterialPreviewState;
+      try {
+        info = await client.call<MaterialPreviewState>('preview.material.get', {
+          targetId: target.targetId, targetGeneration: target.generation,
+        }, { signal });
+      } catch (error: unknown) {
+        if (!signal.aborted && !cancelled) {
+          setFailure(normalizeMaterialPreviewError(error, true) ?? { hint: String(error), compile: true });
+        }
+        return;
+      }
       if (signal.aborted) return;
+      const infoError = normalizeMaterialPreviewError(
+        (info as MaterialPreviewState & { error?: unknown; compileError?: unknown; shaderError?: unknown }).compileError
+        ?? (info as MaterialPreviewState & { error?: unknown; compileError?: unknown; shaderError?: unknown }).shaderError
+        ?? (info as MaterialPreviewState & { error?: unknown; compileError?: unknown; shaderError?: unknown }).error,
+        true,
+      );
+      if (infoError) {
+        setFailure(infoError);
+        return;
+      }
       const camera = await client.getCamera({ targetId: target.targetId, targetGeneration: target.generation, signal });
       if (signal.aborted) return;
       if (!(camera?.camera as { pivot?: unknown } | undefined)?.pivot && info.center.length === 3)
@@ -220,6 +303,8 @@ function LivePreview({
     observer?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-forgeax-view-active-page'] });
     return () => {
       cancelled = true;
+      if (frameErrorTimer !== undefined) clearTimeout(frameErrorTimer);
+      container.removeEventListener('forgeax:render-error', onRenderError);
       observation.dispose();
       if (observationRef.current === observation) observationRef.current = null;
       observer?.disconnect();
@@ -284,15 +369,103 @@ function LivePreview({
       .finally(() => { if (!signal.aborted) setOutputPending(false); });
   };
 
+  const copyFailureDiagnostics = (targetFailure: MaterialPreviewFailure) => {
+    const text = formatPreviewFailureCopyText(targetFailure, {
+      assetGuid: subject?.guid,
+      targetId: targetId ? String(targetId) : undefined,
+    });
+    if (!text) return;
+    void Promise.resolve(writeClipboard(text)).then(() => {
+      setCopiedError(true);
+      setTimeout(() => setCopiedError(false), 2000);
+    }).catch(() => {});
+  };
+
+  const retryPreview = () => {
+    if (retrying || !subject?.guid) return;
+    setRetrying(true);
+    setFailure(undefined);
+    clearRendererHealth(targetId ? String(targetId) : undefined);
+    const projectId = workspace?.project?.id;
+    const task = typeof client.openAsset === 'function'
+      ? client.openAsset(subject.guid, { projectId, tabId: VIEW_WORKSPACE_TAB_ID })
+      : client.call('asset.open', { projectId, tabId: VIEW_WORKSPACE_TAB_ID, guid: subject.guid });
+    void Promise.resolve(task)
+      .catch(error => {
+        setFailure(normalizeMaterialPreviewError(error, true) ?? { hint: String(error) });
+      })
+      .finally(() => setRetrying(false));
+  };
+
+  const renderFailureCard = (targetFailure: MaterialPreviewFailure) => {
+    const title = targetFailure.deviceLost
+      ? t('material.deviceLostTitle')
+      : targetFailure.compile
+        ? t('material.compileFailedTitle')
+        : t('material.previewUnavailable');
+    const message = targetFailure.hint ?? targetFailure.expected
+      ?? (targetFailure.compile ? t('material.compileFailedDescription') : t('material.previewCapabilityMissing'));
+    return (
+      <EmptyState
+        className="fx-material-preview-error"
+        role="alert"
+        data-testid="material-preview-error"
+        data-error-code={targetFailure.code}
+        icon={<AlertTriangle className="fx-icon" aria-hidden />}
+        title={title}
+        description={(
+          <div className="fx-preview-error-card__body">
+            {targetFailure.code ? (
+              <code className="fx-preview-error-card__code">{targetFailure.code}</code>
+            ) : null}
+            <p className="fx-preview-error-card__message">{message}</p>
+          </div>
+        )}
+        action={(
+          <div className="fx-preview-error-card__actions">
+            <Button
+              variant="secondary"
+              size="compact"
+              data-testid="material-preview-copy-error"
+              leadingIcon={copiedError ? <Check className="fx-icon" aria-hidden /> : <Copy className="fx-icon" aria-hidden />}
+              onClick={() => copyFailureDiagnostics(targetFailure)}
+            >
+              {copiedError ? t('material.copiedDiagnostics') : t('material.copyDiagnostics')}
+            </Button>
+            {subject?.guid ? (
+              <Button
+                variant="primary"
+                size="compact"
+                data-testid="material-preview-retry"
+                disabled={retrying}
+                loading={retrying}
+                leadingIcon={<RefreshCw className="fx-icon" aria-hidden />}
+                onClick={retryPreview}
+              >
+                {t('material.retryPreview')}
+              </Button>
+            ) : null}
+          </div>
+        )}
+      />
+    );
+  };
+
   if (!subject) {
     return <PreviewEmpty title={t('material.previewEmpty')} description={t('material.previewEmptyDescription')} />;
   }
   if (!preview?.target) {
     return (
-      <PreviewEmpty
-        title={t('material.previewUnavailable')}
-        description={t('material.previewCapabilityMissing')}
-      />
+      <div className="fx-asset-viewer fx-asset-preview fx-material-preview fx-ui" data-testid="panel-material-preview">
+        {bindingFailure ? (
+          renderFailureCard(bindingFailure)
+        ) : (
+          <EmptyState
+            title={t('material.previewUnavailable')}
+            description={t('material.previewCapabilityMissing')}
+          />
+        )}
+      </div>
     );
   }
   return (
@@ -306,15 +479,15 @@ function LivePreview({
             size="compact"
             variant="secondary"
             data-testid="material-restore-view"
-            disabled={initialPose == null || restoring || Boolean(failure)}
+            disabled={initialPose == null || restoring || Boolean(activeFailure)}
             onClick={restoreView}
           />
         </Tooltip>
-        <MaterialPreviewMeshControls mesh={material?.mesh} disabled={!material || restoring || Boolean(failure)} onChange={changeMesh} />
+        <MaterialPreviewMeshControls mesh={material?.mesh} disabled={!material || restoring || Boolean(activeFailure)} onChange={changeMesh} />
         <ViewportOutputMenu
           value={outputInspection?.requestedMode ?? 'lit'}
           busy={outputPending}
-          disabled={Boolean(failure) || (outputInspection !== null && !outputInspection.enabled)}
+          disabled={Boolean(activeFailure) || (outputInspection !== null && !outputInspection.enabled)}
           unavailable={outputInspection?.activePath === 'unavailable'}
           caveats={outputInspection?.caveats ?? []}
           testId="material-viewport-output"
@@ -342,21 +515,16 @@ function LivePreview({
           }}
         />
       </Toolbar>
-      {restoreError ? (
+      {restoreError && !activeFailure ? (
         <p className="fx-material-restore-error" role="alert">{restoreError}</p>
       ) : null}
       <div
         ref={containerRef}
         className="fx-asset-preview-surface"
         data-forgeax-asset-preview={preview.target.targetId}
-        hidden={Boolean(failure)}
+        hidden={Boolean(activeFailure)}
       />
-      {failure ? (
-        <EmptyState
-          title={t('material.previewUnavailable')}
-          description={failure.hint ?? failure.expected ?? t('material.previewCapabilityMissing')}
-        />
-      ) : null}
+      {activeFailure ? renderFailureCard(activeFailure) : null}
     </div>
   );
 }

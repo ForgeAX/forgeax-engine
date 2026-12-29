@@ -150,3 +150,55 @@ export const AlignStart: Story = {
     </div>
   ),
 };
+
+export const MultiToggleCheckboxes: Story = {
+  name: '多选复选框（保持展开）',
+  render: () => {
+    const [bounds, setBounds] = useState(false);
+    const [collision, setCollision] = useState(false);
+    const [stats, setStats] = useState(true);
+    return (
+      <MenuDropdownStoryFrame>
+        <MenuDropdown
+          label="显示选项"
+          align="start"
+          items={[
+            {
+              id: 'collision',
+              label: '碰撞体',
+              selection: 'checkbox',
+              checked: collision,
+              closeOnSelect: false,
+              onSelect: () => setCollision((value) => !value),
+            },
+            {
+              id: 'bounds',
+              label: '包围盒',
+              selection: 'checkbox',
+              checked: bounds,
+              closeOnSelect: false,
+              onSelect: () => setBounds((value) => !value),
+            },
+            { type: 'separator' },
+            {
+              id: 'statistics',
+              label: '统计信息',
+              selection: 'checkbox',
+              checked: stats,
+              closeOnSelect: false,
+              onSelect: () => setStats((value) => !value),
+            },
+          ]}
+          trigger={(
+            <IconButton
+              variant="secondary"
+              size="compact"
+              label="显示选项"
+              icon={<Eye className="fx-icon" />}
+            />
+          )}
+        />
+      </MenuDropdownStoryFrame>
+    );
+  },
+};

@@ -1,8 +1,151 @@
 import type { RecordStore } from '@forgeax/engine-platform';
 import { createBrowserSaveRecords } from '@forgeax/engine-platform/browser';
-import { parseToolJsonSchema, type ToolJsonSchema } from '@forgeax/engine-tool-runtime';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { GameProjectionValue } from './game-context';
+
+type SaveJsonSchemaType = 'object' | 'array' | 'string' | 'number' | 'integer' | 'boolean' | 'null';
+
+/** Small JSON Schema subset validated locally so game saves stay dependency-free on the runtime path. */
+export interface GameSaveJsonSchema {
+  readonly type?: SaveJsonSchemaType | readonly SaveJsonSchemaType[];
+  readonly properties?: Readonly<Record<string, GameSaveJsonSchema>>;
+  readonly required?: readonly string[];
+  readonly additionalProperties?: boolean;
+  readonly items?: GameSaveJsonSchema;
+  readonly enum?: readonly unknown[];
+  readonly const?: unknown;
+  readonly minLength?: number;
+  readonly minItems?: number;
+  readonly maxItems?: number;
+  readonly uniqueItems?: boolean;
+  readonly minimum?: number;
+  readonly maximum?: number;
+  readonly description?: string;
+}
+
+interface SaveSchemaFailure {
+  readonly path: string;
+  readonly message: string;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sameSaveJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left)) {
+    return (
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, index) => sameSaveJson(item, right[index]))
+    );
+  }
+  if (!isPlainRecord(left) || !isPlainRecord(right)) return false;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && sameSaveJson(left[key], right[key]))
+  );
+}
+
+const SAVE_SCHEMA_TYPE_CHECKS: Readonly<Record<SaveJsonSchemaType, (v: unknown) => boolean>> = {
+  null: (v) => v === null,
+  array: Array.isArray,
+  object: isPlainRecord,
+  string: (v) => typeof v === 'string',
+  number: (v) => typeof v === 'number' && Number.isFinite(v),
+  integer: (v) => typeof v === 'number' && Number.isSafeInteger(v),
+  boolean: (v) => typeof v === 'boolean',
+};
+
+function matchesSaveSchemaType(type: GameSaveJsonSchema['type'], value: unknown): boolean {
+  if (type === undefined) return true;
+  return typeof type === 'object'
+    ? type.some((candidate) => matchesSaveSchemaType(candidate, value))
+    : SAVE_SCHEMA_TYPE_CHECKS[type](value);
+}
+
+function validateSaveArray(
+  value: unknown[],
+  schema: GameSaveJsonSchema,
+  path: string,
+): SaveSchemaFailure | undefined {
+  if (schema.minItems !== undefined && value.length < schema.minItems)
+    return { path, message: `must contain at least ${schema.minItems} items` };
+  if (schema.maxItems !== undefined && value.length > schema.maxItems)
+    return { path, message: `must contain at most ${schema.maxItems} items` };
+  if (schema.uniqueItems === true) {
+    for (let i = 0; i < value.length; i += 1) {
+      for (let p = 0; p < i; p += 1) {
+        if (sameSaveJson(value[i], value[p]))
+          return { path: `${path}[${i}]`, message: 'must be unique' };
+      }
+    }
+  }
+  if (schema.items !== undefined) {
+    for (let i = 0; i < value.length; i += 1) {
+      const failure = validateSaveSchema(value[i], schema.items, `${path}[${i}]`);
+      if (failure !== undefined) return failure;
+    }
+  }
+  return undefined;
+}
+
+function validateSaveObject(
+  value: Record<string, unknown>,
+  schema: GameSaveJsonSchema,
+  path: string,
+): SaveSchemaFailure | undefined {
+  const properties = schema.properties ?? {};
+  for (const key of schema.required ?? []) {
+    if (!(key in value)) return { path: `${path}.${key}`, message: 'is required' };
+  }
+  if (schema.additionalProperties === false) {
+    for (const key of Object.keys(value)) {
+      if (!(key in properties)) return { path: `${path}.${key}`, message: 'is not declared' };
+    }
+  }
+  for (const [key, child] of Object.entries(properties)) {
+    if (!(key in value)) continue;
+    const failure = validateSaveSchema(value[key], child, `${path}.${key}`);
+    if (failure !== undefined) return failure;
+  }
+  return undefined;
+}
+
+function validateSaveSchema(
+  value: unknown,
+  schema: GameSaveJsonSchema,
+  path: string,
+): SaveSchemaFailure | undefined {
+  if (!matchesSaveSchemaType(schema.type, value))
+    return { path, message: `expected ${schema.type ?? 'a value'}` };
+  if (schema.enum !== undefined && !schema.enum.some((c) => sameSaveJson(c, value)))
+    return { path, message: 'expected one of the declared enum values' };
+  if (schema.const !== undefined && !sameSaveJson(schema.const, value))
+    return { path, message: 'expected the declared constant value' };
+  if (
+    typeof value === 'string' &&
+    schema.minLength !== undefined &&
+    value.length < schema.minLength
+  )
+    return { path, message: `must contain at least ${schema.minLength} characters` };
+  if (typeof value === 'number') {
+    if (schema.minimum !== undefined && value < schema.minimum)
+      return { path, message: `must be at least ${schema.minimum}` };
+    if (schema.maximum !== undefined && value > schema.maximum)
+      return { path, message: `must be at most ${schema.maximum}` };
+  }
+  if (Array.isArray(value)) return validateSaveArray(value, schema, path);
+  if (isPlainRecord(value)) return validateSaveObject(value, schema, path);
+  return undefined;
+}
+
+function parseSaveJsonSchema<T>(value: unknown, schema: GameSaveJsonSchema): Result<T, string> {
+  const failure = validateSaveSchema(value, schema, '$');
+  return failure === undefined ? ok(value as T) : err(`${failure.path}: ${failure.message}`);
+}
 
 export interface GameSave {
   readonly version: number;
@@ -129,7 +272,7 @@ export interface GameSaveFormatOptions {
   /** Version written by this build of the game; a positive integer. */
   readonly version: number;
   /** Shape of the current version's data, in the JSON Schema subset tools use. */
-  readonly schema: ToolJsonSchema;
+  readonly schema: GameSaveJsonSchema;
   /**
    * `migrations[n]` upgrades version `n` data to version `n + 1`. The entries
    * must run without a gap from the oldest supported version to `version - 1`.
@@ -177,7 +320,7 @@ export function defineGameSaveFormat<Data>(options: GameSaveFormatOptions): Game
   for (let from = oldest; from < version; from++)
     if (typeof migrations[from] !== 'function')
       throw new RangeError(`Game save format ${version} has no migration from version ${from}`);
-  const check = (data: unknown) => parseToolJsonSchema<Data>(data, schema);
+  const check = (data: unknown) => parseSaveJsonSchema<Data>(data, schema);
   return {
     version,
     async read(saves, slot) {

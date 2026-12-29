@@ -17,7 +17,8 @@
     custom_d = encodeStandardDiffuseTransmission(vec4<f32>(_dt_rgb, _dt_f), false);
   } else if (u_mat.physical0.x > 0.001) {
     nr_packed.y = nr_packed.y | STANDARD_GBUFFER_CLEAR_COAT_BIT;
-    custom_d = pack4x8unorm(vec4<f32>(saturate(u_mat.physical0.x), clamp(u_mat.physical0.y, 0.04, 1.0), 0.0, 0.0));
+    let cc_rough_aa = clamp(specularAntiAliasedRoughness(max(u_mat.physical0.y, 0.045), normal_spread), 0.045, 1.0);
+    custom_d = pack4x8unorm(vec4<f32>(saturate(u_mat.physical0.x), cc_rough_aa, 0.0, 0.0));
   }
   out.normal_packed = nr_packed;
   out.specular_packed = encodeStandardReflectance(f0_dielectric, spec_f90);

@@ -1,4 +1,4 @@
-import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling/edit';
 import { G3_GARMENT_TAGS } from './garments.ts';
 
 /** C-200 G6 regions: the parts the sheet facets differently. */

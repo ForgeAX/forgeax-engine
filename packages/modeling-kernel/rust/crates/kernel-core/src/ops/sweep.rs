@@ -51,92 +51,127 @@ struct PathFrame {
     sharp: bool,
 }
 
-fn compute_polyline_frames(path: &[Vec3], up: Vec3, sharp_angle_rad: f64) -> Result<Vec<PathFrame>, KernelError> {
-    if path.len() < 2 {
-        return Err(KernelError::invalid_value("path", "sweep path needs at least 2 points"));
-    }
+fn rotate_around(v: Vec3, axis: Vec3, cos_a: f64, sin_a: f64) -> Vec3 {
+    add(
+        add(scale(v, cos_a), scale(cross(axis, v), sin_a)),
+        scale(axis, dot(axis, v) * (1.0 - cos_a)),
+    )
+}
+
+fn transport_frame(cur_x: Vec3, from_t: Vec3, to_t: Vec3) -> (Vec3, Vec3) {
+    let axis = cross(from_t, to_t);
+    let sin_a = length(axis);
+    let cos_a = dot(from_t, to_t).clamp(-1.0, 1.0);
+    let next_x = if sin_a > 1e-12 {
+        normalize(rotate_around(cur_x, scale(axis, 1.0 / sin_a), cos_a, sin_a))
+    } else if cos_a < 0.0 {
+        scale(cur_x, -1.0)
+    } else {
+        cur_x
+    };
+    let next_y = normalize(cross(to_t, next_x));
+    (next_x, next_y)
+}
+
+fn compute_polyline_frames(
+    path: &[Vec3],
+    closed: bool,
+    up: Vec3,
+    sharp_angle_rad: f64,
+) -> Result<(Vec<PathFrame>, f64), KernelError> {
     let n = path.len();
-    let mut tangents: Vec<Vec3> = Vec::with_capacity(n - 1);
+    let min_pts = if closed { 3 } else { 2 };
+    if n < min_pts {
+        return Err(KernelError::invalid_value(
+            "path",
+            if closed {
+                "closed sweep path needs at least 3 points"
+            } else {
+                "sweep path needs at least 2 points"
+            },
+        ));
+    }
+    let seg_count = if closed { n } else { n - 1 };
+    let mut tangents: Vec<Vec3> = Vec::with_capacity(seg_count);
     let mut arc_s: Vec<f64> = Vec::with_capacity(n);
     arc_s.push(0.0);
     let mut total = 0.0;
-    for i in 0..(n - 1) {
-        let d = sub(path[i + 1], path[i]);
+    for i in 0..seg_count {
+        let next = (i + 1) % n;
+        let d = sub(path[next], path[i]);
         let l = length(d);
         if l <= 1e-12 {
-            return Err(KernelError::degenerate("path", "consecutive sweep path points coincide"));
+            return Err(KernelError::degenerate(
+                "path",
+                "consecutive sweep path points coincide",
+            ));
         }
         tangents.push(scale(d, 1.0 / l));
         total += l;
-        arc_s.push(total);
+        if i + 1 < n {
+            arc_s.push(total);
+        }
     }
 
-    // Initial RMF frame
-    let t0 = tangents[0];
+    let station_tangent = |i: usize| -> Vec3 {
+        if !closed && i == 0 {
+            tangents[0]
+        } else if !closed && i == n - 1 {
+            tangents[n - 2]
+        } else {
+            let ta = tangents[(i + seg_count - 1) % seg_count];
+            let tb = tangents[i % seg_count];
+            let bis = add(ta, tb);
+            let bl = length(bis);
+            if bl > 1e-12 {
+                scale(bis, 1.0 / bl)
+            } else {
+                ta
+            }
+        }
+    };
+
+    let t0 = station_tangent(0);
     let mut up_ref = normalize(up);
     if dot(t0, up_ref).abs() > 0.999 {
-        up_ref = if t0[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        up_ref = if t0[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
     }
     let x0 = normalize(cross(up_ref, t0));
     let y0 = cross(t0, x0);
 
     let mut frames = Vec::with_capacity(n);
+    let mut seg_ts = Vec::with_capacity(n);
     let mut cur_x = x0;
     let mut cur_y = y0;
     let mut prev_t = t0;
 
     for i in 0..n {
-        if i == 0 {
-            frames.push(PathFrame {
-                point: path[0],
-                x: cur_x,
-                y: cur_y,
-                s: arc_s[0],
-                miter: 1.0,
-                miter_axis: [1.0, 0.0, 0.0],
-                sharp: false,
-            });
-            continue;
+        let seg_t = station_tangent(i);
+        if i > 0 {
+            let (nx, ny) = transport_frame(cur_x, prev_t, seg_t);
+            cur_x = nx;
+            cur_y = ny;
         }
-        let seg_t = if i == n - 1 {
-            tangents[n - 2]
-        } else {
-            let ta = tangents[i - 1];
-            let tb = tangents[i];
-            let bis = add(ta, tb);
-            let bl = length(bis);
-            if bl > 1e-12 { scale(bis, 1.0 / bl) } else { ta }
-        };
-
-        // Rotation-minimizing parallel transport from prev_t -> seg_t
-        let axis = cross(prev_t, seg_t);
-        let sin_a = length(axis);
-        let cos_a = dot(prev_t, seg_t).clamp(-1.0, 1.0);
-        if sin_a > 1e-12 {
-            let k = scale(axis, 1.0 / sin_a);
-            let rot = |v: Vec3| -> Vec3 {
-                add(
-                    add(scale(v, cos_a), scale(cross(k, v), sin_a)),
-                    scale(k, dot(k, v) * (1.0 - cos_a)),
-                )
-            };
-            cur_x = normalize(rot(cur_x));
-            cur_y = normalize(cross(seg_t, cur_x));
-        }
-
-        let (miter, miter_axis, sharp) = if i > 0 && i < n - 1 {
-            let ta = tangents[i - 1];
-            let tb = tangents[i];
+        let (miter, miter_axis, sharp) = if closed || (i > 0 && i < n - 1) {
+            let ta = tangents[(i + seg_count - 1) % seg_count];
+            let tb = tangents[i % seg_count];
             let turn = dmath::atan2(length(cross(ta, tb)), dot(ta, tb));
             let c_half = dot(ta, seg_t).max(0.2);
             let m_dir = sub(tb, ta);
             let ml = length(m_dir);
-            let ma = if ml > 1e-12 { scale(m_dir, 1.0 / ml) } else { cur_x };
+            let ma = if ml > 1e-12 {
+                scale(m_dir, 1.0 / ml)
+            } else {
+                cur_x
+            };
             (1.0 / c_half, ma, turn >= sharp_angle_rad)
         } else {
             (1.0, cur_x, false)
         };
-
         frames.push(PathFrame {
             point: path[i],
             x: cur_x,
@@ -146,30 +181,97 @@ fn compute_polyline_frames(path: &[Vec3], up: Vec3, sharp_angle_rad: f64) -> Res
             miter_axis,
             sharp,
         });
+        seg_ts.push(seg_t);
         prev_t = seg_t;
     }
-    Ok(frames)
+
+    // Cancel RMF holonomy twist around closed 3D loops so the welded seam stays twist-free.
+    if closed && total > 0.0 {
+        let (x_end, _) = transport_frame(cur_x, prev_t, t0);
+        let holonomy = dmath::atan2(dot(cross(x_end, x0), t0), dot(x_end, x0));
+        if holonomy.abs() > 1e-12 {
+            for (i, frame) in frames.iter_mut().enumerate() {
+                let ang = holonomy * (frame.s / total);
+                let (sa, ca) = ang.sin_cos();
+                frame.x = normalize(rotate_around(frame.x, seg_ts[i], ca, sa));
+                frame.y = normalize(cross(seg_ts[i], frame.x));
+            }
+        }
+    }
+
+    Ok((frames, total))
 }
 
-/// Sweep a closed 2D `[x, y]` section along a 3D polyline path with optional end caps,
-/// RMF frames, `uv0`, and sharp/seam edge flags.
-pub fn sweep_polyline(
+/// Sweep a closed 2D `[x, y]` section along an open or closed 3D polyline path with optional
+/// end caps (open only), linear profile scaling, axial twist, RMF frames, `uv0`, and sharp/seam flags.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_polyline_ext(
     mesh: &mut EditMesh,
     profile_raw: &[[f64; 2]],
-    path: &[Vec3],
+    path_raw: &[Vec3],
+    closed: bool,
     caps: bool,
     sharp_angle_deg: f64,
     up: Vec3,
+    scale_start: f64,
+    scale_end: f64,
+    twist_deg: f64,
     attribution: Attribution,
 ) -> Result<usize, KernelError> {
     if profile_raw.len() < 3 {
-        return Err(KernelError::invalid_value("profile", "profile needs at least 3 points"));
+        return Err(KernelError::invalid_value(
+            "profile",
+            "profile needs at least 3 points",
+        ));
     }
+    if !scale_start.is_finite() || scale_start <= 0.0 {
+        return Err(KernelError::invalid_value(
+            "scaleStart",
+            "sweep scaleStart must be finite and > 0",
+        ));
+    }
+    if !scale_end.is_finite() || scale_end <= 0.0 {
+        return Err(KernelError::invalid_value(
+            "scaleEnd",
+            "sweep scaleEnd must be finite and > 0",
+        ));
+    }
+    if !twist_deg.is_finite() {
+        return Err(KernelError::invalid_value(
+            "twistDeg",
+            "sweep twistDeg must be finite",
+        ));
+    }
+    let mut path: Vec<Vec3> = path_raw.to_vec();
+    if closed && path.len() >= 3 {
+        let a = path[0];
+        let b = path[path.len() - 1];
+        if length(sub(a, b)) <= 1e-9 {
+            path.pop();
+        }
+    }
+    if closed {
+        if (scale_end - scale_start).abs() > 1e-9 {
+            return Err(KernelError::invalid_value(
+                "scale",
+                "closed sweep requires scaleStart == scaleEnd",
+            ));
+        }
+        let turns = (twist_deg / 360.0).fract().abs();
+        if turns > 1e-6 && (1.0 - turns) > 1e-6 {
+            return Err(KernelError::invalid_value(
+                "twistDeg",
+                "closed sweep twistDeg must be a multiple of 360 degrees",
+            ));
+        }
+    }
+
     let profile = ensure_ccw_2d(profile_raw);
     let n = profile.len();
     let sharp_rad = dmath::radians(sharp_angle_deg);
-    let frames = compute_polyline_frames(path, up, sharp_rad)?;
+    let (frames, total_len) = compute_polyline_frames(&path, closed, up, sharp_rad)?;
     let rows = frames.len();
+    let emit_caps = caps && !closed;
 
     // Compute profile perimeter u-coordinates and sharp corner flags
     let mut u_coords = Vec::with_capacity(n + 1);
@@ -194,9 +296,19 @@ pub fn sweep_polyline(
     // Create grid vertices
     let mut ids: Vec<Vec<i32>> = Vec::with_capacity(rows);
     for frame in &frames {
+        let t = if total_len > 0.0 {
+            (frame.s / total_len).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let sc = scale_start + (scale_end - scale_start) * t;
+        let twist_rad = dmath::radians(twist_deg * t);
+        let (st, ct) = twist_rad.sin_cos();
         let mut row = Vec::with_capacity(n);
         for &p in &profile {
-            let o = add(scale(frame.x, p[0]), scale(frame.y, p[1]));
+            let px = (p[0] * ct - p[1] * st) * sc;
+            let py = (p[0] * st + p[1] * ct) * sc;
+            let o = add(scale(frame.x, px), scale(frame.y, py));
             let stretched = add(
                 o,
                 scale(frame.miter_axis, (frame.miter - 1.0) * dot(o, frame.miter_axis)),
@@ -215,13 +327,19 @@ pub fn sweep_polyline(
     let mut created_faces = Vec::new();
     let mut sharp_edges = Vec::new();
     let mut seam_edges = Vec::new();
+    let seg_rows = if closed { rows } else { rows - 1 };
 
-    for i in 0..(rows - 1) {
+    for i in 0..seg_rows {
+        let inx = (i + 1) % rows;
         let v0 = frames[i].s as f32;
-        let v1 = frames[i + 1].s as f32;
+        let v1 = (if closed && i + 1 == rows {
+            total_len
+        } else {
+            frames[inx].s
+        }) as f32;
         for j in 0..n {
             let jn = (j + 1) % n;
-            let quad = [ids[i][j], ids[i][jn], ids[i + 1][jn], ids[i + 1][j]];
+            let quad = [ids[i][j], ids[i][jn], ids[inx][jn], ids[inx][j]];
             let u0 = u_coords[j] as f32;
             let u1 = u_coords[j + 1] as f32;
             let f = mesh.add_face(&quad, attribution.material)?;
@@ -240,7 +358,7 @@ pub fn sweep_polyline(
         }
     }
 
-    if caps {
+    if emit_caps {
         let start_role = if attribution.label != 0 {
             mesh.name_index_role("start")
         } else {
@@ -268,7 +386,11 @@ pub fn sweep_polyline(
         for (ci, h) in mesh.face_halves(sf).into_iter().enumerate() {
             // The start cap faces back along the path: mirror u so its texture reads unmirrored.
             let p = profile[start_cols[ci]];
-            mesh.set_corner(CornerChannelKind::Uv0, h, &[-p[0] as f32, p[1] as f32]);
+            mesh.set_corner(
+                CornerChannelKind::Uv0,
+                h,
+                &[(-p[0] * scale_start) as f32, (p[1] * scale_start) as f32],
+            );
         }
         created_faces.push(sf);
 
@@ -281,9 +403,12 @@ pub fn sweep_polyline(
         if attribution.tag >= 0 {
             mesh.add_tag(ef, attribution.tag);
         }
+        let (st_e, ct_e) = dmath::radians(twist_deg).sin_cos();
         for (ci, h) in mesh.face_halves(ef).into_iter().enumerate() {
             let p = profile[ci];
-            mesh.set_corner(CornerChannelKind::Uv0, h, &[p[0] as f32, p[1] as f32]);
+            let px = (p[0] * ct_e - p[1] * st_e) * scale_end;
+            let py = (p[0] * st_e + p[1] * ct_e) * scale_end;
+            mesh.set_corner(CornerChannelKind::Uv0, h, &[px as f32, py as f32]);
         }
         created_faces.push(ef);
 
@@ -301,9 +426,10 @@ pub fn sweep_polyline(
     }
 
     for i in 0..rows {
+        let inx = (i + 1) % rows;
         for j in 0..n {
-            if i + 1 < rows {
-                let h = mesh.find_half(ids[i][j], ids[i + 1][j]);
+            if closed || i + 1 < rows {
+                let h = mesh.find_half(ids[i][j], ids[inx][j]);
                 if h != NONE {
                     if col_sharp[j] {
                         sharp_edges.push(h >> 1);
@@ -325,6 +451,32 @@ pub fn sweep_polyline(
     mark_edge_flags(mesh, &seam_edges, EDGE_SEAM, true);
 
     Ok(created_faces.len())
+}
+
+/// Sweep a closed 2D `[x, y]` section along an open 3D polyline path with optional end caps,
+/// RMF frames, `uv0`, and sharp/seam edge flags.
+pub fn sweep_polyline(
+    mesh: &mut EditMesh,
+    profile_raw: &[[f64; 2]],
+    path: &[Vec3],
+    caps: bool,
+    sharp_angle_deg: f64,
+    up: Vec3,
+    attribution: Attribution,
+) -> Result<usize, KernelError> {
+    sweep_polyline_ext(
+        mesh,
+        profile_raw,
+        path,
+        false,
+        caps,
+        sharp_angle_deg,
+        up,
+        1.0,
+        1.0,
+        0.0,
+        attribution,
+    )
 }
 
 /// Split selected faces along a plane `{ point, normal }`, returning newly created face IDs

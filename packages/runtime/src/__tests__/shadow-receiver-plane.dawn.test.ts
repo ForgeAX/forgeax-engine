@@ -15,10 +15,13 @@ import {
   MeshRenderer,
   type RenderResult,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildFrameModel, decodeTape, kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
+import { installTerrainAssetHooks, terrainContribution } from '@forgeax/engine-terrain/assets';
 import { buildTerrainAssets } from '@forgeax/engine-terrain/cook';
+import { installTerrainRenderHostBridge } from '@forgeax/engine-terrain/render';
 import type { Asset } from '@forgeax/engine-types';
 import { type MaterialAsset, standardSurfaceParameters } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
@@ -62,6 +65,7 @@ it.each([
   const artifactDir = process.env.TERRAIN_NEAR_ARTIFACT_DIR;
   const recording = artifactDir === undefined ? undefined : kernelDeviceRecorder();
   const host = await createKernelCompatRenderer(null, {
+    renderPlugins: [standard3dBrowserPlugin()],
     width: SIZE,
     height: SIZE,
     ...(recording === undefined ? {} : { gpuDeviceObserver: recording.observer }),
@@ -82,6 +86,9 @@ it.each([
       .create(Materials.standard({ baseColor: [0.7, 0.7, 0.7, 1], metallic: 0, roughness: 0.9 }))
       .unwrap();
     if (receiver === 'terrain') {
+      installTerrainAssetHooks();
+      installTerrainRenderHostBridge();
+      host.value.assets.installDecoder(terrainContribution.kind, terrainContribution.decoder);
       world.components.register(Terrain).unwrap();
       expect(world.components.resolve('Terrain')).toBe(Terrain);
       const packageId = definePackageId('019fca53-7400-7000-8000-000000000011');

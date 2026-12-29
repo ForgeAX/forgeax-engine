@@ -2,7 +2,11 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { configureEngineBuildCache, readEngineBuildCache } from '../engine-authoring.js';
+import {
+  configureEngineBuildCache,
+  findBundledViewHost,
+  readEngineBuildCache,
+} from '../engine-authoring.js';
 
 const originalAuthoringRoot = process.env.FORGEAX_ENGINE_AUTHORING_ROOT;
 const temporaryRoots: string[] = [];
@@ -99,5 +103,20 @@ describe('readEngineBuildCache', () => {
     await writeAuthoringManifest(resolve(engineRoot, 'authoring'), '2.3.4');
     process.env.FORGEAX_ENGINE_AUTHORING_ROOT = resolve(projectRoot, 'missing-authoring');
     expect(await readEngineBuildCache(projectRoot)).toBeUndefined();
+  });
+});
+
+describe('findBundledViewHost', () => {
+  it('discovers tools/view/host.pack.json inside the monorepo source checkout when authoring env is unset', async () => {
+    delete process.env.FORGEAX_ENGINE_AUTHORING_ROOT;
+    const hostPack = await findBundledViewHost();
+    expect(hostPack).toBe(resolve(import.meta.dirname, '../../../../tools/view/host.pack.json'));
+  });
+
+  it('respects FORGEAX_ENGINE_AUTHORING_ROOT isolation when set to a directory without View', async () => {
+    const isolated = await makeTempDir('forgeax-view-isolated-');
+    await writeAuthoringManifest(isolated, '1.0.0');
+    process.env.FORGEAX_ENGINE_AUTHORING_ROOT = isolated;
+    expect(await findBundledViewHost()).toBeUndefined();
   });
 });

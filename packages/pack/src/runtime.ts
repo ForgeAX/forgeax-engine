@@ -73,3 +73,24 @@ export {
   stripRuntimePackLifecycle,
 } from './runtime-publication.js';
 export { parsePackV2, validateMeta, validatePackV2 } from './schema-compiled.js';
+
+import { attachPackPluginDescriptor } from './plugin-descriptor.js';
+
+/** Descriptor plugin for runtime Pack publication reading and verification. */
+export function packRuntimePlugin() {
+  return attachPackPluginDescriptor(
+    {
+      id: 'forgeax.pack.runtime',
+      displayName: 'Pack Runtime',
+      realm: 'shared',
+      origin: 'engine',
+      summary: 'Runtime Pack catalog reading, blob decoding, and fixed publication verification.',
+    },
+    {
+      name: 'pack-runtime',
+      apply() {
+        // Functional runtime helpers; zero startup work.
+      },
+    },
+  );
+}

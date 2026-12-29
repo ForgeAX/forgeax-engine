@@ -5,6 +5,8 @@ import {
   buildKernelUniformPbrWgsl,
   UNIFORM_PBR_FLAG_NO_LOCAL,
 } from '../kernel/core-pipeline-wgsl.js';
+import { UNIFORM_NO_SCREEN_MASKS } from '../kernel/forward-pass-variant.js';
+import { KERNEL_WGSL_IBL_ENERGY_COMP, UNIFORM_UNOCCLUDED_IBL } from '../kernel/shared-pbr-wgsl.js';
 import {
   aliasLegacyFiveSlotMaterialInput,
   shouldSynthesizeWaveETier1,
@@ -267,4 +269,23 @@ it('omits view clipping only for an explicitly unclipped opaque Uniform Forward 
   expect(usesClip(flags({ clippingPlanes: [plane] }))).toBe(true);
   expect(flags({ clippingPlanes: [plane, plane] })).toBe(flags({ clippingPlane: plane }));
   expect(usesClip(flags({}, true))).toBe(true);
+});
+
+it('requires proof of both absent AO sources before omitting indirect occlusion', () => {
+  const none = { featureFlags: UNIFORM_NO_SCREEN_MASKS, textureMask: 0 };
+  for (const variant of [
+    none,
+    { ...none, textureMask: 1 << Slot.alpha },
+    { ...none, textureMask: 1 << Slot.baseColor },
+  ]) {
+    expect(buildKernelUniformPbrWgsl(variant)).toContain(UNIFORM_UNOCCLUDED_IBL);
+  }
+  for (const variant of [
+    { ...none, surfaceInputs: true },
+    { ...none, textureMask: 1 << Slot.occlusion },
+    { textureMask: 0 },
+    { featureFlags: UNIFORM_NO_SCREEN_MASKS },
+  ]) {
+    expect(buildKernelUniformPbrWgsl(variant)).toContain(KERNEL_WGSL_IBL_ENERGY_COMP);
+  }
 });

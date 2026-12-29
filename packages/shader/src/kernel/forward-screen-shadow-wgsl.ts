@@ -8,7 +8,7 @@ import {
 import {
   ALPHA_HASH_WGSL,
   GTAO_SLICE_INTEGRAL_WGSL,
-  PIPELINE_WGSL_ASSETS,
+  getPhysicalMaterialWgsl,
   PMREM_ARRAY_SAMPLING_WGSL,
 } from './shader-deps.js';
 import {
@@ -32,22 +32,36 @@ import {
   kernelWgslApplyTransparentAerial,
   kernelWgslTransformUv,
 } from './shared-pbr-wgsl.js';
+import { FORWARD_SCREEN_SHADOW_WGSL_ASSETS } from './wgsl-slices/forward-screen-shadow.js';
+import { FORWARD_SHADOW_PROJECTION_WGSL_ASSETS } from './wgsl-slices/forward-shadow-projection.js';
+import { PBR_SHARED_WGSL_ASSETS } from './wgsl-slices/pbr-shared.js';
 
-const PROJ_PBR_FULL_LIB = kernelPbrLighting('textureSampleCompareLevel').replace(
-  KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL,
-  '',
-);
-const PROJ_PBR_IRID_INDEX = PROJ_PBR_FULL_LIB.indexOf('fn evaluateIridescenceFresnel(');
-const PROJ_PBR_BRDF_INDEX =
-  PROJ_PBR_IRID_INDEX >= 0 ? PROJ_PBR_IRID_INDEX : PROJ_PBR_FULL_LIB.indexOf('fn d_ggx(');
-const PROJ_PBR_BRDF_ONLY_LIB =
-  PROJ_PBR_BRDF_INDEX >= 0 ? PROJ_PBR_FULL_LIB.slice(PROJ_PBR_BRDF_INDEX) : '';
+const projPbrBrdfCache = new Map<number, string>();
+function getProjPbrFullLib(): string {
+  return kernelPbrLighting('textureSampleCompareLevel').replace(
+    KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL,
+    '',
+  );
+}
+function getProjPbrBrdfOnlyLib(): string {
+  const iridKey = getPhysicalMaterialWgsl().iridescence ? 1 : 0;
+  const cached = projPbrBrdfCache.get(iridKey);
+  if (cached !== undefined) return cached;
+  const full = getProjPbrFullLib();
+  const iridIndex = full.indexOf('fn evaluateIridescenceFresnel(');
+  const brdfIndex = iridIndex >= 0 ? iridIndex : full.indexOf('fn d_ggx(');
+  const built = brdfIndex >= 0 ? full.slice(brdfIndex) : '';
+  projPbrBrdfCache.set(iridKey, built);
+  return built;
+}
+const PROJ_PBR_FULL_LIB = /*#__PURE__*/ getProjPbrFullLib();
 
-const WGSL_CLIP_PLANES_GUARD = PIPELINE_WGSL_ASSETS['shadows/forward-screen/clip-planes-guard'];
+const WGSL_CLIP_PLANES_GUARD =
+  FORWARD_SCREEN_SHADOW_WGSL_ASSETS['shadows/forward-screen/clip-planes-guard'];
 
 function buildForwardMaterialStructWgsl(extraVec4: number): string {
   const extraField = extraVec4 > 0 ? `\n  extra: array<vec4<f32>, ${extraVec4}>,` : '';
-  return PIPELINE_WGSL_ASSETS['shadows/forward-screen/extra-field'].replaceAll(
+  return FORWARD_SCREEN_SHADOW_WGSL_ASSETS['shadows/forward-screen/extra-field'].replaceAll(
     '__FX_TPL_0__',
     String(extraField),
   );
@@ -76,7 +90,7 @@ export function buildForwardScreenShadowReceiverWgsl(
   // Build direct lighting loop using screen-space shadow channels and group(0) binding(12) cookie
   const rawDirectLoop = kernelPbrDirectLighting(false, true, true, false, {
     projectedLocalShadow:
-      PIPELINE_WGSL_ASSETS['shadows/forward-screen/projected-screen-shadow-channel'],
+      FORWARD_SCREEN_SHADOW_WGSL_ASSETS['shadows/forward-screen/projected-screen-shadow-channel'],
   });
   // Replace raw directional/contact shadow sampling and add screen-space punctual shadow lookup
   const cleanedDirectLoop = rawDirectLoop
@@ -94,15 +108,20 @@ export function buildForwardScreenShadowReceiverWgsl(
     )
     .replace(
       /\n {6}if \(!contact_applied\) \{[\s\S]*?\n {6}\}/,
-      PIPELINE_WGSL_ASSETS['shadows/forward-screen/build-forward-screen-shadow-receiver'],
+      FORWARD_SCREEN_SHADOW_WGSL_ASSETS[
+        'shadows/forward-screen/build-forward-screen-shadow-receiver'
+      ],
     )
     .replaceAll(
       'kernel_light_modulation(i, light, in.world_pos)',
       'screen_light_modulation(i, light, in.world_pos)',
     );
 
-  return PIPELINE_WGSL_ASSETS['shadows/forward-screen/vs-scene-index']
-    .replaceAll('__FX_CHANNELS_MATCH__', PIPELINE_WGSL_ASSETS['pbr/shared/lighting-channels-match'])
+  return FORWARD_SCREEN_SHADOW_WGSL_ASSETS['shadows/forward-screen/vs-scene-index']
+    .replaceAll(
+      '__FX_CHANNELS_MATCH__',
+      PBR_SHARED_WGSL_ASSETS['pbr/shared/lighting-channels-match'],
+    )
     .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
     .replaceAll('__FX_TPL_1__', String(matStruct))
     .replaceAll('__FX_TPL_2__', String(KERNEL_SCENE_OBJECT))
@@ -124,7 +143,7 @@ export function buildForwardScreenShadowReceiverWgsl(
     .replaceAll('__FX_TPL_15__', String(KERNEL_MATERIAL_CLIP_HELPER))
     .replaceAll('__FX_TPL_16__', String(KERNEL_WGSL_LOD_COVERAGE))
     .replaceAll('__FX_TPL_17__', String(PMREM_ARRAY_SAMPLING_WGSL))
-    .replaceAll('__FX_TPL_18__', String(PROJ_PBR_BRDF_ONLY_LIB))
+    .replaceAll('__FX_TPL_18__', String(getProjPbrBrdfOnlyLib()))
     .replaceAll('__FX_TPL_19__', String(fsSurface))
     .replaceAll('__FX_TPL_20__', String(WGSL_CLIP_PLANES_GUARD))
     .replaceAll('__FX_TPL_21__', String(KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG))
@@ -140,7 +159,7 @@ export function buildForwardDepthPrepassCustomWgsl(
   const helpers = custom?.helperWgsl ? `${custom.helperWgsl}\n` : '';
   const vsDeform = custom?.vsDeformWgsl ? `\n${custom.vsDeformWgsl}\n` : '';
   return composeCustomDepthCoverage(
-    PIPELINE_WGSL_ASSETS['shadows/forward-screen/vs-deform'],
+    FORWARD_SCREEN_SHADOW_WGSL_ASSETS['shadows/forward-screen/vs-deform'],
     'prepass',
     custom?.surfaceCoverage,
   )
@@ -175,9 +194,10 @@ export const WGSL_FORWARD_SCREEN_SHADOW_RECEIVER = buildForwardScreenShadowRecei
 // ready for Phase 2 BCD-Core & Wave D 3-typed-array shadow bindings.
 // ---------------------------------------------------------------------------
 
-const WGSL_SPHERE_PROXY_TABLES = PIPELINE_WGSL_ASSETS['shadows/forward-screen/sphere-proxy-tables'];
+const WGSL_SPHERE_PROXY_TABLES =
+  FORWARD_SCREEN_SHADOW_WGSL_ASSETS['shadows/forward-screen/sphere-proxy-tables'];
 
-export const WGSL_FORWARD_DEPTH_POSITION_ONLY = PIPELINE_WGSL_ASSETS[
+export const WGSL_FORWARD_DEPTH_POSITION_ONLY = FORWARD_SCREEN_SHADOW_WGSL_ASSETS[
   'shadows/forward-screen/forward-depth-position-only'
 ]
   .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
@@ -188,7 +208,7 @@ export const WGSL_FORWARD_DEPTH_POSITION_ONLY = PIPELINE_WGSL_ASSETS[
 // ---------------------------------------------------------------------------
 function buildForwardDepthPrepassMaskedWgsl(skinned: boolean): string {
   const matExpr = skinned ? 'skin_mat' : 'obj.world';
-  return PIPELINE_WGSL_ASSETS['shadows/forward-screen/mat-expr']
+  return FORWARD_SCREEN_SHADOW_WGSL_ASSETS['shadows/forward-screen/mat-expr']
     .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
     .replaceAll('__FX_TPL_1__', String(kernelPbrBindings(skinned)))
     .replaceAll('__FX_TPL_2__', String(kernelWgslTransformUv('u_mat', 'transform_mat_uv')))
@@ -201,27 +221,28 @@ function buildForwardDepthPrepassMaskedWgsl(skinned: boolean): string {
     .replaceAll('__FX_TPL_9__', String(WGSL_CLIP_PLANES_GUARD));
 }
 
-export const WGSL_FORWARD_DEPTH_PREPASS_MASKED = buildForwardDepthPrepassMaskedWgsl(false);
-export const WGSL_FORWARD_DEPTH_PREPASS_MASKED_SKINNED = buildForwardDepthPrepassMaskedWgsl(true);
+export const WGSL_FORWARD_DEPTH_PREPASS_MASKED = /*#__PURE__*/ (() =>
+  buildForwardDepthPrepassMaskedWgsl(false))();
+export const WGSL_FORWARD_DEPTH_PREPASS_MASKED_SKINNED = /*#__PURE__*/ (() =>
+  buildForwardDepthPrepassMaskedWgsl(true))();
 
 // ---------------------------------------------------------------------------
 // WGSL: Screen-Space Forward Shadow Projection (Directional, Contact, AO, Point, Spot)
 // ---------------------------------------------------------------------------
-const PROJ_PBR_SHADOW_BRDF_INDEX = PROJ_PBR_FULL_LIB.indexOf('fn d_ggx(');
-const PROJ_PBR_SHADOW_ONLY_LIB =
+const PROJ_PBR_SHADOW_BRDF_INDEX = /*#__PURE__*/ PROJ_PBR_FULL_LIB.indexOf('fn d_ggx(');
+const PROJ_PBR_SHADOW_ONLY_LIB = /*#__PURE__*/ (() =>
   PROJ_PBR_SHADOW_BRDF_INDEX >= 0
     ? PROJ_PBR_FULL_LIB.slice(0, PROJ_PBR_SHADOW_BRDF_INDEX)
-    : PROJ_PBR_FULL_LIB;
+    : PROJ_PBR_FULL_LIB)();
 
-export const WGSL_FORWARD_SHADOW_PROJECTION = PIPELINE_WGSL_ASSETS[
-  'shadows/forward-screen/forward-shadow-projection'
-]
-  .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
-  .replaceAll('__FX_TPL_1__', String(KERNEL_FULLSCREEN_TRIANGLE))
-  .replaceAll('__FX_TPL_2__', String(PROJ_PBR_SHADOW_ONLY_LIB))
-  .replaceAll('__FX_TPL_3__', String(GTAO_SLICE_INTEGRAL_WGSL))
-  .replaceAll('__FX_TPL_4__', String(KERNEL_SSAO_COS_SIN_TURNS_WGSL))
-  .replaceAll('__FX_TPL_5__', String(WGSL_SPHERE_PROXY_TABLES));
+export const WGSL_FORWARD_SHADOW_PROJECTION = /*#__PURE__*/ (() =>
+  FORWARD_SHADOW_PROJECTION_WGSL_ASSETS['shadows/forward-screen/forward-shadow-projection']
+    .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
+    .replaceAll('__FX_TPL_1__', String(KERNEL_FULLSCREEN_TRIANGLE))
+    .replaceAll('__FX_TPL_2__', String(PROJ_PBR_SHADOW_ONLY_LIB))
+    .replaceAll('__FX_TPL_3__', String(GTAO_SLICE_INTEGRAL_WGSL))
+    .replaceAll('__FX_TPL_4__', String(KERNEL_SSAO_COS_SIN_TURNS_WGSL))
+    .replaceAll('__FX_TPL_5__', String(WGSL_SPHERE_PROXY_TABLES)))();
 
 // ---------------------------------------------------------------------------
 // WGSL: Forward Screen-Shadow Receiver (`fs_forward_sun_shadow`)
@@ -248,30 +269,34 @@ export interface ForwardDirectionalShadowRouteAWgslOptions {
   readonly shadowParams?: boolean | undefined;
 }
 
-const ROUTE_A_FULLSCREEN_AND_DEPTH_WGSL =
-  PIPELINE_WGSL_ASSETS['shadows/forward-screen/route-a-fullscreen-and-depth'];
+const ROUTE_A_FULLSCREEN_AND_DEPTH_WGSL = /*#__PURE__*/ (() =>
+  FORWARD_SHADOW_PROJECTION_WGSL_ASSETS['shadows/forward-screen/route-a-fullscreen-and-depth'])();
 
-const ROUTE_A_STRUCTS_AND_INLINE_SSAO_WGSL =
-  PIPELINE_WGSL_ASSETS['shadows/forward-screen/route-a-structs-and-inline-ssao'];
+const ROUTE_A_STRUCTS_AND_INLINE_SSAO_WGSL = /*#__PURE__*/ (() =>
+  FORWARD_SHADOW_PROJECTION_WGSL_ASSETS[
+    'shadows/forward-screen/route-a-structs-and-inline-ssao'
+  ])();
 
-const ROUTE_A_DIRECTIONAL_AND_CONTACT_WGSL =
-  PIPELINE_WGSL_ASSETS['shadows/forward-screen/route-a-directional-and-contact'];
+const ROUTE_A_DIRECTIONAL_AND_CONTACT_WGSL = /*#__PURE__*/ (() =>
+  FORWARD_SHADOW_PROJECTION_WGSL_ASSETS[
+    'shadows/forward-screen/route-a-directional-and-contact'
+  ])();
 
-const ROUTE_A_PUNCTUAL_COMMON_WGSL = PIPELINE_WGSL_ASSETS[
-  'shadows/forward-screen/route-a-punctual-common'
-].replaceAll('__FX_TPL_0__', String(WGSL_SPHERE_PROXY_TABLES));
+const ROUTE_A_PUNCTUAL_COMMON_WGSL = /*#__PURE__*/ (() =>
+  FORWARD_SHADOW_PROJECTION_WGSL_ASSETS[
+    'shadows/forward-screen/route-a-punctual-common'
+  ].replaceAll('__FX_TPL_0__', String(WGSL_SPHERE_PROXY_TABLES)))();
 
-const ROUTE_A_POINT_FRAGMENTS_WGSL =
-  PIPELINE_WGSL_ASSETS['shadows/forward-screen/route-a-point-fragments'];
+const ROUTE_A_POINT_FRAGMENTS_WGSL = /*#__PURE__*/ (() =>
+  FORWARD_SHADOW_PROJECTION_WGSL_ASSETS['shadows/forward-screen/route-a-point-fragments'])();
 
 function buildRouteASpotFragmentsWgsl(withShadowParams: boolean): string {
   const fullFilterExpr = withShadowParams
     ? 'shadowParams[8 + tile]'
     : 'spotDefaultShadowParams(light.metadata.x)';
-  return PIPELINE_WGSL_ASSETS['shadows/forward-screen/full-filter-expr'].replaceAll(
-    '__FX_TPL_0__',
-    String(fullFilterExpr),
-  );
+  return FORWARD_SHADOW_PROJECTION_WGSL_ASSETS[
+    'shadows/forward-screen/full-filter-expr'
+  ].replaceAll('__FX_TPL_0__', String(fullFilterExpr));
 }
 
 export interface RouteALayoutFlags {
@@ -333,4 +358,5 @@ export function buildForwardDirectionalShadowRouteAWgsl(
   ].join('\n');
 }
 
-export const WGSL_FORWARD_DIRECTIONAL_SHADOW_ROUTE_A = buildForwardDirectionalShadowRouteAWgsl();
+export const WGSL_FORWARD_DIRECTIONAL_SHADOW_ROUTE_A = /*#__PURE__*/ (() =>
+  buildForwardDirectionalShadowRouteAWgsl())();

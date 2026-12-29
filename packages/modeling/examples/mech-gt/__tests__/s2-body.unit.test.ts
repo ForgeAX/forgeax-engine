@@ -1,4 +1,5 @@
-import { model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { meshVolume, resolveCurveSpec } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { bounds } from './bounds';

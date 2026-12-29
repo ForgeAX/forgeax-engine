@@ -4,6 +4,7 @@ import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import { halfFloat, quat } from '@forgeax/engine-math';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   attachGpuDeviceRecorder,
   computeJacobianUpscaleFactor,
@@ -27,7 +28,7 @@ import {
   computeTsrPrevAtomicBufferBytes,
   computeTsrPrevAtomicBufferWords,
   evaluateTsrAtomicOcclusionCapability,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-tsr';
 import type { SkeletonAsset } from '@forgeax/engine-types';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
@@ -119,6 +120,7 @@ describe('TSR Stage 23.2 (Part 0 + Part A + Part B + Part C) Dawn GPU suite', ()
     });
     if (!recorder) throw new Error('Expected Dawn recorder');
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -428,6 +430,7 @@ describe('TSR Stage 23.2 (Part 0 + Part A + Part B + Part C) Dawn GPU suite', ()
     });
     if (!recorder) throw new Error('Expected Dawn recorder');
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -795,6 +798,7 @@ describe('TSR Stage 23.2 (Part 0 + Part A + Part B + Part C) Dawn GPU suite', ()
     });
     if (!recorder) throw new Error('Expected Dawn recorder');
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -1250,10 +1254,12 @@ describe('TSR Stage 23.2 (Part 0 + Part A + Part B + Part C) Dawn GPU suite', ()
   }, async () => {
     const kernel = await createOwnedHeadlessKernelWithDevice({});
     const cappedHost = KernelRenderHost.create(kernel.kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
     const normalHost = KernelRenderHost.create(kernel.kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();

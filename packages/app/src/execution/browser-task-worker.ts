@@ -1,11 +1,25 @@
-import { runtimePackTaskKinds } from '@forgeax/engine-import';
 import { claimBrowserPackProgramClients } from '@forgeax/engine-pack/runtime-browser';
 import { createTaskPool, type TaskWorkerToPoolMessage } from '@forgeax/engine-platform';
 import { runtimeTaskKinds } from '@forgeax/engine-runtime/internal/tasks';
 import type { TaskRegistry } from '@forgeax/engine-types';
 
+const RUNTIME_PACK_BUILD_TASK = 'runtime-pack.build';
+const lazyRuntimePackTaskKinds: TaskRegistry = {
+  [RUNTIME_PACK_BUILD_TASK]: {
+    load: async () => {
+      const { createRuntimePackTaskKinds } = await import('@forgeax/engine-import');
+      return createRuntimePackTaskKinds()[RUNTIME_PACK_BUILD_TASK].load();
+    },
+    workerOnly: true,
+    maxInFlight: 1,
+  },
+};
+
 /** Dispatcher and worker use the same registration and resource budget. */
-export const executionTaskKinds: TaskRegistry = { ...runtimeTaskKinds, ...runtimePackTaskKinds };
+export const executionTaskKinds: TaskRegistry = {
+  ...runtimeTaskKinds,
+  ...lazyRuntimePackTaskKinds,
+};
 
 function readServiceWorkerContainer(): ServiceWorkerContainer | undefined {
   try {

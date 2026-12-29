@@ -115,3 +115,26 @@ export {
 } from './source-package-build-product.js';
 export * from './source-package-errors.js';
 export * from './source-package-publication.js';
+
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+
+/** Descriptor plugin for the host-side asset import runner and DDC publication pipeline. */
+export function assetImportPlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.import',
+      displayName: 'Asset Import Runner',
+      realm: 'host',
+      capabilities: ['native-fs'],
+      origin: 'engine',
+      summary:
+        'Build-time asset import pipeline, ImporterRegistry, and source-package publication.',
+    },
+    {
+      name: 'asset-import',
+      apply() {
+        // Host build-time tool; zero browser startup work.
+      },
+    },
+  );
+}

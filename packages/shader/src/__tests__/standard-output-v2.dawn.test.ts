@@ -2,6 +2,7 @@ import { ShaderRegistry } from '@forgeax/engine-shader';
 import { expect, it } from 'vitest';
 import { prepareShaderProgramCompiler } from '../../../shader-compiler/src/program-template';
 import { buildEngineShaderTemplateManifest } from '../../../vite-plugin-shader/src/index';
+import { WGSL_KERNEL_PRESENT_BLIT } from '../kernel/core-pipeline-wgsl.js';
 import { bakeFilmicLut, FILMIC_LUT_SIZE } from '../kernel-srp/filmic-lut';
 import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '../standard-output';
 import { standardOutputProgramWgsl } from '../standard-output-source';
@@ -42,7 +43,7 @@ const smooth = (low: number, high: number, value: number) => {
 };
 function params() {
   const values = new Float32Array(STANDARD_OUTPUT_V2_PARAMS_LAYOUT.byteSize / 4);
-  values.set([1, 1, 1, 2]);
+  values.set([1, 1, 1, TONEMAP_SHADER_MODE.linear]);
   values[4] = 1;
   values[9] = 1;
   values[14] = 1;
@@ -90,15 +91,15 @@ async function fixture() {
   );
   const sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' });
   const owned: (GPUTexture | GPUBuffer)[] = [];
-  const texture = (bytes: Uint8Array | Uint16Array, depth = 1) => {
+  const texture = (bytes: Uint8Array | Uint16Array, depth = 1, packed = false, divisor = 1) => {
     const size = {
-      width: depth === 1 ? width : depth,
-      height: depth === 1 ? height : depth,
+      width: depth === 1 ? width / divisor : depth,
+      height: depth === 1 ? height / divisor : depth,
       depthOrArrayLayers: depth,
     };
     const value = device.createTexture({
       size,
-      format: bytes instanceof Uint16Array ? 'rgba16float' : 'rgba8unorm',
+      format: packed ? 'rgb10a2unorm' : bytes instanceof Uint16Array ? 'rgba16float' : 'rgba8unorm',
       dimension: depth === 1 ? '2d' : '3d',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
@@ -122,16 +123,19 @@ async function fixture() {
       gradeMode?: (typeof TONEMAP_SHADER_MODE)[keyof typeof TONEMAP_SHADER_MODE];
       format?: 'rgba8unorm' | 'rgba16float';
       exposure?: number;
-      bloom?: Uint8Array;
+      bloom?: Uint8Array | Uint16Array;
       lut?: readonly number[];
       filmicLut?: Uint8Array;
+      divisor?: 1 | 2;
     } = {},
   ) => {
     const hasBloom = entry.includes('bloom'),
       hasLut = entry.includes('lut'),
       grade = entry.startsWith('fs_grade');
     const inputTexture =
-      input instanceof Uint8Array || input instanceof Uint16Array ? texture(input) : input;
+      input instanceof Uint8Array || input instanceof Uint16Array
+        ? texture(input, 1, false, options.divisor)
+        : input;
     const format = options.format ?? 'rgba8unorm';
     const uniform = device.createBuffer({
       size: 160,
@@ -148,17 +152,19 @@ async function fixture() {
     const entries: GPUBindGroupLayoutEntry[] = [
       { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      {
-        binding: 2,
-        visibility: GPUShaderStage.FRAGMENT,
-        buffer: { type: 'uniform', minBindingSize: 160 },
-      },
     ];
     const bindings: GPUBindGroupEntry[] = [
       { binding: 0, resource: inputTexture.createView() },
       { binding: 1, resource: sampler },
-      { binding: 2, resource: { buffer: uniform } },
     ];
+    if (entry !== 'fragment') {
+      entries.push({
+        binding: 2,
+        visibility: GPUShaderStage.FRAGMENT,
+        buffer: { type: 'uniform', minBindingSize: 160 },
+      });
+      bindings.push({ binding: 2, resource: { buffer: uniform } });
+    }
     if (grade) {
       entries.push({
         binding: 3,
@@ -192,9 +198,11 @@ async function fixture() {
         })
       : undefined;
     const selected =
-      options.gradeMode === undefined
-        ? module
-        : device.createShaderModule({ code: standardOutputProgramWgsl(options.gradeMode) });
+      entry === 'fragment'
+        ? device.createShaderModule({ code: WGSL_KERNEL_PRESENT_BLIT })
+        : options.gradeMode === undefined
+          ? module
+          : device.createShaderModule({ code: standardOutputProgramWgsl(options.gradeMode) });
     const pipeline = await device.createRenderPipelineAsync({
       layout: device.createPipelineLayout({
         bindGroupLayouts: lutLayout === undefined ? [inputLayout] : [inputLayout, lutLayout],
@@ -232,7 +240,14 @@ async function fixture() {
         device.createBindGroup({
           layout: lutLayout,
           entries: [
-            { binding: 0, resource: texture(lutBytes, edge).createView({ dimension: '3d' }) },
+            {
+              binding: 0,
+              resource: texture(
+                lutBytes,
+                edge,
+                Boolean(options.filmicLut) && values[31] === Math.fround(2.2),
+              ).createView({ dimension: '3d' }),
+            },
             { binding: 1, resource: sampler },
           ],
         }),
@@ -373,6 +388,37 @@ it('Grade fuses same-frame exposure, white balance, tone, optional Bloom and LUT
     await gpu.dispose();
   }
 });
+it('attenuates scene and bloom before the display curve using a circular cosine-fourth mask', async () => {
+  const gpu = await fixture();
+  try {
+    const values = params();
+    values[20] = 1;
+    values[24] = 0.4;
+    values[27] = 1;
+    const actual = await gpu.render(
+      'fs_grade_bloom',
+      values,
+      image(() => [225, 100, 50, 255]),
+      {
+        bloom: image(() => [65, 65, 65, 255]),
+      },
+    );
+    const expected = image((x, y) => {
+      const nx = 2 * x + 1 - width;
+      const ny = 2 * y + 1 - height;
+      const tanSquared = (2 * 0.4 ** 2 * (nx ** 2 + ny ** 2)) / (width ** 2 + height ** 2);
+      const attenuation = (1 + tanSquared) ** -2;
+      return [
+        ...[225, 100, 50].map((v) => byte(encode(clamp(((v + 65) / 255) * attenuation)))),
+        255,
+      ];
+    });
+    close(actual, expected);
+  } finally {
+    await gpu.dispose();
+  }
+});
+
 it('Grade keeps CA on the scene before adding unshifted Bloom and applies vignette before encoding', async () => {
   const gpu = await fixture();
   try {
@@ -656,6 +702,89 @@ it('dithers Filmic fractional gray codes before the fused UNORM8 store without c
         expect(at(pixels, i + 3)).toBe(128);
       }
     }
+    // Zero-alpha black pixels must never receive nonzero RGB dither noise (prevents
+    // premultiplied WebGPU canvas readback from emitting (255, 255, 255, 0) speckles).
+    const transparentBlack = new Uint16Array(width * height * 4);
+    for (const entry of ['fs_grade', 'fs_grade_srgb_filmic'] as const) {
+      const out = await gpu.render(entry, values, transparentBlack);
+      for (let i = 0; i < out.length; i += 4) {
+        expect(at(out, i)).toBe(0);
+        expect(at(out, i + 1)).toBe(0);
+        expect(at(out, i + 2)).toBe(0);
+        expect(at(out, i + 3)).toBe(0);
+      }
+    }
+  } finally {
+    await gpu.dispose();
+  }
+});
+
+it('samples an explicit gamma Filmic LUT from exposed HDR scene and bloom', async () => {
+  const gpu = await fixture();
+  try {
+    const values = params();
+    values[3] = TONEMAP_SHADER_MODE.filmic;
+    values[20] = 1;
+    values[31] = 2.2;
+    const constant = (rgb: number[]) => {
+      const texels = new Uint16Array(width * height * 4);
+      const pixel = [...rgb, 1].map(linearHalf);
+      for (let i = 0; i < texels.length; i += 4) texels.set(pixel, i);
+      return texels;
+    };
+    // The no-bloom program must sample the same exposure lattice as black bloom.
+    const input = constant([0.171875, 0.3125, 0.484375]);
+    const filmicLut = bakeFilmicLut('gamma22');
+    const noBloom = await gpu.render('fs_grade_filmic_lut_gamma', values, input, { filmicLut });
+    const blackBloom = await gpu.render('fs_grade_filmic_lut_bloom', values, input, {
+      filmicLut,
+      bloom: constant([0, 0, 0]),
+    });
+    close(noBloom, blackBloom, 0);
+    // An independent 10-bit display sample at the center of a metered outdoor view.
+    const actual = await gpu.render(
+      'fs_grade_filmic_lut_bloom',
+      values,
+      constant([0.171875, 0.3125, 0.484375]),
+      {
+        bloom: constant([0.009521484375, 0.014741897583007812, 0.02117919921875]),
+        filmicLut: bakeFilmicLut('gamma22'),
+        exposure: 6.0573453083634377e-5 / 6.0593472881e-5,
+      },
+    );
+    close(
+      actual,
+      image(() => [byte(496 / 1023), byte(651 / 1023), byte(758 / 1023), 255]),
+      1,
+    );
+  } finally {
+    await gpu.dispose();
+  }
+});
+
+it('rounds Filmic alpha consistently across the fused sRGB grade paths', async () => {
+  const gpu = await fixture();
+  try {
+    const values = params();
+    values[3] = TONEMAP_SHADER_MODE.filmic;
+    values[22] = 1 / 255;
+    const policy = new Uint32Array(values.buffer);
+    policy[39] = 1;
+    const input = new Uint16Array(width * height * 4);
+    // Adjacent binary16 values below, at and above the 127.5-code midpoint.
+    for (let i = 0; i < width * height; ++i) {
+      input[4 * i + 3] = linearHalf(0.5) + (i % 3) - 1;
+    }
+    const alpha = (pixels: Uint8Array) => pixels.filter((_, i) => i % 4 === 3);
+    const expected = alpha(await gpu.render('fs_grade', values, input));
+    expect(expected).toEqual(Uint8Array.from(expected, (_, i) => (i % 3 === 0 ? 127 : 128)));
+    policy[38] = 1;
+    for (const entry of ['fs_grade', 'fs_grade_srgb_filmic']) {
+      const pixels = await gpu.render(entry, values, input, {
+        gradeMode: TONEMAP_SHADER_MODE.filmic,
+      });
+      expect(alpha(pixels)).toEqual(expected);
+    }
   } finally {
     await gpu.dispose();
   }
@@ -694,6 +823,25 @@ it('filters the Filmic lattice against analytic grading across exposure, dither 
         // Saturated colors can straddle the gamut boundary between grid points.
         expect(high).toBeLessThanOrEqual(input === samples[0] ? 2 : 12);
         expect(sum / (width * height * 3)).toBeLessThan(0.5);
+      }
+    }
+  } finally {
+    await gpu.dispose();
+  }
+});
+
+it('upsamples opaque and translucent edges with the same bytes as the neutral spatial finish', async () => {
+  const gpu = await fixture();
+  try {
+    const pixels = image((x, y) => [x % 2 ? 255 : 0, y * 31, (x * 73) & 255, x * 17]);
+    const values = params();
+    for (const divisor of [1, 2] as const) {
+      const input = pixels.slice(0, pixels.length / (divisor * divisor));
+      const blit = await gpu.render('fragment', values, input, { divisor });
+      expect(Math.max(...blit)).toBeGreaterThan(150);
+      for (const dither of [0, 2]) {
+        new Uint32Array(values.buffer)[38] = dither;
+        close(blit, await gpu.render('fs_spatial_finish', values, input, { divisor }), 0);
       }
     }
   } finally {

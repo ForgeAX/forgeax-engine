@@ -77,6 +77,10 @@
 }
 .cb-author-field > .fx-input { flex: 1; }
 .cb-author-field > .fx-input[aria-invalid="true"] { border-color: var(--fx-color-status-error-fg); }
+.cb-author-range-field { display: flex; align-items: center; gap: var(--fx-ref-space-6); flex: 1 1 auto; min-width: 0; }
+.cb-author-range-slider { flex: 1 1 auto; min-width: 64px; }
+.cb-author-range-number { flex: 0 0 72px; width: 72px; text-align: right; font-variant-numeric: tabular-nums; }
+.cb-author-unit { flex: 0 0 auto; color: var(--fx-color-text-muted); font-size: var(--fx-type-caption-font-size); white-space: nowrap; }
 .cb-pack-author--runtime input.fx-inspector-form__input,
 .cb-pack-author--generation input.fx-inspector-form__input { cursor: text; }
 .cb-pack-author--runtime select.fx-inspector-form__input,

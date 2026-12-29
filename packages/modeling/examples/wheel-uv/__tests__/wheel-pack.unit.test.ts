@@ -1,4 +1,4 @@
-import { type OpReport } from '@forgeax/engine-modeling';
+import { type OpReport } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { buildWheel } from '../wheel';
 

@@ -380,12 +380,30 @@ async function sourceClosureCurrent(subject: PackBuildCacheSubject): Promise<boo
 }
 
 /**
+ * Normalize Engine package and canonical-kit paths into a location-independent
+ * package identity so different workspaces, pnpm store depths, and snapshot
+ * directories share content-addressed cache entries without path drift.
+ */
+function canonicalPackageIdentityPath(path: string): string | undefined {
+  const normalized = path.replaceAll('\\', '/');
+  const enginePackage = normalized.match(/(?:^|\/)node_modules\/(@forgeax\/[^/]+\/.+)$/);
+  if (enginePackage?.[1] !== undefined) return `pkg:${enginePackage[1]}`;
+  const canonicalKit = normalized.match(/(?:^|\/)packages\/([^/]+)\/assets\/canonical-kit\/(.+)$/);
+  if (canonicalKit?.[1] !== undefined && canonicalKit[2] !== undefined) {
+    return `pkg:@forgeax/engine-${canonicalKit[1]}/assets/canonical-kit/${canonicalKit[2]}`;
+  }
+  return undefined;
+}
+
+/**
  * Location-independent spelling of a source path inside a cache identity.
  * With an identity root, keys and payloads use the root-relative POSIX path,
  * so equal sources in different worktrees share one entry; the product body
  * is relocated separately by {@link createProductRelocation}.
  */
 function identityPath(roots: readonly string[], path: string): string {
+  const packageIdentity = canonicalPackageIdentityPath(path);
+  if (packageIdentity !== undefined) return packageIdentity;
   const [canonicalRoot] = roots;
   if (canonicalRoot === undefined) return path;
   // A path may be spelled through the canonical root or the configured one
@@ -555,17 +573,21 @@ export function bindScriptablePackMaterialGeneration(
 function alignCachedSourceKey(
   product: ScriptablePackBuildProduct | undefined,
   sourcePath: string,
-  sourceIdentity: (path: string) => string,
 ): ScriptablePackBuildProduct | undefined {
   if (product === undefined) return undefined;
   const cachedKey = product.product.sourceKey;
-  if (
-    cachedKey === undefined ||
-    cachedKey === sourcePath ||
-    sourceIdentity(cachedKey) !== sourceIdentity(sourcePath)
-  )
-    return product;
-  return { ...product, product: { ...product.product, sourceKey: sourcePath } };
+  if (cachedKey === undefined || cachedKey === sourcePath) return product;
+  const sourceDependencies = product.product.sourceDependencies?.map((dep) =>
+    dep === cachedKey ? sourcePath : dep,
+  );
+  return {
+    ...product,
+    product: {
+      ...product.product,
+      sourceKey: sourcePath,
+      ...(sourceDependencies === undefined ? {} : { sourceDependencies }),
+    },
+  };
 }
 
 /** Immutable Pack products are optional DDC evidence, never author authority. */
@@ -573,6 +595,8 @@ export async function createScriptablePackProductCache(options: {
   readonly root: string;
   /** Immutable prebuilt products to read when the writable cache cannot satisfy the key. */
   readonly seedRoot?: string;
+  /** Optional shared user-level content-addressed cache read on miss and populated on cook. */
+  readonly sharedWriteRoot?: string;
   readonly outputVersions: Readonly<Record<string, string>>;
   readonly cookers: readonly NativeCooker[];
   /**
@@ -597,10 +621,21 @@ export async function createScriptablePackProductCache(options: {
     kinds: new DdcEntryStore(join(root, 'scriptable-pack-product-kinds')),
   });
   const local = storesAt(options.root);
-  const layers =
-    options.seedRoot === undefined || options.seedRoot === options.root
-      ? [local]
-      : [local, storesAt(options.seedRoot)];
+  const shared =
+    options.sharedWriteRoot === undefined || options.sharedWriteRoot === options.root
+      ? undefined
+      : storesAt(options.sharedWriteRoot);
+  const seed =
+    options.seedRoot === undefined ||
+    options.seedRoot === options.root ||
+    options.seedRoot === options.sharedWriteRoot
+      ? undefined
+      : storesAt(options.seedRoot);
+  const layers = [
+    local,
+    ...(shared === undefined ? [] : [shared]),
+    ...(seed === undefined ? [] : [seed]),
+  ];
   const timing = (
     state: string,
     sourcePath: string,
@@ -783,10 +818,10 @@ export async function createScriptablePackProductCache(options: {
         subject.publicationGeneration ?? 1,
         (cooked, at) => rebindMaterialPublicationGeneration(cooked as CookedMaterialRecord, at),
       );
-      // Seed caches written with equal canonical/configured roots restore to
-      // roots[0]; align product.sourceKey when the caller passed an aliased
-      // (symlink or Windows short-name) spelling of the same source path.
-      const aligned = alignCachedSourceKey(rebound, subject.sourcePath, sourceIdentity);
+      // matchesHeader already verified the entry belongs to sourceIdentity(subject.sourcePath).
+      // Align product.sourceKey (and matching sourceDependencies entry) when a shared or seed
+      // cache entry was produced from a symlinked root or sibling monorepo worktree.
+      const aligned = alignCachedSourceKey(rebound, subject.sourcePath);
       return aligned === undefined
         ? { reason: 'generation-invalid', key }
         : { product: aligned, reason: 'hit', key };
@@ -841,9 +876,10 @@ export async function createScriptablePackProductCache(options: {
     );
     try {
       for (const file of dependencies.sourceFiles) {
+        if (closure.has(file)) continue;
+        if (file.startsWith('pkg:')) return undefined;
         const path = resolve(identityRoots[0] ?? '.', file);
-        if (!closure.has(file))
-          closure.set(file, { path, digest: sha256Digest(await readFile(path)) });
+        closure.set(file, { path, digest: sha256Digest(await readFile(path)) });
       }
       return { ...subject, sourceClosure: [...closure.values()] };
     } catch {
@@ -900,18 +936,32 @@ export async function createScriptablePackProductCache(options: {
         dependencies,
         await scopedIdentities(dependencies),
       );
-      await writePackCacheEntry(
-        local.products,
-        id,
-        CACHE_SCHEMA,
-        { schemaVersion: CACHE_SCHEMA, sourcePath: sourceIdentity(subject.sourcePath) },
-        { name: PRODUCT_ARTIFACT, bytes: compressed },
-      );
-      await writePackCacheEntry(local.kinds, identity(subject, KINDS_SCHEMA), KINDS_SCHEMA, {
+      const productPayload = {
+        schemaVersion: CACHE_SCHEMA,
+        sourcePath: sourceIdentity(subject.sourcePath),
+      };
+      const kindsId = identity(subject, KINDS_SCHEMA);
+      const kindsPayload = {
         schemaVersion: KINDS_SCHEMA,
         sourcePath: sourceIdentity(subject.sourcePath),
         ...dependencies,
+      };
+      await writePackCacheEntry(local.products, id, CACHE_SCHEMA, productPayload, {
+        name: PRODUCT_ARTIFACT,
+        bytes: compressed,
       });
+      await writePackCacheEntry(local.kinds, kindsId, KINDS_SCHEMA, kindsPayload);
+      if (shared !== undefined) {
+        await Promise.all([
+          writePackCacheEntry(shared.products, id, CACHE_SCHEMA, productPayload, {
+            name: PRODUCT_ARTIFACT,
+            bytes: compressed,
+          }),
+          writePackCacheEntry(shared.kinds, kindsId, KINDS_SCHEMA, kindsPayload),
+        ]).catch(() => {
+          // Shared cache population is advisory and never fails a local build.
+        });
+      }
       timing('write', subject.sourcePath, startedAt, {
         key: id.key,
         serializedBytes,

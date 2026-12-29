@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import type { TextureViewInfo } from '@forgeax/engine-app/texture-view';
 import {
@@ -23,19 +26,45 @@ import {
 import { createCatalogSource } from '@forgeax/engine-assets-runtime';
 import { type BackendHost, createBackendHost } from '@forgeax/engine-devkit/host/backend';
 import type { HostCallerIdentity } from '@forgeax/engine-devkit/host/transport';
+import { readPackAuthoringDeclaration } from '@forgeax/engine-pack/build';
 import { encodePackData } from '@forgeax/engine-pack/runtime';
 import { PACK_DRAFT_CHANGED_TOPIC, type PackDraftReply } from '@forgeax/engine-pack/source';
 import { createScriptablePackMetadataCache } from '@forgeax/engine-pack/source-node';
 import { createDevImportTransport } from '@forgeax/engine-runtime';
+import { sha256 } from '@forgeax/engine-types';
 import { createServer as createViteServer, type InlineConfig, type ViteDevServer } from 'vite';
 import { assetInspectCommand } from './assets.js';
 import { prepareRuntimePackProgram } from './build/pack-program.js';
+import { DEV_CATALOG_PUBLISHED_TOPIC } from './host/catalog-hot-reload.js';
 import {
   createViteConfig,
   firstPackCatalogUrl,
   probePackCatalog,
   servingPackPlugin,
 } from './host.js';
+
+function parseRuntimeAssetGuid(
+  guid: unknown,
+): { readonly worldId: string; readonly kind: string; readonly handle: number } | undefined {
+  if (typeof guid !== 'string' || !guid.startsWith('runtime:')) return undefined;
+  const body = guid.slice('runtime:'.length);
+  const lastColon = body.lastIndexOf(':');
+  if (lastColon <= 0) return undefined;
+  const handle = Number(body.slice(lastColon + 1));
+  if (!Number.isSafeInteger(handle) || handle <= 0) return undefined;
+  const head = body.slice(0, lastColon);
+  const prevColon = head.lastIndexOf(':');
+  if (prevColon <= 0) return undefined;
+  const kind = head.slice(prevColon + 1);
+  if (!kind) return undefined;
+  try {
+    const worldId = decodeURIComponent(head.slice(0, prevColon));
+    return worldId ? { worldId, kind, handle } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 import { adoptProjectConfig, type DevKitHostBinding, DevKitProjectPages } from './host-binding.js';
 import { rememberKnownProject } from './known-projects.js';
 import { materializeViteDevPort } from './loopback.js';
@@ -53,6 +82,377 @@ const DEFAULT_HEIGHT = 720;
 const DEFAULT_READY_TIMEOUT_MS = 120_000;
 const DEFAULT_CAPTURE_TIMEOUT_MS = 60_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+
+export interface WorkspacePreparationError {
+  readonly code: string;
+  readonly message: string;
+  readonly hint?: string;
+  readonly filePath?: string;
+  readonly line?: number;
+  readonly column?: number;
+  readonly diagnosticMessage?: string;
+}
+
+function toProjectRelativePosix(
+  projectRoot: string,
+  rawPath: string | undefined,
+): string | undefined {
+  if (!rawPath) return undefined;
+  const normalized = rawPath.replaceAll('\\', '/');
+  if (!isAbsolute(rawPath)) return normalized;
+  const rel = relative(projectRoot, rawPath).replaceAll('\\', '/');
+  return rel.startsWith('..') ? normalized : rel;
+}
+
+function parseLocationDiagnostic(
+  text: string | undefined,
+  projectRoot: string,
+): { filePath?: string; line?: number; column?: number; diagnosticMessage?: string } {
+  if (!text) return {};
+  const match = /([^\s:]+\.pack\.(?:ts|json)):(\d+):(\d+):\s*(.+)$/.exec(text);
+  if (!match) return {};
+  const filePath = toProjectRelativePosix(projectRoot, match[1]);
+  const line = Number(match[2]);
+  const column = Number(match[3]);
+  const diagnosticMessage = match[4]?.trim();
+  return {
+    ...(filePath ? { filePath } : {}),
+    ...(Number.isSafeInteger(line) && line > 0 ? { line } : {}),
+    ...(Number.isSafeInteger(column) && column > 0 ? { column } : {}),
+    ...(diagnosticMessage ? { diagnosticMessage } : {}),
+  };
+}
+
+function readPackTsSource(absPath: string, sourceText: string | undefined): string | undefined {
+  if (sourceText !== undefined) return sourceText;
+  try {
+    return readFileSync(absPath, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+function resolvePackTsSyntaxFailure(
+  absPath: string | undefined,
+  relPath: string | undefined,
+  sourceText: string | undefined,
+):
+  | {
+      readonly workspaceError: DevKitWorkspaceError;
+      readonly preparationError: WorkspacePreparationError;
+    }
+  | undefined {
+  if (!absPath?.endsWith('.pack.ts') || !relPath) return undefined;
+  const text = readPackTsSource(absPath, sourceText);
+  if (text === undefined) return undefined;
+  const parsed = readPackAuthoringDeclaration(relPath, text);
+  if (parsed.ok || parsed.error.code !== 'pack-source-syntax-error') return undefined;
+  const rawDetail = (parsed.error.detail ?? {}) as Record<string, unknown>;
+  const line = typeof rawDetail.line === 'number' ? rawDetail.line : undefined;
+  const column = typeof rawDetail.column === 'number' ? rawDetail.column : undefined;
+  const diagnosticMessage =
+    typeof rawDetail.diagnosticMessage === 'string' ? rawDetail.diagnosticMessage : undefined;
+  const message =
+    typeof rawDetail.diagnostic === 'string' && rawDetail.diagnostic.length > 0
+      ? rawDetail.diagnostic
+      : parsed.error.hint;
+  const detail: Record<string, unknown> = {
+    ...rawDetail,
+    filePath: relPath,
+    sourcePath: relPath,
+    ...(line === undefined ? {} : { line }),
+    ...(column === undefined ? {} : { column }),
+    ...(diagnosticMessage === undefined ? {} : { diagnosticMessage }),
+  };
+  return {
+    workspaceError: new DevKitWorkspaceError(
+      'pack-source-syntax-error',
+      parsed.error.expected,
+      parsed.error.hint,
+      detail,
+    ),
+    preparationError: {
+      code: 'pack-source-syntax-error',
+      message,
+      hint: parsed.error.hint,
+      filePath: relPath,
+      ...(line === undefined ? {} : { line }),
+      ...(column === undefined ? {} : { column }),
+      ...(diagnosticMessage === undefined ? {} : { diagnosticMessage }),
+    },
+  };
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object'
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function extractPackDiagnosticLocation(input: {
+  readonly projectRoot: string;
+  readonly relPath: string | undefined;
+  readonly causeDetail: Record<string, unknown> | undefined;
+  readonly rawMessage: string;
+}): {
+  readonly filePath?: string;
+  readonly line?: number;
+  readonly column?: number;
+  readonly diagnosticMessage?: string;
+} {
+  const { projectRoot, relPath, causeDetail, rawMessage } = input;
+  const parsedLoc = parseLocationDiagnostic(
+    nonEmptyString(causeDetail?.diagnostic) ?? rawMessage,
+    projectRoot,
+  );
+  const rawDetailPath =
+    nonEmptyString(causeDetail?.filePath) ?? nonEmptyString(causeDetail?.sourcePath);
+  const filePath =
+    toProjectRelativePosix(projectRoot, rawDetailPath) ?? parsedLoc.filePath ?? relPath;
+  const line = typeof causeDetail?.line === 'number' ? causeDetail.line : parsedLoc.line;
+  const column = typeof causeDetail?.column === 'number' ? causeDetail.column : parsedLoc.column;
+  const diagnosticMessage =
+    nonEmptyString(causeDetail?.diagnosticMessage) ?? parsedLoc.diagnosticMessage ?? rawMessage;
+
+  return {
+    ...(filePath ? { filePath } : {}),
+    ...(line === undefined ? {} : { line }),
+    ...(column === undefined ? {} : { column }),
+    ...(diagnosticMessage ? { diagnosticMessage } : {}),
+  };
+}
+
+const GENERIC_PACK_WRAPPER_CODES = new Set([
+  'scan-failed',
+  'catalog-scan-failed',
+  'produce-failed',
+  'commit-failed',
+  'route-failed',
+  'catalog-rebuild-failed',
+  'pack-source-rebuild-failed',
+  'native-cook-failed',
+]);
+
+const GENERIC_PACK_WRAPPER_HINTS = new Set([
+  'inspect the source, repair the producer, rebuild, verify, and retry',
+  'inspect catalog diagnostics, repair the root, rebuild, and retry',
+  'register the cooker or repair its draft, then rerun recovery',
+  'repair the roots before treating any Catalog rows as authoritative',
+]);
+
+function isGenericPackWrapper(record: Record<string, unknown>): boolean {
+  const code = nonEmptyString(record.code);
+  const hint = nonEmptyString(record.hint);
+  return (
+    (code !== undefined && GENERIC_PACK_WRAPPER_CODES.has(code)) ||
+    (hint !== undefined && GENERIC_PACK_WRAPPER_HINTS.has(hint))
+  );
+}
+
+function isSpecificPackFailure(record: Record<string, unknown>): boolean {
+  const code = nonEmptyString(record.code);
+  const hint = nonEmptyString(record.hint) ?? nonEmptyString(record.message);
+  return (
+    (code !== undefined && !GENERIC_PACK_WRAPPER_CODES.has(code)) ||
+    (hint !== undefined && !GENERIC_PACK_WRAPPER_HINTS.has(hint))
+  );
+}
+
+function parseJsonOrText(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('{')) return trimmed.length > 0 ? trimmed : undefined;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return trimmed;
+  }
+}
+
+function extractNestedPackFailure(
+  current: Record<string, unknown>,
+  detail: Record<string, unknown> | undefined,
+): unknown {
+  if (current.cause !== undefined && current.cause !== null) return current.cause;
+  if (detail?.cause !== undefined && detail.cause !== null) return detail.cause;
+  if (current.diagnostics !== undefined && current.diagnostics !== null) return current.diagnostics;
+  if (detail?.diagnostics !== undefined && detail.diagnostics !== null) return detail.diagnostics;
+  if (current.errors !== undefined && current.errors !== null) return current.errors;
+  if (detail?.producer !== undefined && detail.producer !== null) {
+    return parseJsonOrText(detail.producer);
+  }
+  return undefined;
+}
+
+function selectDiagnosticArrayCandidate(items: readonly unknown[]): unknown {
+  const records = items.map((entry) => asPlainRecord(entry)).filter(Boolean) as Record<
+    string,
+    unknown
+  >[];
+  return (
+    records.find((entry) => nonEmptyString(entry.code)?.startsWith('pack-')) ??
+    records.find((entry) => !isGenericPackWrapper(entry)) ??
+    items[0]
+  );
+}
+
+function unwrapPackRootCause(
+  value: unknown,
+  depth = 0,
+  seen = new Set<object>(),
+): Record<string, unknown> | undefined {
+  if (value === null || value === undefined || depth > 8) return undefined;
+  if (typeof value === 'string') return value.length > 0 ? { message: value } : undefined;
+  if (typeof value !== 'object' || seen.has(value)) return undefined;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return unwrapPackRootCause(selectDiagnosticArrayCandidate(value), depth + 1, seen);
+  }
+  const current = value as Record<string, unknown>;
+  const detail = asPlainRecord(current.detail);
+  const inner = unwrapPackRootCause(extractNestedPackFailure(current, detail), depth + 1, seen);
+  if (inner === undefined || (!isGenericPackWrapper(current) && !isSpecificPackFailure(inner))) {
+    return current;
+  }
+  return {
+    ...current,
+    ...inner,
+    detail: { ...(detail ?? {}), ...(asPlainRecord(inner.detail) ?? {}) },
+  };
+}
+
+function enrichPackFailureMessage(
+  rawMessage: string,
+  detail: Record<string, unknown> | undefined,
+): string {
+  if (!detail) return rawMessage;
+  const extras: string[] = [];
+  const reason = nonEmptyString(detail.reason);
+  if (reason && !rawMessage.includes(reason)) extras.push(reason);
+  const paths = Array.isArray(detail.paths)
+    ? detail.paths.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+    : [];
+  if (paths.length > 0 && paths.some((p) => !rawMessage.includes(p))) {
+    extras.push(`paths: ${paths.join(', ')}`);
+  }
+  const guid = nonEmptyString(detail.guid);
+  if (guid && !rawMessage.includes(guid)) extras.push(`guid: ${guid}`);
+  return extras.length === 0 ? rawMessage : `${rawMessage} (${extras.join('; ')})`;
+}
+
+function choosePackFailureRecord(
+  pack: ReturnType<typeof servingPackPlugin>,
+  cause: unknown,
+): {
+  readonly chosen: Record<string, unknown> | undefined;
+  readonly preferredDiag: Record<string, unknown> | undefined;
+} {
+  const bindingDiagnostics = [...(pack?.runtimeBinding?.()?.diagnostics ?? [])].reverse();
+  const unwrappedDiags = bindingDiagnostics
+    .map((diag) => unwrapPackRootCause(diag))
+    .filter((entry): entry is Record<string, unknown> => entry !== undefined);
+  const preferredDiag =
+    unwrappedDiags.find((diag) => nonEmptyString(diag.code)?.startsWith('pack-')) ??
+    unwrappedDiags.find((diag) => !isGenericPackWrapper(diag)) ??
+    unwrappedDiags[0];
+  const causeUnwrapped = unwrapPackRootCause(cause);
+  const causeSpecific =
+    causeUnwrapped !== undefined && !isGenericPackWrapper(causeUnwrapped)
+      ? causeUnwrapped
+      : undefined;
+  const diagSpecific =
+    preferredDiag !== undefined && !isGenericPackWrapper(preferredDiag) ? preferredDiag : undefined;
+  return {
+    chosen: causeSpecific ?? diagSpecific ?? causeUnwrapped ?? preferredDiag,
+    preferredDiag,
+  };
+}
+
+function resolvePackDiagnosticFailure(input: {
+  readonly projectRoot: string;
+  readonly pack: ReturnType<typeof servingPackPlugin>;
+  readonly relPath: string | undefined;
+  readonly cause?: unknown;
+}): {
+  readonly workspaceError: DevKitWorkspaceError;
+  readonly preparationError: WorkspacePreparationError;
+} {
+  const { projectRoot, pack, relPath } = input;
+  const { chosen, preferredDiag } = choosePackFailureRecord(pack, input.cause);
+  const causeDetail = asPlainRecord(chosen?.detail);
+  const code =
+    nonEmptyString(chosen?.code) ??
+    nonEmptyString(preferredDiag?.code) ??
+    'pack-source-rebuild-failed';
+  const expected =
+    nonEmptyString(chosen?.expected) ??
+    nonEmptyString(preferredDiag?.expected) ??
+    'a valid Pack source publication';
+  const defaultHint = relPath
+    ? `Inspect and fix ${relPath}, then retry rebuilding.`
+    : 'Inspect the Pack source diagnostics and retry rebuilding.';
+  const hint = enrichPackFailureMessage(
+    nonEmptyString(chosen?.hint) ?? nonEmptyString(chosen?.message) ?? defaultHint,
+    causeDetail,
+  );
+  const rawMessage = enrichPackFailureMessage(
+    nonEmptyString(chosen?.message) ?? nonEmptyString(chosen?.hint) ?? defaultHint,
+    causeDetail,
+  );
+  const locationFields = extractPackDiagnosticLocation({
+    projectRoot,
+    relPath,
+    causeDetail,
+    rawMessage,
+  });
+
+  return {
+    workspaceError: new DevKitWorkspaceError(code, expected, hint, {
+      ...(causeDetail ?? {}),
+      ...(locationFields.filePath ? { sourcePath: locationFields.filePath } : {}),
+      ...locationFields,
+    }),
+    preparationError: {
+      code,
+      message: rawMessage,
+      hint,
+      ...locationFields,
+    },
+  };
+}
+
+function resolvePackSourceFailure(input: {
+  readonly projectRoot: string;
+  readonly pack: ReturnType<typeof servingPackPlugin>;
+  readonly sourcePath?: string | undefined;
+  readonly absolutePath?: string | undefined;
+  readonly sourceText?: string | undefined;
+  readonly cause?: unknown;
+}): {
+  readonly workspaceError: DevKitWorkspaceError;
+  readonly preparationError: WorkspacePreparationError;
+} {
+  const { projectRoot, pack } = input;
+  const relPath =
+    toProjectRelativePosix(projectRoot, input.sourcePath) ??
+    toProjectRelativePosix(projectRoot, input.absolutePath);
+  const absPath =
+    input.absolutePath ??
+    (input.sourcePath && !input.sourcePath.startsWith('@')
+      ? isAbsolute(input.sourcePath)
+        ? input.sourcePath
+        : resolve(projectRoot, input.sourcePath)
+      : undefined);
+
+  return (
+    resolvePackTsSyntaxFailure(absPath, relPath, input.sourceText) ??
+    resolvePackDiagnosticFailure({ projectRoot, pack, relPath, cause: input.cause })
+  );
+}
 
 function deferred<T>() {
   const pending = createDeferred<T>();
@@ -177,8 +577,9 @@ export class DevKitWorkspaceError extends Error {
     readonly expected: string,
     readonly hint: string,
     readonly detail: Readonly<Record<string, unknown>> = {},
+    override readonly cause?: unknown,
   ) {
-    super(`${code}: ${hint}`);
+    super(`${code}: ${hint}`, cause !== undefined ? { cause } : undefined);
     this.name = 'DevKitWorkspaceError';
   }
 }
@@ -188,8 +589,9 @@ function wsErr(
   expected: string,
   hint: string,
   detail: Readonly<Record<string, unknown>> = {},
+  cause?: unknown,
 ): DevKitWorkspaceError {
-  return new DevKitWorkspaceError(code, expected, hint, detail);
+  return new DevKitWorkspaceError(code, expected, hint, detail, cause);
 }
 
 function throwCollectedFailures(failures: readonly unknown[], message: string): void {
@@ -297,18 +699,50 @@ function positiveInteger(value: number | undefined, fallback: number, name: stri
   return result;
 }
 
+function wireErrorText(
+  value: unknown,
+  key: 'code' | 'expected' | 'hint' | 'message',
+): string | undefined {
+  return isRecord(value) && typeof value[key] === 'string' ? value[key] : undefined;
+}
+
+function extractWireRawCause(error: unknown, failure: Record<string, unknown> | undefined) {
+  return (
+    failure?.cause ??
+    failure?.rootCause ??
+    (error instanceof Error ? error.cause : undefined) ??
+    (isRecord(failure?.detail) ? failure.detail.cause : undefined)
+  );
+}
+
+function wireErrorFallbackHint(error: unknown, failure: Record<string, unknown> | undefined) {
+  return (
+    wireErrorText(failure, 'hint') ??
+    wireErrorText(failure, 'message') ??
+    (error instanceof Error ? error.message : 'Inspect the browser page failure details.')
+  );
+}
+
 function wireError(error: unknown, operation: string): DevKitWorkspaceError {
   const failure = isRecord(error) ? error : undefined;
-  return wsErr(
-    typeof failure?.code === 'string' ? failure.code : 'engine-workspace-browser-failure',
-    typeof failure?.expected === 'string'
-      ? failure.expected
-      : `the browser workspace operation ${operation} to complete`,
-    typeof failure?.hint === 'string' ? failure.hint : 'Inspect the browser page failure details.',
-    failure?.detail !== null && typeof failure?.detail === 'object'
-      ? (failure.detail as Readonly<Record<string, unknown>>)
-      : {},
-  );
+  const rawCause = extractWireRawCause(error, failure);
+  const outerCode = wireErrorText(failure, 'code') ?? 'engine-workspace-browser-failure';
+  const genericOuter =
+    GENERIC_PACK_WRAPPER_CODES.has(outerCode) || outerCode === 'engine-workspace-browser-failure';
+  const primary = genericOuter && isRecord(rawCause) ? rawCause : failure;
+  const code = wireErrorText(primary, 'code') ?? outerCode;
+  const expected =
+    wireErrorText(primary, 'expected') ??
+    wireErrorText(failure, 'expected') ??
+    `the browser workspace operation ${operation} to complete`;
+  const hint =
+    wireErrorText(primary, 'hint') ??
+    wireErrorText(primary, 'message') ??
+    wireErrorFallbackHint(error, failure);
+  const detail = isRecord(failure?.detail)
+    ? (failure.detail as Readonly<Record<string, unknown>>)
+    : {};
+  return wsErr(code, expected, hint, detail, rawCause);
 }
 
 function hasFailedNativeCleanup(error: unknown): boolean {
@@ -344,6 +778,12 @@ function assertProject(value: unknown, facts: ProjectFacts): EngineWorkspaceProj
     name: typeof project.name === 'string' ? project.name : facts.name,
     ...(typeof project.revision === 'string' ? { revision: project.revision } : {}),
   };
+}
+
+function optionalPositiveGeneration(value: unknown): { readonly generation?: number } {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
+    ? { generation: value }
+    : {};
 }
 
 function assertTarget(
@@ -389,6 +829,7 @@ function assertTarget(
     headed: expected.headed,
     width: targetWidth,
     height: targetHeight,
+    ...optionalPositiveGeneration(target.generation),
     ...(typeof target.frameId === 'number' ? { frameId: target.frameId } : {}),
     ...(typeof target.url === 'string' ? { url: target.url } : {}),
   };
@@ -396,7 +837,18 @@ function assertTarget(
 
 function localServerUrl(server: ViteDevServer): string {
   const local = server.resolvedUrls?.local?.[0];
-  if (typeof local === 'string' && local.length !== 0) return local;
+  if (typeof local === 'string' && local.length !== 0) {
+    try {
+      const parsed = new URL(local);
+      if (parsed.hostname === 'localhost' || parsed.hostname === '::1') {
+        parsed.hostname = '127.0.0.1';
+        return parsed.href;
+      }
+    } catch {
+      // Return raw local URL if URL parsing fails.
+    }
+    return local;
+  }
   const address = server.httpServer?.address();
   if (address !== null && typeof address === 'object' && address.port > 0)
     return `http://127.0.0.1:${address.port}/`;
@@ -465,6 +917,25 @@ export async function waitForRuntimeCatalog(
     signal,
   );
   if (failure !== undefined) throw catalogNotReady(failure);
+}
+
+function isHostTransportLoss(cause: unknown): boolean {
+  if (hasFailedNativeCleanup(cause)) return false;
+  if (cause === null || typeof cause !== 'object') return false;
+  const candidate = cause as { readonly code?: unknown; readonly detail?: unknown };
+  if (
+    candidate.code === 'host-transport-failure' ||
+    candidate.code === 'transport-lost' ||
+    candidate.code === 'engine-workspace-page-lost' ||
+    candidate.code === 'engine-workspace-browser-detached'
+  ) {
+    return true;
+  }
+  const detail =
+    candidate.detail !== null && typeof candidate.detail === 'object'
+      ? (candidate.detail as { readonly reason?: unknown; readonly cleanup?: unknown })
+      : undefined;
+  return detail?.reason === 'transport-lost' || detail?.cleanup === 'unconfirmed';
 }
 
 function commandInput(value: EngineWorkspaceCameraInput): Record<string, unknown> {
@@ -551,13 +1022,19 @@ export function createDevKitWorkspaceProvider(
       Omit<EngineWorkspacePreview, 'target'> & { readonly target: EngineWorkspacePlay['target'] }
     >;
     ready(signal?: AbortSignal): Promise<void>;
+    exportRuntimeAsset(input: {
+      readonly guid: string;
+      readonly signal?: AbortSignal;
+    }): Promise<unknown>;
   };
   type BrowserOperation =
     | 'runtimePack'
     | 'inspectAsset'
+    | 'exportRuntimeAsset'
     | 'listAssets'
     | 'openPreview'
-    | 'startPlay';
+    | 'startPlay'
+    | 'rebuildAssetSource';
   type SessionCapabilities = Pick<BrowserSession, 'borrowTarget' | 'ready'> & {
     [K in BrowserOperation]: (
       input: Parameters<NonNullable<BrowserSession[K]>>[0],
@@ -571,9 +1048,17 @@ export function createDevKitWorkspaceProvider(
     readonly catalogReady: Promise<void>;
   };
   const openSession = async (
-    input: { root: string; generation: number; signal?: AbortSignal },
+    input: {
+      root: string;
+      generation: number;
+      width?: number;
+      height?: number;
+      signal?: AbortSignal;
+    },
     parent?: ProjectServer,
   ): Promise<BrowserSession> => {
+    const sessionWidth = positiveInteger(input.width, width, 'width');
+    const sessionHeight = positiveInteger(input.height, height, 'height');
     input.signal?.throwIfAborted();
     if (failedCleanup !== undefined) throw failedCleanup;
     const opened = await readProjectFacts(input.root);
@@ -703,8 +1188,8 @@ export function createDevKitWorkspaceProvider(
       const dimensions = {
         sessionId,
         targetId,
-        width,
-        height,
+        width: sessionWidth,
+        height: sessionHeight,
         headed,
       } satisfies DevKitWorkspaceTargetOptions;
       const ownsBackend = parent === undefined && options.hostBinding === undefined;
@@ -813,6 +1298,7 @@ export function createDevKitWorkspaceProvider(
       let sessionClosePromise: Promise<void> | undefined;
       let catalogReady: Promise<void> = Promise.resolve();
       let play: EngineWorkspacePlay | undefined;
+      let playSession: BrowserSession | undefined;
       let currentTarget: EngineWorkspaceTarget | undefined;
       let projectDocument: EngineWorkspaceProjectDocument | undefined;
       const requireCurrentTarget = (): EngineWorkspaceTarget => {
@@ -825,10 +1311,47 @@ export function createDevKitWorkspaceProvider(
           );
         return currentTarget;
       };
+      let preparationError: WorkspacePreparationError | undefined;
+      let lastPackSourcePath: string | undefined;
+      const markPreparationReady = (): void => {
+        preparationError = undefined;
+        const currentPrep = preparation.read();
+        if (currentPrep && currentPrep.stage !== 'ready') {
+          preparation.observe({
+            kind: 'stage',
+            generation: currentPrep.generation,
+            stage: 'ready',
+          });
+        } else {
+          publishStatus();
+        }
+      };
+      const notifyCatalogPublished = (sourcePath: string, revision: string): void => {
+        const workspaceCatalog = backend.context.get('engineWorkspaceCatalog', false);
+        if (workspaceCatalog) workspaceCatalog.notePublished();
+        else backend.transport.publish(DEV_CATALOG_PUBLISHED_TOPIC, { sourcePath, revision });
+      };
       const preparation = createWorkspacePreparation(() => publishStatus());
       const publishStatus = (): void => {
         const target = currentTarget;
-        const progress = preparation.read();
+        const rawProgress = preparation.read();
+        const progress =
+          preparationError !== undefined
+            ? {
+                ...(rawProgress ?? {
+                  generation: 1,
+                  startedAt: Date.now(),
+                  activeCount: 0,
+                  active: [],
+                  recent: [],
+                }),
+                stage: 'failed' as const,
+                activeCount: 0,
+                active: [],
+                updatedAt: Date.now(),
+                error: preparationError,
+              }
+            : rawProgress;
         const session = {
           ...(progress === undefined ? {} : { preparation: progress }),
           sessionId,
@@ -937,13 +1460,18 @@ export function createDevKitWorkspaceProvider(
           pageLost = true;
           return;
         }
-        if (sessionClosed)
+        if (sessionClosed || (parent !== undefined && browserGeneration === 0)) {
+          acceptedCaller = undefined;
+          ready = undefined;
           return settleTerminalBrowser(
             lostPageError(
-              'The headed page was destroyed or navigated away; reopen the project instead of replaying commands.',
+              parent !== undefined && !sessionClosed
+                ? 'The Play page disconnected before becoming ready; stop Play and restart it.'
+                : 'The headed page was destroyed or navigated away; reopen the project instead of replaying commands.',
             ),
             'browser-lost',
           );
+        }
         browserDetached = true;
         acceptedCaller = undefined;
         ready = undefined;
@@ -996,6 +1524,7 @@ export function createDevKitWorkspaceProvider(
           const url = target.url ?? currentTarget?.url ?? projectDocument?.url;
           currentTarget = {
             ...target,
+            generation: target.generation ?? browserGeneration,
             ...(url === undefined ? {} : { url }),
           };
         } catch (error) {
@@ -1166,6 +1695,7 @@ export function createDevKitWorkspaceProvider(
         commandPayload: unknown,
         signal?: AbortSignal,
         admitted?: WorkspaceReadyResult,
+        timeoutMsOverride?: number,
       ): Promise<T> => {
         const closing = operation === 'closeWorkspace';
         const handshake = closing ? undefined : (admitted ?? (await waitReady(signal)));
@@ -1206,11 +1736,13 @@ export function createDevKitWorkspaceProvider(
           id,
           operation,
           signal,
-          operation === 'openPreview'
-            ? readyTimeoutMs
-            : operation === 'capture'
-              ? (options.readyTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS)
-              : undefined,
+          timeoutMsOverride !== undefined
+            ? timeoutMsOverride
+            : operation === 'openPreview'
+              ? readyTimeoutMs
+              : operation === 'capture'
+                ? (options.readyTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS)
+                : undefined,
           destTarget,
           destination.previewOwner,
         );
@@ -1268,8 +1800,17 @@ export function createDevKitWorkspaceProvider(
           if (draftAuthoring !== undefined) await attemptCleanup(() => draftAuthoring.dispose());
           const playToClose = play;
           const closePlay = playToClose?.close;
-          if (playToClose && closePlay) await attemptCleanup(() => closePlay.call(playToClose));
+          if (playToClose && closePlay) {
+            await attemptCleanup(async () => {
+              try {
+                await closePlay.call(playToClose);
+              } catch (cause) {
+                if (hasFailedNativeCleanup(cause)) throw cause;
+              }
+            });
+          }
           play = undefined;
+          playSession = undefined;
           removeBackendDispose?.();
           removeBackendDispose = undefined;
           const closed = closedError(
@@ -1282,15 +1823,33 @@ export function createDevKitWorkspaceProvider(
           }
           for (const preview of [...previews.values()])
             await attemptCleanup(() => closePreview(preview));
+          const isRemotePageDisconnected = (): boolean =>
+            browserDetached || acceptedCaller === undefined || isHostTransportLoss(readyFailure);
+          const isIgnorableRemoteCloseFailure = (cause: unknown): boolean => {
+            if (hasFailedNativeCleanup(cause)) return false;
+            const timedOut =
+              parent !== undefined &&
+              asPlainRecord(cause)?.code === 'engine-workspace-result-timeout';
+            return isRemotePageDisconnected() || isHostTransportLoss(cause) || timedOut;
+          };
           const closeRemoteWorkspace = async (): Promise<unknown> => {
             if (hasFailedNativeCleanup(readyFailure)) return readyFailure;
             if (ready === undefined) return undefined;
-            if (acceptedCaller === undefined) {
+            if (isRemotePageDisconnected()) {
               retireLost();
               return undefined;
             }
             try {
-              const cleanup = await command<{ cleanup?: string }>('closeWorkspace', { targetId });
+              const closeTimeoutMs = parent
+                ? Math.min(options.readyTimeoutMs ?? 5_000, 5_000)
+                : undefined;
+              const cleanup = await command<{ cleanup?: string }>(
+                'closeWorkspace',
+                { targetId },
+                undefined,
+                undefined,
+                closeTimeoutMs,
+              );
               if (cleanup?.cleanup !== 'completed')
                 throw wsErr(
                   'engine-workspace-cleanup-incomplete',
@@ -1300,7 +1859,7 @@ export function createDevKitWorkspaceProvider(
                 );
               return undefined;
             } catch (cause) {
-              if (!acceptedCaller && !hasFailedNativeCleanup(cause)) {
+              if (isIgnorableRemoteCloseFailure(cause)) {
                 retireLost();
                 return undefined;
               }
@@ -1391,10 +1950,61 @@ export function createDevKitWorkspaceProvider(
                 if (!startupController.signal.aborted && !sessionClosed) preparation.shader(event);
               },
               onPackProgress: (event) => {
-                if (!startupController.signal.aborted && !sessionClosed) preparation.observe(event);
+                if (startupController.signal.aborted || sessionClosed) return;
+                if (event.kind === 'source') {
+                  lastPackSourcePath = event.source.sourcePath;
+                } else if (event.kind === 'stage' && event.stage === 'ready') {
+                  preparationError = undefined;
+                } else if (event.kind === 'stage' && event.stage === 'failed') {
+                  preparationError = resolvePackSourceFailure({
+                    projectRoot: facts.root,
+                    pack: servingPackPlugin(server),
+                    sourcePath: event.error === undefined ? lastPackSourcePath : undefined,
+                    cause: event.error,
+                  }).preparationError;
+                }
+                preparation.observe(event);
+              },
+              onCatalogRebuildResult: ({ sourcePath, published, error }) => {
+                if (startupController.signal.aborted || sessionClosed) return;
+                if (
+                  published &&
+                  servingPackPlugin(server)?.runtimeBinding?.()?.authority !== 'degraded'
+                ) {
+                  markPreparationReady();
+                } else {
+                  preparationError = resolvePackSourceFailure({
+                    projectRoot: facts.root,
+                    pack: servingPackPlugin(server),
+                    sourcePath,
+                    cause: error,
+                  }).preparationError;
+                  publishStatus();
+                }
               },
               scriptablePackMetadata,
             });
+            if (config.cacheDir === undefined)
+              config.cacheDir = resolve(facts.root, '.forgeax', 'vite-cache', 'serve');
+            config.optimizeDeps = {
+              ...config.optimizeDeps,
+              holdUntilCrawlEnd: config.optimizeDeps?.holdUntilCrawlEnd ?? true,
+              entries: config.optimizeDeps?.entries ?? [
+                'index.html',
+                'main.ts',
+                'execution-bootstrap.ts',
+                'game.html',
+                'game-main.ts',
+                'game-execution-bootstrap.ts',
+              ],
+            };
+            if (config.server) {
+              if (config.server.warmup === undefined) {
+                config.server.warmup = {
+                  clientFiles: ['./main.ts', './game-main.ts'],
+                };
+              }
+            }
             timing('vite-config');
             server = await adoptProjectConfig(config, async () => {
               await closeIfInactive();
@@ -1434,8 +2044,8 @@ export function createDevKitWorkspaceProvider(
         workspaceUrl.searchParams.set('forgeaxWorkspaceSession', sessionId);
         workspaceUrl.searchParams.set('forgeaxWorkspaceTarget', targetId);
         workspaceUrl.searchParams.set('forgeaxWorkspaceToken', admissionToken);
-        workspaceUrl.searchParams.set('forgeaxWorkspaceWidth', String(width));
-        workspaceUrl.searchParams.set('forgeaxWorkspaceHeight', String(height));
+        workspaceUrl.searchParams.set('forgeaxWorkspaceWidth', String(sessionWidth));
+        workspaceUrl.searchParams.set('forgeaxWorkspaceHeight', String(sessionHeight));
         workspaceUrl.searchParams.set('forgeaxWorkspaceHeaded', headed ? '1' : '0');
         projectDocument = { sessionId, targetId, url: workspaceUrl.href, browserGeneration };
         preparation.host('scene-connection');
@@ -1484,6 +2094,7 @@ export function createDevKitWorkspaceProvider(
               ready &&
               !pageLost &&
               !browserDetached &&
+              acceptedCaller !== undefined &&
               (parent || ownerBrowserGeneration === Math.max(1, browserGeneration))
                 ? command('closePreview', { targetId: previewTargetId, previewOwner }, undefined)
                 : Promise.resolve()
@@ -1491,9 +2102,12 @@ export function createDevKitWorkspaceProvider(
               () => undefined,
               (error: unknown) => {
                 if (
-                  error instanceof DevKitWorkspaceError &&
-                  error.code === 'engine-workspace-browser-detached' &&
-                  (browserDetached || ownerBrowserGeneration !== Math.max(1, browserGeneration))
+                  (error instanceof DevKitWorkspaceError &&
+                    error.code === 'engine-workspace-browser-detached' &&
+                    (browserDetached ||
+                      ownerBrowserGeneration !== Math.max(1, browserGeneration))) ||
+                  (!hasFailedNativeCleanup(error) &&
+                    (browserDetached || acceptedCaller === undefined || isHostTransportLoss(error)))
                 )
                   return;
                 throw error;
@@ -1724,7 +2338,7 @@ export function createDevKitWorkspaceProvider(
             await waitReady(signal);
             if (parent) timing('game-ready');
           },
-          async startPlay({ signal }, admitted) {
+          async startPlay({ width: playWidth, height: playHeight, signal }, admitted) {
             assertSessionOpen();
             const playStarted = performance.now();
             const playLog = (stage: string): void => {
@@ -1744,12 +2358,23 @@ export function createDevKitWorkspaceProvider(
             const editorBrowser = admitted ?? (await waitReady(signal));
             playLog('editor-ready');
             assertCurrentBrowser(editorBrowser);
-            if (play)
-              throw new DevKitWorkspaceError(
-                'engine-workspace-target-busy',
-                'One Play per project',
-                'Stop the current Play first.',
-              );
+            if (play) {
+              const staleFailure =
+                playSession?.status.phase === 'failed' ? playSession.status.failure : undefined;
+              if (play.phase === 'failed' && !hasFailedNativeCleanup(staleFailure)) {
+                await Promise.resolve(play.close?.()).catch(() => {});
+                if (play) {
+                  play = undefined;
+                  playSession = undefined;
+                }
+              } else {
+                throw new DevKitWorkspaceError(
+                  'engine-workspace-target-busy',
+                  'One Play per project',
+                  'Stop the current Play first.',
+                );
+              }
+            }
             let game: BrowserSession | undefined;
             try {
               signal?.throwIfAborted();
@@ -1760,6 +2385,8 @@ export function createDevKitWorkspaceProvider(
                 {
                   root: facts.root,
                   generation: input.generation,
+                  ...(playWidth === undefined ? {} : { width: playWidth }),
+                  ...(playHeight === undefined ? {} : { height: playHeight }),
                   ...(signal ? { signal } : {}),
                 },
                 { backend, server: projectServer, pages, catalogReady },
@@ -1782,16 +2409,37 @@ export function createDevKitWorkspaceProvider(
                 get browserGeneration() {
                   return owned.browserGeneration;
                 },
+                get failure() {
+                  return owned.status.phase === 'failed' ? owned.status.failure : undefined;
+                },
                 ready: owned.ready,
                 close() {
                   if (closing) return closing;
-                  closing = Promise.resolve(owned.close?.()).then(() => {
-                    if (play === next) play = undefined;
-                  });
-                  return closing;
+                  const run = Promise.resolve(owned.close?.()).then(
+                    () => {
+                      if (play === next) {
+                        play = undefined;
+                        playSession = undefined;
+                      }
+                    },
+                    (cause) => {
+                      if (!hasFailedNativeCleanup(cause)) {
+                        if (play === next) {
+                          play = undefined;
+                          playSession = undefined;
+                        }
+                        if (isHostTransportLoss(cause)) return;
+                        closing = undefined;
+                      }
+                      throw cause;
+                    },
+                  );
+                  closing = run;
+                  return run;
                 },
               };
               play = next;
+              playSession = owned;
               return next;
             } catch (error) {
               await game?.close?.();
@@ -1824,8 +2472,113 @@ export function createDevKitWorkspaceProvider(
               handshake,
             );
           },
+          rebuildAssetSource: async ({
+            guid,
+            sourcePath,
+            mode,
+            requestId,
+            expectedRevision,
+            signal,
+          }) => {
+            assertSessionOpen();
+            signal?.throwIfAborted();
+            await catalogReady;
+            const pack = servingPackPlugin(server);
+            if (!pack)
+              throw new DevKitWorkspaceError(
+                'engine-workspace-capability-unavailable',
+                'The project Pack catalog publisher',
+                'Wait for the project server to become ready before rebuilding a Pack source.',
+                { sessionId, targetId, capability: 'catalog-publisher' },
+              );
+            let resolvedSourcePath = sourcePath;
+            if (!resolvedSourcePath && guid) {
+              const entry = pack.catalogSnapshot().find((row) => String(row.guid) === guid);
+              resolvedSourcePath = entry?.sourcePath;
+            }
+            if (!resolvedSourcePath)
+              throw new DevKitWorkspaceError(
+                'engine-workspace-asset-not-found',
+                'A Pack source path in the current project',
+                'Pass a project-relative sourcePath or a catalog asset guid.',
+                { guid: guid ?? null, sourcePath: sourcePath ?? null },
+              );
+            if (resolvedSourcePath.startsWith('@'))
+              throw new DevKitWorkspaceError(
+                'engine-workspace-source-read-only',
+                'A writable project Pack source path',
+                `Library asset "${resolvedSourcePath}" is read-only and cannot be rebuilt from the project workspace.`,
+                { sourcePath: resolvedSourcePath },
+              );
+            const absolute = resolve(facts.root, resolvedSourcePath);
+            const rel = relative(facts.root, absolute).split('\\').join('/');
+            if (rel.startsWith('..') || rel.startsWith(sep))
+              throw new DevKitWorkspaceError(
+                'engine-workspace-source-read-only',
+                'A Pack source path inside the open project',
+                'Provide a sourcePath under the current project root.',
+                { sourcePath: resolvedSourcePath },
+              );
+            const bytes = await readFile(absolute);
+            signal?.throwIfAborted();
+            const revision = `sha256:${sha256(bytes)}`;
+            if (expectedRevision !== undefined && expectedRevision !== revision)
+              throw new DevKitWorkspaceError(
+                'pack-source-revision-conflict',
+                `Source revision ${expectedRevision}`,
+                `Disk revision is ${revision}; refresh before rebuilding.`,
+                { sourcePath: rel, expectedRevision, actualRevision: revision },
+              );
+            let published = false;
+            let rebuildCause: unknown;
+            try {
+              published = Boolean(await pack.rebuildCatalogInPlace([absolute]));
+            } catch (cause) {
+              rebuildCause = cause;
+            }
+            const degraded = pack.runtimeBinding?.()?.authority === 'degraded';
+            if (!published || degraded || rebuildCause !== undefined) {
+              const resolved = resolvePackSourceFailure({
+                projectRoot: facts.root,
+                pack,
+                sourcePath: rel,
+                absolutePath: absolute,
+                sourceText: bytes.toString('utf8'),
+                cause: rebuildCause,
+              });
+              preparationError = resolved.preparationError;
+              publishStatus();
+              throw resolved.workspaceError;
+            }
+            markPreparationReady();
+            notifyCatalogPublished(rel, revision);
+            return {
+              mode,
+              ...(guid === undefined ? {} : { guid }),
+              sourcePath: rel,
+              revision,
+              published: true,
+              ...(requestId === undefined ? {} : { requestId }),
+            };
+          },
+          exportRuntimeAsset: async ({ guid, signal }, admitted) => {
+            assertSessionOpen();
+            return command('exportRuntimeAsset', { targetId, guid }, signal, admitted);
+          },
           inspectAsset: async ({ guid, signal }, admitted) => {
             assertSessionOpen();
+            const runtimeRef = parseRuntimeAssetGuid(guid);
+            if (
+              runtimeRef &&
+              play &&
+              playSession?.inspectAsset &&
+              runtimeRef.worldId === play.target.worldId
+            ) {
+              return playSession.inspectAsset({
+                guid,
+                ...(signal === undefined ? {} : { signal }),
+              });
+            }
             return command('inspectAsset', { targetId, guid }, signal, admitted);
           },
           listAssets: async ({ signal } = {}, admitted) => {
@@ -1858,9 +2611,32 @@ export function createDevKitWorkspaceProvider(
             // their own surface, including the first asset opened in a project.
             const previewTargetId =
               asset.kind === 'scene' ? targetId : `${targetId}:preview:${randomUUID()}`;
+            let runtimeSnapshot: unknown;
+            const runtimeRef = parseRuntimeAssetGuid(asset.guid);
+            if (runtimeRef) {
+              runtimeSnapshot =
+                play && playSession && runtimeRef.worldId === play.target.worldId
+                  ? await playSession.exportRuntimeAsset({
+                      guid: asset.guid,
+                      ...(signal === undefined ? {} : { signal }),
+                    })
+                  : await command(
+                      'exportRuntimeAsset',
+                      { targetId, guid: asset.guid },
+                      signal,
+                      editorBrowser,
+                    );
+            }
             const value = await command<unknown>(
               'openPreview',
-              { targetId, previewTargetId, asset, width: previewWidth, height: previewHeight },
+              {
+                targetId,
+                previewTargetId,
+                asset,
+                ...(runtimeSnapshot === undefined ? {} : { runtimeSnapshot }),
+                width: previewWidth,
+                height: previewHeight,
+              },
               signal,
               editorBrowser,
             );
@@ -1955,6 +2731,9 @@ export function createDevKitWorkspaceProvider(
       inspectAsset: withBrowser((owner, operation, admitted) =>
         owner.inspectAsset(operation, admitted),
       ),
+      exportRuntimeAsset: withBrowser((owner, operation, admitted) =>
+        owner.exportRuntimeAsset(operation, admitted),
+      ),
       listAssets: withBrowser((owner, operation, admitted) =>
         owner.listAssets(operation ?? {}, admitted),
       ),
@@ -1966,6 +2745,9 @@ export function createDevKitWorkspaceProvider(
       },
       ...(!parent
         ? {
+            rebuildAssetSource: withBrowser((owner, operation, admitted) =>
+              owner.rebuildAssetSource(operation, admitted),
+            ),
             async authorPack(
               operation: Parameters<NonNullable<EngineWorkspaceProjectSession['authorPack']>>[0],
             ) {

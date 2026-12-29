@@ -8,6 +8,7 @@ import {
   FORWARD_PASS_SKIP_CAPTURES_WGSL,
   forwardPassVariant,
 } from '../kernel/forward-pass-variant.js';
+import { KERNEL_WGSL_IBL_ENERGY_COMP, UNIFORM_UNOCCLUDED_IBL } from '../kernel/shared-pbr-wgsl.js';
 import { evaluateF32 } from './evaluate-f32.js';
 
 it('decodes all Forward lighting, shadow and reflection keys on the GPU', async () => {
@@ -76,4 +77,27 @@ ${APPROXIMATE_DIRECT_DFG_WGSL}
 }`,
   );
   expect(Math.max(...errors)).toBeLessThanOrEqual(1.2e-7);
+});
+
+it('preserves diffuse and specular energy at unit visibility across view angle, roughness and metalness', async () => {
+  const shade = (code: string, ao: number) =>
+    evaluateF32(
+      17 * 17 * 3 * 6,
+      `
+${code}
+@group(0) @binding(0) var<storage, read_write> result: array<f32>;
+@compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x / 6u;
+  let r = f32(i % 17u) / 16.0;
+  let v = max(0.0001, f32((i / 17u) % 17u) / 16.0);
+  let m = f32(i / 289u) * 0.5;
+  let base = vec3f(0.0, 0.43, 1.0);
+  let light = eval_ibl_multiscatter_dfg(base, base, vec3f(0.04), 1.0, r, m, v, ${ao.toFixed(2)},
+    vec3f(2.1, 0.1, 0.9), vec3f(0.9, 0.23, 0.0), vec3f(0.7), approximateDirectDfg(r, v));
+  result[id.x] = select(light.diffuse, light.specular, id.x % 6u >= 3u)[id.x % 3u];
+}`,
+    );
+  const regular = await shade(KERNEL_WGSL_IBL_ENERGY_COMP, 1);
+  expect(await shade(UNIFORM_UNOCCLUDED_IBL, 1)).toEqual(regular);
+  expect(await shade(KERNEL_WGSL_IBL_ENERGY_COMP, 0.25)).not.toEqual(regular);
 });

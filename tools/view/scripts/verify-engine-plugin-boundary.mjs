@@ -260,12 +260,12 @@ try {
   assert.equal(await contentBrowser.locator('[role="alert"]').count(), 0);
   console.error('live catalog navigation, search, selection, inspection, refresh and scene activation passed');
   const waitForFittedSceneViewport = async () => {
-    // Page activation restores the panel before ResizeObserver fits its surface.
-    // Wait for the observable layout condition, not a fixed rendering delay.
+    // An inactive workspace row can retain its fitted bounds while hidden.
+    // Require the Scene canvas itself to be visible and fitted in the same frame.
     const fittedViewport = await page.waitForFunction(() => {
       const canvas = document.querySelector('canvas[data-forgeax-view-surface="engine-canvas"], [data-forgeax-view-surface="engine-canvas"] canvas');
       const host = document.querySelector('[data-forgeax-view-mount-host="viewport"]');
-      if (!canvas || !host) return false;
+      if (!canvas || !host || !canvas.checkVisibility({ visibilityProperty: true })) return false;
       const frame = host.getBoundingClientRect();
       const content = canvas.getBoundingClientRect();
       return content.width > 0 && content.height > 0 &&

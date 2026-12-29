@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import type { Model } from '@forgeax/engine-modeling';
+import type { Model } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, recordingSessions } from '../../case/record';
 import { buildPipeWeld, filletDeviation } from '../body';

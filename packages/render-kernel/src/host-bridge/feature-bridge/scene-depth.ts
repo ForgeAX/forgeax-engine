@@ -1,4 +1,4 @@
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
+import { RENDER_CORE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-core';
 import {
   type BufferId,
   type KernelAssetApi,
@@ -189,10 +189,11 @@ export class FeatureBridgeSceneDepthManager {
     return created;
   }
 
-  pruneRemoved(activeNames: ReadonlySet<string>): boolean {
+  pruneRemoved(activeNames?: ReadonlySet<string>): boolean {
+    if (this.entries.size === 0) return false;
     let changed = false;
     for (const [name, entry] of this.entries) {
-      if (!activeNames.has(name)) {
+      if (!activeNames?.has(name)) {
         this.assets.destroyTexture(entry.textureId);
         this.entries.delete(name);
         changed = true;

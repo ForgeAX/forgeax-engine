@@ -35,6 +35,10 @@ Place `model.glb` and a sibling `model.glb.meta.json` under `assets/`:
 | `importSettings.meshCollision` | Default `false` | Set `true` to cook collision attachments for `@forgeax/engine/physics` (`Collider.mesh`) |
 | Skins, morphs & animations | Imported as cooked `SceneAsset`, `SkinAsset`, and `AnimationClip` sub-assets | Tangent morph deltas preserve 4-component handedness |
 
+## Animation from an installed module
+
+Run `pnpm exec forgeax asset import --path assets/model.glb --json` once for older imports when only a dependency references the animation components. The build reads skin sub-assets and the importer's `importSettings.diagnostics.hasMorphTargets` flag from project metadata. The importer sets the flag for decoded targets and removes it when a replacement mesh has none. Keep the generated metadata with its source.
+
 ## Limits & Diagnostics
 
 - Validate imported glTF packs and inspect generated sub-asset GUIDs with `pnpm exec forgeax asset verify --json` and `asset list --json`.

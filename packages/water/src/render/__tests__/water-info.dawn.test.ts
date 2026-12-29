@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 // WaterInfo captures on a real device: 48-byte standard triangle meshes are rasterised through
 //  WaterInfoDepth / Color / Dilation + Merge + Finalize and verified texel-by-texel.
 
@@ -198,6 +199,7 @@ async function createScene(opts: WaterInfoKernelFeatureOptions = {}) {
   const info = createdInfo.unwrap();
   let setEnabled: (enabled: boolean) => void = () => {};
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba8unorm',
     water: (subHost) => {

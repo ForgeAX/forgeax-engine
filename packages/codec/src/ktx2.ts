@@ -11,6 +11,7 @@ import type { TranscodedMip, TranscodedTexture } from './basis-transcoder.js';
 import type { CodecError, CodecResult, Ktx2NativeRejection } from './errors.js';
 import { codecError } from './errors.js';
 import { getNativeCodecHost } from './native-host.js';
+import { attachCodecPluginDescriptor } from './plugin-descriptor.js';
 import type { TranscodeChannels } from './transcode.js';
 import { decompressZstd } from './zstd.js';
 
@@ -677,4 +678,25 @@ export async function unpackKtx2Precompressed(
     mips.push({ level, width: w, height: h, data: bytes.value });
   }
   return { ok: true, value: { format: spec.format, width, height, mips } };
+}
+
+/**
+ * Cordis descriptor plugin for the pure-TS KTX2 container parser (0 B Basis WASM).
+ */
+export function ktx2ContainerPlugin() {
+  return attachCodecPluginDescriptor(
+    {
+      id: 'forgeax.codec.ktx2-container',
+      displayName: 'KTX2 Container Parser',
+      realm: 'shared',
+      origin: 'engine',
+      summary: 'Pure TypeScript KTX2 header/DFD/level parser without Basis WASM.',
+    },
+    {
+      name: 'codec-ktx2-container',
+      apply() {
+        // Pure functional parser; no global state required.
+      },
+    },
+  );
 }

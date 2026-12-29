@@ -23,6 +23,7 @@ import {
   toRgba8,
 } from '@forgeax/engine/rhi-debug';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { scenePlugin, Transform } from '@forgeax/engine/scene';
 import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
 import { loadSkeletalMotionScene } from './skeletal-motion-scene';
@@ -42,6 +43,7 @@ async function start(target: HTMLCanvasElement) {
       }
     : forgeaxBundlerAdapter();
   const assembled = await createKernelCompatRenderer(target, {
+    renderPlugins: [standard3dBrowserPlugin()],
     gpuDeviceObserver: {
       async deviceCreated(device) {
         // A recovered renderer reports its new device; the old recorder ends with the old one.

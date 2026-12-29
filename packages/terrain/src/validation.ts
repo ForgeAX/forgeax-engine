@@ -37,6 +37,94 @@ export function terrainLayerPeriodsShared(layers: TerrainSource['layers']): bool
   return layers.every((layer) => layer.period === layers[0]?.period);
 }
 
+/**
+ * ID controls support per-layer triplanar and macro opt-in bitmasks, while layers that enable
+ * triplanar share one effective sharpness and layers that enable macro share one period/strength.
+ */
+export function terrainLayerIdsProjectionValid(layers: TerrainSource['layers']): boolean {
+  let triSharp: number | undefined;
+  let macroPeriod: number | undefined;
+  let macroVar: number | undefined;
+  for (const layer of layers) {
+    if (layer.projection === 'triplanar') {
+      const sharp = layer.triplanarSharpness ?? 4;
+      if (triSharp === undefined) triSharp = sharp;
+      else if (sharp !== triSharp) return false;
+    }
+    if (layer.macroPeriod !== undefined) {
+      const mv = layer.macroVariation ?? 0;
+      if (macroPeriod === undefined) {
+        macroPeriod = layer.macroPeriod;
+        macroVar = mv;
+      } else if (layer.macroPeriod !== macroPeriod || mv !== macroVar) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function terrainLayerProjectionFailure(
+  layer: TerrainSource['layers'][number],
+): ReturnType<typeof terrainFailure> | undefined {
+  if (
+    layer.projection !== undefined &&
+    layer.projection !== 'planar' &&
+    layer.projection !== 'triplanar'
+  )
+    return terrainFailure(
+      'terrain-layer-invalid',
+      'projection',
+      "'planar' or 'triplanar'",
+      layer.projection,
+    );
+  if (
+    layer.triplanarSharpness !== undefined &&
+    (typeof layer.triplanarSharpness !== 'number' ||
+      !Number.isFinite(layer.triplanarSharpness) ||
+      layer.triplanarSharpness < 1 ||
+      layer.triplanarSharpness > 16)
+  )
+    return terrainFailure(
+      'terrain-layer-invalid',
+      'triplanarSharpness',
+      'a finite exponent in [1, 16]',
+      layer.triplanarSharpness,
+    );
+  if (layer.macroPeriod !== undefined && !terrainLayerPeriodValid(layer.macroPeriod))
+    return terrainFailure(
+      'terrain-layer-invalid',
+      'macroPeriod',
+      'a positive finite repeat period in metres whose reciprocal is a finite f32',
+      layer.macroPeriod,
+    );
+  if (
+    layer.macroVariation !== undefined &&
+    (typeof layer.macroVariation !== 'number' ||
+      !Number.isFinite(layer.macroVariation) ||
+      layer.macroVariation < 0 ||
+      layer.macroVariation > 1)
+  )
+    return terrainFailure(
+      'terrain-layer-invalid',
+      'macroVariation',
+      'a finite blend strength in [0, 1]',
+      layer.macroVariation,
+    );
+  if (
+    layer.macroVariation !== undefined &&
+    layer.macroVariation > 0 &&
+    layer.macroPeriod === undefined
+  )
+    return terrainFailure(
+      'terrain-layer-invalid',
+      'macroPeriod',
+      'a positive finite macroPeriod in metres when macroVariation > 0',
+      layer.macroVariation,
+    );
+  return undefined;
+}
+
 /** The first invalid field of one author layer, or undefined when the layer is valid. */
 function terrainLayerFailure(
   layer: TerrainSource['layers'][number],
@@ -71,7 +159,7 @@ function terrainLayerFailure(
       'a positive finite repeat period in metres whose reciprocal is a finite f32',
       layer.period,
     );
-  return undefined;
+  return terrainLayerProjectionFailure(layer);
 }
 
 function terrainReferenceValid(value: unknown): boolean {
@@ -79,6 +167,43 @@ function terrainReferenceValid(value: unknown): boolean {
     (typeof value === 'string' && value.length > 0) ||
     (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 0xffff_ffff)
   );
+}
+
+const MAX_TERRAIN_SURFACE_WGSL_CHARS = 16_384;
+const TERRAIN_SURFACE_ENTRY_RE = /\bfn\s+evaluate_terrain_surface\s*\(/;
+
+function terrainCustomSurfaceFailure(
+  source: Pick<TerrainSource, 'surfaceWgsl' | 'surfaceParams'>,
+): ReturnType<typeof terrainFailure> | undefined {
+  if (source.surfaceWgsl !== undefined) {
+    if (
+      typeof source.surfaceWgsl !== 'string' ||
+      source.surfaceWgsl.trim().length === 0 ||
+      source.surfaceWgsl.length > MAX_TERRAIN_SURFACE_WGSL_CHARS ||
+      !TERRAIN_SURFACE_ENTRY_RE.test(source.surfaceWgsl)
+    ) {
+      return terrainFailure(
+        'terrain-layer-invalid',
+        'surfaceWgsl',
+        'a non-empty WGSL string (<= 16384 chars) declaring fn evaluate_terrain_surface(in: TerrainSurfaceInput, base: TerrainSurface) -> TerrainSurface',
+      );
+    }
+  }
+  if (source.surfaceParams !== undefined) {
+    if (
+      !Array.isArray(source.surfaceParams) ||
+      source.surfaceParams.length !== 4 ||
+      !source.surfaceParams.every((v) => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      return terrainFailure(
+        'terrain-layer-invalid',
+        'surfaceParams',
+        'a 4-tuple of finite numbers [x, y, z, w]',
+        source.surfaceParams,
+      );
+    }
+  }
+  return undefined;
 }
 
 function terrainWeightDetailValid(source: TerrainSource): boolean {
@@ -94,9 +219,20 @@ function terrainWeightDetailValid(source: TerrainSource): boolean {
     Number.isFinite(detail.strength) &&
     detail.strength >= 0 &&
     detail.strength <= 4 &&
-    source.layers.length <= 4 &&
-    source.layers.every((layer) => layer.blend === 'weight')
+    source.layers.every((layer) => layer.blend === 'weight' || layer.blend === 'height')
   );
+}
+
+function terrainOptionalFeaturesFailure(
+  source: TerrainSource,
+): ReturnType<typeof terrainFailure> | undefined {
+  if (!terrainWeightDetailValid(source))
+    return terrainFailure(
+      'terrain-layer-invalid',
+      'weightDetail',
+      'a texture reference, positive repeat period, 0..4 bias strength and weight/height layers',
+    );
+  return terrainCustomSurfaceFailure(source);
 }
 
 function terrainWeightsValid(source: TerrainSource): boolean {
@@ -182,12 +318,8 @@ export function validateTerrain(source: TerrainSource): Result<TerrainSource, Te
     const failure = terrainLayerFailure(layer);
     if (failure !== undefined) return failure;
   }
-  if (!terrainWeightDetailValid(source))
-    return terrainFailure(
-      'terrain-layer-invalid',
-      'weightDetail',
-      'a texture reference, positive repeat period, 0..4 bias strength and up to four weight layers',
-    );
+  const optionalFailure = terrainOptionalFeaturesFailure(source);
+  if (optionalFailure !== undefined) return optionalFailure;
   if (!terrainWeightsValid(source))
     return terrainFailure(
       'terrain-layer-invalid',
@@ -209,20 +341,31 @@ export function validateTerrain(source: TerrainSource): Result<TerrainSource, Te
   return ok(source);
 }
 
+function terrainEncodingLayoutValid(terrain: TerrainAsset): boolean {
+  if (!terrain.materialEncoding || !['weights', 'ids'].includes(terrain.materialEncoding.kind))
+    return false;
+  if (!Array.isArray(terrain.layers)) return false;
+  if (terrain.layers.some((layer) => terrainLayerProjectionFailure(layer) !== undefined))
+    return false;
+  if (terrainCustomSurfaceFailure(terrain) !== undefined) return false;
+  if (terrain.materialEncoding.kind !== 'ids') return true;
+  const errBudget = terrain.materialEncoding.maxWeightError;
+  return (
+    Number.isFinite(errBudget) &&
+    errBudget >= 0 &&
+    errBudget <= 1 &&
+    terrain.layers.every((layer) => layer.blend === 'weight' || layer.blend === 'height') &&
+    terrainLayerPeriodsShared(terrain.layers) &&
+    terrainLayerIdsProjectionValid(terrain.layers)
+  );
+}
+
 /** Derived grid count and X-fast section roster are shared by every admission route. */
 export function terrainDerivedLayoutValid(terrain: TerrainAsset): boolean {
   const n = terrain.subsectionVertices,
     nx = (terrain.columns - 1) / (n - 1);
   if (
-    !terrain.materialEncoding ||
-    !['weights', 'ids'].includes(terrain.materialEncoding.kind) ||
-    (terrain.materialEncoding.kind === 'ids' &&
-      (!Number.isFinite(terrain.materialEncoding.maxWeightError) ||
-        terrain.materialEncoding.maxWeightError < 0 ||
-        terrain.materialEncoding.maxWeightError > 1 ||
-        terrain.weightDetail !== undefined ||
-        terrain.layers.some((layer) => layer.blend !== 'weight') ||
-        !terrainLayerPeriodsShared(terrain.layers))) ||
+    !terrainEncodingLayoutValid(terrain) ||
     !Array.isArray(terrain.heightRange) ||
     terrain.heightRange.length !== 2 ||
     !terrain.heightRange.every(Number.isFinite) ||

@@ -191,7 +191,7 @@ overrides:
   '@forgeax/app-light-function>@forgeax-assets/light-function': link:./forgeax-engine-assets/demo-assets/light-function
   '@forgeax/app-light-function>@forgeax-assets/light-function-materials': link:./forgeax-engine-assets/demo-assets/light-function-materials
   '@forgeax/app-vc-ue5>@forgeax-assets/ue-volumetric-clouds': link:./forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue
-  '@forgeax/app-vc-ue5>@forgeax-assets/volumetric-clouds': link:./forgeax-engine-assets/demo-assets/volumetric-clouds
+  '@forgeax/app-showcase-volumetric-clouds>@forgeax-assets/volumetric-clouds': link:./forgeax-engine-assets/demo-assets/volumetric-clouds
   '@hono/node-server': 2.1.6
   axios: 1.22.0
   body-parser: ^2.4.0
@@ -1390,6 +1390,9 @@ importers:
         specifier: workspace:*
         version: link:../../../packages/types
     devDependencies:
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../../../packages/render-kernel
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
@@ -1735,6 +1738,9 @@ importers:
       '@forgeax/engine-import':
         specifier: workspace:*
         version: link:../../../packages/import
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../../../packages/render-kernel
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
@@ -2387,6 +2393,9 @@ importers:
       '@forgeax/engine-devkit':
         specifier: workspace:*
         version: link:../../../packages/devkit
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../../../packages/render-kernel
       '@forgeax/engine-shader-compiler':
         specifier: workspace:*
         version: link:../../../packages/shader-compiler
@@ -2715,6 +2724,9 @@ importers:
       '@forgeax/apps-shared':
         specifier: workspace:*
         version: link:../../shared
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../../../packages/render-kernel
       '@forgeax/engine-vite-plugin-shader':
         specifier: workspace:*
         version: link:../../../packages/vite-plugin-shader
@@ -2755,6 +2767,9 @@ importers:
         specifier: workspace:*
         version: link:../../../packages/scene
     devDependencies:
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../../../packages/render-kernel
       '@forgeax/engine-vite-plugin-shader':
         specifier: workspace:*
         version: link:../../../packages/vite-plugin-shader
@@ -2831,6 +2846,9 @@ importers:
       '@forgeax/engine-image':
         specifier: workspace:*
         version: link:../../../packages/image
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../../../packages/render-kernel
       '@forgeax/engine-shader-compiler':
         specifier: workspace:*
         version: link:../../../packages/shader-compiler
@@ -2953,6 +2971,9 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
+      '@forgeax/engine-vite-plugin-pack':
+        specifier: workspace:*
+        version: link:../../../packages/vite-plugin-pack
       '@forgeax/engine-vite-plugin-shader':
         specifier: workspace:*
         version: link:../../../packages/vite-plugin-shader
@@ -3616,6 +3637,9 @@ importers:
         specifier: 0.184.0
         version: 0.184.0
     devDependencies:
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../../../packages/render-kernel
       '@forgeax/engine-vite-plugin-shader':
         specifier: workspace:*
         version: link:../../../packages/vite-plugin-shader
@@ -3696,6 +3720,9 @@ importers:
         specifier: workspace:*
         version: link:../../../packages/types
     devDependencies:
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../../../packages/render-kernel
       '@forgeax/engine-vite-plugin-shader':
         specifier: workspace:*
         version: link:../../../packages/vite-plugin-shader
@@ -3827,6 +3854,9 @@ importers:
       '@forgeax/engine-image':
         specifier: workspace:*
         version: link:../../../packages/image
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../../../packages/render-kernel
       '@forgeax/engine-vite-plugin-shader':
         specifier: workspace:*
         version: link:../../../packages/vite-plugin-shader
@@ -3912,6 +3942,9 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../packages/render
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../../../packages/render-kernel
       '@forgeax/engine-scene':
         specifier: workspace:*
         version: link:../../../packages/scene
@@ -3943,6 +3976,9 @@ importers:
       '@forgeax/engine':
         specifier: workspace:*
         version: link:../../packages/engine
+      '@forgeax/engine-animation':
+        specifier: workspace:*
+        version: link:../../packages/animation
       '@forgeax/engine-app':
         specifier: workspace:*
         version: link:../../packages/app
@@ -4257,6 +4293,9 @@ importers:
 
   apps/showcase/volumetric-clouds:
     dependencies:
+      '@forgeax-assets/volumetric-clouds':
+        specifier: link:../../../forgeax-engine-assets/demo-assets/volumetric-clouds
+        version: link:../../../forgeax-engine-assets/demo-assets/volumetric-clouds
       '@forgeax/engine':
         specifier: workspace:*
         version: link:../../../packages/engine
@@ -4279,9 +4318,6 @@ importers:
       '@forgeax-assets/ue-volumetric-clouds':
         specifier: link:../../forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue
         version: link:../../forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue
-      '@forgeax-assets/volumetric-clouds':
-        specifier: link:../../forgeax-engine-assets/demo-assets/volumetric-clouds
-        version: link:../../forgeax-engine-assets/demo-assets/volumetric-clouds
       '@forgeax/engine':
         specifier: workspace:*
         version: link:../../packages/engine
@@ -4295,9 +4331,6 @@ importers:
       typescript:
         specifier: 6.0.3
         version: 6.0.3
-      upstream-webgpu:
-        specifier: npm:webgpu@0.6.2
-        version: webgpu@0.6.2(supports-color@7.2.0)
 
   apps/water/r3-slw-reflection-underwater:
     dependencies:
@@ -4568,6 +4601,12 @@ importers:
       '@forgeax/engine-plugin':
         specifier: workspace:*
         version: link:../plugin
+      '@forgeax/engine-render':
+        specifier: workspace:*
+        version: link:../render
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../render-kernel
       '@forgeax/engine-scene':
         specifier: workspace:*
         version: link:../scene
@@ -4584,15 +4623,9 @@ importers:
 
   packages/app:
     dependencies:
-      '@forgeax/engine-animation':
-        specifier: workspace:*
-        version: link:../animation
       '@forgeax/engine-assets-runtime':
         specifier: workspace:*
         version: link:../assets-runtime
-      '@forgeax/engine-audio':
-        specifier: workspace:*
-        version: link:../audio
       '@forgeax/engine-ecs':
         specifier: workspace:*
         version: link:../ecs
@@ -4611,21 +4644,12 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../pack
-      '@forgeax/engine-physics':
-        specifier: workspace:*
-        version: link:../physics
-      '@forgeax/engine-physics-rapier3d':
-        specifier: workspace:*
-        version: link:../physics-rapier3d
       '@forgeax/engine-platform':
         specifier: workspace:*
         version: link:../platform
       '@forgeax/engine-plugin':
         specifier: workspace:*
         version: link:../plugin
-      '@forgeax/engine-profiler':
-        specifier: workspace:*
-        version: link:../profiler
       '@forgeax/engine-remote':
         specifier: workspace:*
         version: link:../remote
@@ -4648,6 +4672,24 @@ importers:
         specifier: workspace:*
         version: link:../types
     devDependencies:
+      '@forgeax/engine-animation':
+        specifier: workspace:*
+        version: link:../animation
+      '@forgeax/engine-audio':
+        specifier: workspace:*
+        version: link:../audio
+      '@forgeax/engine-physics':
+        specifier: workspace:*
+        version: link:../physics
+      '@forgeax/engine-physics-rapier3d':
+        specifier: workspace:*
+        version: link:../physics-rapier3d
+      '@forgeax/engine-profiler':
+        specifier: workspace:*
+        version: link:../profiler
+      '@forgeax/engine-terrain':
+        specifier: workspace:*
+        version: link:../terrain
       '@forgeax/engine-water':
         specifier: workspace:*
         version: link:../water
@@ -4696,9 +4738,6 @@ importers:
       '@forgeax/engine-shader':
         specifier: workspace:*
         version: link:../shader
-      '@forgeax/engine-terrain':
-        specifier: workspace:*
-        version: link:../terrain
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -4709,6 +4748,9 @@ importers:
         specifier: ^0.1.74
         version: 0.1.74
     devDependencies:
+      '@forgeax/engine-terrain':
+        specifier: workspace:*
+        version: link:../terrain
       '@forgeax/engine-ui':
         specifier: workspace:*
         version: link:../ui
@@ -5115,6 +5157,9 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../pack
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../render
@@ -5146,6 +5191,9 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../pack
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -5171,9 +5219,6 @@ importers:
       '@forgeax/engine-math':
         specifier: workspace:*
         version: link:../math
-      '@forgeax/engine-pack':
-        specifier: workspace:*
-        version: link:../pack
       '@forgeax/engine-plugin':
         specifier: workspace:*
         version: link:../plugin
@@ -5183,13 +5228,6 @@ importers:
       '@forgeax/modeling-kernel':
         specifier: workspace:*
         version: link:../modeling-kernel
-      earcut:
-        specifier: 3.2.4
-        version: 3.2.4
-    devDependencies:
-      '@types/earcut':
-        specifier: 3.0.0
-        version: 3.0.0
 
   packages/gltf:
     dependencies:
@@ -5208,6 +5246,9 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../pack
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-scene':
         specifier: workspace:*
         version: link:../scene
@@ -5251,6 +5292,9 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../pack
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -5294,6 +5338,9 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../pack
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-scene':
         specifier: workspace:*
         version: link:../scene
@@ -5340,6 +5387,9 @@ importers:
       '@forgeax/engine-plugin':
         specifier: workspace:*
         version: link:../plugin
+      '@forgeax/engine-types':
+        specifier: workspace:*
+        version: link:../types
 
   packages/math:
     dependencies:
@@ -5358,6 +5408,9 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../pack
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -5401,6 +5454,9 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../pack
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../render
@@ -5456,6 +5512,9 @@ importers:
 
   packages/native-runtime:
     dependencies:
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -5542,6 +5601,9 @@ importers:
       '@forgeax/engine-physics':
         specifier: workspace:*
         version: link:../physics
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-scene':
         specifier: workspace:*
         version: link:../scene
@@ -5576,6 +5638,9 @@ importers:
 
   packages/platform:
     dependencies:
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -5594,6 +5659,9 @@ importers:
       '@forgeax/engine-platform':
         specifier: workspace:*
         version: link:../platform
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-render-kernel':
         specifier: workspace:*
         version: link:../render-kernel
@@ -5624,6 +5692,9 @@ importers:
       '@forgeax/engine-platform':
         specifier: workspace:*
         version: link:../platform
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-render-wasm':
         specifier: workspace:*
         version: link:../render-wasm
@@ -5673,6 +5744,9 @@ importers:
 
   packages/profiler:
     dependencies:
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       ajv:
         specifier: ^8.17.1
         version: 8.20.0
@@ -5683,6 +5757,9 @@ importers:
 
   packages/remote:
     dependencies:
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-profiler':
         specifier: workspace:*
         version: link:../profiler
@@ -5711,9 +5788,6 @@ importers:
       '@forgeax/engine-ecs':
         specifier: workspace:*
         version: link:../ecs
-      '@forgeax/engine-font':
-        specifier: workspace:*
-        version: link:../font
       '@forgeax/engine-geometry':
         specifier: workspace:*
         version: link:../geometry
@@ -5723,9 +5797,6 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:^
         version: link:../pack
-      '@forgeax/engine-physics':
-        specifier: workspace:*
-        version: link:../physics
       '@forgeax/engine-platform':
         specifier: workspace:*
         version: link:../platform
@@ -5744,9 +5815,6 @@ importers:
       '@forgeax/engine-shader':
         specifier: workspace:*
         version: link:../shader
-      '@forgeax/engine-terrain':
-        specifier: workspace:*
-        version: link:../terrain
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -5757,6 +5825,9 @@ importers:
         specifier: ^1.2.1
         version: 1.2.1
     devDependencies:
+      '@forgeax/engine-font':
+        specifier: workspace:*
+        version: link:../font
       '@forgeax/engine-image':
         specifier: workspace:*
         version: link:../image
@@ -5772,6 +5843,9 @@ importers:
       '@forgeax/engine-shader-compiler':
         specifier: workspace:*
         version: link:../shader-compiler
+      '@forgeax/engine-terrain':
+        specifier: workspace:*
+        version: link:../terrain
       '@forgeax/engine-vite-plugin-shader':
         specifier: workspace:*
         version: link:../vite-plugin-shader
@@ -5787,6 +5861,9 @@ importers:
       '@forgeax/engine-native-runtime':
         specifier: workspace:*
         version: link:../native-runtime
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-render-wasm':
         specifier: workspace:*
         version: link:../render-wasm
@@ -5821,6 +5898,9 @@ importers:
       '@forgeax/engine-platform':
         specifier: workspace:*
         version: link:../platform
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -5843,15 +5923,9 @@ importers:
 
   packages/runtime:
     dependencies:
-      '@forgeax/engine-animation':
-        specifier: workspace:*
-        version: link:../animation
       '@forgeax/engine-assets-runtime':
         specifier: workspace:*
         version: link:../assets-runtime
-      '@forgeax/engine-audio':
-        specifier: workspace:*
-        version: link:../audio
       '@forgeax/engine-codec':
         specifier: workspace:*
         version: link:../codec
@@ -5876,9 +5950,6 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:^
         version: link:../pack
-      '@forgeax/engine-physics':
-        specifier: workspace:*
-        version: link:../physics
       '@forgeax/engine-plugin':
         specifier: workspace:*
         version: link:../plugin
@@ -5900,25 +5971,34 @@ importers:
       '@forgeax/engine-shader-compiler':
         specifier: workspace:*
         version: link:../shader-compiler
-      '@forgeax/engine-terrain':
-        specifier: workspace:*
-        version: link:../terrain
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
-      '@forgeax/engine-vfx':
-        specifier: workspace:*
-        version: link:../vfx
     devDependencies:
+      '@forgeax/engine-animation':
+        specifier: workspace:*
+        version: link:../animation
+      '@forgeax/engine-audio':
+        specifier: workspace:*
+        version: link:../audio
       '@forgeax/engine-import':
         specifier: workspace:*
         version: link:../import
+      '@forgeax/engine-physics':
+        specifier: workspace:*
+        version: link:../physics
       '@forgeax/engine-physics-rapier3d':
         specifier: workspace:*
         version: link:../physics-rapier3d
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../rhi-debug
+      '@forgeax/engine-terrain':
+        specifier: workspace:*
+        version: link:../terrain
+      '@forgeax/engine-vfx':
+        specifier: workspace:*
+        version: link:../vfx
       '@forgeax/engine-vfx-compiler':
         specifier: workspace:*
         version: link:../vfx-compiler
@@ -5959,6 +6039,9 @@ importers:
       '@forgeax/engine-codec':
         specifier: workspace:*
         version: link:../codec
+      '@forgeax/engine-math':
+        specifier: workspace:*
+        version: link:../math
       '@forgeax/engine-platform':
         specifier: workspace:*
         version: link:../platform
@@ -5981,6 +6064,9 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../pack
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-render-wasm':
         specifier: workspace:*
         version: link:../render-wasm
@@ -6003,12 +6089,33 @@ importers:
 
   packages/terrain:
     dependencies:
+      '@forgeax/engine-assets-runtime':
+        specifier: workspace:*
+        version: link:../assets-runtime
+      '@forgeax/engine-codec':
+        specifier: workspace:*
+        version: link:../codec
       '@forgeax/engine-ecs':
         specifier: workspace:*
         version: link:../ecs
       '@forgeax/engine-geometry':
         specifier: workspace:*
         version: link:../geometry
+      '@forgeax/engine-pack':
+        specifier: workspace:*
+        version: link:../pack
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
+      '@forgeax/engine-render':
+        specifier: workspace:*
+        version: link:../render
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../render-kernel
+      '@forgeax/engine-scene':
+        specifier: workspace:*
+        version: link:../scene
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -6039,6 +6146,9 @@ importers:
       '@forgeax/engine-physics':
         specifier: workspace:*
         version: link:../physics
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../render
@@ -6103,6 +6213,9 @@ importers:
 
   packages/ui:
     dependencies:
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -6125,6 +6238,9 @@ importers:
 
   packages/ui-blitz:
     dependencies:
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -6184,6 +6300,9 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../pack
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-shader-compiler':
         specifier: workspace:*
         version: link:../shader-compiler
@@ -6209,6 +6328,9 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../pack
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../runtime
@@ -6282,6 +6404,9 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../pack
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-shader':
         specifier: workspace:*
         version: link:../shader
@@ -6380,6 +6505,9 @@ importers:
       '@forgeax/engine-math':
         specifier: workspace:*
         version: link:../math
+      '@forgeax/engine-plugin':
+        specifier: workspace:*
+        version: link:../plugin
       '@forgeax/engine-scene':
         specifier: workspace:*
         version: link:../scene
@@ -6565,9 +6693,6 @@ importers:
       '@forgeax/view-plugin-parameters':
         specifier: workspace:*
         version: link:packages/view-plugin-parameters
-      '@forgeax/view-plugin-plugins':
-        specifier: workspace:*
-        version: link:packages/view-plugin-plugins
       '@forgeax/view-plugin-scene':
         specifier: workspace:*
         version: link:packages/view-plugin-scene
@@ -6718,10 +6843,6 @@ importers:
       '@forgeax/view-workspace-core':
         specifier: workspace:*
         version: link:../view-workspace-core
-    devDependencies:
-      playwright:
-        specifier: 1.63.0
-        version: 1.63.0
 
   tools/view/packages/view-plugin-history:
     dependencies:
@@ -6877,40 +6998,6 @@ importers:
         specifier: ^19.2.8
         version: 19.3.1(react@19.3.1)
     devDependencies:
-      '@types/react':
-        specifier: 19.3.0
-        version: 19.3.0
-      '@types/react-dom':
-        specifier: 19.3.0
-        version: 19.3.0(@types/react@19.3.0)
-
-  tools/view/packages/view-plugin-plugins:
-    dependencies:
-      '@forgeax/engine-plugin':
-        specifier: workspace:*
-        version: link:../../../../packages/plugin
-      '@forgeax/engine-tool-runtime':
-        specifier: workspace:*
-        version: link:../../../../packages/tool-runtime
-      '@forgeax/view-components':
-        specifier: workspace:*
-        version: link:../view-components
-      '@forgeax/view-workspace-core':
-        specifier: workspace:*
-        version: link:../view-workspace-core
-      lucide-react:
-        specifier: ^0.460.0
-        version: 0.460.0(react@19.3.1)
-      react:
-        specifier: ^19.2.8
-        version: 19.3.1
-      react-dom:
-        specifier: ^19.2.8
-        version: 19.3.1(react@19.3.1)
-    devDependencies:
-      '@forgeax/engine-devkit':
-        specifier: workspace:*
-        version: link:../../../../packages/devkit
       '@types/react':
         specifier: 19.3.0
         version: 19.3.0
@@ -7081,9 +7168,6 @@ importers:
       '@forgeax/view-plugin-parameters':
         specifier: workspace:*
         version: link:../view-plugin-parameters
-      '@forgeax/view-plugin-plugins':
-        specifier: workspace:*
-        version: link:../view-plugin-plugins
       '@forgeax/view-plugin-scene':
         specifier: workspace:*
         version: link:../view-plugin-scene
@@ -8665,9 +8749,6 @@ packages:
   '@types/draco3d@1.4.10':
     resolution: {integrity: sha512-AX22jp8Y7wwaBgAixaSvkoG4M/+PlAcm3Qs4OW8yT9DM4xUpWKeFhLueTAyZF39pviAdcDdeJoACapiAceqNcw==}
 
-  '@types/earcut@3.0.0':
-    resolution: {integrity: sha512-k/9fOUGO39yd2sCjrbAJvGDEQvRwRnQIZlBz43roGwUZo5SHAmyVvSFyaVVZkicRVCaDXPKlbxrUcBuJoSWunQ==}
-
   '@types/estree@1.0.10':
     resolution: {integrity: sha512-lTyOMnOcmRBzdCv6/4zUZCrEhV0xrqQiUZBZtVcbmLHBXKLnN8q89v/wKRF/Q0HbwVsqbIG3o5HDoFl9sduM+g==}
 
@@ -9275,9 +9356,6 @@ packages:
   dunder-proto@1.0.1:
     resolution: {integrity: sha512-KIN/nDJBQRcXw0MLVhZE9iQHmG68qAVIBg9CqmUYjmQIhgij9U5MFvrqkUL5FbtyyzZuOeOt0zdeRe4UY7ct+A==}
     engines: {node: '>= 0.4'}
-
-  earcut@3.2.4:
-    resolution: {integrity: sha512-FHc6yNpnTORB0tM5kmZ03iD2mDuNakDE2lvf4Hw1XkfxtEHIGVi01B/GqUSwx+NcC1WGjidAfpTXzeALtPtfpg==}
 
   ee-first@1.1.1:
     resolution: {integrity: sha512-WMwm9LhRUo+WUaRN+vRuETqG89IgZphVSNkdFgeb6sS/E4OrDIN7t48CAewSHXc6C8lefD8KKfr5vY61brQlow==}
@@ -12401,8 +12479,6 @@ snapshots:
 
   '@types/draco3d@1.4.10': {}
 
-  '@types/earcut@3.0.0': {}
-
   '@types/estree@1.0.10': {}
 
   '@types/hast@3.0.5':
@@ -13006,8 +13082,6 @@ snapshots:
       call-bind-apply-helpers: 1.0.2
       es-errors: 1.3.0
       gopd: 1.2.0
-
-  earcut@3.2.4: {}
 
   ee-first@1.1.1: {}
 

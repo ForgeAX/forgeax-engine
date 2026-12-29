@@ -37,6 +37,7 @@ import {
   type RecorderInternal,
   RecorderState,
   registerHandle,
+  runInside,
   shouldRecord,
   storeOwnedBlob,
   TEXTURE_USAGE_BINDING,
@@ -52,15 +53,6 @@ const RGBA8_BYTES = 4;
 const MAX_TINY_TEXTURE_SHADOWS = 4096;
 
 type AnyFn = (...args: unknown[]) => unknown;
-
-function runInside<T>(s: RecorderInternal, fn: () => T): T {
-  s._insideRecorder += 1;
-  try {
-    return fn();
-  } finally {
-    s._insideRecorder -= 1;
-  }
-}
 
 function readExternalPixels(
   source: HTMLVideoElement | VideoFrame,
@@ -258,16 +250,14 @@ function hookDestroy(
     configurable: true,
     writable: true,
     value: () => {
-      if (s._insideRecorder > 0) {
-        originalDestroy();
-        return;
-      }
+      // A live application resource can retire even inside a driver callback.
+      // Recorder-private staging resources never have a destroy hook.
       const hId = s.handleMap.get(resource)?.handleId;
       runInside(s, () => originalDestroy());
       if (!destroyed && hId !== undefined) {
         destroyed = true;
         onRetire?.(hId);
-        if (!s._skipRecord) pushEvent(s, { kind, handleId: hId });
+        pushEvent(s, { kind, handleId: hId });
         s.bootstrapCreates.retire(hId);
       }
     },
@@ -314,7 +304,7 @@ function hookTextureMethods(s: RecorderInternal, texture: GPUTexture): void {
       configurable: true,
       writable: true,
       value: (desc?: GPUTextureViewDescriptor) => {
-        if (s._skipRecord || s._insideRecorder > 0) return originalCreateView(desc);
+        if (s._insideRecorder > 0) return originalCreateView(desc);
         if (!shouldRecord(s) && s.swapchainTextures.has(texture)) {
           const view = runInside(s, () => originalCreateView(desc));
           s.deferredSwapchainViews.set(view, { texture, desc });
@@ -490,7 +480,6 @@ export function instrumentGpuDevice(
     snapshotProgress: undefined,
     descriptorTable: new Map(),
     tinyTextureShadow: new Map(),
-    _skipRecord: false,
     _insideRecorder: 0,
     frameIdx: 0,
     bootstrap: true,
@@ -522,7 +511,7 @@ export function instrumentGpuDevice(
       configurable: true,
       writable: true,
       value: (...args: unknown[]) =>
-        s._skipRecord || s._insideRecorder > 0 ? direct(...args) : record(direct, ...args),
+        s._insideRecorder > 0 ? direct(...args) : record(direct, ...args),
     });
     restores.push(() => {
       if (hasOwn && ownDesc !== undefined) Object.defineProperty(target, key, ownDesc);
@@ -589,6 +578,7 @@ export function instrumentGpuDevice(
       kind: 'texture',
       size: desc.size ?? { width: 1, height: 1 },
       format: desc.format ?? 'bgra8unorm',
+      dimension: desc.dimension ?? '2d',
       ...(desc.sampleCount !== undefined ? { sampleCount: desc.sampleCount } : {}),
       ...(desc.mipLevelCount !== undefined ? { mipLevelCount: desc.mipLevelCount } : {}),
       usage: promotedUsage,

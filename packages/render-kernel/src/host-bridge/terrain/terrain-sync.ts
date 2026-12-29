@@ -1,10 +1,13 @@
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
+import {
+  assembleVelocityDrawItem,
+  type VelocityMeshRecordInput,
+} from '@forgeax/engine-shader/kernel-srp';
 
 // Automatic synchronization of ECS `Terrain` heightfield entities onto `KernelSceneSource`
-// using GPU-baked `rgba16float` `2d-array` layer textures (`KernelTerrainLayerBaker`) aligned
-// with `@forgeax/engine-shader` `terrain-surface.wgsl`, `terrain-detail-surface.wgsl`, and
-// `terrain-id-surface.wgsl` (>4 layers, detail maps, height blending, and material-ID encoding),
-// plus submitted-section extraction for `querySubmittedTerrainHeight`.
+// using GPU-baked `rgba16float` `2d-array` layer textures (`KernelTerrainLayerBaker`) on both
+// 4-BGL WebGPU/Dawn and WebGL2 (`uniformFallbackSurface`), supporting >4 layers, weight-detail
+// maps, height-blended layers, material-ID encoding, custom `surfaceWgsl`, and graceful Tier 2
+// CPU fallback on devices lacking float16 render/filter support.
 
 import {
   type AssetHandle,
@@ -15,15 +18,12 @@ import {
   type TextureAsset,
 } from '@forgeax/engine-types';
 import type {
-  KernelCustomMaterialLayoutEntry,
   KernelResourceKey,
   KernelSceneSource,
   KernelStandardRenderObjectInput,
 } from '../../core-index.js';
-import {
-  buildKernel4BglCustomCardCaptureWgsl,
-  buildKernel4BglCustomSurfaceProgram,
-} from '../../pipeline/shaders.js';
+import type { SceneVelocityDrawItem } from '../../pipeline/features/scene-velocity-feature.js';
+import { LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE } from '../../pso-key.js';
 import {
   type BakedTerrainLayerArrays,
   KernelTerrainLayerBaker,
@@ -31,6 +31,46 @@ import {
   type TerrainBakeSourceImage,
   type TerrainLayerBakeHostAdapter,
 } from './layers.js';
+import {
+  buildTerrainSectionLodMeshData,
+  computeTerrainSectionLodPlan,
+  terrainLodDistanceScale,
+  terrainMaxLodForSubsection,
+  terrainSectionSeamMask,
+} from './terrain-lod-mesh.js';
+import {
+  buildTerrainBakedIds4BglShader,
+  buildTerrainBakedIdsCardCaptureShader,
+  buildTerrainBakedIdsDeferredGbufferShader,
+  buildTerrainBakedIdsRtHitEvalWgsl,
+  buildTerrainBakedWeights4BglShader,
+  buildTerrainBakedWeightsCardCaptureShader,
+  buildTerrainBakedWeightsDeferredGbufferShader,
+  buildTerrainBakedWeightsRtHitEvalWgsl,
+  buildTerrainUniformFallbackSurfaceSpec,
+  hashTerrainSurfaceWgsl,
+  TERRAIN_BAKED_CUSTOM_LAYOUT,
+  TERRAIN_BAKED_EXTRA_VEC4_COUNT,
+  TERRAIN_IDS_CARD_SHADER_KEY,
+  TERRAIN_IDS_RT_HIT_EVAL_SHADER_KEY,
+  TERRAIN_IDS_SHADER_KEY,
+  TERRAIN_RT_HIT_EVAL_EXTRA_BINDINGS,
+  TERRAIN_WEIGHTS_CARD_SHADER_KEY,
+  TERRAIN_WEIGHTS_RT_HIT_EVAL_SHADER_KEY,
+  TERRAIN_WEIGHTS_SHADER_KEY,
+  terrainCustomSurfaceUsesTime,
+} from './terrain-shaders.js';
+
+export {
+  buildTerrainBakedIds4BglShader,
+  buildTerrainBakedIdsRtHitEvalWgsl,
+  buildTerrainBakedWeights4BglShader,
+  buildTerrainBakedWeightsRtHitEvalWgsl,
+  TERRAIN_BAKED_CUSTOM_LAYOUT,
+  TERRAIN_IDS_RT_HIT_EVAL_SHADER_KEY,
+  TERRAIN_RT_HIT_EVAL_EXTRA_BINDINGS,
+  TERRAIN_WEIGHTS_RT_HIT_EVAL_SHADER_KEY,
+} from './terrain-shaders.js';
 
 export interface SubmittedTerrainSurfaceLike {
   readonly vertices: number;
@@ -116,7 +156,14 @@ type World = {
     readonly ok: boolean;
     readonly value: {
       forEach(
-        fn: (row: { readonly entity: number; get(c: unknown): { readonly asset: number } }) => void,
+        fn: (row: {
+          readonly entity: number;
+          get(c: unknown): {
+            readonly asset: number;
+            readonly lod0Diameter?: number;
+            readonly forcedLod?: number;
+          };
+        }) => void,
       ): void;
     };
   };
@@ -137,27 +184,9 @@ type World = {
 };
 
 const TERRAIN_ENTITY_BASE = 0x3000_0000;
-const TERRAIN_WEIGHTS_SHADER_KEY = 'ecs.terrain:baked-weights-4bgl';
-const TERRAIN_IDS_SHADER_KEY = 'ecs.terrain:baked-ids-4bgl';
-const TERRAIN_WEIGHTS_CARD_SHADER_KEY = 'ecs.terrain:baked-weights-4bgl:card';
-const TERRAIN_IDS_CARD_SHADER_KEY = 'ecs.terrain:baked-ids-4bgl:card';
 const TERRAIN_DEFAULT_DETAIL_KEY = 'ecs.terrain:default-detail';
 const TERRAIN_DEFAULT_WEIGHT_KEY = 'ecs.terrain:default-weight';
-const TERRAIN_BAKED_EXTRA_VEC4_COUNT = 4;
-
-// Declare only the textures Terrain actually samples (6 fragment textures total: control
-// weight/ID map @1, detail map @3, and 4 baked layer arrays @7..@10) so Group 1 + Group 2
-// (up to 8 on 16-texture WebGPU devices) fits within the 16-texture spec baseline.
-export const TERRAIN_BAKED_CUSTOM_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] = [
-  { binding: 1, visibility: 'fragment', kind: 'texture-2d' },
-  { binding: 2, visibility: 'fragment', kind: 'sampler-filtering' },
-  { binding: 3, visibility: 'fragment', kind: 'texture-2d' },
-  { binding: 7, visibility: 'fragment', kind: 'texture-2d-array' },
-  { binding: 8, visibility: 'fragment', kind: 'texture-2d-array' },
-  { binding: 9, visibility: 'fragment', kind: 'texture-2d-array' },
-  { binding: 10, visibility: 'fragment', kind: 'texture-2d-array' },
-  { binding: 11, visibility: 'fragment', kind: 'sampler-filtering' },
-];
+const MAX_LOD_MESH_VARIANTS_PER_SECTION = 4;
 
 const DEFAULT_LAYER_PALETTE: readonly (readonly [number, number, number])[] = [
   [0.42, 0.48, 0.32],
@@ -165,220 +194,6 @@ const DEFAULT_LAYER_PALETTE: readonly (readonly [number, number, number])[] = [
   [0.46, 0.45, 0.43],
   [0.72, 0.72, 0.74],
 ];
-
-const TERRAIN_BAKED_BINDINGS_WGSL = RENDER_WGSL_ASSETS['ecs/terrain/baked-bindings'];
-
-const TERRAIN_LAYER_SAMPLING_WGSL = RENDER_WGSL_ASSETS['ecs/terrain/layer-sampling'];
-
-/**
- * Builds the 4-BGL GPU-baked Terrain weights (+ optional detail map) shader aligned with
- * `@forgeax/engine-shader` `terrain-surface.wgsl` and `terrain-detail-surface.wgsl`.
- * Supports arbitrary >4 layer indices into the baked `rgba16float` `2d-array` textures.
- */
-const TERRAIN_WEIGHTS_FS_SURFACE_WGSL = /* wgsl */ `
-  var _trn_authored = _trn_authored_weights(in.uv);
-  let _trn_metres = in.local_pos.xz;
-  let _trn_ddx = dpdx(_trn_metres);
-  let _trn_ddy = dpdy(_trn_metres);
-  let _trn_freqs = u_mat.extra[0];
-  let _trn_modes = u_mat.extra[1];
-  let _trn_indices = u_mat.extra[2];
-  let _trn_detail_p = u_mat.extra[3];
-
-  if (_trn_detail_p.z > 0.5) {
-    let _trn_det_uv = _trn_metres * _trn_detail_p.x;
-    let _trn_det = textureSampleGrad(t_normal, terrainLayerSampler, _trn_det_uv, _trn_ddx * _trn_detail_p.x, _trn_ddy * _trn_detail_p.x);
-    let _trn_bias = exp2((_trn_det * 2.0 - vec4<f32>(1.0)) * _trn_detail_p.y);
-    var _trn_mod = _trn_authored;
-    for (var _di = 0; _di < 4; _di = _di + 1) {
-      let _al = i32(_trn_indices[_di]);
-      if (_al >= 0 && _al < 4) {
-        _trn_mod[_di] = _trn_mod[_di] * _trn_bias[_al];
-      }
-    }
-    let _trn_tot = dot(_trn_mod, vec4<f32>(1.0));
-    if (_trn_tot > 0.0) {
-      _trn_authored = _trn_mod * (dot(_trn_authored, vec4<f32>(1.0)) / _trn_tot);
-    }
-  }
-
-  var _trn_w = _trn_authored;
-  var _trn_colors: array<vec4<f32>, 4>;
-  var _trn_normals: array<vec4<f32>, 4>;
-  var _trn_orms: array<vec3<f32>, 4>;
-  var _trn_emissions: array<vec3<f32>, 4>;
-  var _trn_hblend = false;
-
-  for (var _i = 0; _i < 4; _i = _i + 1) {
-    let _freq = _trn_freqs[_i];
-    let _sample = _trn_layer(i32(_trn_indices[_i]), _trn_metres * _freq, _trn_ddx * _freq, _trn_ddy * _freq);
-    _trn_colors[_i] = _sample.color;
-    _trn_normals[_i] = _sample.normalHeight;
-    _trn_orms[_i] = _sample.orm;
-    _trn_emissions[_i] = _sample.emission;
-    if (_trn_modes[_i] == 1.0) {
-      _trn_w[_i] = clamp(_trn_authored[_i] * 2.0 - 1.0 + _sample.normalHeight.w, 0.0001, 1.0);
-      _trn_hblend = true;
-    }
-    if (_trn_modes[_i] >= 2.0) {
-      _trn_w[_i] = 0.0;
-    }
-  }
-
-  let _trn_sum = _trn_w.x + _trn_w.y + _trn_w.z + _trn_w.w;
-  if (_trn_hblend && _trn_sum > 0.0) {
-    _trn_w = _trn_w / _trn_sum;
-  }
-  var _trn_def = select(0.0, 1.0, _trn_sum <= 1e-5);
-  for (var _i = 0; _i < 4; _i = _i + 1) {
-    if (_trn_modes[_i] == 2.0) {
-      _trn_w = _trn_w * (1.0 - _trn_authored[_i]);
-      _trn_def = _trn_def * (1.0 - _trn_authored[_i]);
-      _trn_w[_i] = _trn_authored[_i];
-    }
-  }
-
-  var _trn_col = vec4<f32>(1.0) * _trn_def;
-  var _trn_nt_raw = vec3<f32>(0.0, 0.0, 1.0) * _trn_def;
-  var _trn_ao = _trn_def;
-  var _trn_rough = 0.5 * _trn_def;
-  var _trn_metal = 0.0;
-  var _trn_em = vec3<f32>(0.0);
-  for (var _i = 0; _i < 4; _i = _i + 1) {
-    let _wi = _trn_w[_i];
-    _trn_col = _trn_col + _trn_colors[_i] * _wi;
-    _trn_nt_raw = _trn_nt_raw + _trn_normals[_i].xyz * _wi;
-    _trn_ao = _trn_ao + _trn_orms[_i].x * _wi;
-    _trn_rough = _trn_rough + _trn_orms[_i].y * _wi;
-    _trn_metal = _trn_metal + _trn_orms[_i].z * _wi;
-    _trn_em = _trn_em + _trn_emissions[_i] * _wi;
-  }
-
-  let _trn_nt = select(vec3<f32>(0.0, 0.0, 1.0), normalize(_trn_nt_raw), dot(_trn_nt_raw, _trn_nt_raw) > 1e-8);
-  let _trn_geom_n = select(-raw_n, raw_n, is_front);
-  let _trn_t_raw = vec3<f32>(1.0, 0.0, 0.0) - _trn_geom_n * _trn_geom_n.x;
-  let _trn_t = select(vec3<f32>(1.0, 0.0, 0.0), normalize(_trn_t_raw), dot(_trn_t_raw, _trn_t_raw) > 1e-6);
-  let _trn_b = cross(_trn_geom_n, _trn_t);
-  n = normalize(_trn_t * _trn_nt.x + _trn_b * _trn_nt.y + _trn_geom_n * _trn_nt.z);
-
-  base = _trn_col.rgb;
-  alpha = saturate(_trn_col.a);
-  ao = saturate(_trn_ao);
-  roughness = clamp(_trn_rough, 0.04, 1.0);
-  metallic = saturate(_trn_metal);
-  emissive = _trn_em;
-`;
-
-export function buildTerrainBakedWeights4BglShader(forwardExtras = true) {
-  return buildKernel4BglCustomSurfaceProgram({
-    skinned: false,
-    forwardExtras,
-    extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
-    customGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
-    helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
-    fsSurfaceWgsl: TERRAIN_WEIGHTS_FS_SURFACE_WGSL,
-  });
-}
-
-function buildTerrainBakedWeightsCardCaptureShader() {
-  return buildKernel4BglCustomCardCaptureWgsl({
-    skinned: false,
-    extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
-    customGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
-    helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
-    fsSurfaceWgsl: TERRAIN_WEIGHTS_FS_SURFACE_WGSL,
-  });
-}
-
-const TERRAIN_IDS_FS_SURFACE_WGSL = /* wgsl */ `
-  let _trn_size = textureDimensions(t_albedo, 0);
-  let _trn_point = saturate(in.uv) * vec2<f32>(_trn_size - vec2<u32>(1u));
-  let _trn_cell = min(vec2<u32>(_trn_point), max(_trn_size, vec2<u32>(2u)) - vec2<u32>(2u));
-  let _trn_local = _trn_point - vec2<f32>(_trn_cell);
-  var _trn_offsets = array<vec2<u32>, 3>(vec2<u32>(0u), vec2<u32>(1u, 0u), vec2<u32>(0u, 1u));
-  var _trn_bary = vec3<f32>(1.0 - _trn_local.x - _trn_local.y, _trn_local.x, _trn_local.y);
-  if (_trn_local.x + _trn_local.y > 1.0) {
-    _trn_offsets = array<vec2<u32>, 3>(vec2<u32>(1u), vec2<u32>(0u, 1u), vec2<u32>(1u, 0u));
-    _trn_bary = vec3<f32>(_trn_local.x + _trn_local.y - 1.0, 1.0 - _trn_local.x, 1.0 - _trn_local.y);
-  }
-  var _trn_ids = array<u32, 3>(255u, 255u, 255u);
-  var _trn_weights = vec3<f32>(0.0);
-  for (var _v = 0; _v < 3; _v = _v + 1) {
-    let _packed = vec4<u32>(round(textureLoad(t_albedo, vec2<i32>(_trn_cell + _trn_offsets[_v]), 0) * 255.0));
-    let _blend = f32(_packed.z * 256u + _packed.w) / 65535.0;
-    let _pair = vec2<u32>(_packed.x, _packed.y);
-    let _pair_w = vec2<f32>(1.0 - _blend, _blend) * _trn_bary[_v];
-    for (var _side = 0; _side < 2; _side = _side + 1) {
-      if (_pair_w[_side] <= 0.0) { continue; }
-      for (var _slot = 0; _slot < 3; _slot = _slot + 1) {
-        if (_trn_ids[_slot] == _pair[_side] || _trn_weights[_slot] == 0.0) {
-          _trn_ids[_slot] = _pair[_side];
-          _trn_weights[_slot] = _trn_weights[_slot] + _pair_w[_side];
-          break;
-        }
-      }
-    }
-  }
-
-  let _trn_freq = u_mat.extra[0].x;
-  let _trn_uv = in.local_pos.xz * _trn_freq;
-  let _trn_ddx = dpdx(_trn_uv);
-  let _trn_ddy = dpdy(_trn_uv);
-  var _trn_col = vec4<f32>(0.0);
-  var _trn_nt_raw = vec3<f32>(0.0);
-  var _trn_orm = vec3<f32>(0.0);
-  var _trn_em = vec3<f32>(0.0);
-  for (var _slot = 0; _slot < 3; _slot = _slot + 1) {
-    let _w = _trn_weights[_slot];
-    if (_w <= 0.0) { continue; }
-    if (_trn_ids[_slot] == 255u) {
-      _trn_col = _trn_col + vec4<f32>(1.0) * _w;
-      _trn_nt_raw = _trn_nt_raw + vec3<f32>(0.0, 0.0, 1.0) * _w;
-      _trn_orm = _trn_orm + vec3<f32>(1.0, 0.5, 0.0) * _w;
-    } else {
-      let _layer = _trn_layer(i32(_trn_ids[_slot]), _trn_uv, _trn_ddx, _trn_ddy);
-      _trn_col = _trn_col + _layer.color * _w;
-      _trn_nt_raw = _trn_nt_raw + _layer.normalHeight.xyz * _w;
-      _trn_orm = _trn_orm + _layer.orm * _w;
-      _trn_em = _trn_em + _layer.emission * _w;
-    }
-  }
-
-  let _trn_nt = select(vec3<f32>(0.0, 0.0, 1.0), normalize(_trn_nt_raw), dot(_trn_nt_raw, _trn_nt_raw) > 1e-8);
-  let _trn_geom_n = select(-raw_n, raw_n, is_front);
-  let _trn_t_raw = vec3<f32>(1.0, 0.0, 0.0) - _trn_geom_n * _trn_geom_n.x;
-  let _trn_t = select(vec3<f32>(1.0, 0.0, 0.0), normalize(_trn_t_raw), dot(_trn_t_raw, _trn_t_raw) > 1e-6);
-  let _trn_b = cross(_trn_geom_n, _trn_t);
-  n = normalize(_trn_t * _trn_nt.x + _trn_b * _trn_nt.y + _trn_geom_n * _trn_nt.z);
-
-  base = _trn_col.rgb;
-  alpha = saturate(_trn_col.a);
-  ao = saturate(_trn_orm.x);
-  roughness = clamp(_trn_orm.y, 0.04, 1.0);
-  metallic = saturate(_trn_orm.z);
-  emissive = _trn_em;
-`;
-
-export function buildTerrainBakedIds4BglShader(forwardExtras = true) {
-  return buildKernel4BglCustomSurfaceProgram({
-    skinned: false,
-    forwardExtras,
-    extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
-    customGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
-    helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
-    fsSurfaceWgsl: TERRAIN_IDS_FS_SURFACE_WGSL,
-  });
-}
-
-function buildTerrainBakedIdsCardCaptureShader() {
-  return buildKernel4BglCustomCardCaptureWgsl({
-    skinned: false,
-    extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
-    customGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
-    helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
-    fsSurfaceWgsl: TERRAIN_IDS_FS_SURFACE_WGSL,
-  });
-}
 
 interface AssetSnapshotLike {
   read<T>(handle: number): { readonly ok: true; readonly value: T } | { readonly ok: false };
@@ -781,132 +596,6 @@ function buildSectionWeightBytes(
   return data;
 }
 
-function buildTerrainWeightRgba(asset: TerrainAsset): Uint8Array {
-  const cols = Math.max(2, asset.columns | 0);
-  const rows = Math.max(2, asset.rows | 0);
-  const layerCount = Math.max(0, asset.layers.length);
-  const data = new Uint8Array(cols * rows * 4);
-  const weights = asset.weights;
-  for (let i = 0; i < cols * rows; i++) {
-    const o = i * 4;
-    if (layerCount <= 1 || weights.length < (i + 1) * layerCount) {
-      data[o] = 255;
-      data[o + 1] = 0;
-      data[o + 2] = 0;
-      data[o + 3] = 0;
-      continue;
-    }
-    const base = i * layerCount;
-    const w0 = Math.max(0, weights[base] ?? 0);
-    const w1 = layerCount > 1 ? Math.max(0, weights[base + 1] ?? 0) : 0;
-    const w2 = layerCount > 2 ? Math.max(0, weights[base + 2] ?? 0) : 0;
-    const w3 = layerCount > 3 ? Math.max(0, weights[base + 3] ?? 0) : 0;
-    const sum = w0 + w1 + w2 + w3;
-    const inv = sum > 1e-5 ? 1 / sum : 0;
-    if (inv === 0) {
-      data[o] = 255;
-    } else {
-      data[o] = Math.round(Math.min(1, w0 * inv) * 255);
-      data[o + 1] = Math.round(Math.min(1, w1 * inv) * 255);
-      data[o + 2] = Math.round(Math.min(1, w2 * inv) * 255);
-      data[o + 3] = Math.round(Math.min(1, w3 * inv) * 255);
-    }
-  }
-  return data;
-}
-
-function buildTerrainSectionMeshData(
-  asset: TerrainAsset,
-  secColStart: number,
-  secRowStart: number,
-  secCols: number,
-  secRows: number,
-): {
-  readonly vertices: Float32Array;
-  readonly indices: Uint32Array;
-  readonly boundsMin: readonly [number, number, number];
-  readonly boundsMax: readonly [number, number, number];
-} {
-  const totalCols = Math.max(2, asset.columns | 0);
-  const totalRows = Math.max(2, asset.rows | 0);
-  const spacing = asset.spacing;
-  const heights = asset.heights;
-  const vertCount = secCols * secRows;
-  const vertices = new Float32Array(vertCount * 12);
-  let minY = Infinity;
-  let maxY = -Infinity;
-
-  const hAt = (x: number, z: number): number => {
-    const cx = Math.max(0, Math.min(totalCols - 1, x));
-    const cz = Math.max(0, Math.min(totalRows - 1, z));
-    return heights[cz * totalCols + cx] ?? 0;
-  };
-
-  for (let rz = 0; rz < secRows; rz++) {
-    const gz = Math.min(totalRows - 1, secRowStart + rz);
-    for (let rx = 0; rx < secCols; rx++) {
-      const gx = Math.min(totalCols - 1, secColStart + rx);
-      const y = heights[gz * totalCols + gx] ?? 0;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-
-      const hL = hAt(gx - 1, gz);
-      const hR = hAt(gx + 1, gz);
-      const hD = hAt(gx, gz - 1);
-      const hU = hAt(gx, gz + 1);
-      const spanX = (gx === 0 || gx === totalCols - 1 ? 1 : 2) * spacing;
-      const spanZ = (gz === 0 || gz === totalRows - 1 ? 1 : 2) * spacing;
-      const nx = (hL - hR) / spanX;
-      const nz = (hD - hU) / spanZ;
-      const nLen = Math.hypot(nx, 1, nz) || 1;
-
-      const o = (rz * secCols + rx) * 12;
-      // Local positions stay in Terrain-local metres continuous across sections.
-      vertices[o] = gx * spacing;
-      vertices[o + 1] = y;
-      vertices[o + 2] = gz * spacing;
-      vertices[o + 3] = nx / nLen;
-      vertices[o + 4] = 1 / nLen;
-      vertices[o + 5] = nz / nLen;
-      vertices[o + 6] = rx / Math.max(1, secCols - 1);
-      vertices[o + 7] = rz / Math.max(1, secRows - 1);
-      vertices[o + 8] = 1;
-      vertices[o + 9] = 0;
-      vertices[o + 10] = 0;
-      vertices[o + 11] = 1;
-    }
-  }
-
-  const quadCount = (secCols - 1) * (secRows - 1);
-  const indices = new Uint32Array(quadCount * 6);
-  let w = 0;
-  for (let z = 0; z < secRows - 1; z++) {
-    for (let x = 0; x < secCols - 1; x++) {
-      const a = z * secCols + x;
-      const b = a + 1;
-      const c = a + secCols;
-      const d = c + 1;
-      indices[w++] = a;
-      indices[w++] = c;
-      indices[w++] = b;
-      indices[w++] = b;
-      indices[w++] = c;
-      indices[w++] = d;
-    }
-  }
-
-  return {
-    vertices,
-    indices,
-    boundsMin: [secColStart * spacing, Number.isFinite(minY) ? minY : 0, secRowStart * spacing],
-    boundsMax: [
-      (secColStart + secCols - 1) * spacing,
-      Number.isFinite(maxY) ? maxY : 1,
-      (secRowStart + secRows - 1) * spacing,
-    ],
-  };
-}
-
 function isIdentityWorldMat4(m: ArrayLike<number>): boolean {
   return (
     m[0] === 1 &&
@@ -1038,14 +727,31 @@ export function collectSubmittedTerrainSections(world: World): readonly Submitte
 
 interface TrackedTerrainSection {
   readonly sectionIndex: number;
+  readonly colStart: number;
+  readonly rowStart: number;
+  readonly cols: number;
+  readonly rows: number;
   readonly meshKey: KernelResourceKey;
   readonly materialKey: KernelResourceKey;
   readonly weightTexKey: KernelResourceKey;
+  readonly fallbackBaseColor?: readonly [number, number, number, number] | undefined;
+  readonly lodMeshKeys: Map<string, KernelResourceKey>;
+}
+
+interface TrackedTerrainDraw {
+  meshKey: KernelResourceKey;
+  readonly currModel: Float32Array;
+  readonly prevModel: Float32Array;
+  moved: boolean;
+  meshChanged: boolean;
 }
 
 interface TrackedTerrainAsset {
+  readonly keyNum: number;
   readonly meshRev: number;
+  readonly maxLod: number;
   readonly stateKey: string;
+  dynamicSig: string;
   readonly detailTexKey: KernelResourceKey;
   readonly sections: readonly TrackedTerrainSection[];
 }
@@ -1055,6 +761,19 @@ interface PortableLayerTexSample {
   readonly height: number;
   readonly data: Uint8Array;
   readonly srgb: boolean;
+}
+
+interface PortableLayerDescriptor {
+  readonly freq: number;
+  readonly triplanar: boolean;
+  readonly macroFreq: number;
+  readonly macroVariation: number;
+  readonly isAlpha: boolean;
+  readonly baseRgb: readonly [number, number, number];
+  readonly emissiveRgb: readonly [number, number, number];
+  readonly colorTex: PortableLayerTexSample | undefined;
+  readonly emissiveTex: PortableLayerTexSample | undefined;
+  readonly meanLuma: number;
 }
 
 function readPortableLayerTex(
@@ -1098,40 +817,129 @@ function samplePortableTexRgb(
   return [r, g, b];
 }
 
-function accumulatePortableTerrainTexel(
-  ws: readonly [number, number, number, number],
-  mx: number,
-  mz: number,
-  extra: Float32Array,
-  layerColorTex: readonly (PortableLayerTexSample | undefined)[],
-  layerEmissiveTex: readonly (PortableLayerTexSample | undefined)[],
-): readonly [number, number, number, number, number, number] {
-  let [ar, ag, ab, er, eg, eb] = [0, 0, 0, 0, 0, 0];
-  for (let l = 0; l < 4; l++) {
-    const w = Number(ws[l]);
-    if (w <= 0) continue;
-    const freq = Number(extra[l]);
-    const [tr, tg, tb] = samplePortableTexRgb(layerColorTex[l], mx * freq, mz * freq);
-    const cOff = (2 + l) * 4;
-    ar += tr * Number(extra[cOff]) * w;
-    ag += tg * Number(extra[cOff + 1]) * w;
-    ab += tb * Number(extra[cOff + 2]) * w;
-    const eOff = (10 + l) * 4;
-    const emTex = layerEmissiveTex[l];
-    const [etr, etg, etb] =
-      emTex !== undefined ? samplePortableTexRgb(emTex, mx * freq, mz * freq) : [1, 1, 1];
-    er += etr * Number(extra[eOff]) * w;
-    eg += etg * Number(extra[eOff + 1]) * w;
-    eb += etb * Number(extra[eOff + 2]) * w;
+function estimatePortableTexMeanLuma(tex: PortableLayerTexSample | undefined): number {
+  if (tex === undefined) return 1;
+  let sum = 0;
+  for (let iy = 0; iy < 4; iy++) {
+    for (let ix = 0; ix < 4; ix++) {
+      const [r, g, b] = samplePortableTexRgb(tex, (ix + 0.5) * 0.25, (iy + 0.5) * 0.25);
+      sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
   }
+  return Math.max(0.04, sum / 16);
+}
+
+function portableSurfaceNormal(
+  heights: Float32Array,
+  cols: number,
+  rows: number,
+  x: number,
+  z: number,
+  spacing: number,
+): readonly [number, number, number] {
+  const xm = Math.max(0, x - 1);
+  const xp = Math.min(cols - 1, x + 1);
+  const zm = Math.max(0, z - 1);
+  const zp = Math.min(rows - 1, z + 1);
+  const dhx =
+    ((heights[z * cols + xp] ?? 0) - (heights[z * cols + xm] ?? 0)) / Math.max(1, xp - xm);
+  const dhz =
+    ((heights[zp * cols + x] ?? 0) - (heights[zm * cols + x] ?? 0)) / Math.max(1, zp - zm);
+  const nx = -dhx;
+  const ny = Math.max(1e-4, spacing);
+  const nz = -dhz;
+  const inv = 1 / Math.hypot(nx, ny, nz);
+  return [nx * inv, ny * inv, nz * inv];
+}
+
+function samplePortableLayerUv(
+  layer: PortableLayerDescriptor,
+  mx: number,
+  my: number,
+  mz: number,
+  nx: number,
+  ny: number,
+  nz: number,
+): readonly [number, number] {
+  if (layer.triplanar && Math.abs(ny) < 0.72) {
+    return Math.abs(nx) >= Math.abs(nz) ? [mz, -my] : [mx, -my];
+  }
+  return [mx, mz];
+}
+
+function accumulatePortableTerrainTexel(
+  asset: TerrainAsset,
+  sampleIdx: number,
+  mx: number,
+  my: number,
+  mz: number,
+  nx: number,
+  ny: number,
+  nz: number,
+  layers: readonly PortableLayerDescriptor[],
+): readonly [number, number, number, number, number, number] {
+  const n = layers.length;
+  const baseOff = sampleIdx * n;
+  const hasWeights = n > 0 && asset.weights.length >= baseOff + n;
+  let [ar, ag, ab, er, eg, eb] = [0, 0, 0, 0, 0, 0];
+  let wSum = 0;
+  for (let l = 0; l < n; l++) {
+    const desc = layers[l];
+    if (desc === undefined) continue;
+    const rawW = hasWeights ? Math.max(0, asset.weights[baseOff + l] ?? 0) : l === 0 ? 1 : 0;
+    if (rawW <= 1e-5) continue;
+    const [u, v] = samplePortableLayerUv(desc, mx, my, mz, nx, ny, nz);
+    const [tr, tg, tb] = samplePortableTexRgb(desc.colorTex, u * desc.freq, v * desc.freq);
+    let cr = tr * desc.baseRgb[0];
+    let cg = tg * desc.baseRgb[1];
+    let cb = tb * desc.baseRgb[2];
+    if (desc.macroFreq > 0 && desc.macroVariation > 0 && desc.colorTex !== undefined) {
+      const [mr, mg, mb] = samplePortableTexRgb(
+        desc.colorTex,
+        (u + 17.31) * desc.macroFreq,
+        (v + 29.53) * desc.macroFreq,
+      );
+      const ratio = Math.max(
+        0.55,
+        Math.min(1.45, (0.2126 * mr + 0.7152 * mg + 0.0722 * mb) / desc.meanLuma),
+      );
+      const gain = 1 + (ratio - 1) * desc.macroVariation * 0.85;
+      cr = Math.min(1, cr * gain);
+      cg = Math.min(1, cg * gain);
+      cb = Math.min(1, cb * gain);
+    }
+    const [etr, etg, etb] =
+      desc.emissiveTex !== undefined
+        ? samplePortableTexRgb(desc.emissiveTex, u * desc.freq, v * desc.freq)
+        : [1, 1, 1];
+    const ler = etr * desc.emissiveRgb[0];
+    const leg = etg * desc.emissiveRgb[1];
+    const leb = etb * desc.emissiveRgb[2];
+    if (desc.isAlpha) {
+      const keep = 1 - rawW;
+      ar = ar * keep + cr * rawW;
+      ag = ag * keep + cg * rawW;
+      ab = ab * keep + cb * rawW;
+      er = er * keep + ler * rawW;
+      eg = eg * keep + leg * rawW;
+      eb = eb * keep + leb * rawW;
+    } else {
+      ar += cr * rawW;
+      ag += cg * rawW;
+      ab += cb * rawW;
+      er += ler * rawW;
+      eg += leg * rawW;
+      eb += leb * rawW;
+      wSum += rawW;
+    }
+  }
+  if (wSum <= 1e-5 && n > 0 && ar + ag + ab === 0) return [0.45, 0.5, 0.35, 0, 0, 0];
   return [ar, ag, ab, er, eg, eb];
 }
 
 function buildPortableTerrainTextures(
   asset: TerrainAsset,
-  extra: Float32Array,
-  layerColorTex: readonly (PortableLayerTexSample | undefined)[],
-  layerEmissiveTex: readonly (PortableLayerTexSample | undefined)[],
+  layers: readonly PortableLayerDescriptor[],
 ): {
   readonly width: number;
   readonly height: number;
@@ -1141,7 +949,6 @@ function buildPortableTerrainTextures(
 } {
   const cols = Math.max(2, asset.columns | 0);
   const rows = Math.max(2, asset.rows | 0);
-  const weightsRgba = buildTerrainWeightRgba(asset);
   const width = cols;
   const height = rows;
   const albedoFloat = new Float32Array(width * height * 3);
@@ -1150,34 +957,21 @@ function buildPortableTerrainTextures(
   for (let z = 0; z < height; z++) {
     for (let x = 0; x < width; x++) {
       const idx = z * width + x;
-      const wOff = idx * 4;
-      const w0 = (weightsRgba[wOff] ?? 0) / 255;
-      const w1 = (weightsRgba[wOff + 1] ?? 0) / 255;
-      const w2 = (weightsRgba[wOff + 2] ?? 0) / 255;
-      const w3 = (weightsRgba[wOff + 3] ?? 0) / 255;
-      const ws = [w0, w1, w2, w3] as const;
       const mx = x * asset.spacing;
+      const my = asset.heights[idx] ?? 0;
       const mz = z * asset.spacing;
-      let ar = 0;
-      let ag = 0;
-      let ab = 0;
-      let er = 0;
-      let eg = 0;
-      let eb = 0;
-      const [sar, sag, sab, ser, seg, seb] = accumulatePortableTerrainTexel(
-        ws,
+      const [nx, ny, nz] = portableSurfaceNormal(asset.heights, cols, rows, x, z, asset.spacing);
+      const [ar, ag, ab, er, eg, eb] = accumulatePortableTerrainTexel(
+        asset,
+        idx,
         mx,
+        my,
         mz,
-        extra,
-        layerColorTex,
-        layerEmissiveTex,
+        nx,
+        ny,
+        nz,
+        layers,
       );
-      ar = sar;
-      ag = sag;
-      ab = sab;
-      er = ser;
-      eg = seg;
-      eb = seb;
       const pOff = idx * 3;
       albedoFloat[pOff] = ar;
       albedoFloat[pOff + 1] = ag;
@@ -1286,66 +1080,70 @@ function resolvePortableLayerLinearValues(
   return { rev: resolved.rev, vals };
 }
 
-function writePortableLayerColorAndEmissive(
-  extra: Float32Array,
-  i: number,
+function resolvePortableLayerColors(
   vals: Record<string, unknown> | undefined,
-  hasColorTex: boolean,
-  hasEmTex: boolean,
-  hasLayer: boolean,
-): void {
+  i: number,
+  hasBaseTex: boolean,
+): {
+  readonly baseRgb: readonly [number, number, number];
+  readonly emissiveRgb: readonly [number, number, number];
+} {
   const bc = vals?.baseColor;
   const fallbackRgb = DEFAULT_LAYER_PALETTE[i % DEFAULT_LAYER_PALETTE.length] ?? [0.45, 0.5, 0.35];
-  const baseRgb =
+  const baseRgb: readonly [number, number, number] =
     Array.isArray(bc) && bc.length >= 3
       ? [Number(bc[0]), Number(bc[1]), Number(bc[2])]
-      : hasColorTex
+      : hasBaseTex
         ? [1, 1, 1]
-        : fallbackRgb;
-  extra.set([Number(baseRgb[0]), Number(baseRgb[1]), Number(baseRgb[2]), 1], (2 + i) * 4);
+        : [fallbackRgb[0], fallbackRgb[1], fallbackRgb[2]];
   const em = vals?.emissive;
   const emInt = typeof vals?.emissiveIntensity === 'number' ? vals.emissiveIntensity : 1;
-  const eOff = (10 + i) * 4;
-  if (Array.isArray(em) && em.length >= 3) {
-    extra.set([Number(em[0]) * emInt, Number(em[1]) * emInt, Number(em[2]) * emInt], eOff);
-  }
-  extra[eOff + 3] = hasEmTex ? 2 : hasLayer ? 1 : 0;
+  const emissiveRgb: readonly [number, number, number] =
+    Array.isArray(em) && em.length >= 3
+      ? [Number(em[0]) * emInt, Number(em[1]) * emInt, Number(em[2]) * emInt]
+      : [0, 0, 0];
+  return { baseRgb, emissiveRgb };
 }
 
-function populatePortableTerrainLayerSlot(
+function buildPortableTerrainLayerDescriptor(
   registry: AssetRegistryLike,
   layer: TerrainAsset['layers'][number] | undefined,
   i: number,
   defaultPeriod: number,
-  extra: Float32Array,
-  portableColorTex: (PortableLayerTexSample | undefined)[],
-  portableEmissiveTex: (PortableLayerTexSample | undefined)[],
   revParts: string[],
-): void {
+): PortableLayerDescriptor {
   const period =
     layer !== undefined && typeof layer.period === 'number' && layer.period > 0
       ? layer.period
       : defaultPeriod;
-  extra[i] = 1 / period;
-  extra[4 + i] = layer?.blend === 'height' ? 1 : layer?.blend === 'alpha' ? 2 : 0;
   const { rev, vals } = resolvePortableLayerLinearValues(registry, layer);
   const baseHandle = extractTexHandle(registry, vals?.baseColorTexture);
   const baseRev = baseHandle !== undefined ? registry.revision(baseHandle) : undefined;
   const emTexHandle = extractTexHandle(registry, vals?.emissiveTexture);
   const emTexRev = emTexHandle !== undefined ? registry.revision(emTexHandle) : undefined;
-  portableColorTex[i] = readPortableLayerTex(registry, vals?.baseColorTexture);
-  portableEmissiveTex[i] = readPortableLayerTex(registry, vals?.emissiveTexture);
+  const colorTex = readPortableLayerTex(registry, vals?.baseColorTexture);
+  const emissiveTex = readPortableLayerTex(registry, vals?.emissiveTexture);
+  const { baseRgb, emissiveRgb } = resolvePortableLayerColors(vals, i, baseHandle !== undefined);
+  const macroPeriod =
+    layer !== undefined && typeof layer.macroPeriod === 'number' && layer.macroPeriod > 0
+      ? layer.macroPeriod
+      : 0;
+  const macroVariation = macroPeriod > 0 ? (layer?.macroVariation ?? 0) : 0;
   revParts.push(
-    `${rev}:${baseRev?.ok ? baseRev.value : 0}:${emTexRev?.ok ? emTexRev.value : 0}:${period}`,
+    `${rev}:${baseRev?.ok ? baseRev.value : 0}:${emTexRev?.ok ? emTexRev.value : 0}:${period}:${layer?.projection ?? 'p'}:${macroPeriod}:${macroVariation}`,
   );
-  writePortableLayerColorAndEmissive(
-    extra,
-    i,
-    vals,
-    baseHandle !== undefined,
-    emTexHandle !== undefined,
-    layer !== undefined,
-  );
+  return {
+    freq: 1 / period,
+    triplanar: layer?.projection === 'triplanar',
+    macroFreq: macroPeriod > 0 ? 1 / macroPeriod : 0,
+    macroVariation,
+    isAlpha: layer?.blend === 'alpha',
+    baseRgb,
+    emissiveRgb,
+    colorTex,
+    emissiveTex,
+    meanLuma: estimatePortableTexMeanLuma(colorTex),
+  };
 }
 
 function buildTerrainAssetSectionSpecs(asset: TerrainAsset) {
@@ -1393,38 +1191,123 @@ function buildTerrainAssetSectionSpecs(asset: TerrainAsset) {
   return specs;
 }
 
+function layerProjectionExtra(
+  layer: TerrainAsset['layers'][number] | undefined,
+): readonly [number, number, number] {
+  if (layer === undefined) return [0, 0, 0];
+  const tri = layer.projection === 'triplanar' ? (layer.triplanarSharpness ?? 4) : 0;
+  const hasMacro = typeof layer.macroPeriod === 'number' && layer.macroPeriod > 0;
+  const mFreq = hasMacro ? 1 / (layer.macroPeriod as number) : 0;
+  const mStr = hasMacro ? (layer.macroVariation ?? 0) : 0;
+  return [tri, mFreq, mStr];
+}
+
+function packTerrainIdsExtraParams(
+  asset: TerrainAsset,
+  defaultPeriod: number,
+  detail: { readonly period: number; readonly strength: number; readonly enabled: boolean },
+  extra: Float32Array,
+): Float32Array {
+  const l0 = asset.layers[0];
+  const firstPeriod =
+    l0 !== undefined && typeof l0.period === 'number' && l0.period > 0 ? l0.period : defaultPeriod;
+  let triSharp = 0;
+  let triLo = 0;
+  let triHi = 0;
+  let mFreq = 0;
+  let mStr = 0;
+  let macLo = 0;
+  let macHi = 0;
+  let heightLo = 0;
+  let heightHi = 0;
+  for (let i = 0; i < asset.layers.length && i < 32; i++) {
+    const layer = asset.layers[i];
+    if (layer?.blend === 'height') {
+      if (i < 16) heightLo |= 1 << i;
+      else heightHi |= 1 << (i - 16);
+    }
+    const [tri, mf, ms] = layerProjectionExtra(layer);
+    if (tri > 0) {
+      if (triSharp === 0) triSharp = tri;
+      if (i < 16) triLo |= 1 << i;
+      else triHi |= 1 << (i - 16);
+    }
+    if (mf > 0 && ms > 0) {
+      if (mFreq === 0) {
+        mFreq = mf;
+        mStr = ms;
+      }
+      if (i < 16) macLo |= 1 << i;
+      else macHi |= 1 << (i - 16);
+    }
+  }
+  extra.fill(1 / firstPeriod, 0, 4);
+  extra[4] = heightLo;
+  extra[5] = heightHi;
+  extra[12] = 1 / detail.period;
+  extra[13] = detail.strength;
+  extra[14] = detail.enabled ? 1 : 0;
+  extra[16] = triSharp;
+  extra[17] = triLo;
+  extra[18] = triHi;
+  extra[20] = mFreq;
+  extra[21] = macLo;
+  extra[22] = macHi;
+  extra[24] = mStr;
+  return extra;
+}
+
 function packTerrainSectionExtraParams(
   asset: TerrainAsset,
   activeLayers: readonly number[],
   isIds: boolean,
   defaultPeriod: number,
   detail: { readonly period: number; readonly strength: number; readonly enabled: boolean },
+  lastMip: number,
+  uniformTimeSeconds: number,
 ): Float32Array {
   const extra = new Float32Array(TERRAIN_BAKED_EXTRA_VEC4_COUNT * 4);
   if (isIds) {
-    const l0 = asset.layers[0];
-    const firstPeriod =
-      l0 !== undefined && typeof l0.period === 'number' && l0.period > 0
-        ? l0.period
-        : defaultPeriod;
-    extra.fill(1 / firstPeriod, 0, 4);
-    return extra;
+    packTerrainIdsExtraParams(asset, defaultPeriod, detail, extra);
+  } else {
+    for (let slot = 0; slot < 4; slot++) {
+      const authorIdx = activeLayers[slot] ?? -1;
+      const layer = authorIdx >= 0 ? asset.layers[authorIdx] : undefined;
+      const period =
+        layer !== undefined && typeof layer.period === 'number' && layer.period > 0
+          ? layer.period
+          : defaultPeriod;
+      const [tri, mFreq, mStr] = layerProjectionExtra(layer);
+      extra[slot] = 1 / period;
+      extra[4 + slot] = layer?.blend === 'height' ? 1 : layer?.blend === 'alpha' ? 2 : 0;
+      extra[8 + slot] = authorIdx;
+      extra[16 + slot] = tri;
+      extra[20 + slot] = mFreq;
+      extra[24 + slot] = mStr;
+    }
+    extra[12] = 1 / detail.period;
+    extra[13] = detail.strength;
+    extra[14] = detail.enabled ? 1 : 0;
   }
-  for (let slot = 0; slot < 4; slot++) {
-    const authorIdx = activeLayers[slot] ?? -1;
-    const layer = authorIdx >= 0 ? asset.layers[authorIdx] : undefined;
-    const period =
-      layer !== undefined && typeof layer.period === 'number' && layer.period > 0
-        ? layer.period
-        : defaultPeriod;
-    extra[slot] = 1 / period;
-    extra[4 + slot] = layer?.blend === 'height' ? 1 : layer?.blend === 'alpha' ? 2 : 0;
-    extra[8 + slot] = authorIdx;
+  extra[28] = Math.max(0, lastMip);
+  extra[29] = Number.isFinite(uniformTimeSeconds) ? uniformTimeSeconds : 0;
+  const sp = asset.surfaceParams;
+  if (sp !== undefined) {
+    extra[32] = sp[0];
+    extra[33] = sp[1];
+    extra[34] = sp[2];
+    extra[35] = sp[3];
   }
-  extra[12] = 1 / detail.period;
-  extra[13] = detail.strength;
-  extra[14] = detail.enabled ? 1 : 0;
   return extra;
+}
+
+function buildTerrainLayerPeriodSig(asset: TerrainAsset, defaultPeriod: number): string {
+  return asset.layers
+    .map(
+      (l) =>
+        `${l.blend}:${l.period ?? defaultPeriod}:${l.projection ?? 'p'}:${l.triplanarSharpness ?? 4}:${l.macroPeriod ?? 0}:${l.macroVariation ?? 0}`,
+    )
+    .join(',');
 }
 
 function resolveTerrainSectionResourceKeys(
@@ -1442,17 +1325,61 @@ function resolveTerrainSectionResourceKeys(
   };
 }
 
+const TERRAIN_CARD_SHADER_OPTS = {
+  colorFormats: ['rgba8unorm', 'rgba8unorm', 'rgba16float'] as const,
+  colorTargets: [
+    { format: 'rgba8unorm' as const, blendMode: 'none' as const },
+    { format: 'rgba8unorm' as const, blendMode: 'none' as const },
+    { format: 'rgba16float' as const, blendMode: 'none' as const },
+  ],
+  depthStencil: {
+    format: 'depth32float' as const,
+    depthWriteEnabled: true,
+    depthCompare: 'greater' as const,
+  },
+  sampleCount: 1 as const,
+  lazy: true,
+  customMaterialLayout: TERRAIN_BAKED_CUSTOM_LAYOUT,
+};
+
+function computeTerrainFallbackBaseColor(
+  layerInputs: readonly TerrainBakeLayerInput[],
+  activeLayers: readonly number[],
+): readonly [number, number, number, number] {
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  let count = 0;
+  const indices = activeLayers.length > 0 ? activeLayers : layerInputs.map((l) => l.index);
+  for (const idx of indices) {
+    const input = layerInputs[idx];
+    if (input === undefined) continue;
+    r += input.values[0] ?? 0.42;
+    g += input.values[1] ?? 0.48;
+    b += input.values[2] ?? 0.32;
+    count += 1;
+  }
+  if (count === 0) return [0.42, 0.48, 0.32, 1];
+  return [r / count, g / count, b / count, 1];
+}
+
 export class EcsTerrainSync {
   private readonly source: KernelSceneSource;
   private readonly supportsScene4Bgl: boolean;
+  private readonly useGpuTerrain: boolean;
   private readonly baker: KernelTerrainLayerBaker | undefined;
   private readonly assetsByHandle = new Map<number, TrackedTerrainAsset>();
   private readonly decodedKtx2 = new Map<number, DecodedTerrainKtx2>();
   private readonly pendingKtx2 = new Set<string>();
   private readonly placeholderEncodedTextures = new Set<number>();
   private readonly uploadedDetailRevs = new Map<number, string>();
+  private readonly customSurfaceShaderKeys = new Set<string>();
   private readonly activeSyntheticIds = new Set<number>();
+  private readonly sectionSynthIds = new Map<string, number>();
+  private nextSyntheticId = TERRAIN_ENTITY_BASE;
+  private readonly activeDraws = new Map<number, TrackedTerrainDraw>();
   private readonly entitySigs = new Map<number, string>();
+  private readonly warnedCoarseLod0Entities = new Set<number>();
   private shadersRegistered = false;
 
   constructor(
@@ -1462,10 +1389,94 @@ export class EcsTerrainSync {
   ) {
     this.source = source;
     this.supportsScene4Bgl = supportsScene4Bgl;
+    this.useGpuTerrain =
+      bakeHost !== undefined &&
+      (supportsScene4Bgl ||
+        (bakeHost.rgba16floatRenderable !== false && bakeHost.float16Filterable !== false));
     this.baker =
-      supportsScene4Bgl && bakeHost !== undefined
+      this.useGpuTerrain && bakeHost !== undefined
         ? new KernelTerrainLayerBaker(bakeHost)
         : undefined;
+  }
+
+  get gpuTerrainActive(): boolean {
+    return this.useGpuTerrain;
+  }
+
+  private forwardExtrasEnabled(): boolean {
+    return (
+      (this.source as { readonly supportsForwardExtras?: boolean }).supportsForwardExtras !== false
+    );
+  }
+
+  private registerTerrainDeferredGbufferVariant(
+    mode: 'weights' | 'ids',
+    shaderKey: string,
+    compact: boolean,
+    surfaceWgsl?: string,
+  ): boolean {
+    const build = (withTemporal: boolean) =>
+      mode === 'ids'
+        ? buildTerrainBakedIdsDeferredGbufferShader(compact, withTemporal, surfaceWgsl)
+        : buildTerrainBakedWeightsDeferredGbufferShader(compact, withTemporal, surfaceWgsl);
+    const fragmentEntryPoint = compact ? 'fs_gbuffer_compact' : 'fs_gbuffer';
+    const baseColors: readonly GPUTextureFormat[] = compact
+      ? ['rgba16float', 'r32uint', 'r32uint', 'r32uint', 'r32uint']
+      : ['rgba16float', 'rg32uint', 'r32uint', 'r32uint', 'r32uint', 'rg32uint'];
+    return this.source.registerCustomShader(shaderKey, build(false), {
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint,
+      colorFormats: [...baseColors],
+      lazy: true,
+      customMaterialLayout: TERRAIN_BAKED_CUSTOM_LAYOUT,
+      temporalVariant: {
+        key: `${shaderKey}:temporal`,
+        build: () => ({
+          code: build(true),
+          options: {
+            vertexEntryPoint: 'vs_main',
+            fragmentEntryPoint,
+            layoutFamilyId: LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE,
+            colorFormats: [...baseColors, 'rgba16float'],
+            customMaterialLayout: TERRAIN_BAKED_CUSTOM_LAYOUT,
+          },
+        }),
+      },
+    }).ok;
+  }
+
+  private registerTerrainShaderPair(
+    mode: 'weights' | 'ids',
+    mainKey: string,
+    cardKey: string,
+    surfaceWgsl?: string,
+    hash?: string,
+  ): boolean {
+    const forwardExtras = this.forwardExtrasEnabled();
+    const mainCode = !this.supportsScene4Bgl
+      ? ''
+      : mode === 'ids'
+        ? buildTerrainBakedIds4BglShader(forwardExtras, surfaceWgsl)
+        : buildTerrainBakedWeights4BglShader(forwardExtras, surfaceWgsl);
+    const regMain = this.source.registerCustomShader(mainKey, mainCode, {
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_main',
+      customMaterialLayout: TERRAIN_BAKED_CUSTOM_LAYOUT,
+      uniformFallbackSurface: buildTerrainUniformFallbackSurfaceSpec(mode, surfaceWgsl, hash),
+    });
+    if (!regMain.ok) return false;
+    if (!this.supportsScene4Bgl) return true;
+    const cardCode =
+      mode === 'ids'
+        ? buildTerrainBakedIdsCardCaptureShader(surfaceWgsl)
+        : buildTerrainBakedWeightsCardCaptureShader(surfaceWgsl);
+    if (!this.source.registerCustomShader(cardKey, cardCode, TERRAIN_CARD_SHADER_OPTS).ok) {
+      return false;
+    }
+    return (
+      this.registerTerrainDeferredGbufferVariant(mode, `${mainKey}:gbuf`, false, surfaceWgsl) &&
+      this.registerTerrainDeferredGbufferVariant(mode, `${mainKey}:gbuf:compact`, true, surfaceWgsl)
+    );
   }
 
   private ensureShadersAndDefaults(): boolean {
@@ -1486,57 +1497,63 @@ export class EcsTerrainSync {
     }).ok;
     if (!detailOk || !weightOk) return false;
 
-    if (this.supportsScene4Bgl) {
-      const forwardExtras =
-        (this.source as { readonly supportsForwardExtras?: boolean }).supportsForwardExtras !==
-        false;
-      const regW = this.source.registerCustomShader(
-        TERRAIN_WEIGHTS_SHADER_KEY,
-        buildTerrainBakedWeights4BglShader(forwardExtras),
-        {
-          vertexEntryPoint: 'vs_main',
-          fragmentEntryPoint: 'fs_main',
-          customMaterialLayout: TERRAIN_BAKED_CUSTOM_LAYOUT,
-        },
-      );
-      const regIds = this.source.registerCustomShader(
-        TERRAIN_IDS_SHADER_KEY,
-        buildTerrainBakedIds4BglShader(forwardExtras),
-        {
-          vertexEntryPoint: 'vs_main',
-          fragmentEntryPoint: 'fs_main',
-          customMaterialLayout: TERRAIN_BAKED_CUSTOM_LAYOUT,
-        },
-      );
-      const cardOpts = {
-        colorFormats: ['rgba8unorm', 'rgba8unorm', 'rgba16float'] as const,
-        colorTargets: [
-          { format: 'rgba8unorm' as const, blendMode: 'none' as const },
-          { format: 'rgba8unorm' as const, blendMode: 'none' as const },
-          { format: 'rgba16float' as const, blendMode: 'none' as const },
-        ],
-        depthStencil: {
-          format: 'depth32float' as const,
-          depthWriteEnabled: true,
-          depthCompare: 'greater' as const,
-        },
-        sampleCount: 1 as const,
-        customMaterialLayout: TERRAIN_BAKED_CUSTOM_LAYOUT,
-      };
-      const regWCard = this.source.registerCustomShader(
-        TERRAIN_WEIGHTS_CARD_SHADER_KEY,
-        buildTerrainBakedWeightsCardCaptureShader(),
-        cardOpts,
-      );
-      const regIdsCard = this.source.registerCustomShader(
-        TERRAIN_IDS_CARD_SHADER_KEY,
-        buildTerrainBakedIdsCardCaptureShader(),
-        cardOpts,
-      );
-      if (!regW.ok || !regIds.ok || !regWCard.ok || !regIdsCard.ok) return false;
+    if (this.useGpuTerrain) {
+      if (
+        !this.registerTerrainShaderPair(
+          'weights',
+          TERRAIN_WEIGHTS_SHADER_KEY,
+          TERRAIN_WEIGHTS_CARD_SHADER_KEY,
+        ) ||
+        !this.registerTerrainShaderPair('ids', TERRAIN_IDS_SHADER_KEY, TERRAIN_IDS_CARD_SHADER_KEY)
+      ) {
+        return false;
+      }
+      if (this.supportsScene4Bgl) {
+        const rtHitOpts = {
+          computeEntryPoint: 'cs_eval_hit_surface',
+          layoutFamilyId: 0,
+          lazy: true,
+        };
+        const regWRtHit = this.source.registerCustomShader(
+          TERRAIN_WEIGHTS_RT_HIT_EVAL_SHADER_KEY,
+          buildTerrainBakedWeightsRtHitEvalWgsl(),
+          { ...rtHitOpts, label: 'rt-hit-eval:terrain-weights' },
+        );
+        const regIdsRtHit = this.source.registerCustomShader(
+          TERRAIN_IDS_RT_HIT_EVAL_SHADER_KEY,
+          buildTerrainBakedIdsRtHitEvalWgsl(),
+          { ...rtHitOpts, label: 'rt-hit-eval:terrain-ids' },
+        );
+        if (!regWRtHit.ok || !regIdsRtHit.ok) return false;
+      }
     }
     this.shadersRegistered = true;
     return true;
+  }
+
+  private ensureCustomSurfaceShaders(
+    isIds: boolean,
+    surfaceWgsl: string | undefined,
+  ): { readonly mainKey: string; readonly cardKey: string; readonly hash: string } | undefined {
+    if (surfaceWgsl === undefined) {
+      return {
+        mainKey: isIds ? TERRAIN_IDS_SHADER_KEY : TERRAIN_WEIGHTS_SHADER_KEY,
+        cardKey: isIds ? TERRAIN_IDS_CARD_SHADER_KEY : TERRAIN_WEIGHTS_CARD_SHADER_KEY,
+        hash: 'std',
+      };
+    }
+    const hash = hashTerrainSurfaceWgsl(surfaceWgsl);
+    const mode = isIds ? 'ids' : 'weights';
+    const mainKey = `${isIds ? TERRAIN_IDS_SHADER_KEY : TERRAIN_WEIGHTS_SHADER_KEY}:cs:${hash}`;
+    const cardKey = `${isIds ? TERRAIN_IDS_CARD_SHADER_KEY : TERRAIN_WEIGHTS_CARD_SHADER_KEY}:cs:${hash}`;
+    if (!this.customSurfaceShaderKeys.has(mainKey)) {
+      if (!this.registerTerrainShaderPair(mode, mainKey, cardKey, surfaceWgsl, hash)) {
+        return undefined;
+      }
+      this.customSurfaceShaderKeys.add(mainKey);
+      if (this.supportsScene4Bgl) this.customSurfaceShaderKeys.add(cardKey);
+    }
+    return { mainKey, cardKey, hash };
   }
 
   private buildLayerBakeInputs(
@@ -1718,33 +1735,10 @@ export class EcsTerrainSync {
       1,
       (Math.max(2, asset.subsectionVertices) - 1) * Math.max(0.01, asset.spacing),
     );
-    const extra = new Float32Array(14 * 4);
     const revParts: string[] = [String(meshRev)];
-    const portableColorTex: (PortableLayerTexSample | undefined)[] = [
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-    ];
-    const portableEmissiveTex: (PortableLayerTexSample | undefined)[] = [
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-    ];
-
-    for (let i = 0; i < 4; i++) {
-      populatePortableTerrainLayerSlot(
-        registry,
-        asset.layers[i],
-        i,
-        defaultPeriod,
-        extra,
-        portableColorTex,
-        portableEmissiveTex,
-        revParts,
-      );
-    }
+    const portableLayers = asset.layers.map((layer, i) =>
+      buildPortableTerrainLayerDescriptor(registry, layer, i, defaultPeriod, revParts),
+    );
 
     const stateKey = `portable|${revParts.join('|')}`;
     const cached = this.assetsByHandle.get(keyNum);
@@ -1764,7 +1758,7 @@ export class EcsTerrainSync {
       ? `ecs:terrain:${keyNum}:${meshRev}`
       : (cached?.sections[0]?.meshKey ?? `ecs:terrain:${keyNum}:${meshRev}`);
     if (meshChanged) {
-      const built = buildTerrainSectionMeshData(asset, 0, 0, totalCols, totalRows);
+      const built = buildTerrainSectionLodMeshData(asset, 0, 0, totalCols, totalRows, 0, 0);
       const mOk = this.source.ensureMesh({
         key: meshKey,
         vertices: built.vertices,
@@ -1775,12 +1769,7 @@ export class EcsTerrainSync {
       if (!mOk.ok) return undefined;
     }
 
-    const portable = buildPortableTerrainTextures(
-      asset,
-      extra,
-      portableColorTex,
-      portableEmissiveTex,
-    );
+    const portable = buildPortableTerrainTextures(asset, portableLayers);
     const portableAlbedoKey = `ecs.terrain:portable-albedo:${keyNum}`;
     const portableEmissiveKey = `ecs.terrain:portable-emissive:${keyNum}`;
     this.source.removeTexture(portableAlbedoKey);
@@ -1816,15 +1805,23 @@ export class EcsTerrainSync {
     if (!matRes.ok) return undefined;
 
     const tracked: TrackedTerrainAsset = {
+      keyNum,
       meshRev,
+      maxLod: 0,
       stateKey,
+      dynamicSig: '',
       detailTexKey: TERRAIN_DEFAULT_DETAIL_KEY,
       sections: [
         {
           sectionIndex: 0,
+          colStart: 0,
+          rowStart: 0,
+          cols: totalCols,
+          rows: totalRows,
           meshKey,
           materialKey,
           weightTexKey: TERRAIN_DEFAULT_WEIGHT_KEY,
+          lodMeshKeys: new Map(),
         },
       ],
     };
@@ -1862,12 +1859,14 @@ export class EcsTerrainSync {
     ) {
       return false;
     }
-    const built = buildTerrainSectionMeshData(
+    const built = buildTerrainSectionLodMeshData(
       asset,
       spec.colStart,
       spec.rowStart,
       spec.cols,
       spec.rows,
+      0,
+      0,
     );
     return this.source.ensureMesh({
       key: meshKey,
@@ -1887,58 +1886,200 @@ export class EcsTerrainSync {
       this.source.removeMaterial(sec.materialKey);
       if (meshChanged) {
         this.source.removeMesh(sec.meshKey);
+        for (const lodKey of sec.lodMeshKeys.values()) this.source.removeMesh(lodKey);
+        sec.lodMeshKeys.clear();
         this.source.removeTexture(sec.weightTexKey);
       }
     }
   }
 
-  private ensureTerrainAsset(
-    registry: AssetRegistryLike,
-    handle: AssetHandle,
-  ): TrackedTerrainAsset | undefined {
-    if (!this.ensureShadersAndDefaults()) return undefined;
-    const keyNum = Number(handle);
-    const revRes = registry.revision(handle);
-    if (!revRes.ok) return undefined;
-    const asset = readAssetSnapshot<TerrainAsset>(registry, handle);
-    if (asset === undefined || asset.kind !== 'terrain') return undefined;
-
-    if (!this.supportsScene4Bgl) {
-      return this.ensurePortableTerrainAsset(registry, keyNum, revRes.value, asset);
+  private isMeshKeyInUse(key: KernelResourceKey): boolean {
+    for (const draw of this.activeDraws.values()) {
+      if (draw.meshKey === key) return true;
     }
-    if (this.baker === undefined) return undefined;
+    return false;
+  }
 
-    const layerInputs = this.buildLayerBakeInputs(registry, asset);
-    const baked: BakedTerrainLayerArrays | undefined = this.baker.ensureBaked(keyNum, layerInputs);
-    if (baked === undefined) return undefined;
+  private evictUnusedLodVariant(sec: TrackedTerrainSection): void {
+    for (const [variant, key] of sec.lodMeshKeys) {
+      if (this.isMeshKeyInUse(key)) continue;
+      sec.lodMeshKeys.delete(variant);
+      this.source.removeMesh(key);
+      return;
+    }
+  }
 
-    const detail = this.ensureDetailTexture(registry, asset);
-    const isIds = asset.materialEncoding?.kind === 'ids';
-    const defaultPeriod = Math.max(
-      1,
-      (Math.max(2, asset.subsectionVertices) - 1) * Math.max(0.01, asset.spacing),
+  private resolveSectionLodMeshKey(
+    asset: TerrainAsset | undefined,
+    tracked: TrackedTerrainAsset,
+    sec: TrackedTerrainSection,
+    lod: number,
+    seamMask: number,
+  ): KernelResourceKey {
+    if ((lod === 0 && seamMask === 0) || asset === undefined) return sec.meshKey;
+    const variant = `${lod}:${seamMask}`;
+    const existing = sec.lodMeshKeys.get(variant);
+    if (existing !== undefined) {
+      // Refresh LRU recency order on cache hit.
+      sec.lodMeshKeys.delete(variant);
+      sec.lodMeshKeys.set(variant, existing);
+      return existing;
+    }
+    if (sec.lodMeshKeys.size >= MAX_LOD_MESH_VARIANTS_PER_SECTION) {
+      this.evictUnusedLodVariant(sec);
+    }
+    const meshKey = `ecs:terrain:${tracked.keyNum}:s${sec.sectionIndex}:${tracked.meshRev}:l${lod}:m${seamMask}`;
+    const built = buildTerrainSectionLodMeshData(
+      asset,
+      sec.colStart,
+      sec.rowStart,
+      sec.cols,
+      sec.rows,
+      lod,
+      seamMask,
     );
-    const periodSig = asset.layers.map((l) => `${l.blend}:${l.period ?? defaultPeriod}`).join(',');
-    const stateKey = `${revRes.value}|${baked.version}|${isIds ? 'ids' : 'w'}|${detail.sig}|${periodSig}`;
+    const uploaded = this.source.ensureMesh({
+      key: meshKey,
+      vertices: built.vertices,
+      indices: built.indices,
+      boundsMin: built.boundsMin,
+      boundsMax: built.boundsMax,
+    });
+    if (!uploaded.ok) return sec.meshKey;
+    sec.lodMeshKeys.set(variant, meshKey);
+    return meshKey;
+  }
 
-    const cached = this.assetsByHandle.get(keyNum);
-    if (cached !== undefined && cached.stateKey === stateKey) return cached;
+  private upsertTerrainSectionMaterial(
+    materialKey: KernelResourceKey,
+    weightTexKey: KernelResourceKey,
+    detailKey: KernelResourceKey,
+    isIds: boolean,
+    fallbackBaseColor: readonly [number, number, number, number],
+    shaders: { readonly mainKey: string; readonly cardKey: string },
+    baked: BakedTerrainLayerArrays,
+    extra: Float32Array,
+  ): boolean {
+    const bakedBindings = [
+      { binding: 7, kind: 'texture' as const, textureKey: baked.colorTexKey },
+      { binding: 8, kind: 'texture' as const, textureKey: baked.normalHeightTexKey },
+      { binding: 9, kind: 'texture' as const, textureKey: baked.ormTexKey },
+      { binding: 10, kind: 'texture' as const, textureKey: baked.emissionTexKey },
+      { binding: 11, kind: 'sampler' as const, samplerId: baked.samplerId },
+    ];
+    const matRes = this.source.ensureMaterial({
+      key: materialKey,
+      baseColor: this.supportsScene4Bgl ? fallbackBaseColor : [1, 1, 1, 1],
+      metallic: 0,
+      roughness: 0.85,
+      ...(this.supportsScene4Bgl
+        ? {
+            customCardCaptureShaderKey: shaders.cardKey,
+            customDeferredGbufferShaderKey: `${shaders.mainKey}:gbuf`,
+            customDeferredGbufferCompactShaderKey: `${shaders.mainKey}:gbuf:compact`,
+            customRtHitEvalShaderKey: isIds
+              ? TERRAIN_IDS_RT_HIT_EVAL_SHADER_KEY
+              : TERRAIN_WEIGHTS_RT_HIT_EVAL_SHADER_KEY,
+            customRtHitEvalExtraBindings: TERRAIN_RT_HIT_EVAL_EXTRA_BINDINGS,
+          }
+        : {
+            baseColorTextureKey: weightTexKey,
+            normalTextureKey: detailKey,
+          }),
+      customShaderKey: shaders.mainKey,
+      extraParams: extra,
+      customBindings: this.supportsScene4Bgl
+        ? [
+            { binding: 1, kind: 'texture', textureKey: weightTexKey },
+            { binding: 3, kind: 'texture', textureKey: detailKey },
+            ...bakedBindings,
+          ]
+        : bakedBindings,
+    });
+    return matRes.ok;
+  }
 
-    const meshChanged = cached === undefined || cached.meshRev !== revRes.value;
-    this.retireStaleTerrainSections(cached, meshChanged);
-
+  private refreshDynamicTerrainParams(
+    cached: TrackedTerrainAsset,
+    asset: TerrainAsset,
+    isIds: boolean,
+    defaultPeriod: number,
+    detail: {
+      readonly key: KernelResourceKey;
+      readonly period: number;
+      readonly strength: number;
+      readonly enabled: boolean;
+    },
+    shaders: { readonly mainKey: string; readonly cardKey: string },
+    baked: BakedTerrainLayerArrays,
+    lastMip: number,
+    uniformTime: number,
+    dynamicSig: string,
+  ): TrackedTerrainAsset | undefined {
+    if (cached.dynamicSig === dynamicSig) return cached;
     const sectionSpecs = buildTerrainAssetSectionSpecs(asset);
-
-    const trackedSections: TrackedTerrainSection[] = [];
     for (const spec of sectionSpecs) {
+      const sec = cached.sections[spec.sectionIndex];
+      if (sec === undefined) continue;
+      const extra = packTerrainSectionExtraParams(
+        asset,
+        spec.activeLayers,
+        isIds,
+        defaultPeriod,
+        detail,
+        lastMip,
+        uniformTime,
+      );
+      if (
+        !this.upsertTerrainSectionMaterial(
+          sec.materialKey,
+          sec.weightTexKey,
+          detail.key,
+          isIds,
+          sec.fallbackBaseColor ?? [0.42, 0.48, 0.32, 1],
+          shaders,
+          baked,
+          extra,
+        )
+      ) {
+        return undefined;
+      }
+    }
+    cached.dynamicSig = dynamicSig;
+    return cached;
+  }
+
+  private buildGpuTerrainSections(
+    registry: AssetRegistryLike,
+    asset: TerrainAsset,
+    keyNum: number,
+    meshRev: number,
+    meshChanged: boolean,
+    cached: TrackedTerrainAsset | undefined,
+    isIds: boolean,
+    defaultPeriod: number,
+    detail: {
+      readonly key: KernelResourceKey;
+      readonly period: number;
+      readonly strength: number;
+      readonly enabled: boolean;
+    },
+    shaders: { readonly mainKey: string; readonly cardKey: string },
+    layerInputs: readonly TerrainBakeLayerInput[],
+    baked: BakedTerrainLayerArrays,
+    lastMip: number,
+    uniformTime: number,
+    stateKey: string,
+  ): readonly TrackedTerrainSection[] | undefined {
+    const trackedSections: TrackedTerrainSection[] = [];
+    for (const spec of buildTerrainAssetSectionSpecs(asset)) {
       const { meshKey, weightTexKey } = resolveTerrainSectionResourceKeys(
         keyNum,
         spec.sectionIndex,
-        revRes.value,
+        meshRev,
         meshChanged,
         cached?.sections[spec.sectionIndex],
       );
-
       if (
         meshChanged &&
         !this.uploadTerrainSectionMeshAndWeights(
@@ -1952,49 +2093,129 @@ export class EcsTerrainSync {
       ) {
         return undefined;
       }
-
       const extra = packTerrainSectionExtraParams(
         asset,
         spec.activeLayers,
         isIds,
         defaultPeriod,
         detail,
+        lastMip,
+        uniformTime,
       );
-
       const materialKey = `ecs:terrain-mat:${keyNum}:s${spec.sectionIndex}:${stateKey}`;
-      const matRes = this.source.ensureMaterial({
-        key: materialKey,
-        baseColor: [1, 1, 1, 1],
-        metallic: 0,
-        roughness: 0.85,
-        baseColorTextureKey: weightTexKey,
-        normalTextureKey: detail.key,
-        customShaderKey: isIds ? TERRAIN_IDS_SHADER_KEY : TERRAIN_WEIGHTS_SHADER_KEY,
-        customCardCaptureShaderKey: isIds
-          ? TERRAIN_IDS_CARD_SHADER_KEY
-          : TERRAIN_WEIGHTS_CARD_SHADER_KEY,
-        extraParams: extra,
-        customBindings: [
-          { binding: 7, kind: 'texture', textureKey: baked.colorTexKey },
-          { binding: 8, kind: 'texture', textureKey: baked.normalHeightTexKey },
-          { binding: 9, kind: 'texture', textureKey: baked.ormTexKey },
-          { binding: 10, kind: 'texture', textureKey: baked.emissionTexKey },
-          { binding: 11, kind: 'sampler', samplerId: baked.samplerId },
-        ],
-      });
-      if (!matRes.ok) return undefined;
-
+      const fallbackBaseColor = computeTerrainFallbackBaseColor(layerInputs, spec.activeLayers);
+      if (
+        !this.upsertTerrainSectionMaterial(
+          materialKey,
+          weightTexKey,
+          detail.key,
+          isIds,
+          fallbackBaseColor,
+          shaders,
+          baked,
+          extra,
+        )
+      ) {
+        return undefined;
+      }
+      const prevSec = meshChanged ? undefined : cached?.sections[spec.sectionIndex];
       trackedSections.push({
         sectionIndex: spec.sectionIndex,
+        colStart: spec.colStart,
+        rowStart: spec.rowStart,
+        cols: spec.cols,
+        rows: spec.rows,
         meshKey,
         materialKey,
         weightTexKey,
+        fallbackBaseColor,
+        lodMeshKeys: prevSec?.lodMeshKeys ?? new Map(),
       });
     }
+    return trackedSections;
+  }
+
+  private ensureTerrainAsset(
+    registry: AssetRegistryLike,
+    handle: AssetHandle,
+    elapsedSeconds = 0,
+  ): TrackedTerrainAsset | undefined {
+    if (!this.ensureShadersAndDefaults()) return undefined;
+    const keyNum = Number(handle);
+    const revRes = registry.revision(handle);
+    if (!revRes.ok) return undefined;
+    const asset = readAssetSnapshot<TerrainAsset>(registry, handle);
+    if (asset === undefined || asset.kind !== 'terrain') return undefined;
+
+    if (!this.useGpuTerrain || this.baker === undefined) {
+      return this.ensurePortableTerrainAsset(registry, keyNum, revRes.value, asset);
+    }
+
+    const layerInputs = this.buildLayerBakeInputs(registry, asset);
+    const baked = this.baker.ensureBaked(keyNum, layerInputs);
+    if (baked === undefined) return undefined;
+
+    const detail = this.ensureDetailTexture(registry, asset);
+    const isIds = asset.materialEncoding?.kind === 'ids';
+    const shaders = this.ensureCustomSurfaceShaders(isIds, asset.surfaceWgsl);
+    if (shaders === undefined) return undefined;
+    const defaultPeriod = Math.max(
+      1,
+      (Math.max(2, asset.subsectionVertices) - 1) * Math.max(0.01, asset.spacing),
+    );
+    const periodSig = buildTerrainLayerPeriodSig(asset, defaultPeriod);
+    const stateKey = `${revRes.value}|${baked.version}|${isIds ? 'ids' : 'w'}|${detail.sig}|${periodSig}|${shaders.hash}`;
+    const uniformTime =
+      !this.supportsScene4Bgl && terrainCustomSurfaceUsesTime(asset.surfaceWgsl)
+        ? elapsedSeconds
+        : 0;
+    const dynamicSig = `${asset.surfaceParams?.join(',') ?? ''}|${uniformTime}`;
+    const lastMip = Math.max(0, baked.mipLevelCount - 1);
+
+    const cached = this.assetsByHandle.get(keyNum);
+    if (cached !== undefined && cached.stateKey === stateKey) {
+      return this.refreshDynamicTerrainParams(
+        cached,
+        asset,
+        isIds,
+        defaultPeriod,
+        detail,
+        shaders,
+        baked,
+        lastMip,
+        uniformTime,
+        dynamicSig,
+      );
+    }
+
+    const meshChanged = cached === undefined || cached.meshRev !== revRes.value;
+    this.retireStaleTerrainSections(cached, meshChanged);
+
+    const trackedSections = this.buildGpuTerrainSections(
+      registry,
+      asset,
+      keyNum,
+      revRes.value,
+      meshChanged,
+      cached,
+      isIds,
+      defaultPeriod,
+      detail,
+      shaders,
+      layerInputs,
+      baked,
+      lastMip,
+      uniformTime,
+      stateKey,
+    );
+    if (trackedSections === undefined) return undefined;
 
     const tracked: TrackedTerrainAsset = {
+      keyNum,
       meshRev: revRes.value,
+      maxLod: terrainMaxLodForSubsection(asset.subsectionVertices),
       stateKey,
+      dynamicSig,
       detailTexKey: detail.key,
       sections: trackedSections,
     };
@@ -2002,7 +2223,64 @@ export class EcsTerrainSync {
     return tracked;
   }
 
-  sync(world: World, upsertOut: KernelStandardRenderObjectInput[], removedOut: number[]): void {
+  private allocateSectionSynthId(entity: number, sectionIndex: number): number {
+    const k = `${entity}:${sectionIndex}`;
+    const existing = this.sectionSynthIds.get(k);
+    if (existing !== undefined) return existing;
+    const id = this.nextSyntheticId++;
+    this.sectionSynthIds.set(k, id);
+    return id;
+  }
+
+  private recordActiveDraw(
+    synthId: number,
+    meshKey: KernelResourceKey,
+    tx: number,
+    ty: number,
+    tz: number,
+    pvt?: readonly [number, number, number],
+  ): TrackedTerrainDraw {
+    const px = tx + (pvt?.[0] ?? 0);
+    const py = ty + (pvt?.[1] ?? 0);
+    const pz = tz + (pvt?.[2] ?? 0);
+    const existing = this.activeDraws.get(synthId);
+    if (existing === undefined) {
+      const m = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, px, py, pz, 1]);
+      const created: TrackedTerrainDraw = {
+        meshKey,
+        currModel: m,
+        prevModel: m.slice(),
+        moved: false,
+        meshChanged: false,
+      };
+      this.activeDraws.set(synthId, created);
+      return created;
+    }
+    if (existing.meshKey !== meshKey) {
+      existing.meshKey = meshKey;
+      existing.meshChanged = true;
+    }
+    if (
+      existing.currModel[12] !== px ||
+      existing.currModel[13] !== py ||
+      existing.currModel[14] !== pz
+    ) {
+      existing.currModel[12] = px;
+      existing.currModel[13] = py;
+      existing.currModel[14] = pz;
+      existing.moved = true;
+    }
+    return existing;
+  }
+
+  sync(
+    world: World,
+    upsertOut: KernelStandardRenderObjectInput[],
+    removedOut: number[],
+    cameraPos?: readonly [number, number, number],
+    preViewTranslation?: readonly [number, number, number],
+    elapsedSeconds = 0,
+  ): void {
     const registry = getWorldAssetRegistry(world);
     const seen = new Set<number>();
     if (registry !== undefined) {
@@ -2013,25 +2291,57 @@ export class EcsTerrainSync {
         q.value.forEach((row) => {
           const comp = row.get(terrainComp);
           const handle = comp.asset as unknown as AssetHandle;
-          const tracked = this.ensureTerrainAsset(registry, handle);
+          const tracked = this.ensureTerrainAsset(registry, handle, elapsedSeconds);
           if (tracked === undefined) return;
           const [tx, ty, tz] = readEntityTranslation(world, row.entity);
           const shadowRes = world.get(row.entity, TERRAIN_HOOKS.ShadowParticipation);
           const castShadow = shadowRes.ok ? shadowRes.value.cast !== false : true;
           const receiveShadow = shadowRes.ok ? shadowRes.value.receive !== false : true;
           const multiSection = tracked.sections.length > 1;
+          const forcedLod = comp.forcedLod ?? -1;
+          const useLod =
+            this.useGpuTerrain &&
+            tracked.maxLod > 0 &&
+            (forcedLod >= 0 || (multiSection && cameraPos !== undefined));
+          const assetForLod = useLod
+            ? readAssetSnapshot<TerrainAsset>(registry, handle)
+            : undefined;
+          if (
+            comp.lod0Diameter !== undefined &&
+            Number.isFinite(comp.lod0Diameter) &&
+            comp.lod0Diameter > 4 &&
+            !this.warnedCoarseLod0Entities.has(row.entity)
+          ) {
+            this.warnedCoarseLod0Entities.add(row.entity);
+            console.warn(
+              `[forgeax/terrain] Terrain.lod0Diameter=${comp.lod0Diameter} is a dimensionless screen threshold (larger = coarser, default 1; e.g. 0.5 keeps LOD 0 twice as far), not world metres. Omit lod0Diameter or use <= 2 for detailed foreground terrain.`,
+            );
+          }
+          const lodPlans =
+            assetForLod !== undefined
+              ? computeTerrainSectionLodPlan(
+                  assetForLod,
+                  [tx, ty, tz],
+                  cameraPos ?? [0, 0, 0],
+                  terrainLodDistanceScale(comp.lod0Diameter),
+                  forcedLod,
+                )
+              : undefined;
           for (const sec of tracked.sections) {
-            const synthId = multiSection
-              ? TERRAIN_ENTITY_BASE + ((row.entity & 0x000f_ffff) << 8) + (sec.sectionIndex & 0xff)
-              : TERRAIN_ENTITY_BASE + row.entity;
+            const synthId = this.allocateSectionSynthId(row.entity, sec.sectionIndex);
             seen.add(synthId);
-            const sig = `${sec.meshKey}|${sec.materialKey}|${tracked.stateKey}|${tx},${ty},${tz}|${castShadow}|${receiveShadow}`;
+            const plan = lodPlans?.[sec.sectionIndex];
+            const lod = plan?.lod ?? 0;
+            const seamMask = plan !== undefined ? terrainSectionSeamMask(lod, plan.neighbors) : 0;
+            const meshKey = this.resolveSectionLodMeshKey(assetForLod, tracked, sec, lod, seamMask);
+            this.recordActiveDraw(synthId, meshKey, tx, ty, tz, preViewTranslation);
+            const sig = `${meshKey}|${sec.materialKey}|${tracked.stateKey}|${tx},${ty},${tz}|${castShadow}|${receiveShadow}`;
             if (this.entitySigs.get(synthId) === sig) continue;
             this.entitySigs.set(synthId, sig);
             this.activeSyntheticIds.add(synthId);
             upsertOut.push({
               entityId: synthId,
-              meshKey: sec.meshKey,
+              meshKey,
               materialKey: sec.materialKey,
               worldMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, ty, tz, 1]),
               layerMask: 1,
@@ -2046,8 +2356,57 @@ export class EcsTerrainSync {
       if (!seen.has(prevId)) {
         removedOut.push(prevId);
         this.activeSyntheticIds.delete(prevId);
+        this.activeDraws.delete(prevId);
         this.entitySigs.delete(prevId);
       }
+    }
+    for (const [k, id] of this.sectionSynthIds) {
+      if (!seen.has(id)) this.sectionSynthIds.delete(k);
+    }
+  }
+
+  /**
+   * Emits rigid depth-prepass / velocity draws for active terrain sections so Reverse-Z
+   * `standard-depth-prepass`, HZB occlusion, HDRP SSAO, and TSR reprojection see real terrain depth.
+   * LOD/mesh transitions mark `untrackedDisp` so temporal history invalidates cleanly.
+   */
+  collectVelocityDraws(
+    getMeshRec: (k: KernelResourceKey) => VelocityMeshRecordInput | undefined,
+    scopeKey: (k: KernelResourceKey) => KernelResourceKey,
+    out: SceneVelocityDrawItem[],
+  ): void {
+    for (const draw of this.activeDraws.values()) {
+      const rec = getMeshRec(scopeKey(draw.meshKey)) ?? getMeshRec(draw.meshKey);
+      if (rec === undefined) continue;
+      out.push(
+        assembleVelocityDrawItem(
+          rec,
+          draw.currModel,
+          draw.prevModel,
+          draw.moved,
+          true,
+          undefined,
+          undefined,
+          1,
+          undefined,
+          'back',
+          draw.meshChanged,
+          {
+            reactive: 0,
+            hasPixelAnimation: false,
+            materialClass: 2,
+            forwardOnlyInDeferred: true,
+          },
+        ),
+      );
+    }
+  }
+
+  resetVelocityHistory(): void {
+    for (const draw of this.activeDraws.values()) {
+      draw.prevModel.set(draw.currModel);
+      draw.moved = false;
+      draw.meshChanged = false;
     }
   }
 
@@ -2057,6 +2416,13 @@ export class EcsTerrainSync {
 
   notifyFrameSubmitted(): void {
     this.baker?.notifyFrameSubmitted();
+    for (const draw of this.activeDraws.values()) {
+      if (draw.moved) {
+        draw.prevModel.set(draw.currModel);
+        draw.moved = false;
+      }
+      draw.meshChanged = false;
+    }
   }
 
   hasComponents(world: World): boolean {
@@ -2077,10 +2443,16 @@ export class EcsTerrainSync {
 
   clear(): void {
     this.baker?.dispose();
+    for (const key of this.customSurfaceShaderKeys) {
+      this.source.removeCustomShader?.(key);
+    }
+    this.customSurfaceShaderKeys.clear();
     this.assetsByHandle.clear();
     this.uploadedDetailRevs.clear();
     this.placeholderEncodedTextures.clear();
     this.activeSyntheticIds.clear();
+    this.sectionSynthIds.clear();
+    this.activeDraws.clear();
     this.entitySigs.clear();
     this.shadersRegistered = false;
   }

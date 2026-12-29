@@ -23,7 +23,16 @@ const WASM_ARTIFACTS = [
   {
     packageName: '@forgeax/engine-render-wasm',
     directory: 'render-wasm',
-    files: ['render_wasm.js', 'render_wasm_bg.wasm'],
+    files: [
+      'render_wasm.js',
+      'render_wasm_bg.wasm',
+      'webgpu/render_wasm.js',
+      'webgpu/render_wasm_bg.wasm',
+      'webgl2/render_wasm.js',
+      'webgl2/render_wasm_bg.wasm',
+      'composer/render_wasm.js',
+      'composer/render_wasm_bg.wasm',
+    ],
   },
   {
     packageName: '@forgeax/engine-fbx',

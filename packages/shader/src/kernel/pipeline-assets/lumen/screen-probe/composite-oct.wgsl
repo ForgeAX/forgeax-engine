@@ -12,11 +12,27 @@ __FX_TPL_0__
 @group(0) @binding(4) var<storage, read_write> sp_probe_hdr1: array<vec4<f32>>;
 @group(0) @binding(5) var out_sp_oct: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var<storage, read> sp_adaptive_tile: array<u32>;
+@group(0) @binding(7) var out_sp_hit_dist: texture_storage_2d<r8unorm, write>;
 
 // UE 5.9.0 LumenScreenProbeFiltering.usf:79-85,118:
-// Post-weight MaxRayIntensity = 10.0, MaxValuePerThread / MaxRayIntensity (~6.71e6 -> 6.0e6 safe headroom).
+// Post-weight MaxRayIntensity = 10.0; scale 2^18 keeps worst-case 256-ray 16x16 scatter well under u32 max.
 const SP_MAX_RAY_INTENSITY: f32 = 10.0;
-const SP_RAD_FIXED_SCALE: f32 = 6000000.0;
+const SP_RAD_FIXED_SCALE: f32 = 262144.0;
+
+fn sp_tile_jitter(frame_u: u32, tile_size: i32) -> vec2<i32> {
+  let s = lumen_sobol8(frame_u);
+  return clamp(vec2<i32>(floor(s * f32(tile_size))), vec2<i32>(0), vec2<i32>(tile_size - 1));
+}
+
+// UE 5.9.0 LumenScreenProbeTracingCommon.ush:49 EncodeProbeHitDistanceForFiltering:
+// 0.0 encodes invalid/uncovered texels; valid hit distances use sqrt encoding in [1/255, 1.0]
+// for high near-field precision in read-only r8unorm across all spatial filter passes.
+fn sp_encode_hit_dist(hit_dist: f32, max_dist: f32) -> f32 {
+  if (hit_dist < 0.0) {
+    return 0.0;
+  }
+  return clamp(sqrt(saturate(hit_dist / max(max_dist, 1e-4))), 1.0 / 255.0, 1.0);
+}
 
 var<workgroup> wg_acc_r: array<atomic<u32>, 256>;
 var<workgroup> wg_acc_g: array<atomic<u32>, 256>;
@@ -53,22 +69,26 @@ fn cs_main(
   let probe_idx = u32(pc.y * grid_w + pc.x);
   let total_probes = uniform_count + min(sp_ctrl[1], max_adaptive);
   let flat = lid.y * 8u + lid.x;
+  let frame_u = u32(u_lumen.screen_frame.z);
+  let max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
 
   if (probe_idx >= total_probes) {
     for (var sub = 0u; sub < sub_total; sub = sub + 1u) {
       let ox = (sub & 1u) * 8u + lid.x;
       let oy = (sub >> 1u) * 8u + lid.y;
-      textureStore(out_sp_oct, pc * oct_i + vec2<i32>(i32(ox), i32(oy)), vec4<f32>(0.0));
+      let oct_px = pc * oct_i + vec2<i32>(i32(ox), i32(oy));
+      textureStore(out_sp_oct, oct_px, vec4<f32>(0.0));
+      textureStore(out_sp_hit_dist, oct_px, vec4<f32>(0.0));
     }
     return;
   }
   var tile_c = pc;
   if (probe_idx >= uniform_count) {
     let packed_px = sp_adaptive_tile[probe_idx - uniform_count];
-    tile_c = vec2<i32>(
-      i32((packed_px & 0xffffu) / tile_size_u),
-      i32(((packed_px >> 16u) & 0xffffu) / tile_size_u),
-    );
+    let apx = vec2<i32>(i32(packed_px & 0xffffu), i32((packed_px >> 16u) & 0xffffu));
+    let tile_size = i32(tile_size_u);
+    let tile_jit = sp_tile_jitter(frame_u, tile_size);
+    tile_c = clamp((apx - tile_jit) / tile_size, vec2<i32>(0), vec2<i32>(grid_w - 1, grid_h - 1));
   }
 
   for (var sub = 0u; sub < sub_total; sub = sub + 1u) {
@@ -77,7 +97,7 @@ fn cs_main(
     atomicStore(&wg_acc_g[slot], 0u);
     atomicStore(&wg_acc_b[slot], 0u);
     atomicStore(&wg_acc_w[slot], 0u);
-    atomicStore(&wg_min_t[slot], 65535u);
+    atomicStore(&wg_min_t[slot], bitcast<u32>(max_dist));
   }
   if (flat == 0u) {
     atomicStore(&wg_moving_cnt, 0u);
@@ -87,9 +107,7 @@ fn cs_main(
   workgroupBarrier();
 
   let base_valid = floor(wg_hdr1.w + 0.001);
-  let max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
   if (base_valid >= 0.5) {
-    let frame_u = u32(u_lumen.screen_frame.z);
     let texel_center = lumen_probe_texel_center(tile_c, frame_u);
     let bn = lumen_upsample_blue_noise(tile_c + vec2<i32>(29, 47), frame_u + 4u);
     for (var sub = 0u; sub < sub_total; sub = sub + 1u) {
@@ -104,8 +122,10 @@ fn cs_main(
         let mip_size = oct_f * f32(1u << shift);
         let sample_weight = (oct_f / mip_size) * (oct_f / mip_size);
 
-        let tr = sp_trace_rad[ray_slot];
-        let hit_t = abs(tr.a);
+        let tr_raw = sp_trace_rad[ray_slot];
+        let tr = vec4<f32>(lumen_sanitize_rgb(tr_raw.rgb), tr_raw.a);
+        let tr_a_finite = (tr.a >= -1e30) && (tr.a <= 1e30);
+        let hit_t = select(0.0, clamp(abs(tr.a), 0.0, max_dist), tr_a_finite);
         if (hit_t > 1e-4) {
           atomicAdd(&wg_traced_cnt, 1u);
           if (tr.a < 0.0) {
@@ -121,11 +141,14 @@ fn cs_main(
           // multiplying by sample_weight so subdivided rays (weight 0.25) preserve 4x energy.
           let weighted_rad = max(tr.rgb, vec3<f32>(0.0)) * sample_weight;
           let w_rad = lumen_clamp_ray_intensity(weighted_rad, SP_MAX_RAY_INTENSITY);
-          atomicAdd(&wg_acc_r[p_idx], u32(w_rad.r * SP_RAD_FIXED_SCALE + 0.5));
-          atomicAdd(&wg_acc_g[p_idx], u32(w_rad.g * SP_RAD_FIXED_SCALE + 0.5));
-          atomicAdd(&wg_acc_b[p_idx], u32(w_rad.b * SP_RAD_FIXED_SCALE + 0.5));
+          let q_r = u32(clamp(w_rad.r * SP_RAD_FIXED_SCALE + 0.5, 0.0, 16777216.0));
+          let q_g = u32(clamp(w_rad.g * SP_RAD_FIXED_SCALE + 0.5, 0.0, 16777216.0));
+          let q_b = u32(clamp(w_rad.b * SP_RAD_FIXED_SCALE + 0.5, 0.0, 16777216.0));
+          atomicAdd(&wg_acc_r[p_idx], q_r);
+          atomicAdd(&wg_acc_g[p_idx], q_g);
+          atomicAdd(&wg_acc_b[p_idx], q_b);
           atomicAdd(&wg_acc_w[p_idx], 1u);
-          atomicMin(&wg_min_t[p_idx], u32(clamp(hit_t / max_dist, 0.002, 1.0) * 65535.0));
+          atomicMin(&wg_min_t[p_idx], bitcast<u32>(clamp(hit_t, 0.0, max_dist)));
         }
       }
     }
@@ -141,6 +164,7 @@ fn cs_main(
     let any_valid = atomicLoad(&wg_acc_w[p_idx]) > 0u;
     if (base_valid < 0.5 || !any_valid) {
       textureStore(out_sp_oct, oct_px, vec4<f32>(0.0));
+      textureStore(out_sp_hit_dist, oct_px, vec4<f32>(0.0));
     } else {
       let curr_rad = vec3<f32>(
         f32(atomicLoad(&wg_acc_r[p_idx])),
@@ -148,9 +172,12 @@ fn cs_main(
         f32(atomicLoad(&wg_acc_b[p_idx])),
       ) * inv_scale;
       let quant_rad = lumen_quantize_fp16(curr_rad, lumen_ign(vec2<f32>(oct_px), u_lumen.screen_frame.z));
-      let min_hit_norm = clamp(f32(atomicLoad(&wg_min_t[p_idx])) / 65535.0, 0.002, 1.0);
-      // Pure current-frame probe radiance (NO probe-level 0.5 recursive EMA!).
-      textureStore(out_sp_oct, oct_px, vec4<f32>(quant_rad, min_hit_norm));
+      let min_hit_dist = bitcast<f32>(atomicLoad(&wg_min_t[p_idx]));
+      let enc_hit_dist = sp_encode_hit_dist(min_hit_dist, max_dist);
+      // Pure current-frame probe radiance with strict valid flag in .a (0.0 / 1.0);
+      // sqrt-encoded hit distance is stored once in separate read-only r8unorm out_sp_hit_dist.
+      textureStore(out_sp_oct, oct_px, vec4<f32>(quant_rad, 1.0));
+      textureStore(out_sp_hit_dist, oct_px, vec4<f32>(enc_hit_dist, 0.0, 0.0, 1.0));
     }
   }
 

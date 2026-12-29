@@ -1,12 +1,11 @@
-import {
-  MATERIAL_UBO_FLOATS,
-  packMaterialParams,
-  prefilterEnvironmentCubemapRgba16f,
-} from '@forgeax/engine-shader/kernel-srp';
+import { MATERIAL_UBO_FLOATS, packMaterialParams } from '@forgeax/engine-shader/kernel-srp';
+import { prefilterEnvironmentCubemapRgba16f } from '@forgeax/engine-shader/srp-ibl-pmrem';
 import { describe, expect, it } from 'vitest';
 import { KernelRenderGraphBuilder } from '../graph/builder.js';
+import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
 import {
   buildKernel4BglCustomSurfaceWgsl,
+  buildKernel4BglPbrWgsl,
   WGSL_KERNEL_4BGL_GBUFFER,
   WGSL_KERNEL_4BGL_PBR,
   WGSL_KERNEL_4BGL_PBR_SKINNED,
@@ -17,6 +16,7 @@ import {
   KERNEL_WGSL_PBR_BRDF,
   KERNEL_WGSL_PERTURB_NORMAL_ARB,
 } from '../pipeline/shared-shaders.js';
+import { physicalMaterialExtensionsPlugin } from '../plugins/physical-material-extensions.js';
 
 describe('PBR & pipeline asset-parity remediation invariants', () => {
   it('negates T and B on backfaces and uses V2P-P1-1 Gram-Schmidt re-orthogonalized TBN in decode_tangent_normal', () => {
@@ -111,10 +111,12 @@ describe('PBR & pipeline asset-parity remediation invariants', () => {
       mipLevelCount: 0,
     });
     expect(res.ok).toBe(true);
-    expect(WGSL_KERNEL_4BGL_PBR).toContain('standardRefraction(');
-    expect(WGSL_KERNEL_4BGL_PBR).toContain('standardTransmissionThickness(');
-    expect(WGSL_KERNEL_4BGL_PBR).toContain('standardBeerAttenuation(');
-    expect(WGSL_KERNEL_4BGL_PBR).toContain('sampleStandardTransmissionBackdrop(');
+    mountRenderPluginsSync(new RenderPluginSlotRegistry(), [physicalMaterialExtensionsPlugin]);
+    const pbrWgsl = buildKernel4BglPbrWgsl();
+    expect(pbrWgsl).toContain('standardRefraction(');
+    expect(pbrWgsl).toContain('standardTransmissionThickness(');
+    expect(pbrWgsl).toContain('standardBeerAttenuation(');
+    expect(pbrWgsl).toContain('sampleStandardTransmissionBackdrop(');
   });
 
   it('allows custom vsExtraVaryingsWgsl without adding extraVaryings entries and retains UE 4x4 PMREM irradiance mip', () => {

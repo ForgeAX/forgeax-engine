@@ -2,6 +2,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { Camera, DirectionalLight, perspective, TONEMAP_ACES_FILMIC } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -33,7 +34,11 @@ describe('kernel compat renderer: GPU pass timing availability and asset ownersh
 
     // 1. Disabled (gpuPassTiming omitted)
     const disabledHost = (
-      await createKernelCompatRenderer(null, { width: 32, height: 32 })
+      await createKernelCompatRenderer(null, {
+        renderPlugins: [standard3dBrowserPlugin()],
+        width: 32,
+        height: 32,
+      })
     ).unwrap();
     const disabledLease = disabledHost.renderer.attach(world).unwrap();
     const disabledReceipt = disabledHost.renderer
@@ -51,6 +56,7 @@ describe('kernel compat renderer: GPU pass timing availability and asset ownersh
     // 2. Invalid options (retentionFrames out of bounds)
     const invalidHost = (
       await createKernelCompatRenderer(null, {
+        renderPlugins: [standard3dBrowserPlugin()],
         width: 32,
         height: 32,
         gpuPassTiming: { retentionFrames: 99 },
@@ -72,6 +78,7 @@ describe('kernel compat renderer: GPU pass timing availability and asset ownersh
     // 3. Valid options on a device with timestamp queries
     const enabledHost = (
       await createKernelCompatRenderer(null, {
+        renderPlugins: [standard3dBrowserPlugin()],
         width: 32,
         height: 32,
         gpuPassTiming: { maxPassesPerFrame: 32, retentionFrames: 4 },
@@ -89,7 +96,13 @@ describe('kernel compat renderer: GPU pass timing availability and asset ownersh
   });
 
   it('disposes owned AssetRegistry on renderer.dispose() while leaving injected options.assets intact', async () => {
-    const ownedHost = (await createKernelCompatRenderer(null, { width: 32, height: 32 })).unwrap();
+    const ownedHost = (
+      await createKernelCompatRenderer(null, {
+        renderPlugins: [standard3dBrowserPlugin()],
+        width: 32,
+        height: 32,
+      })
+    ).unwrap();
     const ownedHandle = ownedHost.assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
     expect(ownedHost.assets.read(ownedHandle).ok).toBe(true);
     await ownedHost.renderer.dispose();
@@ -99,6 +112,7 @@ describe('kernel compat renderer: GPU pass timing availability and asset ownersh
     const externalAssets = new AssetRegistry();
     const borrowedHost = (
       await createKernelCompatRenderer(null, {
+        renderPlugins: [standard3dBrowserPlugin()],
         assets: externalAssets,
         width: 32,
         height: 32,

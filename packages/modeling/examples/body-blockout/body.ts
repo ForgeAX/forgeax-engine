@@ -1,5 +1,5 @@
 import { type Drawing, resolveCurveSpec } from '@forgeax/engine-modeling/recipes';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { attachDrawing, intersectThreeView, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { CAR, FRONT_TIRE_DIAMETER, REAR_TIRE_DIAMETER } from '../mech-gt/proportions.ts';

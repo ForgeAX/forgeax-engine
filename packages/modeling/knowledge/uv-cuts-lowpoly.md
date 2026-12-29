@@ -186,7 +186,7 @@ gives straight strips that pack tightly.
 ## Runnable shape (examples/wheel-uv)
 
 ```ts
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 
 // tire: a revolved section; first a box projection (overlapping "before" state)
 tire.uv.project({ mode: 'box', scale: 2 });

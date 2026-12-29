@@ -59,7 +59,41 @@ mod wire_descriptors {
         pub vertex_count: u32,
     }
 
-    #[derive(Debug, Clone, Deserialize)]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Debug, Clone, Copy, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsMeshCardBounds {
+        pub min: [f32; 3],
+        pub max: [f32; 3],
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Debug, Clone, Copy, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsMeshCardProjection {
+        pub origin: [f32; 3],
+        pub u: [f32; 3],
+        pub v: [f32; 3],
+        pub n: [f32; 3],
+        pub width: f32,
+        pub height: f32,
+        pub depth: f32,
+        #[serde(default)]
+        pub is_split_layer: Option<bool>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsMeshCardLayout {
+        pub bounds: JsMeshCardBounds,
+        #[serde(default)]
+        pub cards: Vec<JsMeshCardProjection>,
+        #[serde(default)]
+        pub mostly_two_sided: bool,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct JsMeshDesc {
         pub vertex_layout_id: u32,
@@ -74,6 +108,13 @@ mod wire_descriptors {
         #[serde(default)]
         pub vertex_streams: Vec<JsMeshVertexStreamDesc>,
         pub label: Option<String>,
+        #[cfg(not(any(
+            target_arch = "wasm32",
+            feature = "wasm-webgl",
+            feature = "wasm-webgpu"
+        )))]
+        #[serde(default)]
+        pub card_layout: Option<JsMeshCardLayout>,
     }
 
     #[derive(Debug, Clone, Default, Deserialize)]
@@ -390,6 +431,12 @@ mod wire_descriptors {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use wire_descriptors::{
+    JsMeshCardBounds as NativeMeshCardBounds, JsMeshCardLayout as NativeMeshCardLayout,
+    JsMeshCardProjection as NativeMeshCardProjection,
+};
+
 // The JS wire names also appear in serde validation errors. Native callers use the same values.
 pub use wire_descriptors::{
     JsBlendComponent as NativeBlendComponent, JsBlendState as NativeBlendState,
@@ -516,6 +563,7 @@ pub struct NativeThreadStats {
     pub shader_f16: bool,
     pub ray_query: bool,
     pub texture_atomic64: bool,
+    pub float16_storage_load_mask: u32,
     pub max_blas_primitive_count: u32,
     pub supports_fused_native_ui_bg: bool,
     pub max_blas_geometry_count: u32,
@@ -523,7 +571,11 @@ pub struct NativeThreadStats {
     pub rt_blas_count: u32,
     pub rt_compacted_blas_count: u32,
     pub rt_tlas_instance_count: u32,
+    pub rt_far_field_instance_count: u32,
     pub rt_triangle_count: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub surface_cache: crate::surface_cache::SurfaceCacheStats,
+    pub skinned_rt: crate::rt_skinning::SkinnedRtStats,
 }
 
 pub(crate) const TEXTURE_FORMAT_R64_UINT: u8 = 43;
@@ -606,6 +658,8 @@ pub fn parse_texture_format(name: &str) -> wgpu::TextureFormat {
         "r8unorm" => wgpu::TextureFormat::R8Unorm,
         "rg8unorm" => wgpu::TextureFormat::Rg8Unorm,
         "r16float" => wgpu::TextureFormat::R16Float,
+        "r16unorm" => wgpu::TextureFormat::R16Unorm,
+        "r16snorm" => wgpu::TextureFormat::R16Snorm,
         "rg16float" => wgpu::TextureFormat::Rg16Float,
         "r32float" => wgpu::TextureFormat::R32Float,
         "rg32float" => wgpu::TextureFormat::Rg32Float,
@@ -667,6 +721,8 @@ pub fn format_to_webgpu_str(format: wgpu::TextureFormat) -> &'static str {
         wgpu::TextureFormat::R8Unorm => "r8unorm",
         wgpu::TextureFormat::Rg8Unorm => "rg8unorm",
         wgpu::TextureFormat::R16Float => "r16float",
+        wgpu::TextureFormat::R16Unorm => "r16unorm",
+        wgpu::TextureFormat::R16Snorm => "r16snorm",
         wgpu::TextureFormat::Rg16Float => "rg16float",
         wgpu::TextureFormat::R32Float => "r32float",
         wgpu::TextureFormat::Rg32Float => "rg32float",
@@ -711,7 +767,10 @@ pub fn format_to_webgpu_str(format: wgpu::TextureFormat) -> &'static str {
 pub fn bytes_per_pixel(format: wgpu::TextureFormat) -> u32 {
     match format {
         wgpu::TextureFormat::R8Unorm => 1,
-        wgpu::TextureFormat::Rg8Unorm | wgpu::TextureFormat::R16Float => 2,
+        wgpu::TextureFormat::Rg8Unorm
+        | wgpu::TextureFormat::R16Float
+        | wgpu::TextureFormat::R16Unorm
+        | wgpu::TextureFormat::R16Snorm => 2,
         wgpu::TextureFormat::Rgba8Unorm
         | wgpu::TextureFormat::Rgba8UnormSrgb
         | wgpu::TextureFormat::Bgra8Unorm
@@ -966,5 +1025,15 @@ mod sampler_anisotropy_tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn r16unorm_and_r16snorm_format_roundtrip_and_bpp() {
+        assert_eq!(parse_texture_format("r16unorm"), wgpu::TextureFormat::R16Unorm);
+        assert_eq!(parse_texture_format("r16snorm"), wgpu::TextureFormat::R16Snorm);
+        assert_eq!(format_to_webgpu_str(wgpu::TextureFormat::R16Unorm), "r16unorm");
+        assert_eq!(format_to_webgpu_str(wgpu::TextureFormat::R16Snorm), "r16snorm");
+        assert_eq!(bytes_per_pixel(wgpu::TextureFormat::R16Unorm), 2);
+        assert_eq!(bytes_per_pixel(wgpu::TextureFormat::R16Snorm), 2);
     }
 }

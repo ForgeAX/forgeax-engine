@@ -10,9 +10,16 @@ import {
 } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import type { TextureAsset } from '@forgeax/engine-types';
+import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { createRenderer } from '../createRenderer';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
+
+async function createRenderer(...args: Parameters<typeof constructRuntimeRendererHost>) {
+  const r = await constructRuntimeRendererHost(...args);
+  return r.ok ? ok(r.value.renderer) : r;
+}
+
 import { testAssets } from './helpers/runtime-assets';
 
 function required<T>(

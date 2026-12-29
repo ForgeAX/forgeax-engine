@@ -39,3 +39,70 @@ it('rejects foreign, unsupported, truncated and over-long batches', () => {
   long.set(fixture);
   expect(() => decodeWindowEventBatch(long)).toThrow(RangeError);
 });
+
+it('decodes single no-field redraw batches as fresh mutable objects and validates opcodes', () => {
+  const redraw = Uint8Array.from([0x46, 0x58, 0x45, 0x31, 1, 1, 0, 0, 0, 4, 0, 0, 0, 0]);
+  const a = decodeWindowEventBatch(redraw);
+  const b = decodeWindowEventBatch(redraw);
+  expect(a).toEqual([{ kind: 'redraw' }]);
+  expect(a).not.toBe(b);
+  expect(a[0]).not.toBe(b[0]);
+  expect(() =>
+    decodeWindowEventBatch(
+      Uint8Array.from([0x46, 0x58, 0x45, 0x31, 1, 1, 0, 0, 0, 250, 0, 0, 0, 0]),
+    ),
+  ).toThrow(TypeError);
+  expect(() =>
+    decodeWindowEventBatch(Uint8Array.from([0x46, 0x58, 0x45, 0x31, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0])),
+  ).toThrow(RangeError);
+});
+
+it('decodes f64 and custom-opcode string events accurately via lazy DataView', () => {
+  const custom = new TextEncoder().encode('custom');
+  const buf = new ArrayBuffer(9 + 1 + 4 + custom.length + 4 + 16);
+  const bytes = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  bytes.set([0x46, 0x58, 0x45, 0x31, 1], 0);
+  dv.setUint32(5, 1, true);
+  let off = 9;
+  bytes[off++] = 0; // custom opcode string
+  dv.setUint32(off, custom.length, true);
+  off += 4;
+  bytes.set(custom, off);
+  off += custom.length;
+  // bit 13 (x) and bit 14 (y) are f64 fields
+  dv.setUint32(off, (1 << 13) | (1 << 14), true);
+  off += 4;
+  dv.setFloat64(off, 12.5, true);
+  off += 8;
+  dv.setFloat64(off, -34.25, true);
+  expect(decodeWindowEventBatch(bytes)).toEqual([{ kind: 'custom', x: 12.5, y: -34.25 }]);
+  // Non-zero byteOffset view (including unaligned f64 offset) must match identically.
+  const padded = new Uint8Array(bytes.byteLength + 9);
+  padded.fill(0x7c);
+  padded.set(bytes, 3);
+  expect(decodeWindowEventBatch(padded.subarray(3, 3 + bytes.byteLength))).toEqual([
+    { kind: 'custom', x: 12.5, y: -34.25 },
+  ]);
+  // Every strict truncation prefix of a valid batch must throw RangeError, never TypeError.
+  for (let len = 0; len < bytes.byteLength; len++) {
+    expect(() => decodeWindowEventBatch(padded.subarray(3, 3 + len))).toThrow(RangeError);
+  }
+});
+
+it('throws RangeError for truncated valid FXE1 prefixes and TypeError for invalid magic/version', () => {
+  const validRedraw = Uint8Array.from([0x46, 0x58, 0x45, 0x31, 1, 1, 0, 0, 0, 4, 0, 0, 0, 0]);
+  const padded = new Uint8Array(validRedraw.length + 9);
+  padded.fill(0x7c);
+  padded.set(validRedraw, 3);
+  for (let len = 0; len < validRedraw.length; len++) {
+    expect(() => decodeWindowEventBatch(padded.subarray(3, 3 + len))).toThrow(RangeError);
+  }
+  expect(() => decodeWindowEventBatch(Uint8Array.from([0x41]))).toThrow(TypeError);
+  expect(() => decodeWindowEventBatch(Uint8Array.from([0x46, 0x58, 0x45, 0x31, 2]))).toThrow(
+    TypeError,
+  );
+  expect(decodeWindowEventBatch(padded.subarray(3, 3 + validRedraw.length))).toEqual([
+    { kind: 'redraw' },
+  ]);
+});

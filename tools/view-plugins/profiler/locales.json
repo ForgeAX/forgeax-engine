@@ -1,0 +1,12 @@
+{
+  "en": {
+    "liveRecordBusy": "Another live diagnostic capture is in progress",
+    "budget60Fps": "16.6ms (60fps)",
+    "crossThreadSelfNote": "Self sums exclusive phase durations across threads (App + Render) and may exceed frame wall time."
+  },
+  "zh": {
+    "liveRecordBusy": "另一项在线诊断正在进行",
+    "budget60Fps": "16.6ms (60fps)",
+    "crossThreadSelfNote": "独占耗时按跨线程（App + Render）阶段独占累加，可能略大于单帧墙钟总耗时。"
+  }
+}

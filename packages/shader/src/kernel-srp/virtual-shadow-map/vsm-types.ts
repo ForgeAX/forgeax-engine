@@ -75,8 +75,12 @@ export const VSM_WINDOW_TEXELS = VSM_WINDOW_PAGES * VSM_PAGE_SIZE;
 
 /** Default bounded physical page pool capacity (`1024` pages = `64 MiB`, auto-clamped to device/pool limits). */
 export const VSM_DEFAULT_MAX_PHYSICAL_PAGES = 1024;
-/** Hard upper cap on physical page slots (`4,096` pages = `256 MiB`, subject to device limits). */
-export const VSM_HARD_MAX_PHYSICAL_PAGES = 4096;
+export {
+  isVirtualShadowMapOptionEnabled,
+  VSM_HARD_MAX_PHYSICAL_PAGES,
+} from '../feature-keys.js';
+
+import { isVirtualShadowMapOptionEnabled, VSM_HARD_MAX_PHYSICAL_PAGES } from '../feature-keys.js';
 /** Default near-layer world-space coverage width in meters (`64m` -> `0.50m/page`, `~3.9 mm/texel`). */
 export const VSM_DEFAULT_FIRST_LEVEL_EXTENT = 64;
 /** Default ratio of middle-layer extent to near-layer extent in 3-level mode (`2.0` -> `64m` for `32m` near). */
@@ -759,14 +763,6 @@ export interface VirtualShadowMapFrameDiagnostics {
   readonly lifecycle: VirtualShadowMapLifecycleTelemetry;
   readonly buffers?: VirtualShadowMapInspectionBuffers | undefined;
   readonly lastCompletedGpuTelemetry?: VirtualShadowMapGpuTelemetry | undefined;
-}
-
-export function isVirtualShadowMapOptionEnabled(
-  opt: boolean | VirtualShadowMapOptions | undefined,
-): boolean {
-  if (typeof opt === 'boolean') return opt;
-  if (opt !== undefined && typeof opt === 'object') return opt.enabled !== false;
-  return false;
 }
 
 function clampFiniteInt(raw: number | undefined, fallback: number, lo: number, hi: number): number {

@@ -750,6 +750,49 @@ export function validateDeviceMaterialAdmission(
   }
   return undefined;
 }
+function isCustomPassProgramModule(mod: string | undefined): boolean {
+  return (
+    typeof mod === 'string' &&
+    mod.length > 0 &&
+    !mod.startsWith('forgeax::') &&
+    !mod.startsWith('forgeax_material::')
+  );
+}
+function hasCustomSurfaceSourceTemplate(
+  asset: MaterialAsset,
+  proj: MaterialProjectionLike,
+): boolean {
+  if (hasInlineSurfaceWgsl(asset)) return true;
+  const direct = (
+    asset as { readonly surface?: { readonly module?: string; readonly model?: string } }
+  ).surface;
+  if (typeof direct?.model === 'string' && direct.model.length > 0) return true;
+  if (typeof direct?.module === 'string' && !BUILTIN_SURFACE_MODULES.has(direct.module)) {
+    return true;
+  }
+  for (const pass of asset.passes ?? []) {
+    const slot = pass.program?.moduleSlots?.surface;
+    if (typeof slot === 'string' && !BUILTIN_SURFACE_MODULES.has(slot)) return true;
+    if (isCustomPassProgramModule(pass.program?.module)) return true;
+  }
+  const projectSources = proj.sourceTemplate?.sources?.project;
+  return projectSources !== undefined && Object.keys(projectSources).length > 0;
+}
+function isWebGpu4BglSourceTemplateEligible(
+  asset: MaterialAsset,
+  proj: MaterialProjectionLike,
+  device: Pick<MaterialCookRasterContextLike, 'backend' | 'capability'>,
+  hasNativeCustomShader?: boolean,
+): boolean {
+  if (
+    proj.sourceTemplate === undefined ||
+    device.backend === 'webgl2' ||
+    device.capability === 'uniform-fallback'
+  ) {
+    return false;
+  }
+  return hasNativeCustomShader ?? hasCustomSurfaceSourceTemplate(asset, proj);
+}
 export function validateDeviceMaterialSlotForProjection(
   proj: MaterialProjectionLike,
   guid: string | undefined,
@@ -759,7 +802,11 @@ export function validateDeviceMaterialSlotForProjection(
   geometry: 'mesh' | 'skinned',
   vertexColorAvailable: boolean,
   hooks?: MaterialSelectionHooks,
+  hasNativeCustomShader?: boolean,
 ): UncookedMaterialFailure | undefined {
+  if (isWebGpu4BglSourceTemplateEligible(asset, proj, device, hasNativeCustomShader)) {
+    return undefined;
+  }
   for (const pass of activeColorRasterPasses(asset)) {
     if (passHasDeviceCompatibleProgram(proj, pass.name, device, geometry, vertexColorAvailable)) {
       continue;
@@ -1118,19 +1165,22 @@ function ensureBridgeDefaultMaterial(
   }
   return key;
 }
-export function resolveBridgeSubmeshMaterials<TWorld>(
+export function writeBridgeSubmeshMaterials<TWorld>(
   params: BridgeSubmeshMaterialResolveParams<TWorld>,
-): { readonly matKeys: KernelResourceKey[]; readonly rawMatKeys: number[] } {
-  if (params.autoSyncAssets && !params.meshPrepared)
+  outMatKeys: KernelResourceKey[],
+  outRawMatKeys: number[],
+): void {
+  if (params.autoSyncAssets && !params.meshPrepared) {
     params.assetBridge?.ensureMesh(params.world, params.meshHandle);
+  }
   const subMeta: readonly KernelBridgeSubmeshMeta[] | undefined =
     params.assetBridge?.getMeshSubmeshMeta(params.meshKey);
   const defs = params.assetBridge?.getMeshDefaultMaterials(params.meshKey);
   // Slot defaults may include materials used only by a finer cut. Emit one row per
   // published section and look up its material by slot, even for a sparse slot set.
   const subCount = Math.max(1, subMeta?.length ?? defs?.length ?? 0);
-  const matKeys: KernelResourceKey[] = [];
-  const rawMatKeys: number[] = [];
+  outMatKeys.length = subCount;
+  outRawMatKeys.length = subCount;
   for (let subIdx = 0; subIdx < subCount; subIdx++) {
     const slotIdx = subMeta?.[subIdx]?.materialSlotIndex ?? subIdx;
     const replicaSlot = params.replicaResolver?.(params.entityNum, slotIdx);
@@ -1139,35 +1189,41 @@ export function resolveBridgeSubmeshMaterials<TWorld>(
     const explicitKey = explicitHandle === undefined ? 0 : Number(explicitHandle);
     if (
       explicitKey === 0 &&
+      replicaSlot?.unresolvedSourceHandle !== undefined &&
       handleReplicaDeferredBridgeSlot(params, reportedEntity, slotIdx, replicaSlot)
     ) {
-      rawMatKeys.push(0);
-      matKeys.push(0);
+      outRawMatKeys[subIdx] = 0;
+      outMatKeys[subIdx] = 0;
       continue;
     }
     const fallbackHandle = explicitKey > 0 ? explicitHandle : defs?.[slotIdx];
     const rawKey = fallbackHandle === undefined ? 0 : Number(fallbackHandle);
     if (rawKey > 0 && Number.isFinite(rawKey)) {
-      rawMatKeys.push(rawKey);
-      matKeys.push(
-        admitExplicitBridgeSlot(
-          params,
-          reportedEntity,
-          slotIdx,
-          fallbackHandle,
-          rawKey,
-          replicaSlot?.resolveSourceHandle?.(rawKey) ?? rawKey,
-        ),
+      outRawMatKeys[subIdx] = rawKey;
+      outMatKeys[subIdx] = admitExplicitBridgeSlot(
+        params,
+        reportedEntity,
+        slotIdx,
+        fallbackHandle,
+        rawKey,
+        replicaSlot?.resolveSourceHandle?.(rawKey) ?? rawKey,
       );
     } else if (!params.preparing) {
       params.slotDiagnostics.clearSlot(reportedEntity, slotIdx);
-      rawMatKeys.push(0);
-      matKeys.push(ensureBridgeDefaultMaterial(params.kernelSource, params.mirrored));
+      outRawMatKeys[subIdx] = 0;
+      outMatKeys[subIdx] = ensureBridgeDefaultMaterial(params.kernelSource, params.mirrored);
     } else {
-      rawMatKeys.push(0);
-      matKeys.push(0);
+      outRawMatKeys[subIdx] = 0;
+      outMatKeys[subIdx] = 0;
     }
   }
+}
+export function resolveBridgeSubmeshMaterials<TWorld>(
+  params: BridgeSubmeshMaterialResolveParams<TWorld>,
+): { readonly matKeys: KernelResourceKey[]; readonly rawMatKeys: number[] } {
+  const matKeys: KernelResourceKey[] = [];
+  const rawMatKeys: number[] = [];
+  writeBridgeSubmeshMaterials(params, matKeys, rawMatKeys);
   return { matKeys, rawMatKeys };
 }
 export interface TrackedCustomParamMaterialState {
@@ -1188,8 +1244,16 @@ export function hasUntrackedSnapshotOverride(registry: { readonly snapshot: unkn
   const fn = registry.snapshot;
   return typeof fn === 'function' && !('mock' in fn);
 }
+interface MaterialSlotValidationEntry {
+  readonly revision: number;
+  readonly specKey: string;
+  readonly backend: string;
+  readonly capability: string;
+  readonly hasNativeCustomShader: boolean | undefined;
+  readonly failure: UncookedMaterialFailure | undefined;
+}
 export class MaterialSlotValidationCache {
-  private readonly results = new Map<string, UncookedMaterialFailure | null>();
+  private readonly results = new Map<number, MaterialSlotValidationEntry>();
   resolve(
     matKey: number,
     revision: number,
@@ -1200,10 +1264,21 @@ export class MaterialSlotValidationCache {
     geometry: 'mesh' | 'skinned',
     vertexColorAvailable: boolean,
     hooks?: MaterialSelectionHooks,
+    hasNativeCustomShader?: boolean,
   ): UncookedMaterialFailure | undefined {
-    const cacheKey = `${matKey}:${revision}:${proj.specializationKey ?? ''}:${device.backend}:${device.capability}:${geometry}:${vertexColorAvailable ? 1 : 0}`;
-    const existing = this.results.get(cacheKey);
-    if (existing !== undefined) return existing ?? undefined;
+    const slotKey = matKey * 4 + (geometry === 'skinned' ? 2 : 0) + (vertexColorAvailable ? 1 : 0);
+    const specKey = proj.specializationKey ?? '';
+    const existing = Number.isSafeInteger(slotKey) ? this.results.get(slotKey) : undefined;
+    if (
+      existing !== undefined &&
+      existing.revision === revision &&
+      existing.specKey === specKey &&
+      existing.backend === device.backend &&
+      existing.capability === device.capability &&
+      existing.hasNativeCustomShader === hasNativeCustomShader
+    ) {
+      return existing.failure;
+    }
     const failure = validateDeviceMaterialSlotForProjection(
       proj,
       guid,
@@ -1213,16 +1288,28 @@ export class MaterialSlotValidationCache {
       geometry,
       vertexColorAvailable,
       hooks,
+      hasNativeCustomShader,
     );
-    this.results.set(cacheKey, failure ?? null);
+    if (Number.isSafeInteger(slotKey)) {
+      this.results.set(slotKey, {
+        revision,
+        specKey,
+        backend: device.backend,
+        capability: device.capability,
+        hasNativeCustomShader,
+        failure,
+      });
+    }
     return failure;
   }
   invalidateMaterial(matKey: number): void {
     if (this.results.size === 0) return;
-    const prefix = `${matKey}:`;
-    for (const key of this.results.keys()) {
-      if (key.startsWith(prefix)) this.results.delete(key);
-    }
+    const base = matKey * 4;
+    if (!Number.isSafeInteger(base)) return;
+    this.results.delete(base);
+    this.results.delete(base + 1);
+    this.results.delete(base + 2);
+    this.results.delete(base + 3);
   }
   clear(): void {
     this.results.clear();

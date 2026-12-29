@@ -1,4 +1,6 @@
-import { PIPELINE_WGSL_ASSETS, skinDualQuaternionWgsl } from './shader-deps.js';
+import { uniformSkinTransform, uniformSkinVertex } from './uniform-skin-wgsl.js';
+import { CORE_WGSL_ASSETS } from './wgsl-slices/core.js';
+import { OIT_WGSL_ASSETS } from './wgsl-slices/oit.js';
 // Real ECS PBR & Unlit Weighted Blended OIT shaders (#5418, E-P0-12):
 // - 4-BGL WebGPU/Native PBR OIT (`WGSL_KERNEL_4BGL_PBR_OIT`, `WGSL_KERNEL_4BGL_SKINNED_OIT`,
 //   `_NO_EXTRAS`, `_NO_POINT_SHADOW`, `_LTC_MANUAL`)
@@ -10,7 +12,8 @@ import { PIPELINE_WGSL_ASSETS, skinDualQuaternionWgsl } from './shader-deps.js';
 
 import { ALPHA_HASH_WGSL, OIT_COMMON_WGSL, SPECULAR_AA_WGSL } from './shader-deps.js';
 
-const OIT_ACCUMULATE_HELPERS_WGSL = PIPELINE_WGSL_ASSETS['material/oit/accumulate-helpers'];
+const OIT_ACCUMULATE_HELPERS_WGSL = /*#__PURE__*/ (() =>
+  OIT_WGSL_ASSETS['material/oit/accumulate-helpers'])();
 
 /**
  * Authoritative WGSL accumulation snippet wrapping `packages/shader/src/oit.wgsl`
@@ -20,10 +23,8 @@ const OIT_ACCUMULATE_HELPERS_WGSL = PIPELINE_WGSL_ASSETS['material/oit/accumulat
  * Ready to splice directly into `WGSL_KERNEL_4BGL_PBR_OIT`, `WGSL_KERNEL_4BGL_SKINNED_OIT`,
  * `WGSL_KERNEL_UNIFORM_PBR_OIT`, and `WGSL_KERNEL_UNIFORM_UNLIT_OIT`.
  */
-export const OIT_ACCUMULATE_WGSL_HELPER: string = [
-  OIT_COMMON_WGSL,
-  OIT_ACCUMULATE_HELPERS_WGSL,
-].join('\n');
+export const OIT_ACCUMULATE_WGSL_HELPER: string = /*#__PURE__*/ (() =>
+  [OIT_COMMON_WGSL, OIT_ACCUMULATE_HELPERS_WGSL].join('\n'))();
 
 import {
   KERNEL_CLUSTER_LOOKUP_WGSL,
@@ -40,7 +41,6 @@ import {
   KERNEL_WGSL_EVAL_VIEW_LIGHT_PROBES,
   KERNEL_WGSL_HDR_GUARD,
   KERNEL_WGSL_IBL_ENERGY_COMP,
-  KERNEL_WGSL_PBR_BRDF,
   KERNEL_WGSL_PERTURB_NORMAL_ARB,
   kernelLtcRectAreaWgsl,
   kernelPbrBindings,
@@ -53,17 +53,20 @@ import {
   kernelWgslApplyTransparentAerial,
   kernelWgslInlineSsrHelper,
   kernelWgslTransformUv,
+  physicalBrdfWgsl,
   UNIFORM_PBR_FLAG_PLANAR_REFLECTION,
   UNIFORM_PBR_FLAG_RECT_AREA_LTC,
   UNIFORM_PBR_FLAGS_OIT_ALL,
   uniformSolarIntegration,
 } from './shared-pbr-wgsl.js';
 
-const OIT_SPECULAR_AA_WGSL = SPECULAR_AA_WGSL.replace(/^\s*#define_import_path\s+[^\n]*\n?/, '');
+const OIT_SPECULAR_AA_WGSL = /*#__PURE__*/ (() =>
+  SPECULAR_AA_WGSL.replace(/^\s*#define_import_path\s+[^\n]*\n?/, ''))();
 
-const OIT_LOD_COVERAGE_WGSL = PIPELINE_WGSL_ASSETS['core/passes/lod-coverage'];
+const OIT_LOD_COVERAGE_WGSL = /*#__PURE__*/ (() => CORE_WGSL_ASSETS['core/passes/lod-coverage'])();
 
-const OIT_DISPATCH_HELPER_WGSL = PIPELINE_WGSL_ASSETS['material/oit/dispatch-helper'];
+const OIT_DISPATCH_HELPER_WGSL = /*#__PURE__*/ (() =>
+  OIT_WGSL_ASSETS['material/oit/dispatch-helper'])();
 
 export interface Kernel4BglPbrOitOptions {
   readonly skinned?: boolean | undefined;
@@ -77,9 +80,9 @@ function buildOit4BglVertexWgsl(skinned: boolean, vertexEntryPoint: string): str
   const base = kernelPbrVertex(skinned, true, false)
     .replace(
       '  @location(6) world_b: vec3<f32>,\n};',
-      PIPELINE_WGSL_ASSETS['material/oit/base-build-oit4-bgl-vertex'],
+      OIT_WGSL_ASSETS['material/oit/base-build-oit4-bgl-vertex'],
     )
-    .replace('  return out;\n}', PIPELINE_WGSL_ASSETS['material/oit/base-tangent']);
+    .replace('  return out;\n}', OIT_WGSL_ASSETS['material/oit/base-tangent']);
   return vertexEntryPoint === 'vs_main'
     ? base
     : base.replace('fn vs_main(', `fn ${vertexEntryPoint}(`);
@@ -114,16 +117,16 @@ export function buildKernel4BglPbrOitWgsl(options: Kernel4BglPbrOitOptions = {})
     ? KERNEL_REFLECTION_PROBE_ARRAY_WGSL
     : KERNEL_REFLECTION_PROBE_ARRAY_DISABLED_WGSL;
   const forwardExtrasBindings = forwardExtras
-    ? PIPELINE_WGSL_ASSETS['core/passes/forward-extras-bindings']
+    ? CORE_WGSL_ASSETS['core/passes/forward-extras-bindings']
     : '';
   const oitHelpers = forwardExtras
     ? `${OIT_DISPATCH_HELPER_WGSL}\n${kernelWgslInlineSsrHelper('s_env_cube')}\n${KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL}\n${KERNEL_VOLUMETRIC_FOG_3D_WGSL}`
     : `${OIT_DISPATCH_HELPER_WGSL}\n${KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL}`;
   const oitLumenEval = forwardExtras
-    ? PIPELINE_WGSL_ASSETS['material/oit/lumen-eval-subsurface']
+    ? OIT_WGSL_ASSETS['material/oit/lumen-eval-subsurface']
     : '    let _lumen_tr_gi = vec4<f32>(0.0);\n    let ssr_hit = vec4<f32>(0.0);';
 
-  return PIPELINE_WGSL_ASSETS['material/oit/lumen-eval-fs-oit']
+  return OIT_WGSL_ASSETS['material/oit/lumen-eval-fs-oit']
     .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
     .replaceAll('__FX_TPL_1__', String(bindings))
     .replaceAll('__FX_TPL_2__', String(vsWgsl))
@@ -154,6 +157,7 @@ export function buildKernel4BglPbrOitWgsl(options: Kernel4BglPbrOitOptions = {})
 }
 
 export interface KernelUniformPbrOitOptions {
+  readonly singleWeightVertices?: boolean | undefined;
   readonly skinned?: boolean | undefined;
   readonly instanced?: boolean | undefined;
   readonly unlitOnly?: boolean | undefined;
@@ -176,13 +180,14 @@ function buildUniformOitOptionalSections(flags: number, ltcManualBilinear: boole
       ? kernelLtcRectAreaWgsl({ manualBilinear: ltcManualBilinear, samplerIdent: 's_albedo' })
       : '',
     planarHelper: hasPlanar ? KERNEL_PLANAR_REFLECTION_FUNCS_WGSL : '',
-    ltcEval: hasLtc ? PIPELINE_WGSL_ASSETS['material/oit/ltc-eval'] : '',
-    planarEval: hasPlanar ? PIPELINE_WGSL_ASSETS['material/oit/planar-eval'] : '',
+    ltcEval: hasLtc ? OIT_WGSL_ASSETS['material/oit/ltc-eval'] : '',
+    planarEval: hasPlanar ? OIT_WGSL_ASSETS['material/oit/planar-eval'] : '',
   };
 }
 
 function buildUniformOitSkinHeader(
   skinned: boolean,
+  singleWeight: boolean,
   instanced: boolean,
 ): {
   readonly binding: string;
@@ -191,40 +196,28 @@ function buildUniformOitSkinHeader(
 } {
   if (skinned) {
     return {
-      binding: PIPELINE_WGSL_ASSETS['core/passes/skin-binding-fb-load-bone'],
-      inputs: PIPELINE_WGSL_ASSETS['pbr/shared/skin-inputs'],
-      transform: PIPELINE_WGSL_ASSETS['core/skin-transform'].replaceAll(
-        '__FX_TPL_0__',
-        skinDualQuaternionWgsl(
-          [
-            'fb_load_bone(min(u32(max(joints.x, 0.0) + 0.5), max_j))',
-            'fb_load_bone(min(u32(max(joints.y, 0.0) + 0.5), max_j))',
-            'fb_load_bone(min(u32(max(joints.z, 0.0) + 0.5), max_j))',
-            'fb_load_bone(min(u32(max(joints.w, 0.0) + 0.5), max_j))',
-          ],
-          'weights',
-          (matrix) => `blended = ${matrix};`,
-          '      ',
-        ),
-      ),
+      binding: CORE_WGSL_ASSETS['core/passes/skin-binding-fb-load-bone'],
+      ...uniformSkinVertex(singleWeight, uniformSkinTransform()),
     };
   }
   if (instanced) {
     return {
-      binding: PIPELINE_WGSL_ASSETS['core/passes/skin-binding-fallback-instance-page'],
-      inputs: PIPELINE_WGSL_ASSETS['core/passes/skin-inputs'],
+      binding: CORE_WGSL_ASSETS['core/passes/skin-binding-fallback-instance-page'],
+      inputs: CORE_WGSL_ASSETS['core/passes/skin-inputs'],
       transform: '  let model_mat = u_page.worlds[min(inst, 127u)];',
     };
   }
   return { binding: '', inputs: '', transform: '  let model_mat = u_draw.world;' };
 }
 
-const UNIFORM_OIT_SHARED_STRUCTS_WGSL = PIPELINE_WGSL_ASSETS[
-  'material/oit/uniform-oit-shared-structs'
-].replaceAll('__FX_TPL_0__', String(KERNEL_PLANAR_REFLECTION_STRUCT_WGSL));
+const UNIFORM_OIT_SHARED_STRUCTS_WGSL = /*#__PURE__*/ (() =>
+  OIT_WGSL_ASSETS['material/oit/uniform-oit-shared-structs'].replaceAll(
+    '__FX_TPL_0__',
+    String(KERNEL_PLANAR_REFLECTION_STRUCT_WGSL),
+  ))();
 
 function buildUniformUnlitOitWgsl(): string {
-  return PIPELINE_WGSL_ASSETS['material/oit/fs-oit']
+  return OIT_WGSL_ASSETS['material/oit/fs-oit']
     .replaceAll('__FX_TPL_0__', String(UNIFORM_OIT_SHARED_STRUCTS_WGSL))
     .replaceAll('__FX_TPL_1__', String(kernelWgslTransformUv('u_draw', 'fb_transform_uv')))
     .replaceAll('__FX_TPL_2__', String(KERNEL_SAMPLE_MATERIAL_BIASED_WGSL))
@@ -252,8 +245,8 @@ export function buildKernelUniformPbrOitWgsl(options: KernelUniformPbrOitOptions
   const flags = features & UNIFORM_PBR_FLAGS_OIT_ALL;
   const solar = uniformSolarIntegration(features);
   const opt = buildUniformOitOptionalSections(flags, options.ltcManualBilinear === true);
-  const skin = buildUniformOitSkinHeader(skinned, instanced);
-  return PIPELINE_WGSL_ASSETS['material/oit/skin']
+  const skin = buildUniformOitSkinHeader(skinned, options.singleWeightVertices === true, instanced);
+  return OIT_WGSL_ASSETS['material/oit/skin']
     .replaceAll('__FX_TPL_0__', String(UNIFORM_OIT_SHARED_STRUCTS_WGSL))
     .replaceAll('__FX_TPL_1__', String(skin.binding))
     .replaceAll('__FX_TPL_2__', String(opt.ltcBindings))
@@ -271,7 +264,7 @@ export function buildKernelUniformPbrOitWgsl(options: KernelUniformPbrOitOptions
     )
     .replaceAll('__FX_TPL_12__', solar?.functions ?? '')
     .replaceAll('__FX_TPL_13__', String(KERNEL_WGSL_IBL_ENERGY_COMP))
-    .replaceAll('__FX_TPL_14__', String(KERNEL_WGSL_PBR_BRDF))
+    .replaceAll('__FX_TPL_14__', String(physicalBrdfWgsl(-1)))
     .replaceAll('__FX_TPL_15__', String(opt.ltcHelper))
     .replaceAll('__FX_TPL_16__', String(opt.planarHelper))
     .replaceAll('__FX_TPL_17__', kernelUniformFallbackReverseZShadowWgsl(0, features))
@@ -291,37 +284,47 @@ export function buildKernelUniformPbrOitWgsl(options: KernelUniformPbrOitOptions
     .replaceAll('__FX_TPL_21__', String(opt.planarEval));
 }
 
-export const WGSL_KERNEL_4BGL_PBR_OIT = buildKernel4BglPbrOitWgsl({ skinned: false });
-export const WGSL_KERNEL_4BGL_SKINNED_OIT = buildKernel4BglPbrOitWgsl({ skinned: true });
-export const WGSL_KERNEL_4BGL_PBR_OIT_NO_EXTRAS = buildKernel4BglPbrOitWgsl({
+export const WGSL_KERNEL_4BGL_PBR_OIT = /*#__PURE__*/ buildKernel4BglPbrOitWgsl({ skinned: false });
+export const WGSL_KERNEL_4BGL_SKINNED_OIT = /*#__PURE__*/ buildKernel4BglPbrOitWgsl({
+  skinned: true,
+});
+export const WGSL_KERNEL_4BGL_PBR_OIT_NO_EXTRAS = /*#__PURE__*/ buildKernel4BglPbrOitWgsl({
   skinned: false,
   forwardExtras: false,
 });
-export const WGSL_KERNEL_4BGL_SKINNED_OIT_NO_EXTRAS = buildKernel4BglPbrOitWgsl({
+export const WGSL_KERNEL_4BGL_SKINNED_OIT_NO_EXTRAS = /*#__PURE__*/ buildKernel4BglPbrOitWgsl({
   skinned: true,
   forwardExtras: false,
 });
-export const WGSL_KERNEL_4BGL_PBR_OIT_NO_POINT_SHADOW = buildKernel4BglPbrOitWgsl({
+export const WGSL_KERNEL_4BGL_PBR_OIT_NO_POINT_SHADOW = /*#__PURE__*/ buildKernel4BglPbrOitWgsl({
   skinned: false,
   pointShadow: false,
 });
-export const WGSL_KERNEL_4BGL_SKINNED_OIT_NO_POINT_SHADOW = buildKernel4BglPbrOitWgsl({
-  skinned: true,
-  pointShadow: false,
-});
-export const WGSL_KERNEL_4BGL_PBR_OIT_LTC_MANUAL = buildKernel4BglPbrOitWgsl({
+export const WGSL_KERNEL_4BGL_SKINNED_OIT_NO_POINT_SHADOW = /*#__PURE__*/ buildKernel4BglPbrOitWgsl(
+  {
+    skinned: true,
+    pointShadow: false,
+  },
+);
+export const WGSL_KERNEL_4BGL_PBR_OIT_LTC_MANUAL = /*#__PURE__*/ buildKernel4BglPbrOitWgsl({
   skinned: false,
   ltcManualBilinear: true,
 });
-export const WGSL_KERNEL_4BGL_SKINNED_OIT_LTC_MANUAL = buildKernel4BglPbrOitWgsl({
+export const WGSL_KERNEL_4BGL_SKINNED_OIT_LTC_MANUAL = /*#__PURE__*/ buildKernel4BglPbrOitWgsl({
   skinned: true,
   ltcManualBilinear: true,
 });
 
-export const WGSL_KERNEL_UNIFORM_PBR_OIT = buildKernelUniformPbrOitWgsl({ skinned: false });
-export const WGSL_KERNEL_UNIFORM_PBR_SKINNED_OIT = buildKernelUniformPbrOitWgsl({ skinned: true });
-export const WGSL_KERNEL_UNIFORM_PBR_INSTANCED_OIT = buildKernelUniformPbrOitWgsl({
+export const WGSL_KERNEL_UNIFORM_PBR_OIT = /*#__PURE__*/ buildKernelUniformPbrOitWgsl({
+  skinned: false,
+});
+export const WGSL_KERNEL_UNIFORM_PBR_SKINNED_OIT = /*#__PURE__*/ buildKernelUniformPbrOitWgsl({
+  skinned: true,
+});
+export const WGSL_KERNEL_UNIFORM_PBR_INSTANCED_OIT = /*#__PURE__*/ buildKernelUniformPbrOitWgsl({
   skinned: false,
   instanced: true,
 });
-export const WGSL_KERNEL_UNIFORM_UNLIT_OIT = buildKernelUniformPbrOitWgsl({ unlitOnly: true });
+export const WGSL_KERNEL_UNIFORM_UNLIT_OIT = /*#__PURE__*/ buildKernelUniformPbrOitWgsl({
+  unlitOnly: true,
+});

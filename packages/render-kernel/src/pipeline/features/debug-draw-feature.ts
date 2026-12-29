@@ -4,4 +4,4 @@ export {
   type DebugDrawKernelFeatureHandle,
   type DebugDrawKernelFeatureOptions,
   type DebugDrawPackedBatch,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-debug-draw';

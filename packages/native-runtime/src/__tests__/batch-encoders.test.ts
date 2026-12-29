@@ -74,4 +74,52 @@ describe('@forgeax/engine-native-runtime Phase 1a contracts', () => {
     expect(rmBytes[9]).toBe(UI_OP.REMOVE_ATTRIBUTE);
     expect(rmBytes.byteLength).toBe(9 + 1 + 8 + 4 + 6);
   });
+
+  it('encodes empty, ASCII, multibyte UTF-8, surrogate pairs, lone surrogates, and buffer-growth strings identically to TextEncoder', () => {
+    const samples = [
+      '',
+      'transform',
+      'translate(12.5px, 24px)',
+      'rgba(255, 0, 128, 0.5)',
+      '\u5206\u6570: 1200 \u4E2D\u6587',
+      '\u{1F680}\u{1F525}',
+      'a\uD800b',
+      `${'x'.repeat(240)}\u4E2D\u6587\u{1F680}${'y'.repeat(120)}`,
+    ];
+    const utf8 = new TextEncoder();
+    const decodeLenPrefixed = (bytes: Uint8Array, start: number) => {
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const len = dv.getUint32(start, true);
+      return {
+        raw: bytes.subarray(start + 4, start + 4 + len),
+        next: start + 4 + len,
+      };
+    };
+
+    const uiEnc = new UiMutationBatchEncoder(256);
+    const c2dEnc = new Canvas2DBatchEncoder(256);
+    for (const s of samples) {
+      uiEnc.setTextContent(1n, s);
+      c2dEnc.setFillColor(s);
+    }
+
+    const uiBytes = uiEnc.finish();
+    const c2dBytes = c2dEnc.finish();
+    let uiOff = 9;
+    let c2dOff = 9;
+    for (const s of samples) {
+      const expected = utf8.encode(s);
+      expect(uiBytes[uiOff]).toBe(UI_OP.SET_TEXT_CONTENT);
+      const uiStr = decodeLenPrefixed(uiBytes, uiOff + 9);
+      expect(Array.from(uiStr.raw)).toEqual(Array.from(expected));
+      uiOff = uiStr.next;
+
+      expect(c2dBytes[c2dOff]).toBe(CANVAS2D_OP.SET_FILL_COLOR);
+      const c2dStr = decodeLenPrefixed(c2dBytes, c2dOff + 1);
+      expect(Array.from(c2dStr.raw)).toEqual(Array.from(expected));
+      c2dOff = c2dStr.next;
+    }
+    expect(uiOff).toBe(uiBytes.byteLength);
+    expect(c2dOff).toBe(c2dBytes.byteLength);
+  });
 });

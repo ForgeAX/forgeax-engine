@@ -2,6 +2,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { halfFloat, quat } from '@forgeax/engine-math';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   attachGpuDeviceRecorder,
   buildFrameModel,
@@ -14,12 +15,11 @@ import {
   traceSinglePixelOnGrid,
 } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
+import { TEXTURE_FORMAT_RGBA16_FLOAT, type TextureId } from '@forgeax/engine-shader/kernel-srp';
 import {
-  TEXTURE_FORMAT_RGBA16_FLOAT,
-  type TextureId,
   TSR_SEPARATE_OPAQUE_COLOR_EXTRA_KEY,
   TSR_SEPARATE_TRANSLUCENCY_EXTRA_KEY,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-tsr';
 import { ok } from '@forgeax/engine-types';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
@@ -331,6 +331,7 @@ describe('TSR Stage 23.3 (Part 0.5 + Part A + Part B + Part C) Dawn GPU suite', 
     });
     if (!recorder) throw new Error('Expected Dawn recorder');
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -572,6 +573,7 @@ describe('TSR Stage 23.3 (Part 0.5 + Part A + Part B + Part C) Dawn GPU suite', 
 
     const runAnimatedMaterialCase = async (hasPixelAnimation: boolean, reactive: number) => {
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -708,6 +710,7 @@ describe('TSR Stage 23.3 (Part 0.5 + Part A + Part B + Part C) Dawn GPU suite', 
 
       // Isolated experiments #1 (static background) & #2 (moving separate-translucency glass pane):
       const glassHost = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -991,6 +994,7 @@ describe('TSR Stage 23.3 (Part 0.5 + Part A + Part B + Part C) Dawn GPU suite', 
     });
     if (!recorder) throw new Error('Expected Dawn recorder');
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();

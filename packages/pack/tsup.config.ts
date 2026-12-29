@@ -13,6 +13,7 @@ export default defineConfig({
     build: 'src/build.ts',
     schema: 'src/schema-compiled.ts',
     guid: 'src/guid.ts',
+    contract: 'src/contract.ts',
     errors: 'src/errors.ts',
     scanner: 'src/scanner.ts',
     'native-cooker': 'src/native-cooker.ts',

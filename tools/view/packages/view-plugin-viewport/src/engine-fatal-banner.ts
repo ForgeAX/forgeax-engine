@@ -1,4 +1,11 @@
 import { writeBrowserClipboard } from '@forgeax/engine/devkit/host/platform';
+import {
+  formatDeviceLostReason,
+  formatPlayFailureAlert,
+  isDeviceLostError,
+  isPlayStartupError,
+  reportRendererHealth,
+} from '@forgeax/view-workspace-core/renderer-health';
 import { t, subscribeLocale } from './i18n/index.ts';
 const ENGINE_FATAL_ID = 'forgeax-fatal';
 const BANNER_CLASS = 'fx-engine-fatal-banner';
@@ -123,6 +130,15 @@ export function attachEngineFatalBanner({
       return;
     }
     if (message.textContent !== text) message.textContent = text;
+    if (isDeviceLostError(text)) {
+      reportRendererHealth({
+        kind: 'device-lost',
+        code: 'device-lost',
+        reason: formatDeviceLostReason(text),
+      });
+    } else if (isPlayStartupError(text)) {
+      reportRendererHealth(formatPlayFailureAlert(text));
+    }
     copyState = 'copyError';
     renderLabels();
     banner.hidden = false;

@@ -10,6 +10,7 @@ import {
   MeshRenderer,
   Skylight,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
@@ -24,6 +25,7 @@ it('retains the same ground shadow when its caster moves behind the camera', asy
   canvas.width = canvas.height = size;
   document.body.append(canvas);
   const host = await createKernelCompatRenderer(canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     bundler: { shaderManifestUrl: '/shaders/manifest.json' },
   });
   if (!host.ok) throw host.error;

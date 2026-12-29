@@ -108,8 +108,8 @@ describe('Light shaft raster programs', () => {
       if (stage.includes('BLOOM_DOWNSAMPLE')) {
         const earlyIdx = source.indexOf('if (distSq >= 0.25)');
         expect(earlyIdx).toBeGreaterThan(0);
-        expect(earlyIdx).toBeLessThan(source.indexOf('let mask = filteredMask(input.uv);'));
-        expect(earlyIdx).toBeLessThan(source.indexOf('textureSampleLevel(sceneColor'));
+        expect(earlyIdx).toBeLessThan(source.indexOf('let mask = pixelMask(pixel);'));
+        expect(earlyIdx).toBeLessThan(source.indexOf('textureLoad(sceneColor, pixel, 0)'));
         expect(source).toContain('let color = max(scene, vec3<f32>(0.0)) * effectiveExposure();');
         expect(source).toContain(
           'let luminance = max(dot(color, vec3<f32>(0.3, 0.59, 0.11)), 6.10352e-5);',
@@ -127,7 +127,7 @@ describe('Light shaft raster programs', () => {
       const names = downsample
         ? stage.includes('OCCLUSION_DOWNSAMPLE')
           ? ['params', 'sceneDepth']
-          : ['params', 'sceneColor', 'linearSampler', 'sceneDepth', 'autoExposure']
+          : ['params', 'sceneColor', 'sceneDepth', 'autoExposure']
         : ['params', 'sourceTex', 'linearSampler'];
       if (stage.includes('BLOOM_APPLY')) names.push('autoExposure');
       expect(globals.map((g) => [g.group, g.binding, g.name])).toEqual(
@@ -135,8 +135,13 @@ describe('Light shaft raster programs', () => {
       );
       expect(source.includes('texture_depth_multisampled_2d')).toBe(msaa);
       if (downsample) {
-        expect(source).toContain('size.x >= targetSize.x * 2 || size.y >= targetSize.y * 2');
-        expect(source.match(/pixelMask\(/g)).toHaveLength(6);
+        if (stage.includes('BLOOM_DOWNSAMPLE')) {
+          expect(source).not.toContain('filteredMask');
+          expect(source.match(/pixelMask\(/g)).toHaveLength(2);
+        } else {
+          expect(source).toContain('size.x >= targetSize.x * 2 || size.y >= targetSize.y * 2');
+          expect(source.match(/pixelMask\(/g)).toHaveLength(6);
+        }
         expect(source.match(/depthMask\(textureLoad/g)).toHaveLength(msaa ? 4 : 1);
       }
     });
@@ -168,12 +173,14 @@ describe('Light shaft raster programs', () => {
           /if abs\(projected\.w\) < [^{]+\{[^}]*return AtmosphereSurface\([^}]+\}\s*return AtmosphereSurface\(projected.xyz\/projected.w/,
         );
         expect(source).toMatch(
-          /if atmosphere_fog_sun_scatter_strength\(\)>0\.0 \{[^}]+solar=atmosphere_solar_transmittance/,
+          /if \(v\.fogHeightOpacity\.y < 0\.0 \|\| v\.fogColorDensity\.w < 0\.0\) && atmosphere_fog_sun_scatter_strength\(\)>0\.0 \{[^}]+if view_atmosphere_affects_height_fog\(v\) \{[^}]+solar=atmosphere_solar_transmittance/,
         );
         expect(source.match(/depth>0\.0 && v\.fogSky\.y>0\.5/g)).toHaveLength(1);
         expect(source.match(/atmosphere_fog_sun_scatter\([^)]*,solar\)/g)).toHaveLength(1);
         expect(source).toContain('atmosphere_combine(surface.world,surface.depth,air)');
-        expect(source).toContain('height_fog_from_eye(v,surface.world,atmosphere_fog_source())');
+        expect(source).toContain(
+          'height_fog_from_eye(v,surface.world,atmosphere_fog_source(),atmosphere_fog_lights())',
+        );
       } else {
         expect(source).toContain('max(v.fogScatterExposure.x, 0.0)');
         expect(source).not.toContain('ssrQuality');

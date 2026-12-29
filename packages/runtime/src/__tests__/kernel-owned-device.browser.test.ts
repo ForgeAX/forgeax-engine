@@ -1,4 +1,5 @@
 import { World } from '@forgeax/engine-ecs';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { page } from 'vitest/browser';
@@ -30,7 +31,10 @@ async function renderMovingScene(options: CreateKernelCompatRendererOptions) {
   canvas.width = canvas.height = SIZE;
   canvas.style.width = canvas.style.height = `${SIZE}px`;
   document.body.append(canvas);
-  const created = await createKernelCompatRenderer(canvas, options);
+  const created = await createKernelCompatRenderer(canvas, {
+    ...options,
+    renderPlugins: [standard3dBrowserPlugin()],
+  });
   if (!created.ok) {
     canvas.remove();
     throw created.error;

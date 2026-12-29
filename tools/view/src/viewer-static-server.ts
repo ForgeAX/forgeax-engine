@@ -1,7 +1,18 @@
 import { createReadStream } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, type ServerResponse } from 'node:http';
 import { resolveViewerFile, viewerContentType } from '@forgeax/view-workspace-core/viewer-static';
 import { installedEngineRoot, installedEngineVersion } from './engine-root.ts';
+import {
+  BOOTSTRAP_HOP_HEADER,
+  createSameOriginProxyHandle,
+  isProxiedRootHtmlRequest,
+  isSpaHtmlNavigationCandidate,
+  listenServerWithPreferredPort,
+  parseEngineProxyPath,
+  parseLoopbackOrigin,
+  PROXY_HOST_HEADER,
+  type ProxyUpstreamTarget,
+} from './same-origin-proxy.ts';
 
 export const VIEWER_BOOTSTRAP_PATH = '/__forgeax/view/bootstrap';
 
@@ -32,9 +43,27 @@ export function createViewerBootstrapPayload(env = process.env) {
 }
 
 /**
- * Serve the built React viewer only. Workspace WebSocket lives on the dev live BackendHost.
+ * Serve the built React viewer and same-origin reverse proxy for Engine Vite/WS routes.
  */
-export async function startViewerStaticServer({ host = '127.0.0.1', port = 0, staticRoot, env = process.env, waitForBootstrap = false, launcher }: { host?: string; port?: number; staticRoot?: string; env?: NodeJS.ProcessEnv; waitForBootstrap?: boolean; launcher?: (project?: string) => Promise<unknown> } = {}) {
+export async function startViewerStaticServer({
+  host = '127.0.0.1',
+  port = 0,
+  preferredPortSeed,
+  proxyUpstream,
+  staticRoot,
+  env = process.env,
+  waitForBootstrap = false,
+  launcher,
+}: {
+  host?: string;
+  port?: number;
+  preferredPortSeed?: string;
+  proxyUpstream?: string | URL;
+  staticRoot?: string;
+  env?: NodeJS.ProcessEnv;
+  waitForBootstrap?: boolean;
+  launcher?: (project?: string) => Promise<unknown>;
+} = {}) {
   if (!staticRoot || typeof staticRoot !== 'string') {
     throw new TypeError('viewer static server requires staticRoot');
   }
@@ -47,10 +76,62 @@ export async function startViewerStaticServer({ host = '127.0.0.1', port = 0, st
   let bootstrapSource: URL | undefined;
   let bootstrapFailure: string | undefined;
   let preparing = waitForBootstrap;
-  const json = (response: import('node:http').ServerResponse, status: number, payload: unknown) => {
+  let directProxyUpstream = proxyUpstream === undefined ? undefined : parseLoopbackOrigin(proxyUpstream);
+  if (proxyUpstream !== undefined && directProxyUpstream === undefined) {
+    throw new TypeError('View engine proxy upstream must be a loopback HTTP endpoint');
+  }
+  let resolvedProxyHost: URL | undefined;
+  const proxyTargets = new Map<string, URL>();
+  const proxy = createSameOriginProxyHandle();
+  let viewerOrigin = '';
+
+  const json = (response: ServerResponse, status: number, payload: unknown) => {
     response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     response.end(JSON.stringify(payload));
   };
+
+  const setIsolationHeaders = (response: ServerResponse) => {
+    response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+    response.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  };
+
+  const serveSpa = (response: ServerResponse) => {
+    const spa = resolveViewerFile(staticRoot, '/index.html');
+    if (spa) {
+      response.statusCode = 200;
+      setIsolationHeaders(response);
+      response.setHeader('Content-Type', 'text/html; charset=utf-8');
+      createReadStream(spa).pipe(response);
+      return true;
+    }
+    return false;
+  };
+
+  const resolveProxyTarget = (url: URL, explicitProxy?: { targetKey: string; upstreamPathname: string }): ProxyUpstreamTarget | undefined => {
+    const hopOrigin = resolvedProxyHost ?? parseLoopbackOrigin(bootstrapSource);
+    if (explicitProxy) {
+      const registered = proxyTargets.get(explicitProxy.targetKey);
+      if (registered) {
+        return { origin: registered, upstreamPath: `${explicitProxy.upstreamPathname}${url.search}` };
+      }
+      if (
+        directProxyUpstream &&
+        (explicitProxy.targetKey === 'default' || explicitProxy.targetKey === 'project' || explicitProxy.targetKey === 'play')
+      ) {
+        return { origin: directProxyUpstream, upstreamPath: `${explicitProxy.upstreamPathname}${url.search}` };
+      }
+      if (hopOrigin) {
+        // Forward the explicit proxy path to the downstream View Host so it can resolve targetKey.
+        return { origin: hopOrigin, upstreamPath: `${url.pathname}${url.search}` };
+      }
+      return undefined;
+    }
+    const targetOrigin = directProxyUpstream ?? hopOrigin;
+    if (!targetOrigin) return undefined;
+    return { origin: targetOrigin, upstreamPath: `${url.pathname}${url.search}` };
+  };
+
   const http = createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     if (url.pathname === '/__forgeax/view/launch') {
@@ -81,11 +162,21 @@ export async function startViewerStaticServer({ host = '127.0.0.1', port = 0, st
     }
     if (url.pathname === VIEWER_BOOTSTRAP_PATH) {
       if (bootstrapSource !== undefined) {
-        void fetch(bootstrapSource, { cache: 'no-store', signal: AbortSignal.timeout(3000) }).then(async (upstream) => {
+        void fetch(bootstrapSource, {
+          cache: 'no-store',
+          headers: { [BOOTSTRAP_HOP_HEADER]: '1' },
+          signal: AbortSignal.timeout(10_000),
+        }).then(async (upstream) => {
+          const upstreamProxyHost = parseLoopbackOrigin(upstream.headers.get(PROXY_HOST_HEADER));
+          if (upstreamProxyHost) resolvedProxyHost = upstreamProxyHost;
           const payload = await upstream.json();
           response.statusCode = upstream.status;
           response.setHeader('Content-Type', upstream.headers.get('Content-Type') ?? 'application/json; charset=utf-8');
           response.setHeader('Cache-Control', 'no-store');
+          if (request.headers[BOOTSTRAP_HOP_HEADER] === '1') {
+            const advertisedHost = upstreamProxyHost ?? resolvedProxyHost ?? parseLoopbackOrigin(bootstrapSource);
+            if (advertisedHost) response.setHeader(PROXY_HOST_HEADER, advertisedHost.origin);
+          }
           response.end(JSON.stringify(installationPayload({ ...payload, ...(launcher ? { launcher: true } : {}) })));
         }).catch((error: unknown) => {
           response.statusCode = 503;
@@ -109,44 +200,85 @@ export async function startViewerStaticServer({ host = '127.0.0.1', port = 0, st
       response.end(JSON.stringify(installationPayload(createViewerBootstrapPayload(env))));
       return;
     }
-    const filePath = resolveViewerFile(staticRoot, url.pathname === '/' ? '/index.html' : url.pathname, engineRoot);
+
+    const explicitProxy = parseEngineProxyPath(url.pathname);
+    if (explicitProxy) {
+      const target = resolveProxyTarget(url, explicitProxy);
+      if (!target) {
+        json(response, 503, { ok: false, error: { code: 'view-engine-proxy-no-upstream', hint: 'No Engine proxy upstream is registered.' } });
+        return;
+      }
+      proxy.proxyHttp(request, response, target, { selfOrigin: viewerOrigin });
+      return;
+    }
+
+    const isRootHtml = url.pathname === '/' || url.pathname === '/index.html';
+    if (isProxiedRootHtmlRequest(url)) {
+      const target = resolveProxyTarget(url);
+      if (target) {
+        proxy.proxyHttp(request, response, target, { selfOrigin: viewerOrigin });
+        return;
+      }
+    }
+
+    const filePath = resolveViewerFile(staticRoot, isRootHtml ? '/index.html' : url.pathname, engineRoot);
     if (filePath) {
       response.statusCode = 200;
+      setIsolationHeaders(response);
       response.setHeader('Content-Type', viewerContentType(filePath));
       createReadStream(filePath).pipe(response);
       return;
     }
-    const spa = resolveViewerFile(staticRoot, '/index.html');
-    if (spa) {
-      response.statusCode = 200;
-      response.setHeader('Content-Type', 'text/html; charset=utf-8');
-      createReadStream(spa).pipe(response);
+
+    const proxyTarget = resolveProxyTarget(url);
+    if (proxyTarget) {
+      proxy.proxyHttp(request, response, proxyTarget, {
+        selfOrigin: viewerOrigin,
+        onNoUpstream: () => isSpaHtmlNavigationCandidate(request, url) && serveSpa(response),
+      });
       return;
     }
+
+    if (serveSpa(response)) return;
     response.statusCode = 404;
     response.end('Not found');
   });
 
-  await new Promise<void>((resolveListen, rejectListen) => {
-    const onError = (error: Error) => {
-      http.off('listening', onListening);
-      rejectListen(error);
-    };
-    const onListening = () => {
-      http.off('error', onError);
-      resolveListen();
-    };
-    http.once('error', onError);
-    http.once('listening', onListening);
-    http.listen(port, host);
+  http.on('upgrade', (request, socket, head) => {
+    let url: URL;
+    try {
+      url = new URL(request.url ?? '/', 'http://127.0.0.1');
+    } catch {
+      socket.destroy();
+      return;
+    }
+    const explicitProxy = parseEngineProxyPath(url.pathname);
+    const target = url.pathname === '/__forgeax/view-workspace'
+      ? (() => {
+          const hostOrigin = resolvedProxyHost ?? parseLoopbackOrigin(bootstrapSource);
+          return hostOrigin ? { origin: hostOrigin, upstreamPath: `${url.pathname}${url.search}` } : undefined;
+        })()
+      : resolveProxyTarget(url, explicitProxy);
+    if (!target) {
+      if (!socket.destroyed) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        socket.destroy();
+      }
+      return;
+    }
+    proxy.proxyUpgrade(request, socket, head, target);
   });
+
+  await listenServerWithPreferredPort(http, { host, port, preferredPortSeed });
 
   const address = http.address();
   const selectedPort = typeof address === 'object' && address !== null ? address.port : port;
   const loopbackHost = host === '0.0.0.0' ? '127.0.0.1' : host;
-  const viewerUrl = `http://${loopbackHost}:${selectedPort}/`;
+  viewerOrigin = `http://${loopbackHost}:${selectedPort}`;
+  const viewerUrl = `${viewerOrigin}/`;
 
   const close = async () => {
+    proxy.dispose();
     await new Promise<void>((resolveClose) => {
       if (!http.listening) return resolveClose();
       http.close(() => resolveClose());
@@ -157,10 +289,10 @@ export async function startViewerStaticServer({ host = '127.0.0.1', port = 0, st
     host: loopbackHost,
     port: selectedPort,
     viewerUrl,
-    bootstrapUrl: `${viewerUrl.replace(/\/$/, '')}${VIEWER_BOOTSTRAP_PATH}`,
+    bootstrapUrl: `${viewerOrigin}${VIEWER_BOOTSTRAP_PATH}`,
     server: http,
     launch: (project?: string) => launcher ? launcher(project) : Promise.reject(new Error('No View hosting launcher is mounted')),
-    setBootstrapPreparing() { preparing = true; bootstrapSource = undefined; bootstrapFailure = undefined; },
+    setBootstrapPreparing() { preparing = true; bootstrapSource = undefined; resolvedProxyHost = undefined; bootstrapFailure = undefined; },
     setBootstrapSource(source: string | URL) {
       const next = source instanceof URL ? new URL(source.href) : new URL(source);
       const hostname = next.hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
@@ -168,12 +300,33 @@ export async function startViewerStaticServer({ host = '127.0.0.1', port = 0, st
           !['localhost', '127.0.0.1', '::1'].includes(hostname) && !hostname.startsWith('127.'))
         throw new TypeError('View bootstrap source must be a loopback Host endpoint');
       bootstrapSource = next;
+      resolvedProxyHost = undefined;
       preparing = false;
     },
     setBootstrapFailure(message: string) {
       bootstrapFailure = message;
       bootstrapSource = undefined;
+      resolvedProxyHost = undefined;
       preparing = false;
+    },
+    setProxyUpstream(origin: string | URL | undefined) {
+      if (origin === undefined) {
+        directProxyUpstream = undefined;
+        return;
+      }
+      const parsed = parseLoopbackOrigin(origin);
+      if (!parsed) throw new TypeError('View engine proxy upstream must be a loopback HTTP endpoint');
+      directProxyUpstream = parsed;
+    },
+    registerProxyTarget(targetKey: string, origin: string | URL | undefined) {
+      if (!targetKey || targetKey.trim() === '') throw new TypeError('Engine proxy targetKey must be non-empty');
+      if (origin === undefined) {
+        proxyTargets.delete(targetKey);
+        return;
+      }
+      const parsed = parseLoopbackOrigin(origin);
+      if (!parsed) throw new TypeError('View engine proxy upstream must be a loopback HTTP endpoint');
+      proxyTargets.set(targetKey, parsed);
     },
     close,
   });

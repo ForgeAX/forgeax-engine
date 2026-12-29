@@ -5,7 +5,7 @@ import {
 } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { EditMesh, encodeSnapshot, measureUv, NONE } from '@forgeax/engine-modeling/recipes';
-import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { type StandardMaterialOptions, type TextureSink, uvCheckerTexture } from '@forgeax/engine-modeling/bake';
 import { validateCookedMaterialRecord } from '@forgeax/engine-pack';
 import {

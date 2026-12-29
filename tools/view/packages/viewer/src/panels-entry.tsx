@@ -9,7 +9,6 @@ import { mountMaterialPanel, mountMaterialPreviewPanel, mountMaterialPropertiesP
 import { mountMeshPreviewPanel, mountMeshPropertiesPanel } from '@forgeax/view-plugin-mesh/ui';
 import { mountTexturePreviewPanel, mountTexturePropertiesPanel } from '@forgeax/view-plugin-texture/ui';
 import { mountAssetPropertiesPanel } from '@forgeax/view-plugin-asset/ui';
-import { mountPluginsPanel } from '@forgeax/view-plugin-plugins/ui';
 import { mountSceneTreePanel } from '@forgeax/view-plugin-scene-tree/ui';
 import { mountHtmlUiPreviewPanel, mountHtmlUiInspectorPanel } from '@forgeax/view-plugin-html/ui';
 import { mountParametersPanel } from '@forgeax/view-plugin-parameters/ui';
@@ -26,7 +25,6 @@ export {
   mountTexturePreviewPanel,
   mountTexturePropertiesPanel,
   mountAssetPropertiesPanel,
-  mountPluginsPanel,
   mountSceneTreePanel,
   mountHtmlUiPreviewPanel,
   mountHtmlUiInspectorPanel,

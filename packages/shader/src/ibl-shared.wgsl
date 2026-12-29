@@ -22,6 +22,7 @@
 //   - importanceSampleGGX(Xi, N, roughness)
 //   - fresnelSchlickRoughness(cosTheta, F0, roughness)
 //   - standardSpecularOcclusion(nDotV, ao, roughness)
+//   - standardHorizonSpecularOcclusion(reflectDir, geometricNormal)
 //   - standardAoMultiBounce(ao, albedo)
 //
 // References: LearnOpenGL §6.2 IBL pipeline; Karis 2013 split-sum; Jimenez 2016 MultiBounceAO.
@@ -39,6 +40,14 @@ fn standardDiffuseWeight(cosTheta: f32, f0: vec3<f32>, roughness: f32, metallic:
 // a glossy lobe less, and not at all at ao = 1. Roughness is perceptual.
 fn standardSpecularOcclusion(nDotV: f32, ao: f32, roughness: f32) -> f32 {
   return saturate(pow(max(nDotV + ao, 0.0), roughness * roughness) - 1.0 + ao);
+}
+
+// Horizon specular occlusion (Marmoset / Lagarde): attenuates reflected IBL rays
+// bent below the geometric horizon by normal mapping. Equals 1.0 identically when
+// shading and geometric normals coincide (preserving white-furnace conservation).
+fn standardHorizonSpecularOcclusion(reflectDir: vec3<f32>, geometricNormal: vec3<f32>) -> f32 {
+  let horizon = saturate(1.0 + dot(reflectDir, geometricNormal));
+  return horizon * horizon;
 }
 
 // UE 5.9 ShadingCommon.ush AOMultiBounce (Jimenez 2016 cubic fit):

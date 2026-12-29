@@ -1,4 +1,12 @@
 import {
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+  packKernelMeshChannels,
+} from '@forgeax/engine-shader/kernel-srp';
+import { createAutoExposureKernelFeature } from '@forgeax/engine-shader/srp-auto-exposure';
+import { describe, expect, it } from 'vitest';
+import {
   LUMEN_RC_SAMPLING_WGSL,
   LUMEN_RT_HELPERS_WGSL,
   LUMEN_SHARED_COMMON_WGSL,
@@ -23,15 +31,7 @@ import {
   WGSL_LUMEN_SP_PROJECT_SH,
   WGSL_LUMEN_SP_SETUP_INDIRECT,
   WGSL_LUMEN_SP_TRACE_HWRT,
-} from '@forgeax/engine-shader';
-import {
-  createAutoExposureKernelFeature,
-  kernelMat4LookAt,
-  kernelMat4Multiply,
-  kernelMat4Perspective,
-  packKernelMeshChannels,
-} from '@forgeax/engine-shader/kernel-srp';
-import { describe, expect, it } from 'vitest';
+} from '../../../shader/src/kernel/features-wgsl/lumen-hwrt.js';
 import type { KernelMeshVertexStreamDesc } from '../contract.js';
 import { reinterleaveStandardMeshStreams } from '../desktop/core.js';
 import {

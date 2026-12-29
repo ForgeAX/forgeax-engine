@@ -24,7 +24,8 @@
     custom_d = (u32(round(saturate(u_mat.subsurface.a) * 255.0)) << 24u) | _compact_prof_id;
   } else if (u_mat.physical0.x > 0.001) {
     shading_model = COMPACT_CLEAR_COAT;
-    custom_d = pack4x8unorm(vec4<f32>(saturate(u_mat.physical0.x), clamp(u_mat.physical0.y, 0.04, 1.0), 0.0, 0.0));
+    let cc_rough_aa = clamp(specularAntiAliasedRoughness(max(u_mat.physical0.y, 0.045), normal_spread), 0.045, 1.0);
+    custom_d = pack4x8unorm(vec4<f32>(saturate(u_mat.physical0.x), cc_rough_aa, 0.0, 0.0));
   }
   let compact_words = encodeCompactGBuffer(n, metallic, dielectric_f0_s, roughness, base, ao, shading_model, obj_flags);
   out.gbuffer_a = compact_words.x;

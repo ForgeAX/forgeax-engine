@@ -2,7 +2,6 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { BrowserCarrierAdapter } from '../display-carrier.js';
 
 const fixtures = vi.hoisted(() => {
   const capturePage = {
@@ -54,14 +53,9 @@ const fixtures = vi.hoisted(() => {
     close: vi.fn(async () => undefined),
   };
   let launchCount = 0;
-  let borrowedSelected = false;
   const browserServers: { kill: ReturnType<typeof vi.fn> }[] = [];
   const launchServer = vi.fn(async (_options?: unknown) => {
-    const browser = borrowedSelected
-      ? replayBrowser
-      : launchCount++ === 0
-        ? captureBrowser
-        : replayBrowser;
+    const browser = launchCount++ === 0 ? captureBrowser : replayBrowser;
     const server = {
       wsEndpoint: () => (browser === captureBrowser ? 'ws://capture' : 'ws://replay'),
       kill: vi.fn(async () => {}),
@@ -86,33 +80,8 @@ const fixtures = vi.hoisted(() => {
     ok: true as const,
     value: { root, projectId: 'fixture', packageManager: 'pnpm' },
   }));
-  const target = {
-    leaseId: 'preview-lease-1',
-    targetId: 'preview-target-1',
-    kind: 'browser-page',
-    surfaceId: 'display-frame',
-    run: { serviceId: 'preview-service-1', runId: 'preview-run-1' },
-    generation: 4,
-    width: 640,
-    height: 360,
-    gpu: 'auto' as const,
-  };
-  const release = vi.fn(async () => undefined);
-  const close = vi.fn(async () => undefined);
-  const select = vi.fn(async () => ({ carrier: 'borrowed' as const, target, release }));
-  const attach = vi.fn(async () => ({
-    page: capturePage,
-    target,
-    execution: { kind: 'page' as const, ownerPage: capturePage, realm: capturePage },
-    close,
-  }));
-  const adapter = {
-    select,
-    attach,
-  } as unknown as BrowserCarrierAdapter;
   const reset = () => {
     launchCount = 0;
-    borrowedSelected = false;
     browserServers.length = 0;
     capturePage.on.mockReset();
     for (const mock of [
@@ -143,17 +112,9 @@ const fixtures = vi.hoisted(() => {
       createServer,
       createViteConfig,
       readProjectFacts,
-      select,
-      attach,
-      release,
-      close,
     ])
       mock.mockClear();
   };
-  select.mockImplementation(async () => {
-    borrowedSelected = true;
-    return { carrier: 'borrowed' as const, target, release };
-  });
   return {
     capturePage,
     replayPage,
@@ -166,12 +127,6 @@ const fixtures = vi.hoisted(() => {
     createServer,
     createViteConfig,
     readProjectFacts,
-    target,
-    release,
-    close,
-    select,
-    attach,
-    adapter,
     reset,
   };
 });
@@ -218,7 +173,7 @@ const recipe = {
 const snapshot = { revision: 1, digest: 'sha256:test' } as never;
 const defaultResource = { kind: 'mesh', guid: 'mesh-default', size: 64 } as const;
 
-describe('one-shot Browser Host borrowed carrier boundary', () => {
+describe('one-shot Browser Host lifecycle boundary', () => {
   it('awaits browser retirement already started by cancellation', async () => {
     const root = await fixtureRoot();
     const controller = new AbortController();
@@ -369,86 +324,6 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
     }
   });
 
-  it('observes and captures the borrowed page, keeps replay private, and releases one lease', async () => {
-    const root = await fixtureRoot();
-    try {
-      const result = await runBrowserResourcePreviewHost(
-        root,
-        recipe,
-        snapshot,
-        'preview-1',
-        new AbortController().signal,
-        defaultResource,
-        {
-          publish: false,
-          carrier: fixtures.adapter,
-          carrierRun: fixtures.target.run,
-          carrierGeneration: fixtures.target.generation,
-        },
-      );
-      expect(result).toMatchObject({
-        ok: true,
-        value: { actualCarrier: 'visible-consumer', carrierTarget: fixtures.target },
-      });
-      expect(fixtures.adapter.select).toHaveBeenCalledWith(
-        expect.objectContaining({
-          run: fixtures.target.run,
-          generation: fixtures.target.generation,
-          headless: false,
-          gpu: 'auto',
-          width: 640,
-          height: 360,
-        }),
-        expect.objectContaining({ signal: expect.any(AbortSignal) }),
-      );
-      expect(fixtures.adapter.attach).toHaveBeenCalledTimes(1);
-      expect(fixtures.launchServer).toHaveBeenCalledTimes(1);
-      expect(fixtures.capturePage.goto).toHaveBeenCalledWith(
-        expect.stringContaining('forgeax-tool-run-id=preview-1'),
-        { waitUntil: 'domcontentloaded', timeout: 45_000 },
-      );
-      expect(fixtures.capturePage.close).not.toHaveBeenCalled();
-      expect(fixtures.close).toHaveBeenCalledTimes(1);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it('falls back to private headed capture with the carrier reason', async () => {
-    const root = await fixtureRoot();
-    const fallback = {
-      select: vi.fn(async () => ({
-        carrier: 'private-browser' as const,
-        fallbackReason: 'view-busy',
-      })),
-      attach: vi.fn(),
-    } as unknown as BrowserCarrierAdapter;
-    try {
-      const result = await runBrowserResourcePreviewHost(
-        root,
-        recipe,
-        snapshot,
-        'preview-1',
-        new AbortController().signal,
-        defaultResource,
-        {
-          publish: false,
-          carrier: fallback,
-          carrierRun: fixtures.target.run,
-          carrierGeneration: fixtures.target.generation,
-        },
-      );
-      expect(result).toMatchObject({
-        ok: true,
-        value: { actualCarrier: 'headed-private', carrierFallbackReason: 'view-busy' },
-      });
-      expect(fallback.attach).not.toHaveBeenCalled();
-      expect(fixtures.launchServer).toHaveBeenCalledTimes(2);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
   it('reuses the Engine canvas image for resource previews', async () => {
     const root = await fixtureRoot();
     fixtures.capturePage.evaluate.mockResolvedValueOnce({
@@ -566,82 +441,6 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
           detail: { phase: 'capture-page-runtime' },
         },
       });
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it('uses the borrowed execution frame for navigation, host evaluation, and capture', async () => {
-    const root = await fixtureRoot();
-    const frameScreenshot = vi.fn(async () => Buffer.from('frame-capture-png'));
-    fixtures.capturePage.locator.mockReturnValue({
-      count: vi.fn(async () => 1),
-      elementHandle: vi.fn(async () => ({
-        evaluate: vi.fn(async () => ({
-          tagName: 'IFRAME',
-          id: 'display-frame',
-          leaseId: fixtures.target.leaseId,
-          generation: String(fixtures.target.generation),
-        })),
-        contentFrame: vi.fn(async () => frame),
-        dispose: vi.fn(async () => undefined),
-      })),
-      screenshot: frameScreenshot,
-    });
-    const frame = {
-      goto: vi.fn(async () => undefined),
-      waitForFunction: vi.fn(async () => ({
-        jsonValue: async () => true,
-        dispose: async () => {},
-      })),
-      evaluate: vi.fn(async () => ({ ok: true, result: { captureId: 'capture-frame-1' } })),
-      locator: vi.fn(() => ({ screenshot: frameScreenshot })),
-      waitForTimeout: vi.fn(async () => undefined),
-      page: vi.fn(() => fixtures.capturePage),
-    };
-    fixtures.attach.mockImplementationOnce(
-      async () =>
-        ({
-          page: fixtures.capturePage,
-          target: fixtures.target,
-          execution: {
-            kind: 'frame' as const,
-            ownerPage: fixtures.capturePage,
-            realm: frame,
-            surfaceSelector: '#display-frame',
-          },
-          close: fixtures.close,
-        }) as never,
-    );
-    try {
-      const result = await runBrowserResourcePreviewHost(
-        root,
-        recipe,
-        snapshot,
-        'preview-frame-1',
-        new AbortController().signal,
-        defaultResource,
-        {
-          publish: false,
-          carrier: fixtures.adapter,
-          carrierRun: fixtures.target.run,
-          carrierGeneration: fixtures.target.generation,
-        },
-      );
-      expect(result).toMatchObject({ ok: true });
-      expect(frame.goto).toHaveBeenCalledWith(
-        expect.stringContaining('forgeax-tool-run-id=preview-frame-1'),
-        { waitUntil: 'domcontentloaded', timeout: 45_000 },
-      );
-      expect(frame.evaluate).toHaveBeenCalled();
-      expect(frameScreenshot).toHaveBeenCalledWith(expect.objectContaining({ type: 'png' }));
-      expect(fixtures.capturePage.goto).not.toHaveBeenCalled();
-      expect(
-        (fixtures.capturePage.evaluate.mock.calls as unknown as Array<[unknown]>).some(
-          ([callback]) => String(callback).includes('__forgeaxToolHost'),
-        ),
-      ).toBe(false);
-      expect(fixtures.capturePage.screenshot).not.toHaveBeenCalled();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

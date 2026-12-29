@@ -3,13 +3,32 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "license": "SEE LICENSE IN LICENSE.md",
-  "description": "ForgeAX comparison cloud material with the four converted UE texture inputs.",
-  "files": ["assets", "README.md", "LICENSE.md", "ATTRIBUTION.md"],
+  "license": "SEE LICENSE IN ATTRIBUTION.md",
+  "description": "Private UE 5.10 volume material, instances and texture inputs for local comparison.",
+  "files": [
+    "assets",
+    "README.md",
+    "UE-EULA.txt",
+    "ATTRIBUTION.md",
+    "provenance.json",
+    "demo"
+  ],
   "exports": {
     "./package.json": "./package.json",
-    "./references": "./assets/identity.ts"
+    "./references": "./assets/references.ts",
+    "./demo/scene": "./demo/scene.ts",
+    "./demo/camera": "./demo/camera-controller.ts",
+    "./demo/engine": "./demo/game.ts",
+    "./demo/frontend": "./demo/ui/hud.ts",
+    "./demo/presets": "./demo/presets.ts",
+    "./demo/time-of-day": "./demo/time-of-day.ts"
   },
-  "peerDependencies": { "@forgeax/engine": "*" },
-  "forgeax": { "library": { "assetRoot": "assets" } }
+  "peerDependencies": {
+    "@forgeax/engine": "*"
+  },
+  "forgeax": {
+    "library": {
+      "assetRoot": "assets"
+    }
+  }
 }

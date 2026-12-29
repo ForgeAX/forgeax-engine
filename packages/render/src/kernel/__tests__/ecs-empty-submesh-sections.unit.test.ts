@@ -105,6 +105,7 @@ describe('empty reserved submesh sections', () => {
       assets: unknown;
       meshes: Map<unknown, unknown>;
       meshesById: Map<unknown, unknown>;
+      slotSubs: Record<string, unknown>;
       recovery: { saveMesh: () => void };
       passes: { markShadowContentDirty: () => void };
       resolveSplitMeshVertexData: () => undefined;
@@ -113,6 +114,7 @@ describe('empty reserved submesh sections', () => {
     renderer.assets = fakeAssets;
     renderer.meshes = new Map();
     renderer.meshesById = new Map();
+    renderer.slotSubs = {};
     renderer.recovery = { saveMesh: () => {} };
     renderer.passes = { markShadowContentDirty: () => {} };
     renderer.resolveSplitMeshVertexData = () => undefined;

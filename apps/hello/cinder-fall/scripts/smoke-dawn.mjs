@@ -16,6 +16,9 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 
 const here = resolve(import.meta.dirname);
@@ -131,7 +134,7 @@ const host = createVfxRuntimeHost({
   providers: [createCameraProvider({ available: () => true })],
 });
 phase('renderer-construct');
-const constructed = await createKernelCompatRenderer(shim.mockCanvas, {
+const constructed = await createKernelCompatRenderer(shim.mockCanvas, { renderPlugins: [standard3dBrowserPlugin()],
   features: [host.feature],
   bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) },
 });

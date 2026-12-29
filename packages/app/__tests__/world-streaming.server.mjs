@@ -2,9 +2,12 @@ import { createServer } from 'node:http';
 import { createLevelStreamingPack } from '../../../scripts/bench/fixtures/level-streaming-pack.mjs';
 import {
   ColliderShapeValue,
+  installPhysicsDomainHooks,
   RigidBodyTypeValue,
 } from '../../physics/dist/index.mjs';
 import { cookWorld } from '../dist/world-cook.mjs';
+
+installPhysicsDomainHooks();
 
 const fixtures = new Map();
 

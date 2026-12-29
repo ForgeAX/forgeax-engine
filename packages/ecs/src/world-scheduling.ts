@@ -144,12 +144,12 @@ export function resumeWorldFixedStep(world: World): void {
     return;
   }
   const ownsArena = world[worldInternal].openScheduleArena();
-  const accumulator = { value: world[worldInternal].getFixedAccumulator() };
+  let accumulator = world[worldInternal].getFixedAccumulator();
   try {
     const fixed = world[worldInternal].clockWriter.fixed;
-    runFixed(world, fixed, accumulator);
-    world[worldInternal].setFixedAccumulator(accumulator.value);
-    fixed.overstep = accumulator.value;
+    accumulator = runFixed(world, fixed, accumulator);
+    world[worldInternal].setFixedAccumulator(accumulator);
+    fixed.overstep = accumulator;
   } catch (cause) {
     abortFixedContinuation(world);
     world[worldInternal].poisonExecution({
@@ -326,101 +326,110 @@ function scheduleReferenceMismatch(
   return undefined;
 }
 
-function runFixed(
+/** Returns remaining step budget when ready to continue, or -1 while still deferred. */
+function tryResumeDeferredFixed(
+  world: World,
+  fixedSchedule: Schedule,
+  state: DeferredFixedStep,
+): number {
+  try {
+    const pending = consumeFixedCompletion(state);
+    if (pending === undefined) return -1;
+    const remaining = withFixedStepDeferral(world, () =>
+      runSchedule(fixedSchedule, world, pending.remaining, pending.commands),
+    );
+    if (remaining !== undefined) {
+      for (const buffer of pending.commands.values()) detachCommandBufferPayloads(buffer);
+      pending.remaining = remaining;
+      continueFixedWhenReady(world, pending);
+      return -1;
+    }
+    deferredFixedSteps.delete(world);
+    return pending.stepsRemaining;
+  } catch (cause) {
+    abortFixedContinuation(world);
+    throw cause;
+  }
+}
+
+function runMergedFixed(
   world: World,
   fixed: MutableFixedTimeResource,
-  accumulator: { value: number },
-): void {
+  fixedSchedule: Schedule,
+  accumulator: number,
+): number {
+  let owed = 0;
+  while (accumulator >= (owed + 1) * fixed.delta && owed < fixed.maxStepsPerUpdate) owed += 1;
+  if (owed === 0) return accumulator;
+  // One schedule pass simulates every owed step: systems read the merged
+  // delta, the tick advances once, and the base delta is restored after.
+  const base = fixed.delta;
+  const span = owed * base;
+  const next = Math.round((accumulator - span) * 1e12) / 1e12;
+  fixed.overstep = next;
+  fixed.tick += 1;
+  fixed.stepDelta = span;
+  fixed.delta = span;
+  try {
+    runSchedule(fixedSchedule, world);
+  } finally {
+    fixed.delta = base;
+  }
+  return owed === fixed.maxStepsPerUpdate ? discardFixedOverflow(fixed, next) : next;
+}
+
+function runFixed(world: World, fixed: MutableFixedTimeResource, accumulator: number): number {
   const fixedSchedule = world[worldInternal].getSchedule(FixedUpdate) as Schedule | undefined;
-  if (!fixedSchedule) return;
+  if (!fixedSchedule) return accumulator;
   let stepBudget = fixed.maxStepsPerUpdate;
   const state = deferredFixedSteps.get(world);
   if (state !== undefined) {
-    try {
-      const pending = consumeFixedCompletion(state);
-      if (pending === undefined) return;
-      const remaining = withFixedStepDeferral(world, () =>
-        runSchedule(fixedSchedule, world, pending.remaining, pending.commands),
-      );
-      if (remaining !== undefined) {
-        for (const buffer of pending.commands.values()) detachCommandBufferPayloads(buffer);
-        pending.remaining = remaining;
-        continueFixedWhenReady(world, pending);
-        return;
-      }
-      stepBudget = pending.stepsRemaining;
-      deferredFixedSteps.delete(world);
-    } catch (cause) {
-      abortFixedContinuation(world);
-      throw cause;
-    }
+    stepBudget = tryResumeDeferredFixed(world, fixedSchedule, state);
+    if (stepBudget < 0) return accumulator;
   }
   if (stepBudget === 0 || fixedSchedule.systems.size === 0) {
-    discardFixedOverflow(fixed, accumulator);
-    return;
+    return discardFixedOverflow(fixed, accumulator);
   }
+  if (fixedSchedule.dirty) buildSchedule(fixedSchedule);
+  if (fixed.catchUp === 'merged') return runMergedFixed(world, fixed, fixedSchedule, accumulator);
   let steps = 0;
-  const accumulated = accumulator.value;
-  if (fixed.catchUp === 'merged') {
-    let owed = 0;
-    while (accumulated >= (owed + 1) * fixed.delta && owed < fixed.maxStepsPerUpdate) owed += 1;
-    if (owed > 0) {
-      // One schedule pass simulates every owed step: systems read the merged
-      // delta, the tick advances once, and the base delta is restored after.
-      const base = fixed.delta;
-      const span = owed * base;
-      accumulator.value = Math.round((accumulated - span) * 1e12) / 1e12;
-      fixed.overstep = accumulator.value;
-      fixed.tick += 1;
-      fixed.stepDelta = span;
-      fixed.delta = span;
-      try {
-        runSchedule(fixedSchedule, world);
-      } finally {
-        fixed.delta = base;
-      }
-      steps = owed;
-    }
-  }
+  const accumulated = accumulator;
   // Compare against the original total, not a repeatedly rounded remainder:
   // at 60 Hz, rounding 0.05 - delta twice otherwise loses the third tick.
-  while (
-    fixed.catchUp === 'substeps' &&
-    accumulated >= (steps + 1) * fixed.delta &&
-    steps < stepBudget
-  ) {
-    accumulator.value = Math.round((accumulated - (steps + 1) * fixed.delta) * 1e12) / 1e12;
-    fixed.overstep = accumulator.value;
+  while (accumulated >= (steps + 1) * fixed.delta && steps < stepBudget) {
+    accumulator = Math.round((accumulated - (steps + 1) * fixed.delta) * 1e12) / 1e12;
+    fixed.overstep = accumulator;
     fixed.tick += 1;
     fixed.stepDelta = fixed.delta;
-    const commands = new Map<SystemToken, CommandBufferImpl>();
+    const commands = fixedSchedule.deferredCommands
+      ? new Map<SystemToken, CommandBufferImpl>()
+      : undefined;
     const remaining = withFixedStepDeferral(world, () =>
       runSchedule(fixedSchedule, world, undefined, commands),
     );
     if (remaining !== undefined) {
-      for (const buffer of commands.values()) detachCommandBufferPayloads(buffer);
+      if (commands !== undefined)
+        for (const buffer of commands.values()) detachCommandBufferPayloads(buffer);
       continueFixedWhenReady(world, {
         remaining,
-        commands,
+        commands: commands ?? new Map<SystemToken, CommandBufferImpl>(),
         stepsRemaining: stepBudget - steps - 1,
       });
-      return;
+      return accumulator;
     }
     steps += 1;
   }
-  if (steps === stepBudget) discardFixedOverflow(fixed, accumulator);
+  if (steps === stepBudget) return discardFixedOverflow(fixed, accumulator);
+  return accumulator;
 }
 
-function discardFixedOverflow(
-  fixed: MutableFixedTimeResource,
-  accumulator: { value: number },
-): void {
-  if (accumulator.value < fixed.delta) return;
-  const remainder = accumulator.value % fixed.delta;
-  const dropped = accumulator.value - remainder;
-  accumulator.value = remainder;
+function discardFixedOverflow(fixed: MutableFixedTimeResource, accumulator: number): number {
+  if (accumulator < fixed.delta) return accumulator;
+  const remainder = accumulator % fixed.delta;
+  const dropped = accumulator - remainder;
   fixed.droppedSeconds += dropped;
   fixed.droppedUpdates += 1;
+  return remainder;
 }
 
 export type ScheduleRunError =
@@ -473,9 +482,22 @@ export function worldUpdate(world: World, deltaSeconds = 0): Result<void, Schedu
     );
   }
 
-  for (const [token, schedule] of world[worldInternal].schedules) {
-    const mismatch = validateScheduleReferences(world, token, schedule);
+  const update = world[worldInternal].getSchedule(Update) as Schedule | undefined;
+  if (!update) return err(createScheduleScopeMismatchError('World', Update.name));
+  const schedules = world[worldInternal].schedules;
+  const fixedSchedule = world[worldInternal].getSchedule(FixedUpdate) as Schedule | undefined;
+  // Worlds start with Update and FixedUpdate only and never delete schedules.
+  // Checking them directly avoids allocating a MapIterator on every frame.
+  if (schedules.size === 2 && fixedSchedule !== undefined) {
+    const mismatch =
+      validateScheduleReferences(world, Update, update) ??
+      validateScheduleReferences(world, FixedUpdate, fixedSchedule);
     if (mismatch) return err(mismatch);
+  } else {
+    for (const schedule of schedules.values()) {
+      const mismatch = validateScheduleReferences(world, schedule.token, schedule);
+      if (mismatch) return err(mismatch);
+    }
   }
 
   world[worldInternal].updateRemovedComponents();
@@ -487,9 +509,7 @@ export function worldUpdate(world: World, deltaSeconds = 0): Result<void, Schedu
   time.elapsed += measured;
   // Accumulate the measured frame delta. maxDeltaSeconds bounds Time's public
   // delta, while the fixed cap makes oversized host gaps observable via metrics.
-  const accumulator = { value: world[worldInternal].getFixedAccumulator() + measured };
-  const update = world[worldInternal].getSchedule(Update) as Schedule | undefined;
-  if (!update) return err(createScheduleScopeMismatchError('World', Update.name));
+  let accumulator = world[worldInternal].getFixedAccumulator() + measured;
 
   const ownsArena = world[worldInternal].openScheduleArena();
   try {
@@ -498,16 +518,16 @@ export function worldUpdate(world: World, deltaSeconds = 0): Result<void, Schedu
     const anchor = order.indexOf(FixedUpdate);
     if (anchor < 0) {
       runSchedule(update, world);
-      if (measured > 0) discardFixedOverflow(fixed, accumulator);
+      if (measured > 0) accumulator = discardFixedOverflow(fixed, accumulator);
     } else {
       const updateCommands = update.deferredCommands
         ? new Map<SystemToken, CommandBufferImpl>()
         : undefined;
       runSchedule(update, world, order, updateCommands, false, 0, anchor);
-      if (measured > 0) runFixed(world, fixed, accumulator);
+      if (measured > 0) accumulator = runFixed(world, fixed, accumulator);
       // Downstream Update systems consume the final remainder even when no
       // fixed tick ran or catch-up discarded whole steps.
-      fixed.overstep = accumulator.value;
+      fixed.overstep = accumulator;
       runSchedule(update, world, order, updateCommands, true, anchor + 1, order.length);
     }
   } catch (error) {
@@ -515,8 +535,8 @@ export function worldUpdate(world: World, deltaSeconds = 0): Result<void, Schedu
   } finally {
     if (ownsArena) world[worldInternal].closeScheduleArena();
   }
-  world[worldInternal].setFixedAccumulator(accumulator.value);
-  fixed.overstep = accumulator.value;
+  world[worldInternal].setFixedAccumulator(accumulator);
+  fixed.overstep = accumulator;
   return ok(undefined);
 }
 

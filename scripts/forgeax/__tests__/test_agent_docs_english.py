@@ -38,7 +38,7 @@ class AgentDocsEnglishTest(unittest.TestCase):
                 self.write(name, "# \u4e2d\u6587\n")
                 result = self.gate()
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn(str(Path(name)), result.stdout)
+                self.assertIn(name, result.stdout)
                 self.assertIn(":1:3:", result.stdout)
                 self.write(name, "# English\n")
 

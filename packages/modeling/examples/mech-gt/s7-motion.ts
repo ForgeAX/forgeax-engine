@@ -1,4 +1,4 @@
-import { type Angles, type DesignedContact, type JointSpec, type Model, model, type Pose, type PosePath, type Rig, sel } from '@forgeax/engine-modeling';
+import { type Angles, type DesignedContact, type JointSpec, type Model, model, type Pose, type PosePath, type Rig, sel } from '@forgeax/engine-modeling/edit';
 import type { PanelForm } from './s3-rough.ts';
 import { type RigExtension, rigOver } from './s4-transform.ts';
 import { buildAssembly, MOUNT_TOLERANCE, type MechSource, resolveJoint } from './s7-assembly.ts';

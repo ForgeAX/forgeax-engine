@@ -1,4 +1,4 @@
-/** Built-in UE-aligned volumetric cloud presets instantiated from `EngineContent.clouds.material`. */
+/** Procedural volumetric cloud presets instantiated from `EngineContent.clouds.material`. */
 export const CONTENT_CLOUD_PRESET_NAMES = [
   'cumulus',
   'stratocumulus',
@@ -7,7 +7,7 @@ export const CONTENT_CLOUD_PRESET_NAMES = [
 ] as const;
 export type ContentCloudPresetName = (typeof CONTENT_CLOUD_PRESET_NAMES)[number];
 
-/** Public parameter contract of the built-in `EngineContent.clouds.material` (`M_SimpleVolumetricCloud` equivalent). */
+/** Public parameter contract of the built-in `EngineContent.clouds.material`. */
 export const SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS = Object.freeze({
   extinctionPerMeter: Object.freeze({
     kind: 'scalar' as const,
@@ -16,6 +16,12 @@ export const SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS = Object.freeze({
     range: Object.freeze([0, 0.2] as const),
     label: 'Extinction',
     group: 'Medium',
+  }),
+  windVelocity: Object.freeze({
+    kind: 'vector' as const,
+    default: Object.freeze([0, 0, 0] as const),
+    label: 'Wind velocity (m/s)',
+    group: 'Shape',
   }),
   coverage: Object.freeze({
     kind: 'scalar' as const,
@@ -67,7 +73,7 @@ export const SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS = Object.freeze({
   }),
   albedo: Object.freeze({
     kind: 'vector' as const,
-    default: Object.freeze([0.95, 0.95, 0.96] as const),
+    default: Object.freeze([0.98, 0.98, 0.98] as const),
     label: 'Albedo',
     group: 'Lighting',
   }),
@@ -90,6 +96,7 @@ export const SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS = Object.freeze({
 export type SimpleVolumetricCloudParameterOverrides = Readonly<
   Partial<{
     extinctionPerMeter: number;
+    windVelocity: readonly [number, number, number];
     coverage: number;
     weatherScaleMeters: number;
     shapeScaleMeters: number;
@@ -106,45 +113,45 @@ export const SIMPLE_VOLUMETRIC_CLOUD_PRESETS: Readonly<
   Record<ContentCloudPresetName, SimpleVolumetricCloudParameterOverrides>
 > = Object.freeze({
   cumulus: Object.freeze({
-    extinctionPerMeter: 0.006,
-    coverage: 0.5,
-    weatherScaleMeters: 18000,
-    shapeScaleMeters: 2400,
-    detailScaleMeters: 520,
-    erosionStrength: 0.38,
-    anvilBias: 0.15,
+    extinctionPerMeter: 0.008,
+    coverage: 0.52,
+    weatherScaleMeters: 14000,
+    shapeScaleMeters: 1650,
+    detailScaleMeters: 360,
+    erosionStrength: 0.42,
+    anvilBias: 0.12,
     ambientOcclusion: 0.5,
     detail: true,
   }),
   stratocumulus: Object.freeze({
-    extinctionPerMeter: 0.0055,
-    coverage: 0.62,
-    weatherScaleMeters: 16000,
-    shapeScaleMeters: 3000,
-    detailScaleMeters: 620,
-    erosionStrength: 0.42,
-    anvilBias: 0.38,
-    ambientOcclusion: 0.6,
+    extinctionPerMeter: 0.0065,
+    coverage: 0.64,
+    weatherScaleMeters: 13000,
+    shapeScaleMeters: 1950,
+    detailScaleMeters: 420,
+    erosionStrength: 0.46,
+    anvilBias: 0.3,
+    ambientOcclusion: 0.5,
     detail: true,
   }),
   overcast: Object.freeze({
-    extinctionPerMeter: 0.0045,
+    extinctionPerMeter: 0.005,
     coverage: 0.8,
-    weatherScaleMeters: 22000,
-    shapeScaleMeters: 3600,
-    detailScaleMeters: 780,
-    erosionStrength: 0.28,
-    anvilBias: 0.55,
-    ambientOcclusion: 0.65,
+    weatherScaleMeters: 18000,
+    shapeScaleMeters: 2400,
+    detailScaleMeters: 540,
+    erosionStrength: 0.34,
+    anvilBias: 0.48,
+    ambientOcclusion: 0.55,
     detail: true,
   }),
   wispy: Object.freeze({
     extinctionPerMeter: 0.0024,
     coverage: 0.48,
-    weatherScaleMeters: 16000,
-    shapeScaleMeters: 3200,
-    detailScaleMeters: 780,
-    erosionStrength: 0.46,
+    weatherScaleMeters: 14000,
+    shapeScaleMeters: 2100,
+    detailScaleMeters: 520,
+    erosionStrength: 0.44,
     anvilBias: 0.72,
     ambientOcclusion: 0.25,
     detail: true,

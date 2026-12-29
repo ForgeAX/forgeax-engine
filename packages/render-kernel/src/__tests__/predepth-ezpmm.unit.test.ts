@@ -3,8 +3,6 @@ import type {
   KernelStandardPipelineFrame,
 } from '@forgeax/engine-shader/kernel-srp';
 import {
-  addDeferredForwardOpaquePass,
-  addDeferredGBufferPass,
   addForwardScreenShadowOpaquePass,
   addOpaqueScenePass,
   addTransparentScenePass,
@@ -12,6 +10,10 @@ import {
   WGSL_FORWARD_DEPTH_PREPASS_MASKED,
   WGSL_FORWARD_DEPTH_PREPASS_MASKED_SKINNED,
 } from '@forgeax/engine-shader/kernel-srp';
+import {
+  addDeferredForwardOpaquePass,
+  addDeferredGBufferPass,
+} from '@forgeax/engine-shader/srp-deferred';
 import { describe, expect, it } from 'vitest';
 import {
   DRAW_FLAG_DYNAMIC_ONLY,

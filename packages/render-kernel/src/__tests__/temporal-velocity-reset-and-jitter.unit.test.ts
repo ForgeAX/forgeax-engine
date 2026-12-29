@@ -1,19 +1,23 @@
 import {
+  type KernelCullParams,
+  type KernelStandardCameraInput,
+  type KernelStandardPipelineFrame,
+  resolveRoundedScaledExtent,
+  runStandardFrameCulls,
+} from '@forgeax/engine-shader/kernel-srp';
+import { extractProjectionNearFar } from '@forgeax/engine-shader/srp-hzb';
+import {
   SCENE_VELOCITY_INSTANCED_WGSL,
   SCENE_VELOCITY_MASKED_WGSL,
   SCENE_VELOCITY_SKINNED_UNIFORM_WGSL,
   SCENE_VELOCITY_SKINNED_WGSL,
   SCENE_VELOCITY_WRITER_WGSL,
-} from '@forgeax/engine-shader';
-import type {
-  KernelStandardCameraInput,
-  KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-scene-velocity';
 import { describe, expect, it, vi } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import type { KernelOwnedAssetApi, KernelShaderProgramDesc } from '../contract.js';
 import { ok } from '../errors.js';
-import { KernelRenderGraphBuilder } from '../graph/builder.js';
+import { createPipelineTargets, KernelRenderGraphBuilder } from '../graph/builder.js';
 import type {
   KernelGraphBufferHandle,
   KernelGraphTextureHandle,
@@ -22,6 +26,8 @@ import type {
 import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
 import {
   applyKernelPreViewTranslation,
+  buildKernelCameraOptics,
+  cameraTsrPreset,
   KernelSrpFeatureSuite,
   KernelStableViewOrigin,
 } from '../index.js';
@@ -33,6 +39,7 @@ import {
   commitTemporalViewHistory,
   createTaaKernelFeature,
   createTemporalViewHistorySnapshot,
+  deriveTemporalViewEvaluationInput,
   evaluateTemporalViewResetReason,
   linearizeReverseZDepth,
   type TemporalViewEvaluationInput,
@@ -122,30 +129,10 @@ function makeTargets(
     extraBufferResolvers?: Record<string, () => BufferId>;
   } = {},
 ): MutableKernelPipelineTargets {
-  const extras = extraOpts.extras ?? {};
-  const extraBuffers = extraOpts.extraBuffers ?? {};
-  const extraBufferResolvers = extraOpts.extraBufferResolvers ?? {};
-  const targets: MutableKernelPipelineTargets = {
-    sceneColor,
-    sceneDepth,
-    ...(extraOpts.resolvedDepth !== undefined ? { resolvedDepth: extraOpts.resolvedDepth } : {}),
-    currentColor: sceneColor,
-    outputTarget,
-    ...(extraOpts.sceneScale !== undefined ? { sceneScale: extraOpts.sceneScale } : {}),
-    extras,
-    extraBuffers,
-    extraBufferResolvers,
-    setCurrentColor(next) {
-      targets.currentColor = next;
-    },
-    setExtra(key, handle) {
-      extras[key] = handle;
-    },
-    setExtraBuffer(key, handle, resolveId) {
-      extraBuffers[key] = handle;
-      if (resolveId !== undefined) extraBufferResolvers[key] = resolveId;
-    },
-  };
+  const targets = createPipelineTargets({ sceneColor, sceneDepth, outputTarget, ...extraOpts });
+  for (const [key, handle] of Object.entries(extraOpts.extraBuffers ?? {})) {
+    targets.setExtraBuffer(key, handle, extraOpts.extraBufferResolvers?.[key]);
+  }
   return targets;
 }
 
@@ -557,6 +544,124 @@ describe('Single-varying clipDelta scene velocity (V2P-P0-3, VTX-P0-5)', () => {
 });
 
 describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster caps, zero-alloc jitter & mip bias', () => {
+  it('keeps culling finite on a jittered infinite reverse-Z view and cuts old depth history', () => {
+    const fields = {
+      fov: Math.PI / 3,
+      aspect: 16 / 9,
+      near: 0.1,
+      far: 50_000,
+      left: -1,
+      right: 1,
+      bottom: -1,
+      top: 1,
+      isOrtho: false,
+    };
+    const ordinary = buildKernelCameraOptics(fields, 16 / 9);
+    const optics = buildKernelCameraOptics({ ...fields, infiniteFarPlane: true }, 16 / 9);
+    expect(optics.far).toBe(50_000);
+    expect(optics.proj[10]).toBe(0);
+    expect(optics.proj[14]).toBe(Math.fround(fields.near));
+    const tilted = applyTsrJitterToCamera(
+      makeBaseCamera({ ...optics, viewProj: optics.proj }),
+      5,
+      1287,
+      724,
+      0.67,
+      true,
+      createTsrCameraJitterScratch(),
+    );
+    expect(tilted.proj?.[10]).toBe(0);
+    expect(tilted.unjitteredViewProj).toEqual(optics.proj);
+    expect(extractProjectionNearFar(tilted).isInfiniteFar).toBe(true);
+    const culls: KernelCullParams[] = [];
+    runStandardFrameCulls(culls, true, false, 0, [], [], new Uint32Array(), tilted).unwrap();
+    const cull = culls[0]?.viewProj;
+    expect(cull?.[10]).toBeCloseTo(ordinary.proj[10] ?? 0, 10);
+    expect(cull?.[14]).toBeCloseTo(ordinary.proj[14] ?? 0, 6);
+    expect(cull?.[8]).toBe(tilted.viewProj[8]);
+    expect(tilted.viewProj[10]).toBe(0);
+    const temporal = (camera: KernelStandardCameraInput) =>
+      deriveTemporalViewEvaluationInput({ camera } as KernelStandardPipelineFrame, 1920, 1080);
+    const history = createTemporalViewHistorySnapshot();
+    commitTemporalViewHistory(
+      history,
+      temporal(tilted),
+      tilted.unjitteredViewProj ?? tilted.viewProj,
+    );
+    expect(evaluateTemporalViewResetReason(temporal(tilted), history)).toBeUndefined();
+    const finite = makeBaseCamera({ ...ordinary, viewProj: ordinary.proj });
+    expect(evaluateTemporalViewResetReason(temporal(finite), history)).toBe(
+      'projection-range-changed',
+    );
+    expect(resolveRoundedScaledExtent(0.67, 1920, 1080, true)).toEqual([1287, 724]);
+    const ortho = buildKernelCameraOptics(
+      { ...fields, isOrtho: true, infiniteFarPlane: true },
+      16 / 9,
+    );
+    expect(ortho.proj[15]).toBe(1);
+    expect(ortho.proj[10]).toBeGreaterThan(0);
+  });
+
+  it.each([
+    true,
+    false,
+  ])('changes TSR pass topology and restores host overrides, compute=%s', (supportsCompute) => {
+    const { assets } = createRecordingAssets();
+    const invalidate = vi.fn();
+    const tsr = createTsrKernelFeature(assets, {
+      supportsCompute,
+      rgba16floatRenderable: true,
+      maxColorAttachments: 4,
+      maxColorAttachmentBytesPerSample: TSR_RASTER_ATTACHMENT_BYTES_PER_SAMPLE,
+      historyUpdateQuality: 'medium',
+      rejectionAntiAliasingQuality: 0,
+      reprojectionField: false,
+      onGraphInvalidate: invalidate,
+    }).unwrap();
+    expect(() => cameraTsrPreset(1.5)).toThrow('tsrQuality');
+    expect(() => cameraTsrPreset(4)).toThrow('tsrQuality');
+    for (const [quality, update, iterations, flickering, field, resurrection] of [
+      [0, 'low', 0, false, false, false],
+      [1, 'medium', 3, false, false, true],
+      [2, 'high', 3, true, true, true],
+      [-1, 'medium', 0, true, false, true],
+    ] as const) {
+      const preset = cameraTsrPreset(quality);
+      tsr.setCameraQuality(preset);
+      invalidate.mockClear();
+      tsr.setCameraQuality(preset);
+      expect(invalidate).not.toHaveBeenCalled();
+      const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+      const color = builder.createTexture('scene', { format: 'rgba16float' }).unwrap();
+      const depth = builder.createTexture('depth', { format: 'depth32float' }).unwrap();
+      const out = builder.importSurface('surface', { format: 'bgra8unorm' }).unwrap();
+      builder
+        .addRasterPass('opaque', {
+          colorAttachments: [{ target: color, loadOp: 'clear', storeOp: 'store' }],
+          depthAttachment: { target: depth, loadOp: 'clear', storeOp: 'store', clearDepth: 0 },
+          encode() {},
+        })
+        .unwrap();
+      const targets = makeTargets(color, depth, out);
+      tsr.opaqueFeature.install(builder, targets).unwrap();
+      tsr.feature.install(builder, targets).unwrap();
+      const graph = builder
+        .compile({ surfaceSize: { width: 64, height: 64 } })
+        .unwrap()
+        .inspect();
+      const passes = graph.passes.map((pass) => pass.name);
+      expect(passes.includes('tsr-moire-history')).toBe(flickering);
+      expect(passes.includes('tsr-resurrection-store-guide')).toBe(resurrection);
+      expect(graph.resources.some((r) => r.name === 'tsr-opaque-guide')).toBe(flickering);
+      expect(tsr.inspectHistoryBudget().moireHistoryBytes > 0).toBe(flickering);
+      expect(tsr.inspectResurrection().enabled).toBe(resurrection);
+      expect(tsr.getReprojectionField()).toBe(field);
+      expect(tsr.getHistoryUpdateQuality()).toBe(update);
+      expect(tsr.getEffectiveSpatialAaIterations()).toBe(iterations);
+    }
+    tsr.dispose();
+  });
+
   it('syncs auto-exposure-candidate via addCopyBufferPass on BOTH compute and WebGL2 raster paths with zero compute sync shaders', () => {
     for (const supportsCompute of [true, false]) {
       const { assets, registeredShaders } = createRecordingAssets();

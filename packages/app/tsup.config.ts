@@ -10,6 +10,10 @@ export default defineConfig({
   entry: {
     'texture-view': 'src/texture-view.ts',
     'workspace-entry': 'src/workspace-entry.ts',
+    'levels-entry': 'src/levels-entry.ts',
+    'streaming-entry': 'src/streaming-entry.ts',
+    'saves-entry': 'src/saves-entry.ts',
+    'tool-preview-entry': 'src/tool-preview-entry.ts',
     index: 'src/index.ts',
     configuration: 'src/configuration.ts',
     internal: 'src/internal.ts',
@@ -19,6 +23,7 @@ export default defineConfig({
     'engine-worker-runtime': 'src/execution/engine-worker-entry.ts',
     'render-worker-runtime': 'src/execution/render-worker-entry.ts',
     'task-worker-runtime': 'src/execution/task-worker-runtime.ts',
+    'video-frame-bridge-plugin': 'src/execution/video-frame-bridge-plugin.ts',
   },
   external: [
     '@forgeax/engine-assets-runtime',

@@ -13,7 +13,7 @@ beforeAll(async () => {
       join(directory, `${kind}.pack.ts`),
       `
 import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model, rig, sel } from '@forgeax/engine-modeling';
+import { model, rig, sel } from '@forgeax/engine-modeling/edit';
 const packageId = definePackageId('01900000-0000-7000-8000-00000000a0f7');
 export default definePack({ schemaVersion: '2.0.0', packageId, build() {
   const m = model(); m.box({ size: [1, 1, 1] }); m.uv.project({ mode: 'box', scale: 1 });

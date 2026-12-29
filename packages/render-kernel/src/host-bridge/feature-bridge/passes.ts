@@ -2,6 +2,7 @@
 // fullscreen programs, compute passes (direct/indirect), buffer copies, multi-pass
 // intermediate render targets, custom raster draw passes, and texture readback passes.
 
+import { projectionFar } from '@forgeax/engine-shader/kernel-srp';
 import {
   type BindingSetBuilder,
   type BindingSetId,
@@ -1005,18 +1006,12 @@ function writeFeatureViewSpotShadows(f32: Float32Array, frame: KernelStandardPip
   }
 }
 
-function buildFeatureViewUboBytes(
+function writeFeatureViewDirectionalLight(
+  f32: Float32Array,
+  u32: Uint32Array,
   frame: KernelStandardPipelineFrame,
-  translucentSlot: number,
-  fog: LiveFeatureFogState | undefined,
-  lighting?: LiveFeatureLightingState | undefined,
-): Uint8Array {
-  const f32 = new Float32Array(FEATURE_VIEW_UBO_FLOATS);
-  const u32 = new Uint32Array(f32.buffer);
-  // `frame.camera.viewProj` is already native Reverse-Z (near -> 1.0, far -> 0.0).
-  const vp = frame.camera.viewProj;
-  const invVp = kernelMat4Invert(vp, new Float32Array(16));
-  f32.set(vp, 0);
+  lighting: LiveFeatureLightingState | undefined,
+): void {
   const dir = lighting?.directional;
   if (dir !== undefined) {
     f32[16] = dir.direction[0];
@@ -1042,6 +1037,21 @@ function buildFeatureViewUboBytes(
     f32[21] = (fCol[1] ?? 1) * inten;
     f32[22] = (fCol[2] ?? 1) * inten;
   }
+}
+
+function buildFeatureViewUboBytes(
+  frame: KernelStandardPipelineFrame,
+  translucentSlot: number,
+  fog: LiveFeatureFogState | undefined,
+  lighting?: LiveFeatureLightingState | undefined,
+): Uint8Array {
+  const f32 = new Float32Array(FEATURE_VIEW_UBO_FLOATS);
+  const u32 = new Uint32Array(f32.buffer);
+  // `frame.camera.viewProj` is already native Reverse-Z (near -> 1.0, far -> 0.0).
+  const vp = frame.camera.viewProj;
+  const invVp = kernelMat4Invert(vp, new Float32Array(16));
+  f32.set(vp, 0);
+  writeFeatureViewDirectionalLight(f32, u32, frame, lighting);
   f32[23] = frame.width;
   f32[24] = frame.camera.position[0];
   f32[25] = frame.camera.position[1];
@@ -1051,7 +1061,8 @@ function buildFeatureViewUboBytes(
   writeFeatureViewDirectionalShadows(f32, frame);
   writeFeatureViewSpotShadows(f32, frame);
   f32[228] = frame.camera.near ?? 0.1;
-  f32[229] = frame.camera.far ?? 1000;
+  const depthFar = projectionFar(frame.camera) ?? 1000;
+  f32[229] = Number.isFinite(depthFar) ? depthFar : 0;
   f32[230] = frame.camera.viewProj[15] === 1 ? 1 : 0;
   if (fog !== undefined && fog.density > 0 && fog.maxOpacity > 0) {
     f32[284] = fog.color[0];
@@ -1400,12 +1411,13 @@ function packStandardSurfaceMaterialUboBytes(
   const specTint = readMatVec(raw, 'specularTint', [1, 1, 1]);
   [f32[20], f32[21], f32[22]] = [Number(specTint[0]), Number(specTint[1]), Number(specTint[2])];
   const nScale = readMatVec(raw, 'normalScale', [1, 1]);
-  [f32[24], f32[25], f32[26], f32[27], f32[28]] = [
+  [f32[24], f32[25], f32[26], f32[27], f32[28], f32[29]] = [
     Number(nScale[0]),
     Number(nScale[1]),
     readMatNum(raw, 'transmission', 0),
     readMatNum(raw, 'ior', 1.5),
     readMatNum(raw, 'thickness', 0),
+    Math.max(0, readMatNum(raw, 'dispersion', 0)),
   ];
   const atten = readMatVec(raw, 'attenuationColor', [1, 1, 1]);
   [f32[32], f32[33], f32[34], f32[35]] = [

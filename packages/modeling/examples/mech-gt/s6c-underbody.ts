@@ -1,6 +1,7 @@
 import type { Result } from '@forgeax/engine-types';
 import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
-import { type ModelingError, type Point2, sel } from '@forgeax/engine-modeling';
+import { type Point2, sel } from '@forgeax/engine-modeling/edit';
+import type { ModelingError } from '@forgeax/engine-modeling';
 import type { StencilSpec } from './s6b-paint.ts';
 import { by, chaikin, type DetailPart, detailSession, ellipse, finishDetail, ranged, roundedRect, stencilOn } from './s6c-kit.ts';
 

@@ -109,7 +109,7 @@ export function AssetReferenceField({
     : /material/i.test(kind) ? Paintbrush : Box;
   const previewState = thumbnail?.state === 'ready' && (!thumbnail.src || failedSrc === thumbnail.src)
     ? 'failed' : thumbnail?.state;
-  const previewTitle = previewState && previewState !== 'ready'
+  const previewTitle = previewState && previewState !== 'ready' && !(canOpen && previewState === 'unsupported')
     ? `${labels[previewState === 'loading' ? 'previewLoading' : previewState === 'failed' ? 'previewFailed' : 'previewUnsupported']}${thumbnail?.hint ? `: ${thumbnail.hint}` : ''}` : '';
 
   return (
@@ -118,7 +118,7 @@ export function AssetReferenceField({
         aria-label={openLabel} title={[openTitle, previewTitle].filter(Boolean).join(' · ')}
         data-testid="asset-reference-thumbnail" data-preview-state={previewState}
         aria-busy={previewState === 'loading' || undefined}
-        onDoubleClick={event => { event.stopPropagation(); if (canOpen) onOpen?.(); }}
+        onClick={event => { event.stopPropagation(); if (canOpen) onOpen?.(); }}
         onKeyDown={event => {
           if (event.key === 'Enter' && !event.repeat && canOpen) {
             event.preventDefault(); event.stopPropagation(); onOpen?.();

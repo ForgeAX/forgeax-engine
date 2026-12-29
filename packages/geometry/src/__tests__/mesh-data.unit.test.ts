@@ -1,4 +1,4 @@
-import { MESH_BIN_HEADER_BYTES } from '@forgeax/engine-pack/mesh-bin-contract';
+import { MESH_BIN_HEADER_BYTES } from '@forgeax/engine-types/internal/mesh-bin-contract';
 import { describe, expect, it } from 'vitest';
 import { unpackMeshBin } from '../assets/unpack-mesh-bin.js';
 import { createMeshBuilder } from '../mesh-builder.js';

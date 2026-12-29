@@ -61,7 +61,7 @@ it.each([
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = SIZE;
   document.body.append(canvas);
-  const module = (await ensureKernelModuleReady()) as WasmWgpuKernelModule;
+  const module = (await ensureKernelModuleReady({ backend })) as WasmWgpuKernelModule;
   const kernel = await WasmWgpuRenderKernel.createForCanvas(module, canvas, backend);
   try {
     for (const shape of ['3d', '2d-array'] as const) {

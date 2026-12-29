@@ -26,7 +26,7 @@ export async function tapeFromKernelJournal(bytes: Uint8Array): Promise<CommandR
   if (!decoded.ok) return fail(decoded.reason);
   const gpu = await nodeGpu();
   if (!gpu.ok) return fail(gpu.error.cause);
-  const loaded = await loadKernelWasmModule();
+  const loaded = await loadKernelWasmModule('webgpu');
   if (!loaded.ok) return fail(`the render-wasm kernel module is unavailable: ${loaded.reason}`);
   const mod = loaded.module as WasmWgpuKernelModule;
   let recorder: RecorderAttachment | undefined;

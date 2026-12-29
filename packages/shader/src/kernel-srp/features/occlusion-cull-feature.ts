@@ -2,7 +2,7 @@ import {
   buildOcclusionCullWgsl,
   OCCLUSION_STATISTICS_WGSL,
   OCCLUSION_VISIBLE_WGSL,
-} from '../../kernel/index.js';
+} from '../../kernel/features-wgsl/occlusion-cull.js';
 
 export { OCCLUSION_VISIBLE_WGSL };
 

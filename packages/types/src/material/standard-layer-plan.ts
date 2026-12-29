@@ -96,6 +96,7 @@ export const STANDARD_TRANSMISSION_PARAMETER_NAMES = new Set<string>([
   'transmission',
   'ior',
   'thickness',
+  'dispersion',
   'attenuationColor',
   'attenuationDistance',
   'transmissionTexture',

@@ -2,7 +2,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-Themes, design tokens and public React components for ForgeaX View. The design
+Themes, design tokens and public React components for ForgeAX View. The design
 source is `forgeax-tokens.json` v1.1.0 in the embedded guide of
 `forgeax-codex-design-system.html`, rather than the documentation site's layout CSS.
 

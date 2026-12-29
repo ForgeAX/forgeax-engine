@@ -29,7 +29,6 @@ function engineShaderGroups(eng: EngineShaderInputs) {
       eng.atmosphereLuts,
       eng.atmosphereLutsFragment,
       eng.atmosphereCompose,
-      ...eng.cloudAtmosphere,
     ],
     volumeAndRay: [
       eng.volumeInject,

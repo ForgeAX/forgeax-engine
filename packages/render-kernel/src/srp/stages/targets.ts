@@ -1,5 +1,3 @@
-import * as engineShader from '@forgeax/engine-shader';
-import { SSR_HIT_COLOR_DOWNSAMPLE_WGSL } from '@forgeax/engine-shader';
 // Per-pipeline SRP RenderGraph target allocators (`Mobile1PassForward`, `DesktopForward`, `Deferred`).
 
 import type {
@@ -17,13 +15,16 @@ import type {
 } from '@forgeax/engine-shader/kernel-srp';
 import {
   FORWARD_DIRECTIONAL_SHADOW_PASS,
-  importTypedShadowArrayTargets,
+  PREPASS_CENTER_DEPTH_EXTRA_KEY,
+  PREPASS_DISABLED_EXTRA_KEY,
   resolveRenderScaledExtent,
   resolveStandardPrepassPlan,
+  SCENE_TEMPORAL_MSAA_EXTRA_KEY,
 } from '@forgeax/engine-shader/kernel-srp';
 import { COLOR_DOMAIN_DISPLAY_ENCODED, COLOR_DOMAIN_LINEAR_HDR } from '../../command-stream.js';
 import { type KernelError, kernelErr, ok, type Result } from '../../errors.js';
 import { createPipelineTargets } from '../../graph/builder.js';
+import type { RenderPluginSlotRegistry } from '../../graph/render-plugin-host.js';
 import type { TemporalHistoryPool } from '../../graph/temporal-history.js';
 import type {
   KernelGraphTextureHandle,
@@ -32,11 +33,6 @@ import type {
 } from '../../graph/types.js';
 import type { BufferId, ShaderProgramId, TextureOrTempId } from '../../handles.js';
 import type { KernelHdrpAoShaders } from '../../pipeline/features/gtao-feature.js';
-import {
-  PREPASS_CENTER_DEPTH_EXTRA_KEY,
-  PREPASS_DISABLED_EXTRA_KEY,
-  SCENE_TEMPORAL_MSAA_EXTRA_KEY,
-} from '../../pipeline/features/scene-velocity-feature.js';
 
 export interface KernelWaterSlwShaders {
   readonly tileReset: ShaderProgramId;
@@ -86,26 +82,35 @@ export function destroyKernelWaterSlwShaders(
   }
 }
 
+export interface KernelWaterSlwWgsl {
+  readonly tileClassify: string;
+  readonly ssrTraceFull: string;
+  readonly ssrTraceCompact: string;
+  readonly reflectionComposite: string;
+  readonly hitColorDownsample: string;
+}
+
 export function createKernelWaterSlwShaders(
   assets: Pick<KernelAssetApi, 'registerShaderProgram' | 'destroyShaderProgram'>,
   hdrFormat: GPUTextureFormat,
+  wgsl: KernelWaterSlwWgsl,
 ): Result<KernelWaterSlwShaders, KernelError> {
-  const pkg = engineShader as unknown as {
-    readonly WATER_TILE_CLASSIFY_WGSL?: string;
-    readonly WATER_SSR_TRACE_FULL_TILED_WGSL?: string;
-    readonly WATER_SSR_TRACE_COMPACT_TILED_WGSL?: string;
-    readonly WATER_REFLECTION_COMPOSITE_WGSL?: string;
-  };
-  const tileCode = pkg.WATER_TILE_CLASSIFY_WGSL;
-  const traceFullCode = pkg.WATER_SSR_TRACE_FULL_TILED_WGSL;
-  const traceCompactCode = pkg.WATER_SSR_TRACE_COMPACT_TILED_WGSL;
-  const compositeCode = pkg.WATER_REFLECTION_COMPOSITE_WGSL;
-  if (!tileCode || !traceFullCode || !traceCompactCode || !compositeCode) {
+  const tileCode = wgsl.tileClassify;
+  const traceFullCode = wgsl.ssrTraceFull;
+  const traceCompactCode = wgsl.ssrTraceCompact;
+  const compositeCode = wgsl.reflectionComposite;
+  if (
+    !tileCode ||
+    !traceFullCode ||
+    !traceCompactCode ||
+    !compositeCode ||
+    !wgsl.hitColorDownsample
+  ) {
     return kernelErr(
       'kernel-shader-compile-failed',
       'createKernelWaterSlwShaders',
-      'WATER_TILE_CLASSIFY_WGSL / WATER_SSR_TRACE_*_TILED_WGSL / WATER_REFLECTION_COMPOSITE_WGSL in @forgeax/engine-shader',
-      'missing Single-Layer Water WGSL exports from @forgeax/engine-shader',
+      'waterSlwPlugin WGSL bundle',
+      'missing Single-Layer Water WGSL exports from waterSlwPlugin',
     );
   }
   const created: ShaderProgramId[] = [];
@@ -217,7 +222,7 @@ export function createKernelWaterSlwShaders(
   }
 
   const hitColorDownsample = reg({
-    code: SSR_HIT_COLOR_DOWNSAMPLE_WGSL,
+    code: wgsl.hitColorDownsample,
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
@@ -302,6 +307,7 @@ export function createKernelWaterSlwTileBuffers(
 }
 
 export interface KernelStandardPipelineRuntimeDeps extends StandardForwardScreenRuntimeDeps {
+  readonly slots?: RenderPluginSlotRegistry | undefined;
   readonly historyPool?: TemporalHistoryPool | undefined;
   readonly depthPyramidShaders?: KernelDepthPyramidShaders | undefined;
   readonly deferredSsrShaders?: KernelDeferredSsrShaders | undefined;
@@ -840,6 +846,7 @@ function allocateDeferredGBufferTargets(
 function importShadowAndDepthTargets(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
+  slots?: RenderPluginSlotRegistry,
 ): Result<
   {
     readonly shadowDepth: KernelGraphTextureHandle | undefined;
@@ -852,7 +859,16 @@ function importShadowAndDepthTargets(
   },
   KernelError
 > {
-  const typedShadows = importTypedShadowArrayTargets(builder, topology);
+  const csmSlot = slots?.get('csm-shadow');
+  const typedShadows =
+    csmSlot === undefined
+      ? ok({
+          csmShadowDepth: undefined,
+          staticCsmShadowDepth: undefined,
+          spotShadowDepth: undefined,
+          pointShadowDepth: undefined,
+        })
+      : csmSlot.importTypedShadowTargets(builder, topology);
   if (!typedShadows.ok) return typedShadows;
   const { csmShadowDepth, staticCsmShadowDepth, spotShadowDepth, pointShadowDepth } =
     typedShadows.value;
@@ -1035,6 +1051,7 @@ function allocateOptionalStandardTargets(
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
   directOutput: boolean,
   mainDepth: KernelGraphTextureHandle,
+  slots?: RenderPluginSlotRegistry,
 ): Result<
   {
     readonly shadowDepth: KernelGraphTextureHandle | undefined;
@@ -1060,7 +1077,7 @@ function allocateOptionalStandardTargets(
   },
   KernelError
 > {
-  const depthRes = importShadowAndDepthTargets(builder, topology);
+  const depthRes = importShadowAndDepthTargets(builder, topology, slots);
   if (!depthRes.ok) return depthRes;
   const {
     shadowDepth,
@@ -1203,6 +1220,7 @@ function allocateDirectSceneColorTargets(
     (hasSceneStageFeatures ||
       topology.directNeedsPresentBlit === true ||
       topology.planarDepthPrefilter === true ||
+      topology.hasTransmission === true ||
       scaledDirect)
   ) {
     const transientFmt = topology.outputColorFormats?.[0] ?? topology.hdrFormat;
@@ -1448,6 +1466,7 @@ export function allocateStandardTargets(
     features,
     directOutput,
     mainDepth,
+    deps?.slots,
   );
   if (!optRes.ok) return optRes;
   const {

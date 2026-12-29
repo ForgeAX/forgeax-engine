@@ -26,6 +26,7 @@ export type {
 export { createBrowserCapture } from './browser-capture.js';
 export { createNodePackProgramHost } from './build/pack-program-host.js';
 export { createNodePackProgramImports } from './build/pack-program-imports.js';
+export { createDefaultCloudCookers } from './cloud-cookers.js';
 export {
   engineDoctorCommand,
   engineUnlinkCommand,

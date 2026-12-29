@@ -261,7 +261,7 @@ export function checkArchitecture(root) {
       walk(file, 'metadata-only', target => Boolean(target) &&
         (files.get(target).owner.name === core || /(?:^|\/)\w[\w-]*identity\.ts$|\/identity\.ts$/.test(slash(target))));
     }
-    if (owner.aggregate && local !== 'src/index.ts' && local !== 'src/browser.ts') {
+    if (owner.aggregate && local !== 'src/index.ts') {
       walk(file, 'root-composition', (target, specifier) => target
         ? !files.get(target).owner.name.startsWith('@forgeax/view-plugin-') && files.get(target).owner.name !== components
         : !uiRuntime.test(specifier),

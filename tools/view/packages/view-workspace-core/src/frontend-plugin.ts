@@ -11,7 +11,7 @@ import { createProjectSession } from './project-session.ts';
 import { logResourceOpen, observeWorkspaceOpenRequests } from './resource-open.ts';
 import { initViewTraceFromEnvironment, wrapViewWorkspaceClient } from './view-trace.ts';
 import { attachPresentationResponder } from './presentation.ts';
-import { workspaceError } from './contract.ts';
+import { workspaceError, VIEW_PACK_REVEAL_SINGLE_TOPIC, VIEW_PACK_REVEAL_ACK_SERVICE } from './contract.ts';
 import { createContentBrowserDetailTabs } from './content-browser-detail-tabs.ts';
 import type { createProjectDocumentFrameOwner } from './preview-surface.ts';
 declare module '@forgeax/engine-plugin' { interface EngineContextServices { viewProjectDocumentFrameOwner: ReturnType<typeof createProjectDocumentFrameOwner>; } }
@@ -92,6 +92,59 @@ export const viewWorkspaceCoreFrontendPlugin: Plugin.Object<CoreFrontendConfig> 
         return pageHost.callPresentation(operation, args, signal);
       });
       ctx.effect(() => dispose);
+      if (role === 'shell') {
+        const doc = config.document ?? window.document;
+        const unsubscribeSingleReveal = transport.subscribe<{
+          requestId: string; projectId: string; sourcePath: string; revision: string; guid: string;
+        }>(VIEW_PACK_REVEAL_SINGLE_TOPIC, async intent => {
+          const ack = (shown: boolean, reason?: string) =>
+            transport.request(VIEW_PACK_REVEAL_ACK_SERVICE, {
+              requestId: intent.requestId,
+              projectId: intent.projectId,
+              sourcePath: intent.sourcePath,
+              revision: intent.revision,
+              shown,
+              ...(reason ? { reason } : {}),
+            }).catch(() => {});
+          if (!doc || lifetime.signal.aborted) { await ack(false, 'pack-card-not-visible'); return; }
+          const nextFrame = () => new Promise<void>(resolve => {
+            if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(() => resolve());
+            else setTimeout(resolve, 16);
+          });
+          try {
+            let clicked = false;
+            for (let attempt = 0; attempt < 25 && !lifetime.signal.aborted; attempt++) {
+              await nextFrame();
+              const panel = doc.querySelector<HTMLElement>('[data-testid="panel-content-browser"]');
+              const card = [...(panel?.querySelectorAll<HTMLElement>('[data-cb-guid]') ?? [])]
+                .find(element => element.dataset.cbGuid === intent.guid);
+              if (card) {
+                card.scrollIntoView({ block: 'nearest' });
+                if (!clicked && card.getAttribute('aria-selected') !== 'true') {
+                  clicked = true;
+                  card.click();
+                }
+              }
+              await nextFrame();
+              const panelRect = panel?.getBoundingClientRect();
+              const cardRect = card?.getBoundingClientRect();
+              const shown = !lifetime.signal.aborted
+                && card?.getAttribute('aria-selected') === 'true'
+                && doc.documentElement.dataset.forgeaxViewActivePage === 'scene'
+                && !!panelRect && !!cardRect
+                && panelRect.width > 0 && panelRect.height > 0
+                && cardRect.width > 0 && cardRect.height > 0
+                && cardRect.bottom > panelRect.top && cardRect.top < panelRect.bottom
+                && cardRect.right > panelRect.left && cardRect.left < panelRect.right;
+              if (shown) { await ack(true); return; }
+            }
+            await ack(false, 'pack-card-not-visible');
+          } catch {
+            await ack(false, 'pack-card-not-visible');
+          }
+        });
+        ctx.effect(() => unsubscribeSingleReveal);
+      }
       if (role === 'shell' && rawClient && window.location && !new URL(window.location.href).searchParams.has('forgeaxWorkspaceTarget')) {
         const present = (event?: PointerEvent) => {
           if (event?.isTrusted === false || lifetime.signal.aborted
@@ -105,16 +158,18 @@ export const viewWorkspaceCoreFrontendPlugin: Plugin.Object<CoreFrontendConfig> 
         present();
       }
     }
-    if (pageHost?.openResource && client) {
-      logResourceOpen('open-request-observer-wired', {});
-      const stop = observeWorkspaceOpenRequests(client, (request) => pageHost.openResource(request));
-      ctx.effect(() => stop);
-    } else {
-      logResourceOpen('open-request-observer-skipped', {
-        hasPageHost: Boolean(pageHost),
-        hasOpenResource: Boolean(pageHost?.openResource),
-        hasClient: Boolean(client),
-      }, { level: 'warn' });
+    if (role === 'shell') {
+      if (pageHost?.openResource && client) {
+        logResourceOpen('open-request-observer-wired', {});
+        const stop = observeWorkspaceOpenRequests(client, (request) => pageHost.openResource(request));
+        ctx.effect(() => stop);
+      } else {
+        logResourceOpen('open-request-observer-skipped', {
+          hasPageHost: Boolean(pageHost),
+          hasOpenResource: Boolean(pageHost?.openResource),
+          hasClient: Boolean(client),
+        }, { level: 'warn' });
+      }
     }
   },
 };

@@ -8,4 +8,4 @@ export {
   type DepthPyramidKernelFeatureOptions,
   type DepthPyramidLevel,
   depthPyramidLevelSizes,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-hzb';

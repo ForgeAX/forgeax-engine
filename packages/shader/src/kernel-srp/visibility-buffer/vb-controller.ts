@@ -827,18 +827,18 @@ export class VisibilityBufferController {
   }
 
   hasWorkingGpuBuffers(): boolean {
-    const buffers = [
-      this.countBuffer,
-      this.cursorBuffer,
-      this.stateBuffer,
-      this.binMetaBuffer,
-      this.indirectArgsBuffer,
-      this.workBuffer,
-      this.drawRowsBuffer,
-      this.meshSlicesBuffer,
-      this.binningUniformBuffer,
-    ];
-    return this.retiredBuffers.length > 0 || buffers.some((b) => b !== undefined);
+    return (
+      this.retiredBuffers.length > 0 ||
+      this.countBuffer !== undefined ||
+      this.cursorBuffer !== undefined ||
+      this.stateBuffer !== undefined ||
+      this.binMetaBuffer !== undefined ||
+      this.indirectArgsBuffer !== undefined ||
+      this.workBuffer !== undefined ||
+      this.drawRowsBuffer !== undefined ||
+      this.meshSlicesBuffer !== undefined ||
+      this.binningUniformBuffer !== undefined
+    );
   }
 
   hasRetainedState(): boolean {

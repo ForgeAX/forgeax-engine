@@ -39,7 +39,7 @@ import {
   TSR_RESURRECT_MEASURE_WGSL,
   TSR_SPATIAL_FRAGMENT_WGSL,
   TSR_SPATIAL_WGSL,
-} from '@forgeax/engine-shader';
+} from '@forgeax/engine-shader/srp-tsr';
 import type { Result, TextureFormat } from '@forgeax/engine-types';
 import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import type {

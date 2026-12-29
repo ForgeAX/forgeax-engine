@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { model, path, sel } from '@forgeax/engine-modeling';
+import { model, path, sel } from '@forgeax/engine-modeling/edit';
 import { PNG } from 'pngjs';
 import { readFileSync } from 'node:fs';
 import { shiftCompare, shiftedBake, bakeModule, fromModel, grid, History, merge, meshBytes, type Module, planarUv, replicate, save, type Scene, translate, tris, wrapCylinder, writeMesh } from './lib.mts';

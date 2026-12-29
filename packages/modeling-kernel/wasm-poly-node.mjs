@@ -9,6 +9,7 @@ export * from './dist/wasm-poly.mjs';
 
 // Reuse any already-loaded tier ('poly' or superset 'full'), otherwise load runtime-poly synchronously.
 export function ensureModelingKernelPolyWasm() {
+  enableModelingKernelPolyAutoInit();
   const cached = getModelingKernelPolyWasm();
   if (cached !== undefined) return cached;
   return initBundledModelingKernelPolyWasmSync(
@@ -16,8 +17,12 @@ export function ensureModelingKernelPolyWasm() {
   );
 }
 
-registerModelingKernelWasmEnsurer(ensureModelingKernelPolyWasm, 'poly');
+/** Explicitly opt into lazy poly-tier WASM auto-initialization on Node hosts. */
+export function enableModelingKernelPolyAutoInit() {
+  registerModelingKernelWasmEnsurer(ensureModelingKernelPolyWasm, 'poly');
+}
 
 export async function loadModelingKernelPoly() {
+  enableModelingKernelPolyAutoInit();
   return ensureModelingKernelPolyWasm();
 }

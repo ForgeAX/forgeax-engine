@@ -70,18 +70,43 @@ describe('author weight to bounded ID specialization', () => {
     });
     expect(cookTerrain(s, policy(0.25)).ok).toBe(true);
   });
-  it('rejects nonlinear blend and mixed zero coverage instead of silently changing semantics', () => {
-    for (const blend of ['alpha', 'height'] as const) {
-      const s = source(2, 2, 1);
-      const layer =
-        blend === 'height'
-          ? { material: 'layer-0', blend, height: 'height', heightRange: [0, 1] as const }
-          : { material: 'layer-0', blend };
-      expect(cookTerrain({ ...s, layers: [layer] }, policy(1))).toMatchObject({
-        ok: false,
-        error: { code: 'terrain-layer-invalid' },
-      });
-    }
+  it('rejects ordered alpha and mixed zero coverage while admitting height-blended ID layers', () => {
+    const sAlpha = source(2, 2, 1);
+    expect(
+      cookTerrain({ ...sAlpha, layers: [{ material: 'layer-0', blend: 'alpha' }] }, policy(1)),
+    ).toMatchObject({
+      ok: false,
+      error: { code: 'terrain-layer-invalid' },
+    });
+    const heightTex: Asset = {
+      kind: 'texture',
+      format: 'rgba8unorm',
+      colorSpace: 'linear',
+      shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+      mips: { kind: 'none' },
+      data: new Uint8Array(16).fill(180),
+    };
+    const sHeight = source(2, 2, 2);
+    sHeight.weights.set([0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    const heightSrc: TerrainSource = {
+      ...sHeight,
+      layers: [
+        { material: 'layer-0', blend: 'weight' },
+        { material: 'layer-1', blend: 'height', height: 'heightTex', heightRange: [0, 1] },
+      ],
+    };
+    const builtHeight = buildTerrainAssets(
+      heightSrc,
+      (key) => key,
+      { ...assets(heightSrc), heightTex },
+      policy(0.01),
+    ).unwrap();
+    expect(
+      terrainDerivedClosureValid(
+        builtHeight.terrain as Extract<Asset, { kind: 'terrain' }>,
+        new Map(Object.entries({ ...assets(heightSrc), heightTex, ...builtHeight })),
+      ),
+    ).toBe(true);
     const mixed = source(2, 2, 1);
     mixed.weights[0] = 1;
     expect(cookTerrain(mixed, policy(1))).toMatchObject({

@@ -47,7 +47,6 @@ import {
   normalize4,
   rotationToQuat,
 } from './_internal/scalar';
-import * as mat4 from './mat4';
 import type { EulerOrder, Mat3Like, Quat, QuatLike, Vec3, Vec3Like } from './types';
 
 export type { Quat, QuatLike };
@@ -144,11 +143,11 @@ export function fromEuler(out: Quat, x: number, y: number, z: number, order: Eul
   const s1 = Math.sin(x / 2);
   const s2 = Math.sin(y / 2);
   const s3 = Math.sin(z / 2);
-  const [sx, sy, sz, sw] = Object.hasOwn(EULER_SIGNS, order) ? EULER_SIGNS[order] : EULER_SIGNS.XYZ;
-  out[0] = s1 * c2 * c3 + sx * c1 * s2 * s3;
-  out[1] = c1 * s2 * c3 + sy * s1 * c2 * s3;
-  out[2] = c1 * c2 * s3 + sz * s1 * s2 * c3;
-  out[3] = c1 * c2 * c3 + sw * s1 * s2 * s3;
+  const signs = Object.hasOwn(EULER_SIGNS, order) ? EULER_SIGNS[order] : EULER_SIGNS.XYZ;
+  out[0] = s1 * c2 * c3 + signs[0] * c1 * s2 * s3;
+  out[1] = c1 * s2 * c3 + signs[1] * s1 * c2 * s3;
+  out[2] = c1 * c2 * s3 + signs[2] * s1 * s2 * c3;
+  out[3] = c1 * c2 * c3 + signs[3] * s1 * s2 * s3;
   return out;
 }
 
@@ -194,9 +193,9 @@ export function fromRotationMatrix(out: Quat, m: Mat3Like): Quat {
  * wrong (notably `fromRotationMatrix` takes a mat3, but `Mat4Like`≡`Mat3Like`≡`ArrayLike<number>`,
  * so passing a mat4 typechecks and silently reads garbage → NaN → nothing renders).
  *
- * Convenience composition (like `mat4.computeViewProj`), not a primitive: it uses `mat4.lookAt`
- * and extracts its transposed rotation with the shared quaternion kernel. One
- * temporary 16-float matrix is allocated per call; inputs and output may alias.
+ * Convenience composition (like `mat4.computeViewProj`), not a primitive: computes the same
+ * orthonormal basis and degenerate fallbacks as `mat4.lookAt` directly in scalars without
+ * allocating a temporary 4x4 matrix; inputs and output may alias.
  *
  * @degrade eye ≈ target (|eye-target| < EPS_NORMALIZE) → out = identity (same convention as
  *          `mat4.lookAt` degenerate #4; no throw, AC-06).
@@ -211,21 +210,81 @@ export function fromRotationMatrix(out: Quat, m: Mat3Like): Quat {
  * ```
  */
 export function fromLookAt(out: Quat, eye: Vec3Like, target: Vec3Like, up: Vec3Like): Quat {
-  const view = mat4.lookAt(mat4.create(), eye, target, up);
-  // The world rotation is the transpose of the view rotation. Both entry
-  // points consume the same f32 basis and the same degenerate look-at policy.
-  return rotationToQuat(
-    out,
-    view[0] as number,
-    view[4] as number,
-    view[8] as number,
-    view[1] as number,
-    view[5] as number,
-    view[9] as number,
-    view[2] as number,
-    view[6] as number,
-    view[10] as number,
-  );
+  const ex = eye[0] as number;
+  const ey = eye[1] as number;
+  const ez = eye[2] as number;
+  const tx = target[0] as number;
+  const ty = target[1] as number;
+  const tz = target[2] as number;
+  const upx = up[0] as number;
+  const upy = up[1] as number;
+  const upz = up[2] as number;
+
+  // forward = normalize(eye - target) (right-handed camera convention: looks along -Z).
+  let fx = ex - tx;
+  let fy = ey - ty;
+  let fz = ez - tz;
+  const fLenSq = fx * fx + fy * fy + fz * fz;
+  if (fLenSq < EPS_NORMALIZE) return identity(out);
+  const fInv = 1 / Math.sqrt(fLenSq);
+  fx *= fInv;
+  fy *= fInv;
+  fz *= fInv;
+
+  // right = normalize(cross(up, forward)); match mat4.lookAt's collinear fallbacks.
+  let rx = upy * fz - upz * fy;
+  let ry = upz * fx - upx * fz;
+  let rz = upx * fy - upy * fx;
+  let rLenSq = rx * rx + ry * ry + rz * rz;
+  if (rLenSq < EPS_NORMALIZE) {
+    rx = -fy;
+    ry = fx;
+    rz = 0;
+    rLenSq = rx * rx + ry * ry;
+    if (rLenSq < EPS_NORMALIZE) {
+      rx = 0;
+      ry = -fz;
+      rz = fy;
+      rLenSq = ry * ry + rz * rz;
+    }
+  }
+  const rInv = 1 / Math.sqrt(rLenSq);
+  rx *= rInv;
+  ry *= rInv;
+  rz *= rInv;
+
+  // newUp = cross(forward, right). World rotation is the transpose of the view basis.
+  // Inline Shepperd's case-split to avoid passing 9 doubles across a call boundary.
+  const ux = fy * rz - fz * ry;
+  const uy = fz * rx - fx * rz;
+  const uz = fx * ry - fy * rx;
+  const trace = rx + uy + fz;
+  if (trace > 0) {
+    const s = 0.5 / Math.sqrt(trace + 1);
+    out[0] = (uz - fy) * s;
+    out[1] = (fx - rz) * s;
+    out[2] = (ry - ux) * s;
+    out[3] = 0.25 / s;
+  } else if (rx > uy && rx > fz) {
+    const s = 2 * Math.sqrt(1 + rx - uy - fz);
+    out[0] = 0.25 * s;
+    out[1] = (ux + ry) / s;
+    out[2] = (fx + rz) / s;
+    out[3] = (uz - fy) / s;
+  } else if (uy > fz) {
+    const s = 2 * Math.sqrt(1 + uy - rx - fz);
+    out[0] = (ux + ry) / s;
+    out[1] = 0.25 * s;
+    out[2] = (fy + uz) / s;
+    out[3] = (fx - rz) / s;
+  } else {
+    const s = 2 * Math.sqrt(1 + fz - rx - uy);
+    out[0] = (fx + rz) / s;
+    out[1] = (fy + uz) / s;
+    out[2] = 0.25 * s;
+    out[3] = (ry - ux) / s;
+  }
+  return out;
 }
 
 /**

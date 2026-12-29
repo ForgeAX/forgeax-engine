@@ -1,5 +1,6 @@
 import { encodePng } from '@forgeax/engine-image/png';
 import { ANTIALIAS_NONE, ANTIALIAS_TAA, ANTIALIAS_TSR, Camera } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   buildFrameModel,
   decodeTape,
@@ -94,6 +95,7 @@ async function route(name: string, aa: number, scale: number, extent = size) {
   try {
     host = renderValue(
       await createKernelCompatRenderer(canvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         ...recording.options,
         bundler: { shaderManifestUrl: '/shaders/manifest.json' },
       }),

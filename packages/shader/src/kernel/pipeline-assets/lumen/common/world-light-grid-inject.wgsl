@@ -187,7 +187,7 @@ fn cs_main(
     return;
   }
   let num_lights = min(u32(max(u_lumen.far_field1.z, 0.0) + 0.5), arrayLength(&s_lights));
-  let wlg_origin = u_lumen.cam_pos_maxdist.xyz + u_lumen.rc_origin1.xyz;
+  let wlg_origin = u_lumen.cam_pos_maxdist.xyz;
 
   // Global thread (0,0,0) populates the compact unbounded/directional prefix list once per frame.
   if (gid.x == 0u && gid.y == 0u && gid.z == 0u) {

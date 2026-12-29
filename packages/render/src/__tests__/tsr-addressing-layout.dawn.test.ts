@@ -2,6 +2,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   attachGpuDeviceRecorder,
   decodeTape,
@@ -14,7 +15,7 @@ import { Transform } from '@forgeax/engine-scene';
 import {
   buildTsrFeatureFlagsMask,
   computeTsrPrevAtomicBufferBytes,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-tsr';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { Camera, perspective, TONEMAP_NONE } from '../components/camera';
@@ -1033,6 +1034,7 @@ describe('TSR 23.1 history layout addressing, three-stream contract & DRS valid-
       });
       if (!recorder) throw new Error('Expected Dawn recorder attachment');
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();

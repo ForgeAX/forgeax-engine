@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use super::executor_pipelines::{SplitStreamBinding, MAX_SPLIT_VERTEX_STREAMS};
 
 // Like UE 5.9's D3D12StateCache, compare the physical state at the last step.
 // The logical PSO, stream selection and validation state can change even
@@ -14,6 +15,31 @@ fn bind_pipeline<P: Clone + Eq>(last: &mut Option<P>, next: &P, set: impl FnOnce
         set(next);
         *last = Some(next.clone());
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundVbKey {
+    RawBuf(u32, u64),
+    MeshVb(u32, u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundIbKey {
+    RawBuf(u32, u64, bool),
+    MeshIb(u32, u64, bool),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundGroup3 {
+    Scene4Bgl {
+        visible_surface: bool,
+        rows_source: u32,
+    },
+    Custom {
+        bg_idx: usize,
+        dyn_len: u8,
+        dyn_offsets: [u32; 4],
+    },
 }
 
 #[cfg(test)]
@@ -183,6 +209,33 @@ fn prefix_submissions_move_out_of_encode_without_changing_elapsed_time() {
 }
 
 impl WgpuKernelExecutor {
+    #[inline]
+    fn record_vb_bind(&self) {
+        #[cfg(test)]
+        {
+            let (vb, ib, g3) = self.debug_bind_counts.get();
+            self.debug_bind_counts.set((vb.saturating_add(1), ib, g3));
+        }
+    }
+
+    #[inline]
+    fn record_ib_bind(&self) {
+        #[cfg(test)]
+        {
+            let (vb, ib, g3) = self.debug_bind_counts.get();
+            self.debug_bind_counts.set((vb, ib.saturating_add(1), g3));
+        }
+    }
+
+    #[inline]
+    fn record_g3_bind(&self) {
+        #[cfg(test)]
+        {
+            let (vb, ib, g3) = self.debug_bind_counts.get();
+            self.debug_bind_counts.set((vb, ib, g3.saturating_add(1)));
+        }
+    }
+
     /// Ensures the active render pipeline (interleaved or split-stream) and split vertex stream
     /// bindings match the current `PHYS_SET_PSO` and `PHYS_SET_VB` state before issuing a draw.
     /// Returns `true` when a valid pipeline is bound on `rpass`.
@@ -191,10 +244,12 @@ impl WgpuKernelExecutor {
         &self,
         rpass: &mut wgpu::RenderPass<'_>,
         active_pso_cmd: Option<[u32; 5]>,
-        active_vb0_split_mesh: Option<u32>,
-        active_pso_split_mesh: &mut Option<u32>,
+        active_vb0_split: Option<(u32, u32)>,
+        active_pso_split_layout: &mut Option<u32>,
+        active_split_bindings: &mut ([SplitStreamBinding; MAX_SPLIT_VERTEX_STREAMS], usize),
         active_vb0_split_stream_sig: &mut u64,
         active_vb0_split_slots_mask: &mut u32,
+        bound_vbs: &mut [Option<BoundVbKey>; 8],
         pipeline_bound: &mut bool,
         last_pipeline: &mut Option<wgpu::RenderPipeline>,
         pass_sample_count: u32,
@@ -204,31 +259,75 @@ impl WgpuKernelExecutor {
         let Some([w0, w1, w2, w3, pso_slot]) = active_pso_cmd else {
             return false;
         };
+        let active_vb0_split_layout = active_vb0_split.map(|(_, lid)| lid);
         if !*pipeline_bound
-            || active_vb0_split_mesh != *active_pso_split_mesh
-            || (active_vb0_split_mesh.is_some() && *active_vb0_split_stream_sig == 0)
+            || active_vb0_split_layout != *active_pso_split_layout
+            || (active_vb0_split.is_some() && *active_vb0_split_stream_sig == 0)
         {
-            if let Some(split_mesh_id) = active_vb0_split_mesh {
+            if let Some((split_mesh_id, split_layout_id)) = active_vb0_split {
+                // O(1) layout-ID fast hit: when the bound split PSO already matches this mesh's
+                // interned `split_layout_id`, skip shader/variant/vertex_streams lookups and
+                // rebind only the new mesh's vertex stream buffer slices.
+                if *pipeline_bound && *active_pso_split_layout == Some(split_layout_id) {
+                    if *active_vb0_split_stream_sig == 0 {
+                        if let Some(mesh) = self.meshes.get(&split_mesh_id) {
+                            let (bindings, binding_count) = *active_split_bindings;
+                            let mut sig: u64 = 0xcbf2_9ce4_8422_2325 ^ (split_mesh_id as u64);
+                            let mut slots_mask: u32 = 0;
+                            let vb_size = mesh.vb.size();
+                            for b in &bindings[..binding_count] {
+                                sig = sig.wrapping_mul(0x0000_0100_0000_01b3)
+                                    ^ (((b.gpu_slot as u64) << 32) | (b.stream_index as u64));
+                                if b.gpu_slot < 32 {
+                                    slots_mask |= 1u32 << b.gpu_slot;
+                                }
+                                if let Some(&(offset, size)) =
+                                    mesh.split_stream_ranges.get(b.stream_index)
+                                {
+                                    let end = offset.saturating_add(size).min(vb_size);
+                                    if offset <= end {
+                                        rpass.set_vertex_buffer(
+                                            b.gpu_slot,
+                                            mesh.vb.slice(offset..end),
+                                        );
+                                        self.record_vb_bind();
+                                        if (b.gpu_slot as usize) < bound_vbs.len() {
+                                            bound_vbs[b.gpu_slot as usize] = None;
+                                        }
+                                    }
+                                }
+                            }
+                            if sig == 0 {
+                                sig = 1;
+                            }
+                            *active_vb0_split_stream_sig = sig;
+                            *active_vb0_split_slots_mask = slots_mask;
+                        }
+                    }
+                    return true;
+                }
                 let mut resolved_split = false;
-                if let (Some(mesh), Some(streams)) = (
-                    self.meshes.get(&split_mesh_id),
-                    self.meshes.vertex_streams.get(&split_mesh_id),
-                ) {
-                    if let Some((variant, bindings, binding_count)) = self.resolve_split_stream_pso(
-                        w0,
-                        w1,
-                        w2,
-                        w3,
-                        pass_sample_count,
-                        pass_color_formats,
-                        pass_depth_format,
-                        streams,
-                    ) {
+                if let Some(mesh) = self.meshes.get(&split_mesh_id) {
+                    if let Some((variant, bindings, binding_count)) = self
+                        .resolve_split_stream_pso_by_layout(
+                            w0,
+                            w1,
+                            w2,
+                            w3,
+                            pass_sample_count,
+                            pass_color_formats,
+                            pass_depth_format,
+                            split_layout_id,
+                            Some(split_mesh_id),
+                            None,
+                        )
+                    {
                         bind_pipeline(last_pipeline, &variant.pipeline, |p| {
                             rpass.set_pipeline(p);
                         });
                         *pipeline_bound = true;
-                        *active_pso_split_mesh = Some(split_mesh_id);
+                        *active_pso_split_layout = Some(split_layout_id);
+                        *active_split_bindings = (bindings, binding_count);
                         resolved_split = true;
                         let mut sig: u64 = 0xcbf2_9ce4_8422_2325 ^ (split_mesh_id as u64);
                         let mut slots_mask: u32 = 0;
@@ -245,13 +344,20 @@ impl WgpuKernelExecutor {
                         if sig != *active_vb0_split_stream_sig {
                             let vb_size = mesh.vb.size();
                             for b in &bindings[..binding_count] {
-                                let st = &streams[b.stream_index];
-                                let end = st.offset.saturating_add(st.size).min(vb_size);
-                                if st.offset <= end {
-                                    rpass.set_vertex_buffer(
-                                        b.gpu_slot,
-                                        mesh.vb.slice(st.offset..end),
-                                    );
+                                if let Some(&(offset, size)) =
+                                    mesh.split_stream_ranges.get(b.stream_index)
+                                {
+                                    let end = offset.saturating_add(size).min(vb_size);
+                                    if offset <= end {
+                                        rpass.set_vertex_buffer(
+                                            b.gpu_slot,
+                                            mesh.vb.slice(offset..end),
+                                        );
+                                        self.record_vb_bind();
+                                        if (b.gpu_slot as usize) < bound_vbs.len() {
+                                            bound_vbs[b.gpu_slot as usize] = None;
+                                        }
+                                    }
                                 }
                             }
                             *active_vb0_split_stream_sig = sig;
@@ -308,40 +414,45 @@ impl WgpuKernelExecutor {
                             pass_color_formats,
                             pass_depth_format,
                         ) {
-                            if !*pipeline_bound || active_pso_split_mesh.is_some() {
+                            if !*pipeline_bound || active_pso_split_layout.is_some() {
                                 bind_pipeline(last_pipeline, &base.pipeline, |p| {
                                     rpass.set_pipeline(p);
                                 });
                             }
                             if bind_vb0 {
-                                if let (Some(mesh), Some(streams)) = (
-                                    self.meshes.get(&split_mesh_id),
-                                    self.meshes.vertex_streams.get(&split_mesh_id),
-                                ) {
-                                    let fallback_sig = 0x8000_0000_0000_0000u64
-                                        | ((split_mesh_id as u64) & 0x7fff_ffff_ffff_ffffu64)
-                                        | 1;
-                                    if *active_vb0_split_stream_sig != fallback_sig {
-                                        let vb_size = mesh.vb.size();
-                                        let end = streams[0].size.min(vb_size);
-                                        rpass.set_vertex_buffer(0, mesh.vb.slice(0..end));
-                                        *active_vb0_split_stream_sig = fallback_sig;
-                                        *active_vb0_split_slots_mask = 1u32;
+                                if let Some(mesh) = self.meshes.get(&split_mesh_id) {
+                                    if let Some(&(_offset0, size0)) = mesh.split_stream_ranges.first()
+                                    {
+                                        let fallback_sig = 0x8000_0000_0000_0000u64
+                                            | ((split_mesh_id as u64) << 1)
+                                            | 1;
+                                        if *active_vb0_split_stream_sig != fallback_sig {
+                                            let vb_size = mesh.vb.size();
+                                            let end = size0.min(vb_size);
+                                            rpass.set_vertex_buffer(0, mesh.vb.slice(0..end));
+                                            self.record_vb_bind();
+                                            bound_vbs[0] = None;
+                                            *active_vb0_split_stream_sig = fallback_sig;
+                                            *active_vb0_split_slots_mask = 1u32;
+                                        }
                                     }
                                 }
                             }
                             *pipeline_bound = true;
-                            *active_pso_split_mesh = None;
+                            *active_pso_split_layout = None;
+                            active_split_bindings.1 = 0;
                         } else {
                             *pipeline_bound = false;
-                            *active_pso_split_mesh = None;
+                            *active_pso_split_layout = None;
+                            active_split_bindings.1 = 0;
                         }
                     } else {
                         *pipeline_bound = false;
-                        *active_pso_split_mesh = None;
+                        *active_pso_split_layout = None;
+                        active_split_bindings.1 = 0;
                     }
                 }
-            } else if !*pipeline_bound || active_pso_split_mesh.is_some() {
+            } else if !*pipeline_bound || active_pso_split_layout.is_some() {
                 if let Some(base) = self.resolve_pso_for_pass(
                     w0,
                     w1,
@@ -356,10 +467,12 @@ impl WgpuKernelExecutor {
                         rpass.set_pipeline(p);
                     });
                     *pipeline_bound = true;
-                    *active_pso_split_mesh = None;
+                    *active_pso_split_layout = None;
+                    active_split_bindings.1 = 0;
                 } else {
                     *pipeline_bound = false;
-                    *active_pso_split_mesh = None;
+                    *active_pso_split_layout = None;
+                    active_split_bindings.1 = 0;
                 }
             }
         }
@@ -588,12 +701,16 @@ impl WgpuKernelExecutor {
                     timing.abandon_frame();
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            self.surface_cache.abort_pending_feedback_copies();
         }
         self.end_rhi_capture_frame_scope();
     }
 
     pub fn abort_frame_batch(&mut self) {
         self.flush_frame_binding_retirements();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.surface_cache.abort_pending_feedback_copies();
         let had_batch = self.frame_batch.depth > 0;
         self.frame_batch.depth = 0;
         if had_batch {
@@ -797,6 +914,11 @@ impl WgpuKernelExecutor {
             }
         }
         self.compiled_psos_this_frame = 0;
+        #[cfg(test)]
+        {
+            self.debug_bind_counts.set((0, 0, 0));
+            self.debug_compute_bg_binds.set(0);
+        }
         self.prewarm_stream_pipelines(phys_cmds)?;
 
         // Fast non-blocking structural availability check at frame top; actual `get_current_texture()`
@@ -967,6 +1089,8 @@ impl WgpuKernelExecutor {
         let mut pending_hzb_late_cull = false;
         let mut active_hzb_depth_view: Option<wgpu::TextureView> = None;
         let mut active_hzb_bounds_mode = 1u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut stream_ran_sc_feedback = false;
 
         while cursor < phys_cmds.len() {
             let hdr = phys_cmds[cursor];
@@ -1128,9 +1252,10 @@ impl WgpuKernelExecutor {
                     for i in 0..count {
                         let b = cursor + 3 + i * 3;
                         let sk = phys_cmds[b];
+                        let kind = sk >> 16;
                         entries.push(FrameBindingEntry {
                             slot: sk & 0xFFFF,
-                            kind: sk >> 16,
+                            kind,
                             handle: phys_cmds[b + 1],
                             offset: phys_cmds[b + 2],
                         });
@@ -1628,10 +1753,23 @@ impl WgpuKernelExecutor {
                         let mut active_shadow_bg_idx: Option<usize> = None;
                         let mut active_fss_view_bg_idx: Option<usize> = None;
                         let mut active_pso_cmd: Option<[u32; 5]> = None;
-                        let mut active_pso_split_mesh: Option<u32> = None;
-                        let mut active_vb0_split_mesh: Option<u32> = None;
+                        let mut active_pso_split_layout: Option<u32> = None;
+                        let mut active_split_bindings: (
+                            [SplitStreamBinding; MAX_SPLIT_VERTEX_STREAMS],
+                            usize,
+                        ) = (
+                            [SplitStreamBinding {
+                                gpu_slot: 0,
+                                stream_index: 0,
+                            }; MAX_SPLIT_VERTEX_STREAMS],
+                            0,
+                        );
+                        let mut active_vb0_split: Option<(u32, u32)> = None;
                         let mut active_vb0_split_stream_sig: u64 = 0;
                         let mut active_vb0_split_slots_mask: u32 = 0;
+                        let mut bound_vbs: [Option<BoundVbKey>; 8] = [None; 8];
+                        let mut bound_ib: Option<BoundIbKey> = None;
+                        let mut bound_group3: Option<BoundGroup3> = None;
                         let mut active_pso_layout_kind = PsoLayoutKind::Custom;
                         let mut active_pso_has_custom_mat_layout = false;
                         let mut active_pso_custom_mat_layout_idx: Option<usize> = None;
@@ -1666,7 +1804,8 @@ impl WgpuKernelExecutor {
                                     let w2 = phys_cmds[cursor + 3];
                                     let w3 = phys_cmds[cursor + 4];
                                     let slot_id = phys_cmds[cursor + 5];
-                                    active_pso_split_mesh = None;
+                                    active_pso_split_layout = None;
+                                    active_split_bindings.1 = 0;
                                     let base_entry = self.resolve_pso_for_pass(
                                         w0,
                                         w1,
@@ -1720,6 +1859,7 @@ impl WgpuKernelExecutor {
                                             bound_scene_groups = false;
                                             bound_view_offset = None;
                                             bound_material = None;
+                                            bound_group3 = None;
                                         }
                                         if active_pso_layout_kind.uses_4bgl_pass_groups() {
                                             if let Some(ref s4) = self.scene_4bgl {
@@ -1802,13 +1942,22 @@ impl WgpuKernelExecutor {
                                                             None => &s4.mesh_scene_bind_group,
                                                         },
                                                     };
-                                                    let g3 = s4.group3_bind_group(
-                                                        active_pso_layout_kind
-                                                            == PsoLayoutKind::DeferredVisibleSurface,
-                                                        active_rows_source,
-                                                    );
+                                                    let visible_surface = active_pso_layout_kind
+                                                        == PsoLayoutKind::DeferredVisibleSurface;
                                                     rpass.set_bind_group(2, g2, &[]);
-                                                    rpass.set_bind_group(3, g3, &[]);
+                                                    let g3_key = BoundGroup3::Scene4Bgl {
+                                                        visible_surface,
+                                                        rows_source: active_rows_source,
+                                                    };
+                                                    if bound_group3 != Some(g3_key) {
+                                                        let g3 = s4.group3_bind_group(
+                                                            visible_surface,
+                                                            active_rows_source,
+                                                        );
+                                                        rpass.set_bind_group(3, g3, &[]);
+                                                        self.record_g3_bind();
+                                                        bound_group3 = Some(g3_key);
+                                                    }
                                                     bound_scene_groups = true;
                                                 }
                                             }
@@ -1816,6 +1965,7 @@ impl WgpuKernelExecutor {
                                             bound_scene_groups = false;
                                             bound_view_offset = None;
                                             bound_material = None;
+                                            bound_group3 = None;
                                         }
                                     } else {
                                         pipeline_bound = false;
@@ -1825,6 +1975,7 @@ impl WgpuKernelExecutor {
                                         active_pso_custom_mat_layout_idx = None;
                                         bound_view_offset = None;
                                         bound_material = None;
+                                        bound_group3 = None;
                                     }
                                 }
                                 PHYS_SET_BIND_GROUP => {
@@ -1899,11 +2050,41 @@ impl WgpuKernelExecutor {
                                                     } else {
                                                         &[]
                                                     };
-                                                    rpass.set_bind_group(
-                                                        bg_slot,
-                                                        &self.frame_bg_cache[bg_idx],
-                                                        dyn_slice,
-                                                    );
+                                                    if bg_slot == BGL_SLOT_INSTANCES {
+                                                        if dyn_slice.len() <= 4 {
+                                                            let mut dyn_offsets = [0u32; 4];
+                                                            dyn_offsets[..dyn_slice.len()]
+                                                                .copy_from_slice(dyn_slice);
+                                                            let g3_key = BoundGroup3::Custom {
+                                                                bg_idx,
+                                                                dyn_len: dyn_slice.len() as u8,
+                                                                dyn_offsets,
+                                                            };
+                                                            if bound_group3 != Some(g3_key) {
+                                                                rpass.set_bind_group(
+                                                                    bg_slot,
+                                                                    &self.frame_bg_cache[bg_idx],
+                                                                    dyn_slice,
+                                                                );
+                                                                self.record_g3_bind();
+                                                                bound_group3 = Some(g3_key);
+                                                            }
+                                                        } else {
+                                                            rpass.set_bind_group(
+                                                                bg_slot,
+                                                                &self.frame_bg_cache[bg_idx],
+                                                                dyn_slice,
+                                                            );
+                                                            self.record_g3_bind();
+                                                            bound_group3 = None;
+                                                        }
+                                                    } else {
+                                                        rpass.set_bind_group(
+                                                            bg_slot,
+                                                            &self.frame_bg_cache[bg_idx],
+                                                            dyn_slice,
+                                                        );
+                                                    }
                                                 }
                                                 custom_bg_cursor += 1;
                                                 handled_custom = true;
@@ -1987,13 +2168,23 @@ impl WgpuKernelExecutor {
                                                                 None => &s4.mesh_scene_bind_group,
                                                             },
                                                         };
-                                                        let g3 = s4.group3_bind_group(
+                                                        let visible_surface =
                                                             active_pso_layout_kind
-                                                                == PsoLayoutKind::DeferredVisibleSurface,
-                                                            active_rows_source,
-                                                        );
+                                                                == PsoLayoutKind::DeferredVisibleSurface;
                                                         rpass.set_bind_group(2, g2, &[]);
-                                                        rpass.set_bind_group(3, g3, &[]);
+                                                        let g3_key = BoundGroup3::Scene4Bgl {
+                                                            visible_surface,
+                                                            rows_source: active_rows_source,
+                                                        };
+                                                        if bound_group3 != Some(g3_key) {
+                                                            let g3 = s4.group3_bind_group(
+                                                                visible_surface,
+                                                                active_rows_source,
+                                                            );
+                                                            rpass.set_bind_group(3, g3, &[]);
+                                                            self.record_g3_bind();
+                                                            bound_group3 = Some(g3_key);
+                                                        }
                                                         bound_scene_groups = true;
                                                     }
                                                 }
@@ -2045,12 +2236,21 @@ impl WgpuKernelExecutor {
                                             && active_pso_layout_kind.uses_4bgl_pass_groups()
                                         {
                                             if let Some(ref s4) = self.scene_4bgl {
-                                                let g3 = s4.group3_bind_group(
-                                                    active_pso_layout_kind
-                                                        == PsoLayoutKind::DeferredVisibleSurface,
-                                                    active_rows_source,
-                                                );
-                                                rpass.set_bind_group(3, g3, &[]);
+                                                let visible_surface = active_pso_layout_kind
+                                                    == PsoLayoutKind::DeferredVisibleSurface;
+                                                let g3_key = BoundGroup3::Scene4Bgl {
+                                                    visible_surface,
+                                                    rows_source: active_rows_source,
+                                                };
+                                                if bound_group3 != Some(g3_key) {
+                                                    let g3 = s4.group3_bind_group(
+                                                        visible_surface,
+                                                        active_rows_source,
+                                                    );
+                                                    rpass.set_bind_group(3, g3, &[]);
+                                                    self.record_g3_bind();
+                                                    bound_group3 = Some(g3_key);
+                                                }
                                             }
                                         }
                                     }
@@ -2061,42 +2261,102 @@ impl WgpuKernelExecutor {
                                     let slot = raw_slot & 0x7fff_ffff;
                                     let mesh_or_buf = phys_cmds[cursor + 2];
                                     let off = phys_cmds[cursor + 3] as u64;
-                                    if slot == 0 {
-                                        active_vb0_split_mesh = None;
-                                        active_vb0_split_stream_sig = 0;
-                                        active_vb0_split_slots_mask = 0;
-                                    } else if slot < 32
-                                        && (active_vb0_split_slots_mask & (1u32 << slot)) != 0
-                                    {
-                                        active_vb0_split_stream_sig = 0;
-                                    }
                                     if is_buf {
-                                        if let Some(buf) = self.buffers.get(&mesh_or_buf) {
-                                            rpass.set_vertex_buffer(slot, buf.slice(off..));
-                                        }
-                                    } else if slot == 0
-                                        && self.meshes.external_vb.contains_key(&mesh_or_buf)
-                                    {
-                                        if let Some(&ext_bid) =
-                                            self.meshes.external_vb.get(&mesh_or_buf)
-                                        {
-                                            if let Some(ext_buf) = self.buffers.get(&ext_bid) {
-                                                rpass.set_vertex_buffer(0, ext_buf.slice(off..));
-                                            }
-                                        }
-                                    } else if slot == 0
-                                        && off == 0
-                                        && self.meshes.vertex_streams.contains_key(&mesh_or_buf)
-                                    {
-                                        if self.meshes.get(&mesh_or_buf).is_some() {
-                                            active_vb0_split_mesh = Some(mesh_or_buf);
+                                        if slot == 0 {
+                                            active_vb0_split = None;
                                             active_vb0_split_stream_sig = 0;
                                             active_vb0_split_slots_mask = 0;
+                                        } else if slot < 32
+                                            && (active_vb0_split_slots_mask & (1u32 << slot)) != 0
+                                        {
+                                            active_vb0_split_stream_sig = 0;
+                                        }
+                                        let vb_key = BoundVbKey::RawBuf(mesh_or_buf, off);
+                                        let cached = (slot as usize) < bound_vbs.len()
+                                            && bound_vbs[slot as usize] == Some(vb_key);
+                                        if !cached {
+                                            if let Some(buf) = self.buffers.get(&mesh_or_buf) {
+                                                rpass.set_vertex_buffer(slot, buf.slice(off..));
+                                                self.record_vb_bind();
+                                                if (slot as usize) < bound_vbs.len() {
+                                                    bound_vbs[slot as usize] = Some(vb_key);
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(&ext_bid) =
+                                        if slot == 0 && !self.meshes.external_vb.is_empty() {
+                                            self.meshes.external_vb.get(&mesh_or_buf)
+                                        } else {
+                                            None
+                                        }
+                                    {
+                                        active_vb0_split = None;
+                                        active_vb0_split_stream_sig = 0;
+                                        active_vb0_split_slots_mask = 0;
+                                        let vb_key = BoundVbKey::RawBuf(ext_bid, off);
+                                        if bound_vbs[0] != Some(vb_key) {
+                                            if let Some(ext_buf) = self.buffers.get(&ext_bid) {
+                                                rpass.set_vertex_buffer(0, ext_buf.slice(off..));
+                                                self.record_vb_bind();
+                                                bound_vbs[0] = Some(vb_key);
+                                            }
                                         }
                                     } else if let Some(mesh) = self.meshes.get(&mesh_or_buf) {
-                                        rpass.set_vertex_buffer(slot, mesh.vb.slice(off..));
-                                    } else if let Some(buf) = self.buffers.get(&mesh_or_buf) {
-                                        rpass.set_vertex_buffer(slot, buf.slice(off..));
+                                        if slot == 0 && off == 0 && mesh.split_layout_id != 0 {
+                                            // Keep bound split-stream slices across repeated binds of the exact same mesh.
+                                            let same_split = active_vb0_split
+                                                == Some((mesh_or_buf, mesh.split_layout_id))
+                                                && active_vb0_split_stream_sig != 0;
+                                            if !same_split {
+                                                active_vb0_split =
+                                                    Some((mesh_or_buf, mesh.split_layout_id));
+                                                active_vb0_split_stream_sig = 0;
+                                                active_vb0_split_slots_mask = 0;
+                                            }
+                                        } else {
+                                            if slot == 0 {
+                                                active_vb0_split = None;
+                                                active_vb0_split_stream_sig = 0;
+                                                active_vb0_split_slots_mask = 0;
+                                            } else if slot < 32
+                                                && (active_vb0_split_slots_mask & (1u32 << slot))
+                                                    != 0
+                                            {
+                                                active_vb0_split_stream_sig = 0;
+                                            }
+                                            let vb_key = BoundVbKey::MeshVb(mesh_or_buf, off);
+                                            let cached = (slot as usize) < bound_vbs.len()
+                                                && bound_vbs[slot as usize] == Some(vb_key);
+                                            if !cached {
+                                                rpass.set_vertex_buffer(slot, mesh.vb.slice(off..));
+                                                self.record_vb_bind();
+                                                if (slot as usize) < bound_vbs.len() {
+                                                    bound_vbs[slot as usize] = Some(vb_key);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        if slot == 0 {
+                                            active_vb0_split = None;
+                                            active_vb0_split_stream_sig = 0;
+                                            active_vb0_split_slots_mask = 0;
+                                        } else if slot < 32
+                                            && (active_vb0_split_slots_mask & (1u32 << slot)) != 0
+                                        {
+                                            active_vb0_split_stream_sig = 0;
+                                        }
+                                        let vb_key = BoundVbKey::RawBuf(mesh_or_buf, off);
+                                        let cached = (slot as usize) < bound_vbs.len()
+                                            && bound_vbs[slot as usize] == Some(vb_key);
+                                        if !cached {
+                                            if let Some(buf) = self.buffers.get(&mesh_or_buf) {
+                                                rpass.set_vertex_buffer(slot, buf.slice(off..));
+                                                self.record_vb_bind();
+                                                if (slot as usize) < bound_vbs.len() {
+                                                    bound_vbs[slot as usize] = Some(vb_key);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 PHYS_SET_IB => {
@@ -2111,25 +2371,44 @@ impl WgpuKernelExecutor {
                                         wgpu::IndexFormat::Uint16
                                     };
                                     if is_raw_buf {
-                                        if let Some(buf) = self.buffers.get(&mesh_or_buf) {
-                                            rpass.set_index_buffer(buf.slice(off..), fmt);
+                                        let ib_key = BoundIbKey::RawBuf(mesh_or_buf, off, is_u32);
+                                        if bound_ib != Some(ib_key) {
+                                            if let Some(buf) = self.buffers.get(&mesh_or_buf) {
+                                                rpass.set_index_buffer(buf.slice(off..), fmt);
+                                                self.record_ib_bind();
+                                                bound_ib = Some(ib_key);
+                                            }
                                         }
                                     } else if let Some(Some(ib)) =
                                         self.meshes.get(&mesh_or_buf).map(|m| m.ib.as_ref())
                                     {
-                                        rpass.set_index_buffer(ib.slice(off..), fmt);
-                                    } else if let Some(buf) = self.buffers.get(&mesh_or_buf) {
-                                        rpass.set_index_buffer(buf.slice(off..), fmt);
+                                        let ib_key = BoundIbKey::MeshIb(mesh_or_buf, off, is_u32);
+                                        if bound_ib != Some(ib_key) {
+                                            rpass.set_index_buffer(ib.slice(off..), fmt);
+                                            self.record_ib_bind();
+                                            bound_ib = Some(ib_key);
+                                        }
+                                    } else {
+                                        let ib_key = BoundIbKey::RawBuf(mesh_or_buf, off, is_u32);
+                                        if bound_ib != Some(ib_key) {
+                                            if let Some(buf) = self.buffers.get(&mesh_or_buf) {
+                                                rpass.set_index_buffer(buf.slice(off..), fmt);
+                                                self.record_ib_bind();
+                                                bound_ib = Some(ib_key);
+                                            }
+                                        }
                                     }
                                 }
                                 PHYS_DRAW => {
                                     if self.prepare_draw_pipeline(
                                         &mut rpass,
                                         active_pso_cmd,
-                                        active_vb0_split_mesh,
-                                        &mut active_pso_split_mesh,
+                                        active_vb0_split,
+                                        &mut active_pso_split_layout,
+                                        &mut active_split_bindings,
                                         &mut active_vb0_split_stream_sig,
                                         &mut active_vb0_split_slots_mask,
+                                        &mut bound_vbs,
                                         &mut pipeline_bound,
                                         &mut last_pipeline,
                                         pass_sample_count,
@@ -2157,10 +2436,12 @@ impl WgpuKernelExecutor {
                                     if self.prepare_draw_pipeline(
                                         &mut rpass,
                                         active_pso_cmd,
-                                        active_vb0_split_mesh,
-                                        &mut active_pso_split_mesh,
+                                        active_vb0_split,
+                                        &mut active_pso_split_layout,
+                                        &mut active_split_bindings,
                                         &mut active_vb0_split_stream_sig,
                                         &mut active_vb0_split_slots_mask,
+                                        &mut bound_vbs,
                                         &mut pipeline_bound,
                                         &mut last_pipeline,
                                         pass_sample_count,
@@ -2249,7 +2530,11 @@ impl WgpuKernelExecutor {
                                                         active_pso_layout_kind == PsoLayoutKind::DeferredVisibleSurface,
                                                     )
                                                 });
-                                            if !compacted {
+                                            if compacted {
+                                                // `draw_visible_instances` rebinds Group 3 internally;
+                                                // clear cache so any subsequent Group 3 bind stays coherent.
+                                                bound_group3 = None;
+                                            } else {
                                                 rpass.draw_indexed(
                                                     fi..fi + icount,
                                                     bv,
@@ -2264,10 +2549,12 @@ impl WgpuKernelExecutor {
                                     if self.prepare_draw_pipeline(
                                         &mut rpass,
                                         active_pso_cmd,
-                                        active_vb0_split_mesh,
-                                        &mut active_pso_split_mesh,
+                                        active_vb0_split,
+                                        &mut active_pso_split_layout,
+                                        &mut active_split_bindings,
                                         &mut active_vb0_split_stream_sig,
                                         &mut active_vb0_split_slots_mask,
+                                        &mut bound_vbs,
                                         &mut pipeline_bound,
                                         &mut last_pipeline,
                                         pass_sample_count,
@@ -2311,12 +2598,21 @@ impl WgpuKernelExecutor {
                                     active_rows_source = phys_cmds[cursor + 1];
                                     if active_pso_layout_kind.uses_4bgl_pass_groups() {
                                         if let Some(s4) = self.scene_4bgl.as_ref() {
-                                            let g3 = s4.group3_bind_group(
-                                                active_pso_layout_kind
-                                                    == PsoLayoutKind::DeferredVisibleSurface,
-                                                active_rows_source,
-                                            );
-                                            rpass.set_bind_group(3, g3, &[]);
+                                            let visible_surface = active_pso_layout_kind
+                                                == PsoLayoutKind::DeferredVisibleSurface;
+                                            let g3_key = BoundGroup3::Scene4Bgl {
+                                                visible_surface,
+                                                rows_source: active_rows_source,
+                                            };
+                                            if bound_group3 != Some(g3_key) {
+                                                let g3 = s4.group3_bind_group(
+                                                    visible_surface,
+                                                    active_rows_source,
+                                                );
+                                                rpass.set_bind_group(3, g3, &[]);
+                                                self.record_g3_bind();
+                                                bound_group3 = Some(g3_key);
+                                            }
                                         }
                                     }
                                 }
@@ -2331,10 +2627,12 @@ impl WgpuKernelExecutor {
                                         if self.prepare_draw_pipeline(
                                             &mut rpass,
                                             active_pso_cmd,
-                                            active_vb0_split_mesh,
-                                            &mut active_pso_split_mesh,
+                                            active_vb0_split,
+                                            &mut active_pso_split_layout,
+                                            &mut active_split_bindings,
                                             &mut active_vb0_split_stream_sig,
                                             &mut active_vb0_split_slots_mask,
+                                            &mut bound_vbs,
                                             &mut pipeline_bound,
                                             &mut last_pipeline,
                                             pass_sample_count,
@@ -2358,12 +2656,14 @@ impl WgpuKernelExecutor {
                                         pass_depth_format,
                                     ) {
                                         active_pso_cmd = None;
-                                        active_pso_split_mesh = None;
+                                        active_pso_split_layout = None;
+                                        active_split_bindings.1 = 0;
                                         pipeline_bound = false;
                                         active_pso_layout_kind = PsoLayoutKind::Custom;
                                         active_pso_has_custom_mat_layout = false;
                                         active_pso_custom_mat_layout_idx = None;
                                         bound_scene_groups = false;
+                                        bound_group3 = None;
                                         bind_pipeline(&mut last_pipeline, pso, |p| {
                                             rpass.set_pipeline(p);
                                         });
@@ -2527,6 +2827,7 @@ impl WgpuKernelExecutor {
                         });
                         let mut bg_cursor = 0usize;
                         let mut last_pipeline = None;
+                        let mut last_compute_bg: Option<(u32, usize)> = None;
                         while cursor < phys_cmds.len() {
                             let chdr = phys_cmds[cursor];
                             let cop = (chdr & 0xFFFF) as u16;
@@ -2543,11 +2844,20 @@ impl WgpuKernelExecutor {
                                 }
                                 PHYS_DISPATCH => {
                                     let shader_id = phys_cmds[cursor + 1];
+                                    let shader_key = Self::shader_map_key(shader_id);
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    let binding_set_id = phys_cmds[cursor + 2];
+                                    let gx = phys_cmds[cursor + 5];
+                                    let gy = phys_cmds[cursor + 6];
+                                    let gz = phys_cmds[cursor + 7];
                                     if let Some(pso) = self
                                         .shaders
-                                        .get(&Self::shader_map_key(shader_id))
+                                        .get(&shader_key)
                                         .and_then(|s| s.compute_pipeline.as_ref())
                                     {
+                                        if last_pipeline.as_ref() != Some(pso) {
+                                            last_compute_bg = None;
+                                        }
                                         bind_pipeline(&mut last_pipeline, pso, |p| {
                                             cpass.set_pipeline(p);
                                         });
@@ -2555,31 +2865,53 @@ impl WgpuKernelExecutor {
                                             self.pass_compute_bgs.get(bg_cursor)
                                         {
                                             if pos == cursor {
-                                                cpass.set_bind_group(
-                                                    0,
-                                                    &self.frame_bg_cache[bg_idx],
-                                                    &[],
-                                                );
+                                                if last_compute_bg != Some((shader_key, bg_idx)) {
+                                                    cpass.set_bind_group(
+                                                        0,
+                                                        &self.frame_bg_cache[bg_idx],
+                                                        &[],
+                                                    );
+                                                    last_compute_bg = Some((shader_key, bg_idx));
+                                                    #[cfg(test)]
+                                                    self.debug_compute_bg_binds.set(
+                                                        self.debug_compute_bg_binds
+                                                            .get()
+                                                            .saturating_add(1),
+                                                    );
+                                                }
                                                 bg_cursor += 1;
                                             }
                                         }
-                                        cpass.dispatch_workgroups(
-                                            phys_cmds[cursor + 5],
-                                            phys_cmds[cursor + 6],
-                                            phys_cmds[cursor + 7],
-                                        );
+                                        cpass.dispatch_workgroups(gx, gy, gz);
+                                        #[cfg(not(target_arch = "wasm32"))]
+                                        if gx > 0
+                                            && gy > 0
+                                            && gz > 0
+                                            && compute_dispatch_writes_sc_feedback(
+                                                binding_set_id,
+                                                &self.frame_binding_sets,
+                                            )
+                                        {
+                                            stream_ran_sc_feedback = true;
+                                        }
                                     }
                                 }
                                 PHYS_DISPATCH_INDIRECT => {
                                     let shader_id = phys_cmds[cursor + 1];
+                                    let shader_key = Self::shader_map_key(shader_id);
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    let binding_set_id = phys_cmds[cursor + 2];
                                     let buf_id = phys_cmds[cursor + 3];
                                     let off = phys_cmds[cursor + 4] as u64;
                                     if let (Some(pso), Some(buf)) = (
                                         self.shaders
-                                            .get(&Self::shader_map_key(shader_id))
+                                            .get(&shader_key)
                                             .and_then(|s| s.compute_pipeline.as_ref()),
                                         self.buffers.get(&buf_id),
                                     ) {
+                                        if last_pipeline.as_ref() != Some(pso) {
+                                            last_compute_bg = None;
+                                        }
                                         bind_pipeline(&mut last_pipeline, pso, |p| {
                                             cpass.set_pipeline(p);
                                         });
@@ -2587,15 +2919,31 @@ impl WgpuKernelExecutor {
                                             self.pass_compute_bgs.get(bg_cursor)
                                         {
                                             if pos == cursor {
-                                                cpass.set_bind_group(
-                                                    0,
-                                                    &self.frame_bg_cache[bg_idx],
-                                                    &[],
-                                                );
+                                                if last_compute_bg != Some((shader_key, bg_idx)) {
+                                                    cpass.set_bind_group(
+                                                        0,
+                                                        &self.frame_bg_cache[bg_idx],
+                                                        &[],
+                                                    );
+                                                    last_compute_bg = Some((shader_key, bg_idx));
+                                                    #[cfg(test)]
+                                                    self.debug_compute_bg_binds.set(
+                                                        self.debug_compute_bg_binds
+                                                            .get()
+                                                            .saturating_add(1),
+                                                    );
+                                                }
                                                 bg_cursor += 1;
                                             }
                                         }
                                         cpass.dispatch_workgroups_indirect(buf, off);
+                                        #[cfg(not(target_arch = "wasm32"))]
+                                        if compute_dispatch_writes_sc_feedback(
+                                            binding_set_id,
+                                            &self.frame_binding_sets,
+                                        ) {
+                                            stream_ran_sc_feedback = true;
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -2798,6 +3146,16 @@ impl WgpuKernelExecutor {
                     }
                 }
                 PHYS_GENERATE_MIPS => {
+                    let requested_layer_range = match word_len {
+                        2 => None,
+                        4 => Some((phys_cmds[cursor + 2], phys_cmds[cursor + 3])),
+                        _ => {
+                            self.flush_frame_binding_retirements();
+                            return Err(NativeKernelError::MalformedPhysicalStream(format!(
+                                "PHYS_GENERATE_MIPS invalid word_len {word_len}"
+                            )));
+                        }
+                    };
                     let tex_h = phys_cmds[cursor + 1];
                     if let Some((fmt, mip_count, layer_count, is_3d, is_cube, tex_w, tex_h_px)) =
                         self.resolve_tex(tex_h).map(|t| {
@@ -2813,9 +3171,25 @@ impl WgpuKernelExecutor {
                         })
                     {
                         if mip_count > 1 {
+                            // Explicit per-slice mipgen (4-word command) always uses per-slice 2D
+                            // views matching FRDGTextureSRVDesc::CreateForSlice so 6-layer 2D
+                            // arrays and targeted cubemap slice updates never sample sibling faces.
+                            let use_cube_mipgen =
+                                !is_3d && is_cube && requested_layer_range.is_none();
+                            let (layer_start, layer_end) =
+                                if let Some((base, count)) = requested_layer_range {
+                                    let start = base.min(layer_count);
+                                    (start, start.saturating_add(count).min(layer_count))
+                                } else {
+                                    (0, layer_count)
+                                };
+                            if !is_3d && !use_cube_mipgen && layer_start >= layer_end {
+                                cursor += word_len;
+                                continue;
+                            }
                             let mip_kind = if is_3d {
                                 MipgenKind::Volume
-                            } else if is_cube {
+                            } else if use_cube_mipgen {
                                 MipgenKind::Cube
                             } else {
                                 MipgenKind::D2
@@ -2924,7 +3298,7 @@ impl WgpuKernelExecutor {
                                             }
                                         }
                                     }
-                                } else if is_cube {
+                                } else if use_cube_mipgen {
                                     // WebGL2 / GLES rejects sampling mip M-1 while attaching mip M
                                     // of the same cubemap (texture feedback loop, leaving mips 1..N
                                     // cleared to black on strict drivers); render each face into a
@@ -3111,8 +3485,10 @@ impl WgpuKernelExecutor {
                                     } else {
                                         None
                                     };
-                                    for layer in 0..layer_count {
+                                    for layer in layer_start..layer_end {
                                         for mip in 1..mip_count {
+                                            // Explicit per-slice 2D SRV/RTV views matching
+                                            // FRDGTextureSRVDesc::CreateForSlice(Texture, SliceIndex).
                                             let src_view = tex.texture.create_view(
                                                 &wgpu::TextureViewDescriptor {
                                                     label: Some("kernel.mipgen.src"),
@@ -3355,7 +3731,9 @@ impl WgpuKernelExecutor {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        self.surface_cache.encode_feedback_readback(&mut encoder);
+        if stream_ran_sc_feedback {
+            self.surface_cache.encode_feedback_readback(&mut encoder);
+        }
 
         if in_batch {
             self.frame_batch
@@ -3543,6 +3921,54 @@ impl WgpuKernelExecutor {
             };
         }
         Ok(executed_passes)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compute_dispatch_writes_sc_feedback(
+    binding_set_id: u32,
+    frame_binding_sets: &std::collections::HashMap<u32, Vec<FrameBindingEntry>>,
+) -> bool {
+    if binding_set_id == 0 {
+        return false;
+    }
+    frame_binding_sets.get(&binding_set_id).is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|e| e.kind == BINDING_KIND_SCENE_SC_FEEDBACK_COMPACTED)
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod bug08_sc_feedback_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn compute_dispatch_sc_feedback_only_triggers_when_compacted_buffer_is_bound() {
+        let mut sets: HashMap<u32, Vec<FrameBindingEntry>> = HashMap::new();
+        sets.insert(
+            1,
+            vec![FrameBindingEntry {
+                slot: 4,
+                kind: BINDING_KIND_SCENE_SC_FEEDBACK_RAW,
+                handle: 0,
+                offset: 0,
+            }],
+        );
+        sets.insert(
+            2,
+            vec![FrameBindingEntry {
+                slot: 6,
+                kind: BINDING_KIND_SCENE_SC_FEEDBACK_COMPACTED,
+                handle: 0,
+                offset: 0,
+            }],
+        );
+        assert!(!compute_dispatch_writes_sc_feedback(0, &sets));
+        assert!(!compute_dispatch_writes_sc_feedback(99, &sets));
+        assert!(!compute_dispatch_writes_sc_feedback(1, &sets));
+        assert!(compute_dispatch_writes_sc_feedback(2, &sets));
     }
 }
 

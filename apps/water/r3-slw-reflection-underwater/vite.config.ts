@@ -1,8 +1,7 @@
-import { createWaterAppCloudCookers } from '../cloud-pack-cookers';
 import { relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine/types';
-import { assetLibrarySourceIdentity, readProjectFacts } from '@forgeax/engine-devkit';
+import { assetLibrarySourceIdentity, createDefaultCloudCookers, readProjectFacts } from '@forgeax/engine-devkit';
 import { imageImporter } from '@forgeax/engine-image/image-importer';
 import {
   createMaterialPackCooker,
@@ -45,7 +44,7 @@ export default defineConfig(async ({ command }) => {
         cookers: [
           createMaterialPackCooker([causticsShaders]),
           createTextureGeneratorPackCooker([resolve(here, 'assets')]),
-          ...createWaterAppCloudCookers(),
+          ...createDefaultCloudCookers(),
         ],
         importers: [imageImporter],
       }),

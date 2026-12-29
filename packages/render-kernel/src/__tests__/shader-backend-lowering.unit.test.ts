@@ -14,14 +14,35 @@ import {
   ATMOSPHERE_LUTS_FRAGMENT_WGSL,
   AUTO_EXPOSURE_FRAGMENT_WGSL,
   AUTO_EXPOSURE_METER_WGSL,
-  PIPELINE_WGSL_ASSETS,
   RENDER_WGSL_ASSETS,
+  STANDARD_OUTPUT_V2_WGSL,
+  WGSL_KERNEL_4BGL_CARD_CAPTURE,
+  WGSL_KERNEL_4BGL_PBR,
+  WGSL_KERNEL_4BGL_PBR_OIT,
+  WGSL_KERNEL_4BGL_PBR_SKINNED,
+  WGSL_KERNEL_SHADOW_SKINNED,
+} from '@forgeax/engine-shader';
+import {
+  buildClusterLodDebugRasterWgsl,
+  buildClusterLodDecideWgsl,
+  buildClusterLodEmitWgsl,
+  buildClusterLodFinishWgsl,
+  buildClusterLodInitWgsl,
+  buildClusterVisibilityViewportWgsl,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  SC_CARDS_3D_VIS_WGSL,
+  WGSL_HWRT_DIR_SHADOW_FILTER,
+  WGSL_HWRT_DIR_SHADOW_TRACE,
+} from '@forgeax/engine-shader/srp-lumen-hwrt';
+import {
   SCENE_VELOCITY_INSTANCED_WGSL,
   SCENE_VELOCITY_MASKED_WGSL,
   SCENE_VELOCITY_SKINNED_UNIFORM_WGSL,
   SCENE_VELOCITY_SKINNED_WGSL,
   SCENE_VELOCITY_WRITER_WGSL,
-  STANDARD_OUTPUT_V2_WGSL,
+} from '@forgeax/engine-shader/srp-scene-velocity';
+import {
   TSR_ANALYZE_WGSL,
   TSR_CLEAR_PREV_WGSL,
   TSR_DILATE_VELOCITY_WGSL,
@@ -29,11 +50,29 @@ import {
   TSR_REJECT_WGSL,
   TSR_RESOLVE_WGSL,
   TSR_SPATIAL_WGSL,
-  WGSL_KERNEL_4BGL_CARD_CAPTURE,
-  WGSL_KERNEL_4BGL_PBR,
-  WGSL_KERNEL_4BGL_PBR_OIT,
-  WGSL_KERNEL_4BGL_PBR_SKINNED,
-  WGSL_KERNEL_SHADOW_SKINNED,
+} from '@forgeax/engine-shader/srp-tsr';
+import {
+  buildMaterialBinClearWgsl,
+  buildMaterialBinCountWgsl,
+  buildMaterialBinReserveWgsl,
+  buildMaterialBinScatterWgsl,
+  buildVisibilityRasterManualIndexWgsl,
+} from '@forgeax/engine-shader/srp-vis-buffer';
+import {
+  buildVsmAllocatePagesWgsl,
+  buildVsmClearDirtySlotsWgsl,
+  buildVsmCullClustersEmitWgsl,
+  buildVsmCullRegularCastersWgsl,
+  buildVsmDebugViewportWgsl,
+  buildVsmDirectionalProjectionWgsl,
+  buildVsmFinishClustersWindowWgsl,
+  buildVsmMarkPagesWgsl,
+  buildVsmPrepareAndInvalidateWgsl,
+  buildVsmRasterMaskedWgsl,
+  buildVsmRasterOpaqueWgsl,
+} from '@forgeax/engine-shader/srp-vsm';
+import { describe, expect, it } from 'vitest';
+import {
   WGSL_LUMEN_COMPOSITE_V2,
   WGSL_LUMEN_GI_RESOLVE,
   WGSL_LUMEN_HZB_BUILD,
@@ -80,34 +119,8 @@ import {
   WGSL_LUMEN_SP_SETUP_INDIRECT,
   WGSL_LUMEN_SP_TRACE_HWRT,
   WGSL_LUMEN_TRANSLUCENCY_VOLUME,
-} from '@forgeax/engine-shader';
-import {
-  buildClusterLodDebugRasterWgsl,
-  buildClusterLodDecideWgsl,
-  buildClusterLodEmitWgsl,
-  buildClusterLodFinishWgsl,
-  buildClusterLodInitWgsl,
-  buildClusterVisibilityViewportWgsl,
-  buildMaterialBinClearWgsl,
-  buildMaterialBinCountWgsl,
-  buildMaterialBinReserveWgsl,
-  buildMaterialBinScatterWgsl,
-  buildVisibilityRasterManualIndexWgsl,
-  buildVsmAllocatePagesWgsl,
-  buildVsmClearDirtySlotsWgsl,
-  buildVsmCullClustersEmitWgsl,
-  buildVsmCullRegularCastersWgsl,
-  buildVsmDebugViewportWgsl,
-  buildVsmDirectionalProjectionWgsl,
-  buildVsmFinishClustersWindowWgsl,
-  buildVsmMarkPagesWgsl,
-  buildVsmPrepareAndInvalidateWgsl,
-  buildVsmRasterMaskedWgsl,
-  buildVsmRasterOpaqueWgsl,
-  WGSL_HWRT_DIR_SHADOW_FILTER,
-  WGSL_HWRT_DIR_SHADOW_TRACE,
-} from '@forgeax/engine-shader/kernel-srp';
-import { describe, expect, it } from 'vitest';
+} from '../../../shader/src/kernel/features-wgsl/lumen-hwrt.js';
+import { PIPELINE_WGSL_ASSETS } from '../../../shader/src/kernel/pipeline-wgsl-assets.js';
 
 const REQUIRE_CHECK = process.env.FORGEAX_REQUIRE_SHADER_BACKEND_CHECK === '1';
 
@@ -164,7 +177,7 @@ const CRITICAL_SHADERS: readonly (readonly [string, string])[] = [
   ['lumen/sc-atlas-vis', RENDER_WGSL_ASSETS['viewport-output/sc-atlas-vis']],
   [
     'lumen/sc-3d-vis',
-    RENDER_WGSL_ASSETS['viewport-output/sc-cards-3d-vis'].replaceAll(
+    SC_CARDS_3D_VIS_WGSL.replaceAll(
       '__FX_RTPL_SC_COMMON__',
       PIPELINE_WGSL_ASSETS['lumen/surface-cache/common'],
     ),

@@ -1,4 +1,4 @@
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { G4_PARTS } from '../details.ts';
 import { LANDMARK, part } from '../reference.ts';

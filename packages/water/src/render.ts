@@ -1,7 +1,10 @@
-import { kernelWater as rawKernelWater } from './render/kernel-water.js';
-import { withWaterRenderWorldPublication } from './render/world-publication.js';
+import { type CreateKernelWater, kernelWater as rawKernelWater } from './render/kernel-water.js';
+import { registerWaterRenderWorldPublication } from './render/world-publication.js';
 
-export const kernelWater = withWaterRenderWorldPublication(rawKernelWater);
+export const kernelWater: CreateKernelWater = (host) => {
+  registerWaterRenderWorldPublication();
+  return rawKernelWater(host);
+};
 
 export {
   type CreateKernelWater,

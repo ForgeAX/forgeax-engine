@@ -1,4 +1,6 @@
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import { createDebugDrawKernelFeature } from '../pipeline/features/debug-draw-feature.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 // Dual-backend GPU parity suite for unified KernelRenderFeatures (GTAO, Volumetric Fog,
 // GPU VFX, DebugDraw) executing on BOTH Dawn WebGPU (the WASM kernel on its own device) and Native Rust wgpu
 // (`kernel-wgpu` / Metal / DX12 / Vulkan).
@@ -6,9 +8,6 @@ import { createDebugDrawKernelFeature } from '../pipeline/features/debug-draw-fe
 import { describe, expect, it } from 'vitest';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import {
-  createFroxelVolumetricFogFeature,
-  createGtaoKernelFeature,
-  createVfxKernelFeature,
   type KernelAssetApi,
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
@@ -17,6 +16,9 @@ import {
   packKernelMeshVertices,
   type RenderKernelExecutionTarget,
 } from '../index.js';
+import { createFroxelVolumetricFogFeature } from '../pipeline/features/froxel-volumetric-fog-feature.js';
+import { createGtaoKernelFeature } from '../pipeline/features/gtao-feature.js';
+import { createVfxKernelFeature } from '../pipeline/features/vfx-feature.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 interface FeatureHarness {
@@ -72,6 +74,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       const gtao = createGtaoKernelFeature(h.assets, {
         radius: 1.5,
         thickness: 2.0,
@@ -180,6 +183,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       const volFog = createFroxelVolumetricFogFeature(h.assets, {
         near: 0.5,
         far: 32.0,
@@ -279,6 +283,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       const vfx = createVfxKernelFeature(h.assets, {
         maxParticles: 64,
         gravity: [0, 0, 0],
@@ -376,6 +381,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       const dbg = createDebugDrawKernelFeature(h.assets, { depthMode: 'less-equal' }).unwrap();
 
       try {

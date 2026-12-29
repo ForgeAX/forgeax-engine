@@ -41,6 +41,7 @@ import {
   useInspectWork,
   useReadResource,
   useViewerCapability,
+  useViewerContext,
   useViewModel,
 } from '../viewer-context';
 
@@ -248,16 +249,21 @@ function TextureStatusOverlay(props: {
   return (
     <div className="forgeax-texture-overlay" data-forgeax-texture-overlay={pixelStatus}>
       {pixelStatus === 'no-webgpu' ? (
-        <div className="max-w-md space-y-fx-4">
+        <div className="min-w-0 w-full max-w-md space-y-fx-4">
           <strong>{t('pixelsUnavailable')}</strong>
           <p className="text-muted-foreground">{t('structureAvailable')}</p>
           {readbackError !== null && (
             <div
-              className="text-danger space-y-fx-4"
+              className="text-danger min-w-0 space-y-fx-4"
               data-forgeax-readback-error={readbackError.code}
             >
               <strong>{readbackError.code}</strong>
-              <p data-forgeax-readback-detail>{JSON.stringify(readbackError.detail)}</p>
+              <p
+                className="forgeax-error-detail font-mono text-caption"
+                data-forgeax-readback-detail
+              >
+                {JSON.stringify(readbackError.detail)}
+              </p>
               <p data-forgeax-readback-expected>{readbackError.expected}</p>
               <p data-forgeax-readback-hint>{readbackError.hint}</p>
             </div>
@@ -276,11 +282,11 @@ function TextureStatusOverlay(props: {
         </div>
       ) : (
         <div
-          className="text-danger max-w-md space-y-fx-4"
+          className="text-danger min-w-0 w-full max-w-md space-y-fx-4"
           data-forgeax-readback-error={readbackError?.code ?? 'readback-failed'}
         >
           <strong>{readbackError?.code ?? 'readback-failed'}</strong>
-          <p data-forgeax-readback-detail>
+          <p className="forgeax-error-detail font-mono text-caption" data-forgeax-readback-detail>
             {readbackError === null ? t('pixelFailed') : JSON.stringify(readbackError.detail)}
           </p>
           <p data-forgeax-readback-expected>{readbackError?.expected ?? t('successfulReadback')}</p>
@@ -491,10 +497,12 @@ function pixelStatusClass(pixelStatus: PixelStatus): string {
 
 export function DrawCallViewer(_props?: { readonly className?: string }) {
   const t = useViewerTranslation();
+  const viewerContext = useViewerContext();
   const model = useViewModel();
   const inspectWork = useInspectWork();
   const readResource = useReadResource();
   const capability = useViewerCapability();
+  const gpuTimingStatus = viewerContext?.gpuTiming?.status;
   const { selectedWorkIndex, selectedResourceId, selectResource } = useSelection();
   const [status, setStatus] = useState<PixelStatus | null>(null);
   const [readbackError, setReadbackError] = useState<RhiDebugError | null>(null);
@@ -531,7 +539,7 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
     [rawReadback, viewState],
   );
 
-  useLayoutEffect(() => {
+  const paintCanvas = useCallback(() => {
     if (pixels === null || canvasRef.current === null) return;
     const canvas = canvasRef.current;
     canvas.width = pixels.width;
@@ -542,6 +550,24 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
     image.data.set(pixels.rgba);
     context.putImageData(image, 0, 0);
   }, [pixels]);
+
+  useLayoutEffect(() => {
+    paintCanvas();
+  }, [paintCanvas]);
+
+  useEffect(() => {
+    if (gpuTimingStatus === 'ready' || gpuTimingStatus === 'error') {
+      paintCanvas();
+    }
+  }, [gpuTimingStatus, paintCanvas]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (canvas === null) return;
+    const onRestored = () => paintCanvas();
+    canvas.addEventListener('contextrestored', onRestored);
+    return () => canvas.removeEventListener('contextrestored', onRestored);
+  }, [paintCanvas]);
 
   const resetViewTransform = useCallback((zoom: TextureViewState['zoom']) => {
     setPan(ZERO_TEXTURE_PAN);

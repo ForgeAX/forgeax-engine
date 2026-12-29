@@ -2,6 +2,7 @@ import {
   ANTIALIAS_FXAA,
   ANTIALIAS_MSAA,
   ANTIALIAS_MSAA_FXAA,
+  ANTIALIAS_TSR,
   type Renderer,
   type RenderProfile,
 } from '@forgeax/engine-render';
@@ -65,13 +66,99 @@ function isSoftwareAdapterInspection(
   );
 }
 
+type InspectedRendererProfileFacts = {
+  readonly capabilities?: { readonly backendKind?: string };
+  readonly installedPluginSlots?: readonly string[];
+  readonly deviceInfo?: {
+    readonly adapterInfo?: {
+      readonly isFallbackAdapter?: boolean | null;
+      readonly vendor?: string;
+      readonly architecture?: string;
+      readonly device?: string;
+      readonly description?: string;
+    } | null;
+  };
+};
+
+function resolveStartupAntialias(
+  profile: RenderProfile,
+  plan: EngineStartupPlan,
+  backendKind: string | undefined,
+  installedSlots: ReadonlySet<string> | undefined,
+): RenderProfile {
+  const inherited =
+    plan.settings.rendering?.defaultAntialias === undefined &&
+    plan.settings.rendering?.profile?.defaultAntialias === undefined;
+  if (!inherited) return profile;
+  const mobile = plan.facts.platform === 'ios' || plan.facts.platform === 'android';
+  if (
+    mobile &&
+    backendKind === 'wgpu-webgl2' &&
+    (profile.defaultAntialias === ANTIALIAS_MSAA ||
+      profile.defaultAntialias === ANTIALIAS_MSAA_FXAA)
+  ) {
+    return { ...profile, defaultAntialias: ANTIALIAS_FXAA };
+  }
+  if (
+    profile.defaultAntialias === ANTIALIAS_TSR &&
+    installedSlots !== undefined &&
+    !installedSlots.has('tsr') &&
+    !installedSlots.has('taa')
+  ) {
+    return { ...profile, defaultAntialias: ANTIALIAS_FXAA };
+  }
+  return profile;
+}
+
+function resolveStartupRenderPath(
+  profile: RenderProfile,
+  plan: EngineStartupPlan,
+  softwareAdapter: boolean,
+  installedSlots: ReadonlySet<string> | undefined,
+): RenderProfile {
+  if (profile.renderPath !== 'deferred') return profile;
+  const inherited =
+    plan.sources['rendering.renderPath']?.startsWith('default-render-path.') === true;
+  if (!inherited) return profile;
+  if (softwareAdapter || (installedSlots !== undefined && !installedSlots.has('deferred'))) {
+    return { ...profile, renderPath: 'forward' };
+  }
+  return profile;
+}
+
+function resolveStartupAmbientOcclusion(
+  profile: RenderProfile,
+  plan: EngineStartupPlan,
+  softwareAdapter: boolean,
+  installedSlots: ReadonlySet<string> | undefined,
+): RenderProfile {
+  if (profile.ambientOcclusion?.enabled !== true) return profile;
+  const inherited =
+    plan.settings.rendering?.ambientOcclusion === undefined &&
+    plan.settings.rendering?.profile?.ambientOcclusion === undefined;
+  if (!inherited) return profile;
+  const missingSsao =
+    installedSlots !== undefined && (!installedSlots.has('ssao') || !installedSlots.has('hzb'));
+  if (softwareAdapter || missingSsao) {
+    return {
+      ...profile,
+      ambientOcclusion: { ...profile.ambientOcclusion, enabled: false },
+    };
+  }
+  return profile;
+}
+
 /**
  * Resolves the effective startup `RenderProfile` for a live renderer backend.
  * - Mobile WebGL2 unified-memory hosts degrade inherited default MSAA to FXAA.
  * - CPU software/fallback WebGPU adapters (SwiftShader, llvmpipe, lavapipe) degrade
- *   inherited default desktop `deferred` -> `forward` and disable inherited profile SSAO
- *   while preserving explicit author `renderPath`, `renderPathByPreset`,
- *   `ambientOcclusion`, per-camera `AmbientOcclusion` components, and hardware GPU defaults.
+ *   inherited default desktop `deferred` -> `forward` and disable inherited profile SSAO.
+ * - When a live renderer reports `installedPluginSlots`, any preset-inherited default
+ *   whose required optional plugin slot is not installed (`deferred`, `ssao`+`hzb`,
+ *   `tsr`/`taa`) safely degrades (`deferred` -> `forward`, inherited AO -> disabled,
+ *   inherited `ANTIALIAS_TSR` -> `ANTIALIAS_FXAA`) while preserving explicit author
+ *   `renderPath`, `renderPathByPreset`, `ambientOcclusion`, `defaultAntialias`,
+ *   per-camera components, and full-plugin hardware GPU defaults.
  */
 export function resolveRenderProfileForRenderer(
   renderer: Pick<Renderer, 'inspect'>,
@@ -79,51 +166,26 @@ export function resolveRenderProfileForRenderer(
 ): RenderProfile | undefined {
   const profile = projectEngineStartup(plan).standardProfile;
   if (profile === undefined) return undefined;
-  let inspected:
-    | {
-        readonly capabilities?: { readonly backendKind?: string };
-        readonly deviceInfo?: {
-          readonly adapterInfo?: {
-            readonly isFallbackAdapter?: boolean | null;
-            readonly vendor?: string;
-            readonly architecture?: string;
-            readonly device?: string;
-            readonly description?: string;
-          } | null;
-        };
-      }
-    | undefined;
+  let inspected: InspectedRendererProfileFacts | undefined;
   try {
-    inspected = renderer.inspect({ fields: ['capabilities', 'deviceInfo'] });
+    inspected = renderer.inspect({
+      fields: ['capabilities', 'deviceInfo', 'installedPluginSlots'],
+    });
   } catch {
     return profile;
   }
-  let next: RenderProfile = profile;
-  const mobile = plan.facts.platform === 'ios' || plan.facts.platform === 'android';
-  if (
-    mobile &&
-    plan.settings.rendering?.profile?.defaultAntialias === undefined &&
-    (next.defaultAntialias === ANTIALIAS_MSAA || next.defaultAntialias === ANTIALIAS_MSAA_FXAA) &&
-    inspected?.capabilities?.backendKind === 'wgpu-webgl2'
-  ) {
-    next = { ...next, defaultAntialias: ANTIALIAS_FXAA };
-  }
-  if (isSoftwareAdapterInspection(inspected?.deviceInfo?.adapterInfo)) {
-    const inheritedDefaultRenderPath =
-      plan.sources['rendering.renderPath']?.startsWith('default-render-path.') === true;
-    if (inheritedDefaultRenderPath && next.renderPath === 'deferred') {
-      next = { ...next, renderPath: 'forward' };
-    }
-    if (
-      plan.settings.rendering?.profile?.ambientOcclusion === undefined &&
-      next.ambientOcclusion?.enabled === true
-    ) {
-      next = {
-        ...next,
-        ambientOcclusion: { ...next.ambientOcclusion, enabled: false },
-      };
-    }
-  }
+  const softwareAdapter = isSoftwareAdapterInspection(inspected?.deviceInfo?.adapterInfo);
+  const installedSlots = Array.isArray(inspected?.installedPluginSlots)
+    ? new Set<string>(inspected.installedPluginSlots)
+    : undefined;
+  let next = resolveStartupAntialias(
+    profile,
+    plan,
+    inspected?.capabilities?.backendKind,
+    installedSlots,
+  );
+  next = resolveStartupRenderPath(next, plan, softwareAdapter, installedSlots);
+  next = resolveStartupAmbientOcclusion(next, plan, softwareAdapter, installedSlots);
   return next;
 }
 

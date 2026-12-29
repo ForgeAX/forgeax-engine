@@ -63,7 +63,7 @@ export async function verifyMaterialMrt(options: {
   save(name: string, bytes: Uint8Array): void | Promise<void>;
 }) {
   const errors: unknown[] = [];
-  const module = (await ensureKernelModuleReady()) as WasmWgpuKernelModule;
+  const module = (await ensureKernelModuleReady({ backend: 'webgpu' })) as WasmWgpuKernelModule;
   let attached: RecorderAttachment | undefined;
   const kernel = await WasmWgpuRenderKernel.createForCanvas(module, null, 'webgpu', {
     gpuDeviceObserver: {

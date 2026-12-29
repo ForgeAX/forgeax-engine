@@ -192,8 +192,9 @@ describe('generated Engine Worker bootstrap production bundle', () => {
       const module = await import(pathToFileURL(resolve(outDir, 'assets', bootstrap[0])).href);
       const value = await module.default?.();
       expect(value?.ssrIdentity).toEqual(identity);
-      expect(value?.plugins).toHaveLength(4);
-      expect(value?.plugins).toContainEqual(expect.objectContaining({ name: 'forgeax:game-vfx' }));
+      expect(value?.plugins).toEqual([
+        expect.objectContaining({ name: 'forgeax:worker-game-host' }),
+      ]);
       expect(value?.root?.guid).toBe(guid('probe'));
       const context = new Context();
       try {

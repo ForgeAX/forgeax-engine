@@ -1,4 +1,3 @@
-import { SCENE_VELOCITY_WRITER_WGSL } from '@forgeax/engine-shader';
 import type {
   KernelStandardLightInput,
   KernelStandardPipelineFrame,
@@ -17,6 +16,7 @@ import {
   WGSL_FORWARD_SCREEN_SHADOW_RECEIVER,
   WGSL_FORWARD_SHADOW_PROJECTION,
 } from '@forgeax/engine-shader/kernel-srp';
+import { SCENE_VELOCITY_WRITER_WGSL } from '@forgeax/engine-shader/srp-scene-velocity';
 import { describe, expect, it } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import type {
@@ -29,6 +29,17 @@ import type {
 import { TEXTURE_FORMAT_RGBA8_UNORM, TEXTURE_FORMAT_RGBA16_FLOAT } from '../dynamic-texture.js';
 import { kernelErr, ok } from '../errors.js';
 import { KernelRenderGraphBuilder } from '../graph/builder.js';
+import {
+  mountRenderPluginsSync,
+  RenderPluginSlotRegistry,
+  withSlotWgslProviders,
+} from '../graph/render-plugin-host.js';
+import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
+import { oitPlugin } from '../plugins/oit.js';
+
+const testSlots = new RenderPluginSlotRegistry();
+mountRenderPluginsSync(testSlots, [deferredPipelinePlugin]);
+
 import type {
   KernelGraphFrameResources,
   KernelGraphRasterPassDesc,
@@ -323,6 +334,7 @@ describe('Wave A capability plumbing, BGL trimming, and WGSL invariance contract
       'rgba16float',
       false,
       true,
+      withSlotWgslProviders(testSlots, {}),
     ).unwrap();
     expect(res.materialPrograms.pbr).toBeGreaterThan(0);
     expect(res.materialPrograms.pbrOpaque).toBeGreaterThan(0);
@@ -786,4 +798,66 @@ describe('Wave A capability plumbing, BGL trimming, and WGSL invariance contract
     expect(compiled?.desc.code).not.toContain('u_reflection_probes');
     created.value.dispose();
   });
+});
+
+it('selects the live joint stream on a shared parent and in shadow, depth and OIT programs', () => {
+  const rec = createRecordingAssets();
+  const slots = new RenderPluginSlotRegistry();
+  const resources = createStandardResources(
+    rec.assets,
+    false,
+    'rgba16float',
+    'rgba8unorm',
+    false,
+    undefined,
+    undefined,
+    'rgba16float',
+    false,
+    false,
+    withSlotWgslProviders(slots, {}),
+  ).unwrap();
+  const before = rec.shaders.length;
+  expect(resources.getUniformPbrOitShader('skinned-oit', 0, true)).toBe(0);
+  expect(rec.shaders).toHaveLength(before);
+  mountRenderPluginsSync(slots, [oitPlugin]);
+  const mesh = { vertexStrideBytes: 52, hasExternalVb: false };
+  const parent = resources.getStandardParent(0);
+  const resolve = () =>
+    parent.uniformProgram('opaque-skinned', 0, undefined, 0, false, false, false, {
+      skinMesh: mesh,
+    });
+  const packed = resolve();
+  const ids = [
+    packed,
+    resources.shaders.fallbackPrepassSingleWeight,
+    resources.shaders.fallbackPrepassMaskedSingleWeight,
+    resources.shaders.fallbackShadowSingleWeight,
+    resources.shaders.fallbackShadowMaskedSingleWeight,
+    resources.getUniformPbrOitShader('skinned-oit', 0, true),
+  ];
+  expect(new Set(ids).size).toBe(ids.length);
+  for (const id of ids) {
+    const desc = rec.shaders.find((s) => s.id === id)?.desc;
+    const layout = desc?.vertexBufferLayouts?.[0];
+    expect(layout?.arrayStride).toBe(52);
+    expect(Array.from(layout?.attributes ?? []).slice(4)).toEqual([
+      { shaderLocation: 4, offset: 48, format: 'uint8x4' },
+    ]);
+    expect(desc?.code).toContain('@location(4) packed_joints: vec4<u32>');
+    expect(desc?.code).not.toContain('@location(5) weights');
+  }
+  mesh.hasExternalVb = true;
+  const generic = resolve();
+  expect(generic).not.toBe(packed);
+  expect(
+    rec.shaders.find((s) => s.id === generic)?.desc.vertexBufferLayouts?.[0]?.arrayStride,
+  ).toBe(80);
+  const genericOit = resources.getUniformPbrOitShader('skinned-oit', 0);
+  expect(genericOit).not.toBe(ids.at(-1));
+  expect(
+    rec.shaders.find((s) => s.id === genericOit)?.desc.vertexBufferLayouts?.[0]?.arrayStride,
+  ).toBe(80);
+  expect(resources.getUniformPbrOitShader('skinned-oit', 0, true)).toBe(ids.at(-1));
+  mesh.hasExternalVb = false;
+  expect(resolve()).toBe(packed);
 });

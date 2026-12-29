@@ -42,6 +42,7 @@ export interface KernelSurfaceSubsystemHost {
     model: string,
     bindings: readonly K.KernelStandardMaterialCustomBinding[] | undefined,
   ): void;
+  hasSurfaceModelMaterials?(model: string): boolean;
   materialKey?(world: World, guidOrHandle: string | number): K.KernelResourceKey | undefined;
   meshKey?(world: World, guidOrHandle: string | number): K.KernelResourceKey | undefined;
   setEntityMaterialKeyOverride?(
@@ -62,6 +63,7 @@ export interface KernelSurfaceSubsystemFrame {
 export interface KernelSurfaceSubmergedViewStatus {
   readonly featureActive: boolean;
   readonly cameraUnderwater: boolean;
+  readonly possiblyIntersecting?: boolean | undefined;
   readonly postProcessActive: boolean;
   readonly waterLevelM: number;
   readonly activeBodyCount: number;
@@ -217,6 +219,7 @@ export class SurfaceSubsystemHostDriver {
               init.ecsSource.registerSurfaceModelProvider(provider),
             setSurfaceModelBindings: (model, bindings) =>
               init.ecsSource.setSurfaceModelBindings(model, bindings),
+            hasSurfaceModelMaterials: (model) => init.ecsSource.hasSurfaceModelMaterials(model),
             materialKey: (w, guidOrHandle) => {
               const h = resolveWorldAssetHandle(w, guidOrHandle);
               return h === undefined ? undefined : init.ecsSource.resolveMaterialAssetKey(w, h);
@@ -251,6 +254,12 @@ export class SurfaceSubsystemHostDriver {
     return (
       this.instance?.isCameraUnderwater === true ||
       this.instance?.underwaterStatus?.cameraUnderwater === true
+    );
+  }
+  get isPossiblyIntersectingWater(): boolean {
+    return (
+      this.frame.displayView !== undefined &&
+      this.instance?.underwaterStatus?.possiblyIntersecting === true
     );
   }
 

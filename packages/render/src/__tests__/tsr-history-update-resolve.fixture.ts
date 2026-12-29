@@ -7,11 +7,11 @@ import {
   replayTsrDiagnosticGrid,
   type TsrFrameDiagnosticGrid,
 } from '@forgeax/engine-rhi-debug';
-import {
-  packTsrSecondaryAndQualityWord,
-  type TsrHistoryUpdateQuality,
-  type TsrRejectionAntiAliasingQuality,
+import type {
+  TsrHistoryUpdateQuality,
+  TsrRejectionAntiAliasingQuality,
 } from '@forgeax/engine-shader/kernel-srp';
+import { packTsrSecondaryAndQualityWord } from '@forgeax/engine-shader/srp-tsr';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import type { RhiDevice, Texture, TextureView } from './test-rhi-types.fixture';
 import { half, unhalf } from './tsr-feedback';

@@ -1,19 +1,13 @@
-# Validation and Feedback
+# Validation and feedback
 
-This project consumes the procedural and UE texture-input cloud libraries from
-`forgeax-engine-assets/demo-assets/volumetric-clouds`. Their source assets and
-license files remain with those libraries. The app's authoring archive excludes
-their payloads; the web archive includes their required cooked runtime output.
+Run `pnpm play --backend hardware --viewports 1920x1080` or
+`pnpm play:release --viewports 1920x1080` after building. The checks use
+the actual submitted material GUID, texture bindings, exposure, layer bounds,
+weather values, eleven camera positions and restored wall view. X5 must release the cloud view.
 
-| Check | Reproduction |
-| :-- | :-- |
-| App contracts and shared-library ownership | `pnpm test` |
-| Public API compatibility | `pnpm typecheck` |
-| Actual scene, UI and renderer health | `forgeax dev verify --require-ui` |
-| Both materials in the static release | `forgeax project play scripts/playthrough-shared-assets.mjs --release --backend hardware --require-ui` |
-
-For a rendering issue, retain the Engine revision, library revision, material
-mode, completed frame identity, structured renderer error and a screenshot.
-`7cae6725aa` needs the cloud-shadow producer admission correction before this
-demo's first-frame render can be accepted. Do not disable shadows to conceal a
-resource dependency error.
+For a rendering issue, retain the engine revision, asset revision, selected
+tier and hour, completed frame identity, renderer errors and a screenshot.
+Inspect `vc-ue5.scene` for the loaded scene and live entity IDs. Inspect
+`vc-ue5.cloud` for the active state and submitted view. The parameter panel
+also distinguishes authored inputs from renderer values. Check GPU pass
+attachments with RHI Debug when a pass is missing or incorrectly shaded.

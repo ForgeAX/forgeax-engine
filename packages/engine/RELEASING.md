@@ -8,7 +8,7 @@ CLI, View, templates and authoring skills. Its compressed size must be at most
 | Where | Entry point |
 |:--|:--|
 | Local Linux | `NPM_TOKEN_FILE=/secure/npm-token node scripts/forgeax/local-engine-release.mjs --stage all` |
-| GitHub Actions, development | `gh workflow run engine-development-release.yml --ref main` |
+| GitHub Actions, development | `gh workflow run engine-development-release.yml --ref main [-f source_sha=<full-sha>] [-f version=<next-version>]` |
 | GitHub Actions, RC | `gh workflow run engine-rc-release.yml --ref main -f version=<rc-version> -f source_sha=<full-rc-sha>` |
 | GitHub Actions, stable | `gh workflow run engine-rc-release.yml --ref main -f version=<published-rc-version> -f source_sha=<exact-rc-tip-sha> -F promote_stable=true` |
 | Package a build for local inspection | `pnpm engine:pack --output <directory>` |

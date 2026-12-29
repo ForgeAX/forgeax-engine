@@ -69,19 +69,22 @@ function makeCandidate(
 
 describe('UE 5.9 Light Function Path B + Path A parity', () => {
   it('uncaps slotResolution per UE GetLightFunctionAtlasSetup and clamps by platform maxTextureDimension2D and 32K ceiling', () => {
+    expect(DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS.slotResolution).toBe(256);
+    expect(DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS.supersample).toBe(true);
+
     const s512 = normalizeLightFunctionAtlasSettings({ slotResolution: 512, edgeSize: 4 });
     expect(s512.slotResolution).toBe(512);
-    expect(s512.supersample).toBe(false);
+    expect(s512.supersample).toBe(true);
     expect(s512.deferredUsesAtlas).toBe(true);
 
     const s1024 = normalizeLightFunctionAtlasSettings({
       slotResolution: 1024,
       edgeSize: 4,
-      supersample: true,
+      supersample: false,
       deferredUsesAtlas: false,
     });
     expect(s1024.slotResolution).toBe(1024);
-    expect(s1024.supersample).toBe(true);
+    expect(s1024.supersample).toBe(false);
     expect(s1024.deferredUsesAtlas).toBe(false);
 
     // Below 32 clamps to UE minimum 32.

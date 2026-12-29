@@ -90,7 +90,6 @@ export function ignoresProjectState(gitignore) {
 export const ENGINE_SOURCE_GIT_DEPENDENCIES = Object.freeze([
   'third_party/wgpu',
   'third_party/blitz',
-  'tools/view',
 ]);
 
 export const ENGINE_RESOURCE_ALLOWLIST = Object.freeze([
@@ -122,6 +121,7 @@ export const ENGINE_SOURCE_WASM = Object.freeze([
       'rapier-native.d.mts',
       'rapier-simd.mjs',
       'rapier-simd.d.mts',
+      'rapier-simd.wasm',
       'rapier.wasm',
       'rapier.mjs',
       'rapier.d.mts',
@@ -158,6 +158,24 @@ export const ENGINE_SOURCE_WASM = Object.freeze([
       'wechat/render_wasm.js',
       'wechat/render_wasm_bg.wasm',
       'wechat/render_wasm_bg.wasm.d.ts',
+      'webgpu/package.json',
+      'webgpu/provenance.json',
+      'webgpu/render_wasm.d.ts',
+      'webgpu/render_wasm.js',
+      'webgpu/render_wasm_bg.wasm',
+      'webgpu/render_wasm_bg.wasm.d.ts',
+      'webgl2/package.json',
+      'webgl2/provenance.json',
+      'webgl2/render_wasm.d.ts',
+      'webgl2/render_wasm.js',
+      'webgl2/render_wasm_bg.wasm',
+      'webgl2/render_wasm_bg.wasm.d.ts',
+      'composer/package.json',
+      'composer/provenance.json',
+      'composer/render_wasm.d.ts',
+      'composer/render_wasm.js',
+      'composer/render_wasm_bg.wasm',
+      'composer/render_wasm_bg.wasm.d.ts',
     ]),
   }),
   Object.freeze({
@@ -182,6 +200,8 @@ export const ENGINE_SOURCE_WASM = Object.freeze([
     files: Object.freeze([
       'modeling_kernel.wasm',
       'modeling_kernel.wasm.gz',
+      'modeling_kernel_core.wasm',
+      'modeling_kernel_core.wasm.gz',
       'modeling_kernel_poly.wasm',
       'modeling_kernel_poly.wasm.gz',
       'generated/modeling-kernel-abi.d.ts',

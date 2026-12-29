@@ -241,6 +241,11 @@ function computePointShadowFaces(
   return { near, far, pos };
 }
 
+const EMPTY_SPOT_SHADOWS: readonly KernelStandardSpotShadowState[] = Object.freeze([]);
+const EMPTY_POINT_SHADOWS: readonly KernelStandardPointShadowState[] = Object.freeze([]);
+const EMPTY_SPOT_SHADOW_SLOTS: NonNullable<KernelStandardPipelineFrame['spotShadowSlots']> =
+  Object.freeze([]);
+
 function computeSpotShadowSlots(
   scratch: StandardShadowSlotScratch,
   camera: KernelStandardCameraInput,
@@ -255,7 +260,9 @@ function computeSpotShadowSlots(
   readonly spotShadowSlots: NonNullable<KernelStandardPipelineFrame['spotShadowSlots']>;
 } {
   let nonPointSlots = startSlot;
-  const spotShadowSlots: NonNullable<KernelStandardPipelineFrame['spotShadowSlots']>[number][] = [];
+  let spotShadowSlots:
+    | NonNullable<KernelStandardPipelineFrame['spotShadowSlots']>[number][]
+    | undefined;
   for (let i = 0; !virtual && i < lights.length && nonPointSlots < 4; i++) {
     const l = lights[i] as KernelStandardLightInput;
     if (!isSecondaryDirectionalShadowCaster(l, i, dirIdx)) continue;
@@ -269,16 +276,18 @@ function computeSpotShadowSlots(
     }
   }
   const dirSlotCount = nonPointSlots;
-  const spotShadows: KernelStandardSpotShadowState[] = [];
+  let spotShadows: KernelStandardSpotShadowState[] | undefined;
   for (
     let i = 0;
     i < lights.length &&
-    spotShadows.length < MAX_SPOT_SHADOW_SLOTS &&
+    (spotShadows?.length ?? 0) < MAX_SPOT_SHADOW_SLOTS &&
     nonPointSlots < MAX_SHADOW_SLOTS;
     i++
   ) {
     const l = lights[i] as KernelStandardLightInput;
     if (!isLocalPerspectiveShadowCaster(l)) continue;
+    spotShadows ??= [];
+    spotShadowSlots ??= [];
     const localSlot = spotShadows.length;
     const atlasSlot = nonPointSlots;
     computeSpotOrPointShadowMatrix(scratch, atlasSlot, camera, l);
@@ -290,7 +299,12 @@ function computeSpotShadowSlots(
     });
     nonPointSlots += 1;
   }
-  return { dirSlotCount, nextSlot: nonPointSlots, spotShadows, spotShadowSlots };
+  return {
+    dirSlotCount,
+    nextSlot: nonPointSlots,
+    spotShadows: spotShadows ?? EMPTY_SPOT_SHADOWS,
+    spotShadowSlots: spotShadowSlots ?? EMPTY_SPOT_SHADOW_SLOTS,
+  };
 }
 
 function computePointShadowSlots(
@@ -300,10 +314,11 @@ function computePointShadowSlots(
   startSlot: number,
 ) {
   let totalSlots = startSlot;
-  const pointShadows: KernelStandardPointShadowState[] = [];
+  let pointShadows: KernelStandardPointShadowState[] | undefined;
   for (let i = 0; i < lights.length && totalSlots + 6 <= MAX_SHADOW_SLOTS; i++) {
     const l = lights[i] as KernelStandardLightInput;
     if (l.castShadow !== true || l.kind !== 'point' || l.intensity <= 0) continue;
+    pointShadows ??= [];
     const baseSlot = totalSlots;
     const { near, far, pos } = computePointShadowFaces(scratch, baseSlot, camera, l);
     const volumetricShadowEntity = l.volumetricShadowEntity;
@@ -317,7 +332,7 @@ function computePointShadowSlots(
     });
     totalSlots += 6;
   }
-  return { totalSlots, pointShadows };
+  return { totalSlots, pointShadows: pointShadows ?? EMPTY_POINT_SHADOWS };
 }
 
 function writeShadowSlotClipUniforms(
@@ -397,8 +412,28 @@ export function computeStandardShadowSlots(
   const spotRes = computeSpotShadowSlots(scratch, camera, lights, dirCascadeCount, dirIdx, virtual);
   if (!scratch.host.supportsScene4Bgl) {
     const totalSlots = Math.min(4, spotRes.nextSlot);
-    const spotShadowSlots = spotRes.spotShadowSlots.filter((entry) => entry.slot < 4);
-    const spotShadows = spotRes.spotShadows.filter((entry) => entry.atlasSlot < 4);
+    let spotShadowSlots = spotRes.spotShadowSlots;
+    if (spotShadowSlots.length > 0) {
+      let needsFilter = false;
+      for (let i = 0; i < spotShadowSlots.length; i++) {
+        if ((spotShadowSlots[i]?.slot ?? 0) >= 4) {
+          needsFilter = true;
+          break;
+        }
+      }
+      if (needsFilter) spotShadowSlots = spotShadowSlots.filter((entry) => entry.slot < 4);
+    }
+    let spotShadows = spotRes.spotShadows;
+    if (spotShadows.length > 0) {
+      let needsFilter = false;
+      for (let i = 0; i < spotShadows.length; i++) {
+        if ((spotShadows[i]?.atlasSlot ?? 0) >= 4) {
+          needsFilter = true;
+          break;
+        }
+      }
+      if (needsFilter) spotShadows = spotShadows.filter((entry) => entry.atlasSlot < 4);
+    }
     return {
       dirIdx,
       dirCascadeCount,
@@ -406,7 +441,7 @@ export function computeStandardShadowSlots(
       totalSlots,
       atlas: computeShadowAtlasLayout(Math.max(1, totalSlots), false, effectiveTileDim),
       spotShadows,
-      pointShadows: [],
+      pointShadows: EMPTY_POINT_SHADOWS,
       spotShadowSlots,
     };
   }

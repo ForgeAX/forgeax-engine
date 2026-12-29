@@ -9,6 +9,7 @@ import {
   type PhysicsVector,
   type RaycastHit,
 } from '@forgeax/engine-physics';
+import { type Fxp1World, isFxp1World } from '@forgeax/engine-physics/rapier';
 import type { Collider as RapierCollider } from '../pkg/rapier.mjs';
 import type { Rapier3DModule } from './wasm-loader.js';
 
@@ -153,6 +154,50 @@ export function readBodyDynamics(
   });
 }
 
+const FXQR_FIRST_PAYLOAD_OFFSET = 24;
+
+export function castFxp1RayHit(
+  raw: Fxp1World,
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  maxDist: number,
+  filterMask: number | undefined,
+  excludeUserData: number | undefined,
+): RaycastHit | undefined {
+  const entity = raw._queryRaycastRaw(
+    ox,
+    oy,
+    oz,
+    dx,
+    dy,
+    dz,
+    maxDist,
+    true,
+    undefined,
+    filterMask,
+    excludeUserData,
+  );
+  if (entity === undefined) return undefined;
+  const v = raw.queryReader.view;
+  const p = FXQR_FIRST_PAYLOAD_OFFSET;
+  const dirLen = Math.hypot(dx, dy, dz);
+  const t = v.getFloat32(p + 12, true) * (1 / dirLen);
+  return {
+    entity,
+    point: vec3.create(ox + dx * t, oy + dy * t, oz + dz * t),
+    normal: vec3.create(
+      v.getFloat32(p + 28, true),
+      v.getFloat32(p + 32, true),
+      v.getFloat32(p + 36, true),
+    ),
+    timeOfImpact: t,
+  };
+}
+
 export function castNativeRay(
   rapierModule: Rapier3DModule,
   raw: RapierWorld,
@@ -162,7 +207,19 @@ export function castNativeRay(
   filterMask?: number,
   predicate?: (collider: RapierCollider) => boolean,
 ): RaycastHit | undefined {
-  const ray = new rapierModule.Ray(toRapierVec3(origin), toRapierVec3(direction));
+  const ox = origin[0] ?? 0;
+  const oy = origin[1] ?? 0;
+  const oz = origin[2] ?? 0;
+  const dx = direction[0] ?? 0;
+  const dy = direction[1] ?? 0;
+  const dz = direction[2] ?? 0;
+  if (isFxp1World(raw) && predicate === undefined) {
+    return castFxp1RayHit(raw, ox, oy, oz, dx, dy, dz, maxDist, filterMask, undefined);
+  }
+  const ray =
+    raw.isFxp1World === true
+      ? { origin: { x: ox, y: oy, z: oz }, dir: { x: dx, y: dy, z: dz } }
+      : new rapierModule.Ray({ x: ox, y: oy, z: oz }, { x: dx, y: dy, z: dz });
   const hit = raw.castRayAndGetNormal(
     ray,
     maxDist,
@@ -178,11 +235,11 @@ export function castNativeRay(
     normal: { x: number; y: number; z: number };
   } | null;
   if (hit === null) return undefined;
-  const point = ray.pointAt(hit.timeOfImpact);
+  const t = hit.timeOfImpact;
   return {
     entity: hit.collider.parent()?.userData ?? 0,
-    point: vec3.create(point.x, point.y, point.z),
+    point: vec3.create(ox + dx * t, oy + dy * t, oz + dz * t),
     normal: vec3.create(hit.normal.x, hit.normal.y, hit.normal.z),
-    timeOfImpact: hit.timeOfImpact,
+    timeOfImpact: t,
   };
 }

@@ -652,6 +652,14 @@ it('uses the executing source Host Engine with an SDK-local presentation package
       configFile: false,
       root: game,
       logLevel: 'silent',
+      plugins: (config.plugins ?? []).filter(
+        (plugin) =>
+          plugin !== null &&
+          plugin !== undefined &&
+          typeof plugin === 'object' &&
+          'name' in plugin &&
+          plugin.name === 'forgeax:consumer-engine-aliases',
+      ),
       resolve: { alias: config.resolve?.alias ?? [] },
       optimizeDeps: { noDiscovery: true, include: [] },
     });

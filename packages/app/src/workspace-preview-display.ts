@@ -9,6 +9,7 @@ import {
 } from '@forgeax/engine-geometry';
 import { mat4 } from '@forgeax/engine-math';
 import { disposePluginFiber, type Plugin } from '@forgeax/engine-plugin';
+import { definePlugin } from '@forgeax/engine-plugin/core';
 import {
   type EditorAssistancePrimitive,
   editorAssistance,
@@ -152,291 +153,301 @@ function boundsMesh(aabb: readonly number[]): MeshAsset {
 }
 
 /** Native child of the exact preview App; all generated geometry stays in this realm. */
-export const workspaceMeshDisplayPlugin: Plugin.Object<Options> = {
-  name: 'forgeax:workspace-mesh-display',
-  inject: ['world', 'assets'],
-  provide: ['engineWorkspacePreviewDisplay'],
-  apply(ctx, { mesh, entity }) {
-    const world = ctx.world;
-    const assets = ctx.assets;
-    if (!assets) throw new TypeError('Preview display requires the runtime asset owner');
-    const originalFilter = { ...world.get(entity, MeshFilter).unwrap() };
-    const assetBinding = captureEngineWorkspaceAssetBinding(assets, originalFilter.assetHandle);
-    const uvChannels = UV_ATTRIBUTE_KEYS.flatMap((key, channel) =>
-      mesh.attributes[key] === undefined ? [] : [channel],
-    );
-    const originalRenderer = {
-      ...world.get(entity, MeshRenderer).unwrap(),
-      materials: Array.from(world.get(entity, MeshRenderer).unwrap().materials),
-    };
-    const transform = world.get(entity, Transform).unwrap();
-    const placement = {
-      pos: Array.from(transform.pos),
-      quat: Array.from(transform.quat),
-      scale: Array.from(transform.scale),
-    };
-    const handles: number[] = [];
-    const overlays = new Map<string, EditorAssistancePrimitive>();
-    const assistanceOwner = {};
-    const assistance = editorAssistance(world);
-    const overlayTransform = Array.from(
-      mat4.compose(mat4.create(), placement.pos, placement.quat, placement.scale),
-    );
-    const carriers = new Map<
-      string,
-      { mesh: AssetHandle<'mesh'>; material: AssetHandle<'material'> }
-    >();
-    let available = true;
-    let state: EngineWorkspacePreviewDisplay = {
-      mode: 'material',
-      collision: false,
-      bounds: false,
-      overlays: [],
-      uv: { channels: uvChannels },
-      capabilities: {
-        wireframe:
-          (mesh.attributes.position instanceof Float32Array ||
-            mesh.attributes.position instanceof ArrayBuffer) &&
-          mesh.submeshes.every(
-            (section) =>
-              section.topology === 'triangle-list' || section.topology === 'triangle-strip',
-          ),
-        collision: mesh.collision !== undefined,
-        bounds: mesh.aabb !== undefined && Array.from(mesh.aabb).every(Number.isFinite),
-      },
-    };
-    const assertAvailable = () => {
-      requireWorkspaceCapability(available, 'A live preview display plugin');
-    };
-    ctx.effect(() => () => {
-      available = false;
-      if (world.get(entity, MeshFilter).ok) {
-        world.set(entity, MeshFilter, originalFilter).unwrap();
-        world.set(entity, MeshRenderer, originalRenderer).unwrap();
-      }
-      assistance.release(assistanceOwner);
-      for (const handle of handles.reverse()) assets.release(handle).unwrap();
-    });
-    assets.retain(originalFilter.assetHandle, 'mesh').unwrap();
-    handles.push(originalFilter.assetHandle);
-    for (const handle of originalRenderer.materials)
-      if (handle) {
-        assets.retain(handle, 'material').unwrap();
-        handles.push(handle);
-      }
-    const carrier = (
-      key: string,
-      build: () => MeshAsset,
-      color: [number, number, number, number],
-    ) => {
-      const existing = carriers.get(key);
-      if (existing) return existing;
-      const geometry = build();
-      const geometryRef = assets.create(geometry).unwrap();
-      handles.push(geometryRef);
-      const material = assets.create(Materials.unlit(color)).unwrap();
-      handles.push(material);
-      const value = { mesh: geometryRef, material };
-      carriers.set(key, value);
-      return value;
-    };
-    const releaseCarrier = (key: string) => {
-      const existing = carriers.get(key);
-      if (!existing) return;
-      carriers.delete(key);
-      for (const handle of [existing.mesh, existing.material]) {
-        const index = handles.lastIndexOf(handle);
-        if (index >= 0) handles.splice(index, 1);
-        assets.release(handle).unwrap();
-      }
-    };
-    const overlay = (
-      key: string,
-      show: boolean,
-      value?: ReturnType<typeof carrier>,
-      color: readonly [number, number, number, number] = [1, 1, 1, 1],
-    ) => {
-      if (!show) overlays.delete(key);
-      else if (value)
-        overlays.set(key, {
-          kind: 'mesh',
-          mesh: value.mesh,
-          transform: overlayTransform,
-          color,
-          depth: 'always',
-        });
-    };
-    ctx.provide('engineWorkspacePreviewDisplay', {
-      get(options) {
-        options?.signal?.throwIfAborted();
-        assertAvailable();
-        const channel = options?.uvChannel;
-        if (channel === undefined) return structuredClone(state);
-        if (!Number.isInteger(channel) || !uvChannels.includes(channel))
-          throw new EngineWorkspaceError(
-            'engine-workspace-capability-unavailable',
-            'An existing UV channel on this preview',
-          );
-        const key = UV_ATTRIBUTE_KEYS[channel];
-        const projection = deriveVertexLayoutProjection(mesh.attributes);
-        const vertexCount = deriveVertexCount(mesh.vertices, projection);
-        if (vertexCount === undefined || key === undefined)
-          throw new TypeError('UV inspection requires a valid mesh vertex layout');
-        const overBudget = () => {
-          throw new EngineWorkspaceError(
-            'engine-workspace-capability-unavailable',
-            'A UV response within the 8 MiB JSON limit',
-          );
-        };
-        // Even single-digit numbers need two JSON bytes per array element.
-        if (vertexCount * 4 > MAX_UV_RESPONSE_BYTES) overBudget();
-        // Preserve Geometry's stride/offsets while decoding only the requested column.
-        const attribute = unpackInterleavedVertexAttributes(mesh.vertices, {
-          ...projection,
-          attributes: projection.attributes.filter((entry) => entry.key === key),
-        })?.[key];
-        if (
-          !(attribute instanceof Float32Array) ||
-          attribute.length !== vertexCount * 2 ||
-          !attribute.every(Number.isFinite)
-        )
-          throw new TypeError('UV inspection requires finite float32x2 coordinates');
-        const coordinates = Array.from(attribute);
-        const triangleIndices: number[] = [];
-        workspaceMeshTriangles(mesh, (a, b, c) => {
+export const workspaceMeshDisplayPlugin: Plugin.Object<Options> = /*#__PURE__*/ definePlugin(
+  {
+    id: 'forgeax.app.workspace.mesh-display',
+    displayName: 'Workspace Mesh Display',
+    realm: 'host',
+    tier: 'domain',
+    origin: 'engine',
+    summary: 'Host workspace mesh wireframe, bounds, and overlay display plugin.',
+  },
+  {
+    name: 'forgeax:workspace-mesh-display',
+    inject: ['world', 'assets'],
+    provide: ['engineWorkspacePreviewDisplay'],
+    apply(ctx, { mesh, entity }) {
+      const world = ctx.world;
+      const assets = ctx.assets;
+      if (!assets) throw new TypeError('Preview display requires the runtime asset owner');
+      const originalFilter = { ...world.get(entity, MeshFilter).unwrap() };
+      const assetBinding = captureEngineWorkspaceAssetBinding(assets, originalFilter.assetHandle);
+      const uvChannels = UV_ATTRIBUTE_KEYS.flatMap((key, channel) =>
+        mesh.attributes[key] === undefined ? [] : [channel],
+      );
+      const originalRenderer = {
+        ...world.get(entity, MeshRenderer).unwrap(),
+        materials: Array.from(world.get(entity, MeshRenderer).unwrap().materials),
+      };
+      const transform = world.get(entity, Transform).unwrap();
+      const placement = {
+        pos: Array.from(transform.pos),
+        quat: Array.from(transform.quat),
+        scale: Array.from(transform.scale),
+      };
+      const handles: number[] = [];
+      const overlays = new Map<string, EditorAssistancePrimitive>();
+      const assistanceOwner = {};
+      const assistance = editorAssistance(world);
+      const overlayTransform = Array.from(
+        mat4.compose(mat4.create(), placement.pos, placement.quat, placement.scale),
+      );
+      const carriers = new Map<
+        string,
+        { mesh: AssetHandle<'mesh'>; material: AssetHandle<'material'> }
+      >();
+      let available = true;
+      let state: EngineWorkspacePreviewDisplay = {
+        mode: 'material',
+        collision: false,
+        bounds: false,
+        overlays: [],
+        uv: { channels: uvChannels },
+        capabilities: {
+          wireframe:
+            (mesh.attributes.position instanceof Float32Array ||
+              mesh.attributes.position instanceof ArrayBuffer) &&
+            mesh.submeshes.every(
+              (section) =>
+                section.topology === 'triangle-list' || section.topology === 'triangle-strip',
+            ),
+          collision: mesh.collision !== undefined,
+          bounds: mesh.aabb !== undefined && Array.from(mesh.aabb).every(Number.isFinite),
+        },
+      };
+      const assertAvailable = () => {
+        requireWorkspaceCapability(available, 'A live preview display plugin');
+      };
+      ctx.effect(() => () => {
+        available = false;
+        if (world.get(entity, MeshFilter).ok) {
+          world.set(entity, MeshFilter, originalFilter).unwrap();
+          world.set(entity, MeshRenderer, originalRenderer).unwrap();
+        }
+        assistance.release(assistanceOwner);
+        for (const handle of handles.reverse()) assets.release(handle).unwrap();
+      });
+      assets.retain(originalFilter.assetHandle, 'mesh').unwrap();
+      handles.push(originalFilter.assetHandle);
+      for (const handle of originalRenderer.materials)
+        if (handle) {
+          assets.retain(handle, 'material').unwrap();
+          handles.push(handle);
+        }
+      const carrier = (
+        key: string,
+        build: () => MeshAsset,
+        color: [number, number, number, number],
+      ) => {
+        const existing = carriers.get(key);
+        if (existing) return existing;
+        const geometry = build();
+        const geometryRef = assets.create(geometry).unwrap();
+        handles.push(geometryRef);
+        const material = assets.create(Materials.unlit(color)).unwrap();
+        handles.push(material);
+        const value = { mesh: geometryRef, material };
+        carriers.set(key, value);
+        return value;
+      };
+      const releaseCarrier = (key: string) => {
+        const existing = carriers.get(key);
+        if (!existing) return;
+        carriers.delete(key);
+        for (const handle of [existing.mesh, existing.material]) {
+          const index = handles.lastIndexOf(handle);
+          if (index >= 0) handles.splice(index, 1);
+          assets.release(handle).unwrap();
+        }
+      };
+      const overlay = (
+        key: string,
+        show: boolean,
+        value?: ReturnType<typeof carrier>,
+        color: readonly [number, number, number, number] = [1, 1, 1, 1],
+      ) => {
+        if (!show) overlays.delete(key);
+        else if (value)
+          overlays.set(key, {
+            kind: 'mesh',
+            mesh: value.mesh,
+            transform: overlayTransform,
+            color,
+            depth: 'always',
+          });
+      };
+      ctx.provide('engineWorkspacePreviewDisplay', {
+        get(options) {
           options?.signal?.throwIfAborted();
-          if (
-            ![a, b, c].every(
-              (index) => Number.isInteger(index) && index >= 0 && index < vertexCount,
-            )
-          )
-            throw new TypeError('UV inspection requires valid triangle indices');
-          if ((coordinates.length + triangleIndices.length + 3) * 2 > MAX_UV_RESPONSE_BYTES)
-            overBudget();
-          triangleIndices.push(a, b, c);
-        });
-        const result: EngineWorkspacePreviewDisplay = {
-          ...state,
-          uv: {
-            channels: uvChannels,
-            layout: { channel, lod: 0, coordinates, triangleIndices, assetBinding },
-          },
-        };
-        if (new TextEncoder().encode(JSON.stringify(result)).byteLength > MAX_UV_RESPONSE_BYTES)
-          overBudget();
-        return structuredClone(result);
-      },
-      set(input, options) {
-        options?.signal?.throwIfAborted();
-        assertAvailable();
-        const next = {
-          mode: input.mode === undefined ? state.mode : input.mode,
-          collision: input.collision === undefined ? state.collision : input.collision,
-          bounds: input.bounds === undefined ? state.bounds : input.bounds,
-        };
-        if (next.mode !== 'material' && next.mode !== 'wireframe')
-          throw new TypeError('Display mode must be material or wireframe');
-        if (typeof next.collision !== 'boolean' || typeof next.bounds !== 'boolean')
-          throw new TypeError('Display overlays require booleans');
-        const prepareUserOverlays = () => {
-          const requested = Object.entries(input.overlays ?? {});
-          for (const [key] of requested)
-            if (!OVERLAY_KEY.test(key))
-              throw new TypeError(`Overlay key ${key} must match ${OVERLAY_KEY}`);
-          const shown = new Set(state.overlays);
-          for (const [key, value] of requested) {
-            if (value === null) shown.delete(key);
-            else shown.add(key);
-          }
-          if (shown.size > PREVIEW_OVERLAY_LIMITS.keys)
-            throw new TypeError(`At most ${PREVIEW_OVERLAY_LIMITS.keys} overlays may be shown`);
-          // Build every replacement before changing any visible state.
-          const prepared = requested.map(
-            ([key, value]) => [key, value === null ? null : overlayMesh(key, value)] as const,
-          );
-
-          return { prepared, shown };
-        };
-        const { prepared, shown } = prepareUserOverlays();
-        for (const key of ['wireframe', 'collision', 'bounds'] as const)
-          if (
-            (key === 'wireframe' ? next.mode === 'wireframe' : next[key]) &&
-            !state.capabilities[key]
-          )
+          assertAvailable();
+          const channel = options?.uvChannel;
+          if (channel === undefined) return structuredClone(state);
+          if (!Number.isInteger(channel) || !uvChannels.includes(channel))
             throw new EngineWorkspaceError(
               'engine-workspace-capability-unavailable',
-              `Preview ${key} data`,
+              'An existing UV channel on this preview',
             );
-        // Prepare resources before changing the visible subject or overlay state.
-        const lines =
-          next.mode === 'wireframe'
-            ? carrier('wireframe', () => wireframe(mesh), [0.85, 0.9, 1, 1])
-            : undefined;
-        const collision = next.collision
-          ? carrier('collision', () => {
-              const data = mesh.collision;
-              requireWorkspaceCapability(data, 'An existing collision attachment');
-              return wireframe({
-                kind: 'mesh',
-                vertices: data.positions,
-                attributes: { position: data.positions },
-                indices: data.indices,
-                submeshes: [
-                  {
-                    indexOffset: 0,
-                    indexCount: data.indices.length,
-                    vertexCount: data.positions.length / 3,
-                    topology: 'triangle-list',
-                    materialSlot: 0,
-                  },
-                ],
-                materialSlots: [{ slotName: 'Collision' }],
-              });
-            }, [0.1, 1, 0.35, 1])
-          : undefined;
-        const bounds = next.bounds
-          ? carrier('bounds', () => {
-              requireWorkspaceCapability(mesh.aabb, 'An existing mesh AABB');
-              return boundsMesh(Array.from(mesh.aabb));
-            }, [1, 0.65, 0.05, 1])
-          : undefined;
-        world
-          .set(entity, MeshFilter, lines ? { assetHandle: lines.mesh } : originalFilter)
-          .unwrap();
-        world
-          .set(
-            entity,
-            MeshRenderer,
-            lines ? { ...originalRenderer, materials: [lines.material] } : originalRenderer,
+          const key = UV_ATTRIBUTE_KEYS[channel];
+          const projection = deriveVertexLayoutProjection(mesh.attributes);
+          const vertexCount = deriveVertexCount(mesh.vertices, projection);
+          if (vertexCount === undefined || key === undefined)
+            throw new TypeError('UV inspection requires a valid mesh vertex layout');
+          const overBudget = () => {
+            throw new EngineWorkspaceError(
+              'engine-workspace-capability-unavailable',
+              'A UV response within the 8 MiB JSON limit',
+            );
+          };
+          // Even single-digit numbers need two JSON bytes per array element.
+          if (vertexCount * 4 > MAX_UV_RESPONSE_BYTES) overBudget();
+          // Preserve Geometry's stride/offsets while decoding only the requested column.
+          const attribute = unpackInterleavedVertexAttributes(mesh.vertices, {
+            ...projection,
+            attributes: projection.attributes.filter((entry) => entry.key === key),
+          })?.[key];
+          if (
+            !(attribute instanceof Float32Array) ||
+            attribute.length !== vertexCount * 2 ||
+            !attribute.every(Number.isFinite)
           )
-          .unwrap();
-        overlay('collision', next.collision, collision, [0.1, 1, 0.35, 1]);
-        overlay('bounds', next.bounds, bounds, [1, 0.65, 0.05, 1]);
-        for (const [key, geometry] of prepared) {
-          overlay(`user:${key}`, false);
-          releaseCarrier(`user:${key}`);
-          if (geometry !== null)
-            overlay(
-              `user:${key}`,
-              true,
-              carrier(`user:${key}`, () => geometry, [1, 1, 1, 1]),
+            throw new TypeError('UV inspection requires finite float32x2 coordinates');
+          const coordinates = Array.from(attribute);
+          const triangleIndices: number[] = [];
+          workspaceMeshTriangles(mesh, (a, b, c) => {
+            options?.signal?.throwIfAborted();
+            if (
+              ![a, b, c].every(
+                (index) => Number.isInteger(index) && index >= 0 && index < vertexCount,
+              )
+            )
+              throw new TypeError('UV inspection requires valid triangle indices');
+            if ((coordinates.length + triangleIndices.length + 3) * 2 > MAX_UV_RESPONSE_BYTES)
+              overBudget();
+            triangleIndices.push(a, b, c);
+          });
+          const result: EngineWorkspacePreviewDisplay = {
+            ...state,
+            uv: {
+              channels: uvChannels,
+              layout: { channel, lod: 0, coordinates, triangleIndices, assetBinding },
+            },
+          };
+          if (new TextEncoder().encode(JSON.stringify(result)).byteLength > MAX_UV_RESPONSE_BYTES)
+            overBudget();
+          return structuredClone(result);
+        },
+        set(input, options) {
+          options?.signal?.throwIfAborted();
+          assertAvailable();
+          const next = {
+            mode: input.mode === undefined ? state.mode : input.mode,
+            collision: input.collision === undefined ? state.collision : input.collision,
+            bounds: input.bounds === undefined ? state.bounds : input.bounds,
+          };
+          if (next.mode !== 'material' && next.mode !== 'wireframe')
+            throw new TypeError('Display mode must be material or wireframe');
+          if (typeof next.collision !== 'boolean' || typeof next.bounds !== 'boolean')
+            throw new TypeError('Display overlays require booleans');
+          const prepareUserOverlays = () => {
+            const requested = Object.entries(input.overlays ?? {});
+            for (const [key] of requested)
+              if (!OVERLAY_KEY.test(key))
+                throw new TypeError(`Overlay key ${key} must match ${OVERLAY_KEY}`);
+            const shown = new Set(state.overlays);
+            for (const [key, value] of requested) {
+              if (value === null) shown.delete(key);
+              else shown.add(key);
+            }
+            if (shown.size > PREVIEW_OVERLAY_LIMITS.keys)
+              throw new TypeError(`At most ${PREVIEW_OVERLAY_LIMITS.keys} overlays may be shown`);
+            // Build every replacement before changing any visible state.
+            const prepared = requested.map(
+              ([key, value]) => [key, value === null ? null : overlayMesh(key, value)] as const,
             );
-        }
-        if (overlays.size > 0) {
-          assistance.configure({ enabled: true }).unwrap();
-          assistance.contribute(assistanceOwner, [...overlays.values()]).unwrap();
-        } else assistance.release(assistanceOwner);
-        state = {
-          ...next,
-          overlays: [...shown].sort(),
-          capabilities: state.capabilities,
-          uv: { channels: uvChannels },
-        };
-        return structuredClone(state);
-      },
-    });
+
+            return { prepared, shown };
+          };
+          const { prepared, shown } = prepareUserOverlays();
+          for (const key of ['wireframe', 'collision', 'bounds'] as const)
+            if (
+              (key === 'wireframe' ? next.mode === 'wireframe' : next[key]) &&
+              !state.capabilities[key]
+            )
+              throw new EngineWorkspaceError(
+                'engine-workspace-capability-unavailable',
+                `Preview ${key} data`,
+              );
+          // Prepare resources before changing the visible subject or overlay state.
+          const lines =
+            next.mode === 'wireframe'
+              ? carrier('wireframe', () => wireframe(mesh), [0.85, 0.9, 1, 1])
+              : undefined;
+          const collision = next.collision
+            ? carrier('collision', () => {
+                const data = mesh.collision;
+                requireWorkspaceCapability(data, 'An existing collision attachment');
+                return wireframe({
+                  kind: 'mesh',
+                  vertices: data.positions,
+                  attributes: { position: data.positions },
+                  indices: data.indices,
+                  submeshes: [
+                    {
+                      indexOffset: 0,
+                      indexCount: data.indices.length,
+                      vertexCount: data.positions.length / 3,
+                      topology: 'triangle-list',
+                      materialSlot: 0,
+                    },
+                  ],
+                  materialSlots: [{ slotName: 'Collision' }],
+                });
+              }, [0.1, 1, 0.35, 1])
+            : undefined;
+          const bounds = next.bounds
+            ? carrier('bounds', () => {
+                requireWorkspaceCapability(mesh.aabb, 'An existing mesh AABB');
+                return boundsMesh(Array.from(mesh.aabb));
+              }, [1, 0.65, 0.05, 1])
+            : undefined;
+          world
+            .set(entity, MeshFilter, lines ? { assetHandle: lines.mesh } : originalFilter)
+            .unwrap();
+          world
+            .set(
+              entity,
+              MeshRenderer,
+              lines ? { ...originalRenderer, materials: [lines.material] } : originalRenderer,
+            )
+            .unwrap();
+          overlay('collision', next.collision, collision, [0.1, 1, 0.35, 1]);
+          overlay('bounds', next.bounds, bounds, [1, 0.65, 0.05, 1]);
+          for (const [key, geometry] of prepared) {
+            overlay(`user:${key}`, false);
+            releaseCarrier(`user:${key}`);
+            if (geometry !== null)
+              overlay(
+                `user:${key}`,
+                true,
+                carrier(`user:${key}`, () => geometry, [1, 1, 1, 1]),
+              );
+          }
+          if (overlays.size > 0) {
+            assistance.configure({ enabled: true }).unwrap();
+            assistance.contribute(assistanceOwner, [...overlays.values()]).unwrap();
+          } else assistance.release(assistanceOwner);
+          state = {
+            ...next,
+            overlays: [...shown].sort(),
+            capabilities: state.capabilities,
+            uv: { channels: uvChannels },
+          };
+          return structuredClone(state);
+        },
+      });
+    },
   },
-};
+);
 
 export async function createWorkspaceMeshDisplay(app: App, mesh: MeshAsset, entity: EntityHandle) {
   const scope = app.pluginContext.isolate('engineWorkspacePreviewDisplay');

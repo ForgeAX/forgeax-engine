@@ -13,31 +13,6 @@ export class CloudLayerInvalidParameterError extends defineRenderError(
     detail: { field, value, expected } as CloudLayerInvalidParameterDetail,
   }),
 ) {}
-export interface CloudLayerOwnerConflictDetail {
-  readonly count: number;
-}
-export class CloudLayerOwnerConflictError extends defineRenderError(
-  'cloud-layer-owner-conflict',
-  'at most one CloudLayer owns a World frame',
-  'remove additional CloudLayer owners before extraction',
-  (count: number): readonly [string, CloudLayerOwnerConflictDetail] => [
-    `CloudLayer owner cardinality is ${count}`,
-    { count },
-  ],
-) {}
-export interface CloudLayerCacheInvalidDetail {
-  readonly sourceKey: string;
-  readonly reason: string;
-}
-export class CloudLayerCacheInvalidError extends defineRenderError(
-  'cloud-layer-cache-invalid',
-  'the density cache payload matches its reconstructible source',
-  'discard the derived cache and rebuild it from CloudLayer source facts',
-  (sourceKey: string, reason: string): readonly [string, CloudLayerCacheInvalidDetail] => [
-    `CloudLayer cache is invalid: ${reason}`,
-    { sourceKey, reason },
-  ],
-) {}
 export interface CloudLayerCapabilityMissingDetail {
   readonly capability: string;
 }
@@ -64,7 +39,5 @@ export class CloudLayerResourceFailureError extends defineDetailError(
 ) {}
 export type CloudLayerError =
   | CloudLayerInvalidParameterError
-  | CloudLayerOwnerConflictError
-  | CloudLayerCacheInvalidError
   | CloudLayerCapabilityMissingError
   | CloudLayerResourceFailureError;

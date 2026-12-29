@@ -21,7 +21,7 @@ import type {
   NativeWorkerSpawnOptions,
 } from './spi.js';
 
-export interface V8HostGlobals {
+export interface V8HostGlobals extends Partial<NonNullable<NativeHostSpi['displayClock']>> {
   readonly __forgeaxNative: ForgeaxNativeCAbiHost;
   readonly __v8Serialize: (value: unknown) => Uint8Array;
   readonly __v8Deserialize: (bytes: Uint8Array) => unknown;
@@ -156,6 +156,16 @@ export function createV8HostSpi(
   return {
     hostKind: 'v8-host',
     platform: host.platform,
+    ...(host.platform === 'android' &&
+    typeof globals.requestAnimationFrame === 'function' &&
+    typeof globals.cancelAnimationFrame === 'function'
+      ? {
+          displayClock: {
+            requestAnimationFrame: globals.requestAnimationFrame,
+            cancelAnimationFrame: globals.cancelAnimationFrame,
+          },
+        }
+      : {}),
     arch: host.arch,
     hardwareConcurrency: host.hardwareConcurrency,
     ...(host.observedLogicalCores ? { observedLogicalCores: host.observedLogicalCores } : {}),

@@ -1,4 +1,5 @@
-import { type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { intersectThreeView, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { buildArm, buildBlockout, DRESS_SECTIONS, G2_PARTS, type SleeveProfile } from './blockout.ts';
 import { LANDMARK, outlineDrawing, part, REF, spans } from './reference.ts';

@@ -2,6 +2,7 @@ import type {
   ModelingKernelPolyWasmExports,
   ModelingKernelWasmTier,
 } from './generated/modeling-kernel-abi';
+import { attachModelingKernelDescriptor } from './plugin-descriptor';
 import {
   assertCanReplaceWasmExports,
   installWasmExports,
@@ -106,4 +107,25 @@ export function modelingKernelPolyWasmUrl(): URL {
     return new URL('../dist/modeling_kernel_poly.wasm', import.meta.url);
   }
   return new URL('./modeling_kernel_poly.wasm', import.meta.url);
+}
+
+/** Descriptor plugin for the lightweight `runtime-poly` Rust/WASM modeling kernel tier. */
+export function modelingKernelPolyPlugin() {
+  return attachModelingKernelDescriptor(
+    {
+      id: 'forgeax.modeling-kernel.poly',
+      displayName: 'Modeling Kernel Poly WASM',
+      realm: 'shared',
+      fallbackGroup: 'forgeax.modeling-kernel',
+      priority: 1,
+      origin: 'engine',
+      summary: 'Lightweight runtime-poly Rust/WASM modeling kernel tier.',
+    },
+    {
+      name: 'modeling-kernel-poly',
+      apply() {
+        // Poly WASM initializes lazily via loadModelingKernelPoly().
+      },
+    },
+  );
 }

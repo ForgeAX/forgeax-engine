@@ -1,4 +1,4 @@
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
+import { RENDER_SDF_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-sdf';
 
 type FieldVec3 = readonly [number, number, number];
 

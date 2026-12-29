@@ -16,7 +16,6 @@ import {
   kernelErr,
   type MaterialId,
   type MeshId,
-  ok,
   type Result,
   type SamplerId,
   type TextureId,
@@ -45,6 +44,12 @@ import {
   type VirtualShadowMapGpuTelemetry,
   type VirtualShadowMapOwnershipSnapshot,
 } from './vsm-types.js';
+import {
+  invokeVsmPreparation,
+  prepareVsmForHost,
+  resumeVsmPreparation,
+  suspendVsmPreparation,
+} from './vsm-upload-status.js';
 
 function tupleEquals(a: readonly number[] | undefined, b: readonly number[] | undefined): boolean {
   if (a === b) return true;
@@ -139,6 +144,7 @@ export interface RendererVirtualShadowMapHost {
 export class RendererVirtualShadowMapState {
   readonly controller: VirtualShadowMapController;
   private readonly materialsById = new Map<MaterialId, CachedMaterialRecord>();
+  private readonly casterCounts = { staticCasterCount: 0, dynamicCasterCount: 0 };
   private readonly trackerScratch: ChangedShadowBoundsTracker[] = [];
   private host: RendererVirtualShadowMapHost | undefined;
 
@@ -153,10 +159,16 @@ export class RendererVirtualShadowMapState {
     this.controller.recordInvalidatedWorldBounds(minX, minY, minZ, maxX, maxY, maxZ);
   };
 
-  private readonly handleSceneObjectsCleared = (objects: KernelSceneObjects): void => {
+  readonly onSceneObjectsCleared = (objects: KernelSceneObjects): void => {
     if (!this.controller.hasRetainedState()) return;
     this.controller.notifyCameraCut();
     objects.collectAllShadowCasterWorldBounds(this.emitWorldBounds);
+  };
+
+  private readonly handleSceneObjectsCleared = (objects: KernelSceneObjects): void => {
+    const root = this.host?.objects;
+    if (root !== undefined && root !== objects) root.consumeShadowChanges(objects, true);
+    this.onSceneObjectsCleared(objects);
   };
 
   constructor(
@@ -168,8 +180,9 @@ export class RendererVirtualShadowMapState {
     if (host !== undefined) this.bindHost(host);
   }
 
-  bindHost(host: RendererVirtualShadowMapHost): void {
+  bindHost(host: RendererVirtualShadowMapHost, attachClearHooks = true): void {
     this.host = host;
+    if (!attachClearHooks) return;
     host.objects.setBeforeClearShadowCastersHook(this.handleSceneObjectsCleared);
     for (const src of host.sceneSources.values()) {
       this.attachSceneSource(src);
@@ -180,11 +193,12 @@ export class RendererVirtualShadowMapState {
     source.internalObjects.setBeforeClearShadowCastersHook(this.handleSceneObjectsCleared);
   }
 
-  readonly capturePendingBounds = (opt: KernelStandardFrameInput['virtualShadowMap']): void => {
+  readonly capturePendingBounds = (opt: KernelStandardFrameInput['virtualShadowMap']) => {
     const h = this.host;
     if (h !== undefined) {
-      this.captureAndResetSceneShadowBounds(opt, h.objects, h.sceneSources.values());
+      return this.captureAndResetSceneShadowBounds(opt, h.objects, h.sceneSources.values());
     }
+    return undefined;
   };
 
   readonly prepareFromPassHost = (
@@ -195,40 +209,45 @@ export class RendererVirtualShadowMapState {
     shadowLightIdx: number,
     hasContactShadow: boolean,
   ): Result<PreparedVirtualShadowMapPlan, KernelError> | undefined => {
-    const h = this.host;
-    const plan =
-      h &&
-      this.prepareForTopology({
-        input,
-        topology,
-        width,
-        height,
-        shadowLightIdx,
-        hasContactShadow,
-        supportsCompute: h.supportsGpu(),
-        defaultWhiteTexture: h.defaultWhiteTexture,
-        defaultMaterialSampler: h.defaultMaterialSampler,
-        rowToObjectId: h.getRowToObjectId(),
-        resolveObject: h.resolveObject,
-        meshesById: h.meshesById,
-        materials: h.materials,
-        materialMetaById: h.materialMetaById,
-        customShaders: h.customShaders,
-        clusterController: h.clusterController,
-      });
-    if (plan?.active) return ok(plan);
-    if (
-      !isVirtualShadowMapOptionEnabled(input.virtualShadowMap) ||
-      topology.compositeOnly ||
-      shadowLightIdx < 0
-    )
-      return undefined;
-    return kernelErr(
-      'kernel-capability-unsupported',
-      'VirtualShadowMap',
-      'a supported directional VSM configuration',
-      this.diagnostics?.fallbackReason ?? 'VSM could not be prepared',
-    );
+    const parent = suspendVsmPreparation();
+    try {
+      const h = this.host;
+      const result =
+        h &&
+        prepareVsmForHost(this, this.controller, this.prepareForTopology, {
+          input,
+          topology,
+          width,
+          height,
+          shadowLightIdx,
+          hasContactShadow,
+          supportsCompute: h.supportsGpu(),
+          defaultWhiteTexture: h.defaultWhiteTexture,
+          defaultMaterialSampler: h.defaultMaterialSampler,
+          rowToObjectId: h.getRowToObjectId(),
+          resolveObject: h.resolveObject,
+          meshesById: h.meshesById,
+          materials: h.materials,
+          materialMetaById: h.materialMetaById,
+          customShaders: h.customShaders,
+          clusterController: h.clusterController,
+        });
+      if (result) return result;
+      if (
+        !isVirtualShadowMapOptionEnabled(input.virtualShadowMap) ||
+        topology.compositeOnly ||
+        shadowLightIdx < 0
+      )
+        return undefined;
+      return kernelErr(
+        'kernel-capability-unsupported',
+        'VirtualShadowMap',
+        'a supported directional VSM configuration',
+        this.diagnostics?.fallbackReason ?? 'VSM could not be prepared',
+      );
+    } finally {
+      resumeVsmPreparation(parent);
+    }
   };
 
   onMaterialUpdated(
@@ -361,6 +380,20 @@ export class RendererVirtualShadowMapState {
     this.trackerScratch.length = 0;
   }
 
+  /** Feeds folded root shadow trackers into the VSM controller without resetting root trackers. */
+  captureRootShadowBounds(
+    opt: KernelStandardFrameInput['virtualShadowMap'],
+    rootObjects: KernelSceneObjects,
+  ): void {
+    const enabled = isVirtualShadowMapOptionEnabled(opt);
+    if (!enabled && !this.controller.hasRetainedState()) return;
+    const list = this.trackerScratch;
+    list.length = 0;
+    list.push(rootObjects.staticShadowChanges, rootObjects.dynamicShadowChanges);
+    this.controller.capturePendingShadowBounds(enabled, list);
+    list.length = 0;
+  }
+
   /**
    * Captures Old + New world AABBs from `rootObjects` and all `sceneSources` BEFORE CSM clears
    * `rootObjects.*ShadowChanges`, and resets `sceneSources` shadow trackers so boxes are consumed
@@ -371,32 +404,18 @@ export class RendererVirtualShadowMapState {
     opt: KernelStandardFrameInput['virtualShadowMap'],
     rootObjects: KernelSceneObjects,
     sceneSources: Iterable<KernelSceneSource>,
-  ): void {
-    const enabled = isVirtualShadowMapOptionEnabled(opt);
-    const shouldCapture = enabled || this.controller.hasRetainedState();
-    const list = this.trackerScratch;
-    list.length = 0;
-    if (shouldCapture) {
-      list.push(rootObjects.staticShadowChanges, rootObjects.dynamicShadowChanges);
-    }
+  ) {
+    const counts = this.casterCounts;
+    counts.staticCasterCount = rootObjects.staticShadowCasters;
+    counts.dynamicCasterCount = rootObjects.dynamicShadowCasters;
     for (const src of sceneSources) {
-      if (shouldCapture) {
-        list.push(
-          src.internalObjects.staticShadowChanges,
-          src.internalObjects.dynamicShadowChanges,
-        );
-      } else {
-        src.internalObjects.staticShadowChanges.reset();
-        src.internalObjects.dynamicShadowChanges.reset();
-      }
+      const objects = src.internalObjects;
+      counts.staticCasterCount += objects.staticShadowCasters;
+      counts.dynamicCasterCount += objects.dynamicShadowCasters;
+      rootObjects.consumeShadowChanges(objects);
     }
-    if (shouldCapture) {
-      this.controller.capturePendingShadowBounds(enabled, list);
-      for (let i = 2; i < list.length; i++) {
-        list[i]?.reset();
-      }
-      list.length = 0;
-    }
+    this.captureRootShadowBounds(opt, rootObjects);
+    return counts;
   }
 
   prepareForTopology(args: {
@@ -417,50 +436,56 @@ export class RendererVirtualShadowMapState {
     readonly customShaders?: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord> | undefined;
     readonly clusterController: ClusterLodController;
   }): PreparedVirtualShadowMapPlan | undefined {
-    const opt = args.input.virtualShadowMap;
-    if (!isVirtualShadowMapOptionEnabled(opt) && !this.controller.hasRetainedState()) {
-      return undefined;
+    const parent = suspendVsmPreparation(this);
+    try {
+      const opt = args.input.virtualShadowMap;
+      if (!isVirtualShadowMapOptionEnabled(opt) && !this.controller.hasRetainedState()) {
+        return undefined;
+      }
+      if (args.topology.compositeOnly === true) return undefined;
+      const { width: viewW, height: viewH } = resolveRenderScaledExtent(
+        args.width,
+        args.height,
+        args.topology.renderScale,
+        args.topology.fixedSceneScale,
+      );
+      buildMaterialsByIdMap(args.materials, this.materialsById);
+      const controller = this.controller;
+      return invokeVsmPreparation(parent === this, controller, controller.prepareFrame, {
+        options: opt,
+        externalShadowCastersRevision: args.input.shadowCastersRevision,
+        supportsCompute: args.supportsCompute,
+        deferredPath: args.topology.deferredPath === true,
+        forwardDepthReceiver:
+          args.topology.supportsScene4Bgl &&
+          args.topology.prepassMode === 'single-sample' &&
+          !args.topology.directTargetOutput &&
+          !args.topology.hasExternalDepthTarget &&
+          !args.topology.forwardScreenShadow &&
+          !args.hasContactShadow,
+        isMsaa: (args.topology.sampleCount ?? 1) > 1,
+        hdrFormat: args.topology.hdrFormat,
+        viewWidth: viewW,
+        viewHeight: viewH,
+        camera: args.input.camera,
+        lights: args.input.lights,
+        shadowLightIdx: args.shadowLightIdx,
+        hasContactShadow: args.hasContactShadow,
+        defaultWhiteTexture: args.defaultWhiteTexture,
+        defaultMaterialSampler: args.defaultMaterialSampler,
+        rowToObjectId: args.rowToObjectId,
+        resolveObject: args.resolveObject,
+        meshesById: args.meshesById,
+        materialsByKey: args.materials,
+        materialsById: this.materialsById,
+        materialMetaById: args.materialMetaById,
+        customShaders: args.customShaders,
+        clusterController: args.clusterController,
+        clusterConfig: resolveClusterLodConfig(args.input.clusterLod),
+      });
+    } finally {
+      resumeVsmPreparation(parent);
     }
-    if (args.topology.compositeOnly === true) return undefined;
-    const { width: viewW, height: viewH } = resolveRenderScaledExtent(
-      args.width,
-      args.height,
-      args.topology.renderScale,
-      args.topology.fixedSceneScale,
-    );
-    buildMaterialsByIdMap(args.materials, this.materialsById);
-    return this.controller.prepareFrame({
-      options: opt,
-      externalShadowCastersRevision: args.input.shadowCastersRevision,
-      supportsCompute: args.supportsCompute,
-      deferredPath: args.topology.deferredPath === true,
-      forwardDepthReceiver:
-        args.topology.supportsScene4Bgl &&
-        args.topology.prepassMode === 'single-sample' &&
-        !args.topology.directTargetOutput &&
-        !args.topology.hasExternalDepthTarget &&
-        !args.topology.forwardScreenShadow &&
-        !args.hasContactShadow,
-      isMsaa: (args.topology.sampleCount ?? 1) > 1,
-      hdrFormat: args.topology.hdrFormat,
-      viewWidth: viewW,
-      viewHeight: viewH,
-      camera: args.input.camera,
-      lights: args.input.lights,
-      shadowLightIdx: args.shadowLightIdx,
-      hasContactShadow: args.hasContactShadow,
-      defaultWhiteTexture: args.defaultWhiteTexture,
-      defaultMaterialSampler: args.defaultMaterialSampler,
-      rowToObjectId: args.rowToObjectId,
-      resolveObject: args.resolveObject,
-      meshesById: args.meshesById,
-      materialsByKey: args.materials,
-      materialsById: this.materialsById,
-      materialMetaById: args.materialMetaById,
-      customShaders: args.customShaders,
-      clusterController: args.clusterController,
-      clusterConfig: resolveClusterLodConfig(args.input.clusterLod),
-    });
   }
 }
 

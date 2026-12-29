@@ -1,7 +1,4 @@
-import {
-  type MaterialCookRasterContext,
-  materialProgramContextForPass,
-} from '@forgeax/engine-pack/material-cook';
+import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
 import type { MaterialAsset, MaterialPass, MaterialProgramAbi } from '@forgeax/engine-types';
 import type { AssetRegistry } from '../asset-registry.js';
 import {
@@ -10,6 +7,7 @@ import {
   type MaterialRenderProjection,
   selectMaterialPassProgram,
 } from '../index.js';
+import { materialProgramContextForPass } from './cook-helpers.js';
 
 export interface MaterialSceneIndexProgramKey {
   readonly specializationKey: string;

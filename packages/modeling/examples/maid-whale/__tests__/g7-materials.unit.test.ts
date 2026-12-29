@@ -1,4 +1,4 @@
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { deltaE00, G7_PALETTE, hairOmbre, labToLinear, linearToLab, ombreBands, ombreColours, paletteEntry, SLOT_PALETTE, skinSlots, slotColours, srgbToLinear } from '../materials.ts';
 import { REF } from '../reference.ts';

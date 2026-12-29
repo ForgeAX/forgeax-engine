@@ -1,4 +1,4 @@
-import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling/edit';
 import { SurfaceQuery } from '@forgeax/engine-modeling/surface';
 
 /** C-200 G5 measurements: how closely an attachment sits on what it hangs on. */

@@ -9,6 +9,9 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 const WIDTH = 200;
 const HEIGHT = 150;
@@ -273,7 +276,7 @@ const { Camera, DirectionalLight, MeshFilter, MeshRenderer, perspective } =
 const { Transform } = await import('@forgeax/engine-scene');
 
 const manifest = processShaderManifestUrl(MANIFEST_PATH);
-const constructed = await createKernelCompatRenderer(mockCanvas, {
+const constructed = await createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()],
   bundler: { shaderManifestUrl: manifest },
 });
 assert(constructed.ok, constructed.ok ? undefined : `${constructed.error.code}: ${constructed.error.hint}`);

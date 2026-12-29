@@ -441,7 +441,11 @@ try {
     await assertNoRuntimeFailure(preview, 'Preview', errors, consoleErrors);
   };
   await completeFrames(sceneDeadline);
-  const capture = await cli('view workspace preview capture', { targetId, targetGeneration: 1 });
+  const capture = await cli('view workspace preview capture', {
+    targetId,
+    targetGeneration: 1,
+    includeImage: true,
+  });
   assert.ok(capture.frameId >= 60, 'The real Renderer must complete at least 60 frames');
   assert.ok(capture.png?.startsWith('data:image/png;base64,'));
   await writeFile(join(evidence, 'scene.png'), Buffer.from(capture.png.split(',')[1], 'base64'));
@@ -525,7 +529,11 @@ try {
   await view.getByRole('treeitem', { name: /Rusted Iron Sphere (网格|Mesh)/ }).waitFor();
   console.error('MCP App stage: recovered scene ready');
   await completeFrames();
-  const recoveredCapture = await cli('view workspace preview capture', { targetId, targetGeneration: 1 });
+  const recoveredCapture = await cli('view workspace preview capture', {
+    targetId,
+    targetGeneration: 1,
+    includeImage: true,
+  });
   assert.ok(recoveredCapture.frameId >= 60);
   await writeFile(join(evidence, 'scene-after-restart.png'), Buffer.from(recoveredCapture.png.split(',')[1], 'base64'));
   records.push({ scenePixels: await assertScenePixels(page, recoveredCapture.png, 'Recovered Preview scene', renderBudget) });

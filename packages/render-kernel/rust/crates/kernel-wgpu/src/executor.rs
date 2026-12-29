@@ -3,7 +3,6 @@
 
 use crate::hzb_occlusion::{
     supports_hzb_occlusion, HzbOcclusionController, HzbPyramidInfo, TwoPhaseHzbPending,
-    CULL_COUNTER_BYTES,
 };
 use crate::scene_accel::{estimate_texture_avg_linear_rgb, SceneAccelerationState};
 use crate::scene_gpu::{Scene4BglState, SceneSyncStats};
@@ -209,6 +208,10 @@ pub struct WgpuKernelExecutor {
     scene_accel_ever_used: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) surface_cache: crate::surface_cache::SurfaceCacheState,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) runtime_card_template_builds: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) rt_sync_readbacks: u64,
     executed_frame_count: u64,
     surface: Option<NativeSurfaceState>,
     xr_presentation: Option<crate::xr_presentation::OpenXrPresentationState>,
@@ -308,7 +311,14 @@ pub struct WgpuKernelExecutor {
     pub(super) last_prewarmed_resource_gen: u64,
     pub(super) last_prewarmed_object_count: usize,
     pub(super) compiled_psos_this_frame: u32,
+    #[cfg(test)]
+    pub(super) debug_bind_counts: std::cell::Cell<(u32, u32, u32)>,
+    #[cfg(test)]
+    pub(super) debug_compute_bg_binds: std::cell::Cell<u32>,
     pub(super) mobile_post_trim_sync_frames: u8,
+    pub(super) split_layout_intern: HashMap<SplitStreamLayoutSig, u32>,
+    pub(super) next_split_layout_id: u32,
+    pub(super) prewarm_scratch: executor_memory::PrewarmScratch,
     pub(super) frame_batch: FrameBatchState,
     #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
     pub(crate) rhi_tape_recorder: Option<forgeax_rhi_tape_recorder::RhiTapeRecorderController>,
@@ -809,6 +819,10 @@ impl WgpuKernelExecutor {
             scene_accel_ever_used: false,
             #[cfg(not(target_arch = "wasm32"))]
             surface_cache: crate::surface_cache::SurfaceCacheState::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            runtime_card_template_builds: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            rt_sync_readbacks: 0,
             executed_frame_count: 0,
             surface: None,
             xr_presentation: None,
@@ -892,7 +906,14 @@ impl WgpuKernelExecutor {
             last_prewarmed_resource_gen: 0,
             last_prewarmed_object_count: 0,
             compiled_psos_this_frame: 0,
+            #[cfg(test)]
+            debug_bind_counts: std::cell::Cell::new((0, 0, 0)),
+            #[cfg(test)]
+            debug_compute_bg_binds: std::cell::Cell::new(0),
             mobile_post_trim_sync_frames: 0,
+            split_layout_intern: HashMap::new(),
+            next_split_layout_id: 1,
+            prewarm_scratch: executor_memory::PrewarmScratch::default(),
             frame_batch: FrameBatchState::default(),
             #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
             rhi_tape_recorder,
@@ -1028,6 +1049,10 @@ impl WgpuKernelExecutor {
             scene_accel_ever_used: false,
             #[cfg(not(target_arch = "wasm32"))]
             surface_cache: crate::surface_cache::SurfaceCacheState::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            runtime_card_template_builds: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            rt_sync_readbacks: 0,
             executed_frame_count: 0,
             surface,
             xr_presentation: None,
@@ -1111,7 +1136,14 @@ impl WgpuKernelExecutor {
             last_prewarmed_resource_gen: 0,
             last_prewarmed_object_count: 0,
             compiled_psos_this_frame: 0,
+            #[cfg(test)]
+            debug_bind_counts: std::cell::Cell::new((0, 0, 0)),
+            #[cfg(test)]
+            debug_compute_bg_binds: std::cell::Cell::new(0),
             mobile_post_trim_sync_frames: 0,
+            split_layout_intern: HashMap::new(),
+            next_split_layout_id: 1,
+            prewarm_scratch: executor_memory::PrewarmScratch::default(),
             frame_batch: FrameBatchState::default(),
             #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
             rhi_tape_recorder,
@@ -1272,6 +1304,30 @@ impl WgpuKernelExecutor {
                     .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
             })
             .unwrap_or(true)
+    }
+
+    /// Bits use the channel count (1, 2, 4). Only report *enabled* storage reads.
+    /// An adapter may offer more formats than the device negotiated.
+    pub fn float16_storage_load_mask(&self) -> u32 {
+        use wgpu::{Features, TextureFormat as F, TextureFormatFeatureFlags as Flags, TextureUsages};
+        if !self.supports_compute() {
+            return 0;
+        }
+        let extended = self.device_features
+            .contains(Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        let mut mask = 0;
+        for (format, channels) in [(F::R16Float, 1), (F::Rg16Float, 2), (F::Rgba16Float, 4)] {
+            let caps = match &self.adapter {
+                Some(adapter) if extended => adapter.get_texture_format_features(format),
+                _ => format.guaranteed_format_features(self.device_features),
+            };
+            if caps.allowed_usages.contains(TextureUsages::STORAGE_BINDING)
+                && caps.flags.contains(Flags::STORAGE_READ_ONLY | Flags::STORAGE_WRITE_ONLY)
+            {
+                mask |= channels;
+            }
+        }
+        mask
     }
 
     pub fn supports_r16float_renderable(&self) -> bool {
@@ -1623,134 +1679,6 @@ impl WgpuKernelExecutor {
             .is_some_and(|h| h.is_history_valid())
     }
 
-    /// Starts an asynchronous readback of the 4 atomic GPU cull counters
-    /// (`[earlyVisible, earlyCulled, lateDisoccluded, lateOccluded]`), returning a ticket id
-    /// consumed by `poll_read_buffer`.
-    pub fn begin_hzb_read_cull_counters(&mut self) -> Result<u32, NativeKernelError> {
-        let src = self
-            .hzb_occlusion
-            .as_ref()
-            .and_then(|h| h.occluded_flags_buffer())
-            .ok_or_else(|| {
-                NativeKernelError::ResourceNotFound("hzb occluded_flags buffer".to_owned())
-            })?;
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("kernel.hzb.counters.readback"),
-            size: CULL_COUNTER_BYTES,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kernel.hzb.counters.copy"),
-            });
-        encoder.copy_buffer_to_buffer(src, 0, &staging, 0, CULL_COUNTER_BYTES);
-        self.queue.submit(std::iter::once(encoder.finish()));
-
-        let status: ReadbackMapStatus = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let status_cb = std::sync::Arc::clone(&status);
-        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-            if let Ok(mut guard) = status_cb.lock() {
-                *guard = Some(res);
-            }
-        });
-        let mut ticket_id = 0x8000_0001u32;
-        while self.pending_readbacks.contains_key(&ticket_id) {
-            ticket_id = ticket_id.wrapping_add(1).max(0x8000_0001);
-        }
-        self.pending_readbacks.insert(
-            ticket_id,
-            PendingReadback::Buffer {
-                staging,
-                read_len: CULL_COUNTER_BYTES as usize,
-                map_status: status,
-            },
-        );
-        Ok(ticket_id)
-    }
-
-    /// Starts an asynchronous readback of a single `r32float` mip level of `prev_hzb`,
-    /// returning a ticket id consumed by `poll_readback_ticket`.
-    pub fn begin_hzb_read_prev_mip(&mut self, mip_level: u32) -> Result<u32, NativeKernelError> {
-        let (tex, info) = self
-            .hzb_occlusion
-            .as_ref()
-            .and_then(|h| h.prev_hzb_texture())
-            .ok_or_else(|| NativeKernelError::ResourceNotFound("prev_hzb pyramid".to_owned()))?;
-        if mip_level >= info.mip_count {
-            return Err(NativeKernelError::ResourceNotFound(format!(
-                "prev_hzb mip {mip_level} (mip_count={})",
-                info.mip_count
-            )));
-        }
-        let mip_w = (info.width >> mip_level).max(1);
-        let mip_h = (info.height >> mip_level).max(1);
-        let unpadded_row = mip_w * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_row = ((unpadded_row + align - 1) / align) * align;
-        let total_bytes = u64::from(padded_row) * u64::from(mip_h);
-
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("kernel.hzb.mip.readback"),
-            size: total_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kernel.hzb.mip.copy"),
-            });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: tex,
-                mip_level,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_row),
-                    rows_per_image: Some(mip_h),
-                },
-            },
-            wgpu::Extent3d {
-                width: mip_w,
-                height: mip_h,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit(std::iter::once(encoder.finish()));
-
-        let status: ReadbackMapStatus = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let status_cb = std::sync::Arc::clone(&status);
-        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-            if let Ok(mut guard) = status_cb.lock() {
-                *guard = Some(res);
-            }
-        });
-        let mut ticket_id = 0x8000_0001u32;
-        while self.pending_readbacks.contains_key(&ticket_id) {
-            ticket_id = ticket_id.wrapping_add(1).max(0x8000_0001);
-        }
-        self.pending_readbacks.insert(
-            ticket_id,
-            PendingReadback::Texture {
-                staging,
-                width: mip_w,
-                height: mip_h,
-                unpadded_row,
-                padded_row,
-                format: wgpu::TextureFormat::R32Float,
-                map_status: Some(status),
-            },
-        );
-        Ok(ticket_id)
-    }
-
     /// Attaches split vertex stream descriptors to a live mesh, updating `mesh.vertex_stride`
     /// to Stream 0's position stride (e.g. `12` bytes for planar `splitVertexData`) so HWRT
     /// `BlasTriangleGeometry` and `compute_mesh_face_normals` read Stream 0 positions accurately.
@@ -1774,6 +1702,23 @@ impl WgpuKernelExecutor {
             .map(|s| (s.offset, s.array_stride))
     }
 
+    pub(super) fn intern_split_layout(&mut self, streams: &[NativeMeshVertexStreamDesc]) -> u32 {
+        let sig: SplitStreamLayoutSig = streams
+            .iter()
+            .map(|s| SplitStreamSigEntry {
+                stride: s.array_stride,
+                attributes: s.attributes.clone(),
+            })
+            .collect();
+        if let Some(&id) = self.split_layout_intern.get(&sig) {
+            return id;
+        }
+        let id = self.next_split_layout_id.max(1);
+        self.next_split_layout_id = id.wrapping_add(1).max(1);
+        self.split_layout_intern.insert(sig, id);
+        id
+    }
+
     pub fn set_mesh_vertex_streams(
         &mut self,
         mesh_id: u32,
@@ -1783,6 +1728,8 @@ impl WgpuKernelExecutor {
             self.meshes.vertex_streams.remove(&mesh_id);
             let mut layout_changed = false;
             if let Some(mesh) = self.meshes.get_mut(&mesh_id) {
+                mesh.split_layout_id = 0;
+                mesh.split_stream_ranges.clear();
                 if mesh.vertex_stride != mesh.raw_vertex_stride || mesh.vertex_pos_offset != 0 {
                     mesh.vertex_pos_offset = 0;
                     mesh.vertex_stride = mesh.raw_vertex_stride;
@@ -1791,7 +1738,9 @@ impl WgpuKernelExecutor {
                     {
                         mesh.rt_triangles = None;
                         mesh.submesh_local_bounds = None;
-                        mesh.submesh_card_templates = None;
+                        if !mesh.has_cooked_card_templates {
+                            mesh.submesh_card_templates = None;
+                        }
                     }
                     layout_changed = true;
                 } else {
@@ -1799,7 +1748,9 @@ impl WgpuKernelExecutor {
                     {
                         mesh.rt_triangles = None;
                         mesh.submesh_local_bounds = None;
-                        mesh.submesh_card_templates = None;
+                        if !mesh.has_cooked_card_templates {
+                            mesh.submesh_card_templates = None;
+                        }
                     }
                     layout_changed = true;
                 }
@@ -1808,20 +1759,28 @@ impl WgpuKernelExecutor {
                 self.scene_accel
                     .remove_mesh(mesh_id, self.frame_batch.deferred_buffers_mut());
             }
-        } else if let Some(mesh) = self.meshes.get_mut(&mesh_id) {
+        } else if self.meshes.get(&mesh_id).is_some() {
+            let layout_id = self.intern_split_layout(&streams);
+            let ranges: Vec<(u64, u64)> = streams.iter().map(|s| (s.offset, s.size)).collect();
             let pos_layout = Self::resolve_split_stream_position_layout(&streams);
-            if let Some((pos_offset, stride)) = pos_layout {
-                if mesh.vertex_stride != stride || mesh.vertex_pos_offset != pos_offset {
-                    mesh.vertex_pos_offset = pos_offset;
-                    mesh.vertex_stride = stride;
-                    mesh.version = mesh.version.wrapping_add(1);
+            if let Some(mesh) = self.meshes.get_mut(&mesh_id) {
+                mesh.split_layout_id = layout_id;
+                mesh.split_stream_ranges = ranges;
+                if let Some((pos_offset, stride)) = pos_layout {
+                    if mesh.vertex_stride != stride || mesh.vertex_pos_offset != pos_offset {
+                        mesh.vertex_pos_offset = pos_offset;
+                        mesh.vertex_stride = stride;
+                        mesh.version = mesh.version.wrapping_add(1);
+                    }
                 }
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                mesh.rt_triangles = None;
-                mesh.submesh_local_bounds = None;
-                mesh.submesh_card_templates = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    mesh.rt_triangles = None;
+                    mesh.submesh_local_bounds = None;
+                    if !mesh.has_cooked_card_templates {
+                        mesh.submesh_card_templates = None;
+                    }
+                }
             }
             self.meshes.vertex_streams.insert(mesh_id, streams);
             self.scene_accel
@@ -1996,18 +1955,28 @@ impl WgpuKernelExecutor {
         self.hzb_occlusion = None;
         self.hzb_two_phase_pending = None;
         self.meshes.clear();
+        self.split_layout_intern.clear();
+        self.next_split_layout_id = 1;
+        self.prewarm_scratch = executor_memory::PrewarmScratch::default();
         self.scene_accel.clear(None);
         self.scene_accel_requested_this_frame = false;
         self.scene_accel_ever_used = false;
         #[cfg(not(target_arch = "wasm32"))]
-        self.surface_cache.dispose();
+        {
+            self.surface_cache.dispose();
+            self.runtime_card_template_builds = 0;
+            self.rt_sync_readbacks = 0;
+        }
         self.textures.clear();
         self.borrowed_textures.clear();
         self.dynamic_textures.clear();
         self.buffers.clear();
+        self.buffer_write_gen.clear();
         self.samplers.clear();
+        self.sampler_address_modes.clear();
         self.shaders.clear();
         self.materials.clear();
+        self.material_rt_wpo_shaders.clear();
         self.pool_textures.clear();
         self.pso_by_key.clear();
         self.pso_by_key_msaa.clear();
@@ -2488,15 +2457,44 @@ impl WgpuKernelExecutor {
                 wgpu::AddressMode::MirrorRepeat => 2,
             }
         };
-        self.samplers.insert(sampler_id, sampler);
-        self.sampler_address_modes
-            .insert(sampler_id, (enc(address_mode_u), enc(address_mode_v)));
+        let new_modes = (enc(address_mode_u), enc(address_mode_v));
+        let replaced = self.samplers.insert(sampler_id, sampler).is_some();
+        let prev_modes = self.sampler_address_modes.insert(sampler_id, new_modes);
+        if replaced {
+            self.invalidate_frame_sampler_bindings(sampler_id);
+            if let Some(ref mut s4) = self.scene_4bgl {
+                s4.clear_bound_sampler(&self.device, sampler_id);
+            }
+            let affected_mats: Vec<u32> = self
+                .materials
+                .iter()
+                .filter_map(|(&mat_id, mat)| {
+                    let uses = mat.sampler_id == Some(sampler_id)
+                        || mat
+                            .custom_bindings
+                            .iter()
+                            .any(|b| b.kind == "sampler" && b.sampler_id == Some(sampler_id));
+                    uses.then_some(mat_id)
+                })
+                .collect();
+            if !affected_mats.is_empty() {
+                #[cfg(not(target_arch = "wasm32"))]
+                for &mat_id in &affected_mats {
+                    self.surface_cache.mark_material_dirty(mat_id);
+                }
+                self.rebuild_material_bind_groups(affected_mats);
+            }
+            if prev_modes != Some(new_modes) {
+                self.scene_accel.mark_material_params_dirty();
+            }
+        }
     }
 
     pub fn destroy_sampler(&mut self, sampler_id: u32) {
         self.sampler_address_modes.remove(&sampler_id);
         if self.samplers.remove(&sampler_id).is_some() {
-            self.invalidate_frame_bg_cache();
+            self.invalidate_frame_sampler_bindings(sampler_id);
+            self.scene_accel.mark_material_params_dirty();
             if let Some(ref mut s4) = self.scene_4bgl {
                 s4.clear_bound_sampler(&self.device, sampler_id);
             }
@@ -2629,6 +2627,19 @@ impl WgpuKernelExecutor {
         fragment_module: Option<wgpu::ShaderModule>,
     ) {
         let key = Self::shader_map_key(shader_id);
+        if self.shaders.contains_key(&key) {
+            let same =
+                |words: [u32; 4]| Self::shader_map_key(PsoKey::shader_program_id(words)) == key;
+            self.pso_by_key.retain(|k, _| !same(*k));
+            self.pso_by_key_msaa.retain(|k, _| !same(*k));
+            self.pso_by_key_fmt.retain(|(k, _, _, _), _| !same(*k));
+            self.pso_by_slot.clear();
+            self.pso_by_slot_overflow.clear();
+            self.pso_by_slot_msaa.clear();
+            self.pso_by_slot_msaa_overflow.clear();
+            self.scene_accel.invalidate_wpo_shader(shader_id);
+            self.invalidate_frame_bg_cache();
+        }
         let mut dynamic_uniform_sizes = HashMap::new();
         if let Some(ref groups) = desc.bind_group_layouts {
             for (g_idx, entries) in groups.iter().enumerate() {
@@ -2650,6 +2661,8 @@ impl WgpuKernelExecutor {
                 desc.vertex_stream_mask,
                 desc.max_vertex_stream_count,
             );
+        self.pso_prewarm_resource_gen = self.pso_prewarm_resource_gen.wrapping_add(1);
+        let revision = self.pso_prewarm_resource_gen.max(1);
         self.shaders.insert(
             key,
             NativeShader {
@@ -2657,6 +2670,7 @@ impl WgpuKernelExecutor {
                 fragment_module,
                 last_module_use_frame: self.executed_frame_count,
                 has_compiled_pso: false,
+                revision,
                 desc,
                 max_vertex_stream_count: initial_stream_selector,
                 dynamic_uniform_sizes,
@@ -2667,7 +2681,6 @@ impl WgpuKernelExecutor {
                 compute_pipeline: None,
             },
         );
-        self.pso_prewarm_resource_gen = self.pso_prewarm_resource_gen.wrapping_add(1);
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             const MAX_MOBILE_LIVE_SHADER_MODULES: usize = 4;
@@ -2692,6 +2705,7 @@ impl WgpuKernelExecutor {
         self.pso_by_slot_overflow.clear();
         self.pso_by_slot_msaa.clear();
         self.pso_by_slot_msaa_overflow.clear();
+        self.scene_accel.invalidate_wpo_shader(shader_id);
         self.invalidate_frame_bg_cache();
     }
 
@@ -2798,6 +2812,13 @@ impl WgpuKernelExecutor {
         };
         if let Some(prev_mat) = self.materials.remove(&mat_id) {
             let prev_bytes = prev_mat.uniform_size;
+            self.scene_accel
+                .remove_material(mat_id, self.frame_batch.deferred_buffers_mut());
+            if let Some(ref mut s4) = self.scene_4bgl {
+                s4.invalidate_depth_pos_only_mat_bg(mat_id);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            self.surface_cache.mark_material_dirty(mat_id);
             self.defer_or_destroy_buffer(prev_mat.uniform_buffer);
             self.invalidate_frame_bg_cache_for_material(mat_id);
             self.note_destroyed_gpu_bytes(prev_bytes);
@@ -3042,6 +3063,8 @@ impl WgpuKernelExecutor {
         if let Some(ref mut s4) = self.scene_4bgl {
             s4.invalidate_depth_pos_only_mat_bg(mat_id);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.surface_cache.mark_material_dirty(mat_id);
         if let Some(mat) = self.materials.remove(&mat_id) {
             let bytes = mat.uniform_size;
             self.defer_or_destroy_buffer(mat.uniform_buffer);
@@ -3817,8 +3840,12 @@ impl WgpuKernelExecutor {
                                     let is_buf = (raw_slot & 0x8000_0000) != 0;
                                     let mid = phys_cmds[look + 2];
                                     effective_split_mesh = if !is_buf
-                                        && !self.meshes.external_vb.contains_key(&mid)
-                                        && self.meshes.vertex_streams.contains_key(&mid)
+                                        && (self.meshes.external_vb.is_empty()
+                                            || !self.meshes.external_vb.contains_key(&mid))
+                                        && self
+                                            .meshes
+                                            .get(&mid)
+                                            .is_some_and(|m| m.split_layout_id != 0)
                                     {
                                         Some(mid)
                                     } else {
@@ -3841,9 +3868,9 @@ impl WgpuKernelExecutor {
                             look += llen;
                         }
                         let resolved_pipeline = effective_split_mesh
-                            .and_then(|mid| self.meshes.vertex_streams.get(&mid))
-                            .and_then(|streams| {
-                                self.resolve_split_stream_pso(
+                            .and_then(|mid| {
+                                let layout_id = self.meshes.get(&mid)?.split_layout_id;
+                                self.resolve_split_stream_pso_by_layout(
                                     w0,
                                     w1,
                                     w2,
@@ -3851,7 +3878,9 @@ impl WgpuKernelExecutor {
                                     pass_sample_count,
                                     pass_color_formats,
                                     pass_depth_format,
-                                    streams,
+                                    layout_id,
+                                    Some(mid),
+                                    None,
                                 )
                             })
                             .map(|(entry, _, _)| &entry.pipeline)
@@ -3888,7 +3917,10 @@ impl WgpuKernelExecutor {
                     let mid = phys_cmds[scan + 2];
                     scan_vb0_split_mesh = if !is_buf
                         && !self.meshes.external_vb.contains_key(&mid)
-                        && self.meshes.vertex_streams.contains_key(&mid)
+                        && self
+                            .meshes
+                            .get(&mid)
+                            .is_some_and(|m| m.split_layout_id != 0)
                     {
                         Some(mid)
                     } else {
@@ -4017,6 +4049,12 @@ mod memory_reclamation_tests;
 #[cfg(test)]
 #[path = "executor_vb_tests.rs"]
 mod executor_vb_tests;
+#[cfg(test)]
+#[path = "executor_layout_dedup_tests.rs"]
+mod executor_layout_dedup_tests;
+#[cfg(test)]
+#[path = "executor_mipgen_tests.rs"]
+mod executor_mipgen_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "__tests__/frame_device.rs"]

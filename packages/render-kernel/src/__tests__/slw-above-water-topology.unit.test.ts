@@ -1,15 +1,20 @@
 import {
-  createOpaqueFogShaderCache,
-  type KernelAssetApi,
   type KernelStandardGraphTopology,
   type KernelStandardPipelineFrame,
+  TemporalHistoryPool,
 } from '@forgeax/engine-shader/kernel-srp';
+import { createOpaqueFogShaderCache } from '@forgeax/engine-shader/srp-atmosphere-sky';
 import { describe, expect, it } from 'vitest';
+import { cloudCaps, volumeLayer } from '../../../render/src/cloud/__tests__/volume.fixture.js';
+import { createCloudKernelFeature } from '../../../render/src/cloud/kernel-feature.js';
+import type { KernelAssetApi } from '../contract';
 import { ok } from '../errors.js';
 import { compileKernelRenderPipeline } from '../graph/builder.js';
+import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
 import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
+import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
 
 function createMockAssets(): KernelAssetApi {
   let nextId = 1;
@@ -33,6 +38,15 @@ function makeBaseTopology(
   return {
     supportsScene4Bgl: true,
     supportsCompute: true,
+    hasShadowLight: false,
+    shadowAtlasDim: 0,
+    hasSkybox: false,
+    hasTransparent: false,
+    bloomEnabled: false,
+    fxaaEnabled: false,
+    hasDebugLines: false,
+    hasUiOverlay: false,
+    hasReadback: false,
     hdrFormat: 'rgba16float',
     outputFormat: 'rgba8unorm',
     headless: true,
@@ -42,7 +56,80 @@ function makeBaseTopology(
   };
 }
 
-describe('UE 5.9 above-water SLW pass ordering topology', () => {
+describe('UE 5.10 Single Layer Water pass ordering', () => {
+  it.each([
+    [false, false, true, 1],
+    [false, true, true, 1],
+    [true, true, true, 1],
+    [true, false, true, 1],
+    [false, true, false, 1],
+    [false, true, true, 4],
+    [false, true, false, 4],
+  ] as const)('submerged=%s near water=%s VRT=%s samples=%s', (waterUnderwater, waterPossiblyIntersecting, vrt, sampleCount) => {
+    const assets = createMockAssets();
+    const pool = new TemporalHistoryPool(assets);
+    const cloud = createCloudKernelFeature(assets, {
+      historyPool: pool,
+      capabilities: cloudCaps,
+    }).unwrap();
+    try {
+      cloud.setLayer(volumeLayer({}, { mode: 0, volumetricRenderTarget: vrt })).unwrap();
+      const info = compileKernelRenderPipeline(
+        createKernelStandardPipeline(
+          makeBaseTopology({
+            hasWaterSlw: true,
+            hasOpaqueDepthSnapshot: true,
+            sampleCount,
+            ...(sampleCount === 4
+              ? { prepassMode: 'msaa-native', needsMsaaDepthResolve: true }
+              : {}),
+            waterUnderwater,
+            waterPossiblyIntersecting,
+          }),
+        ),
+        [{ ...cloud.feature, enabled: true }],
+        { surfaceSize: { width: 640, height: 360 } },
+      )
+        .unwrap()
+        .inspect();
+      const names = info.passes.map((p) => p.name);
+      const water = names.indexOf('water-slw-inner-color');
+      const main = names.indexOf(vrt ? 'cloud-layer-resolve' : 'cloud-layer-trace');
+      const refraction = names.indexOf('cloud-layer-refraction');
+      expect(water).toBeGreaterThanOrEqual(0);
+      expect(main).toBeGreaterThanOrEqual(0);
+      expect(main < water).toBe(waterUnderwater);
+      expect(names.filter((s) => s === 'cloud-layer-trace')).toHaveLength(1);
+      expect(names.filter((s) => s === 'cloud-layer-transport')).toHaveLength(vrt ? 1 : 0);
+      if (vrt) expect(names.indexOf('cloud-layer-transport')).toBeLessThan(water);
+      expect(refraction >= 0).toBe(vrt && waterPossiblyIntersecting && !waterUnderwater);
+      if (refraction >= 0) {
+        expect(refraction).toBeGreaterThan(names.indexOf('cloud-layer-transport'));
+        expect(refraction).toBeLessThan(water);
+        expect(info.passes[refraction]?.colorAttachments?.[0]?.target).toBe('water-slw-backdrop');
+        if (sampleCount === 4) {
+          expect(info.passes[main]?.colorAttachments?.[0]?.target).toBe('standard-hdr-msaa');
+        }
+      }
+      if (!vrt) {
+        expect(
+          info.dependencies.some(
+            (d) =>
+              d.fromPass ===
+                (sampleCount === 4 ? 'water-slw-depth-resolve' : 'water-slw-inner-color') &&
+              d.toPass === 'cloud-layer-trace' &&
+              d.resource.includes('depth'),
+          ),
+        ).toBe(true);
+        if (sampleCount === 4)
+          expect(names.indexOf('water-slw-depth-resolve')).toBeGreaterThan(water);
+      }
+    } finally {
+      cloud.dispose();
+      pool.dispose();
+    }
+  });
+
   it('runs above-water SLW before light-shaft-occlusion, sky/aerial, opaque fog, and clouds while keeping underwater SLW after clouds and transparents', () => {
     const opaqueFogShaders = createOpaqueFogShaderCache(createMockAssets());
 
@@ -92,6 +179,8 @@ describe('UE 5.9 above-water SLW pass ordering topology', () => {
       },
     ];
 
+    const slots = new RenderPluginSlotRegistry();
+    mountRenderPluginsSync(slots, [deferredPipelinePlugin]);
     for (const deferredPath of [false, true]) {
       const compiled = compileKernelRenderPipeline(
         createKernelStandardPipeline(
@@ -100,9 +189,9 @@ describe('UE 5.9 above-water SLW pass ordering topology', () => {
             hasWaterSlw: true,
             hasOpaqueFog: true,
             hasTransparent: true,
-            needOpaqueDepthSnapshot: true,
+            hasOpaqueDepthSnapshot: true,
           }),
-          { opaqueFogShaders },
+          { opaqueFogShaders, slots },
         ),
         makeFeatures(),
         { surfaceSize: { width: 640, height: 360 } },
@@ -128,7 +217,7 @@ describe('UE 5.9 above-water SLW pass ordering topology', () => {
           waterUnderwater: true,
           hasOpaqueFog: true,
           hasTransparent: true,
-          needOpaqueDepthSnapshot: true,
+          hasOpaqueDepthSnapshot: true,
         }),
         { opaqueFogShaders },
       ),

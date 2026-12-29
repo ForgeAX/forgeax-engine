@@ -15,7 +15,7 @@ let browser;
 let server;
 try {
   await mkdir(output, { recursive: true });
-  await build({ absWorkingDir: root, entryPoints: ['test/fixtures/mesh-inspector-ui.tsx'], outfile: resolve(temporary, 'ui.js'), bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
+  await build({ absWorkingDir: root, entryPoints: ['__tests__/fixtures/mesh-inspector-ui.tsx'], outfile: resolve(temporary, 'ui.js'), bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
   const html = '<!doctype html><html lang="zh" data-theme="light"><meta charset="utf-8"><link rel="icon" href="data:,"><link rel="stylesheet" href="/ui.css"><style>body{margin:0}#app{height:860px;width:100%}</style><div id="app"></div><script type="module" src="/ui.js"></script></html>';
   server = createServer(async (request, response) => {
     if (request.url === '/') { response.setHeader('content-type', 'text/html'); response.end(html); return; }

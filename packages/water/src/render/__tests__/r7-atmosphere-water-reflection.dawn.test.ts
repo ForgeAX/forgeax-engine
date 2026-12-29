@@ -4,7 +4,6 @@
 //   3. Mid/far ocean surface maintains non-flat rotated anti-tiled wave normals
 //   4. PlanarReflection capture excludes coplanar SLW lake water (zero diagonal self-reflection)
 
-import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
@@ -21,11 +20,23 @@ import {
   Skylight,
   samplerContribution,
   TONEMAP_ACES_FILMIC,
+  TONEMAP_NONE,
   VolumetricCloudLayer,
+  VolumetricCloudRendering,
 } from '@forgeax/engine-render';
+import { cloudMaterialKind } from '@forgeax/engine-render/authoring';
+import { cloudSyncPlugin } from '@forgeax/engine-render/cloud';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
+import { lightingKernel } from '../../../../render/src/cloud/lighting/__tests__/lighting-rhi.fixture';
 import { createOwnedHeadlessKernel } from '../../../../render/src/kernel/__tests__/owned-kernel.fixture';
+import {
+  constantVolume,
+  materialGuid,
+  programFixture,
+} from '../../../../runtime/src/__tests__/helpers/volume-material';
+import { WaterContent } from '../../content';
 import { WaterBodyInstance, WaterTerrainProvider, WaterZoneInstance } from '../../index';
 import {
   absorptionPerMToDistanceM,
@@ -34,6 +45,30 @@ import {
   toRuntimeSlwMaterialAsset,
 } from './water-host.fixture';
 import { createWaterAssetRegistry } from './water-registry.fixture';
+
+// A broken layer lets the same reflection contain clear sky and lit cloud.
+// Cloud streets repeat every four layer thicknesses with a 45% horizontal fill.
+async function brokenLayer() {
+  const { assets } = await programFixture(
+    {
+      extinction: { kind: 'scalar', unit: 'm^-1', default: 0.015 },
+      coverage: { kind: 'scalar', unit: 'unitless', default: 0.45 },
+      spacing: { kind: 'scalar', unit: 'm', default: 4 * 2400 },
+    },
+    {},
+    `
+    fn evaluateConservativeDensity(ctx: VolumeContext,p:VolumeParameters)->vec4f {
+      let wrapped=abs(fract(ctx.positionMeters.x / p.spacing)-0.5);
+      return vec4f(select(0.0,1.0,wrapped<p.coverage*0.5),0,0,0);
+    }
+    fn evaluateVolume(ctx:VolumeContext,p:VolumeParameters,d:vec4f)->VolumeSample {
+      return VolumeSample(vec3f(p.extinction*d.x),vec3f(1),vec3f(0),1.0);
+    }`,
+    {},
+    { conservative: true, raymarchShadow: true },
+  );
+  return { assets, material: (await assets.load(materialGuid, cloudMaterialKind)).unwrap() };
+}
 
 function mkPt(inputKey: number, x: number, z: number, depthM = 18) {
   return {
@@ -55,10 +90,10 @@ function mkPt(inputKey: number, x: number, z: number, depthM = 18) {
 
 async function createPublishedWaterHandles(
   assets: ReturnType<typeof createWaterAssetRegistry>,
-  pkgKey: string,
   bodyType: 'ocean' | 'lake',
+  immersion = false,
 ) {
-  const pkgId = definePackageId('01900000-0000-7000-8000-00000000b777', pkgKey);
+  const pkgId = definePackageId('01900000-0000-7000-8000-00000000b777');
   const matGuid = AssetGuid.format(AssetGuid.derive(pkgId, `materials/${bodyType}`));
   const farGuid = AssetGuid.format(AssetGuid.derive(pkgId, 'materials/far'));
   const zoneGuid = AssetGuid.format(AssetGuid.derive(pkgId, 'water/zone'));
@@ -133,7 +168,18 @@ async function createPublishedWaterHandles(
         },
         surfaceMaterialGuid: matGuid,
         flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
-        collision: { type: 'none', enabled: false },
+        ...(immersion
+          ? { underwaterPostProcessMaterialGuid: WaterContent.materials.underwater }
+          : {}),
+        collision: immersion
+          ? {
+              type: 'box',
+              enabled: true,
+              collisionHalfExtentsM: [256, 256],
+              collisionHalfHeightM: 18,
+              collisionGroups: 0x0002_ffff,
+            }
+          : { type: 'none', enabled: false },
         queryFootprint: footprint,
         ...(bodyType === 'ocean' ? { oceanExtentM: [512, 512] } : {}),
         fixedWaterDepthM: 18,
@@ -146,8 +192,8 @@ async function createPublishedWaterHandles(
   );
 
   return {
-    zoneHandle: runtimeAssetReference(assets, guidOf('water/zone')),
-    bodyHandle: runtimeAssetReference(assets, guidOf('water/body')),
+    zoneHandle: (await assets.load(guidOf('water/zone'), 'water-zone')).unwrap(),
+    bodyHandle: (await assets.load(guidOf('water/body'), 'water-body')).unwrap(),
   };
 }
 
@@ -173,26 +219,143 @@ function rowMeanRgb(
 }
 
 describe('Round 7 Atmosphere x Water GPU regressions (Dawn Metal)', () => {
+  it('crosses the SLW near plane at an angle and occludes direct tracing with water depth', {
+    timeout: 180_000,
+  }, async () => {
+    const { kernel, capture, dispose } = await lightingKernel();
+    const host = createWaterKernelHost(kernel, {
+      renderPlugins: [standard3dBrowserPlugin(), cloudSyncPlugin],
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+    const volume = await constantVolume(0.003, [0.002, 0, 0]);
+    const assets = createWaterAssetRegistry(volume.assets);
+    const world = new World({ assets });
+    try {
+      const { zoneHandle, bodyHandle } = await createPublishedWaterHandles(assets, 'ocean', true);
+      world
+        .spawn(
+          { component: Transform, data: {} },
+          { component: WaterZoneInstance, data: { zone: zoneHandle } },
+        )
+        .unwrap();
+      world
+        .spawn(
+          { component: Transform, data: {} },
+          { component: WaterBodyInstance, data: { body: bodyHandle } },
+        )
+        .unwrap();
+      const owner = world
+        .spawn(
+          {
+            component: VolumetricCloudLayer,
+            data: { material: volume.material, bottomMeters: 800, thicknessMeters: 2500 },
+          },
+          { component: VolumetricCloudRendering, data: { mode: 0 } },
+        )
+        .unwrap();
+      const eye: [number, number, number] = [0, 2, 0];
+      const camera = world
+        .spawn(
+          {
+            component: Transform,
+            data: { pos: eye, quat: quat.fromLookAt(quat.create(), eye, [4, 6, -10], [0, 1, 0]) },
+          },
+          {
+            component: Camera,
+            data: {
+              ...perspective({ fov: Math.PI / 2, aspect: 1, near: 0.1, far: 100000 }),
+              clearColor: [0, 0, 0, 1],
+              antialias: 0,
+              bloom: 0,
+              exposure: 1,
+              tonemap: TONEMAP_NONE,
+            },
+          },
+        )
+        .unwrap();
+      let ticket = 7100;
+      const view = () =>
+        Object.values(host.getSubsystemsStatus().volumetricCloud.feature?.views ?? {})[0];
+      const draw = async (height: number, label: string) => {
+        world.set(camera, Transform, { pos: [0, height, 0] }).unwrap();
+        propagateTransforms(world).unwrap();
+        const options = { width: 96, height: 96, elapsedSeconds: 1 };
+        host.renderWorld(world, options).unwrap();
+        const previous = view()?.frame ?? 0;
+        const id = ++ticket;
+        await capture(label, () =>
+          host.renderWorld(world, { ...options, readbackTicketId: id }).unwrap(),
+        );
+        const pixels = (await host.readbackTicket(id)).unwrap().pixels;
+        expect(view()?.frame).toBe(previous + 1);
+        const names = host.getExecutedPassNames();
+        expect(names.filter((p) => p === 'cloud-layer-trace')).toHaveLength(1);
+        expect(names).toContain('water-slw-inner-color');
+        return { names, red: rowMeanRgb(pixels, 96, 12, 34, 62)[0] };
+      };
+      for (const [height, label] of [
+        [2, 'above'],
+        [0.06, 'crossing'],
+        [-1, 'under'],
+        [0.06, 'emerging'],
+        [2, 'dry'],
+      ] as const) {
+        const { names, red } = await draw(height, `slw-cloud-${label}`);
+        const slw = names.indexOf('water-slw-inner-color');
+        const refraction = names.indexOf('cloud-layer-refraction');
+        expect(host.waterSystems.underwaterStatus.cameraUnderwater).toBe(height < 0);
+        expect(names.filter((p) => p === 'cloud-layer-transport')).toHaveLength(1);
+        expect(names.indexOf('cloud-layer-transport')).toBeLessThan(slw);
+        expect(view()?.historyUsed).toBe(true);
+        expect(names.filter((p) => p === 'cloud-layer-resolve')).toHaveLength(1);
+        expect(names.indexOf('cloud-layer-resolve') < slw).toBe(height < 0);
+        expect(refraction >= 0).toBe(height === 0.06);
+        if (refraction >= 0) {
+          expect(refraction).toBeGreaterThan(names.indexOf('cloud-layer-transport'));
+          expect(refraction).toBeLessThan(slw);
+        }
+        if (height > 0) expect(red).toBeGreaterThan(30);
+      }
+      // With immersion processing disabled, an upward ray still hits the
+      // underside. Tracing against the opaque snapshot leaks the red cloud.
+      world.set(owner, VolumetricCloudRendering, { volumetricRenderTarget: false }).unwrap();
+      world.set(camera, Camera, { postProcessing: false }).unwrap();
+      const sky = await draw(2, 'slw-cloud-direct-above');
+      const below = await draw(-1, 'slw-cloud-direct-under');
+      expect(below.names).not.toContain('cloud-layer-refraction');
+      expect(below.names).not.toContain('cloud-layer-resolve');
+      expect(host.getSubsystemsStatus().volumetricCloud.feature?.historyBytes).toBe(0);
+      expect(below.names.indexOf('cloud-layer-trace')).toBeGreaterThan(
+        below.names.indexOf('water-slw-inner-color'),
+      );
+      expect(sky.red).toBeGreaterThan(30);
+      expect(below.red).toBeLessThan(sky.red / 2);
+    } finally {
+      host.dispose();
+      assets.dispose();
+      await dispose();
+    }
+  });
+
   it('maintains seamless sky-to-ocean horizon continuity, reflects VolumetricClouds via SkyLight cubemap, and keeps far ocean wave normal variance', {
     timeout: 180_000,
   }, async () => {
     const W = 256;
     const H = 160;
     const renderOceanCase = async (withClouds: boolean) => {
-      const kernel = await createOwnedHeadlessKernel();
+      const { kernel, capture, dispose } = await lightingKernel();
       const host = createWaterKernelHost(kernel, {
+        renderPlugins: [standard3dBrowserPlugin(), cloudSyncPlugin],
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
-      const assets = createWaterAssetRegistry();
-      assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+      const volume = withClouds ? await brokenLayer() : undefined;
+      const assets = createWaterAssetRegistry(volume?.assets);
+      if (!volume) assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
       const world = new World({ assets });
       try {
-        const { zoneHandle, bodyHandle } = await createPublishedWaterHandles(
-          assets,
-          withClouds ? 'r7-ocean-clouds' : 'r7-ocean-clear',
-          'ocean',
-        );
+        const { zoneHandle, bodyHandle } = await createPublishedWaterHandles(assets, 'ocean');
         const bedMesh = assets.create(createBoxGeometry(3200, 1, 3200).unwrap()).unwrap();
         const bedMat = assets
           .create(Materials.standard({ baseColor: [0.02, 0.04, 0.07, 1], roughness: 0.95 }))
@@ -229,8 +392,10 @@ describe('Round 7 Atmosphere x Water GPU regressions (Dawn Metal)', () => {
           })
           .unwrap();
         world.spawn({ component: Atmosphere, data: {} }).unwrap();
-        world.spawn({ component: Skylight, data: { intensity: 1.0 } }).unwrap();
-        if (withClouds) {
+        world
+          .spawn({ component: Skylight, data: { intensity: 1.0, realTimeCapture: true } })
+          .unwrap();
+        if (volume) {
           world
             .spawn({
               component: VolumetricCloudLayer,
@@ -238,9 +403,8 @@ describe('Round 7 Atmosphere x Water GPU regressions (Dawn Metal)', () => {
                 enabled: true,
                 bottomMeters: 1200,
                 thicknessMeters: 2400,
-                coverageBias: 0.45,
-                extinctionOverridePerMeter: 0.015,
-              } as never,
+                material: volume.material,
+              },
             })
             .unwrap();
         }
@@ -273,15 +437,17 @@ describe('Round 7 Atmosphere x Water GPU regressions (Dawn Metal)', () => {
         // Render 3 frames so Frame-0 world bind, procedural normal bake, and cloud IBL capture settle.
         host.renderWorld(world, { width: W, height: H, elapsedSeconds: 0.2 }).unwrap();
         host.renderWorld(world, { width: W, height: H, elapsedSeconds: 0.5 }).unwrap();
-        host
-          .renderWorld(world, { width: W, height: H, elapsedSeconds: 0.8, readbackTicketId: 101 })
-          .unwrap();
+        await capture(withClouds ? 'ocean-clouds' : 'ocean-clear', () =>
+          host
+            .renderWorld(world, { width: W, height: H, elapsedSeconds: 0.8, readbackTicketId: 101 })
+            .unwrap(),
+        );
         const pixels = (await host.readbackTicket(101)).unwrap().pixels;
         const cloudActive = host.getSubsystemsStatus().volumetricCloud.active;
         return { pixels, cloudActive };
       } finally {
         host.dispose();
-        kernel.dispose();
+        await dispose();
       }
     };
 
@@ -348,6 +514,7 @@ describe('Round 7 Atmosphere x Water GPU regressions (Dawn Metal)', () => {
     const H = 160;
     const kernel = await createOwnedHeadlessKernel();
     const host = createWaterKernelHost(kernel, {
+      renderPlugins: [standard3dBrowserPlugin(), cloudSyncPlugin],
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
@@ -355,11 +522,7 @@ describe('Round 7 Atmosphere x Water GPU regressions (Dawn Metal)', () => {
     assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
     const world = new World({ assets });
     try {
-      const { zoneHandle, bodyHandle } = await createPublishedWaterHandles(
-        assets,
-        'r7-planar-self-excl',
-        'ocean',
-      );
+      const { zoneHandle, bodyHandle } = await createPublishedWaterHandles(assets, 'ocean');
       world
         .spawn(
           { component: Transform, data: { pos: [0, 0, 0] } },

@@ -18,7 +18,7 @@ let directory = '';
 let source = '';
 
 const PACK = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000a0e0'),
@@ -39,7 +39,7 @@ export default definePack({
 const PARTS = (
   finishBoth: boolean,
 ) => `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000a0e1'),
@@ -63,7 +63,7 @@ let ambiguous = '';
 let broken = '';
 // The helper finishes, then the main session fails before its finish().
 const BROKEN = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000a0e2'),
@@ -83,7 +83,7 @@ let open = '';
 let rigged = '';
 // A helper session, then the rig's source session: the rig's scene marks its session.
 const RIGGED = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model, rig, sel } from '@forgeax/engine-modeling';
+import { model, rig, sel } from '@forgeax/engine-modeling/edit';
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000a0e6'),
@@ -102,7 +102,7 @@ export default definePack({
 let uvless = '';
 // uv-missing counts the 6 faces of the box without uv0, and face slot 6 is dead (B11 D2).
 const UVLESS = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000a0e7'),
@@ -120,7 +120,7 @@ export default definePack({
 let drawn = '';
 // A unit box with a front outline drawn 30 percent too large: only the opt-in drawing check sees it.
 const DRAWN = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 import { attachDrawing } from '@forgeax/engine-modeling/recipes';
 export default definePack({
   schemaVersion: '2.0.0',
@@ -150,7 +150,7 @@ export default definePack({
 let crossed = '';
 // Two closed boxes appended through each other and one resting clear of them.
 const CROSSED = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000a0e9'),
@@ -167,7 +167,7 @@ export default definePack({
 let slow = '';
 // uv1 is written on the top face only at the 'decal' checkpoint, then completed.
 const DECAL = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000a0e5'),
@@ -184,7 +184,7 @@ export default definePack({
 `;
 // A build that outlasts a short capture budget.
 const SLOW = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000a0e4'),
@@ -200,7 +200,7 @@ export default definePack({
 `;
 
 const OPEN = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000a0e3'),

@@ -128,6 +128,15 @@ impl super::Queue {
                     )
                 };
             }
+            #[cfg(target_os = "android")]
+            super::TextureInner::AndroidWindow(ref window) => unsafe {
+                gl.framebuffer_renderbuffer(
+                    fbo_target,
+                    attachment,
+                    glow::RENDERBUFFER,
+                    Some(window.raw),
+                );
+            },
             super::TextureInner::DefaultRenderbuffer => panic!("Unexpected default RBO"),
             super::TextureInner::Texture { raw, target } => {
                 let num_layers = view.array_layers.end - view.array_layers.start;
@@ -197,6 +206,7 @@ impl super::Queue {
         &self,
         gl: &glow::Context,
         command: &C,
+        #[cfg(target_os = "android")] window: &mut super::egl::android::Submission<'_>,
         #[cfg_attr(target_arch = "wasm32", allow(unused))] data_bytes: &[u8],
         queries: &[glow::Query],
     ) {
@@ -1107,7 +1117,13 @@ impl super::Queue {
                     }
                 }
             }
-            C::ResetFramebuffer { is_default } => {
+            C::ResetFramebuffer {
+                is_default,
+                #[cfg(target_os = "android")]
+                window_pass,
+            } => {
+                #[cfg(target_os = "android")]
+                let is_default = is_default || (window_pass && window.begin());
                 if is_default {
                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
                 } else {
@@ -1148,6 +1164,11 @@ impl super::Queue {
                 sample_count,
             } => {
                 unsafe {
+                    #[cfg(target_os = "android")]
+                    if window.active() {
+                        debug_assert!(matches!(view.inner, super::TextureInner::AndroidWindow(_)));
+                        return;
+                    }
                     self.set_attachment(
                         gl,
                         glow::DRAW_FRAMEBUFFER,
@@ -1202,7 +1223,16 @@ impl super::Queue {
                     unsafe { gl.invalidate_framebuffer(glow::DRAW_FRAMEBUFFER, list) };
                 }
             }
+            #[cfg(target_os = "android")]
+            C::EndWindowPass => window.end(),
             C::SetDrawColorBuffers(count) => {
+                #[cfg(target_os = "android")]
+                if window.active() {
+                    unsafe {
+                        gl.draw_buffers(&[glow::BACK]);
+                    }
+                    return;
+                }
                 self.draw_buffer_count.store(count, Ordering::Relaxed);
                 let indices = (0..count as u32)
                     .map(|i| glow::COLOR_ATTACHMENT0 + i)
@@ -1327,11 +1357,19 @@ impl super::Queue {
                 ref rect,
                 ref depth,
             } => {
-                unsafe { gl.viewport(rect.x, rect.y, rect.w, rect.h) };
+                #[cfg(target_os = "android")]
+                let y = window.y(rect);
+                #[cfg(not(target_os = "android"))]
+                let y = rect.y;
+                unsafe { gl.viewport(rect.x, y, rect.w, rect.h) };
                 unsafe { gl.depth_range_f32(depth.start, depth.end) };
             }
             C::SetScissor(ref rect) => {
-                unsafe { gl.scissor(rect.x, rect.y, rect.w, rect.h) };
+                #[cfg(target_os = "android")]
+                let y = window.y(rect);
+                #[cfg(not(target_os = "android"))]
+                let y = rect.y;
+                unsafe { gl.scissor(rect.x, y, rect.w, rect.h) };
                 unsafe { gl.enable(glow::SCISSOR_TEST) };
             }
             C::SetStencilFunc {
@@ -1910,7 +1948,18 @@ impl crate::Queue for super::Queue {
         (signal_fence, signal_value): (&super::Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
         let shared = Arc::clone(&self.shared);
+        #[cfg(not(target_os = "android"))]
         let gl = &shared.context.lock();
+        #[cfg(target_os = "android")]
+        let (context_lock, mut window) = unsafe {
+            super::egl::android::Submission::prepare(
+                &shared.context,
+                _surface_textures,
+                command_buffers,
+            )?
+        };
+        #[cfg(target_os = "android")]
+        let gl = &*context_lock;
         for cmd_buf in command_buffers.iter() {
             // The command encoder assumes a default state when encoding the command buffer.
             // Always reset the state between command_buffers to reflect this assumption. Do
@@ -1934,7 +1983,16 @@ impl crate::Queue for super::Queue {
             }
 
             for command in cmd_buf.commands.iter() {
-                unsafe { self.process(gl, command, &cmd_buf.data_bytes, &cmd_buf.queries) };
+                unsafe {
+                    self.process(
+                        gl,
+                        command,
+                        #[cfg(target_os = "android")]
+                        &mut window,
+                        &cmd_buf.data_bytes,
+                        &cmd_buf.queries,
+                    )
+                };
             }
 
             if cmd_buf.label.is_some()

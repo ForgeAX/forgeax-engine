@@ -1,6 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import {
@@ -21,6 +22,7 @@ it('draws only the selected silhouette and clears it on Forward and Deferred', a
   const width = 64;
   const height = 64;
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     autoSyncAssets: true,
     autoSyncEcsFeatures: true,

@@ -1,11 +1,12 @@
 
 // Pass RC-8: Budgeted Indirect HWRT Radiance Cache Trace (UE 5.9.0 Clarberg 8x8 / 16x16 / 32x32 oct).
-// Dispatched indirectly with (tiles_per_probe, numTraced, 1) x (8, 8, 1):
-//   - Full resolution (downsample == 0): tiles_per_probe = (octRes/8)^2 workgroups (1, 4, or 16).
-//   - Half-res (downsample == 1, >= 40m or Bucket-0 burst): traces (octRes/2)^2 rays with UE
-//     top-left texel center (0.25, 0.25) and fills 2x2 blocks for smooth refinement transitions.
+// Dispatched indirectly @ offset 16 with compacted 8x8 trace tiles (traceTileCount, 1, 1) x (8, 8, 1):
+//   - Zero dead workgroups for downsampled probes (>= 40m or Bucket-0 burst).
+//   - Half-res (downsample == 1) traces (octRes/2)^2 rays with UE top-left texel center (0.25, 0.25)
+//     and splats 2x2 blocks for smooth refinement transitions.
 //   - Stores radiance in CachedLightingPreExposure space with MaxRayIntensity = 20.0 & FP16 quantization.
-//   - Negative alpha encodes backface hit distance; 60000.0 encodes unoccluded sky miss.
+//   - Negative alpha encodes backface hit distance; 59000.0 marks opaque RC near-field miss needing
+//     the separate compacted Far-Field pass; 60000.0 encodes unoccluded sky miss (and TV RC, BUG-05).
 
 enable wgpu_ray_query;
 enable wgpu_binding_array;
@@ -47,6 +48,8 @@ __FX_TPL_0__
 @group(0) @binding(32) var<storage, read> s_light_modifiers: array<SceneLightModifier>;
 @group(0) @binding(33) var s_light_modifier: sampler;
 @group(0) @binding(34) var t_sc_indirect: texture_2d<f32>;
+@group(0) @binding(35) var t_cloud_shadow: texture_2d<f32>;
+@group(0) @binding(36) var<storage, read> rc_trace_tiles: array<vec2<u32>>;
 
 __FX_TPL_1__
 
@@ -55,13 +58,15 @@ fn cs_main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-  let oct_res_u = max(u_rc.params0.w, 8u);
-  let oct_res = i32(oct_res_u);
-  let tiles_per_axis = max(oct_res_u / 8u, 1u);
-  let tiles_per_probe = tiles_per_axis * tiles_per_axis;
   let tile_idx = wid.x;
-  let trace_idx = wid.y;
-  if (trace_idx >= u_rc.params1.z || tile_idx >= tiles_per_probe) {
+  if (tile_idx >= arrayLength(&rc_trace_tiles)) {
+    return;
+  }
+  let tile_packed = rc_trace_tiles[tile_idx];
+  let trace_idx = tile_packed.x & 0xffffu;
+  let tile_x = (tile_packed.x >> 16u) & 0xffu;
+  let tile_y = (tile_packed.x >> 24u) & 0xffu;
+  if (trace_idx >= u_rc.params1.z) {
     return;
   }
   let entry = rc_trace_list[trace_idx];
@@ -71,15 +76,9 @@ fn cs_main(
     return;
   }
 
+  let oct_res_u = max(u_rc.params0.w, 8u);
+  let oct_res = i32(oct_res_u);
   let trace_res_u = select(oct_res_u, max(oct_res_u >> 1u, 1u), downsample != 0u);
-  let active_tiles_per_axis = max((trace_res_u + 7u) / 8u, 1u);
-  let active_tiles = active_tiles_per_axis * active_tiles_per_axis;
-  if (tile_idx >= active_tiles) {
-    return;
-  }
-
-  let tile_x = tile_idx % active_tiles_per_axis;
-  let tile_y = tile_idx / active_tiles_per_axis;
   let trace_coord = vec2<u32>(tile_x * 8u + lid.x, tile_y * 8u + lid.y);
   if (trace_coord.x >= trace_res_u || trace_coord.y >= trace_res_u) {
     return;
@@ -112,10 +111,15 @@ fn cs_main(
   let use_cached_pre_exp = (u_rc.params4.w & 1u) != 0u && raw_cached_pre_exp > 0.0;
   let cached_pre_exp = select(1.0, raw_cached_pre_exp, use_cached_pre_exp);
   let one_over_pre_exp = select(1.0, u_lumen.pre_exposure.y, u_lumen.pre_exposure.y > 0.0);
-  let max_ray_intensity = select(20.0 * one_over_pre_exp, 20.0, use_cached_pre_exp);
+  let max_ray_intensity = min(20.0 * one_over_pre_exp * cached_pre_exp, 65000.0);
 
-  // Unoccluded sky miss encodes distance 60000.0 (< FP16 max 65504, cleanly distinct from geometry hits).
-  var out_val = vec4<f32>(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * cached_pre_exp, 60000.0);
+  // Near-field miss sentinel:
+  //   - 59000.0: opaque RC with Far-Field compaction enabled (picked up by rc-compact-far-field)
+  //   - 60000.0: unoccluded sky miss (or TV RC, which never runs Far-Field per UE BUG-05)
+  let is_tv_rc = (u_rc.params4.w & 4u) != 0u;
+  let needs_ff_compact = !is_tv_rc && (u_lumen.far_field0.x > 0.5) && ((u_rc.params4.w & 16u) != 0u);
+  let miss_dist = select(60000.0, 59000.0, needs_ff_compact);
+  var out_val = vec4<f32>(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * cached_pre_exp, miss_dist);
 
   let hit = rt_trace_primary_masked(probe_pos, rd, probe_tmin, max_dist, RT_MASK_OPAQUE_GI);
 
@@ -141,7 +145,7 @@ fn cs_main(
       }
       if (
         lighting_mode == 1u &&
-        (u_rc.params4.w & 4u) == 0u &&
+        !is_tv_rc &&
         !used_sc &&
         (inst.geom.z & RT_MAT_FLAG_CUSTOM_SURFACE) != 0u
       ) {
@@ -180,27 +184,13 @@ fn cs_main(
           let ray_seed = wc_hash ^ oct_flat;
           let h = lumen_pcg3d(vec3<u32>(wc_hash, oct_flat, u_rc.params1.x));
           let stoch = vec3<f32>(h & vec3<u32>(0xffffu)) * (1.0 / 65536.0);
-          let hit_rad = lumen_eval_hit_lighting(hit_pos, -rd, surf, hit_t, max_dist, stoch, ray_seed, false, true);
+          let hit_rad = lumen_eval_hit_lighting_cloud(hit_pos, -rd, surf, hit_t, max_dist, stoch, ray_seed, false, true, t_cloud_shadow);
           let rad = lumen_clamp_ray_intensity(hit_rad * cached_pre_exp, max_ray_intensity);
           out_val = vec4<f32>(rad, hit_t);
         }
       }
     } else {
       out_val = vec4<f32>(0.0, 0.0, 0.0, hit_t);
-    }
-  } else if (u_lumen.far_field0.x > 0.5) {
-    let wc = rc_meta[probe_idx].world_cell_level;
-    let wc_hash = bitcast<u32>((wc.x * 73856093) ^ (wc.y * 19349663) ^ (wc.z * 83492791) ^ (wc.w * 265443576));
-    let oct_flat = u32(oct_coord.x * oct_res + oct_coord.y);
-    let ray_seed = wc_hash ^ oct_flat;
-    let h = lumen_pcg3d(vec3<u32>(wc_hash, oct_flat, u_rc.params1.x));
-    let stoch = vec3<f32>(h & vec3<u32>(0xffffu)) * (1.0 / 65536.0);
-    let ff = rt_trace_far_field_continuation(probe_pos, rd, max_dist, RT_MASK_OPAQUE_GI, 0.14, ray_seed, false, stoch);
-    if (ff.w >= 0.0) {
-      out_val = vec4<f32>(
-        lumen_clamp_ray_intensity(ff.rgb * cached_pre_exp, max_ray_intensity),
-        clamp(ff.w, max_dist, 49000.0),
-      );
     }
   }
 

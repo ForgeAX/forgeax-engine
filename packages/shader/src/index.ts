@@ -24,15 +24,6 @@ export type { ManifestEntry, ParamSchemaEntry } from '@forgeax/engine-types';
 export * from './atmosphere-source.js';
 export { DIRECT_DFG_LUT_SIZE, directDfgLutBytes } from './direct-dfg-lut-data.js';
 export * from './embedded-wgsl.js';
-export * from './hzb-ssr-ssao-wgsl.js';
-export {
-  expandShaderManifestPublication,
-  materialShaderSourceEquals,
-  materialShaderSourceMatches,
-  readShaderManifestPublication,
-  SHADER_MANIFEST_PUBLICATION_VERSION,
-  shaderSourceDigestInput,
-} from './manifest-publication.js';
 export * from './outline-source.js';
 
 import type { MaterialAsset, MaterialParameter, MaterialValue } from '@forgeax/engine-types';
@@ -303,26 +294,32 @@ export {
   BRDF_SUN_DISC_WGSL,
   buildSurfaceV1PreambleWgsl,
   CLIPPING_WGSL,
-  EYE_SHADING_WGSL,
-  HAIR_SHADING_WGSL,
-  PHYSICAL_ANISOTROPY_WGSL,
-  PHYSICAL_CLEARCOAT_WGSL,
-  PHYSICAL_CLOTH_WGSL,
-  PHYSICAL_IRIDESCENCE_WGSL,
-  PHYSICAL_SHEEN_WGSL,
-  PREINTEGRATED_SKIN_WGSL,
   STANDARD_ENV_BRDF_LUT_WGSL,
   STANDARD_GBUFFER_OUTPUT_WGSL,
-  SUBSURFACE_SHADING_WGSL,
   type SurfaceV1PreambleSwitches,
   TANGENT_FRAME32_WGSL,
   TBN_FULL_WGSL,
   TEXTURE_COORDINATES_WGSL,
-  THIN_TRANSLUCENT_WGSL,
 } from './embedded-wgsl.js';
-export * from './kernel/index.js';
+export * from './kernel/core-pipeline-wgsl.js';
+export * from './kernel/deferred-lighting-wgsl.js';
+export * from './kernel/forward-screen-shadow-wgsl.js';
+export * from './kernel/ltc-planar-wgsl.js';
+export * from './kernel/oit-pbr-wgsl.js';
+export * from './kernel/shared-pbr-wgsl.js';
+export * from './kernel/standard-material-lobes-wgsl.js';
+export * from './kernel/standard-material-wgsl.js';
+export * from './kernel/standard-pbr-helpers.js';
 export { manifestShaderSource } from './manifest-publication';
-export { materialShaderSource } from './manifest-publication.js';
+export {
+  expandShaderManifestPublication,
+  materialShaderSource,
+  materialShaderSourceEquals,
+  materialShaderSourceMatches,
+  readShaderManifestPublication,
+  SHADER_MANIFEST_PUBLICATION_VERSION,
+  shaderSourceDigestInput,
+} from './manifest-publication.js';
 export {
   findMaterialShaderEntry,
   materialDepthCoversEntry,
@@ -339,6 +336,17 @@ export {
 export * from './material/ray-program';
 export { isRuntimeMaterialVariantFamily } from './material/variant-family.js';
 export { declaredMaterialVertexInputs } from './material/vertex-inputs.js';
+export {
+  getPhysicalMaterialWgsl,
+  type PhysicalMaterialWgslBundle,
+  registerPhysicalMaterialWgsl,
+  resetPhysicalMaterialWgsl,
+} from './physical-material-registry.js';
+export {
+  SHADER_CORE_KERNEL_PLUGIN_ID,
+  type ShaderKernelDescriptor,
+  shaderCoreKernelDescriptor,
+} from './plugin-descriptor.js';
 export {
   type AdmittedShaderProgramTemplate,
   admitShaderProgramTemplate,
@@ -371,9 +379,28 @@ export {
   type ShaderTemplateManifest,
   shaderTemplateVariantEntry,
 } from './program-template-manifest.js';
-export { RENDER_WGSL_ASSETS } from './render-wgsl-assets.js';
-export * from './scene-velocity-source';
+export {
+  GPU_TEXTURE_BUILTIN_FILTERS,
+  GPU_TEXTURE_PROC_COMMON_WGSL,
+  RENDER_WGSL_ASSETS,
+} from './render-wgsl-assets.js';
 export * from './skin-dual-quaternion';
+export { IBL_PREFILTER_PMREM_WGSL } from './srp-ibl-pmrem.js';
+export { PHYSICAL_ANISOTROPY_WGSL } from './srp-physical-anisotropy.js';
+export { PHYSICAL_CLEARCOAT_WGSL } from './srp-physical-clearcoat.js';
+export {
+  EYE_SHADING_WGSL,
+  HAIR_SHADING_WGSL,
+  PHYSICAL_CLOTH_WGSL,
+  PREINTEGRATED_SKIN_WGSL,
+  SUBSURFACE_SHADING_WGSL,
+} from './srp-physical-hair-eye-cloth.js';
+export { PHYSICAL_IRIDESCENCE_WGSL } from './srp-physical-iridescence.js';
+export { PHYSICAL_SHEEN_WGSL } from './srp-physical-sheen.js';
+export {
+  STANDARD_TRANSMISSION_WGSL,
+  THIN_TRANSLUCENT_WGSL,
+} from './srp-physical-transmission.js';
 export { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from './standard-output.js';
 export {
   buildStandardOutputKernelWgsl,
@@ -381,16 +408,10 @@ export {
   STANDARD_TONEMAP_CORE_WGSL,
   type StandardOutputKernelOptions,
 } from './standard-output-source.js';
-export {
-  SUBSURFACE_DIFFUSION_COMPACT_WGSL,
-  SUBSURFACE_DIFFUSION_WGSL,
-} from './subsurface-source.js';
 export { SURFACE_HOST_WGSL } from './surface-host-source.js';
 export * as surfaceWgsl from './surface-wgsl.js';
 export * from './texture-generator-source.js';
 export { TONEMAP_PARAMS_LAYOUT, TONEMAP_SHADER_MODE } from './tonemap.js';
-/** Renderer-owned TSR analysis and reconstruction programs. */
-export * from './tsr-source';
 export { materialShaderAxes, materialShaderHasVariants } from './types.js';
 export {
   buildComposedVariantFeatureKey,

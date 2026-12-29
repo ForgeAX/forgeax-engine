@@ -30,7 +30,7 @@ import {
 import {
   ensureReady,
   getCompilerFingerprint as verifiedCompilerFingerprint,
-} from '@forgeax/engine-render-wasm';
+} from '@forgeax/engine-render-wasm/composer';
 import { manifestMalformed } from '@forgeax/engine-shader';
 import {
   err,

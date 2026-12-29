@@ -1,28 +1,19 @@
 import type { CodecResult } from './errors.js';
 import { codecError } from './errors.js';
 import { getNativeCodecHost } from './native-host.js';
+import { attachCodecPluginDescriptor } from './plugin-descriptor.js';
 
 type ZstdDecompress = (dat: Uint8Array) => Uint8Array;
 
 /** How the decompressor is loaded. Overridable in tests via {@link _setZstdImporter}. */
 type ZstdImporter = () => Promise<ZstdDecompress>;
 
+// Default runtime decoder uses lightweight pure-JS fzstd (~7 KB) so builds
+// without an explicit `@forgeax/engine-codec/zstd-wasm` opt-in emit 0 B of
+// `@hpcc-js/wasm-zstd` (~246 KB).
 const defaultImporter: ZstdImporter = async () => {
-  try {
-    const { Zstd } = await import('@hpcc-js/wasm-zstd');
-    const decoder = await Zstd.load();
-    return (bytes) => {
-      if (bytes.length === 0) return new Uint8Array(0);
-      // Keep decoded output outside the growing WASM arena. Each session is synchronous.
-      decoder.resetDecompression();
-      const output = decoder.decompressChunk(bytes);
-      decoder.decompressEnd();
-      return output;
-    };
-  } catch {
-    // Hosts that cannot initialize WASM retain the existing pure-JS decoder.
-    return import('fzstd').then((mod) => mod.decompress);
-  }
+  const mod = await import('fzstd');
+  return mod.decompress;
 };
 
 let importer: ZstdImporter = defaultImporter;
@@ -257,4 +248,27 @@ export async function decodeDocumentText(bytes: Uint8Array): Promise<CodecResult
   } catch {
     return codecError('decompression-failed', { reason: 'document is not UTF-8 text' });
   }
+}
+
+/**
+ * Cordis descriptor plugin for the pure-JS `fzstd` Zstd decoder (0 B WASM).
+ */
+export function zstdDecoderPlugin() {
+  return attachCodecPluginDescriptor(
+    {
+      id: 'forgeax.codec.zstd',
+      displayName: 'Zstd Pure-JS Decoder',
+      realm: 'shared',
+      fallbackGroup: 'forgeax.codec.zstd',
+      priority: 1,
+      origin: 'engine',
+      summary: 'Lightweight pure-JS fzstd decompressor with zero WASM payload.',
+    },
+    {
+      name: 'codec-zstd',
+      apply() {
+        // Default decoder is already pure-JS fzstd and lazy-initialized on first payload.
+      },
+    },
+  );
 }

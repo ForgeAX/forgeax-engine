@@ -20,7 +20,6 @@ import { backendHeapEnv } from '../child-process.js';
 import { publicPageUrl } from '../live-bridge-url.js';
 import * as startupTiming from '../startup-timing.js';
 import { createDeferred } from '../target-requests.js';
-import type { BrowserCarrierAdapter } from '../tools/display-carrier.js';
 
 const snapshotFixture = vi.hoisted(() => ({ create: vi.fn() }));
 vi.mock('../run-snapshot.js', async (importOriginal) => ({
@@ -62,17 +61,6 @@ const fixtures = vi.hoisted(() => {
       },
     };
   };
-  const target = {
-    leaseId: 'live-lease-1',
-    targetId: 'live-target-1',
-    kind: 'browser-page',
-    surfaceId: 'live-surface-1',
-    run: { serviceId: 'live-service-1', runId: 'live-run-1' },
-    generation: 2,
-    width: 1280,
-    height: 720,
-    gpu: 'hardware' as const,
-  };
   const page = {
     waitForFunction: vi.fn(async () => ({ jsonValue: async () => true, dispose: async () => {} })),
     evaluate: vi.fn(async (): Promise<unknown> => undefined),
@@ -90,9 +78,7 @@ const fixtures = vi.hoisted(() => {
     close: vi.fn(async () => undefined),
     report: vi.fn(() => ({
       backend: 'hardware' as const,
-      carrier: 'borrowed' as 'borrowed' | 'private-browser',
-      carrierTarget: target as typeof target | undefined,
-      carrierFallbackReason: undefined as string | undefined,
+      carrier: 'private-browser' as const,
       pageErrors: [],
       consoleErrors: [] as string[],
     })),
@@ -136,7 +122,6 @@ const fixtures = vi.hoisted(() => {
     async (_root?: string, _paths?: readonly string[]) => 'fixture-inputs',
   );
   return {
-    target,
     page,
     frame,
     session,
@@ -238,7 +223,6 @@ function startCarrierDaemon(root: string, port: number, signal: AbortSignal) {
     notifyReady = resolve;
   });
   const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
-    carrier: {} as BrowserCarrierAdapter,
     signal,
     onReady: notifyReady,
   });
@@ -256,15 +240,13 @@ beforeEach(() => {
   fixtures.browser.open.mockImplementation(async () => fixtures.session);
   fixtures.session.report.mockImplementation(() => ({
     backend: 'hardware' as const,
-    carrier: 'borrowed' as const,
-    carrierTarget: fixtures.target,
-    carrierFallbackReason: undefined,
+    carrier: 'private-browser' as const,
     pageErrors: [],
     consoleErrors: [],
   }));
 });
 
-describe('live DevKit borrowed carrier boundary', () => {
+describe('live DevKit owner lifecycle boundary', () => {
   it.each([
     undefined,
     '0',
@@ -329,9 +311,7 @@ describe('live DevKit borrowed carrier boundary', () => {
     const root = await mkdtemp(join(tmpdir(), 'forgeax-live-verify-'));
     const port = await freePort();
     await mkdir(join(root, '.forgeax'));
-    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
-    });
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {});
     let worldIdentity = 'verified-world';
     const capabilities = Object.fromEntries(
       EXECUTION_CAPABILITY_NAMES.map((name) => [name, { available: true, reason: 'observed' }]),
@@ -471,7 +451,6 @@ describe('live DevKit borrowed carrier boundary', () => {
     const port = await freePort();
     await mkdir(join(root, '.forgeax'), { recursive: true });
     const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
       rhiCapture: true,
     });
     let bridge: WebSocket | undefined;
@@ -638,9 +617,7 @@ describe('live DevKit borrowed carrier boundary', () => {
       // Browser capture publishes the page URL without the owner token.
       url: publicPageUrl((options as { serverUrl: string }).serverUrl),
     }));
-    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
-    });
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'));
     const sockets: WebSocket[] = [];
     const page = (url: string) => bridgePage(url, sockets);
     fixtures.page.evaluate.mockResolvedValue('2');
@@ -695,9 +672,7 @@ describe('live DevKit borrowed carrier boundary', () => {
     const root = await mkdtemp(join(tmpdir(), 'forgeax-live-bridge-takeover-'));
     const port = await freePort();
     await mkdir(join(root, '.forgeax'), { recursive: true });
-    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
-    });
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'));
     const sockets: WebSocket[] = [];
     fixtures.page.evaluate.mockResolvedValue('2');
     try {
@@ -758,12 +733,10 @@ describe('live DevKit borrowed carrier boundary', () => {
     );
     const lifetime = new AbortController();
     let closed: Promise<void> | undefined;
-    const carrier = {} as BrowserCarrierAdapter;
     try {
       const started = await startLiveDev(root, {
         headless: false,
         inProcess: {
-          carrier,
           signal: lifetime.signal,
           onStart: (value) => {
             closed = value;
@@ -777,7 +750,7 @@ describe('live DevKit borrowed carrier boundary', () => {
           detail: { status: { phase: 'waiting', pid: process.pid } },
         },
       });
-      expect(fixtures.browser.open.mock.calls[0]?.[0]).toMatchObject({ carrier, headless: false });
+      expect(fixtures.browser.open.mock.calls[0]?.[0]).toMatchObject({ headless: false });
       const ownerStarted = vi.fn();
       expect(
         await startLiveDev(root, {
@@ -802,7 +775,7 @@ describe('live DevKit borrowed carrier boundary', () => {
     }
   });
 
-  it('returns when stopped while the borrowed browser is still opening', async () => {
+  it('returns when stopped while the browser is still opening', async () => {
     const root = await mkdtemp(join(tmpdir(), 'forgeax-live-stop-opening-'));
     const port = await freePort();
     await mkdir(join(root, '.forgeax'), { recursive: true });
@@ -816,9 +789,7 @@ describe('live DevKit borrowed carrier boundary', () => {
       return fixtures.session;
     });
     let finished = false;
-    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
-    }).then(() => {
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json')).then(() => {
       finished = true;
     });
     try {
@@ -853,9 +824,7 @@ describe('live DevKit borrowed carrier boundary', () => {
     });
     const evaluate = fixtures.page.evaluate.getMockImplementation();
     fixtures.page.evaluate.mockResolvedValue('2');
-    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
-    });
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'));
     const bridge = reconnectingBridge(port, (message) =>
       message.type === 'status' ? { worldIdentity: 'port-replacement' } : {},
     );
@@ -902,14 +871,12 @@ describe('live DevKit borrowed carrier boundary', () => {
   });
 
   it('keeps the control owner stable while assigning the project child an ephemeral port', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'forgeax-live-carrier-'));
-    const carrier = {} as BrowserCarrierAdapter;
+    const root = await mkdtemp(join(tmpdir(), 'forgeax-live-owner-'));
     const port = await freePort();
     await mkdir(join(root, '.forgeax'), { recursive: true });
     const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
     const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
-      carrier,
-      carrierRun: fixtures.target.run,
+      headless: false,
     });
     try {
       await vi.waitFor(() => expect(fixtures.browser.open).toHaveBeenCalledTimes(1), {
@@ -917,9 +884,6 @@ describe('live DevKit borrowed carrier boundary', () => {
       });
       const openOptions = fixtures.browser.open.mock.calls[0]?.[0];
       expect(openOptions).toMatchObject({
-        carrier,
-        carrierRun: fixtures.target.run,
-        carrierGeneration: fixtures.target.generation,
         headless: false,
       });
       const projectEnv = fixtures.spawn.mock.calls[0]?.[2]?.env;
@@ -940,82 +904,19 @@ describe('live DevKit borrowed carrier boundary', () => {
         value: {
           endpoint: `http://127.0.0.1:${port}`,
           pid: process.pid,
-          carrier: 'borrowed',
-          carrierTarget: fixtures.target,
+          carrier: 'private-browser',
           backend: 'hardware',
         },
-      });
-      expect(fixtures.page.bringToFront).not.toHaveBeenCalled();
-      await request(port, '/stop', 'POST');
-      await daemon;
-      expect(fixtures.session.close).toHaveBeenCalled();
-      expect(fixtures.browser.close).toHaveBeenCalled();
-      expect(exit).not.toHaveBeenCalled();
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it('retains foregrounding for the private-browser fallback', async () => {
-    fixtures.session.report.mockReturnValueOnce({
-      backend: 'hardware' as const,
-      carrier: 'private-browser' as const,
-      carrierTarget: undefined,
-      carrierFallbackReason: 'display host did not admit the run',
-      pageErrors: [],
-      consoleErrors: [],
-    });
-    const root = await mkdtemp(join(tmpdir(), 'forgeax-live-private-browser-'));
-    const port = await freePort();
-    await mkdir(join(root, '.forgeax'), { recursive: true });
-    const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
-    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'));
-    try {
-      await vi.waitFor(() => expect(fixtures.browser.open).toHaveBeenCalledTimes(1), {
-        timeout: 5_000,
       });
       await vi.waitFor(() => expect(fixtures.page.bringToFront).toHaveBeenCalledTimes(1), {
         timeout: 5_000,
       });
       await request(port, '/stop', 'POST');
       await daemon;
+      expect(fixtures.session.close).toHaveBeenCalled();
+      expect(fixtures.browser.close).toHaveBeenCalled();
       expect(exit).not.toHaveBeenCalled();
     } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it('observes the execution frame while keeping the owner page untouched', async () => {
-    fixtures.session.execution = {
-      kind: 'frame',
-      ownerPage: fixtures.page,
-      realm: fixtures.frame,
-      surfaceSelector: '#display-frame',
-    } as never;
-    const root = await mkdtemp(join(tmpdir(), 'forgeax-live-frame-'));
-    const carrier = {} as BrowserCarrierAdapter;
-    const port = await freePort();
-    await mkdir(join(root, '.forgeax'), { recursive: true });
-    const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
-    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
-      carrier,
-      carrierRun: fixtures.target.run,
-    });
-    try {
-      await vi.waitFor(() => expect(fixtures.browser.open).toHaveBeenCalledTimes(1), {
-        timeout: 5_000,
-      });
-      await vi.waitFor(() => expect(fixtures.frame.waitForFunction).toHaveBeenCalled(), {
-        timeout: 5_000,
-      });
-      expect(fixtures.page.waitForFunction).not.toHaveBeenCalled();
-      expect(fixtures.frame.evaluate).toHaveBeenCalled();
-      expect(fixtures.page.evaluate).not.toHaveBeenCalled();
-      await request(port, '/stop', 'POST');
-      await daemon;
-      expect(exit).not.toHaveBeenCalled();
-    } finally {
-      fixtures.session.execution = undefined;
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -1059,9 +960,7 @@ describe('live observation diagnostics', () => {
     const port = await freePort();
     await mkdir(join(root, '.forgeax'), { recursive: true });
     fixtures.page.evaluate.mockResolvedValue(2);
-    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
-    });
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'));
     await vi.waitFor(() => expect(fixtures.browser.open).toHaveBeenCalledOnce());
     const failure = {
       code: 'app-not-started',
@@ -1155,7 +1054,6 @@ describe('live readiness waiting', () => {
       return fixtures.child;
     });
     const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
       onReady: (status) => {
         readyStatus = status;
       },
@@ -1223,9 +1121,7 @@ describe('live readiness waiting', () => {
       }
       return fixtures.child;
     });
-    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
-    });
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {});
     const bridge = reconnectingBridge(port, (message) =>
       message.type === 'status' ? { worldIdentity: 'coalesce-world' } : {},
     );
@@ -1299,9 +1195,7 @@ describe('live readiness waiting', () => {
       );
       return { jsonValue: async () => true, dispose: async () => {} };
     });
-    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
-    });
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {});
     const bridge = reconnectingBridge(port, (message) =>
       message.type === 'status' ? { worldIdentity: 'idempotent-world' } : {},
     );
@@ -1382,9 +1276,7 @@ describe('live readiness waiting', () => {
       let faultLatched = true;
       fixtures.session.report.mockImplementation(() => ({
         backend: 'hardware' as const,
-        carrier: 'borrowed' as const,
-        carrierTarget: fixtures.target,
-        carrierFallbackReason: undefined,
+        carrier: 'private-browser' as const,
         pageErrors: [],
         consoleErrors: [],
         ...(faultLatched
@@ -1498,9 +1390,7 @@ describe('live readiness waiting', () => {
       });
       return mockChild as unknown as typeof fixtures.child;
     });
-    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
-    });
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {});
     const bridge = reconnectingBridge(port, (message) =>
       message.type === 'status' ? { worldIdentity: 'conflict-recovered-world' } : {},
     );
@@ -1562,7 +1452,6 @@ describe('live readiness waiting', () => {
       return fixtures.child;
     });
     const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
       onReady: (status) => {
         readyStatus = status;
       },
@@ -1609,9 +1498,7 @@ describe('live readiness waiting', () => {
       runtime: { engineFrameId: 3 },
       pixels: { width: 2, height: 2, rendered: true },
     });
-    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
-    });
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'));
     const bridge = reconnectingBridge(port, (message) => {
       if (message.type === 'status') return { worldIdentity: 'wait-world' };
       const code = message.code ?? '';
@@ -1742,7 +1629,6 @@ describe('live readiness waiting', () => {
     let readyStatus: { phase: string } | undefined;
     let bridge: ReturnType<typeof reconnectingBridge> | undefined;
     const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
       onReady: (status) => {
         readyStatus = status;
         bridge = reconnectingBridge(port, (message) =>
@@ -1841,7 +1727,6 @@ describe('live readiness waiting guards', () => {
       },
     };
     const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
-      carrier: {} as BrowserCarrierAdapter,
       rhiCapture,
       onReady: () => published.resolve(),
     });

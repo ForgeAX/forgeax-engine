@@ -226,7 +226,7 @@ export function InspectorForm({
 }) {
   const resolved = groups ?? inspectorFormGroupsFromInspection(
     inspection,
-    identityTitle === undefined ? {} : { identityTitle },
+    { ...(identityTitle === undefined ? {} : { identityTitle }), locale },
   ) as InspectorFormGroup[];
   if (resolved.length === 0) return empty ?? null;
   return (

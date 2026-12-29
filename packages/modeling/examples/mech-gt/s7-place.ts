@@ -102,7 +102,7 @@ if (only.size === 0 || only.has('mechanisms')) {
     const axis = unit(mech.axis as V3);
     const pin = mech.id.includes('-r-') && mech.kind === 'hinge' ? scale(axis, -1) : axis;
     const moved = mech.moves.find((m) => names.has(m)) as string;
-    const b = s7.model.bounds((await import('@forgeax/engine-modeling')).sel.tag(`part:${moved}`));
+    const b = s7.model.bounds((await import('@forgeax/engine-modeling/edit')).sel.tag(`part:${moved}`));
     if (!b.ok) throw b.error;
     const center = scale(add(b.value.min, b.value.max), 0.5);
     const moving = across(sub(center, mech.anchor), axis);

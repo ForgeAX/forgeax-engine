@@ -8,6 +8,7 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { createApp } from '../browser';
@@ -32,7 +33,7 @@ it('presents 60 real WebGL2 frames with the portable histogram exposure plan', {
   canvas.addEventListener('forgeax:frame-completed', observe);
   const created = await createApp(
     canvas,
-    { renderBackend: 'webgl2' },
+    { renderBackend: 'webgl2', renderPlugins: [standard3dBrowserPlugin()] },
     {
       shaderManifestUrl: '/shaders/manifest.json',
     },
@@ -82,7 +83,7 @@ it('presents 60 real WebGL2 frames with the portable histogram exposure plan', {
       // Numeric exposure stays on the GPU; inspection never invents a CPU estimate.
       actual: null,
       actualState: 'gpu-resident',
-      cost: { histogramBytes: 1024, passCount: 4, physicalPassCount: 4 },
+      cost: { histogramBytes: 256, passCount: 4, physicalPassCount: 4 },
       receipt: { committed: true },
     });
     expect(output.autoExposure?.recentFailure).toBeUndefined();
@@ -107,7 +108,7 @@ it('completes hidden WebGL2 preparation through the direct Unlit shadow path', {
   document.body.append(canvas);
   const created = await createApp(
     canvas,
-    { renderBackend: 'webgl2' },
+    { renderBackend: 'webgl2', renderPlugins: [standard3dBrowserPlugin()] },
     {
       shaderManifestUrl: '/shaders/manifest.json',
     },

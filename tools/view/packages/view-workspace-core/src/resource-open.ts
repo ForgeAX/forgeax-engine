@@ -168,6 +168,37 @@ export function selectWorkspaceResourcePreview(snapshot: WorkspaceState | null |
     && entry.target.generation === requested.generation);
 }
 
+/**
+ * Stable freshness token for one asset in an open viewer/details tab.
+ * Advances whenever catalog epoch, ready preparation generation, live catalog
+ * revision/publication/digest, or bound preview publication changes.
+ */
+export function workspaceAssetFreshnessKey(
+  snapshot: WorkspaceState | null | undefined,
+  guid: string | undefined,
+): string {
+  if (!snapshot) return '';
+  const asset = guid ? snapshot.assets?.find(entry => entry.guid === guid) : undefined;
+  const preview = guid ? selectWorkspaceResourcePreview(snapshot, guid) : undefined;
+  const preparation = snapshot.projectStatus?.preparation as
+    | { stage?: string; generation?: number; updatedAt?: number }
+    | undefined;
+  const readyGen = preparation?.stage === 'ready'
+    ? (preparation.generation ?? preparation.updatedAt ?? null)
+    : null;
+  return JSON.stringify([
+    snapshot.catalogEpoch ?? null,
+    readyGen,
+    asset?.revision ?? null,
+    asset?.publicationId ?? null,
+    asset?.packageUrl ?? null,
+    asset?.ddc?.desiredKey ?? null,
+    asset?.lifecycle ?? null,
+    preview?.assetBinding?.publication?.generation ?? null,
+    preview?.assetBinding?.publication?.digest ?? null,
+  ]);
+}
+
 function openRequestSequence(request: WorkspaceOpenRequest | null | undefined) {
   return request && Number.isSafeInteger(request.sequence) ? request.sequence : 0;
 }

@@ -34,6 +34,7 @@ if (!checkout) {
   }
 }
 const temporary = await mkdtemp(join(tmpdir(), 'view-runtime-engine-'));
+process.env.FORGEAX_DATA_HOME ||= join(temporary, 'data-home');
 const projectRoot = join(temporary, 'game');
 const evidence = resolve(process.env.FORGEAX_EVIDENCE_DIR ?? '/tmp/runtime-content-engine');
 const language = process.env.FORGEAX_RUNTIME_PACK_LANGUAGE ?? 'js';
@@ -266,7 +267,7 @@ try {
   await page.getByRole('tab').filter({ hasText: /^Scene/ }).click();
   await page.getByRole('dialog', { name: 'Open project', exact: true }).waitFor();
   await page.getByLabel('Project path', { exact: true }).fill(projectRoot);
-  await page.getByRole('button', { name: 'Next', exact: true }).click();
+  await page.getByRole('button', { name: /^(Next|Open project)$/ }).click();
   phase = 'project';
   game = await projectDocument(page);
   const projectSurface = page.frameLocator('iframe[data-forgeax-project-document]');

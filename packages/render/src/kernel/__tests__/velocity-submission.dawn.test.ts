@@ -1,6 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   buildFrameModel,
   decodeEncodedVelocityWord,
@@ -30,6 +31,7 @@ it('preserves rigid velocity on retry after submit failure, nested batch abort, 
     submitFault: () => (reject ? { code: 'rejected-velocity-frame' } : undefined),
   });
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba8unorm',
     autoSyncAssets: true,

@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
+import { createFixturePng } from './fixture-png.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const output = resolve(process.env.FORGEAX_EVIDENCE_DIR ?? '/tmp/inspector-asset-thumbnails');
@@ -14,9 +15,11 @@ const temporary = await mkdtemp(resolve(tmpdir(), 'view-inspector-thumbnails-'))
 let browser, server;
 try {
   await mkdir(output, { recursive: true });
-  const previews = await Promise.all(['astral-bloom', 'fantasy-azure'].map(async name =>
-    `data:image/png;base64,${(await readFile(resolve(root, `packages/view-components/src/story-assets/${name}.png`))).toString('base64')}`));
-  await build({ absWorkingDir: root, entryPoints: ['test/fixtures/mesh-inspector-ui.tsx'], outfile: resolve(temporary, 'ui.js'), bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
+  const previews = [
+    createFixturePng(128, 128, [146, 108, 224]),
+    createFixturePng(128, 128, [48, 132, 224]),
+  ].map(bytes => `data:image/png;base64,${bytes.toString('base64')}`);
+  await build({ absWorkingDir: root, entryPoints: ['__tests__/fixtures/mesh-inspector-ui.tsx'], outfile: resolve(temporary, 'ui.js'), bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
   server = createServer(async (request, response) => {
     if (request.url === '/') {
       response.setHeader('content-type', 'text/html');

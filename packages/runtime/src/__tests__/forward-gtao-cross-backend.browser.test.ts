@@ -5,6 +5,7 @@ import {
   AmbientOcclusion,
   DEFAULT_STANDARD_PROFILE,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
@@ -127,6 +128,7 @@ async function captureFragment(backendKind: FragmentCapture['backend']): Promise
   }
   const profiler = createProfiler();
   const assemblyResult = await createKernelCompatRenderer(canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     renderBackend: backendKind === 'webgpu' ? 'webgpu' : 'webgl2',
     standardProfile: {
       ...DEFAULT_STANDARD_PROFILE,

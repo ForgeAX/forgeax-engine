@@ -2,6 +2,7 @@ import { defineSystem } from "@forgeax/engine-ecs";
 import { halfFloat } from '@forgeax/engine/math';
 import { FORGEAX_FRAME_SUBMITTED_EVENT, type BrowserFrameSubmitted } from '@forgeax/engine-app';
 import { createApp } from '@forgeax/engine-app/browser';
+import { standard3dBrowserPlugin } from '@forgeax/engine/render-kernel/plugins/standard-3d-browser';
 import { AUTO_EXPOSURE_TAA_FIXTURE } from '@forgeax/apps-shared/auto-exposure-fixture';
 import { configureRuntimeAssetCatalog, createRuntimeAssetImportTransport, runtimeBinding } from '@forgeax/apps-shared/asset-runtime-config';
 import { Time, Update } from '@forgeax/engine-ecs';
@@ -136,7 +137,7 @@ if (lightweightSmoke && !isColorGradingCase) {
 
 const timingProfiler = createProfiler();
 
-const created = await createApp(canvas, { ...(timingCaptureEnabled
+const created = await createApp(canvas, { renderPlugins: [standard3dBrowserPlugin()], ...(timingCaptureEnabled
     ? {
         gpuPassTiming: { maxPassesPerFrame: 64, maxFramesInFlight: 8, retentionFrames: 8 },
         profiler: timingProfiler,

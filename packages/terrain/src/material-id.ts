@@ -65,11 +65,11 @@ export function cookTerrainIds(
       'maxWeightError',
       'finite total-variation budget in [0,1]',
     );
-  if (source.layers.some((layer) => layer.blend !== 'weight'))
+  if (source.layers.some((layer) => layer.blend !== 'weight' && layer.blend !== 'height'))
     return terrainFailure(
       'terrain-layer-invalid',
       'materialEncoding',
-      'ID specialization accepts pure weight layers; height and ordered alpha retain the ordinary Landscape route',
+      'ID specialization accepts weight and height-blended layers; ordered alpha retains the weights route',
     );
   let zero = false,
     nonzero = false;

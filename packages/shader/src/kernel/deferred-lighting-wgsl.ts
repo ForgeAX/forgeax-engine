@@ -1,4 +1,4 @@
-import { PIPELINE_WGSL_ASSETS } from './shader-deps.js';
+import { DEFERRED_LIGHTING_WGSL_ASSETS } from './wgsl-slices/deferred-lighting.js';
 // Authoritative Deferred Lighting WGSL builder (`P1-3`, aligned with
 // `packages/shader/src/standard-deferred-lighting.wgsl` and `scene_gpu.rs` Group 1/2):
 // - Reverse-Z 3-typed-array shadows (`t_shadow_csm`, `t_shadow_spot`, gated `t_shadow_point`)
@@ -15,7 +15,7 @@ import { PIPELINE_WGSL_ASSETS } from './shader-deps.js';
 
 import {
   CAPSULE_SHADOW_WGSL,
-  PREINTEGRATED_SKIN_WGSL,
+  getPhysicalMaterialWgsl,
   STANDARD_GBUFFER_WGSL,
 } from './shader-deps.js';
 import {
@@ -36,10 +36,8 @@ import {
   kernelWgslApplyFog,
 } from './shared-pbr-wgsl.js';
 
-const DEFERRED_STANDARD_GBUFFER_WGSL = STANDARD_GBUFFER_WGSL.replace(
-  /^\s*#define_import_path\s+[^\n]*\n?/,
-  '',
-);
+const DEFERRED_STANDARD_GBUFFER_WGSL = /*#__PURE__*/ (() =>
+  STANDARD_GBUFFER_WGSL.replace(/^\s*#define_import_path\s+[^\n]*\n?/, ''))();
 
 export interface KernelDeferredLightingOptions {
   readonly directionalShadow?: 'virtual' | 'cascaded' | undefined;
@@ -64,6 +62,8 @@ export interface KernelDeferredLightingOptions {
   readonly singleLightScreenMask?: boolean | undefined;
   /** Optional custom fragment entry point override. */
   readonly fragmentEntryPoint?: string | undefined;
+  /** Optional explicit preintegrated skin WGSL override (defaults to registered physical extension). */
+  readonly preintegratedSkinWgsl?: string | undefined;
 }
 
 interface DeferredOutputSignature {
@@ -106,11 +106,12 @@ function buildDeferredOutputSignature(
       zeroReturn:
         'DeferredLightingReflSssOut(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0))',
       outStruct:
-        PIPELINE_WGSL_ASSETS['lighting/deferred/out-struct-deferred-lighting-refl-sss-out'],
-      finalReturn: PIPELINE_WGSL_ASSETS['lighting/deferred/final-return-subsurface'].replaceAll(
-        '__FX_TPL_0__',
-        String(fogGuard),
-      ),
+        DEFERRED_LIGHTING_WGSL_ASSETS[
+          'lighting/deferred/out-struct-deferred-lighting-refl-sss-out'
+        ],
+      finalReturn: DEFERRED_LIGHTING_WGSL_ASSETS[
+        'lighting/deferred/final-return-subsurface'
+      ].replaceAll('__FX_TPL_0__', String(fogGuard)),
     };
   }
   if (withSubsurface) {
@@ -118,11 +119,11 @@ function buildDeferredOutputSignature(
       entryName,
       returnType: 'DeferredLightingSssOut',
       zeroReturn: 'DeferredLightingSssOut(vec4<f32>(0.0), vec4<f32>(0.0))',
-      outStruct: PIPELINE_WGSL_ASSETS['lighting/deferred/out-struct-deferred-lighting-sss-out'],
-      finalReturn: PIPELINE_WGSL_ASSETS['lighting/deferred/final-return-world-pos'].replaceAll(
-        '__FX_TPL_0__',
-        String(fogGuard),
-      ),
+      outStruct:
+        DEFERRED_LIGHTING_WGSL_ASSETS['lighting/deferred/out-struct-deferred-lighting-sss-out'],
+      finalReturn: DEFERRED_LIGHTING_WGSL_ASSETS[
+        'lighting/deferred/final-return-world-pos'
+      ].replaceAll('__FX_TPL_0__', String(fogGuard)),
     };
   }
   if (withReflections) {
@@ -130,8 +131,9 @@ function buildDeferredOutputSignature(
       entryName,
       returnType: 'DeferredLightingReflOut',
       zeroReturn: 'DeferredLightingReflOut(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0))',
-      outStruct: PIPELINE_WGSL_ASSETS['lighting/deferred/out-struct-deferred-lighting-refl-out'],
-      finalReturn: PIPELINE_WGSL_ASSETS[
+      outStruct:
+        DEFERRED_LIGHTING_WGSL_ASSETS['lighting/deferred/out-struct-deferred-lighting-refl-out'],
+      finalReturn: DEFERRED_LIGHTING_WGSL_ASSETS[
         'lighting/deferred/final-return-build-deferred-output-signature'
       ].replaceAll('__FX_TPL_0__', String(fogGuard)),
     };
@@ -141,7 +143,7 @@ function buildDeferredOutputSignature(
     returnType: '@location(0) vec4<f32>',
     zeroReturn: 'vec4<f32>(0.0)',
     outStruct: '',
-    finalReturn: PIPELINE_WGSL_ASSETS[
+    finalReturn: DEFERRED_LIGHTING_WGSL_ASSETS[
       'lighting/deferred/final-return-deferred-lighting'
     ].replaceAll('__FX_TPL_0__', String(fogGuard)),
   };
@@ -167,17 +169,17 @@ function buildDeferredOptionalGroup1Wgsl(
       '@group(1) @binding(14) var<storage, read> s_capsule_tiles: array<u32>;',
     );
     helpers.push(
-      PIPELINE_WGSL_ASSETS['lighting/deferred/capsule-shadow-call'].replaceAll(
+      DEFERRED_LIGHTING_WGSL_ASSETS['lighting/deferred/capsule-shadow-call'].replaceAll(
         '__FX_TPL_0__',
         String(CAPSULE_SHADOW_WGSL),
       ),
     );
-    capsuleShadowCall = PIPELINE_WGSL_ASSETS['lighting/deferred/world-pos'];
+    capsuleShadowCall = DEFERRED_LIGHTING_WGSL_ASSETS['lighting/deferred/world-pos'];
   }
 
   if (directDfgLut) {
     bindings.push('@group(1) @binding(16) var t_direct_dfg_lut: texture_2d<f32>;');
-    helpers.push(PIPELINE_WGSL_ASSETS['lighting/deferred/direct-dfg']);
+    helpers.push(DEFERRED_LIGHTING_WGSL_ASSETS['lighting/deferred/direct-dfg']);
     dfgLookupExpr =
       'deferred_direct_dfg(roughness, ndotv, !is_compact && (packed_normal.x & STANDARD_GBUFFER_V2_DIRECT_DFG_BIT) != 0u)';
   }
@@ -311,7 +313,19 @@ fn vs_standard_deferred(@builtin(vertex_index) idx: u32) -> VsOut {
     ? '(lf_screen_mask * kernel_light_modifiers_only(i, light, world_pos))'
     : 'kernel_light_modulation(i, light, world_pos)';
 
-  return PIPELINE_WGSL_ASSETS['lighting/deferred/point-shadow-binding']
+  const skinWgsl = String(
+    options.preintegratedSkinWgsl ?? getPhysicalMaterialWgsl().preintegratedSkin ?? '',
+  );
+  const rawLighting = DEFERRED_LIGHTING_WGSL_ASSETS['lighting/deferred/point-shadow-binding'];
+  const lightingTpl = skinWgsl
+    ? rawLighting
+    : rawLighting
+        .replace(
+          'setSubsurfaceMaterial(colored_sss_color, colored_sss_opacity, mat_ao, colored_sss_preintegrated);',
+          '/* subsurface plugin disabled */',
+        )
+        .replace('subsurfaceTransmission(dot(n, l), dot(v, l), sss_optical)', 'vec3<f32>(0.0)');
+  return lightingTpl
     .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
     .replaceAll('__FX_TPL_1__', String(KERNEL_SCENE_OBJECT))
     .replaceAll('__FX_TPL_2__', String(KERNEL_PLANAR_REFLECTION_STRUCT_WGSL))
@@ -324,7 +338,7 @@ fn vs_standard_deferred(@builtin(vertex_index) idx: u32) -> VsOut {
     .replaceAll('__FX_TPL_10__', String(KERNEL_WGSL_EVAL_VIEW_LIGHT_PROBES))
     .replaceAll('__FX_TPL_11__', String(reflectionProbesWgsl))
     .replaceAll('__FX_TPL_12__', String(DEFERRED_STANDARD_GBUFFER_WGSL))
-    .replaceAll('__FX_TPL_13__', String(PREINTEGRATED_SKIN_WGSL))
+    .replaceAll('__FX_TPL_13__', skinWgsl)
     .replaceAll('__FX_TPL_14__', String(KERNEL_WGSL_HDR_GUARD))
     .replaceAll('__FX_TPL_15__', String(kernelWgslApplyFog('u_view', 'apply_view_fog', true)))
     .replaceAll('__FX_TPL_16__', String(optG1.helpersWgsl))
@@ -347,8 +361,8 @@ fn vs_standard_deferred(@builtin(vertex_index) idx: u32) -> VsOut {
     .replaceAll(
       '__FX_TPL_28__',
       options.directionalShadow === 'virtual'
-        ? PIPELINE_WGSL_ASSETS['lighting/deferred/directional-vsm']
-        : PIPELINE_WGSL_ASSETS['lighting/deferred/directional-csm'],
+        ? DEFERRED_LIGHTING_WGSL_ASSETS['lighting/deferred/directional-vsm']
+        : DEFERRED_LIGHTING_WGSL_ASSETS['lighting/deferred/directional-csm'],
     )
     .replaceAll('__FX_TPL_29__', vertexBlock)
     .replaceAll('__FX_TPL_30__', lightLoopHeader)
@@ -357,63 +371,72 @@ fn vs_standard_deferred(@builtin(vertex_index) idx: u32) -> VsOut {
     .replaceAll('__FX_TPL_33__', singleLightScreenMask ? 'DeferredSingleLightVsOut' : 'VsOut');
 }
 
-export const WGSL_KERNEL_DEFERRED_LIGHTING = buildKernelDeferredLightingWgsl({
+export const WGSL_KERNEL_DEFERRED_LIGHTING = /*#__PURE__*/ buildKernelDeferredLightingWgsl({
   withReflections: false,
   withSubsurface: false,
 });
-export const WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS = buildKernelDeferredLightingWgsl({
-  withReflections: true,
-  withSubsurface: false,
-});
-export const WGSL_KERNEL_DEFERRED_LIGHTING_SUBSURFACE = buildKernelDeferredLightingWgsl({
-  withReflections: false,
-  withSubsurface: true,
-});
-export const WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS_SUBSURFACE = buildKernelDeferredLightingWgsl(
-  {
+export const WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS =
+  /*#__PURE__*/ buildKernelDeferredLightingWgsl({
+    withReflections: true,
+    withSubsurface: false,
+  });
+export const WGSL_KERNEL_DEFERRED_LIGHTING_SUBSURFACE =
+  /*#__PURE__*/ buildKernelDeferredLightingWgsl({
+    withReflections: false,
+    withSubsurface: true,
+  });
+export const WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS_SUBSURFACE =
+  /*#__PURE__*/ buildKernelDeferredLightingWgsl({
     withReflections: true,
     withSubsurface: true,
-  },
-);
-export const WGSL_KERNEL_DEFERRED_LIGHTING_NO_EXTRAS = buildKernelDeferredLightingWgsl({
-  withReflections: false,
-  withSubsurface: false,
-  forwardExtras: false,
-});
-export const WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS_NO_EXTRAS = buildKernelDeferredLightingWgsl({
-  withReflections: true,
-  withSubsurface: false,
-  forwardExtras: false,
-});
-export const WGSL_KERNEL_DEFERRED_LIGHTING_SUBSURFACE_NO_EXTRAS = buildKernelDeferredLightingWgsl({
-  withReflections: false,
-  withSubsurface: true,
-  forwardExtras: false,
-});
+  });
+export const WGSL_KERNEL_DEFERRED_LIGHTING_NO_EXTRAS =
+  /*#__PURE__*/ buildKernelDeferredLightingWgsl({
+    withReflections: false,
+    withSubsurface: false,
+    forwardExtras: false,
+  });
+export const WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS_NO_EXTRAS =
+  /*#__PURE__*/ buildKernelDeferredLightingWgsl({
+    withReflections: true,
+    withSubsurface: false,
+    forwardExtras: false,
+  });
+export const WGSL_KERNEL_DEFERRED_LIGHTING_SUBSURFACE_NO_EXTRAS =
+  /*#__PURE__*/ buildKernelDeferredLightingWgsl({
+    withReflections: false,
+    withSubsurface: true,
+    forwardExtras: false,
+  });
 export const WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS_SUBSURFACE_NO_EXTRAS =
-  buildKernelDeferredLightingWgsl({
+  /*#__PURE__*/ buildKernelDeferredLightingWgsl({
     withReflections: true,
     withSubsurface: true,
     forwardExtras: false,
   });
 
-export const WGSL_KERNEL_DEFERRED_LIGHTING_NO_POINT_SHADOW = buildKernelDeferredLightingWgsl({
-  withReflections: false,
-  withSubsurface: false,
-  pointShadow: false,
-});
-export const WGSL_KERNEL_DEFERRED_LIGHTING_LTC_MANUAL = buildKernelDeferredLightingWgsl({
-  withReflections: false,
-  withSubsurface: false,
-  ltcManualBilinear: true,
-});
-export const WGSL_KERNEL_DEFERRED_LIGHTING_UNFOGGED = buildKernelDeferredLightingWgsl({
-  withReflections: false,
-  withSubsurface: false,
-  unfoggedOpaque: true,
-});
-export const WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS_UNFOGGED = buildKernelDeferredLightingWgsl({
-  withReflections: true,
-  withSubsurface: false,
-  unfoggedOpaque: true,
-});
+export const WGSL_KERNEL_DEFERRED_LIGHTING_NO_POINT_SHADOW =
+  /*#__PURE__*/ buildKernelDeferredLightingWgsl({
+    withReflections: false,
+    withSubsurface: false,
+    pointShadow: false,
+  });
+export const WGSL_KERNEL_DEFERRED_LIGHTING_LTC_MANUAL =
+  /*#__PURE__*/ buildKernelDeferredLightingWgsl({
+    withReflections: false,
+    withSubsurface: false,
+    ltcManualBilinear: true,
+  });
+export const WGSL_KERNEL_DEFERRED_LIGHTING_UNFOGGED = /*#__PURE__*/ buildKernelDeferredLightingWgsl(
+  {
+    withReflections: false,
+    withSubsurface: false,
+    unfoggedOpaque: true,
+  },
+);
+export const WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS_UNFOGGED =
+  /*#__PURE__*/ buildKernelDeferredLightingWgsl({
+    withReflections: true,
+    withSubsurface: false,
+    unfoggedOpaque: true,
+  });

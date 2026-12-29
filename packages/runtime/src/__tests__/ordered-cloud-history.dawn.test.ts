@@ -7,12 +7,13 @@ import {
   MeshFilter,
   MeshRenderer,
   VolumetricCloudLayer,
+  VolumetricCloudRendering,
 } from '@forgeax/engine-render';
-import { cloudMaterialKind } from '@forgeax/engine-render/authoring';
+import { cloudSyncPlugin } from '@forgeax/engine-render/cloud';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { testAssets } from './helpers/runtime-assets';
+import { constantVolume } from './helpers/volume-material';
 import {
   countRgbDifferences,
   createGpuRendererFixture,
@@ -22,39 +23,27 @@ import {
 it('submits current cloud transport and history through ordered Forward and Deferred views', {
   timeout: 180_000,
 }, async () => {
+  cloudSyncPlugin.install();
   const width = 64;
   const height = 48;
   const fixture = await createGpuRendererFixture({ width, height });
   const { renderer, device } = fixture;
-  const world = new World();
+  const { assets, material } = await constantVolume(0.0006, [0.0008, 0.0004, 0.0002]);
+  const world = new World({ assets });
   const errors: unknown[] = [];
   const unsubscribe = renderer.subscribe((event) => {
     if (event.kind === 'error') errors.push(event.error);
   });
   try {
     const source = renderer.attach(world).unwrap();
-    const assets = testAssets(world);
-    const material = assets
-      .create(cloudMaterialKind, {
-        kind: 'cloud-material',
-        model: 'uniform',
-        version: 1,
-        sample: {
-          extinctionPerMeter: 0.0006,
-          albedo: [1, 1, 1],
-          emissivePerMeter: [0.0008, 0.0004, 0.0002],
-          materialAO: 1,
-        },
-        parameters: {},
-        variants: [],
-        cookIdentity: 'ordered-cloud-uniform',
-      })
-      .unwrap();
     const cloud = world
-      .spawn({
-        component: VolumetricCloudLayer,
-        data: { material, bottomMeters: 25, thicknessMeters: 2500, diagnosticMode: 3 },
-      })
+      .spawn(
+        {
+          component: VolumetricCloudLayer,
+          data: { material, bottomMeters: 25, thicknessMeters: 2500 },
+        },
+        { component: VolumetricCloudRendering, data: { mode: 0 } },
+      )
       .unwrap();
     world
       .spawn({
@@ -90,7 +79,7 @@ it('submits current cloud transport and history through ordered Forward and Defe
       return receipt;
     };
     const history = () =>
-      Object.values(renderer.inspect({ fields: ['cloudLayer'] }).cloudLayer ?? {})[0]?.mode0;
+      Object.values(renderer.inspect({ fields: ['cloudLayer'] }).cloudLayer ?? {})[0];
     const pixels = () => readGpuPixels(device, fixture.renderTarget, width, height);
     const original = renderer.inspect().profile;
 
@@ -102,38 +91,36 @@ it('submits current cloud transport and history through ordered Forward and Defe
       await draw();
       await draw();
       const start = await draw();
-      expect(history()?.historyValid).toBe(true);
-      expect(history()?.acceptedFrame).toBeDefined();
-      const phase = history()?.preparedPhase;
+      expect(history()?.historyUsed).toBe(true);
+      expect(history()?.frame).toBeDefined();
+      const phase = history()?.pixelOffset;
       const withCloud = await pixels();
 
       for (const x of [2, 5, 8]) {
         world.set(camera, Transform, { pos: [x, 100, 0] }).unwrap();
-        world.set(cloud, VolumetricCloudLayer, { windOffsetMeters: [x * 10, 0, 0] }).unwrap();
+        world.set(cloud, VolumetricCloudRendering, { timeSeconds: x }).unwrap();
         const receipt = await draw();
         expect(
           receipt.graphGeneration,
           JSON.stringify(renderer.inspect({ fields: ['featureGraph'] }).featureGraph),
         ).toBe(start.graphGeneration);
-        expect(history()?.historyValid).toBe(true);
+        expect(history()?.historyUsed).toBe(true);
       }
-      expect(history()?.preparedPhase).not.toBe(phase);
+      expect(history()?.pixelOffset).not.toEqual(phase);
 
-      world
-        .set(cloud, VolumetricCloudLayer, {
-          initializationRevision: renderPath === 'forward' ? 1 : 2,
-        })
-        .unwrap();
-      const restarted = await draw();
-      expect(restarted.graphGeneration).toBe(start.graphGeneration);
-      expect(history()?.resetReasons).toContain('initialization');
-      expect(history()?.acceptedPhase).toBe(0);
+      world.set(cloud, VolumetricCloudLayer, { enabled: false }).unwrap();
       await draw();
+      expect(history()).toBeUndefined();
+      world.set(cloud, VolumetricCloudLayer, { enabled: true }).unwrap();
+      await draw();
+      expect(history()?.historyUsed).toBe(false);
+      expect(history()?.pixelOffset).toEqual([0, 1]);
+      const reenabled = await draw();
       expect(history()?.resetReasons).toEqual([]);
-      expect(history()?.historyValid).toBe(true);
+      expect(history()?.historyUsed).toBe(true);
       const beforeEdit = await pixels();
       world.set(cloud, VolumetricCloudLayer, { thicknessMeters: 100 }).unwrap();
-      expect((await draw()).graphGeneration).toBe(start.graphGeneration);
+      expect((await draw()).graphGeneration).toBe(reenabled.graphGeneration);
       const afterEdit = await pixels();
       expect(
         countRgbDifferences(beforeEdit, afterEdit),
@@ -148,6 +135,7 @@ it('submits current cloud transport and history through ordered Forward and Defe
   } finally {
     unsubscribe();
     renderer.dispose();
+    assets.dispose();
     device.destroy();
   }
 });

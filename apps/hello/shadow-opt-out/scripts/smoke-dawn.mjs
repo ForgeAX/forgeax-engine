@@ -18,6 +18,9 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { readShaderManifestText } from '../../../../scripts/lib/shader-manifest.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 
 // ── Config ──────────────────────────────────────────────────────────────
@@ -123,7 +126,7 @@ const { Transform } = await import('@forgeax/engine-scene');
 let renderer;
 let assets;
 try {
-  const constructed = await createKernelCompatRenderer(mockCanvas);
+  const constructed = await createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()] });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,4 +17,13 @@ const run = (exe, args) => execFileSync(exe, args, { cwd: root, env, stdio: 'inh
 run('cargo', ['+1.99.0', 'build', '--locked', '--manifest-path', 'wechat/Cargo.toml', '--target', 'wasm32-unknown-unknown', '--release']);
 run('wasm-bindgen', ['--target', 'web', '--out-name', 'render_wasm', '--out-dir', out,
   join(target, 'wasm32-unknown-unknown/release/forgeax_wechat.wasm')]);
-assertPortableRustArtifact(readFileSync(join(out, 'render_wasm_bg.wasm')));
+const wasmPath = join(out, 'render_wasm_bg.wasm');
+const wasmOptMode = process.env.FORGEAX_RENDER_WASM_OPT_MODE ?? process.env.FORGEAX_WGPU_WASM_OPT_MODE ?? 'auto';
+if (wasmOptMode === 'auto' && spawnSync('wasm-opt', ['--version'], { stdio: 'ignore' }).status === 0) {
+  run('wasm-opt', ['--strip-debug', '--strip-producers',
+    '--enable-bulk-memory', '--enable-multivalue', '--enable-reference-types',
+    wasmPath, '-o', wasmPath]);
+} else if (wasmOptMode !== 'auto' && wasmOptMode !== 'disabled') {
+  throw new Error(`unsupported FORGEAX_RENDER_WASM_OPT_MODE=${wasmOptMode} (expected auto or disabled)`);
+}
+assertPortableRustArtifact(readFileSync(wasmPath));

@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   createBoxGeometry,
   createMeshBuilder,
-  createParametricGridGeometry,
   interleavedMesh,
   packMeshTangentFrame32,
   readMeshTriangles,
@@ -87,10 +86,26 @@ describe('readMeshTriangles', () => {
     }
   });
   it('reports winding after both parameterization and geometry transforms', () => {
-    const grid = (x: number, flipWinding = false) =>
-      createParametricGridGeometry(2, 2, (u, v) => ({ position: [x * u, 0, v] }), {
-        flipWinding,
-      }).unwrap();
+    const grid = (x: number, flipWinding = false) => {
+      const pos: number[] = [];
+      for (let iv = 0; iv <= 2; iv++)
+        for (let iu = 0; iu <= 2; iu++) pos.push(x * (iu / 2), 0, iv / 2);
+      const idx: number[] = [];
+      for (let iv = 0; iv < 2; iv++)
+        for (let iu = 0; iu < 2; iu++) {
+          const a = iv * 3 + iu;
+          const b = a + 3;
+          idx.push(
+            ...(flipWinding ? [a, a + 1, b, a + 1, b + 1, b] : [a, b, a + 1, b, b + 1, a + 1]),
+          );
+        }
+      return createMeshBuilder({
+        attributes: { position: new Float32Array(pos) },
+        indices: new Uint32Array(idx),
+      })
+        .build()
+        .unwrap();
+    };
     const mesh = grid(1);
     const reflected = transformGeometry(mesh, { scale: [-1, 1, 1] }).unwrap();
     const first = (input: typeof mesh) => readMeshTriangles(input, 0, 0, 1).unwrap()[0];

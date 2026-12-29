@@ -3,7 +3,7 @@ import {
   buildBakedFieldCompositeWgsl,
   buildBakedFieldGatherWgsl,
   buildBakedFieldUpsampleWgsl,
-} from '../../kernel/index.js';
+} from '../../kernel/features-wgsl/baked-field.js';
 
 export {
   type BakedFieldGBufferMode,

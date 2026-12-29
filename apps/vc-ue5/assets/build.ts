@@ -1,4 +1,3 @@
-import { referenceCloudCookers } from '@forgeax-assets/volumetric-clouds/build';
 import type {} from '@forgeax/engine/devkit/plugin-build';
 import type { Plugin } from '@forgeax/engine/plugin';
 import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine/render';
@@ -6,15 +5,12 @@ import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine/render';
 export const build: Plugin = {
   name: 'vc-ue5/build',
   provide: 'devkitAppOptions',
-  inject: ['nativeCookers'],
   apply(ctx) {
     ctx.provide('devkitAppOptions', {
-      standardProfile: {
-        ...DEFAULT_STANDARD_PROFILE,
-        atmosphereLutModel: 'ue5-desktop',
-        cloudMode0Model: 'ue5-desktop',
-        realtimeSkyCapture: false,
-      },
+      desktop: { presentMode: 'auto-no-vsync' },
+      water: true,
+      execution: { workers: { engine: false, render: false, kernels: false } },
+      standardProfile: DEFAULT_STANDARD_PROFILE,
       loadingLabels: {
         lang: 'zh-CN',
         phases: {
@@ -43,7 +39,8 @@ export const build: Plugin = {
           diagnosticsCopied: '诊断信息已复制。',
           diagnosticsCopyFailed: '无法复制诊断信息。',
           javascriptRequired: '此演示需要 JavaScript，请启用后重新加载。',
-          rendererDiagnosis: '渲染诊断：ForgeAX 支持浏览器 WebGPU 和 wgpu/WebGL2 后备方式。此错误本身不能说明 WebGPU 不受支持，请查看上方的错误代码、提示和底层原因。',
+          rendererDiagnosis:
+            '渲染诊断：ForgeAX 支持浏览器 WebGPU 和 wgpu/WebGL2 后备方式。此错误本身不能说明 WebGPU 不受支持，请查看上方的错误代码、提示和底层原因。',
           cacheRefreshing: '正在刷新启动缓存，并重试一次…',
           cacheRetried: '已尝试一次自动启动缓存恢复。',
           firstFailure: '首次错误：',
@@ -56,8 +53,5 @@ export const build: Plugin = {
         },
       },
     });
-    const registry = ctx.nativeCookers;
-    if (!registry) throw new Error('The build host must provide its NativeCooker registry.');
-    for (const cooker of referenceCloudCookers()) ctx.effect(() => registry.register(cooker));
   },
 };

@@ -3,71 +3,105 @@ import { type MeshCardLayout, meshCardFailure } from './mesh-card-layout';
 
 const MAX_ARTIFACT_BYTES = 256 * 1024;
 
-export function validateMeshCardLayout(layout: MeshCardLayout): Result<void, AssetError> {
-  const vec = (value: unknown): value is readonly [number, number, number] =>
+function isFiniteVec3(value: unknown): value is readonly [number, number, number] {
+  return (
     Array.isArray(value) &&
     value.length === 3 &&
-    value.every((x) => typeof x === 'number' && Number.isFinite(Math.fround(x)));
-  const dot = (a: readonly number[], b: readonly number[]) =>
-    a.reduce((sum, x, i) => sum + x * (b[i] ?? NaN), 0);
-  const count = (x: number) => Number.isSafeInteger(x) && x >= 0;
-  if (
-    !layout ||
-    !/^[a-f0-9]{64}$/.test(layout.meshDigest) ||
-    !/^[a-f0-9]{64}$/.test(layout.sidednessDigest) ||
-    !layout.bounds ||
-    !vec(layout.bounds.min) ||
-    !vec(layout.bounds.max) ||
-    layout.bounds.min.some((x, i) => x > (layout.bounds.max[i] ?? -Infinity)) ||
-    !Array.isArray(layout.cards) ||
-    layout.cards.length > 64 ||
-    !layout.sampling
-  )
-    return meshCardFailure('invalid mesh card layout identity or bounds', null);
+    value.every((x) => typeof x === 'number' && Number.isFinite(Math.fround(x)))
+  );
+}
+
+function dot3(a: readonly number[], b: readonly number[]): number {
+  return a.reduce((sum, x, i) => sum + x * (b[i] ?? NaN), 0);
+}
+
+function isNonNegativeSafeInt(x: number): boolean {
+  return Number.isSafeInteger(x) && x >= 0;
+}
+
+function hasValidMeshCardIdentityAndBounds(layout: MeshCardLayout): boolean {
+  return (
+    Boolean(layout) &&
+    /^[a-f0-9]{64}$/.test(layout.meshDigest) &&
+    /^[a-f0-9]{64}$/.test(layout.sidednessDigest) &&
+    Boolean(layout.bounds) &&
+    isFiniteVec3(layout.bounds.min) &&
+    isFiniteVec3(layout.bounds.max) &&
+    !layout.bounds.min.some((x, i) => x > (layout.bounds.max[i] ?? -Infinity)) &&
+    Array.isArray(layout.cards) &&
+    layout.cards.length <= 64 &&
+    (layout.mostlyTwoSided === undefined || typeof layout.mostlyTwoSided === 'boolean') &&
+    Boolean(layout.sampling)
+  );
+}
+
+function hasValidMeshCardSampling(layout: MeshCardLayout): boolean {
   const s = layout.sampling;
+  return (
+    Number.isInteger(s.resolution) &&
+    s.resolution >= 8 &&
+    s.resolution <= 32 &&
+    Number.isFinite(s.spacing) &&
+    s.spacing > 0 &&
+    isNonNegativeSafeInt(s.rays) &&
+    isNonNegativeSafeInt(s.surfels) &&
+    s.surfels <= 32768 &&
+    isNonNegativeSafeInt(s.rejectedInside) &&
+    Number.isFinite(s.weightedCoverage) &&
+    s.weightedCoverage >= 0 &&
+    Number.isFinite(s.representedWeight) &&
+    s.representedWeight >= 0 &&
+    s.representedWeight <= s.weightedCoverage + 1e-8 &&
+    (layout.cards.length !== 0 || s.representedWeight === 0)
+  );
+}
+
+function hasOrthonormalRightHandedAxes(
+  u: readonly [number, number, number],
+  v: readonly [number, number, number],
+  n: readonly [number, number, number],
+): boolean {
+  if ([u, v, n].some((axis) => Math.abs(dot3(axis, axis) - 1) > 1e-5)) return false;
+  if (Math.abs(dot3(u, v)) > 1e-5 || Math.abs(dot3(u, n)) > 1e-5 || Math.abs(dot3(v, n)) > 1e-5) {
+    return false;
+  }
+  const cross: readonly [number, number, number] = [
+    u[1] * n[2] - u[2] * n[1],
+    u[2] * n[0] - u[0] * n[2],
+    u[0] * n[1] - u[1] * n[0],
+  ];
+  return dot3(cross, v) >= 1 - 1e-5;
+}
+
+function isValidMeshCardProjection(card: MeshCardLayout['cards'][number]): boolean {
   if (
-    !Number.isInteger(s.resolution) ||
-    s.resolution < 8 ||
-    s.resolution > 32 ||
-    !Number.isFinite(s.spacing) ||
-    s.spacing <= 0 ||
-    !count(s.rays) ||
-    !count(s.surfels) ||
-    s.surfels > 32768 ||
-    !count(s.rejectedInside) ||
-    !Number.isFinite(s.weightedCoverage) ||
-    s.weightedCoverage < 0 ||
-    !Number.isFinite(s.representedWeight) ||
-    s.representedWeight < 0 ||
-    s.representedWeight > s.weightedCoverage + 1e-8 ||
-    (layout.cards.length === 0 && s.representedWeight !== 0)
-  )
-    return meshCardFailure('invalid card sampling and coverage evidence', s);
+    !card ||
+    !isFiniteVec3(card.origin) ||
+    !isFiniteVec3(card.u) ||
+    !isFiniteVec3(card.v) ||
+    !isFiniteVec3(card.n)
+  ) {
+    return false;
+  }
+  if (
+    ![card.width, card.height, card.depth].every((x) => x > 0 && Number.isFinite(Math.fround(x)))
+  ) {
+    return false;
+  }
+  return hasOrthonormalRightHandedAxes(card.u, card.v, card.n);
+}
+
+export function validateMeshCardLayout(layout: MeshCardLayout): Result<void, AssetError> {
+  if (!hasValidMeshCardIdentityAndBounds(layout)) {
+    return meshCardFailure('invalid mesh card layout identity or bounds', null);
+  }
+  if (!hasValidMeshCardSampling(layout)) {
+    return meshCardFailure('invalid card sampling and coverage evidence', layout.sampling);
+  }
   for (const card of layout.cards) {
-    if (
-      !card ||
-      !vec(card.origin) ||
-      !vec(card.u) ||
-      !vec(card.v) ||
-      !vec(card.n) ||
-      ![card.width, card.height, card.depth].every(
-        (x) => x > 0 && Number.isFinite(Math.fround(x)),
-      ) ||
-      [card.u, card.v, card.n].some((axis) => Math.abs(dot(axis, axis) - 1) > 1e-5) ||
-      Math.abs(dot(card.u, card.v)) > 1e-5 ||
-      Math.abs(dot(card.u, card.n)) > 1e-5 ||
-      Math.abs(dot(card.v, card.n)) > 1e-5 ||
-      dot(
-        [
-          card.u[1] * card.n[2] - card.u[2] * card.n[1],
-          card.u[2] * card.n[0] - card.u[0] * card.n[2],
-          card.u[0] * card.n[1] - card.u[1] * card.n[0],
-        ],
-        card.v,
-      ) <
-        1 - 1e-5
-    )
+    if (!isValidMeshCardProjection(card)) {
       return meshCardFailure('card requires finite orthonormal axes and positive extents', card);
+    }
   }
   return ok(undefined);
 }

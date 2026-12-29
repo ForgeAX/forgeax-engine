@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 import type { StandardMaterialOptions } from '@forgeax/engine-modeling/bake';
 // @ts-expect-error built output of a sibling package, no declaration beside the .mjs path
 import { attachGpuDeviceRecorder, buildFrameModel, decodeTape } from '../../../../rhi-debug/dist/index.mjs';

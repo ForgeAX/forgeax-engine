@@ -1,4 +1,5 @@
-import { AnimationPlayer } from '@forgeax/engine-animation';
+import { AnimationPlayer, animationPlugin } from '@forgeax/engine-animation';
+import { animationVisibilityPlugin } from '@forgeax/engine-animation/visibility';
 import { AssetRegistry, type CatalogSource } from '@forgeax/engine-assets-runtime';
 import type { AudioBackend } from '@forgeax/engine-audio';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
@@ -96,8 +97,18 @@ describe('Engine built-in plugin profiles', () => {
   ] as const)('forwards fixed animation cadence into the %s World profile', async (realm) => {
     const profile = engineProfile(
       realm === 'host'
-        ? { renderer, input, animation: { cadence: 'fixed' as const } }
-        : { input, audio, animation: { cadence: 'fixed' as const } },
+        ? {
+            renderer,
+            input,
+            animation: { cadence: 'fixed' as const },
+            animationPlugins: [animationPlugin({ cadence: 'fixed' }), animationVisibilityPlugin()],
+          }
+        : {
+            input,
+            audio,
+            animation: { cadence: 'fixed' as const },
+            animationPlugins: [animationPlugin({ cadence: 'fixed' }), animationVisibilityPlugin()],
+          },
     );
     const assets = new AssetRegistry();
     const world = new World({ assets, time: { fixedDeltaSeconds: 1 / 60, maxStepsPerUpdate: 4 } });
@@ -142,8 +153,6 @@ describe('Engine built-in plugin profiles', () => {
       'assets-world',
       'input-backend',
       'scene',
-      'animation',
-      'animation-visibility',
       'input',
     ];
     const profile = engineProfile({ renderer, assetAssembly, input });

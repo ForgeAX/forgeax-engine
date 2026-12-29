@@ -12,6 +12,7 @@ Worker-capable runtime host bridging ECS Worlds, `AssetRegistry` publication, `R
 
 - Owns `createRenderPublisher`, `encodeRenderPublication`, `decodeRenderPublication`, `applyReceivedScene`, `createReceivedReplica`, and asset/mesh/shader residency synchronization across local and Worker render threads.
 - Replicates ECS components (`RENDER_WORLD_COMPONENTS`), transforms, `ActiveCamera { entity, viewEntity }`, `Children { entities: 'array<entity>' }`, and `Instances { transforms: 'array<f32>' }` cleanly into the render World without transferring live JS objects.
+- Publishes camera `LocalExposure` values and removal to the Render Worker. The receiver resolves each `LOCAL_EXPOSURE_INHERIT` contrast scale against the applied view quality, so switching tiers does not require a camera edit.
 - Owns screen-to-entity and triangle picking (`@forgeax/engine/runtime/picking`) and backend capability selection.
 
 ## GPU-driven PBR / Shadow / Skin navigation

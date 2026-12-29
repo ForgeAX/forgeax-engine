@@ -2,12 +2,16 @@ import {
   addForwardDepthPrepass,
   buildStandardTopologyKey,
 } from '@forgeax/engine-shader/kernel-srp';
+import {
+  addKernelDeferredGtaoPasses,
+  addKernelDeferredSsaoPasses,
+} from '@forgeax/engine-shader/srp-gtao';
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
 import {
   type BufferId,
   compileKernelRenderPipeline,
   createKernelStandardPipeline,
-  createProjectedDecalKernelFeature,
   type KernelAssetApi,
   type KernelGraphTextureHandle,
   type KernelRenderFeature,
@@ -18,6 +22,12 @@ import {
   type ShaderProgramId,
   type TextureId,
 } from '../index.js';
+import { createProjectedDecalKernelFeature } from '../pipeline/features/projected-decal-feature.js';
+import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
+import { motionBlurPlugin } from '../plugins/motion-blur.js';
+
+const motionBlurTestSlots = new RenderPluginSlotRegistry();
+mountRenderPluginsSync(motionBlurTestSlots, [deferredPipelinePlugin, motionBlurPlugin]);
 
 function baseTopology(
   overrides: Partial<KernelStandardGraphTopology> = {},
@@ -230,7 +240,9 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     ];
 
     const compiled = compileKernelRenderPipeline(
-      createKernelStandardPipeline(baseTopology({ hasMotionBlur: true })),
+      createKernelStandardPipeline(baseTopology({ hasMotionBlur: true }), {
+        slots: motionBlurTestSlots,
+      }),
       features,
       { surfaceSize: { width: 128, height: 128 } },
     );
@@ -426,6 +438,8 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     };
 
     const stubProg = 1 as never;
+    const defSlots = new RenderPluginSlotRegistry();
+    mountRenderPluginsSync(defSlots, [deferredPipelinePlugin]);
     const compiled = compileKernelRenderPipeline(
       createKernelStandardPipeline(
         baseTopology({
@@ -436,6 +450,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
           surfaceHeight: 128,
         }),
         {
+          slots: defSlots,
           depthPyramidShaders: {
             seedFurthestCompute: stubProg,
             seedFurthestMsaaCompute: stubProg,
@@ -445,6 +460,8 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
             reduceFurthestFragment: stubProg,
           },
           hdrpAoShaders: {
+            addScreenGtaoPasses: addKernelDeferredGtaoPasses,
+            addDeferredSsaoPasses: addKernelDeferredSsaoPasses,
             screenSsaoFullNormal: stubProg,
             screenSsaoSetup: stubProg,
             screenSsaoSetupCoarse: stubProg,
@@ -504,6 +521,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
             surfaceHeight: 128,
           }),
           {
+            slots: defSlots,
             depthPyramidShaders: {
               seedFurthestCompute: stubProg,
               seedFurthestMsaaCompute: stubProg,
@@ -513,6 +531,8 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
               reduceFurthestFragment: stubProg,
             },
             hdrpAoShaders: {
+              addScreenGtaoPasses: addKernelDeferredGtaoPasses,
+              addDeferredSsaoPasses: addKernelDeferredSsaoPasses,
               screenSsaoFullNormal: stubProg,
               screenSsaoSetup: stubProg,
               screenSsaoSetupCoarse: stubProg,
@@ -788,7 +808,10 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
 
   it('suppresses Deferred SSAO/GTAO when Lumen HWRT GI is active and wires Forward GTAO pre-opaque', () => {
     const stubProg = 1 as ShaderProgramId;
+    const aoSlots = new RenderPluginSlotRegistry();
+    mountRenderPluginsSync(aoSlots, [deferredPipelinePlugin]);
     const aoDeps = {
+      slots: aoSlots,
       depthPyramidShaders: {
         seedFurthestCompute: stubProg,
         seedFurthestMsaaCompute: stubProg,
@@ -798,6 +821,8 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
         reduceFurthestFragment: stubProg,
       },
       hdrpAoShaders: {
+        addScreenGtaoPasses: addKernelDeferredGtaoPasses,
+        addDeferredSsaoPasses: addKernelDeferredSsaoPasses,
         screenSsaoFullNormal: stubProg,
         screenSsaoFullDepth: stubProg,
         screenSsaoFullDepthUpsample: stubProg,

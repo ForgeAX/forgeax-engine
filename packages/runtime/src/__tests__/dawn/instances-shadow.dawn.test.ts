@@ -1,4 +1,5 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
 import { testAssets } from '../helpers/runtime-assets';
 import { shaderManifestUrl } from '../shader-manifest-url.fixture';
@@ -174,6 +175,7 @@ describe('w10 -- shadow instanced dawn smoke (AC-05 behavioral)', () => {
     let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
       host = await createKernelCompatRenderer(mockCanvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         outputFormat: 'rgba8unorm',
         bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,

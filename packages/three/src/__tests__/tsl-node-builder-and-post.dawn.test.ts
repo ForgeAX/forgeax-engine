@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import * as RK from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { ensureReady } from '@forgeax/engine-render-wasm';
 import { bloom } from 'three/examples/jsm/tsl/display/BloomNode.js';
 import { fxaa } from 'three/examples/jsm/tsl/display/FXAANode.js';
@@ -155,6 +156,7 @@ async function createHeadlessDawnHarness() {
     headless: true,
     outputFormat: 'rgba8unorm',
   }).unwrap();
+  RK.mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
   return {
     kernel,
     renderer,

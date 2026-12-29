@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -10,7 +11,11 @@ it('renders parallax displacement off/on and its analytic edge shift in browser 
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = PARALLAX_SIZE;
   document.body.append(canvas);
-  const host = renderValue(await createKernelCompatRenderer(canvas));
+  const host = renderValue(
+    await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
+    }),
+  );
   try {
     await verifyStandardParallax(host.renderer, async (name, bytes) => {
       let binary = '';

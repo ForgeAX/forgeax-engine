@@ -6,10 +6,12 @@
 #include <v8-platform.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -131,6 +133,33 @@ int main() {
           "RunUntilIdle must drain all 250 self-reposting tasks across budgeted PumpOnce slices");
     CHECK(!host->HasPendingV8PlatformTasks(),
           "HasPendingV8PlatformTasks must be false after RunUntilIdle");
+
+    // Before the first OS tick, a desktop host can drive animation on its own.
+    CHECK(host->RunClassicScript(R"js(
+      globalThis.frames = 0;
+      requestAnimationFrame(function step() {
+        if (++frames < 3) requestAnimationFrame(step);
+      });
+    )js", "pace.js", &err), "schedule animation");
+    host->PumpOnce(false, 0);
+    CHECK(host->RunClassicScript("if (frames !== 1) throw Error('fallback')", "check.js", &err),
+          "fallback dispatches the first frame");
+
+    host->NotifyVsync(1);
+    host->PumpOnce(false, 0);
+    // Withhold the next tick beyond a fallback period, as on a paused surface.
+    std::this_thread::sleep_for(std::chrono::milliseconds(24));
+    const double wait_start = forgeax::v8host::MonotonicNowMs();
+    host->PumpOnce(true, 12);
+    const double idle_ms = forgeax::v8host::MonotonicNowMs() - wait_start;
+    std::fprintf(stderr, "[test_pump_budget] OS tick withheld: %.3fms\n", idle_ms);
+    CHECK(idle_ms >= 8.0, "expired desktop deadline must not spin an OS-paced host");
+    CHECK(host->RunClassicScript("if (frames !== 2) throw Error('extra frame')", "check.js", &err),
+          "an OS-paced host must not synthesize frames");
+    host->NotifyVsync(2);
+    host->PumpOnce(false, 0);
+    CHECK(host->RunClassicScript("if (frames !== 3) throw Error('resume')", "check.js", &err),
+          "next OS tick delivers the pending callback once");
 
     std::fprintf(stderr, "[test_pump_budget] PASS (all assertions passed)\n");
   }

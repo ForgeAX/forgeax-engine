@@ -13,6 +13,7 @@ import {
   VolumetricFog,
   VolumetricFogSamplingValue,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, onTestFinished } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -76,6 +77,7 @@ export async function scene({
   canvas.height = HEIGHT;
   document.body.append(canvas);
   const host = await createKernelCompatRenderer(canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     renderBackend: backend,
     standardProfile: {
       ...DEFAULT_STANDARD_PROFILE,

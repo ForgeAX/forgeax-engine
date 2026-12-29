@@ -179,4 +179,112 @@ describe('optional Pack live parameter bindings', () => {
     });
     expect(result).toMatchObject({ ok: false, error: { code: 'pack-parameter-invalid' } });
   });
+
+  it('rejects top-level material parameter bindings with an actionable values-path hint and accepts valid values bindings', async () => {
+    const baseMaterial = () => ({
+      'material/crystal': {
+        kind: 'material' as const,
+        parameters: [
+          { name: 'dispersion', type: 'f32' as const, default: 0 },
+          { name: 'transmission', type: 'f32' as const, default: 0.9 },
+        ],
+        passes: [{ name: 'Forward', program: { module: 'forgeax_material::standard' } }],
+        values: { transmission: 0.96 },
+      },
+    });
+    const invalidDef = definePack({
+      schemaVersion: '2.0.0',
+      packageId,
+      parameters: [
+        {
+          name: 'dispersion',
+          type: 'f32',
+          default: 0.06,
+          apply: { asset: 'material/crystal', path: ['dispersion'] },
+        },
+      ],
+      build: () => ok(baseMaterial()),
+    });
+    const invalidResult = await executePackBuild(invalidDef, {
+      packageId,
+      values: resolvePackParameterValues(invalidDef).unwrap(),
+      readByGuid: vi.fn(),
+    });
+    expect(invalidResult).toMatchObject({
+      ok: false,
+      error: {
+        code: 'pack-parameter-invalid',
+        hint: expect.stringContaining("['values', 'dispersion']"),
+        detail: { suggestedPath: ['values', 'dispersion'] },
+      },
+    });
+
+    const validDef = definePack({
+      schemaVersion: '2.0.0',
+      packageId,
+      parameters: [
+        {
+          name: 'dispersion',
+          type: 'f32',
+          default: 0.06,
+          apply: { asset: 'material/crystal', path: ['values', 'dispersion'] },
+        },
+      ],
+      build: () => ok(baseMaterial()),
+    });
+    const validResult = await executePackBuild(validDef, {
+      packageId,
+      values: resolvePackParameterValues(validDef).unwrap(),
+      readByGuid: vi.fn(),
+    });
+    expect(validResult.unwrap()['material/crystal']).toMatchObject({
+      values: { transmission: 0.96, dispersion: 0.06 },
+    });
+
+    const wrongTypeDef = definePack({
+      schemaVersion: '2.0.0',
+      packageId,
+      parameters: [
+        {
+          name: 'dispersion',
+          type: 'vec3',
+          default: [0.06, 0.06, 0.06],
+          apply: { asset: 'material/crystal', path: ['values', 'dispersion'] },
+        },
+      ],
+      build: () => ok(baseMaterial()),
+    });
+    const wrongTypeResult = await executePackBuild(wrongTypeDef, {
+      packageId,
+      values: resolvePackParameterValues(wrongTypeDef).unwrap(),
+      readByGuid: vi.fn(),
+    });
+    expect(wrongTypeResult).toMatchObject({
+      ok: false,
+      error: { code: 'pack-parameter-invalid' },
+    });
+
+    const unknownValueDef = definePack({
+      schemaVersion: '2.0.0',
+      packageId,
+      parameters: [
+        {
+          name: 'ghostField',
+          type: 'f32',
+          default: 1,
+          apply: { asset: 'material/crystal', path: ['values', 'ghostField'] },
+        },
+      ],
+      build: () => ok(baseMaterial()),
+    });
+    const unknownValueResult = await executePackBuild(unknownValueDef, {
+      packageId,
+      values: resolvePackParameterValues(unknownValueDef).unwrap(),
+      readByGuid: vi.fn(),
+    });
+    expect(unknownValueResult).toMatchObject({
+      ok: false,
+      error: { code: 'pack-parameter-invalid' },
+    });
+  });
 });

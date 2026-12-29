@@ -11,7 +11,7 @@ import {
   type OrientGeometryBetweenOptions,
   orientGeometryBetween,
   transformGeometry,
-} from './mesh-ops';
+} from './batch-transform';
 
 /**
  * Pure-data mesh accumulator grouped by arbitrary key `K` (e.g. material name).

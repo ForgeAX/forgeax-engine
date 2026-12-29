@@ -6,19 +6,40 @@
     "declarationMap": true,
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "types": ["node"],
+    "types": [
+      "node"
+    ],
     "outDir": "./dist",
     "rootDir": "./src",
     "tsBuildInfoFile": "./dist/.tsbuildinfo"
   },
-  "include": ["src/**/*"],
-  "exclude": ["src/**/__tests__/**/*.ts"],
+  "include": [
+    "src/**/*"
+  ],
+  "exclude": [
+    "src/**/__tests__/**/*.ts"
+  ],
   "references": [
-    { "path": "../math" },
-    { "path": "../types" },
-    { "path": "../ecs" },
-    { "path": "../pack" },
-    { "path": "../import" },
-    { "path": "../geometry" }
+    {
+      "path": "../math"
+    },
+    {
+      "path": "../types"
+    },
+    {
+      "path": "../ecs"
+    },
+    {
+      "path": "../pack"
+    },
+    {
+      "path": "../import"
+    },
+    {
+      "path": "../geometry"
+    },
+    {
+      "path": "../plugin"
+    }
   ]
 }

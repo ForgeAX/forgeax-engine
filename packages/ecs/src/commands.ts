@@ -302,6 +302,91 @@ function setOverlayTarget(
  * writer; any failure not provable here is treated as an unexpected post-write
  * failure and poisons the World.
  */
+type AdmitCommandData = (
+  holder: EntityHandle | null,
+  componentData: ComponentData,
+  index: number,
+  kind: CommandKind,
+) => Readonly<ComponentData>;
+type ProjectCommandRelationship = (
+  entity: EntityHandle,
+  input: ComponentData,
+  index: number,
+  kind: CommandKind,
+) => void;
+type HasStagedComponent = (
+  entity: EntityHandle,
+  component: Component,
+  membership: Map<number, boolean>,
+  pending: boolean,
+) => boolean;
+
+function preflightSpawn(
+  buffer: CommandBufferImpl,
+  command: Extract<Command, { type: 'spawn' }>,
+  index: number,
+  membership: Map<number, boolean>,
+  admitData: AdmitCommandData,
+  projectRelationship: ProjectCommandRelationship,
+): void {
+  command.componentDatas = expandComponentRequirements(command.componentDatas);
+  const raw = command.entity as unknown as number;
+  for (let componentIndex = 0; componentIndex < command.componentDatas.length; componentIndex++) {
+    const componentData = admitData(
+      command.entity,
+      command.componentDatas[componentIndex] as ComponentData,
+      index,
+      command.type,
+    );
+    command.componentDatas[componentIndex] = componentData;
+    if (membership.get(componentId(componentData.component)) === true) {
+      throw commandFailure(
+        buffer,
+        index,
+        command.type,
+        new ComponentAlreadyPresentError(raw, componentData.component.name),
+      );
+    }
+    membership.set(componentId(componentData.component), true);
+    projectRelationship(command.entity, componentData, index, command.type);
+  }
+}
+
+function preflightAddComponent(
+  buffer: CommandBufferImpl,
+  command: Extract<Command, { type: 'addComponent' }>,
+  index: number,
+  pending: boolean,
+  membership: Map<number, boolean>,
+  admitData: AdmitCommandData,
+  hasComponent: HasStagedComponent,
+  projectRelationship: ProjectCommandRelationship,
+): void {
+  const { entity } = command;
+  const component = command.componentData.component;
+  const present = hasComponent(entity, component, membership, pending);
+  if (present && (pending || !isExclusiveRelationshipSource(component))) {
+    throw commandFailure(
+      buffer,
+      index,
+      command.type,
+      new ComponentAlreadyPresentError(entity, component.name),
+    );
+  }
+  const dependencies = implicitComponentInputs(command.componentData);
+  if (dependencies !== undefined) {
+    for (const input of dependencies) {
+      if (hasComponent(entity, input.component, membership, pending)) continue;
+      const admitted = admitData(entity, input, index, command.type);
+      membership.set(componentId(input.component), true);
+      projectRelationship(entity, admitted, index, command.type);
+    }
+  }
+  // Reparenting keeps the existing membership source, including an earlier staged add.
+  if (!present) membership.set(componentId(component), true);
+  projectRelationship(entity, command.componentData, index, command.type);
+}
+
 function preflightCommands(buffer: CommandBufferImpl, world: WorldForCommands, offset = 0): void {
   if (buffer._queueError !== null) {
     const { index, kind, cause } = buffer._queueError;
@@ -310,17 +395,12 @@ function preflightCommands(buffer: CommandBufferImpl, world: WorldForCommands, o
   if (buffer._queueLength === 0) return;
 
   const shadows = new Map<number, Map<number, boolean>>();
-  const relationshipOverlay = new Map<number, Map<number, EntityHandle | null>>();
-  const unavailableEntities = new Set<number>();
-  const availablePendingEntities = new Set<number>();
+  let relationshipOverlay: Map<number, Map<number, EntityHandle | null>> | undefined;
+  let unavailableEntities: Set<number> | undefined;
+  let availablePendingEntities: Set<number> | undefined;
   const membershipFor = (entity: EntityHandle): Map<number, boolean> =>
     getOrCreateInnerMap(shadows, entity);
-  const admitData = (
-    holder: EntityHandle | null,
-    componentData: ComponentData,
-    index: number,
-    kind: CommandKind,
-  ): Readonly<ComponentData> => {
+  const admitData: AdmitCommandData = (holder, componentData, index, kind) => {
     const result = world[worldInternal].preflightComponentData(
       'command',
       holder,
@@ -332,14 +412,10 @@ function preflightCommands(buffer: CommandBufferImpl, world: WorldForCommands, o
     if (!result.ok) throw commandFailure(buffer, index, kind, result.error);
     return result.value;
   };
-  const projectRelationship = (
-    entity: EntityHandle,
-    input: ComponentData,
-    index: number,
-    kind: CommandKind,
-  ): void => {
+  const projectRelationship: ProjectCommandRelationship = (entity, input, index, kind) => {
     const role = relationshipRole(input.component);
     if (role?.kind !== 'source') return;
+    relationshipOverlay ??= new Map();
     const target = relationshipTarget(input.component, input.data as Record<string, unknown>);
     setOverlayTarget(relationshipOverlay, entity, input.component, target);
     const cycle = world[worldInternal].relationshipCycleError(
@@ -351,12 +427,7 @@ function preflightCommands(buffer: CommandBufferImpl, world: WorldForCommands, o
     );
     if (cycle !== null) throw commandFailure(buffer, index, kind, cycle);
   };
-  const hasComponent = (
-    entity: EntityHandle,
-    component: Component,
-    membership: Map<number, boolean>,
-    pending: boolean,
-  ): boolean =>
+  const hasComponent: HasStagedComponent = (entity, component, membership, pending) =>
     membership.get(componentId(component)) ?? (!pending && world.hasComponent(entity, component));
   const pendingOrLive = (
     entity: EntityHandle,
@@ -364,8 +435,8 @@ function preflightCommands(buffer: CommandBufferImpl, world: WorldForCommands, o
     index: number,
     kind: 'addComponent' | 'removeComponent',
   ): boolean => {
-    const unavailable = unavailableEntities.has(entity);
-    if (!unavailable && availablePendingEntities.has(entity)) return true;
+    const unavailable = unavailableEntities?.has(entity) === true;
+    if (!unavailable && availablePendingEntities?.has(entity) === true) return true;
     const operation = `command.${kind}`;
     const live = world[worldInternal].lookupAlive(entity, operation, component.name);
     if (!live.ok) throw commandFailure(buffer, index, kind, live.error);
@@ -384,71 +455,52 @@ function preflightCommands(buffer: CommandBufferImpl, world: WorldForCommands, o
     }
     return false;
   };
-  for (const [batchIndex, command] of buffer._queue.entries()) {
+  const queue = buffer._queue;
+  for (let batchIndex = 0; batchIndex < queue.length; batchIndex++) {
+    const command = queue[batchIndex] as Command;
     const index = offset + batchIndex;
     switch (command.type) {
-      case 'spawn': {
-        command.componentDatas = expandComponentRequirements(command.componentDatas);
-        const raw = command.entity as unknown as number;
-        const membership = membershipFor(command.entity);
-        availablePendingEntities.add(raw);
-        for (
-          let componentIndex = 0;
-          componentIndex < command.componentDatas.length;
-          componentIndex++
-        ) {
-          const componentData = admitData(
-            command.entity,
-            command.componentDatas[componentIndex] as ComponentData,
-            index,
-            command.type,
-          );
-          command.componentDatas[componentIndex] = componentData;
-          if (membership.get(componentId(componentData.component)) === true) {
-            throw commandFailure(
-              buffer,
-              index,
-              command.type,
-              new ComponentAlreadyPresentError(raw, componentData.component.name),
-            );
-          }
-          membership.set(componentId(componentData.component), true);
-          projectRelationship(command.entity, componentData, index, command.type);
-        }
+      case 'spawn':
+        availablePendingEntities ??= new Set();
+        availablePendingEntities.add(command.entity as unknown as number);
+        preflightSpawn(
+          buffer,
+          command,
+          index,
+          membershipFor(command.entity),
+          admitData,
+          projectRelationship,
+        );
         break;
-      }
       case 'despawn':
         // Stale despawn is a no-op; the handle is unavailable to later commands either way.
+        unavailableEntities ??= new Set();
         unavailableEntities.add(command.entity);
-        availablePendingEntities.delete(command.entity);
+        availablePendingEntities?.delete(command.entity);
         break;
       case 'addComponent': {
-        const { entity } = command;
-        command.componentData = admitData(entity, command.componentData, index, command.type);
-        const component = command.componentData.component;
-        const pending = pendingOrLive(entity, component, index, command.type);
-        const membership = membershipFor(entity);
-        const present = hasComponent(entity, component, membership, pending);
-        if (present && (pending || !isExclusiveRelationshipSource(component))) {
-          throw commandFailure(
-            buffer,
-            index,
-            command.type,
-            new ComponentAlreadyPresentError(entity, component.name),
-          );
-        }
-        const dependencies = implicitComponentInputs(command.componentData);
-        if (dependencies !== undefined) {
-          for (const input of dependencies) {
-            if (hasComponent(entity, input.component, membership, pending)) continue;
-            const admitted = admitData(command.entity, input, index, command.type);
-            membership.set(componentId(input.component), true);
-            projectRelationship(command.entity, admitted, index, command.type);
-          }
-        }
-        // Reparenting keeps the existing membership source, including an earlier staged add.
-        if (!present) membership.set(componentId(component), true);
-        projectRelationship(command.entity, command.componentData, index, command.type);
+        command.componentData = admitData(
+          command.entity,
+          command.componentData,
+          index,
+          command.type,
+        );
+        const pending = pendingOrLive(
+          command.entity,
+          command.componentData.component,
+          index,
+          command.type,
+        );
+        preflightAddComponent(
+          buffer,
+          command,
+          index,
+          pending,
+          membershipFor(command.entity),
+          admitData,
+          hasComponent,
+          projectRelationship,
+        );
         break;
       }
       case 'removeComponent': {
@@ -468,6 +520,7 @@ function preflightCommands(buffer: CommandBufferImpl, world: WorldForCommands, o
         }
         membership.set(componentId(component), false);
         if (relationshipRole(command.component)?.kind === 'source') {
+          relationshipOverlay ??= new Map();
           setOverlayTarget(relationshipOverlay, command.entity, command.component, null);
         }
         break;

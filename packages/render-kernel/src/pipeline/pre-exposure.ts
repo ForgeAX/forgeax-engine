@@ -1,4 +1,4 @@
-// UE 5.9-aligned View.PreExposure authority with zero-stall async GPU->CPU auto-exposure readback.
+// View.PreExposure uses the last valid submitted GPU eye adaptation value without stalling.
 // Keeps SceneColor centered around display middle gray (~0.18) so FP16 scene color, Lumen Screen
 // Probes, and post-processing avoid binary16 subnormal precision loss in dark interiors while
 // canceling algebraically in AutoExposure (OneOverPreExposure) and Grade/Tonemap.
@@ -11,9 +11,6 @@ import type {
 import type { KernelOwnedAssetApi } from '../contract.js';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { BufferId } from '../handles.js';
-
-export const PRE_EXPOSURE_MIN = 1e-4;
-export const PRE_EXPOSURE_MAX = 16384.0;
 
 export interface ResolvedFramePreExposure {
   readonly preExposure: number;
@@ -29,9 +26,11 @@ const NEUTRAL_PRE_EXPOSURE: ResolvedFramePreExposure = {
   prevSceneColorPreExposureCorrection: 1.0,
 };
 
-function clampPreExposure(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 1.0;
-  return Math.max(PRE_EXPOSURE_MIN, Math.min(PRE_EXPOSURE_MAX, value));
+function validPreExposure(value: number): number {
+  // FViewInfo::UpdatePreExposure only clamps the scene tint, never the eye-adaptation
+  // gain. Both values travel as f32 uniforms and must survive reciprocation.
+  const gain = Math.fround(value);
+  return gain > 0 && Number.isFinite(gain) && Number.isFinite(Math.fround(1 / gain)) ? gain : 1;
 }
 
 function findActiveAutoExposureSource(
@@ -63,14 +62,14 @@ function resolveTargetPreExposure(
   }
   if (isAuto) {
     return {
-      target: clampPreExposure(aeGain * resolveManualExposure(input.camera)),
+      target: validPreExposure(aeGain * resolveManualExposure(input.camera)),
       trackAeReadback: true,
     };
   }
   if (input.camera.tonemap === 'none' && input.camera.preExposureHint === undefined) {
     return { target: 1.0, trackAeReadback: false };
   }
-  return { target: clampPreExposure(resolveManualExposure(input.camera)), trackAeReadback: false };
+  return { target: validPreExposure(resolveManualExposure(input.camera)), trackAeReadback: false };
 }
 
 export class StandardPreExposureController {
@@ -90,6 +89,10 @@ export class StandardPreExposureController {
   private lastAeReadbackExposure = 1.0;
   private hasAeReadbackExposure = false;
   private pendingAeTicket = 0;
+  private ticketViewKey = '';
+  private ticketHistoryVersion = 0;
+  private lastAeViewKey = '';
+  private lastAeHistoryVersion = 0;
   private pendingAeSource:
     | NonNullable<KernelRenderFeature<KernelStandardPipelineFrame>['autoExposureSource']>
     | undefined;
@@ -109,6 +112,8 @@ export class StandardPreExposureController {
       const validFlag = view.getFloat32(4, true);
       if (validFlag > 0.5 && Number.isFinite(adaptedExposure) && adaptedExposure > 0) {
         this.lastAeReadbackExposure = adaptedExposure;
+        this.lastAeViewKey = this.ticketViewKey;
+        this.lastAeHistoryVersion = this.ticketHistoryVersion;
         this.hasAeReadbackExposure = true;
       } else {
         this.hasAeReadbackExposure = false;
@@ -146,7 +151,14 @@ export class StandardPreExposureController {
     const aeSource = findActiveAutoExposureSource(activeFeatures);
     const aeMode = aeSource?.getMode(input.camera.autoExposure?.mode) ?? 'manual';
     const isAuto = aeSource !== undefined && aeMode !== 'manual';
-    const aeGain = this.hasAeReadbackExposure ? this.lastAeReadbackExposure : 1.0;
+    const viewKey = input.camera.viewHistoryKey ?? 'default';
+    const histVer = input.camera.historyVersion ?? 0;
+    const aeGain =
+      this.hasAeReadbackExposure &&
+      this.lastAeViewKey === viewKey &&
+      this.lastAeHistoryVersion === histVer
+        ? this.lastAeReadbackExposure
+        : 1.0;
     const { target, trackAeReadback } = resolveTargetPreExposure(
       input,
       directTargetOutput,
@@ -154,16 +166,14 @@ export class StandardPreExposureController {
       aeGain,
     );
 
-    const viewKey = input.camera.viewHistoryKey ?? 'default';
-    const histVer = input.camera.historyVersion ?? 0;
     const w = Math.max(1, width | 0);
     const h = Math.max(1, height | 0);
     const reset = this.shouldResetHistory(input, viewKey, histVer, w, h);
     const prev = reset ? target : this.prevSubmittedPreExposure;
     const corr = prev > 0 ? target / prev : 1.0;
 
-    this.pendingAeSource = trackAeReadback ? aeSource : undefined;
     const canCommit = input.compositeOnly !== true && input.camera.skipTemporal !== true;
+    this.pendingAeSource = trackAeReadback && canCommit ? aeSource : undefined;
     this.pendingReady = canCommit;
     if (canCommit) {
       this.pendingPreExposure = target;
@@ -204,6 +214,8 @@ export class StandardPreExposureController {
         const ticket = assets.beginReadBuffer(bufId, 16);
         if (ticket !== undefined && ticket > 0) {
           this.pendingAeTicket = ticket;
+          this.ticketViewKey = this.lastViewKey;
+          this.ticketHistoryVersion = this.lastHistoryVersion;
         }
       }
     }

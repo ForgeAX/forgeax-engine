@@ -95,6 +95,7 @@ const STANDARD_PARAM_DEFINES = [
   ['normalMapSpace', 'OBJECT_SPACE_NORMAL_AVAILABLE'],
   ['directMultiscatteringLut', 'DIRECT_DFG_LUT_AVAILABLE'],
   ['planarReflection', 'PLANAR_REFLECTION_AVAILABLE'],
+  ['dispersion', 'DISPERSION_AVAILABLE'],
 ] as const;
 
 const STANDARD_LAYER_DEFINES = [

@@ -2,12 +2,7 @@
 // Verifies Contract A 26+4 slots, 22 shading models, 7 companion passes, Tier-0/Tier-1 @group(1) budget,
 // MAT-P0-7/8/9/12, surface_v1 (deform_vertex + evaluate_surface + vec3/vec4 finish_surface), and #5958 TSL GBuffer.
 import { createHash } from 'node:crypto';
-import {
-  CLIPPING_WGSL,
-  DIRECT_DFG_LUT_SIZE,
-  directDfgLutBytes,
-  SUBSURFACE_DIFFUSION_COMPACT_WGSL,
-} from '@forgeax/engine-shader';
+import { CLIPPING_WGSL, DIRECT_DFG_LUT_SIZE, directDfgLutBytes } from '@forgeax/engine-shader';
 import {
   buildKernel4BglPbrWgsl,
   buildKernelUniformPbrWgsl,
@@ -15,8 +10,10 @@ import {
   packWaveETier1MaterialParams,
   resolveMaterialGroup1Plan,
 } from '@forgeax/engine-shader/kernel-srp';
+import { SUBSURFACE_DIFFUSION_COMPACT_WGSL } from '@forgeax/engine-shader/srp-sss';
 import * as dawn from 'upstream-webgpu';
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
 import {
   buildKernel4BglCustomDeferredGbufferWgsl,
   buildKernel4BglCustomGBufferWgsl,
@@ -25,7 +22,6 @@ import {
   buildStandardMaterialCompanionPrograms,
   classifyMaterialEarlyPassRouting,
   computeMaterialRenderStateBits,
-  createSubsurfaceScatterKernelFeature,
   deduplicateMaterialSlotSamplers,
   deriveStandardMaterialProgramKey,
   encodeKernelShadingModelCode,
@@ -51,6 +47,8 @@ import {
   StandardMaterialTextureSlot,
   validateKernelVertexInputLayout,
 } from '../index.js';
+import { createSubsurfaceScatterKernelFeature } from '../pipeline/features/subsurface-scatter-feature.js';
+import { physicalMaterialExtensionsPlugin } from '../plugins/physical-material-extensions.js';
 
 describe('Wave E Stream E2: Two-Tier @group(1) Material Builder, 22 Shading Models & MAT-P0 Gates', () => {
   it('bounds extended shader inputs once without clipping pre-texture colors or distance flags', () => {
@@ -460,6 +458,7 @@ describe('Wave E Stream E2: Two-Tier @group(1) Material Builder, 22 Shading Mode
     const adapter = await gpu.requestAdapter();
     if (!adapter) throw new Error('No Dawn adapter');
     const device = await adapter.requestDevice();
+    mountRenderPluginsSync(new RenderPluginSlotRegistry(), [physicalMaterialExtensionsPlugin]);
 
     try {
       const candidates: { readonly name: string; readonly wgsl: string }[] = [];

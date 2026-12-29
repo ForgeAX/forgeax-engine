@@ -1,7 +1,8 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
-import { VOLUME_MEMBER_FLOATS, VOLUME_SET_BYTES } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
+import { VOLUME_MEMBER_FLOATS, VOLUME_SET_BYTES } from '@forgeax/engine-shader/srp-volumetric-fog';
 import { expect, it, vi } from 'vitest';
 import {
   Atmosphere,
@@ -17,6 +18,7 @@ import { createOwnedHeadlessKernelWithDevice } from './owned-kernel.fixture';
 it('binds and integrates global exponential fog on both sides of its reference height', async () => {
   const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba8unorm',
     shadowMapSize: 128,

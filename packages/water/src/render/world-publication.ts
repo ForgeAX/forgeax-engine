@@ -451,5 +451,3 @@ export function withWaterRenderWorldPublication<T>(value: T): T {
   registerWaterRenderWorldPublication();
   return value;
 }
-
-registerWaterRenderWorldPublication();

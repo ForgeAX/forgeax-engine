@@ -34,9 +34,7 @@ import { ErrorFanoutRegistry } from './internal/error-fanout';
 import { createFrameLoop } from './internal/frame-loop';
 import { remoteServerPlugin } from './internal/remote-server-plugin';
 import { bindRhiCaptureFrameDriver, type RhiCapture } from './internal/rhi-capture';
-import { bindAppLevelOwner } from './levels/app-level-owner';
-import { levelServicePlugin } from './levels/level-service';
-import { stageLocalAppLevels } from './levels/local-app-levels';
+import type { stageLocalAppLevels } from './levels/local-app-levels';
 import { createAppObservation } from './observation';
 import { rendererPlugin } from './renderer-plugin';
 import type { RuntimePackOptions } from './runtime-packs';
@@ -171,6 +169,7 @@ export async function createAppFromAssemble(
     assetAssembly = assetAssemblyResult.value;
   }
   const assets = assetAssembly?.registry ?? args.assets;
+  const { levelServicePlugin, stageLocalAppLevels } = await import('./levels-entry');
   const localLevels = stageLocalAppLevels(args.world, assets, args.renderer);
   let pluginContext: Context;
   try {
@@ -377,40 +376,54 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
     ...(profiler === undefined ? {} : { profiler }),
     onSubmitted: (receipt: FrameReceipt, renderDrawCpuMs: number | undefined) => {
       localHdr.submitted(renderer, receipt);
-      for (const listener of captureSubmittedListeners) listener(receipt);
-      args.onFrameSubmitted?.(
-        withFrameReceiptEvidence(
-          {
-            frameId: receipt.frameId,
-            ...(receipt.editorAssistance === undefined
-              ? {}
-              : { editorAssistance: receipt.editorAssistance }),
-            deviceGeneration: receipt.deviceGeneration,
-            receipt,
-            presentation: receipt.presentation,
-            ...(renderDrawCpuMs === undefined ? {} : { renderDrawCpuMs }),
-            worldIdentity: world.identity,
-          },
-          receipt,
-        ),
-      );
+      if (captureSubmittedListeners.size > 0) {
+        for (const listener of captureSubmittedListeners) listener(receipt);
+      }
+      if (args.onFrameSubmitted === undefined) return;
+      const submittedEvent: {
+        frameId: number;
+        editorAssistance?: NonNullable<FrameReceipt['editorAssistance']>;
+        deviceGeneration: number;
+        receipt: FrameReceipt;
+        presentation: FrameReceipt['presentation'];
+        renderDrawCpuMs?: number;
+        worldIdentity: string;
+      } = {
+        frameId: receipt.frameId,
+        deviceGeneration: receipt.deviceGeneration,
+        receipt,
+        presentation: receipt.presentation,
+        worldIdentity: world.identity,
+      };
+      if (receipt.editorAssistance !== undefined) {
+        submittedEvent.editorAssistance = receipt.editorAssistance;
+      }
+      if (renderDrawCpuMs !== undefined) {
+        submittedEvent.renderDrawCpuMs = renderDrawCpuMs;
+      }
+      args.onFrameSubmitted(withFrameReceiptEvidence(submittedEvent, receipt));
     },
   };
   if (args.onFrameCompleted !== undefined) {
     Object.assign(loopOpts, {
-      onCompleted: (receipt: FrameReceipt) =>
-        args.onFrameCompleted?.(
-          withCompletedFrameEvidence(
-            {
-              frameId: receipt.frameId,
-              deviceGeneration: receipt.deviceGeneration,
-              ...(receipt.profileFrame === undefined ? {} : { profileFrame: receipt.profileFrame }),
-              presentation: receipt.presentation ?? 'pending',
-              worldIdentity: world.identity,
-            },
-            receipt,
-          ),
-        ),
+      onCompleted: (receipt: FrameReceipt) => {
+        const completedEvent: {
+          frameId: number;
+          deviceGeneration: number;
+          profileFrame?: NonNullable<FrameReceipt['profileFrame']>;
+          presentation: NonNullable<FrameReceipt['presentation']>;
+          worldIdentity: string;
+        } = {
+          frameId: receipt.frameId,
+          deviceGeneration: receipt.deviceGeneration,
+          presentation: receipt.presentation ?? 'pending',
+          worldIdentity: world.identity,
+        };
+        if (receipt.profileFrame !== undefined) {
+          completedEvent.profileFrame = receipt.profileFrame;
+        }
+        args.onFrameCompleted?.(withCompletedFrameEvidence(completedEvent, receipt));
+      },
     });
   }
   const loop = createFrameLoop(loopOpts);
@@ -687,6 +700,7 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
     () => args.platform.now().unwrap(),
     () => loop.getState() === 'stopped' && loop.inspect().inFlight === 0,
   );
+  const { bindAppLevelOwner } = await import('./levels-entry');
   bindAppLevelOwner(stub, () => levels);
   return ok(stub);
 }

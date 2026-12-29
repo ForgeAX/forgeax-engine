@@ -2,6 +2,7 @@ import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { AssetGuid, type PackageId } from '@forgeax/engine-pack/guid';
 import { KernelRenderHost } from '@forgeax/engine-render/kernel';
 import { type KernelError, ok, type Result } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import type { Asset, MaterialAsset } from '@forgeax/engine-types';
 import { publishRuntimeAssets } from '../../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import {
@@ -32,6 +33,7 @@ export function createWaterKernelHost(
 ): Result<WaterKernelRenderHost, KernelError> {
   let waterSystems: KernelWaterSystems | undefined;
   const created = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     ...options,
     water: (host) => {
       waterSystems = new KernelWaterSystems(host);

@@ -15,17 +15,19 @@ import {
   Skylight,
   TONEMAP_ACES_FILMIC,
   VolumetricCloudLayer,
+  VolumetricCloudRendering,
 } from '@forgeax/engine/render';
 import {
   cloudMaterialInstanceKind,
   cloudMaterialKind,
 } from '@forgeax/engine/render/authoring';
 import { Name, Transform } from '@forgeax/engine/scene';
-import { type AssetHandle, ok } from '@forgeax/engine/types';
+import { ok } from '@forgeax/engine/types';
 import {
   CAMERA_PRESETS,
   type CameraPresetId,
   CLOUD_GUIDS,
+  cloudPresetInputs,
   getCameraPreset,
   getSkyPreset,
   PACKAGE_IDS,
@@ -45,7 +47,6 @@ export type CloudShowcaseCommand =
   | { readonly type: 'shadowMode'; readonly mode: 0 | 1 }
   | { readonly type: 'detail'; readonly enabled: boolean }
   | { readonly type: 'atmoShadow'; readonly strength: number }
-  | { readonly type: 'diagnostic'; readonly mode: 0 | 3 | 4 }
   | { readonly type: 'lookDelta'; readonly dx: number; readonly dy: number }
   | { readonly type: 'requestState' };
 
@@ -61,13 +62,11 @@ export interface CloudShowcaseState {
   readonly shadowMode: 0 | 1;
   readonly useDetail: boolean;
   readonly atmosphereShadowStrength: number;
-  readonly diagnosticMode: 0 | 3 | 4;
   readonly cameraPos: readonly [number, number, number];
   readonly cameraYawDeg: number;
   readonly cameraPitchDeg: number;
-  readonly backendKind: string;
-  readonly cloudActive: boolean;
-  readonly cloudShadowMode: string;
+  readonly materialGuid: string;
+  readonly textureGuids: readonly string[];
 }
 
 interface KeyboardInput {
@@ -132,53 +131,49 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
 
     host.setPointerLockAllowed?.(false);
 
-    const matRes = await assets.load(assets.parseGuid(CLOUD_GUIDS.material), cloudMaterialKind);
-    if (!matRes.ok) throw matRes.error;
-    const materialHandle = matRes.value;
+    await ctx.effect(async function* () {
+      const ray = (await assets.load(assets.parseGuid(CLOUD_GUIDS.material), cloudMaterialKind)).unwrap();
+      yield () => assets.release(ray).unwrap();
+      const beer = (await assets.load(assets.parseGuid(CLOUD_GUIDS.beerMaterial), cloudMaterialKind)).unwrap();
+      yield () => assets.release(beer).unwrap();
+      const initialPreset = getSkyPreset('golden-cumulus');
+      const initial = cloudPresetInputs(initialPreset);
+      const initialCamera = getCameraPreset(initialPreset.defaultCamera);
+      type InstanceKey = keyof typeof CLOUD_GUIDS.instances;
+      const loadInstance = async (key: InstanceKey) => {
+        const guid = assets.parseGuid(CLOUD_GUIDS.instances[key]);
+        return (await assets.load(guid, cloudMaterialInstanceKind)).unwrap();
+      };
+      const instances = new Map<InstanceKey, Awaited<ReturnType<typeof loadInstance>>>();
+      for (const key of Object.keys(CLOUD_GUIDS.instances) as InstanceKey[]) {
+        const handle = await loadInstance(key);
+        yield () => assets.release(handle).unwrap();
+        instances.set(key, handle);
+      }
+      const baseInstance = (key: InstanceKey) => assets.read(instances.get(key)!).unwrap();
+      const base = baseInstance(initialPreset.instanceKey);
+      const rayLive = assets.create(cloudMaterialInstanceKind, base).unwrap();
+      yield () => assets.release(rayLive).unwrap();
+      const beerLive = assets.create(cloudMaterialInstanceKind, { ...base, material: CLOUD_GUIDS.beerMaterial }).unwrap();
+      yield () => assets.release(beerLive).unwrap();
 
-    const instanceHandles: Record<
-      keyof typeof CLOUD_GUIDS.instances,
-      AssetHandle<'cloud-material-instance'>
-    > = {} as never;
-    for (const [key, guidStr] of Object.entries(CLOUD_GUIDS.instances)) {
-      const loaded = await assets.load(assets.parseGuid(guidStr), cloudMaterialInstanceKind);
-      if (!loaded.ok) throw loaded.error;
-      instanceHandles[key as keyof typeof CLOUD_GUIDS.instances] = loaded.value;
-    }
-
-    const initialPreset = getSkyPreset('golden-cumulus');
-    const initialCamera = getCameraPreset(initialPreset.defaultCamera);
-
-    const state = {
-      presetId: initialPreset.id as SkyPresetId,
-      cameraId: initialCamera.id as CameraPresetId,
-      sunElevationDeg: initialPreset.sunElevationDeg,
-      sunAzimuthDeg: initialPreset.sunAzimuthDeg,
-      coverageBias: initialPreset.layer.coverageBias,
-      windSpeedScale: 1.0,
-      windPaused: false,
-      viewSampleCountScale: initialPreset.layer.viewSampleCountScale,
-      shadowMode: initialPreset.layer.shadowMode as 0 | 1,
-      useDetail: true,
-      atmosphereShadowStrength: initialPreset.layer.atmosphereShadowStrength,
-      diagnosticMode: 0 as 0 | 3 | 4,
-      requestRevision: 1,
-      initializationRevision: 1,
-      windOffset: [0, 0, 0] as [number, number, number],
-      windVelocity: [...initialPreset.windVelocity] as [number, number, number],
-      camPos: [...initialCamera.position] as [number, number, number],
-      camYawDeg: initialCamera.yawDeg,
-      camPitchDeg: initialCamera.pitchDeg,
-      camFovDeg: initialCamera.fovDeg,
-      backendKind: 'webgpu',
-      cloudActive: true,
-      cloudShadowMode: 'Secondary Raymarch',
-    };
-
-    ctx.effect(function* () {
-      yield () => {
-        assets.release(materialHandle);
-        for (const h of Object.values(instanceHandles)) assets.release(h);
+      const state = {
+        presetId: initialPreset.id as SkyPresetId,
+        cameraId: initialCamera.id as CameraPresetId,
+        sunElevationDeg: initialPreset.sunElevationDeg,
+        sunAzimuthDeg: initialPreset.sunAzimuthDeg,
+        coverageBias: initialPreset.layer.coverageBias,
+        windSpeedScale: 1.0,
+        windPaused: false,
+        viewSampleCountScale: initialPreset.layer.viewSampleCountScale,
+        shadowMode: 0 as 0 | 1,
+        useDetail: true,
+        atmosphereShadowStrength: initialPreset.layer.atmosphereShadowStrength,
+        materialSeconds: 0,
+        camPos: [...initialCamera.position] as [number, number, number],
+        camYawDeg: initialCamera.yawDeg,
+        camPitchDeg: initialCamera.pitchDeg,
+        camFovDeg: initialCamera.fovDeg,
       };
 
       const spawned: EntityHandle[] = [];
@@ -240,6 +235,7 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
                 direction: sunDirectionFromAngles(state.sunElevationDeg, state.sunAzimuthDeg),
                 color: [...initialPreset.sunColor],
                 intensity: initialPreset.sunIntensity,
+                ...initial.sun,
                 castShadow: true,
                 shadowDistance: 120,
               },
@@ -256,16 +252,12 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
               component: VolumetricCloudLayer,
               data: {
                 enabled: true,
-                material: materialHandle,
-                materialInstance: instanceHandles[initialPreset.instanceKey],
-                ...initialPreset.layer,
-                windOffsetMeters: new Float32Array(state.windOffset),
-                enableDistantSkyLightSampling: true,
-                diagnosticMode: state.diagnosticMode,
-                requestRevision: state.requestRevision,
-                initializationRevision: state.initializationRevision,
+                material: ray,
+                materialInstance: rayLive,
+                ...initial.shell,
               },
             },
+            { component: VolumetricCloudRendering, data: { timeSeconds: 0 } },
           )
           .unwrap(),
       );
@@ -302,7 +294,7 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
           .unwrap(),
       );
 
-      const port = host.presentationPort ?? host.port;
+      const port = host.port ?? host.presentationPort;
 
       const snapshotState = (): CloudShowcaseState => ({
         presetId: state.presetId,
@@ -316,7 +308,6 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
         shadowMode: state.shadowMode,
         useDetail: state.useDetail,
         atmosphereShadowStrength: Math.round(state.atmosphereShadowStrength * 100) / 100,
-        diagnosticMode: state.diagnosticMode,
         cameraPos: [
           Math.round(state.camPos[0]),
           Math.round(state.camPos[1]),
@@ -324,9 +315,9 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
         ],
         cameraYawDeg: Math.round(state.camYawDeg * 10) / 10,
         cameraPitchDeg: Math.round(state.camPitchDeg * 10) / 10,
-        backendKind: state.backendKind,
-        cloudActive: state.cloudActive,
-        cloudShadowMode: state.cloudShadowMode,
+        materialGuid: state.shadowMode === 0 ? CLOUD_GUIDS.material : CLOUD_GUIDS.beerMaterial,
+        textureGuids: Object.values(assets.read(state.shadowMode === 0 ? rayLive : beerLive).unwrap().overrides)
+          .filter((value): value is string => typeof value === 'string'),
       });
 
       const pushState = () => {
@@ -339,39 +330,10 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
         description: 'Active sky preset, camera viewpoint, optical controls, and cloud readiness.',
         read: () => {
           const s = snapshotState();
-          return { ...s, cameraPos: [...s.cameraPos] };
+          return { ...s, cameraPos: [...s.cameraPos], textureGuids: [...s.textureGuids] };
         },
       });
       if (unregisterRead !== undefined) yield unregisterRead;
-
-      const refreshCloudInspection = () => {
-        const inspect = (
-          host as unknown as {
-            readonly inspectRenderer?: (opts: {
-              readonly fields: readonly string[];
-            }) => Promise<{ readonly ok: boolean; readonly value?: unknown }>;
-          }
-        ).inspectRenderer;
-        if (!inspect) return;
-        void inspect({ fields: ['cloudLayer', 'capabilities'] })
-          .then((res) => {
-            if (!res.ok) return;
-            const value = res.value as {
-              readonly capabilities?: { readonly backendKind?: string };
-              readonly cloudLayer?: { readonly active?: boolean };
-            };
-            if (typeof value.capabilities?.backendKind === 'string') {
-              state.backendKind = value.capabilities.backendKind;
-            }
-            if (value.cloudLayer !== undefined) {
-              state.cloudActive = value.cloudLayer.active === true;
-              state.cloudShadowMode =
-                state.shadowMode === 1 ? 'Beer Shadow Map (BSM)' : 'Secondary Raymarch';
-            }
-            pushState();
-          })
-          .catch(() => {});
-      };
 
       const syncCamera = () => {
         world
@@ -394,11 +356,16 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
           .unwrap();
       };
 
-      const resolveInstanceForCurrent = () => {
-        if (state.presetId === 'golden-cumulus' && !state.useDetail) {
-          return instanceHandles['golden-cumulus-base'];
-        }
-        return instanceHandles[getSkyPreset(state.presetId).instanceKey];
+      const syncMaterial = () => {
+        const key = state.presetId === 'golden-cumulus' && !state.useDetail
+          ? 'golden-cumulus-base' : getSkyPreset(state.presetId).instanceKey;
+        const materialInstance = state.shadowMode === 0 ? rayLive : beerLive;
+        assets.update(materialInstance, {
+          overrides: { ...baseInstance(key).overrides, coverageBias: state.coverageBias, useDetail: state.useDetail },
+        }).unwrap();
+        world.set(cloudEntity, VolumetricCloudLayer, {
+          material: state.shadowMode === 0 ? ray : beer, materialInstance,
+        }).unwrap();
       };
 
       const applyCamera = (id: CameraPresetId) => {
@@ -408,13 +375,8 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
         state.camYawDeg = c.yawDeg;
         state.camPitchDeg = c.pitchDeg;
         state.camFovDeg = c.fovDeg;
-        state.initializationRevision += 1;
         syncCamera();
-        world
-          .set(cloudEntity, VolumetricCloudLayer, {
-            initializationRevision: state.initializationRevision,
-          })
-          .unwrap();
+        world.set(cameraEntity, Camera, { historyVersion: world.get(cameraEntity, Camera).unwrap().historyVersion + 1 }).unwrap();
         pushState();
       };
 
@@ -425,15 +387,14 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
         state.sunAzimuthDeg = p.sunAzimuthDeg;
         state.coverageBias = p.layer.coverageBias;
         state.viewSampleCountScale = p.layer.viewSampleCountScale;
-        state.shadowMode = p.layer.shadowMode as 0 | 1;
+        state.useDetail = baseInstance(p.instanceKey).overrides.useDetail === true;
         state.atmosphereShadowStrength = p.layer.atmosphereShadowStrength;
-        state.windVelocity = [...p.windVelocity];
-        state.requestRevision += 1;
-        state.initializationRevision += 1;
+        const inputs = cloudPresetInputs(p);
 
         world
           .set(sunEntity, DirectionalLight, {
             direction: sunDirectionFromAngles(state.sunElevationDeg, state.sunAzimuthDeg),
+            ...inputs.sun,
             color: [...p.sunColor],
             intensity: p.sunIntensity,
           })
@@ -449,19 +410,9 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
             bloomIntensity: p.bloomIntensity,
           })
           .unwrap();
-        world
-          .set(cloudEntity, VolumetricCloudLayer, {
-            ...p.layer,
-            materialInstance: resolveInstanceForCurrent(),
-            useDetail: state.useDetail ? 1 : 0,
-            diagnosticMode: state.diagnosticMode,
-            requestRevision: state.requestRevision,
-            initializationRevision: state.initializationRevision,
-          })
-          .unwrap();
-
+        world.set(cloudEntity, VolumetricCloudLayer, inputs.shell).unwrap();
+        syncMaterial();
         if (resetCam) applyCamera(p.defaultCamera);
-        refreshCloudInspection();
         pushState();
       };
 
@@ -484,9 +435,7 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
         },
         coverage: (cmd) => {
           state.coverageBias = Math.max(-0.65, Math.min(0.45, cmd.bias));
-          world
-            .set(cloudEntity, VolumetricCloudLayer, { coverageBias: state.coverageBias })
-            .unwrap();
+          syncMaterial();
           pushState();
         },
         windSpeed: (cmd) => {
@@ -508,44 +457,19 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
         },
         shadowMode: (cmd) => {
           state.shadowMode = cmd.mode;
-          state.initializationRevision += 1;
-          world
-            .set(cloudEntity, VolumetricCloudLayer, {
-              shadowMode: state.shadowMode,
-              initializationRevision: state.initializationRevision,
-            })
-            .unwrap();
-          refreshCloudInspection();
+          syncMaterial();
           pushState();
         },
         detail: (cmd) => {
           state.useDetail = cmd.enabled;
-          state.requestRevision += 1;
-          state.initializationRevision += 1;
-          world
-            .set(cloudEntity, VolumetricCloudLayer, {
-              materialInstance: resolveInstanceForCurrent(),
-              useDetail: state.useDetail ? 1 : 0,
-              requestRevision: state.requestRevision,
-              initializationRevision: state.initializationRevision,
-            })
-            .unwrap();
+          syncMaterial();
           pushState();
         },
         atmoShadow: (cmd) => {
           state.atmosphereShadowStrength = Math.max(0, Math.min(1, cmd.strength));
-          world
-            .set(cloudEntity, VolumetricCloudLayer, {
-              atmosphereShadowStrength: state.atmosphereShadowStrength,
-            })
-            .unwrap();
-          pushState();
-        },
-        diagnostic: (cmd) => {
-          state.diagnosticMode = cmd.mode;
-          world
-            .set(cloudEntity, VolumetricCloudLayer, { diagnosticMode: state.diagnosticMode })
-            .unwrap();
+          world.set(sunEntity, DirectionalLight, {
+            cloudShadowOnAtmosphereStrength: state.atmosphereShadowStrength,
+          }).unwrap();
           pushState();
         },
         lookDelta: (cmd) => {
@@ -554,7 +478,6 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
           syncCamera();
         },
         requestState: () => {
-          refreshCloudInspection();
           pushState();
         },
       };
@@ -586,13 +509,8 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
           lastTickMs = nowMs;
 
           if (!state.windPaused && state.windSpeedScale > 0) {
-            const s = clampedDt * state.windSpeedScale;
-            state.windOffset[0] += state.windVelocity[0] * s;
-            state.windOffset[1] += state.windVelocity[1] * s;
-            state.windOffset[2] += state.windVelocity[2] * s;
-            world.set(cloudEntity, VolumetricCloudLayer, {
-              windOffsetMeters: new Float32Array(state.windOffset),
-            });
+            state.materialSeconds += clampedDt * state.windSpeedScale;
+            world.set(cloudEntity, VolumetricCloudRendering, { timeSeconds: state.materialSeconds }).unwrap();
           }
 
           const kb = world.getResource(INPUT_SNAPSHOT_RESOURCE_KEY)?.keyboard;
@@ -624,7 +542,6 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
         world.removeSystem(Update, cloudSimulationSystem);
       };
 
-      refreshCloudInspection();
       pushState();
     });
   },

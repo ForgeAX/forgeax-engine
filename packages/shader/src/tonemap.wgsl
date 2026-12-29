@@ -1,11 +1,10 @@
 #define_import_path forgeax_view::tonemap
 
-// @forgeax/engine-shader - Three r184 Output Transform module.
+// @forgeax/engine-shader - Built-in Output Transform module.
 //
-// The public modes and formulas are the Three.js r184 oracle. The numeric
-// values are the binding contract mirrored by TONEMAP_SHADER_MODE in tonemap.ts.
-// `reinhard-extended` remains Forgeax's existing luminance-domain curve; the
-// distinct `reinhard` mode is Three's per-channel Reinhard curve.
+// Numeric mode IDs are mirrored by TONEMAP_SHADER_MODE in tonemap.ts:
+// 0 = none, 1 = native Filmic default (2..15 reserved for native curves),
+// and 16..22 for Three.js / legacy compatibility curves.
 
 #import forgeax_view::common::{FullscreenOutput, ditherUnorm8, fullscreen_triangle, linearToSrgbOetf}
 #import forgeax_view::output_encoding::{encodeOutput}

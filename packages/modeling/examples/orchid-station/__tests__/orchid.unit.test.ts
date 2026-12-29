@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { createMaterialPackCooker } from '@forgeax/engine-shader-compiler';
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { Materials } from '@forgeax/engine-render';
 import type { Asset, MaterialRootAsset, MeshAsset, TextureAsset } from '@forgeax/engine-types';

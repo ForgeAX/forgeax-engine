@@ -37,7 +37,7 @@
   align-items: center;
   gap: var(--fx-ref-space-6);
   height: var(--page-tab-local-tab-body);
-  max-width: var(--fx-component-panel-config-max-width);
+  max-width: min(220px, var(--fx-component-panel-config-max-width));
   padding: 0 var(--fx-ref-space-8) 0 calc(var(--fx-ref-space-8) + var(--fx-ref-space-2));
   border: var(--fx-border-width) solid transparent;
   border-bottom: none;

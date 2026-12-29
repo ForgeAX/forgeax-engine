@@ -30,6 +30,9 @@ import { FIELD_DT, fieldCamera, populateFieldScene } from '../src/field-scene.ts
 import { distribution, gpuIntervals, trajectory } from './field-oracle.mjs';
 import { isSimulationUpdate, normalizeReadbackRgba } from './smoke-diagnostics.mjs';
 import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 const unwrap = (result) => {
   if (!result.ok) throw result.error;
@@ -293,7 +296,7 @@ if (performanceRun) {
 const profiler = performanceRun ? createProfiler() : undefined;
 const constructionStart = performance.now();
 const assembly = unwrap(
-  await createKernelCompatRenderer(shim.mockCanvas, { features: [host.feature],
+  await createKernelCompatRenderer(shim.mockCanvas, { renderPlugins: [standard3dBrowserPlugin()], features: [host.feature],
       ...(profiler ? { profiler } : {}),
       ...(recording ? { gpuDeviceObserver: recording.observer } : { gpuPassTiming: {} }), bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(dist,'shaders/manifest.json')) } }),
 );

@@ -1,0 +1,445 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ForgeAX/forgeax-engine/modularity-mri.schema.json",
+  "title": "forgeax-modularity-mri/1",
+  "description": "Single-source modularity MRI report emitted by `forgeax project analyze` and the `project.analyze` tool.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "generatedAt",
+    "project",
+    "target",
+    "summary",
+    "files",
+    "wasm",
+    "packages",
+    "capabilities"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "forgeax-modularity-mri/1"
+    },
+    "generatedAt": {
+      "type": "string",
+      "minLength": 1
+    },
+    "project": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "root"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "root": { "type": "string" }
+      }
+    },
+    "target": {
+      "type": "string",
+      "enum": ["browser", "wechat", "native"]
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "totalFiles",
+        "totalRawBytes",
+        "totalGzipBytes",
+        "byCategory",
+        "enginePackagesTotal",
+        "enginePackagesUsed",
+        "enginePackagesUnused",
+        "capabilitiesBundled",
+        "capabilitiesPruned",
+        "duplicateModuleWarnings"
+      ],
+      "properties": {
+        "totalFiles": { "type": "integer", "minimum": 0 },
+        "totalRawBytes": { "type": "integer", "minimum": 0 },
+        "totalGzipBytes": { "type": "integer", "minimum": 0 },
+        "byCategory": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["js", "wasm", "asset", "shader", "font", "html", "other"],
+          "properties": {
+            "js": { "$ref": "#/$defs/categorySummary" },
+            "wasm": { "$ref": "#/$defs/categorySummary" },
+            "asset": { "$ref": "#/$defs/categorySummary" },
+            "shader": { "$ref": "#/$defs/categorySummary" },
+            "font": { "$ref": "#/$defs/categorySummary" },
+            "html": { "$ref": "#/$defs/categorySummary" },
+            "other": { "$ref": "#/$defs/categorySummary" }
+          }
+        },
+        "enginePackagesTotal": { "type": "integer", "minimum": 0 },
+        "enginePackagesUsed": { "type": "integer", "minimum": 0 },
+        "enginePackagesUnused": { "type": "integer", "minimum": 0 },
+        "capabilitiesBundled": { "type": "integer", "minimum": 0 },
+        "capabilitiesPruned": { "type": "integer", "minimum": 0 },
+        "duplicateModuleWarnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "fallbackPeers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/fallbackPeerGroup" }
+        }
+      }
+    },
+    "files": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/fileEntry" }
+    },
+    "wasm": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/wasmFileReport" }
+    },
+    "packages": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/packageEntry" }
+    },
+    "capabilities": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/capabilityEntry" }
+    },
+    "runtime": { "$ref": "#/$defs/runtimeReport" },
+    "architecture": { "$ref": "#/$defs/architectureReport" }
+  },
+  "$defs": {
+    "categorySummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["files", "rawBytes", "gzipBytes"],
+      "properties": {
+        "files": { "type": "integer", "minimum": 0 },
+        "rawBytes": { "type": "integer", "minimum": 0 },
+        "gzipBytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "fallbackPeerGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fallbackGroup", "stem", "peers", "reason"],
+      "properties": {
+        "fallbackGroup": { "type": "string" },
+        "stem": { "type": "string" },
+        "peers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "rawBytes"],
+            "properties": {
+              "path": { "type": "string" },
+              "rawBytes": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "reason": { "const": "fallback-peer" }
+      }
+    },
+    "moduleContribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "rawBytes"],
+      "properties": {
+        "id": { "type": "string" },
+        "rawBytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "fileEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "category", "rawBytes", "gzipBytes"],
+      "properties": {
+        "path": { "type": "string" },
+        "category": {
+          "type": "string",
+          "enum": ["js", "wasm", "asset", "shader", "font", "html", "other"]
+        },
+        "rawBytes": { "type": "integer", "minimum": 0 },
+        "gzipBytes": { "type": "integer", "minimum": 0 },
+        "isEntry": { "type": "boolean" },
+        "topModules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/moduleContribution" }
+        }
+      }
+    },
+    "wasmSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "rawBytes", "sharePct"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 0 },
+        "name": { "type": "string" },
+        "rawBytes": { "type": "integer", "minimum": 0 },
+        "sharePct": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "wasmFileReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "rawBytes", "gzipBytes", "debugNameBytes", "sections"],
+      "properties": {
+        "path": { "type": "string" },
+        "rawBytes": { "type": "integer", "minimum": 0 },
+        "gzipBytes": { "type": "integer", "minimum": 0 },
+        "debugNameBytes": { "type": "integer", "minimum": 0 },
+        "sections": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/wasmSection" }
+        }
+      }
+    },
+    "pullChain": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "entry", "hops", "dynamic"],
+      "properties": {
+        "target": { "type": "string" },
+        "entry": { "type": "string" },
+        "hops": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "dynamic": { "type": "boolean" }
+      }
+    },
+    "packageEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "used", "moduleCount", "rawBytes", "gzipBytesEst", "chunks"],
+      "properties": {
+        "name": { "type": "string" },
+        "kind": {
+          "type": "string",
+          "enum": ["engine", "npm", "project", "virtual"]
+        },
+        "used": { "type": "boolean" },
+        "moduleCount": { "type": "integer", "minimum": 0 },
+        "rawBytes": { "type": "integer", "minimum": 0 },
+        "gzipBytesEst": { "type": "integer", "minimum": 0 },
+        "chunks": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "pullChain": { "$ref": "#/$defs/pullChain" }
+      }
+    },
+    "capabilityEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "displayName", "group", "status", "fileCount", "rawBytes"],
+      "properties": {
+        "id": { "type": "string" },
+        "displayName": { "type": "string" },
+        "group": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["bundled", "pruned"]
+        },
+        "fileCount": { "type": "integer", "minimum": 0 },
+        "rawBytes": { "type": "integer", "minimum": 0 },
+        "pullChain": { "$ref": "#/$defs/pullChain" }
+      }
+    },
+    "runtimeReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bootWireRawBytes",
+        "bootWireGzipBytes",
+        "requestCount",
+        "consoleErrors",
+        "pageErrors"
+      ],
+      "properties": {
+        "bootWireRawBytes": { "type": "integer", "minimum": 0 },
+        "bootWireGzipBytes": { "type": "integer", "minimum": 0 },
+        "requestCount": { "type": "integer", "minimum": 0 },
+        "consoleErrors": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "pageErrors": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "pluginTree": {},
+        "renderPasses": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "pluginDomain": {
+      "type": "string",
+      "enum": ["kernel", "render", "simulation", "assets", "platform", "diagnostics"]
+    },
+    "pluginCatalogEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "displayName",
+        "packageName",
+        "domain",
+        "realm",
+        "sourcePath",
+        "capabilities",
+        "dependsOn",
+        "status",
+        "rawBytes",
+        "chunks"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "displayName": { "type": "string" },
+        "packageName": { "type": "string" },
+        "domain": { "$ref": "#/$defs/pluginDomain" },
+        "realm": {
+          "type": "string",
+          "enum": ["world", "render", "host", "shared"]
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["kernel", "domain"]
+        },
+        "sourcePath": { "type": "string" },
+        "capabilities": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "dependsOn": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "fallbackGroup": { "type": "string" },
+        "priority": { "type": "number" },
+        "children": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "summary": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["kernel", "bundled-eager", "bundled-lazy", "pruned", "unsupported"]
+        },
+        "rawBytes": { "type": "integer", "minimum": 0 },
+        "chunks": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "pullChain": { "$ref": "#/$defs/pullChain" },
+        "unsupportedCapabilities": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "isBundle": { "type": "boolean" }
+      }
+    },
+    "architectureCoverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "totalPackages",
+        "sideEffectsFalseCount",
+        "addonDependencyEdges",
+        "packagesWithDescriptors",
+        "totalPlugins",
+        "bundledEagerCount",
+        "bundledLazyCount",
+        "prunedCount",
+        "unsupportedCount",
+        "kernelCount",
+        "kernelBytes",
+        "pluginBytes",
+        "byDomain"
+      ],
+      "properties": {
+        "totalPackages": { "type": "integer", "minimum": 0 },
+        "sideEffectsFalseCount": { "type": "integer", "minimum": 0 },
+        "addonDependencyEdges": { "type": "integer", "minimum": 0 },
+        "packagesWithDescriptors": { "type": "integer", "minimum": 0 },
+        "totalPlugins": { "type": "integer", "minimum": 0 },
+        "bundledEagerCount": { "type": "integer", "minimum": 0 },
+        "bundledLazyCount": { "type": "integer", "minimum": 0 },
+        "prunedCount": { "type": "integer", "minimum": 0 },
+        "unsupportedCount": { "type": "integer", "minimum": 0 },
+        "kernelCount": { "type": "integer", "minimum": 0 },
+        "kernelBytes": { "type": "integer", "minimum": 0 },
+        "pluginBytes": { "type": "integer", "minimum": 0 },
+        "byDomain": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kernel", "render", "simulation", "assets", "platform", "diagnostics"],
+          "properties": {
+            "kernel": { "type": "integer", "minimum": 0 },
+            "render": { "type": "integer", "minimum": 0 },
+            "simulation": { "type": "integer", "minimum": 0 },
+            "assets": { "type": "integer", "minimum": 0 },
+            "platform": { "type": "integer", "minimum": 0 },
+            "diagnostics": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "targetMatrixRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "label",
+        "capabilities",
+        "totalPlugins",
+        "eligibleCount",
+        "prunedCount",
+        "notablePruned",
+        "prunedPluginIds"
+      ],
+      "properties": {
+        "target": {
+          "type": "string",
+          "enum": ["browser-webgpu", "browser-webgl2", "wechat", "native-desktop", "openxr"]
+        },
+        "label": { "type": "string" },
+        "capabilities": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "totalPlugins": { "type": "integer", "minimum": 0 },
+        "eligibleCount": { "type": "integer", "minimum": 0 },
+        "prunedCount": { "type": "integer", "minimum": 0 },
+        "notablePruned": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "prunedPluginIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "architectureReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kernelPackages", "plugins", "coverage", "targetMatrix"],
+      "properties": {
+        "kernelPackages": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "plugins": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/pluginCatalogEntry" }
+        },
+        "coverage": { "$ref": "#/$defs/architectureCoverage" },
+        "targetMatrix": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/targetMatrixRow" }
+        }
+      }
+    }
+  }
+}

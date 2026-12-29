@@ -413,7 +413,6 @@ export type ExtractedFrame = Readonly<Record<'skylightCount' | 'skyboxCount', nu
   readonly environment: EnvironmentFrame | undefined;
   readonly environmentReady: boolean;
   readonly volumetricFog?: ExtractedVolumetricFog;
-  readonly cloudLayer?: import('@forgeax/engine-render/internal').ExtractedCloudLayer;
   readonly waterZones?: readonly { readonly zone?: number }[];
   readonly renderables: FrameList<RenderableSnapshot>;
   readonly dispatch: DispatchList;

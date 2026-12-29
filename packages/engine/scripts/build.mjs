@@ -30,6 +30,20 @@ if (check) process.exit(0);
 // before publication; replacing each file atomically keeps concurrent readers
 // from observing a missing directory or a truncated module.
 const CLI_ENTRYPOINT_SOURCE = `#!/usr/bin/env node
+{
+  const originalEmit = process.emit.bind(process);
+  process.emit = (event, ...args) => {
+    if (
+      event === 'warning' &&
+      args[0] instanceof Error &&
+      args[0].name === 'ExperimentalWarning' &&
+      args[0].message.includes('stripTypeScriptTypes')
+    ) {
+      return false;
+    }
+    return originalEmit(event, ...args);
+  };
+}
 try {
   await import('@forgeax/engine-devkit/cli');
 } catch (error) {

@@ -15,10 +15,45 @@ import { type LumenViewState, shouldSkipLumenForView } from './lumen-view-state.
 export type LumenDeferredGbufLayout = 'full' | 'compact';
 
 export const LUMEN_HZB_PYRAMID_MIPS = 6;
+/** Total `f32` lanes in `LumenUniforms` (236 floats = 944 bytes, including 4 cloud-shadow `vec4`s). */
+export const LUMEN_UNIFORM_FLOATS = 236;
+export const LUMEN_UNIFORM_BYTES = LUMEN_UNIFORM_FLOATS * 4;
+/** UE 5.9.0 `r.Lumen.MaxTraceDistance = 20000 cm` (`200.0 m`). */
+export const LUMEN_DEFAULT_MAX_DISTANCE = 200.0;
+
+/** Bit flags packed into `LumenUniforms.refl_extra.w` (zero UBO size expansion). */
+export const LUMEN_REFL_FLAG_RC_REFL = 1 << 0;
+export const LUMEN_REFL_FLAG_SECONDARY = 1 << 1;
+export const LUMEN_REFL_FLAG_SKIP_DENOISE = 1 << 2;
+export const LUMEN_REFL_FLAG_STOCHASTIC_INTERPOLATION = 1 << 3;
+export const LUMEN_REFL_FLAG_SAMPLE_SCENE_COLOR_AT_HIT = 1 << 4;
+export const LUMEN_REFL_FLAG_DISTANT_SCREEN_TRACES = 1 << 5;
+export const LUMEN_REFL_FLAG_USE_FULL_RES_HZB = 1 << 6;
+
+/** UE 5.9.0 `r.EyeAdaptation.CachedLightingPreExposure` default (`4.0` EV -> `2^-4 = 0.0625`). */
+export const LUMEN_DEFAULT_CACHED_PRE_EXPOSURE_EV = 4.0;
+export const LUMEN_CACHED_PRE_EXPOSURE_MIN_EV = -16.0;
+export const LUMEN_CACHED_PRE_EXPOSURE_MAX_EV = 16.0;
+/** UE 5.9.0 FP16 safe exposure drift guard around `CachedLightingPreExposure` (`[-12, +8]` EV). */
+export const LUMEN_CACHED_PRE_EXPOSURE_SAFE_EV_MIN_DELTA = -12.0;
+export const LUMEN_CACHED_PRE_EXPOSURE_SAFE_EV_MAX_DELTA = 8.0;
+
+export interface LumenCachedPreExposureRangeCheck {
+  readonly outOfRange: boolean;
+  readonly cachedPreExposure: number;
+  readonly scenePreExposure: number;
+  readonly cachedExposureEv: number;
+  readonly sceneExposureEv: number;
+  readonly evDrift: number;
+  readonly safeRangeEv: readonly [number, number];
+  readonly warning?: string | undefined;
+}
 
 export interface LumenCachedPreExposureState {
   cachedPreExposure: number;
   cachedPreExposureInitialized: boolean;
+  cachedLightingPreExposureEv?: number | undefined;
+  lastRangeWarning?: LumenCachedPreExposureRangeCheck | undefined;
 }
 
 export interface LumenUniformPackState {
@@ -38,7 +73,7 @@ export interface LumenUniformPackState {
   readonly raysPerProbe: number;
   readonly maxDistance: number;
   readonly maxReflectionRoughness: number;
-  readonly maxReflectionBounces: 1 | 2;
+  readonly maxReflectionBounces: number;
   readonly temporalAlpha: number;
   readonly bounceFill: number;
   readonly aoRadius: number;
@@ -54,10 +89,23 @@ export interface LumenUniformPackState {
   readonly probeAtlasH: number;
   readonly maxAdaptiveProbes: number;
   readonly maxSpHwrtRays: number;
+  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.StochasticInterpolation` (`refl_extra.w` bit 3; defaults to `spDownsampleFactor >= 32` — `true` on High, `false` on Epic/Cine). */
+  readonly stochasticInterpolation?: boolean | undefined;
+  /** UE 5.9.0 `r.Lumen.HardwareRayTracing.SampleSceneColorAtHit` (`refl_extra.w` bit 4; default `true`). */
+  readonly sampleSceneColorAtHit?: boolean | undefined;
+  /** UE 5.9.0 `r.Lumen.Reflections.DistantScreenTraces` (`refl_extra.w` bit 5; default `true`). */
+  readonly distantScreenTraces?: boolean | undefined;
+  /** UE 5.9.0 `r.Lumen.Reflections.ScreenTraces.FullResDepth` (`refl_extra.w` bit 6; default `true`). */
+  readonly useFullResHzb?: boolean | undefined;
 }
 
 export function resolveRenderDims(frame: KernelStandardPipelineFrame): { rw: number; rh: number } {
-  const ext = resolveRenderScaledExtent(frame.width, frame.height, frame.renderScale);
+  const ext = resolveRenderScaledExtent(
+    frame.width,
+    frame.height,
+    frame.renderScale,
+    frame.fixedSceneScale,
+  );
   return { rw: ext.width, rh: ext.height };
 }
 
@@ -179,21 +227,84 @@ function snapCachedPreExposure(raw: number): number {
   return 2 ** Math.round(Math.log2(clamped));
 }
 
+/**
+ * UE 5.9.0 `EyeAdaptation::GetCachedLightingPreExposure()` (`PostProcessEyeAdaptation.cpp:240-250`):
+ * clamps EV to `[-16, +16]` and returns `1 / 2^EV` (`0.0625` at default EV `4.0`).
+ */
+export function cachedLightingPreExposureFromEv(ev: number): number {
+  const finiteEv = Number.isFinite(ev) ? ev : LUMEN_DEFAULT_CACHED_PRE_EXPOSURE_EV;
+  const clamped = Math.min(
+    LUMEN_CACHED_PRE_EXPOSURE_MAX_EV,
+    Math.max(LUMEN_CACHED_PRE_EXPOSURE_MIN_EV, finiteEv),
+  );
+  return 2 ** -clamped;
+}
+
+/**
+ * UE 5.9.0 FP16 Surface Cache exposure-range guard (`PostProcessEyeAdaptation.cpp:252-283`).
+ * Flags when `log2(scenePreExp / cachedPreExp)` drifts outside `[-12, +8]` EV so callers can
+ * surface structured telemetry warnings before cached lighting clips in FP16 atlases.
+ */
+export function checkCachedPreExposureRange(
+  cachedPreExp: number,
+  scenePreExp: number,
+): LumenCachedPreExposureRangeCheck {
+  const safeCached = positiveFiniteOrOne(cachedPreExp);
+  const safeScene = positiveFiniteOrOne(scenePreExp);
+  const cachedExposureEv = -Math.log2(safeCached);
+  const sceneExposureEv = -Math.log2(safeScene);
+  const evDrift = Math.log2(safeScene / safeCached);
+  const minDelta = LUMEN_CACHED_PRE_EXPOSURE_SAFE_EV_MIN_DELTA;
+  const maxDelta = LUMEN_CACHED_PRE_EXPOSURE_SAFE_EV_MAX_DELTA;
+  const outOfRange = evDrift < minDelta || evDrift > maxDelta;
+  return {
+    outOfRange,
+    cachedPreExposure: safeCached,
+    scenePreExposure: safeScene,
+    cachedExposureEv,
+    sceneExposureEv,
+    evDrift,
+    safeRangeEv: [cachedExposureEv + minDelta, cachedExposureEv + maxDelta] as const,
+    ...(outOfRange
+      ? {
+          warning: `Cached lighting pre-exposure drift ${evDrift.toFixed(1)} EV is outside safe FP16 range [${minDelta}, +${maxDelta}] EV (scene EV ${sceneExposureEv.toFixed(1)}, cached EV ${cachedExposureEv.toFixed(1)}). Adjust cachedLightingPreExposureEv to avoid Surface Cache clipping.`,
+        }
+      : {}),
+  };
+}
+
 // UE 5.9.0 FLumenSceneData::CachedLightingPreExposure: scene-wide invariant pre-exposure scale
-// for the persistent Surface Cache atlases (direct/indirect/final + radiosity SH). Initialized
-// once from the scene's starting pre-exposure and held invariant across auto-exposure transitions
-// and across views so resident Surface Cache pages never suffer sudden 4x darkening cliffs when
-// auto-exposure drifts by >= 2 EV.
+// for the persistent Surface Cache atlases (direct/indirect/final + radiosity SH). Supports an
+// optional deterministic Fixed-EV anchor (`cachedLightingPreExposureEv`, UE default 4.0 EV -> 0.0625)
+// while preserving snapped Frame-0 invariance when unset so existing non-auto-exposure scenes stay
+// bit-identical in brightness.
 export function updateCachedPreExposure(
   view: LumenViewState,
   state: LumenCachedPreExposureState,
   framePreExposure: number | undefined,
+  fixedPreExposureEv?: number | undefined,
 ): number {
   const cur = positiveFiniteOrOne(framePreExposure);
+  const targetFixedEv =
+    fixedPreExposureEv !== undefined && Number.isFinite(fixedPreExposureEv)
+      ? fixedPreExposureEv
+      : state.cachedLightingPreExposureEv !== undefined &&
+          Number.isFinite(state.cachedLightingPreExposureEv)
+        ? state.cachedLightingPreExposureEv
+        : undefined;
   if (!state.cachedPreExposureInitialized) {
-    state.cachedPreExposure = snapCachedPreExposure(cur);
+    state.cachedPreExposure =
+      targetFixedEv !== undefined
+        ? cachedLightingPreExposureFromEv(targetFixedEv)
+        : snapCachedPreExposure(cur);
     state.cachedPreExposureInitialized = true;
+  } else if (targetFixedEv !== undefined && state.cachedLightingPreExposureEv !== targetFixedEv) {
+    state.cachedPreExposure = cachedLightingPreExposureFromEv(targetFixedEv);
   }
+  if (targetFixedEv !== undefined) {
+    state.cachedLightingPreExposureEv = targetFixedEv;
+  }
+  state.lastRangeWarning = checkCachedPreExposureRange(state.cachedPreExposure, cur);
   view.cachedPreExposure = state.cachedPreExposure;
   view.cachedPreExposureInitialized = true;
   return state.cachedPreExposure;
@@ -223,6 +334,48 @@ function resolveLumenNormalMode(
   if (deferredLayout === 'full') return 2;
   if (frameNormalMode === 'view-packed') return 1;
   return frameNormalMode === 'world' ? 2 : 0;
+}
+
+function packLumenReflFlags(state: LumenUniformPackState): number {
+  let flags = 0;
+  // UE 5.9.0 BaseScalability.ini: StochasticInterpolation = 1 at High (DownsampleFactor 32), 0 at Epic/Cine (<= 16).
+  const stochasticInterp = state.stochasticInterpolation ?? state.spDownsampleFactor >= 32;
+  if (stochasticInterp) flags |= LUMEN_REFL_FLAG_STOCHASTIC_INTERPOLATION;
+  if (state.sampleSceneColorAtHit !== false) flags |= LUMEN_REFL_FLAG_SAMPLE_SCENE_COLOR_AT_HIT;
+  if (state.distantScreenTraces !== false) flags |= LUMEN_REFL_FLAG_DISTANT_SCREEN_TRACES;
+  // UE 5.9.0 default: r.Lumen.Reflections.ScreenTraces.FullResDepth = 1.
+  if (state.useFullResHzb !== false) flags |= LUMEN_REFL_FLAG_USE_FULL_RES_HZB;
+  return flags;
+}
+
+function packLumenCloudShadow(frame: KernelStandardPipelineFrame, uboF32: Float32Array): void {
+  if (uboF32.length < LUMEN_UNIFORM_FLOATS) return;
+  const cs = frame.cloudShadow;
+  if (cs === undefined || cs.extentMeters <= 0 || cs.strength <= 0) {
+    uboF32.fill(0, 220, LUMEN_UNIFORM_FLOATS);
+    return;
+  }
+  // 220..223 (bytes 880..896): cloud_shadow_origin = (origin, extentMeters).
+  // cs.origin is already in translated-world space (projected from translated-world camera.position).
+  uboF32[220] = cs.origin[0];
+  uboF32[221] = cs.origin[1];
+  uboF32[222] = cs.origin[2];
+  uboF32[223] = cs.extentMeters;
+  // 224..227 (bytes 896..912): cloud_shadow_dir = (directionToLight, depthMeters)
+  uboF32[224] = cs.directionToLight[0];
+  uboF32[225] = cs.directionToLight[1];
+  uboF32[226] = cs.directionToLight[2];
+  uboF32[227] = cs.depthMeters;
+  // 228..231 (bytes 912..928): cloud_shadow_right = (right, strength)
+  uboF32[228] = cs.right[0];
+  uboF32[229] = cs.right[1];
+  uboF32[230] = cs.right[2];
+  uboF32[231] = cs.strength;
+  // 232..235 (bytes 928..944): cloud_shadow_up = (up, 0)
+  uboF32[232] = cs.up[0];
+  uboF32[233] = cs.up[1];
+  uboF32[234] = cs.up[2];
+  uboF32[235] = 0.0;
 }
 
 function packLumenFogAndReflUniforms(
@@ -266,7 +419,7 @@ function packLumenFogAndReflUniforms(
   uboF32[208] = state.reflectionsDownsampleFactor;
   uboF32[209] = maxReflRays;
   uboF32[210] = state.reflMaxRoughnessForFoliage;
-  uboF32[211] = 0.0;
+  uboF32[211] = packLumenReflFlags(state);
   // 212..215 (bytes 848..864): sp_scalability (x = spDownsampleFactor, y = spTracingOctRes, z = spNumAdaptiveProbes, w = spIrradianceFormat [0=SH3, 1=Oct6x6+2]).
   const spIrradianceFormat = state.spDownsampleFactor <= 16 ? 0.0 : 1.0;
   uboF32[212] = state.spDownsampleFactor;
@@ -278,6 +431,8 @@ function packLumenFogAndReflUniforms(
   uboF32[217] = state.shortRangeAoSliceCount;
   uboF32[218] = state.shortRangeAoBentNormal ? 1.0 : 0.0;
   uboF32[219] = LUMEN_HZB_PYRAMID_MIPS;
+  // 220..235 (bytes 880..944): cloud_shadow_{origin,dir,right,up}.
+  packLumenCloudShadow(frame, uboF32);
 }
 
 export function packLumenUniforms(

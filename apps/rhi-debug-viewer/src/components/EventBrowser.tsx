@@ -4,7 +4,56 @@ import { useMemo, useState } from 'react';
 import { useViewerTranslation } from '../i18n';
 import { useSelection } from '../selection-context';
 import { commandRowAnchor, eventBrowserAnchor, passAnchor, selectedAnchor } from '../selectors';
-import { useViewModel } from '../viewer-context';
+import { useViewerContext, useViewModel } from '../viewer-context';
+import type { FramePass, ViewerModel } from '../viewer-model';
+
+function extractLabel(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const direct = record.label;
+  if (typeof direct === 'string' && direct.trim().length > 0) return direct.trim();
+  const desc = record.desc;
+  if (desc && typeof desc === 'object' && !Array.isArray(desc)) {
+    const descLabel = (desc as Record<string, unknown>).label;
+    if (typeof descLabel === 'string' && descLabel.trim().length > 0) return descLabel.trim();
+  }
+  return null;
+}
+
+/** Extract the producer-supplied semantic pass label from beginRenderPass/beginComputePass. */
+export function passSemanticLabel(
+  pass: FramePass,
+  commands: ViewerModel['commands'],
+  events?: ViewerModel['events'],
+): string | null {
+  const firstCommandIndex = pass.commandIndices[0];
+  if (firstCommandIndex !== undefined) {
+    const label = extractLabel(commands[firstCommandIndex]?.params);
+    if (label !== null) return label;
+  }
+  const beginCommand = commands.find(
+    (command) =>
+      command.passIndex === pass.passIndex &&
+      (command.kind === 'beginRenderPass' || command.kind === 'beginComputePass'),
+  );
+  const fromCommand = extractLabel(beginCommand?.params);
+  if (fromCommand !== null) return fromCommand;
+  const beginEvent = events?.[pass.beginEventIndex];
+  if (
+    beginEvent &&
+    (beginEvent.kind === 'beginRenderPass' || beginEvent.kind === 'beginComputePass')
+  ) {
+    const fromEvent = extractLabel(beginEvent);
+    if (fromEvent !== null) return fromEvent;
+  }
+  return null;
+}
+
+function formatPassGpuDuration(ns: number): string {
+  if (ns >= 1_000_000) return `${(ns / 1_000_000).toFixed(2)} ms`;
+  if (ns >= 1_000) return `${(ns / 1_000).toFixed(1)} us`;
+  return `${Math.round(ns)} ns`;
+}
 
 interface PanelProps {
   readonly className?: string;
@@ -12,7 +61,17 @@ interface PanelProps {
 
 export function EventBrowser(_props?: PanelProps) {
   const t = useViewerTranslation();
+  const viewerContext = useViewerContext();
   const model = useViewModel();
+  const gpuTiming = viewerContext?.gpuTiming;
+  const measureGpuTiming = viewerContext?.measureGpuTiming;
+  const passGpuNs = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const entry of gpuTiming?.timing?.passes ?? []) {
+      if (entry.gpuNanoseconds !== null) map.set(entry.passIndex, entry.gpuNanoseconds);
+    }
+    return map;
+  }, [gpuTiming?.timing]);
   const { selectedWorkIndex, selectCommand, selectWork } = useSelection();
   const [collapsed, setCollapsed] = useState<ReadonlySet<number>>(new Set());
   const [mode, setMode] = useState<'works-only' | 'all-commands'>('works-only');
@@ -56,7 +115,33 @@ export function EventBrowser(_props?: PanelProps) {
 
   return (
     <section className="forgeax-panel flex flex-col" {...{ [eventBrowserAnchor()]: mode }}>
-      <div className="forgeax-panel-toolbar">
+      <div className="forgeax-panel-toolbar justify-between gap-fx-8">
+        <div className="flex items-center gap-fx-6 text-caption text-muted-foreground">
+          {gpuTiming?.status === 'ready' && gpuTiming.timing !== null ? (
+            <span className="font-mono" data-forgeax-frame-gpu-timing="ready">
+              {t('gpuTimingFrameTotal', {
+                duration: formatPassGpuDuration(gpuTiming.timing.totalGpuNanoseconds),
+              })}
+            </span>
+          ) : gpuTiming?.status === 'measuring' ? (
+            <span>{t('measuringGpuTiming')}</span>
+          ) : gpuTiming?.status === 'error' ? (
+            <span className="flex items-center gap-fx-6" data-forgeax-frame-gpu-timing="error">
+              <span className="text-danger truncate" title={gpuTiming.error ?? undefined}>
+                {t('gpuTimingErrorShort')}
+              </span>
+              {measureGpuTiming !== undefined && (
+                <button type="button" className="forgeax-inline-action" onClick={measureGpuTiming}>
+                  {t('retry')}
+                </button>
+              )}
+            </span>
+          ) : measureGpuTiming !== undefined ? (
+            <button type="button" className="forgeax-inline-action" onClick={measureGpuTiming}>
+              {t('measureGpuTiming')}
+            </button>
+          ) : null}
+        </div>
         <Switch
           label={t('allCommands')}
           checked={mode === 'all-commands'}
@@ -67,32 +152,50 @@ export function EventBrowser(_props?: PanelProps) {
         {passes.map((pass) => {
           const passWorks = workByPass.get(pass.passIndex) ?? [];
           const isCollapsed = collapsed.has(pass.passIndex);
+          const passLabel = passSemanticLabel(pass, commands, model.events);
+          const baseTitle = t(pass.kind === 'render' ? 'renderPass' : 'computePass', {
+            index: pass.passIndex,
+          });
+          const fullPassTitle = passLabel === null ? baseTitle : `${baseTitle} · ${passLabel}`;
           return (
             <div key={pass.passIndex}>
               <button
                 type="button"
-                className="flex w-full items-center gap-fx-6 rounded px-fx-8 py-fx-6 text-left text-compact font-medium text-foreground transition-colors hover:bg-muted"
+                className="flex w-full min-w-0 items-center gap-fx-6 rounded px-fx-8 py-fx-6 text-left text-compact font-medium text-foreground transition-colors hover:bg-muted"
                 onClick={() => toggle(pass.passIndex)}
-                {...{ [passAnchor()]: String(pass.passIndex) }}
+                title={fullPassTitle}
+                {...{
+                  [passAnchor()]: String(pass.passIndex),
+                  ...(passLabel === null ? {} : { 'data-forgeax-pass-label': passLabel }),
+                }}
               >
                 {isCollapsed ? (
-                  <ChevronRight className="fx-icon" />
+                  <ChevronRight className="fx-icon shrink-0" />
                 ) : (
-                  <ChevronDown className="fx-icon" />
+                  <ChevronDown className="fx-icon shrink-0" />
                 )}
-                <List className="fx-icon" />
-                <span>
-                  {t(pass.kind === 'render' ? 'renderPass' : 'computePass', {
-                    index: pass.passIndex,
-                  })}
-                </span>
-                <span className="text-muted-foreground">
+                <List className="fx-icon shrink-0" />
+                <span className="shrink-0">{baseTitle}</span>
+                {passLabel !== null && (
+                  <span className="forgeax-pass-label truncate font-mono text-caption text-muted-foreground">
+                    · {passLabel}
+                  </span>
+                )}
+                <span className="shrink-0 text-muted-foreground">
                   (
                   {mode === 'works-only'
                     ? passWorks.length
                     : (commandsByPass.get(pass.passIndex)?.length ?? 0)}
                   )
                 </span>
+                {passGpuNs.has(pass.passIndex) && (
+                  <span
+                    className="ml-auto font-mono text-caption text-muted-foreground"
+                    data-forgeax-pass-gpu-ns={String(passGpuNs.get(pass.passIndex))}
+                  >
+                    {formatPassGpuDuration(passGpuNs.get(pass.passIndex) as number)}
+                  </span>
+                )}
               </button>
               {!isCollapsed && (
                 <div className="ml-fx-12 border-l border-border/80 pl-fx-6">

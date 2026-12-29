@@ -28,11 +28,12 @@
   "dependencies": {
     "@forgeax/engine-codec": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
+    "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
-    "@webgpu/types": "^0.1.74",
-    "@forgeax/engine-vfx": "workspace:*"
+    "@forgeax/engine-vfx": "workspace:*",
+    "@webgpu/types": "^0.1.74"
   },
   "peerDependencies": {
     "vite": ">=4"

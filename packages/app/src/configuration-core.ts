@@ -2,7 +2,7 @@ import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
 import { validateAssetBudgetBytes } from '@forgeax/engine-assets-runtime';
 import type { HostAudioConsumerOptions } from '@forgeax/engine-audio/webaudio';
 import type { TimePolicy } from '@forgeax/engine-ecs';
-import { type PhysicsOptions, validateSolverIterations } from '@forgeax/engine-physics';
+import type { PhysicsOptions } from '@forgeax/engine-physics';
 import type {
   OutputColorSpace,
   RenderingRequirements,
@@ -23,6 +23,7 @@ import {
   validateRenderQualityLimits,
 } from '@forgeax/engine-render/internal/host-data';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { getPhysicsDomainHooks } from '@forgeax/engine-types/internal/domain-hooks';
 import type { ExecutionWorkersOptions } from './execution/types';
 import type { CreateAppOptions } from './types';
 
@@ -459,6 +460,18 @@ function migrateSavedProfileAo(profile: object): void {
   delete owned.ssao;
 }
 
+function validatePhysicsSolverIterationsSetting(value: number): void {
+  const validator = getPhysicsDomainHooks()?.validateSolverIterations;
+  if (validator !== undefined) {
+    validator(value);
+  } else if (!Number.isInteger(value) || value < 1 || value > 32) {
+    invalid(
+      'settings.simulation.physics.solverIterations',
+      'solverIterations is an integer in [1,32]',
+    );
+  }
+}
+
 function validateDomainSettings(settings: EngineSettings | undefined): void {
   if (settings === undefined) return;
   if (settings.assets?.assetBudgetBytes !== undefined)
@@ -466,7 +479,7 @@ function validateDomainSettings(settings: EngineSettings | undefined): void {
   if (settings.rendering?.resources?.dynamicGeometryMeshBudgetBytes !== undefined)
     validateDynamicGeometryMeshBudget(settings.rendering.resources.dynamicGeometryMeshBudgetBytes);
   if (settings.simulation?.physics?.solverIterations !== undefined)
-    validateSolverIterations(settings.simulation.physics.solverIterations);
+    validatePhysicsSolverIterationsSetting(settings.simulation.physics.solverIterations);
   const limits = settings.rendering?.qualityLimits;
   if (limits !== undefined) {
     const reason = validateRenderQualityLimits(limits);
@@ -835,7 +848,8 @@ export function resolveEngineStartup(
                 ? (settings.rendering?.view?.maxRenderShortSide ??
                     mobileSceneShortSide(quality.effectiveGroups.resolution))
                 : undefined,
-              mobile ? facts.platform : 'base',
+              // WeChat shares the base tables but cannot assume desktop post-process defaults.
+              facts.runtime === 'wechat' ? 'unknown' : facts.platform,
             ),
             configurationRevision: revision,
           },

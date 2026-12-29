@@ -37,6 +37,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 
 const SMOKE_DURATION_MS = Number.parseInt(process.env.SMOKE_DURATION_MS ?? '5000', 10);
@@ -161,7 +164,7 @@ const { parseGltf, gltfDocToSceneAsset } = await import('@forgeax/engine-gltf');
 let renderer;
 let assets;
 try {
-  const constructed = await createKernelCompatRenderer(mockCanvas);
+  const constructed = await createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()] });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

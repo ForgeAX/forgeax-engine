@@ -3,6 +3,26 @@
 #[allow(unused_imports)]
 use super::*;
 
+#[path = "bc3.rs"]
+mod bc3;
+
+fn sampled_format(desc: &NativeTextureDesc, features: wgpu::Features) -> wgpu::TextureFormat {
+    use wgpu::TextureFormat as F;
+    let format = decode_format_code(desc.format_code);
+    if desc.dimension.as_deref() != Some("3d")
+        || (features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D)
+            && desc.width.is_multiple_of(4)
+            && desc.height.is_multiple_of(4))
+    {
+        return format;
+    }
+    match format {
+        F::Bc3RgbaUnorm => F::Rgba8Unorm,
+        F::Bc3RgbaUnormSrgb => F::Rgba8UnormSrgb,
+        _ => format,
+    }
+}
+
 fn texture_usage(desc: &NativeTextureDesc, samples: u32) -> wgpu::TextureUsages {
     let mut usage = wgpu::TextureUsages::from_bits_truncate(desc.usage)
         | wgpu::TextureUsages::TEXTURE_BINDING
@@ -20,43 +40,53 @@ impl WgpuKernelExecutor {
     fn write_texture_mips(
         &mut self,
         texture: &wgpu::Texture,
-        format: wgpu::TextureFormat,
-        raw_w: u32,
-        raw_h: u32,
-        layers: u32,
-        mips: u32,
+        source_format: wgpu::TextureFormat,
         bytes: &[u8],
     ) {
         if bytes.is_empty() {
             return;
         }
-        let (bw, bh) = format.block_dimensions();
-        let block_bytes = format
+        let format = texture.format();
+        let (bw, bh) = source_format.block_dimensions();
+        let block_bytes = source_format
             .block_copy_size(None)
-            .unwrap_or_else(|| bytes_per_pixel(format));
+            .unwrap_or_else(|| bytes_per_pixel(source_format));
         let mut offset = 0usize;
-        for mip in 0..mips {
-            let mw = (raw_w >> mip).max(1);
-            let mh = (raw_h >> mip).max(1);
-            let blocks_x = mw.div_ceil(bw);
-            let blocks_y = mh.div_ceil(bh);
-            let row_bytes = blocks_x * block_bytes;
-            let slice_bytes = (row_bytes as usize) * (blocks_y as usize);
-            if slice_bytes == 0 || offset + slice_bytes > bytes.len() {
-                break;
-            }
-            let upload_layers = if layers > 1
-                && offset + slice_bytes.saturating_mul(layers as usize) <= bytes.len()
+        let mut expanded = Vec::new();
+        for mip in 0..texture.mip_level_count() {
+            // D3 depth shrinks with the mip. Array and cube layers stay fixed.
+            let extent = texture.size().mip_level_size(mip, texture.dimension());
+            let mut physical = extent.physical_size(source_format);
+            let compressed_row = physical.width / bw * block_bytes;
+            let rows = physical.height / bh;
+            let slice_bytes = (compressed_row as usize).saturating_mul(rows as usize);
+            let mut total_mip_bytes = slice_bytes.saturating_mul(physical.depth_or_array_layers as usize);
+            // A 2D array can be seeded with a single layer before later layer writes.
+            if texture.dimension() == wgpu::TextureDimension::D2
+                && total_mip_bytes > bytes.len() - offset
             {
-                layers
-            } else {
-                1
+                physical.depth_or_array_layers = 1;
+                total_mip_bytes = slice_bytes;
+            }
+            // Auto mip generation supplies only level 0. Never consume a partial volume.
+            let Some(payload) = bytes.get(offset..offset.saturating_add(total_mip_bytes)) else {
+                break;
             };
-            let total_mip_bytes = slice_bytes * (upload_layers as usize);
+            let (payload, row_bytes, blocks_y, upload_extent) = if format == source_format {
+                (payload, compressed_row, rows, physical)
+            } else {
+                bc3::decode_mip(
+                    payload,
+                    extent.width as usize,
+                    extent.height as usize,
+                    &mut expanded,
+                );
+                (expanded.as_slice(), extent.width * 4, extent.height, extent)
+            };
             let padded_row = ((row_bytes + 255) & !255) as u64;
             let stage_bytes = padded_row
                 .saturating_mul(blocks_y as u64)
-                .saturating_mul(upload_layers as u64);
+                .saturating_mul(upload_extent.depth_or_array_layers as u64);
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture,
@@ -64,17 +94,13 @@ impl WgpuKernelExecutor {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &bytes[offset..offset + total_mip_bytes],
+                payload,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row_bytes),
                     rows_per_image: Some(blocks_y),
                 },
-                wgpu::Extent3d {
-                    width: blocks_x * bw,
-                    height: blocks_y * bh,
-                    depth_or_array_layers: upload_layers,
-                },
+                upload_extent,
             );
             self.note_staging_write(stage_bytes);
             offset += total_mip_bytes;
@@ -95,7 +121,7 @@ impl WgpuKernelExecutor {
             self.create_texture(tex_id, desc, bytes);
             return false;
         }
-        let format = decode_format_code(desc.format_code);
+        let format = sampled_format(desc, self.device_features);
         let (bw, bh) = format.block_dimensions();
         let raw_w = desc.width.max(1);
         let raw_h = desc.height.max(1);
@@ -127,7 +153,7 @@ impl WgpuKernelExecutor {
 
         if let Some(texture) = reusable {
             if let Some(b) = bytes {
-                self.write_texture_mips(&texture, format, raw_w, raw_h, layers, mips, b);
+                self.write_texture_mips(&texture, decode_format_code(desc.format_code), b);
                 if let Some(entry) = self.textures.get_mut(&tex_id) {
                     entry.avg_linear_rgb = estimate_texture_avg_linear_rgb(format, raw_w, raw_h, b);
                 }
@@ -416,7 +442,7 @@ impl WgpuKernelExecutor {
         desc: &NativeTextureDesc,
         initial_bytes: Option<&[u8]>,
     ) {
-        let format = decode_format_code(desc.format_code);
+        let format = sampled_format(desc, self.device_features);
         let (bw, bh) = format.block_dimensions();
         let mut raw_w = desc.width.max(1);
         let mut raw_h = desc.height.max(1);
@@ -506,8 +532,11 @@ impl WgpuKernelExecutor {
         if Self::should_sync_drain_before_rt_alloc(self.pending_destroy_bytes, usage, is_mobile) {
             self.drain_pending_destroys_for_rt_alloc();
         }
+        let source_label = desc.label.as_deref().unwrap_or("kernel.tex");
+        let expanded_label = (format != decode_format_code(desc.format_code))
+            .then(|| format!("{source_label} [BC3 volume expanded to RGBA8: sliced format or extent unavailable]"));
         let mut texture_desc = wgpu::TextureDescriptor {
-            label: desc.label.as_deref().or(Some("kernel.tex")),
+            label: Some(expanded_label.as_deref().unwrap_or(source_label)),
             size: wgpu::Extent3d {
                 width: raw_w,
                 height: raw_h,
@@ -547,7 +576,7 @@ impl WgpuKernelExecutor {
         let height = texture.height();
         let mips = texture.mip_level_count();
         if let Some(bytes) = upload_bytes {
-            self.write_texture_mips(&texture, format, raw_w, raw_h, layers, mips, bytes);
+            self.write_texture_mips(&texture, decode_format_code(desc.format_code), bytes);
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         if initial_bytes.is_none()

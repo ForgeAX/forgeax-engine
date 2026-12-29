@@ -1,5 +1,5 @@
 import type { RuntimePackContent, RuntimePackSnapshot } from '@forgeax/engine-import';
-import type { PackInstanceJson } from '@forgeax/engine-pack/source';
+import type { PackInstanceJson } from '@forgeax/engine-pack/contract';
 import {
   type Context,
   disposePluginFiber,

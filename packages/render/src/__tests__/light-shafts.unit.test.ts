@@ -2,7 +2,6 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import {
   buildDirectionalLightKernelInput,
-  DEFAULT_LIGHT_SHAFTS_PROFILE,
   DEFAULT_STANDARD_PROFILE,
   type KernelAssetApi,
   type KernelOwnedAssetApi,
@@ -10,8 +9,9 @@ import {
   kernelMat4Perspective,
   type LightShaftBloomRuntimeParams,
   type LightShaftOcclusionRuntimeParams,
+  mountRenderPluginsSync,
   ok,
-  projectLightShaftOrigin,
+  RenderPluginSlotRegistry,
   resolveDirectionalLightShafts,
   resolveLightShaftsProfile,
   type TextureId,
@@ -19,6 +19,11 @@ import {
   validateLightShaftsProfile,
   validateRenderProfile,
 } from '@forgeax/engine-render-kernel';
+import { lightShaftsPlugin } from '@forgeax/engine-render-kernel/plugins/light-shafts';
+import {
+  DEFAULT_LIGHT_SHAFTS_PROFILE,
+  projectLightShaftOrigin,
+} from '@forgeax/engine-shader/srp-light-shafts';
 import { describe, expect, it, vi } from 'vitest';
 import { EcsAutowireSync } from '../bridge/feature-syncers';
 import { DirectionalLight, Fog, FogModeValue } from '../components/index';
@@ -45,7 +50,10 @@ function makeTestHost(supportsCompute = true): KernelRenderHost {
     registerShaderProgram: () => ok(++id),
     destroyShaderProgram() {},
   } as unknown as KernelAssetApi & KernelOwnedAssetApi;
+  const slots = new RenderPluginSlotRegistry();
+  mountRenderPluginsSync(slots, [lightShaftsPlugin], ['webgpu']);
   const renderer = {
+    slots,
     supportsCompute,
     kernel: { assets },
     createSceneSource: () =>

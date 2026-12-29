@@ -6,9 +6,11 @@ import * as ts from 'typescript';
 import { checkRuntimeArtifactResources } from './runtime-artifact-resources.mjs';
 import {
   checkModelingKernelManifestBoundary,
+  findCoreOtherWasmReferenceLine,
   findGeometryWasmReferenceLine,
   findPolyFullWasmReferenceLine,
   isBuildTool,
+  isCoreWasmIsolatedFile,
   isForbiddenGeometryRootKernelImport,
   isForbiddenModelingKernelImport,
   isGeometryPackageFile,
@@ -416,6 +418,19 @@ export function analyzeRuntimeSource(
         code: 'poly-wasm-full-reference',
         message:
           '@forgeax/modeling-kernel/wasm/poly sources and dist outputs must never reference full modeling_kernel.wasm or @forgeax/modeling-kernel/wasm.',
+      });
+    }
+  }
+  if (isCoreWasmIsolatedFile(file)) {
+    const otherTierLine = findCoreOtherWasmReferenceLine(source);
+    if (otherTierLine !== undefined) {
+      findings.push({
+        file,
+        line: otherTierLine,
+        column: 1,
+        code: 'core-wasm-other-tier-reference',
+        message:
+          '@forgeax/modeling-kernel/wasm/solid sources and dist outputs must reference only modeling_kernel_core.wasm and never modeling_kernel.wasm, modeling_kernel_poly.wasm, offline, or full loaders.',
       });
     }
   }

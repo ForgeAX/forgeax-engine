@@ -2,13 +2,11 @@ const additionalPages = JSON.parse(process.env.FORGEAX_VIEW_ADDITIONAL_PAGES ?? 
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { verifyPluginFilters } from './verify-plugin-filters.mjs';
 
 export const pages = [
   ['scene', 'scene', 'Scene'],
   ['ai-display', 'display', 'Runtime observation'],
   ['history', 'history', 'Operation history'],
-  ['plugin-browser', 'plugins', 'Plugins'],
   ['material', 'material', 'Material'],
   ['mesh', 'mesh', 'Mesh'],
   ['texture', 'texture', 'Texture'],
@@ -42,11 +40,6 @@ export async function waitForRenderedViewport(page) {
 export async function verifyPagePlugins({ page, backendHost }) {
   const output = resolve(process.env.VIEW_PAGE_EVIDENCE ?? 'artifacts/page-plugins');
   await mkdir(output, { recursive: true });
-  const assertSingleInspectorUI = async () => {
-    assert.equal(await page.locator('[data-forgeax-view="inspector-entry"], [data-forgeax-view="inspector"]').count(), 0,
-      'Plugin inspection belongs to the registered Plugins page, without a standalone body button or panel');
-  };
-  await assertSingleInspectorUI();
   const tab = type => page.locator(`[role="tab"][data-page-id="page-${type}"]`);
   const open = async (type, title) => {
     if (!await tab(type).count()) {
@@ -73,35 +66,22 @@ export async function verifyPagePlugins({ page, backendHost }) {
   const selected = await callWorkspace('presentation.page.select', { pageId: 'page-display' });
   assert.equal(selected.activePageId, 'page-display');
   await tab('display').and(page.locator('[aria-selected="true"]')).waitFor();
-  const closed = await callWorkspace('presentation.page.close', { pageId: 'page-plugins' });
-  assert.equal(closed.pages.some(row => row.id === 'page-plugins'), false);
-  await tab('plugins').waitFor({ state: 'detached' });
-  const reopened = await callWorkspace('presentation.page.open', { typeId: 'plugins' });
-  assert.equal(reopened.activePageId, 'page-plugins');
-  await tab('plugins').and(page.locator('[aria-selected="true"]')).waitFor();
+  const closed = await callWorkspace('presentation.page.close', { pageId: 'page-history' });
+  assert.equal(closed.pages.some(row => row.id === 'page-history'), false);
+  await tab('history').waitFor({ state: 'detached' });
+  const reopened = await callWorkspace('presentation.page.open', { typeId: 'history' });
+  assert.equal(reopened.activePageId, 'page-history');
+  await tab('history').and(page.locator('[aria-selected="true"]')).waitFor();
   const required = await backendHost.context.get('toolApi').run('view.workspace.call', { operation: 'presentation.page.close', args: { pageId: 'page-scene' } }, { sourceId: 'view-workspace' }).terminal;
   assert.equal(required.outcome, 'failed');
   assert.match(JSON.stringify(required.failure), /view-presentation-page-required/);
   // A tab is presentation, not plugin removal.
-  await open('plugins', 'Plugins');
-  await tab('plugins').hover();
-  await tab('plugins').locator('[data-page-close]').click();
-  await tab('plugins').waitFor({ state: 'detached' });
-  await open('plugins', 'Plugins');
-  await page.getByText('forgeax.view.page.scene.frontend', { exact: true }).waitFor();
-  await assertSingleInspectorUI();
-  await page.locator('[data-action="plugins.refresh"]').click();
-  await page.waitForFunction(() => !document.querySelector('[data-action="plugins.refresh"]')?.disabled);
-  await page.locator('input[data-action="plugins.search"]').fill('forgeax.view.page.');
-  const pagePlugins = [...pages.map(([id]) => `forgeax.view.page.${id}.frontend`), 'forgeax.view.page.html.frontend'];
-  await page.locator('.fx-plugin-row').nth(pagePlugins.length - 1).waitFor();
-  assert.deepEqual((await page.locator('.fx-plugin-row strong').allTextContents()).sort(), pagePlugins.sort());
-  await page.screenshot({ path: resolve(output, 'plugin-browser.png') });
-  await page.locator('input[data-action="plugins.search"]').fill('');
-  await page.screenshot({ path: resolve(output, 'plugin-browser-all.png') });
-  await verifyPluginFilters(page, output, { backendHost, pagePlugins });
-  // The preceding backend fault/recovery intentionally replaced the inspector.
-  const services = ['viewWorkspaceCore', 'viewInspector', 'viewBroker']
+  await open('history', 'Operation history');
+  await tab('history').hover();
+  await tab('history').locator('[data-page-close]').click();
+  await tab('history').waitFor({ state: 'detached' });
+  await open('history', 'Operation history');
+  const services = ['viewWorkspaceCore']
     .map(name => [name, backendHost.context.get(name, false)]);
 
   await open('scene', 'Scene');
@@ -123,5 +103,5 @@ export async function verifyPagePlugins({ page, backendHost }) {
     await callWorkspace('presentation.page.select', { pageId: 'page-display' });
     await callWorkspace('presentation.page.select', { pageId: 'page-scene' });
   }
-  console.error('independent page plugins: tab close, search and service isolation passed', output);
+  console.error('independent page plugins: tab close and service isolation passed', output);
 }

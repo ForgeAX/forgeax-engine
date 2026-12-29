@@ -41,6 +41,15 @@ export function kernelMat4Perspective(
   return out;
 }
 
+/** Projection range for depth decoding. The scene's logical culling distance can stay finite. */
+export function projectionFar(camera: {
+  readonly proj?: ArrayLike<number> | undefined;
+  readonly far?: number | undefined;
+}): number | undefined {
+  const p = camera.proj;
+  return p?.[10] === 0 && p[11] === -1 && p[15] === 0 ? Infinity : camera.far;
+}
+
 /** Column-major WebGPU Standard-Z [0, 1] NDC perspective projection matrix (for shadow maps). */
 export function kernelMat4PerspectiveStandard(
   fovYRad: number,
@@ -211,7 +220,8 @@ export function kernelMat4LookAt(
   let zx = eye[0] - target[0];
   let zy = eye[1] - target[1];
   let zz = eye[2] - target[2];
-  let len = Math.hypot(zx, zy, zz);
+  const zSq = zx * zx + zy * zy + zz * zz;
+  let len = zSq > 1e-200 && zSq < 1e200 ? Math.sqrt(zSq) : Math.hypot(zx, zy, zz);
   if (len < 1e-6) {
     zz = 1;
     len = 1;
@@ -233,7 +243,8 @@ function writeViewBasis(
   let xx = up[1] * zz - up[2] * zy;
   let xy = up[2] * zx - up[0] * zz;
   let xz = up[0] * zy - up[1] * zx;
-  const len = Math.hypot(xx, xy, xz);
+  const xSq = xx * xx + xy * xy + xz * xz;
+  const len = xSq > 1e-200 && xSq < 1e200 ? Math.sqrt(xSq) : Math.hypot(xx, xy, xz);
   if (len < 1e-6) {
     xx = 1;
     xy = 0;
@@ -292,14 +303,38 @@ export function kernelMat4Multiply(
   const a = outFirst ? m1 : m0;
   const b = outFirst ? m2 : m1;
   const out = (outFirst ? m0 : m2) as Float32Array;
-  const [a0, a1, a2, a3] = [a[0] as number, a[1] as number, a[2] as number, a[3] as number];
-  const [a4, a5, a6, a7] = [a[4] as number, a[5] as number, a[6] as number, a[7] as number];
-  const [a8, a9, a10, a11] = [a[8] as number, a[9] as number, a[10] as number, a[11] as number];
-  const [a12, a13, a14, a15] = [a[12] as number, a[13] as number, a[14] as number, a[15] as number];
-  const [b0, b1, b2, b3] = [b[0] as number, b[1] as number, b[2] as number, b[3] as number];
-  const [b4, b5, b6, b7] = [b[4] as number, b[5] as number, b[6] as number, b[7] as number];
-  const [b8, b9, b10, b11] = [b[8] as number, b[9] as number, b[10] as number, b[11] as number];
-  const [b12, b13, b14, b15] = [b[12] as number, b[13] as number, b[14] as number, b[15] as number];
+  const a0 = a[0] as number;
+  const a1 = a[1] as number;
+  const a2 = a[2] as number;
+  const a3 = a[3] as number;
+  const a4 = a[4] as number;
+  const a5 = a[5] as number;
+  const a6 = a[6] as number;
+  const a7 = a[7] as number;
+  const a8 = a[8] as number;
+  const a9 = a[9] as number;
+  const a10 = a[10] as number;
+  const a11 = a[11] as number;
+  const a12 = a[12] as number;
+  const a13 = a[13] as number;
+  const a14 = a[14] as number;
+  const a15 = a[15] as number;
+  const b0 = b[0] as number;
+  const b1 = b[1] as number;
+  const b2 = b[2] as number;
+  const b3 = b[3] as number;
+  const b4 = b[4] as number;
+  const b5 = b[5] as number;
+  const b6 = b[6] as number;
+  const b7 = b[7] as number;
+  const b8 = b[8] as number;
+  const b9 = b[9] as number;
+  const b10 = b[10] as number;
+  const b11 = b[11] as number;
+  const b12 = b[12] as number;
+  const b13 = b[13] as number;
+  const b14 = b[14] as number;
+  const b15 = b[15] as number;
   out[0] = a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3;
   out[1] = a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3;
   out[2] = a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3;
@@ -386,8 +421,10 @@ export function normalizeSceneScale(value: number, fixed = false): number {
 }
 
 /**
- * Derives the aligned DRS internal resolution matching `packages/render/src/pipeline/render-extent.ts`
- * (`AXIS_ALIGNMENT = 8`), so scene color, depth, velocity, DoF, jitter, and TSR share one exact lattice.
+ * Scene color, depth, velocity, jitter and TSR share the active view rectangle.
+ * Fixed percentages round up each axis (SceneRendering.cpp, PrepareViewRectsForRendering).
+ * WebGPU textures use this extent directly. Workgroup padding is never part of the view.
+ * Adaptive DRS retains its 8-pixel grid.
  */
 export function resolveRenderScaledExtent(
   surfaceWidth: number,
@@ -403,8 +440,8 @@ export function resolveRenderScaledExtent(
   // An explicit pixel budget must survive percentage quantization and DRS alignment.
   if (fixedSceneScale)
     return {
-      width: Math.max(1, Math.round(w * renderScale)),
-      height: Math.max(1, Math.round(h * renderScale)),
+      width: Math.max(1, Math.ceil(Math.fround(w * renderScale))),
+      height: Math.max(1, Math.ceil(Math.fround(h * renderScale))),
     };
   const s = Math.max(0.5, Math.min(1, renderScale));
   if (w < 8 || h < 8) return { width: w, height: h };

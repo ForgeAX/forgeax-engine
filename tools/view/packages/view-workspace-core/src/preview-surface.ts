@@ -9,12 +9,67 @@ export type PreviewSurfaceOptions = { requestId?: string; presentation?: ViewPre
 import { keepSurfaceInContainer, watchUntilReady } from './adopt-surface.ts';
 import { logResourceOpen } from './resource-open.ts';
 import { attachPreviewRenderResizeSync } from './render-resize-sync.ts';
+import {
+  clearRendererHealth,
+  formatDeviceLostReason,
+  isDeviceLostError,
+  RENDERER_STATUS_PROTOCOL,
+  reportRendererHealth,
+} from './renderer-health.ts';
 
 const OWNER_PLACEMENT = 'owner';
 const containerOwners = new WeakMap<HTMLElement, PreviewOwner>();
 
 const NATIVE_PREVIEW_PROTOCOL = 'forgeax.view.preview/1';
 const PREVIEW_CLICK = 'forgeax.view.preview.click/1';
+
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  return (
+    normalized === 'localhost' ||
+    normalized === '::1' ||
+    normalized === '0:0:0:0:0:0:0:1' ||
+    normalized.startsWith('127.')
+  );
+}
+
+/**
+ * On high-DPI displays (DPR > 1), route loopback Engine workspace documents
+ * through the View Shell's exact origin so embedded Project/Scene/Play/Preview
+ * iframes never degrade into cross-site OOPIFs that halve viewport dimensions.
+ * At DPR <= 1, retain the direct loopback Engine origin so View Shell, Scene,
+ * and Play keep separate Blink renderer processes and dedicated Vite HTTP pools.
+ */
+export function resolveSameOriginDocumentUrl(
+  rawUrl: string,
+  currentWindow?: (Pick<Window, 'location'> & { readonly devicePixelRatio?: number }) | null,
+): string {
+  const locationHref = currentWindow?.location?.href;
+  if (!locationHref) return rawUrl;
+  const dpr = currentWindow?.devicePixelRatio;
+  if (typeof dpr === 'number' && Number.isFinite(dpr) && dpr <= 1) {
+    return rawUrl;
+  }
+  let shellUrl: URL;
+  let targetUrl: URL;
+  try {
+    shellUrl = new URL(locationHref);
+    targetUrl = new URL(rawUrl, shellUrl);
+  } catch {
+    return rawUrl;
+  }
+  if ((shellUrl.protocol !== 'http:' && shellUrl.protocol !== 'https:') || !isLoopbackHostname(shellUrl.hostname)) {
+    return rawUrl;
+  }
+  if ((targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') || !isLoopbackHostname(targetUrl.hostname)) {
+    return rawUrl;
+  }
+  if (targetUrl.origin === shellUrl.origin) return targetUrl.href;
+  if (!targetUrl.searchParams.has('forgeaxWorkspace') && !targetUrl.searchParams.has('forgeaxWorkspaceTarget')) {
+    return rawUrl;
+  }
+  return `${shellUrl.origin}${targetUrl.pathname}${targetUrl.search}${targetUrl.hash}`;
+}
 
 function dismissOutsideFrame(frame: HTMLIFrameElement, realm: Window & typeof globalThis) {
   frame.dispatchEvent(new realm.PointerEvent('pointerdown', { bubbles: true, composed: true }));
@@ -106,7 +161,11 @@ export function createProjectDocumentFrameOwner({ client, platform }: {
         const requestGeneration = generation;
         let handle: FrontendFrame | undefined;
         try {
-          handle = platform.createFrame(request.document.url);
+          const frameUrl = resolveSameOriginDocumentUrl(
+            request.document.url,
+            platform.window ?? platform.document?.defaultView,
+          );
+          handle = platform.createFrame(frameUrl);
           const entry: Entry = { ...request, handle, generation: requestGeneration, ready: handle.ready };
           current = entry;
           handle.element.title = 'Project';
@@ -236,6 +295,7 @@ export function createNativePreviewPresentation({ frameOwner, client, document, 
   let originalStyle: string | null = null;
   let disposed = false;
   let active: Placement | undefined;
+  let presentedLeaseId: string | undefined;
   let activeKey = '';
   let pending: AbortController | undefined;
   let sequence = Promise.resolve();
@@ -316,34 +376,52 @@ export function createNativePreviewPresentation({ frameOwner, client, document, 
     const page = document.documentElement.dataset.forgeaxViewActivePage;
     const selected = scope ? [...placements].find(entry => (page === undefined || page === entry.owner.pageType) && visible(entry.container)) : undefined;
     const sceneVisible = scope && scene && (page === undefined || page === 'scene') && visible(scene)
-      && state?.targetBinding !== 'play' && (!state?.play || state.play.phase === 'ready');
+      && state?.targetBinding !== 'play' && state?.play?.phase !== 'starting';
     const documentAnchor = scene ?? projectScene;
-    const anchor = selected?.container ?? (sceneVisible ? scene : admittedDocument && (page === undefined || page === 'scene') ? documentAnchor : undefined);
+    const anchor = selected?.container ?? (sceneVisible ? scene : admittedDocument && state?.targetBinding !== 'play' && state?.play?.phase !== 'starting' && (page === undefined || page === 'scene') ? documentAnchor : undefined);
     if (admittedDocument) frameFor(state?.projectTarget as EngineWorkspaceTarget | undefined);
     if (frame) {
       const box = anchor?.getBoundingClientRect();
+      const lightWireframe = selected?.owner.pageType === 'mesh'
+        && selected.container.dataset.forgeaxMeshWireframe === 'true'
+        && document.documentElement.dataset.theme !== 'dark';
       const style = { position: 'fixed', border: '0px', transform: 'none',
         visibility: anchor ? 'visible' : 'hidden',
         'pointer-events': !selected || selected.owner.pageType === 'mesh' ? 'auto' : 'none',
-        ...(box ? { left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px` } : {}) };
+        filter: lightWireframe ? 'brightness(0.68) contrast(1.42) saturate(1.15)' : 'none',
+        ...(box
+          ? { left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px` }
+          // Move hidden same-origin iframes outside the viewport while keeping
+          // their last width/height so IntersectionObserver pauses continuous
+          // rendering without collapsing hidden-capture canvas dimensions.
+          : { left: '-100000px', top: '-100000px' }) };
       for (const [key, value] of Object.entries(style)) if (frame.style.getPropertyValue(key) !== value) frame.style.setProperty(key, value);
     }
     const key = JSON.stringify([scope, selected?.leaseId]);
     if (key === activeKey) return;
     activeKey = key;
     pending?.abort();
-    const previous = active;
+    const previousLeaseId = active?.leaseId ?? presentedLeaseId;
     active = selected;
-    if (!scope || (!selected && !previous)) return;
+    if (!scope || (!selected && !previousLeaseId)) return;
+    if (selected) presentedLeaseId = selected.leaseId;
     const controller = new AbortController();
     pending = controller;
-    sequence = sequence.catch(() => {}).then(async () => {
-      if (disposed || activeKey !== key) return;
-      await request(scope, selected ? { leaseId: selected.leaseId, target: selected.target, owner: selected.owner }
-        : { leaseId: previous!.leaseId, hidden: true }, controller.signal);
-      if (activeKey === key) selected?.resolve();
-    });
-    void sequence.catch(error => { if (activeKey === key) selected?.reject(error); });
+    sequence = sequence
+      .catch(() => {})
+      .then(async () => {
+        if (disposed || activeKey !== key) return;
+        if (selected) {
+          await request(scope, { leaseId: selected.leaseId, target: selected.target, owner: selected.owner }, controller.signal);
+          if (activeKey === key) selected.resolve();
+        } else if (previousLeaseId) {
+          await request(scope, { leaseId: previousLeaseId, hidden: true }, controller.signal);
+          if (presentedLeaseId === previousLeaseId) presentedLeaseId = undefined;
+        }
+      })
+      .catch(error => {
+        if (activeKey === key) selected?.reject(error);
+      });
   };
   const resize = new realm.ResizeObserver(place);
   const mutation = new realm.MutationObserver(place);
@@ -354,15 +432,58 @@ export function createNativePreviewPresentation({ frameOwner, client, document, 
       && surface.style.pointerEvents !== 'none') return surface;
   };
   const receivePreviewClick = (event: MessageEvent<unknown>) => {
-    if (event.data !== PREVIEW_CLICK) return;
-    const surface = interactiveFrame();
-    if (surface && event.source === surface.contentWindow && event.origin === new URL(surface.src).origin)
-      dismissOutsideFrame(surface, realm);
+    if (event.data === PREVIEW_CLICK) {
+      const surface = interactiveFrame();
+      if (surface && event.source === surface.contentWindow && event.origin === new URL(surface.src).origin)
+        dismissOutsideFrame(surface, realm);
+      return;
+    }
+    const payload = event.data as {
+      protocol?: unknown;
+      state?: unknown;
+      targetId?: unknown;
+      leaseId?: unknown;
+      error?: unknown;
+    } | null;
+    if (!payload || typeof payload !== 'object' || payload.protocol !== RENDERER_STATUS_PROTOCOL) return;
+    const admitted = frameOwner.getSnapshot();
+    const surface = admitted?.frame;
+    if (!surface || event.source !== surface.contentWindow) return;
+    try {
+      if (surface.src && event.origin !== new URL(surface.src).origin) return;
+    } catch {
+      return;
+    }
+    const statusTargetId = typeof payload.targetId === 'string' ? payload.targetId : undefined;
+    const isLost = payload.state === 'device-lost' || isDeviceLostError(payload.error);
+    if (isLost) {
+      const detail = {
+        code: 'device-lost',
+        reason: formatDeviceLostReason(payload.error),
+        targetId: statusTargetId,
+      };
+      reportRendererHealth({ kind: 'device-lost', ...detail });
+      realm.dispatchEvent(new realm.CustomEvent('forgeax:device-lost', { detail }));
+    } else if (payload.state === 'ready' && !payload.error) {
+      clearRendererHealth(statusTargetId);
+    }
+    if (payload.error || isLost) {
+      const matchingPlacement = (typeof payload.leaseId === 'string'
+        ? [...placements].find(entry => entry.leaseId === payload.leaseId)
+        : undefined)
+        ?? (statusTargetId ? [...placements].find(entry => String(entry.target.targetId) === statusTargetId) : undefined)
+        ?? active;
+      matchingPlacement?.container.dispatchEvent(
+        new realm.CustomEvent('forgeax:render-error', {
+          detail: payload.error ?? { code: 'device-lost', reason: formatDeviceLostReason(payload.error) },
+        }),
+      );
+    }
   };
   const unobserveFrameFocus = observePreviewFrameFocus(document, interactiveFrame);
   const root = document.getElementById('root');
-  if (root) mutation.observe(root, { attributes: true, childList: true, subtree: true, attributeFilter: ['style', 'class', 'hidden'] });
-  mutation.observe(document.documentElement, { attributes: true, attributeFilter: ['data-forgeax-view-active-page'] });
+  if (root) mutation.observe(root, { attributes: true, childList: true, subtree: true, attributeFilter: ['style', 'class', 'hidden', 'data-forgeax-mesh-wireframe'] });
+  mutation.observe(document.documentElement, { attributes: true, attributeFilter: ['data-forgeax-view-active-page', 'data-theme'] });
   realm.addEventListener('resize', place);
   realm.addEventListener('scroll', place, true);
   realm.addEventListener('message', receivePreviewClick);
@@ -417,7 +538,7 @@ export function createNativePreviewPresentation({ frameOwner, client, document, 
         resize.unobserve(container);
         resolve();
         place();
-        await sequence;
+        await sequence.catch(() => {});
       } };
     },
   };
@@ -430,8 +551,10 @@ export function createNativePreviewPresentation({ frameOwner, client, document, 
     unobserveFrameFocus();
     await sequence.catch(() => {});
     const scope = previewScope(state);
-    try { if (active && scope) await request(scope, { leaseId: active.leaseId, hidden: true }, new AbortController().signal); }
+    const leaseToRetire = active?.leaseId ?? presentedLeaseId;
+    try { if (leaseToRetire && scope) await request(scope, { leaseId: leaseToRetire, hidden: true }, new AbortController().signal); }
     finally {
+      presentedLeaseId = undefined;
       if (frame) originalStyle === null ? frame.removeAttribute('style') : frame.setAttribute('style', originalStyle);
       for (const entry of placements) { clearDock(entry); entry.resolve(); }
       placements.clear();
@@ -547,11 +670,86 @@ export function installNativePreviewHost({ presentation, client, document, windo
   const notifyParentOfClick = (event: MouseEvent) => {
     if (event.isTrusted && window.parent !== window) window.parent.postMessage(PREVIEW_CLICK, '*');
   };
+  let lastRendererStatusKey = '';
+  const publishRendererStatus = (extraError?: unknown) => {
+    if (lifetime.signal.aborted || window.parent === window) return;
+    try {
+      const inspection = (window as Window & {
+        __forgeaxGameInspection?: {
+          renderer?: () => { state?: unknown; rendererError?: unknown; lastError?: unknown; errors?: unknown } | undefined;
+        };
+      }).__forgeaxGameInspection;
+      const renderer = inspection?.renderer?.();
+      const fatalNode = document.getElementById('forgeax-fatal');
+      const fatalStyle = fatalNode && typeof window.getComputedStyle === 'function'
+        ? window.getComputedStyle(fatalNode)
+        : undefined;
+      const fatalVisible = Boolean(
+        fatalNode
+        && !fatalNode.hidden
+        && fatalNode.getAttribute('aria-hidden') !== 'true'
+        && fatalNode.style.display !== 'none'
+        && fatalStyle?.display !== 'none'
+        && fatalStyle?.visibility !== 'hidden',
+      );
+      const fatalText = fatalVisible
+        ? (fatalNode?.innerText?.trim() || fatalNode?.textContent?.trim() || undefined)
+        : undefined;
+      const rendererError = extraError
+        ?? renderer?.rendererError
+        ?? renderer?.lastError
+        ?? (Array.isArray(renderer?.errors) && renderer.errors.length > 0 ? renderer.errors[renderer.errors.length - 1] : undefined)
+        ?? (fatalText ? { code: isDeviceLostError(fatalText) ? 'device-lost' : 'render-backend-error', message: fatalText } : undefined);
+      const rawState = typeof renderer?.state === 'string' ? renderer.state : undefined;
+      const stateLabel = rawState === 'device-lost' || isDeviceLostError(rendererError)
+        ? 'device-lost'
+        : rendererError
+          ? 'error'
+          : rawState ?? 'ready';
+      const targetId = active?.target.targetId ?? state?.projectTarget?.targetId;
+      const leaseId = active?.leaseId;
+      const key = JSON.stringify([stateLabel, targetId, leaseId, rendererError]);
+      if (key === lastRendererStatusKey) return;
+      const hadPrevious = lastRendererStatusKey !== '';
+      lastRendererStatusKey = key;
+      if (!hadPrevious && stateLabel === 'ready' && !rendererError) return;
+      window.parent.postMessage({
+        protocol: RENDERER_STATUS_PROTOCOL,
+        state: stateLabel,
+        targetId,
+        leaseId,
+        error: rendererError,
+      }, '*');
+    } catch {
+      /* Renderer inspection is optional. */
+    }
+  };
+  const onWindowError = (event: ErrorEvent) => {
+    const cause = event.error ?? event.message;
+    if (isDeviceLostError(cause) || /shader-module-not-found|render-backend-error/i.test(String(cause))) {
+      publishRendererStatus({ code: isDeviceLostError(cause) ? 'device-lost' : 'render-backend-error', message: String(cause instanceof Error ? cause.message : cause) });
+    }
+  };
+  const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+    const cause = event.reason;
+    if (isDeviceLostError(cause) || /shader-module-not-found|render-backend-error/i.test(String(cause))) {
+      publishRendererStatus({ code: isDeviceLostError(cause) ? 'device-lost' : 'render-backend-error', message: String(cause instanceof Error ? cause.message : cause) });
+    }
+  };
+  const rendererPoll = typeof window.setInterval === 'function'
+    ? window.setInterval(() => publishRendererStatus(), 750)
+    : undefined;
   window.addEventListener('message', receive);
   window.addEventListener('click', notifyParentOfClick, { capture: true, passive: true });
+  window.addEventListener('error', onWindowError);
+  window.addEventListener('unhandledrejection', onUnhandledRejection);
   return async () => {
-    lifetime.abort(); unsubscribe(); window.removeEventListener('message', receive);
+    lifetime.abort(); unsubscribe();
+    if (rendererPoll !== undefined && typeof window.clearInterval === 'function') window.clearInterval(rendererPoll);
+    window.removeEventListener('message', receive);
     window.removeEventListener('click', notifyParentOfClick, true);
+    window.removeEventListener('error', onWindowError);
+    window.removeEventListener('unhandledrejection', onUnhandledRejection);
     await queue;
     await retire();
   };

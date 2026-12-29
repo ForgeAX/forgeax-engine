@@ -3,7 +3,8 @@ __FX_TPL_0__
   base = _surf_data.baseColor;
   n = safeNormalizeNormal(_surf_data.normalWS);
   metallic = saturate(_surf_data.metallic);
-  roughness = clamp(specularAntiAliasedRoughness(max(_surf_data.roughness, 0.045), shadingNormalSpread(n)), 0.045, 1.0);
+  authored_roughness = saturate(_surf_data.roughness);
+  roughness = clamp(specularAntiAliasedRoughness(max(authored_roughness, 0.045), shadingNormalSpread(n)), 0.045, 1.0);
   emissive = _surf_data.emissive;
   ao = saturate(_surf_data.occlusion);
   alpha = saturate(_surf_data.opacity);

@@ -1,7 +1,6 @@
 import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
 import {
   addContactShadowMaskPass,
-  addDeferredSceneDataPass,
   addDepthResolvePass,
   addForwardScreenShadowOpaquePass,
   addForwardScreenShadowProjectionPass,
@@ -11,12 +10,14 @@ import {
   addOpaqueScenePass,
   addUnifiedDepthPrepass,
   addUnifiedDepthPrepassRetest,
-  addVirtualShadowMapPasses,
   ensureSharedViewHzb,
   forwardOpaqueFogSplit,
   type KernelStandardGraphTopology,
   type KernelStandardPrepassMode,
+  PREPASS_DEPTH_PRIMED_EXTRA_KEY,
+  readGraphAtmosphereBundle,
   resolveForwardVisibility,
+  SCENE_VELOCITY_DEPTH_EXTRA_KEY,
   type StandardGraphTargets,
   shouldPreservePreOpaqueAtmosphereSky,
   tryAddForwardHdrpScreenSsaoPass,
@@ -29,11 +30,6 @@ import type {
   KernelRenderPipeline,
 } from '../graph/types.js';
 import type { BindingSetId } from '../handles.js';
-import { readGraphAtmosphereBundle } from '../pipeline/features/atmosphere-sky-feature.js';
-import {
-  PREPASS_DEPTH_PRIMED_EXTRA_KEY,
-  SCENE_VELOCITY_DEPTH_EXTRA_KEY,
-} from '../pipeline/features/scene-velocity-feature.js';
 import {
   createSrpKernelGraphContext,
   SRP_ORDER,
@@ -220,6 +216,7 @@ function addForwardDepthPrepassSubphase(
   forwardTwoPhaseHzb: boolean,
   isMsaa: boolean,
   compositeOnly: boolean,
+  deps?: KernelStandardPipelineRuntimeDeps,
 ): Result<
   {
     readonly mainDepthSeeded: boolean;
@@ -263,16 +260,19 @@ function addForwardDepthPrepassSubphase(
       if (!preRes.ok) return preRes;
       mainDepthSeeded = true;
       if (allocated.msaaTemporal !== undefined) {
-        const msaaSdRes = addDeferredSceneDataPass(
-          builder,
-          allocated.mainDepth,
-          'rgba16float',
-          topology.hasStencil === true,
-          allocated.msaaTemporal,
-          true,
-          true,
-        );
-        if (!msaaSdRes.ok) return msaaSdRes;
+        const deferredSlot = deps?.slots?.get('deferred');
+        if (deferredSlot !== undefined) {
+          const msaaSdRes = deferredSlot.addSceneDataPass(
+            builder,
+            allocated.mainDepth,
+            'rgba16float',
+            topology.hasStencil === true,
+            allocated.msaaTemporal,
+            true,
+            true,
+          );
+          if (!msaaSdRes.ok) return msaaSdRes;
+        }
       }
     }
     if (allocated.resolvedScreenDepth !== undefined) {
@@ -365,6 +365,27 @@ function addForwardLegacySsaoCalcPass(
   });
 }
 
+function addOptionalForwardVsmPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  screenDepth: KernelGraphTextureHandle,
+  targets: StandardGraphTargets['targets'],
+  deps?: KernelStandardPipelineRuntimeDeps,
+): Result<KernelGraphTextureHandle | undefined, KernelError> {
+  if (!topology.virtualShadowMap) return ok(undefined);
+  const addVsmPasses = deps?.slots?.get('vsm')?.addPasses;
+  if (addVsmPasses === undefined) return ok(undefined);
+  return addVsmPasses(
+    builder,
+    true,
+    screenDepth,
+    undefined,
+    undefined,
+    resolveInternalSceneSizeDesc(topology),
+    targets,
+  );
+}
+
 function addForwardPreOpaqueScreenSubphase(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -404,20 +425,9 @@ function addForwardPreOpaqueScreenSubphase(
     forwardHzb = hzbRes.value.texture;
   }
 
-  let projectedSun: KernelGraphTextureHandle | undefined;
-  if (topology.virtualShadowMap) {
-    const projection = addVirtualShadowMapPasses(
-      builder,
-      true,
-      screenDepth,
-      undefined,
-      undefined,
-      resolveInternalSceneSizeDesc(topology),
-      allocated.targets,
-    );
-    if (!projection.ok) return projection;
-    projectedSun = projection.value;
-  }
+  const vsmRes = addOptionalForwardVsmPass(builder, topology, screenDepth, allocated.targets, deps);
+  if (!vsmRes.ok) return vsmRes;
+  const projectedSun = vsmRes.value;
   const screenSurfaceRes = addForwardScreenSurfacePhase(builder, {
     directionalVisibility: projectedSun,
     topology,
@@ -639,6 +649,7 @@ function addForwardGeometryLane(
     forwardTwoPhaseHzb,
     isMsaa,
     compositeOnly,
+    deps,
   );
   if (!prepassRes.ok) return prepassRes;
   const { mainDepthSeeded, screenDepth, hzbDepthSource, hzbSourceIsMsaa } = prepassRes.value;
@@ -742,7 +753,7 @@ export function createDesktopForwardKernelPipeline(
         order: SRP_ORDER.SHADOW,
         setup(ctx) {
           if (ctx.graph.firstError !== undefined) return;
-          const res = buildStandardShadowAndSkyPhase(builder, fwdTopo, features, allocated);
+          const res = buildStandardShadowAndSkyPhase(builder, fwdTopo, features, allocated, deps);
           if (!res.ok) ctx.graph.fail(res.error);
         },
       });
@@ -832,7 +843,7 @@ export function createDesktopForwardKernelPipeline(
         order: SRP_ORDER.POST,
         setup(ctx) {
           if (ctx.graph.firstError !== undefined) return;
-          const res = buildStandardPostAndPresentPhase(builder, fwdTopo, features, allocated);
+          const res = buildStandardPostAndPresentPhase(builder, fwdTopo, features, allocated, deps);
           if (!res.ok) ctx.graph.fail(res.error);
         },
       });

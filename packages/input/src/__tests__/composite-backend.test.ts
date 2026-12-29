@@ -440,3 +440,175 @@ describe('composite press-edge source ownership', () => {
     expect([...(sample.pressedCodes ?? [])]).toEqual(['KeyW']);
   });
 });
+
+describe('composite snapshot isolation, readonly empties, and reentrancy', () => {
+  it('isolates prior sample collections when a user backend reuses mutable Sets and button tuples', () => {
+    const downKeys = new Set<string>();
+    const upKeys = new Set<string>();
+    const downCodes = new Set<string>();
+    const upCodes = new Set<string>();
+    const pressedKeys = new Set<string>();
+    const pressedCodes = new Set<string>();
+    const buttons: [boolean, boolean, boolean] = [false, false, false];
+    const pressedButtons: [boolean, boolean, boolean] = [false, false, false];
+    const releasedButtons: [boolean, boolean, boolean] = [false, false, false];
+    const inner: InputBackend = {
+      sample: () => ({
+        downKeys,
+        upKeys,
+        downCodes,
+        upCodes,
+        pressedKeys,
+        pressedCodes,
+        buttons,
+        pressedButtons,
+        releasedButtons,
+        movementX: 0,
+        movementY: 0,
+        wheelDelta: 0,
+        focused: true,
+        pointerLocked: false,
+      }),
+      detach() {},
+    };
+    const composite = makeCompositeBackend(inner);
+
+    const sEmpty = composite.sample();
+    expect(sEmpty.downKeys).toBeInstanceOf(Set);
+    expect(sEmpty.downKeys.size).toBe(0);
+    expect([...sEmpty.downKeys]).toEqual([]);
+    expect([...sEmpty.downKeys.keys()]).toEqual([]);
+    expect([...sEmpty.downKeys.values()]).toEqual([]);
+    expect([...sEmpty.downKeys.entries()]).toEqual([]);
+    let visited = 0;
+    sEmpty.downKeys.forEach(() => {
+      visited++;
+    });
+    expect(visited).toBe(0);
+    // Bypassing subclass methods via Set.prototype.add.call must never poison later frames or other instances.
+    Set.prototype.add.call(sEmpty.downKeys, 'poison');
+    Set.prototype.add.call(sEmpty.downCodes, 'KeyP');
+    Set.prototype.add.call(sEmpty.pressedKeys, 'poison');
+    expect(Object.isFrozen(sEmpty.buttons)).toBe(true);
+    expect(Object.isFrozen(sEmpty.pressedButtons)).toBe(true);
+    expect(Object.isFrozen(sEmpty.releasedButtons)).toBe(true);
+    expect(() => Array.prototype.push.call(sEmpty.buttons, true)).toThrow(TypeError);
+    expect(() => Array.prototype.splice.call(sEmpty.buttons, 0, 1, true)).toThrow(TypeError);
+    expect(() => Object.defineProperty(sEmpty.buttons, 0, { value: true })).toThrow(TypeError);
+
+    const otherComposite = makeCompositeBackend(fakeInner());
+    const otherSample = otherComposite.sample();
+    expect(otherSample.downKeys.size).toBe(0);
+    expect(otherSample.downKeys.has('poison')).toBe(false);
+    expect(otherSample.buttons).toEqual([false, false, false]);
+
+    const sStillEmpty = composite.sample();
+    expect(sStillEmpty.downKeys.size).toBe(0);
+    expect(sStillEmpty.downCodes?.size).toBe(0);
+    expect(sStillEmpty.pressedKeys?.size).toBe(0);
+    expect(sStillEmpty.downKeys).not.toBe(sEmpty.downKeys);
+
+    // Mutate reused user-backend containers for frame 2.
+    downKeys.add('w');
+    downCodes.add('KeyW');
+    pressedKeys.add('w');
+    pressedCodes.add('KeyW');
+    buttons[0] = true;
+    pressedButtons[0] = true;
+    const sActive = composite.sample();
+    expect(sStillEmpty.downKeys.size).toBe(0);
+    expect(sStillEmpty.downCodes?.size).toBe(0);
+    expect(sStillEmpty.pressedKeys?.size).toBe(0);
+    expect(sStillEmpty.buttons).toEqual([false, false, false]);
+    expect(sActive.downKeys.has('w')).toBe(true);
+    expect(sActive.downCodes?.has('KeyW')).toBe(true);
+    expect(sActive.buttons).toEqual([true, false, false]);
+
+    // Mutate reused containers again for frame 3; frame 2 must remain isolated.
+    downKeys.clear();
+    downKeys.add('d');
+    downCodes.clear();
+    pressedKeys.clear();
+    pressedCodes.clear();
+    upKeys.add('w');
+    buttons[0] = false;
+    buttons[2] = true;
+    pressedButtons[0] = false;
+    releasedButtons[0] = true;
+    const sNext = composite.sample();
+    expect([...sActive.downKeys]).toEqual(['w']);
+    expect([...(sActive.downCodes ?? [])]).toEqual(['KeyW']);
+    expect([...(sActive.pressedKeys ?? [])]).toEqual(['w']);
+    expect(sActive.buttons).toEqual([true, false, false]);
+    expect(sActive.pressedButtons).toEqual([true, false, false]);
+    expect(sActive.releasedButtons).toEqual([false, false, false]);
+    expect([...sNext.downKeys]).toEqual(['d']);
+    expect(sNext.downCodes?.size).toBe(0);
+    expect([...sNext.upKeys]).toEqual(['w']);
+    expect(sNext.buttons).toEqual([false, false, true]);
+    expect(sNext.releasedButtons).toEqual([true, false, false]);
+  });
+
+  it('stays consistent when a user backend reenters the composite during sample()', () => {
+    let reentered = false;
+    let composite!: ReturnType<typeof makeCompositeBackend>;
+    const inner: InputBackend = {
+      sample() {
+        if (!reentered) {
+          reentered = true;
+          composite.press('KeyE');
+          composite.setButton(1, true);
+        }
+        return {
+          downKeys: new Set(),
+          upKeys: new Set(),
+          buttons: [false, false, false],
+          movementX: 0,
+          movementY: 0,
+          wheelDelta: 0,
+          focused: true,
+          pointerLocked: false,
+        };
+      },
+      detach() {},
+    };
+    composite = makeCompositeBackend(inner);
+    const first = composite.sample();
+    expect(first.downKeys.has('e')).toBe(true);
+    expect(first.downCodes?.has('KeyE')).toBe(true);
+    expect(first.buttons).toEqual([false, true, false]);
+    expect(first.pressedButtons).toEqual([false, true, false]);
+    const second = composite.sample();
+    expect(second.downKeys.has('e')).toBe(true);
+    expect(second.pressedKeys).toBeUndefined();
+    expect(second.pressedButtons).toBeUndefined();
+  });
+
+  it('preserves explicit empty vs omitted optional fields and isolates denied samples', () => {
+    const inner = fakeInner({
+      downKeys: new Set(['w']),
+      pressedKeys: new Set(),
+      pressedButtons: [false, false, false],
+    });
+    const composite = makeCompositeBackend(inner);
+    const s = composite.sample();
+    // Explicit empty Set / all-false tuple stay present; omitted optionals stay undefined.
+    expect(s.pressedKeys).toBeInstanceOf(Set);
+    expect(s.pressedKeys?.size).toBe(0);
+    expect(s.downCodes).toBeUndefined();
+    expect(s.upCodes).toBeUndefined();
+    expect(s.pressedCodes).toBeUndefined();
+    expect(s.pressedButtons).toEqual([false, false, false]);
+    expect(s.releasedButtons).toBeUndefined();
+
+    composite.setInputAllowed?.(false);
+    const denied = composite.sample();
+    Set.prototype.add.call(denied.downKeys, 'poison');
+    Set.prototype.add.call(denied.pressedKeys, 'poison');
+    composite.setInputAllowed?.(true);
+    inner.set({ downKeys: new Set(), pressedKeys: new Set() });
+    const reopened = composite.sample();
+    expect(reopened.downKeys.size).toBe(0);
+    expect(reopened.pressedKeys?.size).toBe(0);
+  });
+});

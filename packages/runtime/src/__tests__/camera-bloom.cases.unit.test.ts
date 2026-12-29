@@ -50,8 +50,8 @@ afterEach(() => vi.restoreAllMocks());
       expect(componentFieldDefault(Camera, 'bloomQuality')).toBe(5);
     });
 
-    it('Camera defaults bloomIntensity to 0.5', () => {
-      expect(componentFieldDefault(Camera, 'bloomIntensity')).toBe(0.5);
+    it('Camera defaults bloomIntensity to 0.09 (calibrated unthresholded bloom energy)', () => {
+      expect(componentFieldDefault(Camera, 'bloomIntensity')).toBeCloseTo(0.09, 6);
     });
 
     it('Camera defaults bloomSmoothWidth to 0.01', () => {

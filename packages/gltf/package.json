@@ -49,12 +49,13 @@
     "@forgeax/engine-import": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
-    "@forgeax/engine-types": "workspace:*",
-    "@webgpu/types": "^0.1.74",
+    "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
-    "meshoptimizer": "^0.20.0",
+    "@forgeax/engine-types": "workspace:*",
+    "@types/draco3d": "1.4.10",
+    "@webgpu/types": "^0.1.74",
     "draco3dgltf": "1.5.7",
-    "@types/draco3d": "1.4.10"
+    "meshoptimizer": "^0.20.0"
   },
   "devDependencies": {
     "@forgeax/engine-assets-runtime": "workspace:*",

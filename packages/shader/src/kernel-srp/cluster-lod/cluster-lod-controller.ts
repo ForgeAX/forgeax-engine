@@ -4,7 +4,7 @@
 // - Per-(view, asset, capacityTier, chunk) 2D-batched dynamic GPU buffer pooling, 192-index stride alignment & recovery
 // - Zero-latency CPU cut-signature mirror keyed per (view, objectId, meshId, generation) + split CPU/memory diagnostics
 
-import { analyzeSurfaceV1Module } from '../../kernel/index.js';
+import { analyzeSurfaceV1Module } from '../../kernel/standard-material-lobes-wgsl.js';
 import type {
   DirectRowIndirectMaterialMeta,
   DirectRowIndirectObjectInfo,
@@ -1187,6 +1187,9 @@ export class ClusterLodController {
   private readonly orthographicCuts = new Map<RegisteredClusterLodAsset, OrthographicCut>();
   private readonly batchStates = new Map<string, DynamicBatchState>();
   private readonly cutHistory = new Map<string, InstanceCutHistoryEntry>();
+  private readonly stagedCuts = new Map<string, InstanceCutHistoryEntry>();
+  private submittedFrame = 0;
+  private cutsPending = false;
   private readonly retiredBuffers: BufferId[] = [];
 
   private initShader: ShaderProgramId | undefined;
@@ -1279,7 +1282,16 @@ export class ClusterLodController {
   // Recording a compute pass alone cannot publish its buffers. For composite
   // submissions wait for the outer batch to succeed before publishing any cuts.
   commitSubmittedShadowCuts(): void {
-    if (this.inExternalBatch) return;
+    if (this.inExternalBatch || !this.cutsPending) return;
+    this.cutsPending = false;
+    this.submittedFrame++;
+    for (const [key, entry] of this.stagedCuts) this.cutHistory.set(key, entry);
+    this.stagedCuts.clear();
+    if (this.cutHistory.size > 0) {
+      for (const [key, entry] of this.cutHistory) {
+        if (this.submittedFrame - entry.lastSeenFrame > 2) this.cutHistory.delete(key);
+      }
+    }
     this.hzb?.commit();
     for (const plan of this.framePlans) {
       if (!plan.isShadow) continue;
@@ -1290,9 +1302,21 @@ export class ClusterLodController {
     }
   }
 
+  discardPreparedCuts(): void {
+    this.stagedCuts.clear();
+    this.cutsPending = false;
+    for (const plan of this.framePlans) {
+      if (!plan.isShadow) continue;
+      for (const batch of plan.dispatches) {
+        if (batch.shadowCut?.status === 'encoded') batch.shadowCut.status = 'prepared';
+      }
+    }
+  }
+
   endBatch(submitted = false): void {
     this.inExternalBatch = false;
     if (submitted) this.commitSubmittedShadowCuts();
+    else this.discardPreparedCuts();
     this.endFrameInternal();
   }
 
@@ -1313,6 +1337,8 @@ export class ClusterLodController {
   }
 
   private beginFrameInternal(enabled: boolean): void {
+    this.stagedCuts.clear();
+    this.cutsPending = true;
     this.flushRetiredBuffers();
     this.inBatch = true;
     this.frameEnabled = enabled;
@@ -1630,35 +1656,34 @@ export class ClusterLodController {
   }
 
   private pruneStaleDynamicStates(): void {
-    for (const [asset, cut] of this.orthographicCuts) {
-      if (this.frameCounter - cut.lastSeenFrame <= 2) continue;
-      this.retireBuffer(cut.buffer);
-      asset.staticBufferBytes -= cut.bytes;
-      this.staticAssetBufferBytes -= cut.bytes;
-      this.orthographicCuts.delete(asset);
+    if (this.orthographicCuts.size > 0) {
+      for (const [asset, cut] of this.orthographicCuts) {
+        if (this.frameCounter - cut.lastSeenFrame <= 2) continue;
+        this.retireBuffer(cut.buffer);
+        asset.staticBufferBytes -= cut.bytes;
+        this.staticAssetBufferBytes -= cut.bytes;
+        this.orthographicCuts.delete(asset);
+      }
     }
     // A new stride creates a different pool key. Bound all cold tiers together
     // while retaining small batches for brief camera reversals.
-    let idleBytesLeft = CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES;
-    for (const [key, st] of this.batchStates) {
-      const age = this.frameCounter - st.lastSeenFrame;
-      const bytes = st.coreBufferBytes + st.debugBufferBytes + st.traverseBufferBytes;
-      if (age > 2 || (age > 0 && bytes > idleBytesLeft)) {
-        this.destroyBatchState(st);
-        this.batchStates.delete(key);
-        continue;
-      }
-      if (age > 0) idleBytesLeft -= bytes;
-      if (st.debugTriMetaBuffer !== undefined && this.frameCounter - st.lastDebugFrame > 2) {
-        this.retireBuffer(st.debugTriMetaBuffer);
-        st.debugTriMetaBuffer = undefined;
-        st.debugTriStride = 0;
-        st.debugBufferBytes = 0;
-      }
-    }
-    for (const [key, entry] of this.cutHistory) {
-      if (this.frameCounter - entry.lastSeenFrame > 2) {
-        this.cutHistory.delete(key);
+    if (this.batchStates.size > 0) {
+      let idleBytesLeft = CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES;
+      for (const [key, st] of this.batchStates) {
+        const age = this.frameCounter - st.lastSeenFrame;
+        const bytes = st.coreBufferBytes + st.debugBufferBytes + st.traverseBufferBytes;
+        if (age > 2 || (age > 0 && bytes > idleBytesLeft)) {
+          this.destroyBatchState(st);
+          this.batchStates.delete(key);
+          continue;
+        }
+        if (age > 0) idleBytesLeft -= bytes;
+        if (st.debugTriMetaBuffer !== undefined && this.frameCounter - st.lastDebugFrame > 2) {
+          this.retireBuffer(st.debugTriMetaBuffer);
+          st.debugTriMetaBuffer = undefined;
+          st.debugTriStride = 0;
+          st.debugBufferBytes = 0;
+        }
       }
     }
   }
@@ -1685,6 +1710,7 @@ export class ClusterLodController {
     this.orthographicCuts.clear();
     this.batchStates.clear();
     this.cutHistory.clear();
+    this.discardPreparedCuts();
     this.assetsByMeshId.clear();
     this.framePlans.length = 0;
     this.mainViewPlan = undefined;
@@ -1702,6 +1728,7 @@ export class ClusterLodController {
     for (const st of this.batchStates.values()) this.destroyBatchState(st);
     this.batchStates.clear();
     this.cutHistory.clear();
+    this.discardPreparedCuts();
     this.retireBuffer(this.dummyDebugBuffer);
     this.dummyDebugBuffer = undefined;
     this.retireBuffer(this.rowSliceBuffer);
@@ -2667,15 +2694,15 @@ export class ClusterLodController {
     const changed =
       prev !== undefined &&
       (!sameAsset ||
-        prev.lastSeenFrame !== this.frameCounter - 1 ||
+        prev.lastSeenFrame !== this.submittedFrame ||
         prev.overflowed !== overflowed ||
         (motionHistoryMode === 'cut-signature' && prev.signature !== signature));
-    this.cutHistory.set(instKey, {
+    this.stagedCuts.set(instKey, {
       meshId: asset.meshId,
       assetGeneration: asset.generation,
       signature,
       overflowed,
-      lastSeenFrame: this.frameCounter,
+      lastSeenFrame: this.submittedFrame + 1,
     });
     return changed;
   }

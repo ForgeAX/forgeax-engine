@@ -1,4 +1,3 @@
-import { PLANAR_DEPTH_PREFILTER_WGSL } from './features/planar-reflection-feature.js';
 import {
   WGSL_KERNEL_4BGL_DEPTH,
   WGSL_KERNEL_4BGL_NORMAL,
@@ -34,6 +33,7 @@ export type StandardFormatShaderKind =
 export function resolveStandardFormatShaderSource(
   kind: StandardFormatShaderKind,
   uiOverlayStraight: boolean,
+  planarDepthPrefilterWgsl?: string,
 ): string {
   switch (kind) {
     case 'normal':
@@ -54,7 +54,7 @@ export function resolveStandardFormatShaderSource(
     case 'presentBlit':
       return WGSL_KERNEL_PRESENT_BLIT;
     case 'planarDepthPrefilter':
-      return PLANAR_DEPTH_PREFILTER_WGSL;
+      return planarDepthPrefilterWgsl ?? '';
     case 'tonemapLut':
       return WGSL_KERNEL_TONEMAP_OUTPUT_LUT;
     case 'tonemapLinearLut':

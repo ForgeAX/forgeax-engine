@@ -2,6 +2,11 @@ import { meshAssetContribution } from '@forgeax/engine-geometry';
 import { textureContribution } from '@forgeax/engine-image';
 import { materialContribution, samplerContribution } from '@forgeax/engine-render';
 import { terrainDerivedClosureValid, terrainHeight } from '@forgeax/engine-terrain';
+import {
+  installTerrainAssetHooks,
+  prepareTerrainHeightRange,
+  terrainContribution,
+} from '@forgeax/engine-terrain/assets';
 import { buildTerrainAssets, cookTerrain } from '@forgeax/engine-terrain/cook';
 import {
   type Asset,
@@ -13,11 +18,10 @@ import {
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { AssetRegistry } from '../asset-registry';
 import { runtimeAssets } from '../internal/runtime-assets';
-import { prepareTerrainHeightRange } from '../runtime-terrain';
-import { terrainContribution } from '../terrain';
 import { terrainSourceFixture } from './fixtures/terrain-source';
 
 function installTerrainDecoders(assets: AssetRegistry) {
+  installTerrainAssetHooks();
   assets.installDecoder(meshAssetContribution.kind, meshAssetContribution.decoder);
   assets.installDecoder(materialContribution.kind, materialContribution.decoder);
   assets.installDecoder(textureContribution.kind, textureContribution.decoder);

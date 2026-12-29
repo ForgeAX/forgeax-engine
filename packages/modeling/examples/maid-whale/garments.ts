@@ -1,4 +1,5 @@
-import { type FaceSelector, type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { SurfaceQuery } from '@forgeax/engine-modeling/surface';
 import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { buildBody, centerOf } from './body.ts';

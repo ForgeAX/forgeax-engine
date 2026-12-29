@@ -76,7 +76,7 @@ export class RecorderBootstrap {
     const prefix: RhiCallEvent[] = [];
     for (const id of ready) {
       const event = this.get(id);
-      if (event !== undefined && !('handleId' in event && declared.has(event.handleId)))
+      if (event !== undefined && !createdHandles(event).some((created) => declared.has(created)))
         prefix.push(event);
       const readers = dependents.get(id);
       if (readers === undefined) continue;

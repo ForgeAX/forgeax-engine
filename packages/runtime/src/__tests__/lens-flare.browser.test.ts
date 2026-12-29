@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -19,6 +20,7 @@ it.each([
   try {
     const { renderer, initialization } = renderValue(
       await createKernelCompatRenderer(canvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         ...recording.options,
       }),
     );

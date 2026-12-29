@@ -11,4 +11,4 @@ export {
   type AutoExposureKernelFeatureHandle,
   type AutoExposureKernelFeatureOptions,
   createAutoExposureKernelFeature,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-auto-exposure';

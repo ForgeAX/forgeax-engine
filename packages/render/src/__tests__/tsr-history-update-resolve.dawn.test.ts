@@ -2,7 +2,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { halfFloat, quat } from '@forgeax/engine-math';
-import { createTsrKernelFeature } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   attachGpuDeviceRecorder,
   type RecorderAttachment,
@@ -11,12 +11,12 @@ import {
   traceSinglePixelOnGrid,
 } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
+import { TEXTURE_FORMAT_RGBA16_FLOAT, type TextureId } from '@forgeax/engine-shader/kernel-srp';
 import {
-  TEXTURE_FORMAT_RGBA16_FLOAT,
-  type TextureId,
+  createTsrKernelFeature,
   TSR_SEPARATE_OPAQUE_COLOR_EXTRA_KEY,
   TSR_SEPARATE_TRANSLUCENCY_EXTRA_KEY,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-tsr';
 import { ok } from '@forgeax/engine-types';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
@@ -180,6 +180,7 @@ async function runPart01MovingAnimCase(
   });
   if (!recorder) throw new Error('Expected Dawn recorder');
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba16float',
   }).unwrap();
@@ -398,6 +399,7 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
     });
     if (!recorder) throw new Error('Expected Dawn recorder');
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -753,6 +755,7 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
     // Standalone owned-pool (`ownsPool = true`) pre-submit failure verification:
     const ownedCtx = await createOwnedHeadlessKernelWithDevice();
     const ownedHost = KernelRenderHost.create(ownedCtx.kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -900,6 +903,7 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
       });
       if (!recorder) throw new Error('Expected Dawn recorder');
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -1074,6 +1078,7 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
     const inspectHostBudgetCase = async (tsrOpts: Parameters<KernelRenderHost['enableTsr']>[0]) => {
       const ctx = await createOwnedHeadlessKernelWithDevice();
       const host = KernelRenderHost.create(ctx.kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -1515,6 +1520,7 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
     });
     if (!recorder) throw new Error('Expected Dawn recorder');
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -1823,6 +1829,7 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
       });
       if (!recorder) throw new Error('Expected Dawn recorder');
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -2003,6 +2010,7 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
         },
       });
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -2137,6 +2145,7 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
         },
       });
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -2311,6 +2320,7 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
         },
       });
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -2441,6 +2451,7 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
       },
     });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -2619,6 +2630,7 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
       },
     });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();

@@ -1,4 +1,5 @@
-import { type Angles, type JointSpec, type Model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Angles, type JointSpec, type Model, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { localGear, localHydraulicCylinder, localRack } from '../local-hardware.ts';
 import { carFormFrames, rotation } from './pose.ts';

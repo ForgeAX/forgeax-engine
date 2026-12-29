@@ -6,7 +6,7 @@
 import { verifyProvenance } from './provenance.mjs';
 
 try {
-  await verifyProvenance();
+  await verifyProvenance({ requireVariants: true });
   process.stdout.write('[render-wasm] pkg/ provenance matches current source content key.\n');
 } catch (error) {
   console.error(`[render-wasm] current pkg/ verification failed: ${error.message || error}`);

@@ -17,10 +17,12 @@ import {
   SpatialInstancePartitioner,
   type SpatialInstancePayloadInput,
 } from './scene-helpers.js';
+import { SceneVelocityData } from './scene-velocity-data.js';
 import {
   buildVelocityDrawsFromGlobalSlabs,
   type KernelResolvedSkin,
   SKIN_ID_MAT4,
+  type VelocityCollectionOptions,
   type VelocityInstances,
   type VelocitySkinDrawContext,
 } from './skin-palette-manager.js';
@@ -616,7 +618,7 @@ export interface KernelBridgeEntityEmitInput {
   readonly requiresInstanceRows?: boolean;
   readonly supportsScene4Bgl: boolean;
   readonly hasLodChain: boolean;
-  readonly getMeshLocalAabb: (effMeshKey: number) => Float32Array | undefined;
+  readonly getMeshLocalAabb?: ((effMeshKey: number) => Float32Array | undefined) | undefined;
   readonly skin: KernelResolvedSkin;
   readonly castShadow: boolean;
   readonly slotCastsShadow?: ((slotIdx: number) => boolean) | undefined;
@@ -662,6 +664,95 @@ function requiresCpuExpandedInstances(
   }
   return false;
 }
+interface CpuInstanceUpdateSource {
+  readonly supportsScene4Bgl?: boolean | undefined;
+  getObjectId?(entityId: number): number | undefined;
+  updateRowTint?(
+    objectId: number,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+    writer: SceneDeltaWriter,
+  ): boolean;
+}
+
+interface CpuInstanceMeta {
+  readonly count: number;
+  readonly baseTint: KernelObjectTint | undefined;
+  readonly nonSurface: boolean;
+  readonly holderWorld: Float32Array;
+  readonly holderIdentity: boolean;
+  readonly instMirrored: Uint8Array;
+  readonly rowWorlds: Float32Array;
+  readonly instanceTransformsDirty: Uint8Array;
+  readonly instanceColorsDirty: Uint8Array;
+  colors: Float32Array | undefined;
+  numCustomDataFloats: number;
+  randomSeed: number | undefined;
+  transformsDirty: boolean;
+  colorsDirty: boolean;
+}
+
+function cloneOwnedCustomData(
+  customData: Float32Array | undefined,
+  nInst: number,
+  numCustom: number,
+): Float32Array | undefined {
+  if (numCustom <= 0 || customData === undefined) return undefined;
+  return Float32Array.from(customData.subarray(0, nInst * numCustom));
+}
+
+function float32PrefixDiffers(
+  prev: Float32Array | undefined,
+  next: Float32Array | undefined,
+  len: number,
+): boolean {
+  if (prev === undefined || next === undefined) return prev !== next;
+  if (prev.length < len || next.length < len) return true;
+  for (let i = 0; i < len; i++) {
+    if (prev[i] !== next[i]) return true;
+  }
+  return false;
+}
+
+function writeCpuRowTintRgba(
+  baseTint: KernelObjectTint | undefined,
+  colors: Float32Array | undefined,
+  index: number,
+  out: Float32Array,
+): void {
+  if (colors !== undefined) {
+    const co = index * 3;
+    const cr = colors[co] as number;
+    const cg = colors[co + 1] as number;
+    const cb = colors[co + 2] as number;
+    if (baseTint !== undefined) {
+      out[0] = baseTint[0] * cr;
+      out[1] = baseTint[1] * cg;
+      out[2] = baseTint[2] * cb;
+      out[3] = baseTint[3];
+      return;
+    }
+    out[0] = cr;
+    out[1] = cg;
+    out[2] = cb;
+    out[3] = 1;
+    return;
+  }
+  if (baseTint !== undefined) {
+    out[0] = baseTint[0];
+    out[1] = baseTint[1];
+    out[2] = baseTint[2];
+    out[3] = baseTint[3];
+    return;
+  }
+  out[0] = 0;
+  out[1] = 0;
+  out[2] = 0;
+  out[3] = 0;
+}
+
 export class KernelBridgeRowState {
   readonly rowIds = new KernelRowIdAllocator();
   readonly trackedSubmeshes = new Map<number, number>();
@@ -680,13 +771,18 @@ export class KernelBridgeRowState {
     }
   >();
   private readonly pendingCpuPayloads = new Set<number>();
+  private readonly cpuInstanceMeta = new Map<number, CpuInstanceMeta>();
+  private readonly pendingCpuTransforms = new Set<number>();
+  private readonly pendingCpuColors = new Set<number>();
+  private cpuTransformIds: number[] = [];
+  private cpuTransformMats = new Float32Array(64 * 16);
+  private cpuNextWorldsScratch = new Float32Array(64 * 16);
+  private readonly cpuTransformRowScratch = new Float32Array(16);
+  private readonly cpuTintScratch = new Float32Array(4);
   private readonly gpuVertexOverrides = new Map<number, KernelResourceKey>();
   private readonly mirroredEntities = new Set<number>();
-  // Read only the last submitted pose while building every view or retry.
-  // The other bank owns the current draw matrices until the receipt is settled.
-  private velocityPrev = new Map<number, Float32Array>();
-  private velocityPrepared = new Map<number, Float32Array>();
-  private velocityPending = false;
+  // Single scene-level source of truth for per-entity velocity transform history (UE 5.9 FSceneVelocityData).
+  readonly velocityData = new SceneVelocityData();
   getEffectiveMeshKey(eNum: number, meshKey: number): KernelResourceKey {
     return this.gpuVertexOverrides.get(eNum) ?? meshKey;
   }
@@ -694,7 +790,12 @@ export class KernelBridgeRowState {
     return this.partitioner.size > 0;
   }
   get hasPendingInstances(): boolean {
-    return this.pendingInstances.size > 0 || this.pendingCpuPayloads.size > 0;
+    return (
+      this.pendingInstances.size > 0 ||
+      this.pendingCpuTransforms.size > 0 ||
+      this.pendingCpuColors.size > 0 ||
+      this.pendingCpuPayloads.size > 0
+    );
   }
   get trackedEntityCount(): number {
     return this.trackedSubmeshes.size;
@@ -709,6 +810,18 @@ export class KernelBridgeRowState {
   hasExternalGpuVertexOverride(eNum: number): boolean {
     const cur = this.gpuVertexOverrides.get(eNum);
     return typeof cur === 'string' && !cur.startsWith('ecs.deform:');
+  }
+  /** Exactly one unbatched, non-LOD row with the same material winding. */
+  rigidTransformRow(eNum: number, mirrored: boolean): number | undefined {
+    if (
+      this.trackedSubmeshes.get(eNum) !== 1 ||
+      this.trackedChunks.has(eNum) ||
+      this.gpuVertexOverrides.has(eNum) ||
+      this.lodTracker.hasEntity(eNum) ||
+      this.mirroredEntities.has(eNum) !== mirrored
+    )
+      return undefined;
+    return this.rowIds.get(eNum, 0);
   }
   collectMirrorFlippedEntities(
     getWorldMatrix: (eNum: number) => ArrayLike<number> | undefined,
@@ -725,18 +838,10 @@ export class KernelBridgeRowState {
     return flipped;
   }
   finishVelocity(submitted: boolean): void {
-    if (!this.velocityPending) return;
-    this.velocityPending = false;
-    if (submitted) {
-      const previous = this.velocityPrev;
-      this.velocityPrev = this.velocityPrepared;
-      this.velocityPrepared = previous;
-    }
+    this.velocityData.commitFrame(submitted);
   }
   resetVelocityHistory(): void {
-    this.velocityPending = false;
-    this.velocityPrev.clear();
-    this.velocityPrepared.clear();
+    this.velocityData.resetHistory();
   }
   isTracked(eNum: number): boolean {
     return this.trackedSubmeshes.has(eNum);
@@ -812,7 +917,7 @@ export class KernelBridgeRowState {
             count: nInst,
             randoms,
             numCustomDataFloats: numCustom,
-            customData: numCustom > 0 ? input.instanceCustomData : undefined,
+            customData: cloneOwnedCustomData(input.instanceCustomData, nInst, numCustom),
           });
           this.pendingCpuPayloads.add(eNum);
         } else {
@@ -825,7 +930,7 @@ export class KernelBridgeRowState {
       const plan = this.partitioner.update(
         eNum,
         instanceTransforms,
-        input.getMeshLocalAabb(effMeshKey),
+        input.getMeshLocalAabb?.(effMeshKey),
         {
           colors: input.instanceColors,
           numCustomDataFloats: numCustom,
@@ -846,6 +951,31 @@ export class KernelBridgeRowState {
     return [1, input.hasInstancesComponent, undefined];
   }
 
+  private clearNonInstancedChunks(eNum: number): void {
+    if (this.cpuInstancePayloads.size > 0) this.cpuInstancePayloads.delete(eNum);
+    if (this.pendingCpuPayloads.size > 0) this.pendingCpuPayloads.delete(eNum);
+    if (this.trackedChunks.has(eNum)) {
+      this.trackedChunks.delete(eNum);
+      this.partitioner.delete(eNum);
+      this.pendingInstances.add(eNum);
+    }
+  }
+
+  private emitLodEntity(
+    input: KernelBridgeEntityEmitInput,
+    prevSubs: number,
+    prevChunks: number,
+  ): void {
+    const { eNum, removed, onReleaseRow } = input;
+    if (!this.lodTracker.hasEntity(eNum)) {
+      this.partitioner.releaseRows(eNum, prevSubs, prevChunks, 0, 0, removed, onReleaseRow);
+    }
+    this.trackedChunks.delete(eNum);
+    this.partitioner.delete(eNum);
+    this.pendingInstances.delete(eNum);
+    this.trackedSubmeshes.set(eNum, this.lodTracker.upsertEntity(input, removed, onReleaseRow));
+  }
+
   emitEntity(input: KernelBridgeEntityEmitInput): void {
     const { eNum, meshKey, skin, removed, onReleaseRow } = input;
     if (input.mirrored) this.mirroredEntities.add(eNum);
@@ -857,20 +987,23 @@ export class KernelBridgeRowState {
     const prevChunks = tracked ?? 1;
     this.trackedLayerMasks.set(eNum, input.renderLayers >>> 0 || 1);
     if (!hasGpuOverride && input.hasLodChain) {
-      if (!this.lodTracker.hasEntity(eNum)) {
-        this.partitioner.releaseRows(eNum, prevSubs, prevChunks, 0, 0, removed, onReleaseRow);
-      }
-      this.trackedChunks.delete(eNum);
-      this.partitioner.delete(eNum);
-      this.pendingInstances.delete(eNum);
-      const emitted = this.lodTracker.upsertEntity(input, removed, onReleaseRow);
-      this.trackedSubmeshes.set(eNum, emitted);
+      this.emitLodEntity(input, prevSubs, prevChunks);
       return;
     }
     this.lodTracker.removeEntity(eNum, removed, onReleaseRow);
     const hasSkin = skin.skinSlot > 0 || skin.skinKey !== undefined;
     const wasBatched = tracked !== undefined && this.partitioner.get(eNum) !== undefined;
-    const [nextChunks, hasInst, cpuInst] = this.resolveChunks(input, Number(effMesh), hasSkin);
+    let nextChunks = 1;
+    let hasInst = input.hasInstancesComponent;
+    let cpuInst: Float32Array | undefined;
+    if (input.instanceTransforms && !hasSkin) {
+      const resolved = this.resolveChunks(input, Number(effMesh), hasSkin);
+      nextChunks = resolved[0];
+      hasInst = resolved[1];
+      cpuInst = resolved[2];
+    } else {
+      this.clearNonInstancedChunks(eNum);
+    }
     const retireBatches = wasBatched && !this.partitioner.get(eNum);
     if (retireBatches) {
       // Batch rows own aggregate bounds and a retained matrix stream. Even chunk
@@ -917,6 +1050,266 @@ export class KernelBridgeRowState {
       );
     this.trackedSubmeshes.set(eNum, emitted);
     if (nextChunks > 1 || hasInst) this.trackedChunks.set(eNum, nextChunks);
+    this.recordCpuInstanceMeta(eNum, input, cpuInst, emitted, nextChunks);
+  }
+
+  private recordCpuInstanceMeta(
+    eNum: number,
+    input: KernelBridgeEntityEmitInput,
+    cpuInst: Float32Array | undefined,
+    emitted: number,
+    nextChunks: number,
+  ): void {
+    this.pendingCpuTransforms.delete(eNum);
+    this.pendingCpuColors.delete(eNum);
+    if (cpuInst === undefined || emitted <= 0 || nextChunks <= 0) {
+      this.cpuInstanceMeta.delete(eNum);
+      return;
+    }
+    const holderIdentity = isIdentityMat4(input.worldMatrix);
+    const rowWorlds = new Float32Array(nextChunks * 16);
+    const instMirrored = new Uint8Array(nextChunks);
+    const nonSurface = Boolean(input.nonSurface);
+    if (holderIdentity) {
+      rowWorlds.set(cpuInst.subarray(0, nextChunks * 16));
+    } else {
+      for (let c = 0; c < nextChunks; c++) {
+        kernelMat4Multiply(
+          input.worldMatrix,
+          cpuInst.subarray(c * 16, c * 16 + 16),
+          rowWorlds.subarray(c * 16, c * 16 + 16),
+        );
+      }
+    }
+    if (!nonSurface) {
+      for (let c = 0; c < nextChunks; c++) {
+        instMirrored[c] = isMirroredWorldMatrix(rowWorlds, c * 16) ? 1 : 0;
+      }
+    }
+    const instColors =
+      input.instanceColors !== undefined && input.instanceColors.length >= nextChunks * 3
+        ? Float32Array.from(input.instanceColors.subarray(0, nextChunks * 3))
+        : undefined;
+    const rawNumCustom = Math.max(0, Math.trunc(input.instanceNumCustomDataFloats ?? 0));
+    const numCustom =
+      rawNumCustom > 0 &&
+      input.instanceCustomData !== undefined &&
+      input.instanceCustomData.length >= nextChunks * rawNumCustom
+        ? rawNumCustom
+        : 0;
+    this.cpuInstanceMeta.set(eNum, {
+      count: nextChunks,
+      baseTint: kernelObjectTint(input.tint),
+      nonSurface,
+      holderWorld: Float32Array.from(input.worldMatrix.subarray(0, 16)),
+      holderIdentity,
+      instMirrored,
+      rowWorlds,
+      instanceTransformsDirty: new Uint8Array(nextChunks),
+      instanceColorsDirty: new Uint8Array(nextChunks),
+      colors: instColors,
+      numCustomDataFloats: numCustom,
+      randomSeed: input.instanceRandomSeed,
+      transformsDirty: false,
+      colorsDirty: false,
+    });
+  }
+
+  private allCpuRowsRegistered(
+    eNum: number,
+    subs: number,
+    nInst: number,
+    getObjectId: (entityId: number) => number | undefined,
+  ): boolean {
+    for (let c = 0; c < nInst; c++) {
+      for (let s = 0; s < subs; s++) {
+        const rid = this.rowIds.get(eNum, s, c);
+        if (rid === undefined || (getObjectId(rid) ?? 0) <= 0) return false;
+      }
+    }
+    return true;
+  }
+
+  private stageCpuWorldsAndCheckHandedness(
+    meta: CpuInstanceMeta,
+    transforms: Float32Array,
+    nInst: number,
+  ): boolean {
+    const needed = nInst * 16;
+    if (this.cpuNextWorldsScratch.length < needed) {
+      this.cpuNextWorldsScratch = new Float32Array(needed);
+    }
+    const nextWorlds = this.cpuNextWorldsScratch;
+    if (meta.holderIdentity) {
+      nextWorlds.set(transforms.subarray(0, needed));
+    } else {
+      for (let c = 0; c < nInst; c++) {
+        kernelMat4Multiply(
+          meta.holderWorld,
+          transforms.subarray(c * 16, c * 16 + 16),
+          nextWorlds.subarray(c * 16, c * 16 + 16),
+        );
+      }
+    }
+    if (!meta.nonSurface) {
+      for (let c = 0; c < nInst; c++) {
+        const mirrored = isMirroredWorldMatrix(nextWorlds, c * 16) ? 1 : 0;
+        if (mirrored !== meta.instMirrored[c]) return false;
+      }
+    }
+    return true;
+  }
+
+  private commitCpuTransformDelta(eNum: number, meta: CpuInstanceMeta, nInst: number): void {
+    const nextWorlds = this.cpuNextWorldsScratch;
+    const rowWorlds = meta.rowWorlds;
+    let anyChanged = false;
+    for (let c = 0; c < nInst; c++) {
+      const base = c * 16;
+      let changed = false;
+      for (let k = 0; k < 16; k++) {
+        if (rowWorlds[base + k] !== nextWorlds[base + k]) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) continue;
+      for (let k = 0; k < 16; k++) rowWorlds[base + k] = nextWorlds[base + k] as number;
+      meta.instanceTransformsDirty[c] = 1;
+      anyChanged = true;
+    }
+    if (anyChanged) {
+      meta.transformsDirty = true;
+      this.pendingCpuTransforms.add(eNum);
+    }
+  }
+
+  private commitCpuColorDelta(
+    eNum: number,
+    meta: CpuInstanceMeta,
+    nextColors: Float32Array | undefined,
+    nInst: number,
+  ): void {
+    if (nextColors === undefined) {
+      if (meta.colors === undefined) return;
+      meta.colors = undefined;
+      meta.instanceColorsDirty.fill(1);
+      meta.colorsDirty = true;
+      this.pendingCpuColors.add(eNum);
+      return;
+    }
+    if (meta.colors === undefined) {
+      meta.colors = Float32Array.from(nextColors.subarray(0, nInst * 3));
+      meta.instanceColorsDirty.fill(1);
+      meta.colorsDirty = true;
+      this.pendingCpuColors.add(eNum);
+      return;
+    }
+    let anyChanged = false;
+    for (let c = 0; c < nInst; c++) {
+      const co = c * 3;
+      const r = nextColors[co] as number;
+      const g = nextColors[co + 1] as number;
+      const b = nextColors[co + 2] as number;
+      if (meta.colors[co] === r && meta.colors[co + 1] === g && meta.colors[co + 2] === b) continue;
+      meta.colors[co] = r;
+      meta.colors[co + 1] = g;
+      meta.colors[co + 2] = b;
+      meta.instanceColorsDirty[c] = 1;
+      anyChanged = true;
+    }
+    if (anyChanged) {
+      meta.colorsDirty = true;
+      this.pendingCpuColors.add(eNum);
+    }
+  }
+
+  private commitCpuCustomPayloadDelta(
+    eNum: number,
+    meta: CpuInstanceMeta,
+    payload: SpatialInstancePayloadInput | undefined,
+    nInst: number,
+  ): void {
+    const rawNumCustom = Math.max(0, Math.trunc(payload?.numCustomDataFloats ?? 0));
+    const numCustom =
+      rawNumCustom > 0 &&
+      payload?.customData !== undefined &&
+      payload.customData.length >= nInst * rawNumCustom
+        ? rawNumCustom
+        : 0;
+    if (numCustom !== meta.numCustomDataFloats || payload?.randomSeed !== meta.randomSeed) {
+      const randoms = new Float32Array(nInst);
+      fillUe59InstanceRandoms(randoms, nInst, payload?.randomSeed, eNum);
+      this.cpuInstancePayloads.set(eNum, {
+        count: nInst,
+        randoms,
+        numCustomDataFloats: numCustom,
+        customData: cloneOwnedCustomData(payload?.customData, nInst, numCustom),
+      });
+      this.pendingCpuPayloads.add(eNum);
+      meta.numCustomDataFloats = numCustom;
+      meta.randomSeed = payload?.randomSeed;
+      return;
+    }
+    if (numCustom <= 0) return;
+    const existing = this.cpuInstancePayloads.get(eNum);
+    if (
+      existing === undefined ||
+      !float32PrefixDiffers(existing.customData, payload?.customData, nInst * numCustom)
+    ) {
+      return;
+    }
+    this.cpuInstancePayloads.set(eNum, {
+      count: existing.count,
+      randoms: existing.randoms,
+      numCustomDataFloats: numCustom,
+      customData: cloneOwnedCustomData(payload?.customData, nInst, numCustom),
+    });
+    this.pendingCpuPayloads.add(eNum);
+  }
+
+  private tryFastUpdateCpuInstances(
+    eNum: number,
+    transforms: Float32Array,
+    payload: SpatialInstancePayloadInput | undefined,
+    source: CpuInstanceUpdateSource | undefined,
+  ): boolean {
+    if (
+      source === undefined ||
+      source.supportsScene4Bgl !== true ||
+      typeof source.getObjectId !== 'function' ||
+      typeof source.updateRowTint !== 'function'
+    ) {
+      return false;
+    }
+    const meta = this.cpuInstanceMeta.get(eNum);
+    const subs = this.trackedSubmeshes.get(eNum) ?? 0;
+    const nInst = Math.floor(transforms.length / 16);
+    if (
+      meta === undefined ||
+      subs <= 0 ||
+      nInst <= 0 ||
+      nInst !== meta.count ||
+      nInst !== (this.trackedChunks.get(eNum) ?? 0)
+    ) {
+      return false;
+    }
+    if (!this.allCpuRowsRegistered(eNum, subs, nInst, source.getObjectId.bind(source))) {
+      return false;
+    }
+    if (!this.stageCpuWorldsAndCheckHandedness(meta, transforms, nInst)) {
+      return false;
+    }
+    // UE 5.9 FISMInstanceUpdateChangeSet semantics: update TransformDelta, ColorDelta, and
+    // CustomDataDelta independently without marking transforms dirty on color/custom-only edits.
+    this.commitCpuTransformDelta(eNum, meta, nInst);
+    const nextColors =
+      payload?.colors !== undefined && payload.colors.length >= nInst * 3
+        ? payload.colors
+        : undefined;
+    this.commitCpuColorDelta(eNum, meta, nextColors, nInst);
+    this.commitCpuCustomPayloadDelta(eNum, meta, payload, nInst);
+    return true;
   }
 
   handleInstanceUpdate(
@@ -925,8 +1318,12 @@ export class KernelBridgeRowState {
     transforms: Float32Array,
     getMeshLocalAabb: (effKey: number) => Float32Array | undefined,
     payload?: SpatialInstancePayloadInput,
+    source?: CpuInstanceUpdateSource,
   ): boolean {
     if (!this.trackedSubmeshes.has(eNum)) return false;
+    if (!this.lodTracker.hasEntity(eNum) && this.partitioner.get(eNum) === undefined) {
+      return !this.tryFastUpdateCpuInstances(eNum, transforms, payload, source);
+    }
     if (
       transforms.length <= 32 * 16 ||
       this.lodTracker.hasEntity(eNum) ||
@@ -946,44 +1343,175 @@ export class KernelBridgeRowState {
     return false;
   }
 
-  flushInstances(
+  private appendCpuTransformRow(objId: number, rowMat: Float32Array): void {
+    const dstIdx = this.cpuTransformIds.length;
+    if ((dstIdx + 1) * 16 > this.cpuTransformMats.length) {
+      const grown = new Float32Array(this.cpuTransformMats.length * 2);
+      grown.set(this.cpuTransformMats);
+      this.cpuTransformMats = grown;
+    }
+    this.cpuTransformIds.push(objId);
+    this.cpuTransformMats.set(rowMat, dstIdx * 16);
+  }
+
+  private flushCpuTransformDeltas(
+    source: Parameters<SpatialInstancePartitioner['flushToDelta']>[0] & {
+      mirrorObjectWorld?(
+        objectId: number,
+        matrix: ArrayLike<number>,
+        writer?: SceneDeltaWriter,
+      ): void;
+    },
+    writer: SceneDeltaWriter,
+    pvtX: number,
+    pvtY: number,
+    pvtZ: number,
+  ): number {
+    if (this.pendingCpuTransforms.size === 0) return 0;
+    const ids = this.cpuTransformIds;
+    ids.length = 0;
+    const rowMat = this.cpuTransformRowScratch;
+    for (const eNum of this.pendingCpuTransforms) {
+      const meta = this.cpuInstanceMeta.get(eNum);
+      const subs = this.trackedSubmeshes.get(eNum) ?? 0;
+      if (meta === undefined || subs <= 0 || !meta.transformsDirty) continue;
+      for (let c = 0; c < meta.count; c++) {
+        if (meta.instanceTransformsDirty[c] === 0) continue;
+        const srcOff = c * 16;
+        for (let k = 0; k < 16; k++) rowMat[k] = meta.rowWorlds[srcOff + k] as number;
+        rowMat[12] = (rowMat[12] as number) + pvtX;
+        rowMat[13] = (rowMat[13] as number) + pvtY;
+        rowMat[14] = (rowMat[14] as number) + pvtZ;
+        for (let s = 0; s < subs; s++) {
+          const rid = this.rowIds.get(eNum, s, c);
+          const objId = rid !== undefined ? (source.getObjectId(rid) ?? 0) : 0;
+          if (objId <= 0) continue;
+          this.appendCpuTransformRow(objId, rowMat);
+          source.mirrorObjectWorld?.(objId, rowMat, writer);
+        }
+        meta.instanceTransformsDirty[c] = 0;
+      }
+      meta.transformsDirty = false;
+    }
+    let movedRows = 0;
+    if (ids.length > 0 && typeof writer.setTransforms === 'function') {
+      writer.setTransforms(ids, this.cpuTransformMats, ids.length);
+      movedRows = ids.length;
+    }
+    this.pendingCpuTransforms.clear();
+    return movedRows;
+  }
+
+  private flushCpuColorDeltas(
+    source: Parameters<SpatialInstancePartitioner['flushToDelta']>[0] & {
+      updateRowTint?(
+        objectId: number,
+        r: number,
+        g: number,
+        b: number,
+        a: number,
+        writer: SceneDeltaWriter,
+      ): boolean;
+    },
+    writer: SceneDeltaWriter,
+  ): void {
+    if (this.pendingCpuColors.size === 0) return;
+    if (typeof source.updateRowTint !== 'function') {
+      this.pendingCpuColors.clear();
+      return;
+    }
+    const tint = this.cpuTintScratch;
+    for (const eNum of this.pendingCpuColors) {
+      const meta = this.cpuInstanceMeta.get(eNum);
+      const subs = this.trackedSubmeshes.get(eNum) ?? 0;
+      if (meta === undefined || subs <= 0 || !meta.colorsDirty) continue;
+      for (let c = 0; c < meta.count; c++) {
+        if (meta.instanceColorsDirty[c] === 0) continue;
+        writeCpuRowTintRgba(meta.baseTint, meta.colors, c, tint);
+        for (let s = 0; s < subs; s++) {
+          const rid = this.rowIds.get(eNum, s, c);
+          const objId = rid !== undefined ? (source.getObjectId(rid) ?? 0) : 0;
+          if (objId <= 0) continue;
+          source.updateRowTint(
+            objId,
+            tint[0] as number,
+            tint[1] as number,
+            tint[2] as number,
+            tint[3] as number,
+            writer,
+          );
+        }
+        meta.instanceColorsDirty[c] = 0;
+      }
+      meta.colorsDirty = false;
+    }
+    this.pendingCpuColors.clear();
+  }
+
+  private flushCpuPayloadDeltas(
     source: Parameters<SpatialInstancePartitioner['flushToDelta']>[0],
     writer: SceneDeltaWriter,
   ): void {
-    this.partitioner.flushToDelta(source, this.pendingInstances, this.trackedSubmeshes, writer);
-    this.pendingInstances.clear();
-    if (this.pendingCpuPayloads.size > 0) {
-      const entries: SceneObjectInstancePayloadInput[] = [];
-      for (const eNum of this.pendingCpuPayloads) {
-        const subs = this.trackedSubmeshes.get(eNum) ?? 0;
-        const payload = this.cpuInstancePayloads.get(eNum);
-        if (subs <= 0 || !payload || payload.count <= 0) continue;
-        const stride = payload.numCustomDataFloats;
-        const custom = payload.customData;
-        for (let c = 0; c < payload.count; c++) {
-          const randomId = payload.randoms[c] ?? 0;
-          const slice =
-            stride > 0 && custom !== undefined
-              ? custom.subarray(c * stride, (c + 1) * stride)
-              : undefined;
-          for (let s = 0; s < subs; s++) {
-            const rid = this.rowIds.get(eNum, s, c);
-            const objId = rid !== undefined ? (source.getObjectId(rid) ?? 0) : 0;
-            if (objId > 0) {
-              entries.push({
-                objectId: objId as RenderObjectId,
-                randomId,
-                ...(slice !== undefined ? { customData: slice } : {}),
-              });
-            }
+    if (this.pendingCpuPayloads.size === 0) return;
+    const entries: SceneObjectInstancePayloadInput[] = [];
+    for (const eNum of this.pendingCpuPayloads) {
+      const subs = this.trackedSubmeshes.get(eNum) ?? 0;
+      const payload = this.cpuInstancePayloads.get(eNum);
+      if (subs <= 0 || !payload || payload.count <= 0) continue;
+      const stride = payload.numCustomDataFloats;
+      const custom = payload.customData;
+      for (let c = 0; c < payload.count; c++) {
+        const randomId = payload.randoms[c] ?? 0;
+        const slice =
+          stride > 0 && custom !== undefined
+            ? custom.subarray(c * stride, (c + 1) * stride)
+            : undefined;
+        for (let s = 0; s < subs; s++) {
+          const rid = this.rowIds.get(eNum, s, c);
+          const objId = rid !== undefined ? (source.getObjectId(rid) ?? 0) : 0;
+          if (objId > 0) {
+            entries.push({
+              objectId: objId as RenderObjectId,
+              randomId,
+              ...(slice !== undefined ? { customData: slice } : {}),
+            });
           }
         }
       }
-      if (entries.length > 0 && typeof writer.setInstancePayloads === 'function') {
-        writer.setInstancePayloads(entries);
-      }
-      this.pendingCpuPayloads.clear();
     }
+    if (entries.length > 0 && typeof writer.setInstancePayloads === 'function') {
+      writer.setInstancePayloads(entries);
+    }
+    this.pendingCpuPayloads.clear();
+  }
+
+  flushInstances(
+    source: Parameters<SpatialInstancePartitioner['flushToDelta']>[0] & {
+      mirrorObjectWorld?(
+        objectId: number,
+        matrix: ArrayLike<number>,
+        writer?: SceneDeltaWriter,
+      ): void;
+      updateRowTint?(
+        objectId: number,
+        r: number,
+        g: number,
+        b: number,
+        a: number,
+        writer: SceneDeltaWriter,
+      ): boolean;
+    },
+    writer: SceneDeltaWriter,
+    pvtX = 0,
+    pvtY = 0,
+    pvtZ = 0,
+  ): number {
+    this.partitioner.flushToDelta(source, this.pendingInstances, this.trackedSubmeshes, writer);
+    this.pendingInstances.clear();
+    const movedRows = this.flushCpuTransformDeltas(source, writer, pvtX, pvtY, pvtZ);
+    this.flushCpuColorDeltas(source, writer);
+    this.flushCpuPayloadDeltas(source, writer);
+    return movedRows;
   }
 
   clearEntity(eNum: number, removed: number[], onReleaseRow: (rid: number) => void): void {
@@ -991,8 +1519,7 @@ export class KernelBridgeRowState {
     const chunks = this.trackedChunks.get(eNum) ?? 1;
     this.partitioner.releaseRows(eNum, subs, chunks, 0, 0, removed, onReleaseRow);
     this.lodTracker.removeEntity(eNum, removed, onReleaseRow);
-    this.velocityPrev.delete(eNum);
-    this.velocityPrepared.delete(eNum);
+    this.velocityData.removeEntity(eNum);
     this.trackedSubmeshes.delete(eNum);
     this.trackedChunks.delete(eNum);
     this.trackedLayerMasks.delete(eNum);
@@ -1001,6 +1528,9 @@ export class KernelBridgeRowState {
     this.pendingInstances.delete(eNum);
     this.cpuInstancePayloads.delete(eNum);
     this.pendingCpuPayloads.delete(eNum);
+    this.cpuInstanceMeta.delete(eNum);
+    this.pendingCpuTransforms.delete(eNum);
+    this.pendingCpuColors.delete(eNum);
   }
 
   collectVelocityDraws<TEntry extends { readonly meshHandle: number }>(
@@ -1019,34 +1549,34 @@ export class KernelBridgeRowState {
     resolveInstances?: (
       entity: number,
       base: SceneVelocityDrawItem,
+      settling?: boolean,
     ) => VelocityInstances | undefined,
+    collectionOptions?: VelocityCollectionOptions,
   ): SceneVelocityDrawItem[] {
-    this.velocityPending = false;
-    const draws = buildVelocityDrawsFromGlobalSlabs(
+    return buildVelocityDrawsFromGlobalSlabs(
       entities,
       (eNum) => (this.trackedSubmeshes.get(eNum) ?? 0) > 0,
       getSlotMatrix,
       (eNum) => this.gpuVertexOverrides.get(eNum) ?? this.lodTracker.getPrimaryMeshKey(eNum),
       scopeKey,
       getMeshRec,
-      this.velocityPrev,
+      this.velocityData,
       skinCtx,
       (eNum) => this.trackedLayerMasks.get(eNum),
       resolveCustomSurface,
       resolveObjectId,
       extra,
       this.trackedChunks.size > 0 && resolveInstances
-        ? (entity, base) =>
-            this.trackedChunks.has(entity) ? resolveInstances(entity, base) : undefined
+        ? (entity, base, settling) =>
+            this.trackedChunks.has(entity) ? resolveInstances(entity, base, settling) : undefined
         : undefined,
-      this.velocityPrepared,
+      undefined,
+      collectionOptions,
     );
-    this.velocityPending = true;
-    return draws;
   }
 
   clear(): void {
-    this.resetVelocityHistory();
+    this.velocityData.clear();
     this.rowIds.clear();
     this.trackedSubmeshes.clear();
     this.trackedChunks.clear();
@@ -1057,5 +1587,8 @@ export class KernelBridgeRowState {
     this.pendingInstances.clear();
     this.cpuInstancePayloads.clear();
     this.pendingCpuPayloads.clear();
+    this.cpuInstanceMeta.clear();
+    this.pendingCpuTransforms.clear();
+    this.pendingCpuColors.clear();
   }
 }

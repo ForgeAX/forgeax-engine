@@ -29,15 +29,93 @@ export interface LiveLookViewSummary {
 
 type BrowserCaptureReport = ReturnType<BrowserCaptureSession['report']>;
 
-function recentReportErrors(report: BrowserCaptureReport): {
+const MAX_SHADER_HINT_CHARS = 220;
+const SHADER_DETAIL_POINTER = ' (see detail.shaderError.message)';
+
+function shaderHintHeadline(message: string): string {
+  const lines = message
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const first = lines[0] ?? message.trim();
+  const second = lines[1];
+  return second !== undefined && first.endsWith(':') ? `${first} ${second}` : first;
+}
+
+/**
+ * Format a concise single-line shader fault hint (<= 220 chars) pointing to
+ * `detail.shaderError.message` whenever the compiler diagnostic is multi-line
+ * or exceeds the cap.
+ */
+export function formatShaderErrorHint(
+  message: string,
+  prefix = 'Shader/pipeline compilation error',
+): string {
+  const headline = shaderHintHeadline(message);
+  const base =
+    headline.startsWith(`${prefix}:`) || headline.startsWith('Renderer/shader fault')
+      ? headline
+      : `${prefix}: ${headline}`;
+  const hasPointer = base.includes('detail.shaderError.message');
+  const needsPointer =
+    !hasPointer && (message.includes('\n') || base.length > MAX_SHADER_HINT_CHARS);
+  if (!needsPointer) return base;
+  const maxBody = MAX_SHADER_HINT_CHARS - SHADER_DETAIL_POINTER.length;
+  const body =
+    base.length <= maxBody ? base : `${base.slice(0, Math.max(0, maxBody - 1)).trimEnd()}…`;
+  return `${body}${SHADER_DETAIL_POINTER}`;
+}
+
+export function isDuplicateShaderErrorText(candidate: string, shaderMessage: string): boolean {
+  const a = candidate.trim();
+  const b = shaderMessage.trim();
+  if (a.length === 0 || b.length === 0) return false;
+  if (a === b) return true;
+  return b.length >= 24 && (a.includes(b) || (a.length >= 24 && b.includes(a)));
+}
+
+function dedupeErrorList(
+  errors: readonly string[] | undefined,
+  shaderMessage: string | undefined,
+): readonly string[] | undefined {
+  if (errors === undefined || errors.length === 0) return undefined;
+  if (shaderMessage === undefined) return errors;
+  const filtered = errors.filter((entry) => !isDuplicateShaderErrorText(entry, shaderMessage));
+  return filtered.length === 0 ? undefined : filtered;
+}
+
+function dedupeRendererError(
+  rendererError: BrowserCaptureRuntimeWitness['rendererError'],
+  shaderMessage: string | undefined,
+): BrowserCaptureRuntimeWitness['rendererError'] {
+  if (rendererError === null || shaderMessage === undefined) return rendererError;
+  const msgDup = isDuplicateShaderErrorText(rendererError.message, shaderMessage);
+  const firstDup =
+    rendererError.firstError !== undefined &&
+    isDuplicateShaderErrorText(rendererError.firstError.message, shaderMessage);
+  if (msgDup && (rendererError.firstError === undefined || firstDup)) return null;
+  if (firstDup) {
+    const { firstError: _omitted, ...rest } = rendererError;
+    return rest;
+  }
+  if (msgDup) {
+    return { ...rendererError, message: formatShaderErrorHint(rendererError.message) };
+  }
+  return rendererError;
+}
+
+function recentReportErrors(
+  report: BrowserCaptureReport,
+  shaderMessage?: string,
+): {
   readonly consoleErrors?: readonly string[];
   readonly pageErrors?: readonly string[];
 } {
+  const consoleErrors = dedupeErrorList(report.consoleErrors, shaderMessage)?.slice(0, 8);
+  const pageErrors = dedupeErrorList(report.pageErrors, shaderMessage)?.slice(0, 8);
   return {
-    ...(report.consoleErrors.length === 0
-      ? {}
-      : { consoleErrors: report.consoleErrors.slice(0, 8) }),
-    ...(report.pageErrors.length === 0 ? {} : { pageErrors: report.pageErrors.slice(0, 8) }),
+    ...(consoleErrors === undefined ? {} : { consoleErrors }),
+    ...(pageErrors === undefined ? {} : { pageErrors }),
   };
 }
 
@@ -46,23 +124,23 @@ function buildFatalShaderFault(
   rendererError: BrowserCaptureRuntimeWitness['rendererError'],
 ): LiveShaderFault {
   const severity = classifyWebGpuShaderError(fatalError);
+  if (severity === null) {
+    return {
+      hint: `Fatal runtime error: ${fatalError}`,
+      fatalError,
+      ...(rendererError === null ? {} : { rendererError }),
+    };
+  }
+  const dedupedRenderer = dedupeRendererError(rendererError, fatalError);
   return {
-    hint:
-      severity !== null
-        ? `Shader/pipeline compilation error: ${fatalError}`
-        : `Fatal runtime error: ${fatalError}`,
-    ...(severity === null
-      ? {}
-      : {
-          shaderError: {
-            severity,
-            source: 'fatal',
-            message: fatalError,
-            count: 1,
-          },
-        }),
-    fatalError,
-    ...(rendererError === null ? {} : { rendererError }),
+    hint: formatShaderErrorHint(fatalError),
+    shaderError: {
+      severity,
+      source: 'fatal',
+      message: fatalError,
+      count: 1,
+    },
+    ...(dedupedRenderer === null ? {} : { rendererError: dedupedRenderer }),
   };
 }
 
@@ -73,21 +151,25 @@ function buildRendererShaderFault(
   const primaryCode = rendererError.firstError?.code ?? rendererError.code;
   const frame = rendererError.firstError?.frame ?? rendererError.frame;
   const severity = classifyWebGpuShaderError(primaryMessage, primaryCode);
+  const prefix = `Renderer/shader fault (${primaryCode} at frame ${frame})`;
+  if (severity === null) {
+    return {
+      hint: `${prefix}: ${primaryMessage}`,
+      rendererError,
+    };
+  }
+  const dedupedRenderer = dedupeRendererError(rendererError, primaryMessage);
   return {
-    hint: `Renderer/shader fault (${primaryCode} at frame ${frame}): ${primaryMessage}`,
-    ...(severity === null
-      ? {}
-      : {
-          shaderError: {
-            severity,
-            source: 'renderer',
-            code: primaryCode,
-            message: primaryMessage,
-            frame,
-            count: rendererError.count,
-          },
-        }),
-    rendererError,
+    hint: formatShaderErrorHint(primaryMessage, prefix),
+    shaderError: {
+      severity,
+      source: 'renderer',
+      code: primaryCode,
+      message: primaryMessage,
+      frame,
+      count: rendererError.count,
+    },
+    ...(dedupedRenderer === null ? {} : { rendererError: dedupedRenderer }),
   };
 }
 
@@ -96,14 +178,14 @@ function findLogShaderFault(report: BrowserCaptureReport): LiveShaderFault | und
     const severity = classifyWebGpuShaderError(text);
     if (severity !== null) {
       return {
-        hint: `Shader/pipeline compilation error: ${text}`,
+        hint: formatShaderErrorHint(text),
         shaderError: {
           severity,
           source: report.pageErrors.includes(text) ? 'pageerror' : 'console',
           message: text,
           count: 1,
         },
-        ...recentReportErrors(report),
+        ...recentReportErrors(report, text),
       };
     }
   }
@@ -119,8 +201,9 @@ export async function inspectLiveShaderFault(
   const report = session.report();
   let runtime: BrowserCaptureRuntimeWitness | undefined;
   try {
+    const realm = resolveRealm(session);
     const { runtimeWitness } = await import('./browser-capture.js');
-    runtime = await runtimeWitness(resolveRealm(session), false);
+    runtime = await runtimeWitness(realm, false);
   } catch {
     // Page may be closing or navigating; fall back to observer report.
   }
@@ -128,12 +211,17 @@ export async function inspectLiveShaderFault(
   const rendererError = runtime?.rendererError ?? null;
   const fatalError = runtime?.fatalError ?? null;
   if (shaderError !== undefined) {
+    const dedupedFatal =
+      fatalError !== null && !isDuplicateShaderErrorText(fatalError, shaderError.message)
+        ? fatalError
+        : null;
+    const dedupedRenderer = dedupeRendererError(rendererError, shaderError.message);
     return {
-      hint: `Shader/pipeline compilation error: ${shaderError.message}`,
+      hint: formatShaderErrorHint(shaderError.message),
       shaderError,
-      ...(fatalError === null ? {} : { fatalError }),
-      ...(rendererError === null ? {} : { rendererError }),
-      ...recentReportErrors(report),
+      ...(dedupedFatal === null ? {} : { fatalError: dedupedFatal }),
+      ...(dedupedRenderer === null ? {} : { rendererError: dedupedRenderer }),
+      ...recentReportErrors(report, shaderError.message),
     };
   }
   if (fatalError !== null) return buildFatalShaderFault(fatalError, rendererError);
@@ -148,13 +236,25 @@ export function liveShaderFaultDetail(
   revision: string,
   views?: readonly LiveLookViewSummary[],
 ): Record<string, unknown> {
+  const shaderMessage = fault.shaderError?.message;
+  const fatalError =
+    fault.fatalError !== undefined &&
+    (shaderMessage === undefined || !isDuplicateShaderErrorText(fault.fatalError, shaderMessage))
+      ? fault.fatalError
+      : undefined;
+  const rendererError =
+    fault.rendererError === undefined
+      ? undefined
+      : (dedupeRendererError(fault.rendererError, shaderMessage) ?? undefined);
+  const consoleErrors = dedupeErrorList(fault.consoleErrors, shaderMessage);
+  const pageErrors = dedupeErrorList(fault.pageErrors, shaderMessage);
   return {
     revision,
     ...(fault.shaderError === undefined ? {} : { shaderError: fault.shaderError }),
-    ...(fault.fatalError === undefined ? {} : { fatalError: fault.fatalError }),
-    ...(fault.rendererError === undefined ? {} : { rendererError: fault.rendererError }),
-    ...(fault.consoleErrors === undefined ? {} : { consoleErrors: fault.consoleErrors }),
-    ...(fault.pageErrors === undefined ? {} : { pageErrors: fault.pageErrors }),
+    ...(fatalError === undefined ? {} : { fatalError }),
+    ...(rendererError === undefined ? {} : { rendererError }),
+    ...(consoleErrors === undefined ? {} : { consoleErrors }),
+    ...(pageErrors === undefined ? {} : { pageErrors }),
     ...(views === undefined
       ? {}
       : {

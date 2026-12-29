@@ -15,7 +15,7 @@ use super::{
 };
 use crate::executor::executor_types::{NativeMaterial, NativeMesh, NativeShader, SlotVec};
 use crate::rt_skinning::{
-    can_admit_skinned_pose, should_retire_skinned_pose, SKINNED_VB_STRIDE_BYTES,
+    can_admit_skinned_pose, should_retire_skinned_pose, CachedWpoBindGroup, SKINNED_VB_STRIDE_BYTES,
 };
 
 impl SceneAccelerationState {
@@ -296,27 +296,30 @@ impl SceneAccelerationState {
             ) else {
                 continue;
             };
-            let Some(pso) = shaders
+            let Some(shader_entry) = shaders
                 .get(&(d.shader_id & 0x000F_FFFF))
                 .or_else(|| shaders.get(&d.shader_id))
-                .and_then(|s| s.compute_pipeline.as_ref())
             else {
                 continue;
             };
+            let Some(pso) = shader_entry.compute_pipeline.as_ref() else {
+                continue;
+            };
+            let shader_rev = shader_entry.revision;
             let src_vb = d
                 .ext_buf_id
                 .and_then(|bid| buffers.get(&bid))
                 .unwrap_or(&mesh.vb);
-            let bg_valid = matches!(
-                entry.cached_wpo_bg,
-                Some((mv, mg, pv, eb, eg, sid, _))
-                    if mv == mesh.version
-                        && mg == mat.param_generation
-                        && pv == wpo_params_ver
-                        && eb == d.ext_buf_id
-                        && (eb.is_none() || eg == d.ext_vb_gen)
-                        && sid == d.shader_id
-            );
+            let bg_valid = entry.cached_wpo_bg.as_ref().is_some_and(|c| {
+                c.mesh_version == mesh.version
+                    && c.mat_param_gen == mat.param_generation
+                    && c.wpo_params_ver == wpo_params_ver
+                    && c.param_slot_index == d.param_slot_index
+                    && c.ext_buf_id == d.ext_buf_id
+                    && (c.ext_buf_id.is_none() || c.ext_vb_gen == d.ext_vb_gen)
+                    && c.shader_id == d.shader_id
+                    && c.shader_revision == shader_rev
+            });
             if !bg_valid {
                 let bgl = pso.get_bind_group_layout(0);
                 let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -346,15 +349,17 @@ impl SceneAccelerationState {
                         },
                     ],
                 });
-                entry.cached_wpo_bg = Some((
-                    mesh.version,
-                    mat.param_generation,
+                entry.cached_wpo_bg = Some(CachedWpoBindGroup {
+                    mesh_version: mesh.version,
+                    mat_param_gen: mat.param_generation,
                     wpo_params_ver,
-                    d.ext_buf_id,
-                    d.ext_vb_gen,
-                    d.shader_id,
+                    param_slot_index: d.param_slot_index,
+                    ext_buf_id: d.ext_buf_id,
+                    ext_vb_gen: d.ext_vb_gen,
+                    shader_id: d.shader_id,
+                    shader_revision: shader_rev,
                     bg,
-                ));
+                });
             }
         }
 
@@ -516,9 +521,9 @@ impl SceneAccelerationState {
                     continue;
                 };
                 if let Some(entry) = self.wpo_entries.get(&d.wpo_key) {
-                    if let Some((_, _, _, _, _, _, ref bg)) = entry.cached_wpo_bg {
+                    if let Some(ref cached) = entry.cached_wpo_bg {
                         cpass.set_pipeline(pso);
-                        cpass.set_bind_group(0, bg, &[]);
+                        cpass.set_bind_group(0, &cached.bg, &[]);
                         cpass.dispatch_workgroups(d.workgroups, 1, 1);
                     }
                 }

@@ -8,11 +8,15 @@ import {
   type LiveProjectRefreshContext,
 } from '../build/live-project-refresh.js';
 import { failureSummary } from '../failure-summary.js';
+import { readyResult } from '../live-dev-client.js';
 import {
   createDebouncedProjectWatcher,
   deserializeProjectChildError,
   executeExplicitLiveReload,
+  formatShaderErrorHint,
+  inspectLiveShaderFault,
   isSourceRevisionConflictError,
+  liveShaderFaultDetail,
   serializeProjectChildError,
 } from '../live-dev-guards.js';
 
@@ -340,5 +344,162 @@ describe('executeExplicitLiveReload', () => {
     );
     expect(result).toEqual({ reused: false });
     expect(calls).toEqual([{ pageOnly: false, coldRebuild: true }]);
+  });
+});
+
+describe('WGSL shader error deduplication in dev look and readyResult', () => {
+  const multiLineWgslError = [
+    'Error while parsing WGSL:',
+    ":184:12 error: unresolved value 'procNonExistentHelper'",
+    '  let pattern = procNonExistentHelper(input.uv0, 4.0);',
+    '                ^^^^^^^^^^^^^^^^^^^^^',
+    'note: while compiling material surface module forgeax_material::custom_inline_0',
+    ' - While validating [ShaderModuleDescriptor "standard-surface-fragment"]',
+  ].join('\n');
+
+  it('caps error.hint to a concise 1-line summary and emits multi-line WGSL error once across inspectLiveShaderFault + liveShaderFaultDetail', async () => {
+    const fakeSession = {
+      report: () => ({
+        backend: 'hardware' as const,
+        carrier: 'private-browser' as const,
+        shaderError: {
+          severity: 'shader-compile' as const,
+          source: 'console' as const,
+          message: multiLineWgslError,
+          count: 3,
+        },
+        consoleErrors: [
+          multiLineWgslError,
+          `[WebGPU validation] ${multiLineWgslError}`,
+          'Unrelated secondary console warning',
+        ],
+        pageErrors: [multiLineWgslError],
+      }),
+    };
+
+    const fault = await inspectLiveShaderFault(
+      fakeSession as unknown as Parameters<typeof inspectLiveShaderFault>[0],
+      () => {
+        throw new Error('no browser realm in unit test');
+      },
+    );
+    expect(fault).toBeDefined();
+    if (!fault) return;
+
+    expect(fault.hint).not.toContain('\n');
+    expect(fault.hint.length).toBeLessThanOrEqual(220);
+    expect(fault.hint).toContain('detail.shaderError.message');
+    expect(fault.shaderError).toEqual({
+      severity: 'shader-compile',
+      source: 'console',
+      message: multiLineWgslError,
+      count: 3,
+    });
+    expect(fault.consoleErrors).toEqual(['Unrelated secondary console warning']);
+    expect(fault.pageErrors).toBeUndefined();
+
+    // Also verify liveShaderFaultDetail strips duplicate fatalError / rendererError payloads.
+    const detail = liveShaderFaultDetail(
+      {
+        ...fault,
+        fatalError: multiLineWgslError,
+        rendererError: {
+          code: 'queue-submit-failed',
+          message: 'CommandBuffer is invalid',
+          frame: 4,
+          framesAgo: 0,
+          count: 2,
+          firstError: {
+            code: 'shader-compile',
+            message: multiLineWgslError,
+            frame: 1,
+          },
+        },
+      },
+      'rev-9',
+    );
+    expect(detail.fatalError).toBeUndefined();
+    expect(detail.rendererError).toEqual({
+      code: 'queue-submit-failed',
+      message: 'CommandBuffer is invalid',
+      frame: 4,
+      framesAgo: 0,
+      count: 2,
+    });
+    expect(detail.consoleErrors).toEqual(['Unrelated secondary console warning']);
+    expect(detail.pageErrors).toBeUndefined();
+
+    const envelope = {
+      ok: false,
+      error: { code: 'live-render-failed', hint: fault.hint, detail },
+    };
+    const serialized = JSON.stringify(envelope);
+    const uniqueCompilerBody = 'let pattern = procNonExistentHelper(input.uv0, 4.0);';
+    expect(serialized.split(uniqueCompilerBody).length - 1).toBe(1);
+    expect(serialized.split(JSON.stringify(multiLineWgslError).slice(1, -1)).length - 1).toBe(1);
+
+    // Pure-duplicate rendererError is omitted completely.
+    const pureDupDetail = liveShaderFaultDetail(
+      {
+        ...fault,
+        rendererError: {
+          code: 'shader-compile',
+          message: multiLineWgslError,
+          frame: 1,
+          framesAgo: 0,
+          count: 1,
+        },
+      },
+      'rev-9',
+    );
+    expect(pureDupDetail.rendererError).toBeUndefined();
+  });
+
+  it('deduplicates shaderError and error fields from detail.status in readyResult', () => {
+    const outcome = readyResult({
+      ok: true,
+      value: {
+        phase: 'failed',
+        revision: 'rev-42',
+        error: `Shader/pipeline compilation error: ${multiLineWgslError}`,
+        errorDetail: { code: 'live-render-failed', message: multiLineWgslError },
+        shaderError: {
+          severity: 'shader-compile',
+          source: 'console',
+          message: multiLineWgslError,
+          count: 2,
+        },
+      },
+    }) as {
+      ok: boolean;
+      error: {
+        code: string;
+        hint: string;
+        detail: {
+          shaderError: { severity: string; message: string; count: number };
+          status: Record<string, unknown>;
+        };
+      };
+    };
+
+    expect(outcome.ok).toBe(false);
+    expect(outcome.error.code).toBe('live-render-failed');
+    expect(outcome.error.hint).not.toContain('\n');
+    expect(outcome.error.hint.length).toBeLessThanOrEqual(220);
+    expect(outcome.error.hint).toContain('detail.shaderError.message');
+    expect(outcome.error.detail.shaderError).toMatchObject({
+      severity: 'shader-compile',
+      message: multiLineWgslError,
+      count: 2,
+    });
+    expect(outcome.error.detail.status).toEqual({
+      phase: 'failed',
+      revision: 'rev-42',
+    });
+
+    const serialized = JSON.stringify(outcome);
+    const uniqueCompilerBody = 'let pattern = procNonExistentHelper(input.uv0, 4.0);';
+    expect(serialized.split(uniqueCompilerBody).length - 1).toBe(1);
+    expect(formatShaderErrorHint(multiLineWgslError).length).toBeLessThanOrEqual(220);
   });
 });

@@ -7,6 +7,7 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -191,6 +192,7 @@ async function captureCase(testCase: AlphaCase): Promise<[number, number, number
   let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
   try {
     host = await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       outputFormat: 'rgba8unorm',
       bundler: {
         shaderManifestUrl: ENGINE_MANIFEST_URL,

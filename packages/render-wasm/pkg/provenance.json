@@ -1,10 +1,10 @@
 {
   "schemaVersion": "wgpu-wasm-provenance/1",
-  "sourceContentKey": "sha256-2e811a4526367ae753780756bbbe4d4bc225ef75950e15933e7599661f846a35",
-  "artifactSha256": "63bdf0652d80618d2e85b6912273428ff36eeb862e6596dfe18309a2e804f813",
-  "artifactBytes": 7075753,
-  "glueSha256": "1b3f8bd7b0d9861d004b61d5dfbdf624ee4f086c8abcade6016e5c14b72eabb4",
-  "glueBytes": 195085,
+  "sourceContentKey": "sha256-a661480152e6b5d681a6009cc19798d56353407a319077ce076bc414d40904f1",
+  "artifactSha256": "e88b18c453f7b143d14f0a02234b8cb4aae8dc7be60001c93dd554e32697c125",
+  "artifactBytes": 7114055,
+  "glueSha256": "87325d9cda78408e18a19450160681564b238a20d2506c6c4d79890cf39c5c13",
+  "glueBytes": 195281,
   "toolchain": {
     "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
     "wasmPack": "wasm-pack 0.14.0",
@@ -16,5 +16,5 @@
     "nagaOil": "0.23.0",
     "wasmBindgen": "0.2.129"
   },
-  "compilerFingerprint": "sha256-382383b497b565dff9094301ff6b272213bf4b3868f46780569c26ee8b78a4c8"
+  "compilerFingerprint": "sha256-3a4ddad14061a4c6d976eb29033635fe008b0cf48177570d305b39932d5e34ce"
 }

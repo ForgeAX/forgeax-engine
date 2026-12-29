@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from '@storybook/react-vite';
-import { Button, IconButton, Tooltip } from './components';
+import { Button, IconButton, MenuDropdown, Tooltip } from './components';
 
 const meta = {
   title: 'Overlays/Tooltip',
@@ -38,7 +38,7 @@ export const RichContent: Story = {
     <Tooltip
       placement="bottom"
       portaled
-      title="未连接 ForgeaX Host"
+      title="未连接 ForgeAX Host"
       description="未连接 Host，界面使用本地占位数据，部分功能不可用。"
     >
       <IconButton
@@ -79,10 +79,33 @@ export const PortaledBelowToolbar: Story = {
         padding: '4px 12px',
       }}
     >
-      <Tooltip placement="bottom" portaled content="未连接 ForgeaX Host">
+      <Tooltip placement="bottom" portaled content="未连接 ForgeAX Host">
         <Button variant="quiet" size="compact">
           状态
         </Button>
+      </Tooltip>
+    </div>
+  ),
+};
+
+export const SuppressedWhenMenuOpen: Story = {
+  name: '下拉菜单展开时自动隐藏 Tooltip',
+  render: () => (
+    <div style={{ padding: 'var(--fx-ref-space-16)' }}>
+      <Tooltip placement="bottom" portaled title="显示选项" description="展开菜单后不再遮挡列表。">
+        <MenuDropdown
+          label="显示选项"
+          align="start"
+          items={[
+            { id: 'bounds', label: '包围盒', selection: 'checkbox', checked: true, closeOnSelect: false },
+            { id: 'stats', label: '统计信息', selection: 'checkbox', checked: true, closeOnSelect: false },
+          ]}
+          trigger={(
+            <Button variant="secondary" size="compact">
+              显示
+            </Button>
+          )}
+        />
       </Tooltip>
     </div>
   ),

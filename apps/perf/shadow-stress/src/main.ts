@@ -31,6 +31,7 @@ import {
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine-render';
 import { TransparentSort } from '@forgeax/engine-render/authoring';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Mobility, MobilityKindValue, Transform } from '@forgeax/engine-scene';
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import type { MaterialAsset, MeshAsset } from '@forgeax/engine-types';
@@ -329,6 +330,7 @@ function shadowStressRendererConfig(options: WorkloadOptions, query: URLSearchPa
     shadowProjection,
     spotShadowCount,
     rendererConfig: {
+      renderPlugins: [standard3dBrowserPlugin()],
       staticShadowBudgetBytes: staticShadowBudget(spotShadowCount, options.pointCount),
       standardProfile: {
         ...DEFAULT_STANDARD_PROFILE,

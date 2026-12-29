@@ -19,6 +19,10 @@
       "types": "./dist/controller-db-data.d.ts",
       "import": "./dist/controller-db-data.mjs"
     },
+    "./gamepad": {
+      "types": "./dist/gamepad-plugin.d.ts",
+      "import": "./dist/gamepad-plugin.mjs"
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.mjs",
@@ -37,7 +41,8 @@
   },
   "dependencies": {
     "@forgeax/engine-ecs": "workspace:*",
-    "@forgeax/engine-plugin": "workspace:*"
+    "@forgeax/engine-plugin": "workspace:*",
+    "@forgeax/engine-types": "workspace:*"
   },
   "forgeax": {
     "metrics": {

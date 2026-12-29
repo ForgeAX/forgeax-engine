@@ -2,6 +2,7 @@ import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type { Plugin } from '@forgeax/engine-plugin';
+import { definePlugin, type PluginDescriptor } from '@forgeax/engine-plugin/core';
 import { type AssetHandle, err, ok, type Result } from '@forgeax/engine-types';
 import type { AppLevelCandidate, AppLevelOwner } from './app-level-owner';
 import type { LevelCandidateError, LevelCandidateStatus } from './candidate';
@@ -147,15 +148,31 @@ declare module '@forgeax/engine-plugin' {
   }
 }
 
-export function levelServicePlugin(service: LevelService): Plugin {
-  return {
+export const LEVEL_SERVICE_PLUGIN_ID = 'forgeax.app.levels';
+
+const LEVEL_SERVICE_DESCRIPTOR: PluginDescriptor = {
+  id: LEVEL_SERVICE_PLUGIN_ID,
+  displayName: 'Level Service',
+  realm: 'world',
+  tier: 'domain',
+  origin: 'engine',
+  summary: 'Scene-backed Level preparation, visual exchange, and ownership lifecycle.',
+};
+
+function makeLevelServicePlugin(service: LevelService): Plugin {
+  return definePlugin(LEVEL_SERVICE_DESCRIPTOR, {
     name: 'levels',
     provide: 'levels',
     apply(ctx) {
       ctx.provide('levels', service);
     },
-  };
+  });
 }
+
+export const levelServicePlugin: (service: LevelService) => Plugin = /*#__PURE__*/ definePlugin(
+  LEVEL_SERVICE_DESCRIPTOR,
+  makeLevelServicePlugin,
+);
 
 type StartCandidate = (
   scene: AssetHandle<'scene'>,

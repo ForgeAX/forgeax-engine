@@ -14,7 +14,6 @@ import {
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
-import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { sha256 } from '@forgeax/engine-types';
 import { packlist } from '@pnpm/fs.packlist';
@@ -926,7 +925,11 @@ function assertWorkspaceProject(
 }
 
 function isEngineDependency(name: string): boolean {
-  return name === '@forgeax/engine' || name.startsWith('@forgeax/engine-');
+  return (
+    name === '@forgeax/engine' ||
+    name === '@forgeax/modeling-kernel' ||
+    name.startsWith('@forgeax/engine-')
+  );
 }
 
 function pnpmOverrides(value: unknown, root: string): Readonly<Record<string, string>> {
@@ -956,7 +959,13 @@ function dependencySpecifier(context: PnpmContext, name: string, declared: strin
   // are left to pnpm and cannot be independently proven by this local doctor.
   const competing = Object.keys(overrides).some((selector) => {
     if (selector === selectedRule) return false;
-    const target = selector.slice(selector.lastIndexOf('>') + 1).trim();
+    const split = selector.lastIndexOf('>');
+    const parent = split < 0 ? undefined : selector.slice(0, split).trim();
+    // Two exact, distinct workspace owners can link the same peer independently.
+    // Ranged selectors, unknown owners and global overrides still need pnpm resolution.
+    if (selectedRule === scoped && parent && parent !== owner && isPackageName(parent))
+      return false;
+    const target = selector.slice(split + 1).trim();
     return target === name || target.startsWith(`${name}@`);
   });
   if (competing || selected === '-' || selected.startsWith('$') || selected.startsWith('catalog:'))
@@ -982,7 +991,7 @@ function lockEntry(context: PnpmContext, name: string, specifier: string): strin
     if (typeof locator !== 'string')
       fail(
         'project-pnpm-dependency-mismatch',
-        'The installed file package dependency has no selected pnpm snapshot locator.',
+        'The installed package dependency has no selected pnpm snapshot locator.',
         { dependency: name, from: context.packageRoot, snapshot: context.snapshotKey },
       );
     return locator;
@@ -1106,7 +1115,7 @@ async function matchesVirtualPackageLink(
   );
 }
 
-async function verifyNpmAliasPlacement(
+async function verifyRegistryPlacement(
   context: PnpmContext,
   dependency: string,
   targetName: string,
@@ -1123,7 +1132,7 @@ async function verifyNpmAliasPlacement(
   )
     fail(
       'project-dependency-identity-mismatch',
-      'The npm alias target does not match its pnpm locator and installed package manifest.',
+      'The registry package does not match its pnpm locator and installed package manifest.',
       {
         dependency,
         targetName,
@@ -1137,8 +1146,8 @@ async function verifyNpmAliasPlacement(
     fail(
       'project-dependency-identity-mismatch',
       missingLayout
-        ? 'Installed pnpm metadata does not identify a bounded virtual-store layout for the npm alias.'
-        : 'The npm alias target has no resolvable pnpm virtual-store placement.',
+        ? 'Installed pnpm metadata does not identify a bounded virtual-store layout for the registry package.'
+        : 'The registry package has no resolvable pnpm virtual-store placement.',
       { dependency, locator, installed: actual.root, ...(missingLayout ? {} : { reason }) },
     );
   const store = await resolveVirtualStore(context, reject);
@@ -1152,7 +1161,7 @@ async function verifyNpmAliasPlacement(
   if (!(await matchesVirtualPackageLink(actual, store.root, expectedPackageRoot)))
     fail(
       'project-dependency-identity-mismatch',
-      'The installed npm alias link does not resolve to the package placement selected by its pnpm locator.',
+      'The installed package link does not resolve to the placement selected by its pnpm locator.',
       { dependency, targetName, locator, installed: actual.root, expected: expectedPackageRoot },
     );
 }
@@ -1830,8 +1839,12 @@ async function planSnapshot(
   ): Promise<{ installed: string; context: PnpmContext | undefined }> {
     const alias = npmAliasTarget(specifier);
     const enginePackage = isEngineDependency(name);
-    // Published registry bundles own their nested aliases; only project/workspace
-    // importers have pnpm placement records in this installation.
+    // pnpm records registry peers in the installing package snapshot.
+    // Keep its installing lock context when the local Engine replaces a peer.
+    const hasBoundPeer =
+      isRecord(actualManifest.peerDependencies) &&
+      Object.keys(actualManifest.peerDependencies).some((peer) => boundPackages.has(peer));
+    let registryKey: string | undefined;
     if (specifier.startsWith('npm:') && context !== undefined) {
       if (alias === undefined || alias !== actualManifest.name)
         fail(
@@ -1845,8 +1858,7 @@ async function planSnapshot(
             actualName: actualManifest.name ?? null,
           },
         );
-      const locator = lockEntry(context, name, specifier);
-      await verifyNpmAliasPlacement(context, name, alias, locator, actual, actualManifest);
+      registryKey = lockEntry(context, name, specifier);
     } else if (
       localDependencyProtocol(specifier) !== undefined ||
       boundPackage !== undefined ||
@@ -1876,6 +1888,26 @@ async function planSnapshot(
           importer: {},
           snapshotKey: placement.fileCopy.snapshotKey,
           sourceRoot: placement.fileCopy.manifestRoot,
+        });
+    } else if (context && hasBoundPeer) {
+      registryKey = `${name}@${lockEntry(context, name, specifier)}`;
+    }
+    if (context && registryKey !== undefined) {
+      await verifyRegistryPlacement(
+        context,
+        name,
+        alias ?? name,
+        registryKey,
+        actual,
+        actualManifest,
+      );
+      if (hasBoundPeer)
+        contexts.set(installed, {
+          ...context,
+          packageRoot: installed,
+          importer: {},
+          snapshotKey: registryKey,
+          sourceRoot: installed,
         });
     }
     return { installed, context };
@@ -1990,6 +2022,16 @@ async function planSnapshot(
     };
   }
 
+  function snapshotPackageSegments(rawName: unknown, fallbackName: string): readonly string[] {
+    const candidate =
+      typeof rawName === 'string' && rawName.trim().length > 0 ? rawName.trim() : fallbackName;
+    if (/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i.test(candidate)) {
+      const segments = candidate.split('/');
+      if (segments.every((segment) => segment !== '.' && segment !== '..')) return segments;
+    }
+    return ['package'];
+  }
+
   async function registerDependencyPackage(
     installed: string,
     target: string,
@@ -1999,7 +2041,26 @@ async function planSnapshot(
   ): Promise<void> {
     let destination = packages.get(installed);
     const existing = destination !== undefined;
-    destination ??= join('dependencies', sha256(installed));
+    if (destination === undefined) {
+      let manifestName: unknown;
+      try {
+        const parsed = JSON.parse(
+          await readFile(join(installed, 'package.json'), 'utf8'),
+        ) as unknown;
+        if (isRecord(parsed)) manifestName = parsed.name;
+      } catch {
+        // Fallback to the dependency edge name when reading the manifest fails.
+      }
+      // Mirror pnpm's `.../node_modules/<pkg>` package layout inside each
+      // snapshot dependency slot so location-independent package identities
+      // (e.g. `pkg:@forgeax/engine/...`) stay aligned with the shared DDC cache.
+      destination = join(
+        'dependencies',
+        sha256(installed),
+        'node_modules',
+        ...snapshotPackageSegments(manifestName, name),
+      );
+    }
     packages.set(installed, destination);
     const dependencyTarget = join(target, 'node_modules', name);
     if (dependencyTarget !== destination) links.push({ target: dependencyTarget, destination });
@@ -2233,44 +2294,81 @@ async function createRunSnapshotAttempt(
   const dispose = () => rm(directory, { recursive: true, force: true });
   try {
     const plan = await planSnapshot(resolve(projectRoot), signal);
+    const createdDirs = new Map<string, Promise<void>>();
+    const ensureDir = (dir: string): Promise<void> => {
+      let pending = createdDirs.get(dir);
+      if (pending === undefined) {
+        pending = mkdir(dir, { recursive: true }).then(() => undefined);
+        createdDirs.set(dir, pending);
+      }
+      return pending;
+    };
+
     const digest = createHash('sha256');
-    for (const file of plan.files) {
+    const SNAPSHOT_IO_CONCURRENCY = 32;
+    for (let start = 0; start < plan.files.length; start += SNAPSHOT_IO_CONCURRENCY) {
       signal?.throwIfAborted();
-      const target = join(directory, file.target);
-      await mkdir(dirname(target), { recursive: true });
-      digest.update(JSON.stringify([file.target, file.mode & 0o111, file.size]));
-      // Most installed files are tiny. Avoid constructing three streams per file;
-      // bound the buffer and retain streaming for larger payloads such as WASM.
-      if (file.size <= 64 * 1024) {
-        const bytes = await readFile(file.source, { signal });
-        digest.update(bytes);
-        await writeFile(target, bytes, { signal });
-      } else
-        await pipeline(
-          createReadStream(file.source),
-          new Transform({
-            transform(chunk, _encoding, callback) {
-              digest.update(chunk);
-              callback(null, chunk);
-            },
-          }),
-          createWriteStream(target),
-          { signal },
-        );
-      if (stamp(await stat(file.source, { bigint: true })).stamp !== file.stamp)
-        throw new SnapshotChangedError(`Input changed while snapshotting: ${file.source}`);
-      await chmod(target, file.mode & 0o111 ? 0o555 : 0o444);
-    }
-    for (const link of plan.links) {
-      signal?.throwIfAborted();
-      const target = join(directory, link.target);
-      const destination = join(directory, link.destination);
-      await mkdir(dirname(target), { recursive: true });
-      await symlink(
-        process.platform === 'win32' ? destination : relative(dirname(target), destination),
-        target,
-        'junction',
+      const batch = plan.files.slice(start, start + SNAPSHOT_IO_CONCURRENCY);
+      const batchBytes = await Promise.all(
+        batch.map(async (file): Promise<Buffer | undefined> => {
+          signal?.throwIfAborted();
+          const target = join(directory, file.target);
+          await ensureDir(dirname(target));
+          let smallBytes: Buffer | undefined;
+          // Most installed files are tiny. Avoid constructing streams per file;
+          // bound retained buffers to the batch window and stream larger payloads.
+          if (file.size <= 64 * 1024) {
+            smallBytes = await readFile(file.source, { signal });
+            await writeFile(target, smallBytes, { signal });
+          } else {
+            await pipeline(createReadStream(file.source), createWriteStream(target), { signal });
+          }
+          if (stamp(await stat(file.source, { bigint: true })).stamp !== file.stamp) {
+            throw new SnapshotChangedError(`Input changed while snapshotting: ${file.source}`);
+          }
+          await chmod(target, file.mode & 0o111 ? 0o555 : 0o444);
+          return smallBytes;
+        }),
       );
+      for (let idx = 0; idx < batch.length; idx++) {
+        const file = batch[idx];
+        if (file === undefined) continue;
+        digest.update(JSON.stringify([file.target, file.mode & 0o111, file.size]));
+        const smallBytes = batchBytes[idx];
+        if (smallBytes !== undefined) {
+          digest.update(smallBytes);
+        } else {
+          const target = join(directory, file.target);
+          for await (const chunk of createReadStream(target)) {
+            digest.update(chunk);
+          }
+        }
+      }
+    }
+
+    let nextLinkIndex = 0;
+    const linkWorker = async (): Promise<void> => {
+      while (true) {
+        const link = plan.links[nextLinkIndex++];
+        if (link === undefined) return;
+        signal?.throwIfAborted();
+        const target = join(directory, link.target);
+        const destination = join(directory, link.destination);
+        await ensureDir(dirname(target));
+        await symlink(
+          process.platform === 'win32' ? destination : relative(dirname(target), destination),
+          target,
+          'junction',
+        );
+      }
+    };
+    await Promise.all(
+      Array.from(
+        { length: Math.min(SNAPSHOT_IO_CONCURRENCY, Math.max(1, plan.links.length)) },
+        linkWorker,
+      ),
+    );
+    for (const link of plan.links) {
       digest.update(JSON.stringify(link));
     }
     // Re-resolve links as well as file metadata: an installed package can be

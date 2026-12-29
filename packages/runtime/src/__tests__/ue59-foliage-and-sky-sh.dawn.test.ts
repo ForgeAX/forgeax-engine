@@ -346,8 +346,10 @@ describe('UE 5.9 Two-Sided Foliage & Atmosphere Sky SH / PMREM IBL on Dawn', () 
         },
       })
       .unwrap();
-    world.spawn({ component: Atmosphere, data: { backgroundOnly: true } }).unwrap();
-    world.spawn({ component: Skylight, data: { intensity: 1 } }).unwrap();
+    const atmosphere = world
+      .spawn({ component: Atmosphere, data: { backgroundOnly: true } })
+      .unwrap();
+    const skylight = world.spawn({ component: Skylight, data: { intensity: 1 } }).unwrap();
 
     const lease = renderer.attach(world).unwrap();
     try {
@@ -357,49 +359,52 @@ describe('UE 5.9 Two-Sided Foliage & Atmosphere Sky SH / PMREM IBL on Dawn', () 
         return drawReadyFrame(renderer, { source: lease });
       };
 
-      // Capture frame 0 to inspect ibl-cube mip 0, mip 5 (GGX), and mip 7 (cosine irradiance).
-      const pending = recorder.captureFrame();
-      (await recorder.frameBoundary()).unwrap();
-      await draw();
-      (await recorder.frameBoundary()).unwrap();
-      const tape = compactTape((await pending).unwrap());
-      const decoded = decodeTape(tape.bytes).unwrap();
-      const model = buildFrameModel(decoded);
-      const cubeTex = decoded.bootstrap.find(
-        (r) =>
-          r.create.kind === 'createTexture' &&
-          String((r.create.desc as { label?: string }).label ?? '').includes('ibl-cube'),
-      );
-      expect(cubeTex).toBeDefined();
-      if (cubeTex !== undefined) {
+      async function captureIrradiance() {
+        const pending = recorder.captureFrame();
+        (await recorder.frameBoundary()).unwrap();
+        await draw();
+        (await recorder.frameBoundary()).unwrap();
+        const tape = compactTape((await pending).unwrap());
+        const decoded = decodeTape(tape.bytes).unwrap();
+        const model = buildFrameModel(decoded);
+        const cubeTex = decoded.bootstrap.find(
+          (r) =>
+            r.create.kind === 'createTexture' &&
+            String((r.create.desc as { label?: string }).label ?? '').includes('ibl-cube'),
+        );
+        if (!cubeTex) throw new Error('Missing captured IBL cube');
         const lastWork = model.works.length - 1;
         const replay = (await openReplayOnGpu(decoded, navigator.gpu)).unwrap();
         try {
-          // Mip 7 (1x1 per face): cosine-hemisphere irradiance E(N)/pi.
-          const readMip7 = async (face: number) => {
+          const readPixel = async (face: number, mipLevel: number) => {
             const read = (
               await replay.replay.readResourceAtWork(cubeTex.handleId, lastWork, {
-                mipLevel: 7,
+                mipLevel,
                 arrayLayer: face,
               })
             ).unwrap();
             const px = decodeRgba16f(read.bytes, 1, 1, 8);
             return [px[0] ?? 0, px[1] ?? 0, px[2] ?? 0] as const;
           };
-          const irrPlusY = await readMip7(2);
-          const irrPlusX = await readMip7(0);
-          const irrMinusY = await readMip7(3);
-          // Zenith (+Y) sees the full upper sky hemisphere; horizontal (+X) sees half of the upper sky
-          // hemisphere plus lower bounce -> must be a substantial fraction of +Y, not near-black!
-          expect(irrPlusY[2]).toBeGreaterThan(0.15);
-          expect(irrPlusX[2]).toBeGreaterThan(irrPlusY[2] * 0.35);
-          expect(irrMinusY[2]).toBeGreaterThan(0.01);
-          expect(irrPlusY[2]).toBeGreaterThan(irrMinusY[2]);
+          // Mip zero is the actual source; the last mip is the L2 projection of E(N)/pi.
+          return {
+            ground: await readPixel(3, 0),
+            up: await readPixel(2, 7),
+            side: await readPixel(0, 7),
+            down: await readPixel(3, 7),
+          };
         } finally {
           await replay.dispose();
         }
       }
 
+      // USkyLightComponent defaults to a solid black lower hemisphere. L2
+      // truncation can have nonzero side lobes, so check black before projection.
+      const defaultSky = await captureIrradiance();
+      expect(defaultSky.ground).toEqual([0, 0, 0]);
+      expect(defaultSky.up[2]).toBeGreaterThan(0.15);
+      expect(defaultSky.side[2]).toBeGreaterThan(defaultSky.up[2] * 0.35);
+      // Evaluate roughness under the unmodified default black ground.
       for (let f = 0; f < 6; f++) await draw();
       const cap = await captureForwardGtaoLinearHdr(renderer, draw);
       const rgb = decodeRgba16f(cap.bytes, cap.width, cap.height, cap.bytesPerRow);
@@ -414,10 +419,37 @@ describe('UE 5.9 Two-Sided Foliage & Atmosphere Sky SH / PMREM IBL on Dawn', () 
 
       const smoothContrast = smoothTop[2] / Math.max(smoothBot[2], 1e-4);
       const roughContrast = roughTop[2] / Math.max(roughBot[2], 1e-4);
+      if (process.env.FORGEAX_CLOUD_REQUIRE_HARDWARE === '1') {
+        process.stdout.write(
+          `sky-sphere-readback ${JSON.stringify({ smoothTop, smoothBot, roughTop, roughBot, smoothContrast, roughContrast })}\n`,
+        );
+      }
       expect(smoothTop[2]).toBeGreaterThan(0.1);
       expect(roughBot[2]).toBeGreaterThan(0.05);
       expect(smoothContrast).toBeGreaterThan(1.8);
       expect(roughContrast).toBeLessThan(smoothContrast * 0.85);
+
+      // A diffuse horizontal receiver on channel 1 sees no direct channel-2 sun.
+      // Its outgoing radiance is albedo times the captured upper E(+Y)/pi.
+      const { groundAlbedo } = world.get(atmosphere, Atmosphere).unwrap();
+      const lowerHemisphereColor = defaultSky.up.map(
+        (radiance, i) => radiance * (groundAlbedo[i] ?? 0),
+      );
+      world.set(skylight, Skylight, { lowerHemisphereColor }).unwrap();
+      const reflectedSky = await captureIrradiance();
+      for (const [i, radiance] of lowerHemisphereColor.entries()) {
+        expect(reflectedSky.ground[i]).toBeCloseTo(radiance, 3);
+      }
+      const { up: irrPlusY, side: irrPlusX, down: irrMinusY } = reflectedSky;
+      if (process.env.FORGEAX_CLOUD_REQUIRE_HARDWARE === '1') {
+        process.stdout.write(
+          `sky-irradiance-readback ${JSON.stringify({ defaultSky, lowerHemisphereColor, reflectedSky })}\n`,
+        );
+      }
+      expect(irrPlusY[2]).toBeGreaterThan(0.15);
+      expect(irrPlusX[2]).toBeGreaterThan(irrPlusY[2] * 0.35);
+      expect(irrMinusY[2]).toBeGreaterThan(0.01);
+      expect(irrPlusY[2]).toBeGreaterThan(irrMinusY[2]);
     } finally {
       lease.dispose();
       expect((await renderer.dispose()).ok).toBe(true);

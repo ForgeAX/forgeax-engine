@@ -48,6 +48,7 @@ forgeax-ui-blitz = { path = "../../ui-blitz", default-features = false, features
 glamx = { version = "0.3.1", default-features = false, features = ["scalar-math", "nalgebra", "serde"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
 libloading = { version = "0.8", optional = true }
+log = "0.4"
 naga = { version = "=30.0.1", path = "../../../third_party/wgpu/naga", features = ["wgsl-in", "wgsl-out", "glsl-in", "serialize"], optional = true }
 naga_oil = { version = "0.23", default-features = false, optional = true }
 napi = { version = "3", default-features = false, features = ["napi8"], optional = true }

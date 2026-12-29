@@ -149,6 +149,7 @@ export type RenderWorkerInput =
       readonly taskPort?: MessagePort;
       readonly worldIdentity: string;
       readonly rhiCapture?: boolean;
+      readonly profiler?: boolean;
       readonly gpuStub?: import('./webgpu-stub').WebGpuStubProfile;
       readonly gpuPassTiming?: GpuPassTimingOptions;
       /** Default-off receipt-owned CPU shadow workload, without additional GPU operations. */
@@ -173,6 +174,20 @@ export type RenderWorkerInput =
       readonly engineUpdateMs?: number;
       /** Engine Worker milliseconds waiting for publication credit before this frame (0 = none). */
       readonly engineCreditWaitMs?: number;
+      /** Active Engine Worker profile capture identity, present only during profiling. */
+      readonly profileCaptureId?: string;
+      /** Active Engine Worker profile frame identity, present only during profiling. */
+      readonly profileFrameId?: number;
+    }
+  | {
+      readonly kind: 'profile-start';
+      readonly captureId: string;
+      readonly limits: Parameters<import('@forgeax/engine-profiler').Profiler['startCapture']>[0];
+      readonly originEpochMs: number;
+    }
+  | {
+      readonly kind: 'profile-finish';
+      readonly requestId: number;
     }
   | {
       readonly kind: 'capture';
@@ -246,6 +261,11 @@ export type RenderWorkerOutput =
       readonly kind: 'bounds-result';
       readonly requestId: number;
       readonly bounds: RenderSceneBounds | undefined;
+    }
+  | {
+      readonly kind: 'profile-result';
+      readonly requestId: number;
+      readonly capture: import('@forgeax/engine-profiler').ProfileCapture | undefined;
     }
   | {
       readonly kind: 'capture-result';

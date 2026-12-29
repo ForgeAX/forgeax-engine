@@ -4,13 +4,20 @@
 
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { createRhiDebugError, debugFailure, type RhiDebugError } from '../errors';
-import { assembleTape, type EncodedTape } from './assemble';
+import type { TapeBlobCompression } from '../protocol/types';
+import { assembleTapeAsync, type EncodedTape } from './assemble';
 import { type DebugGpuRecorder, snapshotResourceBytes } from './core';
 
 export interface CaptureFrameOptions {
   readonly snapshotTimeoutMs?: number;
   readonly byteBudget?: number;
   readonly signal?: AbortSignal;
+  /**
+   * Blob compression for container encoding. Defaults to `'auto'`.
+   * Live loopback captures can pass `'none'` to avoid blocking the render thread
+   * with synchronous pure-JS deflate on large GPU resource snapshots.
+   */
+  readonly compression?: TapeBlobCompression | 'auto';
   /**
    * Seed scope. Resources whose snapshot payload exceeds `maxResourceBytes`
    * are created unseeded on replay and marked `seed: 'omitted'` in the tape.
@@ -165,7 +172,12 @@ export function createRecorderSession(
       if (phase !== 'recording') return ok(undefined);
       recorder.onFrameEnd();
       if (recorder.getState() !== 'idle') return ok(undefined);
-      const result = assembleTape(recorder);
+      const result = await assembleTapeAsync(
+        recorder,
+        request.options.compression === undefined
+          ? undefined
+          : { compression: request.options.compression },
+      );
       recorder.releaseTape();
       settle(result);
       return result.ok ? ok(undefined) : err(result.error);

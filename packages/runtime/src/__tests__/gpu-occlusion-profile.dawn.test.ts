@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 // `gpuOcclusion: true` on the Standard profile, through the public Renderer: the picture equals
 // the direct path's and inspection reports what the GPU test left undrawn.
@@ -135,6 +136,7 @@ async function run(
 ) {
   const target = offscreenCanvas(128);
   const built = await createKernelCompatRenderer(target.canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     standardProfile: { ...DEFAULT_STANDARD_PROFILE, gpuOcclusion },
   });
   if (!built.ok) throw new Error(JSON.stringify(built.error));
@@ -177,6 +179,7 @@ async function runPublished(gpuOcclusion: boolean) {
   const identity = { source: 'gpu-occlusion-profile', epoch: 1 };
   const target = offscreenCanvas(128);
   const built = await createKernelCompatRenderer(target.canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     publicationSource: identity,
     bundler: {
       shaderManifestUrl: `data:application/json,${encodeURIComponent(JSON.stringify({ entries: [] }))}`,

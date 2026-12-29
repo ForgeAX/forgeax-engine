@@ -149,7 +149,6 @@ interface CompiledDescriptor<
 /** Shared terminal step; iterator results are read immediately by consumers. */
 /** Changed identities of one iteration, held in a query-owned typed buffer. */
 export type ChangedEntities = Uint32Array & { [index: number]: EntityHandle };
-const NO_CHANGED_ENTITIES = new Uint32Array(0) as ChangedEntities;
 const NO_CANDIDATES = new Uint32Array(0);
 const CHANGE_CHUNK = 1 << CHANGE_CHUNK_SHIFT;
 type TableComponentStorage = NonNullable<ReturnType<Table['storage']['get']>>;
@@ -430,29 +429,48 @@ class ExecutableQuery<
   O extends readonly Component[],
 > implements Query<R, W, O>
 {
-  private readonly matchedArchetypes: ArchetypeId[];
-  private readonly matchedTables: Table[];
-  private readonly compiled: CompiledDescriptor<R, W, O>;
-  private readonly temporal: boolean;
-  private lastObservedEpoch = 0;
-  private active = false;
-  private rowVisitor:
-    | (Iterator<QueryRow<R, W, O>> & { reset(): void; return(): IteratorResult<QueryRow<R, W, O>> })
-    | undefined;
+  protected active = false;
+  private rowFacade: QueryRowFacade<R, W, O> | undefined;
   private spansResult: Result<Iterable<QuerySpan<R, W>>, QuerySpanUnavailableError> | undefined;
   private batchesResult:
     | Result<Iterable<QueryBatch<R, W, O>>, QueryBatchUnavailableError>
     | undefined;
 
   constructor(
-    private readonly world: WorldQueryAccess,
-    private readonly matches: QueryMatches,
-  ) {
-    this.compiled = matches.compiled as unknown as CompiledDescriptor<R, W, O>;
-    this.matchedArchetypes = matches.matchedArchetypes;
-    this.matchedTables = matches.matchedTables;
-    this.temporal = this.compiled.changedIds.length > 0 || this.compiled.addedIds.length > 0;
+    protected readonly world: WorldQueryAccess,
+    protected readonly matches: QueryMatches,
+  ) {}
+
+  protected isTemporal(): boolean {
+    return false;
   }
+
+  protected collectChangedCandidates(_upper: number): number {
+    return -1;
+  }
+
+  protected getChangedCandidates(): Uint32Array {
+    return NO_CANDIDATES;
+  }
+
+  protected hasUnchangedInput(): boolean {
+    return false;
+  }
+
+  protected hasFutureChangedInput(_upper: number): boolean {
+    return false;
+  }
+
+  protected changeMatches(
+    _entity: EntityHandle,
+    _table: Table,
+    _row: number,
+    _upperBound: number,
+  ): boolean {
+    return true;
+  }
+
+  protected commitObserved(_observed: number): void {}
 
   [Symbol.iterator](): Iterator<QueryRow<R, W, O>> {
     return new ExecutableQuery.RowIterator(this);
@@ -462,25 +480,76 @@ class ExecutableQuery<
     return this.active;
   }
 
+  private borrowRow(entity: EntityHandle, archetype: Archetype): QueryRow<R, W, O> {
+    let row = this.rowFacade;
+    if (row === undefined) {
+      row = new QueryRowFacade<R, W, O>(this.world);
+      this.rowFacade = row;
+    }
+    return row.bind(entity, archetype);
+  }
+
+  private forEachSparse(
+    owner: WorldInternal,
+    structureEpoch: number,
+    visit: (row: QueryRow<R, W, O>) => void,
+  ): void {
+    const matchedArchetypes = this.matches.matchedArchetypes;
+    const archetypes = owner.graph.archetypes;
+    for (let a = 0; a < matchedArchetypes.length; a++) {
+      const archetype = archetypes[matchedArchetypes[a] ?? -1];
+      if (archetype === undefined || archetype.size === 0) continue;
+      const rows = archetype.rows;
+      const entities = archetype.table.entities.view;
+      for (let r = 0; r < archetype.size; r++) {
+        if (owner.getStructureEpoch() !== structureEpoch)
+          this.assertIterationReadable(structureEpoch);
+        const entity = (entities[rows[r] ?? 0] ?? 0) as EntityHandle;
+        visit(this.borrowRow(entity, archetype));
+      }
+    }
+  }
+
+  private forEachDense(
+    owner: WorldInternal,
+    structureEpoch: number,
+    visit: (row: QueryRow<R, W, O>) => void,
+  ): void {
+    const matchedTables = this.matches.matchedTables;
+    for (let t = 0; t < matchedTables.length; t++) {
+      const table = matchedTables[t];
+      if (table === undefined || table.size === 0) continue;
+      const entities = table.entities.view;
+      for (let r = 0; r < table.size; r++) {
+        if (owner.getStructureEpoch() !== structureEpoch)
+          this.assertIterationReadable(structureEpoch);
+        const entity = (entities[r] ?? 0) as EntityHandle;
+        const archetype = owner.getEntityArchetype(entity);
+        if (archetype === undefined) continue;
+        visit(this.borrowRow(entity, archetype));
+      }
+    }
+  }
+
   forEach(visit: (row: QueryRow<R, W, O>) => void): void {
+    const matches = this.matches;
     // A never-matched structural query has no rows to borrow. Refresh the
     // shared roster so a later spawn still enters the ordinary cursor path.
-    if (
-      !this.temporal &&
-      !this.active &&
-      !this.matchedTables.length &&
-      !this.matchedArchetypes.length
-    ) {
+    if (!this.active && !matches.matchedTables.length && !matches.matchedArchetypes.length) {
       this.refreshMatches();
-      if (!this.matchedTables.length && !this.matchedArchetypes.length) return;
+      if (!matches.matchedTables.length && !matches.matchedArchetypes.length) return;
     }
-    let cursor = this.rowVisitor;
-    if (cursor === undefined) cursor = this.rowVisitor = new ExecutableQuery.RowIterator(this);
-    else cursor.reset();
+    const owner = this.world[worldInternal];
+    this.beginIteration();
+    const structureEpoch = owner.getStructureEpoch();
     try {
-      for (let step = cursor.next(); !step.done; step = cursor.next()) visit(step.value);
+      this.refreshMatches();
+      if (matches.compiled.sparseRoute) this.forEachSparse(owner, structureEpoch, visit);
+      else this.forEachDense(owner, structureEpoch, visit);
+      if (owner.getStructureEpoch() !== structureEpoch)
+        this.assertIterationReadable(structureEpoch);
     } finally {
-      cursor.return();
+      this.endIteration(undefined);
     }
   }
 
@@ -499,14 +568,14 @@ class ExecutableQuery<
       this.owner = query.world[worldInternal];
     }
 
-    protected start(): ChangedEntities | undefined {
+    protected start(): number {
       this.query.beginIteration();
       this.structureEpoch = this.owner.getStructureEpoch();
       this.upperBound = this.owner.getMutationEpoch();
-      const changed = this.query.changedEntityCandidates(this.upperBound);
-      if (changed === undefined) this.query.refreshMatches();
+      const changedCount = this.query.collectChangedCandidates(this.upperBound);
+      if (changedCount < 0) this.query.refreshMatches();
       this.finished = false;
-      return changed;
+      return changedCount;
     }
 
     protected close(commit: boolean): void {
@@ -532,8 +601,8 @@ class ExecutableQuery<
     }
   };
 
-  /** Independent iteration state; detached next/return callbacks retain their own cursor. */
-  private static readonly RowIterator = class<
+  /** Single traversal and observation-commit cursor shared by forEach() and RowIterator. */
+  protected static readonly RowIterator = class<
       R extends readonly Component[],
       W extends readonly Component[],
       O extends readonly Component[],
@@ -541,39 +610,77 @@ class ExecutableQuery<
     extends ExecutableQuery.Iteration<R, W, O>
     implements Iterator<QueryRow<R, W, O>>
   {
-    private changed: ChangedEntities | undefined;
+    private changedCount = -1;
     private changedIndex = 0;
-    private readonly row: QueryRowFacade<R, W, O>;
-    private readonly step: IteratorYieldResult<QueryRow<R, W, O>>;
+    private row: QueryRowFacade<R, W, O> | undefined;
+    private step: IteratorYieldResult<QueryRow<R, W, O>> | undefined;
     private archetypeIndex = 0;
     private tableIndex = 0;
     private rowIndex = 0;
+    private advanceCallback: (() => IteratorResult<QueryRow<R, W, O>>) | undefined;
+    private finishCallback: (() => IteratorResult<QueryRow<R, W, O>>) | undefined;
     constructor(query: ExecutableQuery<R, W, O>) {
       super(query);
-      this.row = new QueryRowFacade<R, W, O>(query.world);
-      this.step = { done: false, value: this.row };
       this.reset();
     }
 
     reset(): void {
-      this.changed = this.start();
+      this.changedCount = this.start();
       this.changedIndex = this.rowIndex = 0;
       const unchanged = this.query.hasUnchangedInput();
-      this.archetypeIndex = unchanged ? this.query.matchedArchetypes.length : 0;
-      this.tableIndex = unchanged ? this.query.matchedTables.length : 0;
+      this.archetypeIndex = unchanged ? this.query.matches.matchedArchetypes.length : 0;
+      this.tableIndex = unchanged ? this.query.matches.matchedTables.length : 0;
     }
 
-    readonly next = (): IteratorResult<QueryRow<R, W, O>> => {
-      if (this.finished) return QUERY_DONE;
-      if (this.query.temporal || this.owner.getStructureEpoch() !== this.structureEpoch)
-        this.assertReadable();
-      if (this.changed !== undefined) return this.nextChanged(this.changed);
-      return this.query.compiled.sparseRoute ? this.nextSparse() : this.nextDense();
-    };
+    get next(): () => IteratorResult<QueryRow<R, W, O>> {
+      this.advanceCallback ??= this.advance.bind(this);
+      return this.advanceCallback;
+    }
 
-    private nextChanged(changed: ChangedEntities): IteratorResult<QueryRow<R, W, O>> {
+    get return(): () => IteratorResult<QueryRow<R, W, O>> {
+      this.finishCallback ??= this.finish.bind(this);
+      return this.finishCallback;
+    }
+
+    finish(): IteratorResult<QueryRow<R, W, O>> {
+      this.close(false);
+      return QUERY_DONE;
+    }
+
+    nextRow(): QueryRow<R, W, O> | undefined {
+      if (this.finished) return undefined;
+      if (this.query.isTemporal() || this.owner.getStructureEpoch() !== this.structureEpoch)
+        this.assertReadable();
+      if (this.changedCount >= 0) return this.nextChanged(this.changedCount);
+      return this.query.matches.compiled.sparseRoute ? this.nextSparse() : this.nextDense();
+    }
+
+    private bindRow(entity: EntityHandle, archetype: Archetype): QueryRow<R, W, O> {
+      let row = this.row;
+      if (row === undefined) {
+        row = new QueryRowFacade<R, W, O>(this.query.world);
+        this.row = row;
+      }
+      return row.bind(entity, archetype);
+    }
+
+    private advance(): IteratorResult<QueryRow<R, W, O>> {
+      const value = this.nextRow();
+      if (value === undefined) return QUERY_DONE;
+      let step = this.step;
+      if (step === undefined) {
+        step = { done: false, value };
+        this.step = step;
+      } else {
+        step.value = value;
+      }
+      return step;
+    }
+
+    private nextChanged(changedCount: number): QueryRow<R, W, O> | undefined {
+      const changed = this.query.getChangedCandidates();
       const recheck = this.needsChangeRecheck();
-      while (this.changedIndex < changed.length) {
+      while (this.changedIndex < changedCount) {
         const entity = changed[this.changedIndex++] as EntityHandle;
         const archetype = this.owner.getEntityArchetype(entity);
         if (archetype === undefined) continue;
@@ -584,16 +691,16 @@ class ExecutableQuery<
           !this.query.changeMatches(entity, archetype.table, tableRow, this.upperBound)
         )
           continue;
-        this.step.value = this.row.bind(entity, archetype);
-        return this.step;
+        return this.bindRow(entity, archetype);
       }
       this.close(true);
-      return QUERY_DONE;
+      return undefined;
     }
 
-    private nextDense(): IteratorResult<QueryRow<R, W, O>> {
-      while (this.tableIndex < this.query.matchedTables.length) {
-        const table = this.query.matchedTables[this.tableIndex];
+    private nextDense(): QueryRow<R, W, O> | undefined {
+      const matchedTables = this.query.matches.matchedTables;
+      while (this.tableIndex < matchedTables.length) {
+        const table = matchedTables[this.tableIndex];
         if (table === undefined || this.rowIndex >= table.size) {
           this.tableIndex += 1;
           this.rowIndex = 0;
@@ -602,23 +709,22 @@ class ExecutableQuery<
         const currentTableRow = this.rowIndex++;
         const entity = (table.entities.view[currentTableRow] ?? 0) as EntityHandle;
         if (
-          this.query.temporal &&
+          this.query.isTemporal() &&
           !this.query.changeMatches(entity, table, currentTableRow, this.upperBound)
         )
           continue;
         const recordArchetype = this.owner.getEntityArchetype(entity);
         if (recordArchetype === undefined) continue;
-        this.step.value = this.row.bind(entity, recordArchetype);
-        return this.step;
+        return this.bindRow(entity, recordArchetype);
       }
       this.close(true);
-      return QUERY_DONE;
+      return undefined;
     }
 
-    private nextSparse(): IteratorResult<QueryRow<R, W, O>> {
-      while (this.archetypeIndex < this.query.matchedArchetypes.length) {
-        const archetype =
-          this.owner.graph.archetypes[this.query.matchedArchetypes[this.archetypeIndex] ?? -1];
+    private nextSparse(): QueryRow<R, W, O> | undefined {
+      const matchedArchetypes = this.query.matches.matchedArchetypes;
+      while (this.archetypeIndex < matchedArchetypes.length) {
+        const archetype = this.owner.graph.archetypes[matchedArchetypes[this.archetypeIndex] ?? -1];
         if (archetype === undefined || this.rowIndex >= archetype.size) {
           this.archetypeIndex += 1;
           this.rowIndex = 0;
@@ -629,21 +735,15 @@ class ExecutableQuery<
         const table = archetype.table;
         const entity = (table.entities.view[currentTableRow] ?? 0) as EntityHandle;
         if (
-          this.query.temporal &&
+          this.query.isTemporal() &&
           !this.query.changeMatches(entity, table, currentTableRow, this.upperBound)
         )
           continue;
-        this.step.value = this.row.bind(entity, archetype);
-        return this.step;
+        return this.bindRow(entity, archetype);
       }
       this.close(true);
-      return QUERY_DONE;
+      return undefined;
     }
-
-    readonly return = (): IteratorResult<QueryRow<R, W, O>> => {
-      this.close(false);
-      return QUERY_DONE;
-    };
   };
 
   private matchingArchetype(entity: EntityHandle): Archetype | undefined {
@@ -659,10 +759,22 @@ class ExecutableQuery<
   }
 
   forEachAt(entities: Iterable<EntityHandle>, visit: (row: QueryRow<R, W, O>) => void): void {
-    const row = new QueryRowFacade<R, W, O>(this.world);
+    let row: QueryRowFacade<R, W, O> | undefined;
+    if (Array.isArray(entities)) {
+      for (let index = 0; index < entities.length; index++) {
+        const entity = entities[index] as EntityHandle;
+        const archetype = this.matchingArchetype(entity);
+        if (archetype === undefined) continue;
+        row ??= new QueryRowFacade<R, W, O>(this.world);
+        visit(row.bind(entity, archetype));
+      }
+      return;
+    }
     for (const entity of entities) {
       const archetype = this.matchingArchetype(entity);
-      if (archetype !== undefined) visit(row.bind(entity, archetype));
+      if (archetype === undefined) continue;
+      row ??= new QueryRowFacade<R, W, O>(this.world);
+      visit(row.bind(entity, archetype));
     }
   }
 
@@ -673,6 +785,19 @@ class ExecutableQuery<
     this.endIteration(this.world[worldInternal].getMutationEpoch());
   }
 
+  private static readonly SpanIterable = class<
+    R extends readonly Component[],
+    W extends readonly Component[],
+    O extends readonly Component[],
+  > implements Iterable<QuerySpan<R, W>>
+  {
+    constructor(private readonly query: ExecutableQuery<R, W, O>) {}
+
+    [Symbol.iterator](): Iterator<QuerySpan<R, W>> {
+      return new ExecutableQuery.SpanIterator(this.query);
+    }
+  };
+
   private static readonly SpanIterator = class<
       R extends readonly Component[],
       W extends readonly Component[],
@@ -681,7 +806,7 @@ class ExecutableQuery<
     extends ExecutableQuery.Iteration<R, W, O>
     implements Iterator<QuerySpan<R, W>>
   {
-    private readonly changed: ChangedEntities | undefined;
+    private readonly changedCount: number;
     private tableIndex = 0;
     private changedIndex = 0;
     private advanceCallback: (() => IteratorResult<QuerySpan<R, W>>) | undefined;
@@ -689,7 +814,7 @@ class ExecutableQuery<
 
     constructor(query: ExecutableQuery<R, W, O>) {
       super(query);
-      this.changed = this.start();
+      this.changedCount = this.start();
     }
 
     // Callbacks stay detached capabilities. The ordinary completion path does
@@ -712,9 +837,10 @@ class ExecutableQuery<
     private advance(): IteratorResult<QuerySpan<R, W>> {
       if (this.finished) return QUERY_DONE;
       this.assertReadable();
-      if (this.changed !== undefined) return this.nextChanged(this.changed);
-      while (this.tableIndex < this.query.matchedTables.length) {
-        const table = this.query.matchedTables[this.tableIndex++];
+      if (this.changedCount >= 0) return this.nextChanged(this.changedCount);
+      const matchedTables = this.query.matches.matchedTables;
+      while (this.tableIndex < matchedTables.length) {
+        const table = matchedTables[this.tableIndex++];
         if (table === undefined || table.size === 0) continue;
         return {
           done: false,
@@ -726,9 +852,10 @@ class ExecutableQuery<
       return QUERY_DONE;
     }
 
-    private nextChanged(changed: ChangedEntities): IteratorResult<QuerySpan<R, W>> {
+    private nextChanged(changedCount: number): IteratorResult<QuerySpan<R, W>> {
+      const changed = this.query.getChangedCandidates();
       const recheck = this.needsChangeRecheck();
-      while (this.changedIndex < changed.length) {
+      while (this.changedIndex < changedCount) {
         const entity = changed[this.changedIndex++] as EntityHandle;
         const records = this.owner.records;
         const slot = entityIndex(entity);
@@ -741,7 +868,7 @@ class ExecutableQuery<
         )
           continue;
         let count = 1;
-        while (this.changedIndex < changed.length) {
+        while (this.changedIndex < changedCount) {
           const next = changed[this.changedIndex] as EntityHandle;
           const nextSlot = entityIndex(next);
           const nextArchetype = this.owner.graph.archetypes[records.archetypeId[nextSlot] ?? -1];
@@ -769,21 +896,16 @@ class ExecutableQuery<
     if (this.spansResult !== undefined) return this.spansResult;
     const reason = this.spanUnavailableReason();
     if (reason !== undefined) return err(createQuerySpanUnavailableError(reason));
-    const query = this;
-    this.spansResult = ok({
-      [Symbol.iterator](): Iterator<QuerySpan<R, W>> {
-        return new ExecutableQuery.SpanIterator(query);
-      },
-    });
+    this.spansResult = ok(new ExecutableQuery.SpanIterable(this));
     return this.spansResult;
   }
 
   batches(): Result<Iterable<QueryBatch<R, W, O>>, QueryBatchUnavailableError> {
     if (this.batchesResult !== undefined) return this.batchesResult;
-    const descriptor = this.compiled.descriptor;
+    const descriptor = this.matches.compiled.descriptor;
     if ((descriptor.write?.length ?? 0) > 0) {
       this.batchesResult = err(new QueryBatchUnavailableError('write-access'));
-    } else if (this.temporal) {
+    } else if (this.isTemporal()) {
       this.batchesResult = err(new QueryBatchUnavailableError('temporal-filter'));
     } else {
       const lease: BatchLease = {
@@ -792,68 +914,117 @@ class ExecutableQuery<
         generation: 0,
         assertReadable: () => this.assertIterationReadable(lease.structureEpoch, true),
       };
-      this.batchesResult = ok({ [Symbol.iterator]: () => this.batchIterator(lease) });
+      const query = this;
+      this.batchesResult = ok({
+        [Symbol.iterator](): Iterator<QueryBatch<R, W, O>> {
+          return new ExecutableQuery.BatchIterator(query, lease);
+        },
+      });
     }
     return this.batchesResult;
   }
 
-  private batchIterator(lease: BatchLease): Iterator<QueryBatch<R, W, O>> {
-    const owner = this.world[worldInternal];
-    const epoch = owner.getStructureEpoch();
-    this.assertIterationReadable(epoch, true);
-    this.beginIteration();
-    lease.structureEpoch = epoch;
-    lease.active = true;
-    lease.generation++;
-    const upper = owner.getMutationEpoch();
-    const descriptor = this.compiled.descriptor;
-    const matches = this.compiled.sparseRoute ? this.matchedArchetypes : this.matchedTables;
-    let index = 0;
-    let finished = false;
-    const close = (observed?: number): IteratorResult<QueryBatch<R, W, O>> => {
-      if (!finished) {
-        finished = true;
-        lease.active = false;
-        this.endIteration(observed);
+  private static readonly BatchIterator = class<
+    R extends readonly Component[],
+    W extends readonly Component[],
+    O extends readonly Component[],
+  > implements Iterator<QueryBatch<R, W, O>>
+  {
+    private readonly owner: WorldInternal;
+    private readonly descriptor: QueryDescriptor<R, W, O>;
+    private readonly entries: readonly ArchetypeId[] | readonly Table[];
+    private index = 0;
+    private finished = false;
+    private advanceCallback: (() => IteratorResult<QueryBatch<R, W, O>>) | undefined;
+    private finishCallback: (() => IteratorResult<QueryBatch<R, W, O>>) | undefined;
+    private readonly upper: number;
+
+    constructor(
+      private readonly query: ExecutableQuery<R, W, O>,
+      private readonly lease: BatchLease,
+    ) {
+      const owner = query.world[worldInternal];
+      const epoch = owner.getStructureEpoch();
+      query.assertIterationReadable(epoch, true);
+      query.beginIteration();
+      lease.structureEpoch = epoch;
+      lease.active = true;
+      lease.generation++;
+      this.owner = owner;
+      this.upper = owner.getMutationEpoch();
+      const compiled = query.matches.compiled;
+      this.descriptor = compiled.descriptor as QueryDescriptor<R, W, O>;
+      this.entries = compiled.sparseRoute
+        ? query.matches.matchedArchetypes
+        : query.matches.matchedTables;
+    }
+
+    get next(): () => IteratorResult<QueryBatch<R, W, O>> {
+      this.advanceCallback ??= this.advance.bind(this);
+      return this.advanceCallback;
+    }
+
+    get return(): () => IteratorResult<QueryBatch<R, W, O>> {
+      this.finishCallback ??= this.finish.bind(this);
+      return this.finishCallback;
+    }
+
+    private close(observed?: number): IteratorResult<QueryBatch<R, W, O>> {
+      if (!this.finished) {
+        this.finished = true;
+        this.lease.active = false;
+        this.query.endIteration(observed);
       }
       return QUERY_DONE;
-    };
-    return {
-      next: () => {
-        if (finished) return QUERY_DONE;
-        try {
-          lease.assertReadable();
-          if (index === 0) this.refreshMatches();
-          while (index < matches.length) {
-            const match = matches[index++];
-            if (typeof match === 'number') {
-              const arch = owner.graph.archetypes[match];
-              if (arch === undefined || arch.size === 0) continue;
-              lease.generation++;
-              return {
-                done: false,
-                value: new IndexedBatch(arch.table, descriptor, lease, arch.rows, arch.size),
-              };
-            }
-            if (match === undefined || match.size === 0) continue;
-            lease.generation++;
-            return { done: false, value: new RangeBatch(match, descriptor, lease, 0, match.size) };
+    }
+
+    private finish(): IteratorResult<QueryBatch<R, W, O>> {
+      return this.close();
+    }
+
+    private advance(): IteratorResult<QueryBatch<R, W, O>> {
+      if (this.finished) return QUERY_DONE;
+      try {
+        this.lease.assertReadable();
+        if (this.index === 0) this.query.refreshMatches();
+        while (this.index < this.entries.length) {
+          const match = this.entries[this.index++];
+          if (typeof match === 'number') {
+            const arch = this.owner.graph.archetypes[match];
+            if (arch === undefined || arch.size === 0) continue;
+            this.lease.generation++;
+            return {
+              done: false,
+              value: new IndexedBatch(
+                arch.table,
+                this.descriptor,
+                this.lease,
+                arch.rows,
+                arch.size,
+              ),
+            };
           }
-          return close(upper);
-        } catch (cause) {
-          close();
-          throw cause;
+          if (match === undefined || match.size === 0) continue;
+          this.lease.generation++;
+          return {
+            done: false,
+            value: new RangeBatch(match, this.descriptor, this.lease, 0, match.size),
+          };
         }
-      },
-      return: () => close(),
-    };
-  }
+        return this.close(this.upper);
+      } catch (cause) {
+        this.close();
+        throw cause;
+      }
+    }
+  };
 
   [DERIVED_WRITER]<C extends W[number]>(
     component: C,
   ): Result<DerivedRangeWriter<R[number], C>, QuerySpanUnavailableError> {
     const reason = this.spanUnavailableReason();
     if (reason !== undefined) return err(createQuerySpanUnavailableError(reason));
+    const descriptor = this.matches.compiled.descriptor;
     return ok(
       createDerivedRangeWriter<R[number], C>(
         this.world as unknown as import('../world').World,
@@ -861,37 +1032,180 @@ class ExecutableQuery<
         {
           tables: () => {
             this.refreshMatches();
-            return this.matchedTables;
+            return this.matches.matchedTables;
           },
-          readComponents: this.compiled.descriptor.read ?? [],
-          writeComponents: this.compiled.descriptor.write ?? [],
+          readComponents: descriptor.read ?? [],
+          writeComponents: descriptor.write ?? [],
         },
       ),
     );
   }
 
-  /**
-   * One candidate buffer per query: an iteration only begins after the
-   * previous one closed (`beginIteration`), so the buffer is never shared.
-   * A typed buffer with its own count: truncating a JS array frees its
-   * backing store, so every frame would regrow it.
-   */
-  // Allocated on the first change scan: structural queries never use them.
+  private assertReadableChanges(): void {
+    if (this.isTemporal()) {
+      const error = this.worldReadError();
+      if (error !== undefined) throw error;
+    }
+  }
+
+  private worldReadError() {
+    return this.world[worldInternal].isDerivedWriteActive()
+      ? new DerivedWriteActiveError()
+      : worldPoisonedError(this.world.execution);
+  }
+
+  private iterationError(epoch: number, strict = false) {
+    const error = strict || this.isTemporal() ? this.worldReadError() : undefined;
+    if (error !== undefined) return error;
+    const current = this.world[worldInternal].getStructureEpoch();
+    return current === epoch ? undefined : createQueryIterationInvalidatedError(epoch, current);
+  }
+
+  protected assertIterationReadable(epoch: number, strict = false): void {
+    const error = this.iterationError(epoch, strict);
+    if (error !== undefined) throw error;
+  }
+
+  protected endIteration(observed?: number): void {
+    this.active = false;
+    if (observed !== undefined) {
+      this.assertReadableChanges();
+      this.commitObserved(observed);
+    }
+  }
+
+  protected beginIteration(): void {
+    this.assertReadableChanges();
+    if (this.active) throw new QueryIterationActiveError();
+    this.active = true;
+  }
+
+  protected refreshMatches(): void {
+    const graph = this.world[worldInternal].graph;
+    // A World's storage rosters only append; membership changes mutate rows
+    // within those same owners. Match each new owner once, on the route this
+    // query consumes, and keep empty matches for later row repopulation. Every
+    // query with the same descriptor content shares this monotonic roster.
+    const matches = this.matches;
+    if (matches.compiled.sparseRoute) {
+      const matchedArchetypes = matches.matchedArchetypes;
+      for (; matches.scannedStorageCount < graph.archetypes.length; matches.scannedStorageCount++) {
+        const archetype = graph.archetypes[matches.scannedStorageCount];
+        if (archetype !== undefined && this.archetypeMatches(archetype)) {
+          matchedArchetypes.push(archetype.id);
+        }
+      }
+    } else {
+      const matchedTables = matches.matchedTables;
+      for (; matches.scannedStorageCount < graph.tables.length; matches.scannedStorageCount++) {
+        const table = graph.tables[matches.scannedStorageCount];
+        if (table !== undefined && this.tableMatches(table)) matchedTables.push(table);
+      }
+    }
+  }
+
+  // Indexed loops: these run per candidate row on change-filtered iteration,
+  // where for-of would allocate an array iterator per call when not inlined.
+  private archetypeMatches(archetype: Archetype): boolean {
+    const compiled = this.matches.compiled;
+    const requiredIds = compiled.requiredIds;
+    for (let index = 0; index < requiredIds.length; index++)
+      if (!archetypeHasComponent(archetype, requiredIds[index] as ComponentId)) return false;
+    const withoutIds = compiled.withoutIds;
+    for (let index = 0; index < withoutIds.length; index++)
+      if (archetypeHasComponent(archetype, withoutIds[index] as ComponentId)) return false;
+    return true;
+  }
+
+  private tableMatches(table: Table): boolean {
+    const compiled = this.matches.compiled;
+    const requiredIds = compiled.requiredIds;
+    for (let index = 0; index < requiredIds.length; index++)
+      if (!table.storage.has(requiredIds[index] as ComponentId)) return false;
+    const withoutIds = compiled.withoutIds;
+    for (let index = 0; index < withoutIds.length; index++)
+      if (table.storage.has(withoutIds[index] as ComponentId)) return false;
+    return true;
+  }
+
+  private spanUnavailableReason(): QuerySpanUnavailableReason | undefined {
+    const compiled = this.matches.compiled;
+    if (compiled.sparseRoute) return 'sparse-component';
+    const descriptor = compiled.descriptor;
+    if ((descriptor.optional?.length ?? 0) > 0) return 'optional-data';
+    // A writable relationship source would bypass the source owner (and its
+    // materialized target/backpointer), while a target is an ECS-owned
+    // projection. Keep read-only relationship inputs usable by Scene's
+    // derived writer; only the descriptor's writable role is ineligible.
+    const write = descriptor.write;
+    if (write !== undefined) {
+      for (let index = 0; index < write.length; index++) {
+        if (relationshipRole(write[index] as Component) !== undefined) {
+          return 'relationship-component';
+        }
+      }
+    }
+    return undefined;
+  }
+}
+
+/**
+ * Temporal (`changed` / `added`) query carrying its own observation cursor and
+ * change-scan buffer. Structural queries skip these four fields completely.
+ */
+class TemporalQuery<
+  R extends readonly Component[],
+  W extends readonly Component[],
+  O extends readonly Component[],
+> extends ExecutableQuery<R, W, O> {
+  private lastObservedEpoch = 0;
   private candidates: Uint32Array = NO_CANDIDATES;
   private candidateCount = 0;
-  private readonly probeColumns: Float64Array[] = [];
+  private probeColumns: Float64Array[] | undefined;
+  private rowVisitor:
+    | {
+        reset(): void;
+        nextRow(): QueryRow<R, W, O> | undefined;
+        finish(): IteratorResult<QueryRow<R, W, O>>;
+      }
+    | undefined;
 
-  /**
-   * Changed identities in physical order, or `undefined` when the iteration
-   * must walk matched archetypes and test each row (sparse routes).
-   */
-  private changedEntityCandidates(upper: number): ChangedEntities | undefined {
-    const primary = this.compiled.changedIds[0] ?? this.compiled.addedIds[0];
-    if (primary === undefined || this.compiled.sparseRoute) return undefined;
+  /** Reuse RowIterator as the single temporal traversal, recheck, and observation authority. */
+  override forEach(visit: (row: QueryRow<R, W, O>) => void): void {
+    let cursor = this.rowVisitor;
+    if (cursor === undefined) {
+      cursor = new ExecutableQuery.RowIterator(this);
+      this.rowVisitor = cursor;
+    } else {
+      cursor.reset();
+    }
+    try {
+      for (let row = cursor.nextRow(); row !== undefined; row = cursor.nextRow()) visit(row);
+    } finally {
+      cursor.finish();
+    }
+  }
+
+  protected override isTemporal(): boolean {
+    return true;
+  }
+
+  protected override getChangedCandidates(): Uint32Array {
+    return this.candidates;
+  }
+
+  protected override commitObserved(observed: number): void {
+    this.lastObservedEpoch = observed;
+  }
+
+  protected override collectChangedCandidates(upper: number): number {
+    const compiled = this.matches.compiled;
+    const primary = compiled.changedIds[0] ?? compiled.addedIds[0];
+    if (primary === undefined || compiled.sparseRoute) return -1;
     this.candidateCount = 0;
-    if (this.hasUnchangedInput()) return NO_CHANGED_ENTITIES;
+    if (this.hasUnchangedInput()) return 0;
     this.collectMatchedRows(upper);
-    return this.candidates.subarray(0, this.candidateCount) as ChangedEntities;
+    return this.candidateCount;
   }
 
   /**
@@ -901,15 +1215,17 @@ class ExecutableQuery<
    */
   private collectMatchedRows(upper: number): void {
     this.refreshMatches();
-    const tables = this.matchedTables;
-    const changedIds = this.compiled.changedIds;
-    const addedIds = this.compiled.addedIds;
+    const matches = this.matches;
+    const tables = matches.matchedTables;
+    const changedIds = matches.compiled.changedIds;
+    const addedIds = matches.compiled.addedIds;
     const since = this.lastObservedEpoch;
     let rows = 0;
     for (let index = 0; index < tables.length; index++) rows += (tables[index] as Table).size;
     if (this.candidates.length < rows)
       this.candidates = new Uint32Array(Math.max(64, rows, this.candidates.length * 2));
-    const columns = this.probeColumns;
+    let columns = this.probeColumns;
+    if (columns === undefined) columns = this.probeColumns = [];
     const candidates = this.candidates;
     let count = 0;
     for (let index = 0; index < tables.length; index++) {
@@ -946,7 +1262,7 @@ class ExecutableQuery<
 
   private hasChangedInputComparison(bound: number, greater: boolean): boolean {
     const epochs = this.world[worldInternal].componentMutationEpochs;
-    const ids = this.compiled.changedIds;
+    const ids = this.matches.compiled.changedIds;
     for (let index = 0; index < ids.length; index++) {
       const epoch = epochs[ids[index] as ComponentId] ?? 0;
       if (greater ? epoch > bound : epoch <= bound) return true;
@@ -954,97 +1270,14 @@ class ExecutableQuery<
     return false;
   }
 
-  private hasUnchangedInput(): boolean {
+  protected override hasUnchangedInput(): boolean {
     return this.hasChangedInputComparison(this.lastObservedEpoch, false);
   }
 
   /** Called after health/derived/structure fences. Added facts are unchanged
    * under that structure fence; unrelated value writes need no revalidation. */
-  private hasFutureChangedInput(upper: number): boolean {
+  protected override hasFutureChangedInput(upper: number): boolean {
     return this.hasChangedInputComparison(upper, true);
-  }
-
-  private assertReadableChanges(): void {
-    if (this.temporal) {
-      const error = this.worldReadError();
-      if (error !== undefined) throw error;
-    }
-  }
-
-  private worldReadError() {
-    return this.world[worldInternal].isDerivedWriteActive()
-      ? new DerivedWriteActiveError()
-      : worldPoisonedError(this.world.execution);
-  }
-
-  private iterationError(epoch: number, strict = false) {
-    const error = strict || this.temporal ? this.worldReadError() : undefined;
-    if (error !== undefined) return error;
-    const current = this.world[worldInternal].getStructureEpoch();
-    return current === epoch ? undefined : createQueryIterationInvalidatedError(epoch, current);
-  }
-
-  private assertIterationReadable(epoch: number, strict = false): void {
-    const error = this.iterationError(epoch, strict);
-    if (error !== undefined) throw error;
-  }
-
-  private endIteration(observed?: number): void {
-    this.active = false;
-    if (observed !== undefined) {
-      this.assertReadableChanges();
-      this.lastObservedEpoch = observed;
-    }
-  }
-
-  private beginIteration(): void {
-    this.assertReadableChanges();
-    if (this.active) throw new QueryIterationActiveError();
-    this.active = true;
-  }
-
-  private refreshMatches(): void {
-    const graph = this.world[worldInternal].graph;
-    // A World's storage rosters only append; membership changes mutate rows
-    // within those same owners. Match each new owner once, on the route this
-    // query consumes, and keep empty matches for later row repopulation. Every
-    // query with the same descriptor content shares this monotonic roster.
-    const matches = this.matches;
-    if (this.compiled.sparseRoute) {
-      for (; matches.scannedStorageCount < graph.archetypes.length; matches.scannedStorageCount++) {
-        const archetype = graph.archetypes[matches.scannedStorageCount];
-        if (archetype !== undefined && this.archetypeMatches(archetype)) {
-          this.matchedArchetypes.push(archetype.id);
-        }
-      }
-    } else {
-      for (; matches.scannedStorageCount < graph.tables.length; matches.scannedStorageCount++) {
-        const table = graph.tables[matches.scannedStorageCount];
-        if (table !== undefined && this.tableMatches(table)) this.matchedTables.push(table);
-      }
-    }
-  }
-
-  // Indexed loops: these run per candidate row on change-filtered iteration,
-  // where for-of would allocate an array iterator per call when not inlined.
-  private archetypeMatches(archetype: Archetype): boolean {
-    const requiredIds = this.compiled.requiredIds;
-    for (let index = 0; index < requiredIds.length; index++)
-      if (!archetypeHasComponent(archetype, requiredIds[index] as ComponentId)) return false;
-    const withoutIds = this.compiled.withoutIds;
-    for (let index = 0; index < withoutIds.length; index++)
-      if (archetypeHasComponent(archetype, withoutIds[index] as ComponentId)) return false;
-    return true;
-  }
-
-  private tableMatches(table: Table): boolean {
-    const requiredIds = this.compiled.requiredIds;
-    for (let index = 0; index < requiredIds.length; index++)
-      if (!table.storage.has(requiredIds[index] as ComponentId)) return false;
-    const withoutIds = this.compiled.withoutIds;
-    for (let index = 0; index < withoutIds.length; index++)
-      if (table.storage.has(withoutIds[index] as ComponentId)) return false;
-    return true;
   }
 
   /** Changed epoch of one input on a row: its table column, or its sparse tag set. */
@@ -1060,18 +1293,19 @@ class ExecutableQuery<
     return readComponentChanged(owner.graph, owner.records, entityIndex(entity), componentId) ?? 0;
   }
 
-  private changeMatches(
+  protected override changeMatches(
     entity: EntityHandle,
     table: Table,
     row: number,
     upperBound: number,
   ): boolean {
-    const changedIds = this.compiled.changedIds;
+    const compiled = this.matches.compiled;
+    const changedIds = compiled.changedIds;
     for (let index = 0; index < changedIds.length; index++) {
       const epoch = this.changedEpoch(entity, table, row, changedIds[index] as ComponentId);
       if (epoch <= this.lastObservedEpoch || epoch > upperBound) return false;
     }
-    const addedIds = this.compiled.addedIds;
+    const addedIds = compiled.addedIds;
     for (let index = 0; index < addedIds.length; index++) {
       const componentId = addedIds[index] as ComponentId;
       const epoch =
@@ -1085,32 +1319,17 @@ class ExecutableQuery<
     const set = this.world[worldInternal].graph.sparseTags.get(componentId);
     return set?.added[sparseTagIndex(set, entity)] ?? 0;
   }
-
-  private spanUnavailableReason(): QuerySpanUnavailableReason | undefined {
-    if (this.compiled.sparseRoute) return 'sparse-component';
-    if ((this.compiled.descriptor.optional?.length ?? 0) > 0) return 'optional-data';
-    // A writable relationship source would bypass the source owner (and its
-    // materialized target/backpointer), while a target is an ECS-owned
-    // projection. Keep read-only relationship inputs usable by Scene's
-    // derived writer; only the descriptor's writable role is ineligible.
-    if ((this.compiled.descriptor.write ?? []).some((component) => relationshipRole(component))) {
-      return 'relationship-component';
-    }
-    return undefined;
-  }
 }
 
-export function createQuery<
-  const R extends readonly Component[] = readonly [],
-  const W extends readonly Component[] = readonly [],
-  const O extends readonly Component[] = readonly [],
->(
-  world: WorldQueryAccess,
-  descriptor: QueryDescriptor<R, W, O>,
-): Result<Query<R, W, O>, QueryCreationError> {
-  const matches = sharedQueryMatches(world, descriptor);
-  if (!matches.ok) return matches;
-  return ok(new ExecutableQuery<R, W, O>(world, matches.value));
+function instantiateQuery<
+  R extends readonly Component[],
+  W extends readonly Component[],
+  O extends readonly Component[],
+>(world: WorldQueryAccess, matches: QueryMatches): ExecutableQuery<R, W, O> {
+  const compiled = matches.compiled;
+  return compiled.changedIds.length > 0 || compiled.addedIds.length > 0
+    ? new TemporalQuery<R, W, O>(world, matches)
+    : new ExecutableQuery<R, W, O>(world, matches);
 }
 
 /**
@@ -1124,15 +1343,19 @@ class QueryMatches {
   readonly matchedArchetypes: ArchetypeId[] = [];
   readonly matchedTables: Table[] = [];
   scannedStorageCount = 0;
-  constructor(readonly compiled: CompiledDescriptor<Component[], Component[], Component[]>) {}
+  constructor(
+    readonly compiled: CompiledDescriptor<
+      readonly Component[],
+      readonly Component[],
+      readonly Component[]
+    >,
+  ) {}
 }
 
 const sharedMatches = new WeakMap<WorldInternal, Map<number, QueryMatches[]>>();
 
 // Allocation-free content key; equal hashes are confirmed by `sameDescriptor`.
-function descriptorHash(
-  descriptor: QueryDescriptor<Component[], Component[], Component[]>,
-): number {
+function descriptorHash(descriptor: QueryDescriptor): number {
   let hash = 0x811c9dc5;
   for (let role = 0; role < DESCRIPTOR_ROLES.length; role++) {
     const components = descriptor[DESCRIPTOR_ROLES[role] as (typeof DESCRIPTOR_ROLES)[number]];
@@ -1146,10 +1369,7 @@ function descriptorHash(
   return hash >>> 0;
 }
 
-function sameDescriptor(
-  left: QueryDescriptor<Component[], Component[], Component[]>,
-  right: QueryDescriptor<Component[], Component[], Component[]>,
-): boolean {
+function sameDescriptor(left: QueryDescriptor, right: QueryDescriptor): boolean {
   for (let role = 0; role < DESCRIPTOR_ROLES.length; role++) {
     const key = DESCRIPTOR_ROLES[role] as (typeof DESCRIPTOR_ROLES)[number];
     const a = left[key];
@@ -1162,29 +1382,33 @@ function sameDescriptor(
   return true;
 }
 
-function sharedQueryMatches(
+export function createQuery<
+  const R extends readonly Component[] = readonly [],
+  const W extends readonly Component[] = readonly [],
+  const O extends readonly Component[] = readonly [],
+>(
   world: WorldQueryAccess,
-  descriptor: QueryDescriptor<readonly Component[], readonly Component[], readonly Component[]>,
-): Result<QueryMatches, QueryCreationError> {
-  const plain = descriptor as QueryDescriptor<Component[], Component[], Component[]>;
+  descriptor: QueryDescriptor<R, W, O>,
+): Result<Query<R, W, O>, QueryCreationError> {
   const owner = world[worldInternal];
   let byHash = sharedMatches.get(owner);
   if (byHash === undefined) {
     byHash = new Map();
     sharedMatches.set(owner, byHash);
   }
-  const hash = descriptorHash(plain);
+  const hash = descriptorHash(descriptor);
   const bucket = byHash.get(hash);
   if (bucket !== undefined) {
     for (let index = 0; index < bucket.length; index++) {
       const candidate = bucket[index] as QueryMatches;
-      if (sameDescriptor(candidate.compiled.descriptor, plain)) return ok(candidate);
+      if (sameDescriptor(candidate.compiled.descriptor, descriptor))
+        return ok(instantiateQuery<R, W, O>(world, candidate));
     }
   }
-  const compiled = compileDescriptor(plain);
+  const compiled = compileDescriptor(descriptor);
   if (!compiled.ok) return compiled;
   const matches = new QueryMatches(compiled.value);
   if (bucket === undefined) byHash.set(hash, [matches]);
   else bucket.push(matches);
-  return ok(matches);
+  return ok(instantiateQuery<R, W, O>(world, matches));
 }

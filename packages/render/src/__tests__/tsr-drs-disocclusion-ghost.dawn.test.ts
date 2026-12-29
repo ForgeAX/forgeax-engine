@@ -2,6 +2,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
@@ -1057,6 +1058,7 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
   }, async () => {
     const kernel = await createOwnedHeadlessKernel();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();

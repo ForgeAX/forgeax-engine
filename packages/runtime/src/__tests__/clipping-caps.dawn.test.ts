@@ -8,7 +8,9 @@ import {
   Materials,
   MeshFilter,
   MeshRenderer,
+  TONEMAP_REINHARD_EXTENDED,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -47,7 +49,9 @@ it('caps clipped closed Standard meshes in forward and deferred, direct and GPU-
       getCurrentTexture: () => target,
     }),
   };
-  const host = renderValue(await createKernelCompatRenderer(canvas));
+  const host = renderValue(
+    await createKernelCompatRenderer(canvas, { renderPlugins: [standard3dBrowserPlugin()] }),
+  );
   const { renderer } = host;
   const errors: unknown[] = [];
   const unsubscribe = renderer.subscribe((event) => {
@@ -67,7 +71,7 @@ it('caps clipped closed Standard meshes in forward and deferred, direct and GPU-
             far: 30,
             antialias: 0,
             bloom: 0,
-            tonemap: 1,
+            tonemap: TONEMAP_REINHARD_EXTENDED,
             clearColor: [0, 0, 0, 1],
           } as never,
         },

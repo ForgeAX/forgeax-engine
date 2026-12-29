@@ -137,6 +137,29 @@ draw when either outcome publishes the same transient color subresource.
 Automatic stores can discard private samples after their last use. Explicit
 stores, later readers and subgraph barriers retain their original guarantees.
 
+### Single-joint animation on Uniform Forward
+
+The vertex packer checks the original four influence slots while building a
+skinned mesh. A mesh qualifies only if every complete row has exactly
+`[1, 0, 0, 0]` after decoding the attribute format and all four joint indices
+are nonnegative integers. Normalization and missing-data defaults cannot
+qualify a mesh. Different vertices may reference different joints. The mesh
+record keeps the maximum index. Replacing its vertex bytes clears this fact,
+and an external vertex buffer suspends its use.
+
+For ordinary Uniform triangle meshes with all four indices in [0, 254],
+the bridge uploads one 52-byte row per vertex. The first 48 bytes keep the
+surface data bit for bit. Four unsigned bytes preserve even the unused joint
+indices. The vertex program reconstructs the fixed weights. A secondary UV
+stream follows the compact rows. Joint or weight edits rebuild the layout.
+Morph targets, cluster meshes, cards, other topologies and the four-group
+scene path retain their regular layouts.
+
+The renderer selects the single-matrix program separately for each draw
+according to its linear palette and depth schedule. Shared depth and
+dual-quaternion draws can read the same compact rows with the general skin
+calculation. External deformation streams use the regular skin layout.
+
 ### Forward instance occlusion
 
 Call `host.enableOcclusionCull({ draw: true })` once to opt into indirect
@@ -188,7 +211,7 @@ for retry, so rebuilding the next view cannot mutate its pending indices.
 The volumetrics group selects the cloud row from EffectsQuality. Low disables the layer,
 Medium sets the distance to the full view budget to 25,000 m and High to 15,000 m.
 The three groups and post-processing share the 0/1/3 projection. Effects rows 2, 3 and
-Cine agree on both cloud settings. A layer can supply a positive distance in metres.
+Cine agree on both cloud settings. Set a positive `VolumetricCloudRendering.distanceToMaxSamplesMeters` on the layer entity to override the ramp distance.
 See [Volumetric Clouds](../render/features/volumetric-clouds.md) for the sampling equation,
 explicit limits and shadow inputs.
 

@@ -563,10 +563,14 @@ struct SharedTelemetry {
     shader_f16: bool,
     ray_query_caps: RayQueryCaps,
     texture_atomic64: AtomicBool,
+    float16_storage_load_mask: AtomicU32,
     rt_blas_count: AtomicU64,
     rt_compacted_blas_count: AtomicU64,
     rt_tlas_instance_count: AtomicU64,
+    rt_far_field_instance_count: AtomicU64,
     rt_triangle_count: AtomicU64,
+    surface_cache_stats: Mutex<crate::surface_cache::SurfaceCacheStats>,
+    skinned_rt_stats: Mutex<crate::rt_skinning::SkinnedRtStats>,
     next_async_readback_ticket: AtomicU32,
     completed_buffer_readbacks: Mutex<HashMap<u32, Result<Vec<u8>, String>>>,
 }
@@ -587,6 +591,7 @@ impl SharedTelemetry {
         shader_f16: bool,
         ray_query_caps: RayQueryCaps,
         texture_atomic64: bool,
+        float16_storage_load_mask: u32,
     ) -> Arc<Self> {
         Arc::new(Self {
             submitted_frames: AtomicU64::new(0),
@@ -649,10 +654,14 @@ impl SharedTelemetry {
             shader_f16,
             ray_query_caps,
             texture_atomic64: AtomicBool::new(texture_atomic64),
+            float16_storage_load_mask: AtomicU32::new(float16_storage_load_mask),
             rt_blas_count: AtomicU64::new(0),
             rt_compacted_blas_count: AtomicU64::new(0),
             rt_tlas_instance_count: AtomicU64::new(0),
+            rt_far_field_instance_count: AtomicU64::new(0),
             rt_triangle_count: AtomicU64::new(0),
+            surface_cache_stats: Mutex::new(crate::surface_cache::SurfaceCacheStats::default()),
+            skinned_rt_stats: Mutex::new(crate::rt_skinning::SkinnedRtStats::default()),
             next_async_readback_ticket: AtomicU32::new(0x8000_0001),
             completed_buffer_readbacks: Mutex::new(HashMap::new()),
         })
@@ -730,6 +739,7 @@ impl DedicatedNativeRenderThread {
             executor.supports_shader_f16(),
             executor.ray_query_caps(),
             executor.supports_texture_atomic64(),
+            executor.float16_storage_load_mask(),
         );
         let handles = ResourceHandlePools::new();
         let shader_compiler = executor.shader_compiler();
@@ -760,6 +770,8 @@ impl DedicatedNativeRenderThread {
                                 pass_timing_tracker.reset();
                                 let atomic64 = executor.supports_texture_atomic64();
                                 tel.texture_atomic64.store(atomic64, Ordering::Relaxed);
+                                let loads = executor.float16_storage_load_mask();
+                                tel.float16_storage_load_mask.store(loads, Ordering::Relaxed);
                                 tel.device_generation.store(gen, Ordering::Relaxed);
                                 tel.recovery_count
                                     .store(executor.recovery_count(), Ordering::Relaxed);
@@ -772,7 +784,14 @@ impl DedicatedNativeRenderThread {
                                 tel.rt_blas_count.store(0, Ordering::Relaxed);
                                 tel.rt_compacted_blas_count.store(0, Ordering::Relaxed);
                                 tel.rt_tlas_instance_count.store(0, Ordering::Relaxed);
+                                tel.rt_far_field_instance_count.store(0, Ordering::Relaxed);
                                 tel.rt_triangle_count.store(0, Ordering::Relaxed);
+                                if let Ok(mut sc) = tel.surface_cache_stats.lock() {
+                                    *sc = Default::default();
+                                }
+                                if let Ok(mut sk) = tel.skinned_rt_stats.lock() {
+                                    *sk = Default::default();
+                                }
                                 if let Ok(mut map) = tel.completed_buffer_readbacks.lock() {
                                     map.clear();
                                 }
@@ -782,13 +801,21 @@ impl DedicatedNativeRenderThread {
                                     target.pass_timing_tracker.reset();
                                     target.executor = executor.offscreen();
                                     target.telemetry.texture_atomic64.store(atomic64, Ordering::Relaxed);
+                                    target.telemetry.float16_storage_load_mask.store(loads, Ordering::Relaxed);
                                     target.telemetry.device_generation.store(gen, Ordering::Relaxed);
                                     target.telemetry.gpu_memory_bytes.store(0, Ordering::Relaxed);
                                     target.telemetry.pool_memory_bytes.store(0, Ordering::Relaxed);
                                     target.telemetry.rt_blas_count.store(0, Ordering::Relaxed);
                                     target.telemetry.rt_compacted_blas_count.store(0, Ordering::Relaxed);
                                     target.telemetry.rt_tlas_instance_count.store(0, Ordering::Relaxed);
+                                    target.telemetry.rt_far_field_instance_count.store(0, Ordering::Relaxed);
                                     target.telemetry.rt_triangle_count.store(0, Ordering::Relaxed);
+                                    if let Ok(mut sc) = target.telemetry.surface_cache_stats.lock() {
+                                        *sc = Default::default();
+                                    }
+                                    if let Ok(mut sk) = target.telemetry.skinned_rt_stats.lock() {
+                                        *sk = Default::default();
+                                    }
                                     if let Ok(mut map) =
                                         target.telemetry.completed_buffer_readbacks.lock()
                                     {
@@ -888,12 +915,6 @@ impl DedicatedNativeRenderThread {
                                         &vertex_bytes,
                                         index_bytes.as_deref(),
                                     );
-                                    if !desc.vertex_streams.is_empty() {
-                                        executor.set_mesh_vertex_streams(
-                                            id,
-                                            desc.vertex_streams.clone(),
-                                        );
-                                    }
                                 });
                             finish_resource_create(
                                 res,
@@ -942,9 +963,14 @@ impl DedicatedNativeRenderThread {
                                     vertex_count: s.vertex_count,
                                 })
                                 .collect();
-                            if let Err(err) = core.update_mesh_submeshes(id, converted) {
-                                if let Ok(mut slot) = tel.last_async_error.lock() {
-                                    *slot = Some(format!("{err:?}"));
+                            match core.update_mesh_submeshes(id, converted) {
+                                Ok(()) => {
+                                    executor.invalidate_mesh_submeshes(id);
+                                }
+                                Err(err) => {
+                                    if let Ok(mut slot) = tel.last_async_error.lock() {
+                                        *slot = Some(format!("{err:?}"));
+                                    }
                                 }
                             }
                         }
@@ -1643,10 +1669,20 @@ impl DedicatedNativeRenderThread {
                                                 accel_stats.tlas_instance_count as u64,
                                                 Ordering::Relaxed,
                                             );
+                                            tel.rt_far_field_instance_count.store(
+                                                accel_stats.far_field_instance_count as u64,
+                                                Ordering::Relaxed,
+                                            );
                                             tel.rt_triangle_count.store(
                                                 accel_stats.triangle_count as u64,
                                                 Ordering::Relaxed,
                                             );
+                                            if let Ok(mut sc) = tel.surface_cache_stats.lock() {
+                                                *sc = executor.surface_cache_stats();
+                                            }
+                                            if let Ok(mut sk) = tel.skinned_rt_stats.lock() {
+                                                *sk = executor.scene_accel_skinned_stats();
+                                            }
                                             harvest_buffer_readbacks(executor, tel);
                                             completion.reply_once(|| Ok(receipt(executed_passes, exec_ns)));
                                             Ok(())
@@ -1846,6 +1882,7 @@ impl DedicatedNativeRenderThread {
             self.telemetry.shader_f16,
             self.telemetry.ray_query_caps,
             self.telemetry.texture_atomic64.load(Ordering::Relaxed),
+            self.telemetry.float16_storage_load_mask.load(Ordering::Relaxed),
         );
         let gate = Arc::new((Mutex::new(0), Condvar::new()));
         let handles = ResourceHandlePools::new();
@@ -2885,6 +2922,7 @@ impl DedicatedNativeRenderThread {
             shader_f16: self.telemetry.shader_f16,
             ray_query: self.telemetry.ray_query_caps.supported,
             texture_atomic64: self.telemetry.texture_atomic64.load(Ordering::Relaxed),
+            float16_storage_load_mask: self.telemetry.float16_storage_load_mask.load(Ordering::Relaxed),
             max_blas_primitive_count: self.telemetry.ray_query_caps.max_blas_primitive_count,
             supports_fused_native_ui_bg: cfg!(feature = "vello-gpu"),
             max_blas_geometry_count: self.telemetry.ray_query_caps.max_blas_geometry_count,
@@ -2898,10 +2936,26 @@ impl DedicatedNativeRenderThread {
                 .telemetry
                 .rt_tlas_instance_count
                 .load(Ordering::Relaxed) as u32,
+            rt_far_field_instance_count: self
+                .telemetry
+                .rt_far_field_instance_count
+                .load(Ordering::Relaxed) as u32,
             rt_triangle_count: self
                 .telemetry
                 .rt_triangle_count
                 .load(Ordering::Relaxed) as u32,
+            surface_cache: self
+                .telemetry
+                .surface_cache_stats
+                .lock()
+                .map(|g| *g)
+                .unwrap_or_default(),
+            skinned_rt: self
+                .telemetry
+                .skinned_rt_stats
+                .lock()
+                .map(|g| *g)
+                .unwrap_or_default(),
         }
     }
 }
@@ -2992,8 +3046,9 @@ mod opt7_tests {
                         is_uint32_index: false,
                         topology: 0,
                         submeshes: Vec::new(),
-                    vertex_streams: Vec::new(),
+                        vertex_streams: Vec::new(),
                         label: None,
+                        ..Default::default()
                     },
                     vec![0u8; 36],
                     Some(vec![0u8; 6]),
@@ -3083,6 +3138,7 @@ mod opt7_tests {
                     submeshes: Vec::new(),
                     vertex_streams: Vec::new(),
                     label: None,
+                    ..Default::default()
                 },
                 vec![0u8; 36],
                 None,
@@ -3101,8 +3157,9 @@ mod opt7_tests {
                 is_uint32_index: false,
                 topology: 0,
                 submeshes: Vec::new(),
-                    vertex_streams: Vec::new(),
+                vertex_streams: Vec::new(),
                 label: None,
+                ..Default::default()
             },
             vertex_bytes: vec![0u8; 36],
             index_bytes: None,

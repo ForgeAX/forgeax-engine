@@ -46,7 +46,7 @@ describe('animation target source boundary', () => {
       "const skinJoints = readRenderArrayView(world, entity, skinComp, 'joints');",
     );
     expect(membership).not.toMatch(/row\.get\(skinComponent\)|world\.get\([^)]*,\s*Skin\b/);
-    expect(membership).toContain('joints: Object.freeze(Array.from(skinJoints, Number))');
+    expect(membership).toContain('joints: skinJoints');
     expect(jointWiring).toContain('Skin');
     expect(jointWiring).toContain('joints');
   });

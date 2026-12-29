@@ -1,5 +1,5 @@
 import type { AssetsJob } from '@forgeax/engine-modeling/tools';
-import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { AssetGuid } from '@forgeax/engine-pack/source';
 import { Materials } from '@forgeax/engine-render';
 import { type Asset, type MeshAsset, ok, type TextureAsset } from '@forgeax/engine-types';

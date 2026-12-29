@@ -137,7 +137,32 @@ fn try_autoload_vfs_aot_spirv_pack() {
 }
 
 #[cfg(feature = "render")]
+struct StderrErrorLogger;
+
+impl log::Log for StderrErrorLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Error
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("[forgeax-native:error] {}: {}", record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static STDERR_ERROR_LOGGER: StderrErrorLogger = StderrErrorLogger;
+
+pub(crate) fn init_native_error_logger() {
+    if log::set_logger(&STDERR_ERROR_LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Error);
+    }
+}
+
 pub fn kernel_create(max_in_flight: u32, window_options_json: &str) -> Result<u64, String> {
+    init_native_error_logger();
     #[cfg(any(target_os = "android", target_os = "linux"))]
     try_autoload_vfs_aot_spirv_pack();
     let depth = max_in_flight.max(1) as usize;
@@ -3824,7 +3849,40 @@ mod kernel_stats_wire_tests {
             adapter_driver: "Qualcomm".to_owned(),
             adapter_driver_info: "512.744.0".to_owned(),
             texture_atomic64: true,
+            rt_far_field_instance_count: 7,
             rt_triangle_count: 99,
+            surface_cache: forgeax_render_kernel_wgpu::SurfaceCacheStats {
+                atlas_size: 2048,
+                mesh_cards_count: 12,
+                cards_count: 72,
+                pages_count: 18,
+                captured_this_frame: 4,
+                culled_cards: 2,
+                downgraded_cards: 1,
+                evicted_pages: 0,
+                feedback_requests_received: 5,
+                feedback_hires_upgrades: 2,
+                feedback_hires_downgrades: 1,
+                exposure_epoch_recaches: 1,
+                occupied_texels: 1024,
+                total_texels: 4096,
+                estimated_atlas_vram_bytes: 8_388_608,
+                atlas_occupancy: 0.25,
+                oversubscribed: true,
+            },
+            skinned_rt: forgeax_render_kernel_wgpu::SkinnedRtStats {
+                active_pose_count: 3,
+                skinned_vb_bytes: 65536,
+                total_vertex_dispatches: 10,
+                total_triangle_dispatches: 11,
+                total_dynamic_blas_builds: 2,
+                total_blas_refits: 8,
+                total_periodic_rebuilds: 1,
+                total_raw_tri_dispatches: 4,
+                total_wpo_dispatches: 3,
+                total_dynamic_blas_skipped: 1,
+                total_dynamic_primitives_skipped: 256,
+            },
             ..Default::default()
         };
         let v = serde_json::to_value(&stats).expect("serialize NativeThreadStats");
@@ -3847,7 +3905,15 @@ mod kernel_stats_wire_tests {
         assert_eq!(v["gpuPoolTextureCount"], 12);
         assert_eq!(v["frameBgCacheLen"], 8);
         assert_eq!(v["surfaceFormat"], "bgra8unorm");
+        assert_eq!(v["rtFarFieldInstanceCount"], 7);
         assert_eq!(v["rtTriangleCount"], 99);
+        assert_eq!(v["surfaceCache"]["atlasSize"], 2048);
+        assert_eq!(v["surfaceCache"]["meshCardsCount"], 12);
+        assert_eq!(v["surfaceCache"]["oversubscribed"], true);
+        assert_eq!(v["surfaceCache"]["atlasOccupancy"], 0.25);
+        assert_eq!(v["skinnedRt"]["activePoseCount"], 3);
+        assert_eq!(v["skinnedRt"]["totalBlasRefits"], 8);
+        assert_eq!(v["skinnedRt"]["totalDynamicPrimitivesSkipped"], 256);
     }
 }
 

@@ -1,4 +1,5 @@
 import { TONEMAP_SHADER_MODE } from '@forgeax/engine-shader';
+import { AUTO_EXPOSURE_DEFAULT_BIAS_EV } from '@forgeax/engine-shader/kernel-srp';
 import {
   type AssetHandle,
   ClippingContractError,
@@ -14,12 +15,7 @@ import {
   type Result,
   type TextureFormat,
 } from '@forgeax/engine-types';
-import {
-  AUTO_EXPOSURE_DEFAULT_BIAS_EV,
-  BLOOM_QUALITY_HIGH,
-  BLOOM_QUALITY_LOW,
-  BLOOM_QUALITY_MEDIUM,
-} from '../../core-index.js';
+import { BLOOM_QUALITY_HIGH, BLOOM_QUALITY_LOW, BLOOM_QUALITY_MEDIUM } from '../../core-index.js';
 import { createGpuUiRaster as createKernelGpuUiRaster, type UiRetire } from '../ui-raster.js';
 import type { Antialias } from './color-space.js';
 import {
@@ -284,12 +280,13 @@ export type Tonemap =
   | 'aces-filmic'
   | 'agx'
   | 'neutral';
-export const TONEMAP_FILMIC = TONEMAP_SHADER_MODE.filmic;
+// Native engine tonemap IDs occupy the low block (`0 = none`, `1 = filmic`, `2..15` reserved).
 export const TONEMAP_NONE = TONEMAP_SHADER_MODE.none;
-// Existing authored curve codes are independent of Three.js renderer constants.
-export const TONEMAP_REINHARD_EXTENDED = TONEMAP_SHADER_MODE.reinhardExtended;
-export const TONEMAP_REINHARD = TONEMAP_SHADER_MODE.reinhard;
+export const TONEMAP_FILMIC = TONEMAP_SHADER_MODE.filmic;
+// Compatibility tonemap IDs mapped by `@forgeax/engine/three` start at `16`.
 export const TONEMAP_LINEAR = TONEMAP_SHADER_MODE.linear;
+export const TONEMAP_REINHARD = TONEMAP_SHADER_MODE.reinhard;
+export const TONEMAP_REINHARD_EXTENDED = TONEMAP_SHADER_MODE.reinhardExtended;
 export const TONEMAP_CINEON = TONEMAP_SHADER_MODE.cineon;
 export const TONEMAP_ACES_FILMIC = TONEMAP_SHADER_MODE.acesFilmic;
 export const TONEMAP_AGX = TONEMAP_SHADER_MODE.agx;
@@ -321,6 +318,19 @@ export function resolveCameraAntialias(cameraAntialias: number, defaultAntialias
     ? (defaultAntialias ?? ANTIALIAS_NONE)
     : cameraAntialias;
 }
+const TSR_PRESETS = ['low', 'medium', 'high', 'epic'] as const;
+export function cameraTsrPreset(quality = -1) {
+  if (quality === -1) return undefined;
+  const preset = TSR_PRESETS[quality];
+  if (preset !== undefined) return preset;
+  throw createCameraError(
+    'camera-antialias-invalid',
+    'tsrQuality',
+    quality,
+    '-1 or an integer from 0 to 3',
+    'inherit host settings or select low, medium, high or epic TSR',
+  );
+}
 export const TRANSPARENCY_SORTED = 0;
 export const TRANSPARENCY_WEIGHTED_BLENDED = 1;
 export type BloomEnabled = 'off' | 'on';
@@ -330,6 +340,17 @@ export type BloomQuality =
   | typeof BLOOM_QUALITY_LOW
   | typeof BLOOM_QUALITY_MEDIUM
   | typeof BLOOM_QUALITY_HIGH;
+export function gaussianBloomTier(tier = -1) {
+  if (tier === -1) return undefined;
+  if (tier === 0 || tier === 1 || tier === 2 || tier === 3) return tier;
+  throw createCameraError(
+    'camera-bloom-invalid',
+    'bloomGaussianTier',
+    tier,
+    '-1 or an integer from 0 to 3',
+    'choose the regular pyramid or a Gaussian bloom tier',
+  );
+}
 export function bloomQualityFromF32(quality: number): BloomQuality {
   if (
     quality === BLOOM_QUALITY_LOW ||
@@ -639,6 +660,7 @@ export const REFLECTION_PROBE_UPDATE_ON_CHANGE = 1;
 
 export interface LensEffectsDataLike {
   vignetteIntensity: number;
+  vignetteCosineFourth?: boolean;
   vignetteRadius: number;
   vignetteSoftness: number;
   vignetteColor: Float32Array;
@@ -1217,6 +1239,7 @@ export function cameraLensProjection<TMat extends Float32Array>(
     readonly aspect: number;
     readonly near: number;
     readonly far: number;
+    readonly infiniteFarPlane?: boolean;
     readonly orthoLeft: number;
     readonly orthoRight: number;
     readonly orthoTop: number;
@@ -1242,14 +1265,19 @@ export function cameraLensProjection<TMat extends Float32Array>(
       tanUp: camera.orthoTop,
       tanDown: camera.orthoBottom,
     };
-    asymmetricPerspectiveReverseZ(out, tangents, camera.near, camera.far);
+    asymmetricPerspectiveReverseZ(
+      out,
+      tangents,
+      camera.near,
+      camera.infiniteFarPlane ? Infinity : camera.far,
+    );
   } else {
     perspectiveReverseZ(
       out,
       validateCameraPerspectiveFov(camera.fov),
       camera.aspect,
       camera.near,
-      camera.far,
+      camera.infiniteFarPlane ? Infinity : camera.far,
     );
   }
   const [x, y] = [camera.projectionOffset?.[0] ?? 0, camera.projectionOffset?.[1] ?? 0];
@@ -1835,8 +1863,8 @@ export const DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS: LightFunctionAtlasSettingsDa
   enabled: true,
   format: 'rgba8unorm',
   edgeSize: 4,
-  slotResolution: 128,
-  supersample: false,
+  slotResolution: 256,
+  supersample: true,
   deferredUsesAtlas: true,
   debugPreview: false,
   debugPreviewLayout: DEFAULT_LIGHT_FUNCTION_ATLAS_DEBUG_PREVIEW_LAYOUT,
@@ -1944,7 +1972,7 @@ export const EMPTY_LIGHT_FUNCTION_ATLAS_STATS: LightFunctionAtlasStatsData = Obj
   screenSpaceCount: 0,
   degraded: false,
   enabled: true,
-  supersample: false,
+  supersample: DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS.supersample,
   deferredUsesAtlas: true,
   format: DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS.format,
   edgeSize: DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS.edgeSize,
@@ -1959,9 +1987,11 @@ export const EMPTY_LIGHT_FUNCTION_ATLAS_STATS: LightFunctionAtlasStatsData = Obj
 });
 
 export type CameraBuilderCommonOpts<TPostEffects = unknown, TLut = unknown, TGenLut = unknown> = {
-  [K in 'temperature' | 'tint' | 'colorLutStrength' | 'near' | 'far']?: number;
+  [K in 'temperature' | 'tint' | 'colorLutStrength' | 'near' | 'far' | 'outputGamma']?: number;
 } & {
   exposure?: CameraExposure;
+  tsrQuality?: -1 | 0 | 1 | 2 | 3;
+  bloomGaussianTier?: -1 | 0 | 1 | 2 | 3;
   colorLut?: TLut;
   generatedColorLut?: TGenLut;
   projectionOffset?: readonly [number, number];
@@ -1981,6 +2011,7 @@ export function buildCameraBasePod<
   const offsetSource = opts.projectionOffset ?? defaults.projectionOffset;
   assertCameraProjectionOffset(offsetSource);
   const expCols = cameraExposureColumns(exposure);
+  cameraTsrPreset(opts.tsrQuality);
   return {
     ...defaults,
     postEffects: [...((opts.postEffects as readonly unknown[] | undefined) ?? [])],
@@ -1990,6 +2021,9 @@ export function buildCameraBasePod<
     ...(opts.postProcessing === undefined ? {} : { postProcessing: opts.postProcessing }),
     projectionOffset: new Float32Array(offsetSource),
     ...expCols,
+    tsrQuality: opts.tsrQuality ?? -1,
+    bloomGaussianTier: opts.bloomGaussianTier ?? -1,
+    outputGamma: opts.outputGamma ?? 0,
     rangeEv: new Float32Array(expCols.rangeEv),
     rates: new Float32Array(expCols.rates),
     temperature,

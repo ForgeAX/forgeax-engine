@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { resolveCloudSkyRadiance } from '../syncer/host-driver';
 
-describe('resolveCloudSkyRadiance (UE 5.9 GetSkySHDiffuseSimple alignment)', () => {
+describe('resolveCloudSkyRadiance (UE 5.10 GetSkySHDiffuseSimple alignment)', () => {
   it('reads isotropic SH DC radiance scaled by cube tint and intensity when Skylight equirect SH is bound', () => {
     const sh = new Float32Array(28);
     sh[3] = 0.08;

@@ -278,3 +278,56 @@ fn a_burst_of_retirements_compacts_once_and_preserves_the_same_handles() {
         assert!(key.owner == PreviousObjects(groups[*slot] as u64));
     }
 }
+
+#[test]
+fn mesh_index_and_sampler_retirements_evict_matching_entries_only() {
+    let ib42 = binding(BINDING_KIND_MESH_IB, 42);
+    let ib43 = binding(BINDING_KIND_MESH_IB, 43);
+    let vb42 = binding(BINDING_KIND_MESH_VB, 42);
+    let smp7 = binding(BINDING_KIND_SAMPLER, 7);
+    let smp8 = binding(BINDING_KIND_SAMPLER, 8);
+    let mat_ubo = binding(BINDING_KIND_MATERIAL_SLOT, 1);
+    let mat_non_ubo = FrameBindingEntry {
+        offset: 2,
+        ..binding(BINDING_KIND_MATERIAL_SLOT, 1)
+    };
+    let (mut groups, mut index) = fixture(vec![
+        vec![ib42],
+        vec![ib43],
+        vec![vb42],
+        vec![smp7],
+        vec![smp8],
+        vec![mat_ubo],
+        vec![mat_non_ubo],
+    ]);
+
+    let mut retired = FrameBindingRetirements::default();
+    retired.mesh_indices.push(42);
+    retired.flush(&mut groups, &mut index);
+    assert_eq!(groups, [1, 2, 3, 4, 5, 6]);
+    assert!(retired.mesh_indices.is_empty());
+
+    retired.samplers.push(7);
+    retired.flush(&mut groups, &mut index);
+    assert_eq!(groups, [1, 2, 4, 5]);
+    assert!(retired.samplers.is_empty());
+    assert_eq!(groups.len(), index.len());
+    for (key, slot) in &index {
+        assert!(key.owner == PreviousObjects(groups[*slot] as u64));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rt_tex_table_pads_full_array_on_metal_even_with_partially_bound_feature() {
+    assert_eq!(
+        rt_tex_table_target_len(true, "Metal", 64),
+        crate::scene_accel::SCENE_RT_TEX_TABLE_SIZE
+    );
+    assert_eq!(rt_tex_table_target_len(true, "Vulkan", 64), 64);
+    assert_eq!(rt_tex_table_target_len(true, "Dx12", 0), 1);
+    assert_eq!(
+        rt_tex_table_target_len(false, "Vulkan", 64),
+        crate::scene_accel::SCENE_RT_TEX_TABLE_SIZE
+    );
+}

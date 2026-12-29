@@ -6,7 +6,7 @@
  */
 import { writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
-import { type Model, model } from '@forgeax/engine-modeling';
+import { type Model, model } from '@forgeax/engine-modeling/edit';
 import { BRACKET_DEFAULTS, buildBracket } from './bracket/bracket.ts';
 import { buildCrate } from './crate/crate.ts';
 import { buildForearm } from './forearm/forearm.ts';

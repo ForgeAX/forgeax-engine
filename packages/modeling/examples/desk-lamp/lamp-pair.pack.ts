@@ -1,5 +1,5 @@
 import { AssetGuid, definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import type { MeshAsset } from '@forgeax/engine-types';
 
 const LAMP = AssetGuid.derive(definePackageId('01900000-0000-7000-8000-0000000c0002'), 'mesh/lamp');

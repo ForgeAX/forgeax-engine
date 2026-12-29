@@ -2,6 +2,7 @@ import {
   ANTIALIAS_FXAA,
   ANTIALIAS_MSAA,
   ANTIALIAS_MSAA_FXAA,
+  ANTIALIAS_TSR,
   DEFAULT_STANDARD_PROFILE,
   type Renderer,
   type RenderProfile,
@@ -290,5 +291,100 @@ describe('Browser host platform detection & mobile WebGL2 default antialias poli
     expect(resolvedExplicit?.renderPath).toBe('deferred');
     expect(resolvedExplicit?.ambientOcclusion?.enabled).toBe(true);
     expect(resolvedExplicit?.ambientOcclusion?.maxQuality).toBe(100);
+  });
+
+  it('degrades inherited desktop defaults on hardware WebGPU when optional render plugins are absent while preserving explicit author requests', () => {
+    const makeHardwareRenderer = (installedPluginSlots: readonly string[]) => {
+      const setProfile = vi.fn(() => ok(undefined));
+      const renderer = {
+        inspect: () => ({
+          capabilities: { backendKind: 'webgpu' },
+          installedPluginSlots,
+          deviceInfo: {
+            deviceGeneration: 0,
+            adapterInfo: {
+              vendor: 'apple',
+              architecture: 'metal-3',
+              device: 'Apple M4 Pro',
+              description: 'Apple M4 Pro',
+              isFallbackAdapter: false,
+            },
+          },
+        }),
+        setProfile,
+      } as unknown as Renderer;
+      return { renderer, setProfile };
+    };
+
+    const desktopHigh = makeStartupPlan({ platform: 'macos', runtime: 'browser' }, {});
+    expect(desktopHigh.rendering.profile.renderPath).toBe('deferred');
+    expect(desktopHigh.rendering.profile.ambientOcclusion.enabled).toBe(true);
+    expect(desktopHigh.rendering.profile.defaultAntialias).toBe(ANTIALIAS_TSR);
+    expect(desktopHigh.sources['rendering.renderPath']).toBe('default-render-path.high');
+
+    // Empty-like hardware WebGPU host (only debug-draw, no deferred/ssao/hzb/tsr/taa):
+    // inherited defaults degrade cleanly without crashing frame 0.
+    const emptyHw = makeHardwareRenderer(['debug-draw']);
+    const resolvedEmpty = resolveRenderProfileForRenderer(emptyHw.renderer, desktopHigh);
+    expect(resolvedEmpty?.renderPath).toBe('forward');
+    expect(resolvedEmpty?.ambientOcclusion.enabled).toBe(false);
+    expect(resolvedEmpty?.defaultAntialias).toBe(ANTIALIAS_FXAA);
+    syncRendererStartupProfileForBackend(emptyHw.renderer, desktopHigh);
+    expect(emptyHw.setProfile).toHaveBeenCalledTimes(1);
+
+    // Full-plugin hardware WebGPU host keeps desktop high deferred + SSAO + TSR untouched.
+    const fullHw = makeHardwareRenderer(['deferred', 'hzb', 'ssao', 'tsr']);
+    const resolvedFull = resolveRenderProfileForRenderer(fullHw.renderer, desktopHigh);
+    expect(resolvedFull?.renderPath).toBe('deferred');
+    expect(resolvedFull?.ambientOcclusion.enabled).toBe(true);
+    expect(resolvedFull?.defaultAntialias).toBe(ANTIALIAS_TSR);
+    syncRendererStartupProfileForBackend(fullHw.renderer, desktopHigh);
+    expect(fullHw.setProfile).not.toHaveBeenCalled();
+
+    // Missing hzb disables inherited SSAO even when ssao slot alone is present;
+    // taa slot preserves inherited TSR fallback path.
+    const partialHw = makeHardwareRenderer(['deferred', 'ssao', 'taa']);
+    const resolvedPartial = resolveRenderProfileForRenderer(partialHw.renderer, desktopHigh);
+    expect(resolvedPartial?.renderPath).toBe('deferred');
+    expect(resolvedPartial?.ambientOcclusion.enabled).toBe(false);
+    expect(resolvedPartial?.defaultAntialias).toBe(ANTIALIAS_TSR);
+
+    // Explicit author renderPath, renderPathByPreset, ambientOcclusion, and defaultAntialias
+    // are NEVER silently downgraded even when their plugins are absent, so the kernel
+    // surfaces an explicit capability diagnostic.
+    const explicitRenderPath = makeStartupPlan(
+      { platform: 'macos', runtime: 'browser' },
+      { settings: { rendering: { renderPath: 'deferred' } } },
+    );
+    expect(resolveRenderProfileForRenderer(emptyHw.renderer, explicitRenderPath)?.renderPath).toBe(
+      'deferred',
+    );
+
+    const explicitPresetPath = makeStartupPlan(
+      { platform: 'macos', runtime: 'browser' },
+      { renderPathByPreset: { high: 'deferred' } },
+    );
+    expect(resolveRenderProfileForRenderer(emptyHw.renderer, explicitPresetPath)?.renderPath).toBe(
+      'deferred',
+    );
+
+    const explicitRequirements = makeStartupPlan(
+      { platform: 'macos', runtime: 'browser' },
+      {
+        settings: {
+          rendering: {
+            ambientOcclusion: { enabled: true },
+            defaultAntialias: ANTIALIAS_TSR,
+          },
+        },
+      },
+    );
+    const resolvedExplicitReq = resolveRenderProfileForRenderer(
+      emptyHw.renderer,
+      explicitRequirements,
+    );
+    expect(resolvedExplicitReq?.renderPath).toBe('forward');
+    expect(resolvedExplicitReq?.ambientOcclusion.enabled).toBe(true);
+    expect(resolvedExplicitReq?.defaultAntialias).toBe(ANTIALIAS_TSR);
   });
 });

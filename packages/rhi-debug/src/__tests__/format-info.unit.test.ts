@@ -83,3 +83,25 @@ describe('formatInfo', () => {
     }
   });
 });
+
+it('shrinks volume depth per mip without dropping any array layers', () => {
+  // The Lightning volume in CloudDemo is 64 cubed with seven single-byte levels.
+  const volume = computeTextureLayout('r8unorm', 64, 64, 64, 7, '3d');
+  const array = computeTextureLayout('r8unorm', 64, 64, 64, 7, '2d');
+  expect(volume?.slices).toHaveLength(127);
+  expect(array?.slices).toHaveLength(448);
+  expect(volume?.totalBytes).toBe(299593);
+  const odd = computeTextureLayout('bc3-rgba-unorm', 8, 4, 5, 4, '3d');
+  expect(odd?.slices.map((s) => [s.layer, s.mip, s.byteOffset])).toEqual([
+    [0, 0, 0],
+    [0, 1, 32],
+    [0, 2, 48],
+    [0, 3, 64],
+    [1, 0, 80],
+    [1, 1, 112],
+    [2, 0, 128],
+    [3, 0, 160],
+    [4, 0, 192],
+  ]);
+  expect(odd?.totalBytes).toBe(224);
+});

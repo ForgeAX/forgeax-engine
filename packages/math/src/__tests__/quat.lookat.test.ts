@@ -100,4 +100,14 @@ describe('quat.fromLookAt', () => {
     const len = Math.hypot(q[0] as number, q[1] as number, q[2] as number, q[3] as number);
     expect(len).toBeCloseTo(1, 4);
   });
+
+  it('matches hand-wired chain on collinear Z fallback and supports aliased output', () => {
+    const zUp = quat.fromLookAt(quat.create(), [0, 0, 5], [0, 0, 0], [0, 0, 1]);
+    expect(sameRotation(zUp, handWired([0, 0, 5], [0, 0, 0], [0, 0, 1]))).toBe(true);
+    const eye = new Float32Array([-2.5, 4.5, 9, 1]);
+    const expected = quat.fromLookAt(quat.create(), eye, [0, 0, 0], [0, 1, 0]);
+    const aliased = quat.fromLookAt(eye as unknown as quat.Quat, eye, [0, 0, 0], [0, 1, 0]);
+    expect(aliased).toBe(eye);
+    expect(sameRotation(aliased, expected)).toBe(true);
+  });
 });

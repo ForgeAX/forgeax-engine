@@ -10,6 +10,7 @@ import {
   VolumetricFog,
   VolumetricFogSamplingValue,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
@@ -59,6 +60,7 @@ it.each([
     const validation = collectWebGpuValidationErrors();
     const { renderer, assets } = value(
       await createKernelCompatRenderer(canvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         ...recording.options,
         ...(mode === 'publication' ? { publicationSource: identity } : {}),
         bundler: { shaderManifestUrl: '/shaders/manifest.json' },

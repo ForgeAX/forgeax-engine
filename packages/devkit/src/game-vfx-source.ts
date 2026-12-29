@@ -1,3 +1,9 @@
+/** Inert stub emitted in production builds when the project closure uses no VFX. */
+export const emptyGameVfxSource = `export function createGameVfx() {
+  return undefined;
+}
+`;
+
 /** One native VFX assembly is constructed independently in each execution realm. */
 export const gameVfxSource = `import { createVfxRuntimeHost } from '@forgeax/engine/vfx/render';
 import { ParticleEffectPlayer } from '@forgeax/engine/vfx';

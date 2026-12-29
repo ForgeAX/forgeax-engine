@@ -5,6 +5,7 @@ import {
   CANONICAL_ATTRIBUTE_KEYS,
   defaultFormatForKey,
 } from '@forgeax/modeling-kernel/geometry';
+
 // @forgeax/engine-runtime - Vertex attribute layout SSOT (14-key closed set
 // to GPUVertexBufferLayout derived function).
 //
@@ -39,10 +40,6 @@ import {
 // feat-20260629-multi-uv-set-support m3-w4: uv1..uv7 + clamp-to-last alias (D-1).
 
 import {
-  MESH_BIN_SKIN_WEIGHT_UNORM8 as SKIN_WEIGHT_UNORM8,
-  MESH_BIN_SKIN_WEIGHT_UNORM16 as SKIN_WEIGHT_UNORM16,
-} from '@forgeax/engine-pack/mesh-bin-contract';
-import {
   ASSET_ERROR_HINTS,
   AssetError,
   err,
@@ -52,6 +49,10 @@ import {
   type VertexAttributePackDetail,
   type VertexAttributeStorage,
 } from '@forgeax/engine-types';
+import {
+  MESH_BIN_SKIN_WEIGHT_UNORM8 as SKIN_WEIGHT_UNORM8,
+  MESH_BIN_SKIN_WEIGHT_UNORM16 as SKIN_WEIGHT_UNORM16,
+} from '@forgeax/engine-types/internal/mesh-bin-contract';
 
 const SKIN_WEIGHT_PRESENT = 1 << 5;
 const SKIN_WEIGHT_FORMAT_BITS = SKIN_WEIGHT_UNORM8 | SKIN_WEIGHT_UNORM16;

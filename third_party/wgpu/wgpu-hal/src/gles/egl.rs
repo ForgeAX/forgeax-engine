@@ -1,3 +1,6 @@
+#[cfg(target_os = "android")]
+pub(super) mod android;
+
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{ffi, mem::ManuallyDrop, ptr, time::Duration};
 use std::sync::LazyLock;
@@ -316,6 +319,14 @@ impl AdapterContext {
     /// do rendering.
     #[track_caller]
     pub fn lock<'a>(&'a self) -> AdapterContextLock<'a> {
+        let lock = self.lock_inner();
+        if let Some(egl) = &self.egl {
+            egl.make_current();
+        }
+        lock
+    }
+
+    fn lock_inner(&self) -> AdapterContextLock<'_> {
         let glow = self
             .glow
             // Don't lock forever. If it takes longer than 1 second to get the lock we've got a
@@ -323,12 +334,9 @@ impl AdapterContext {
             .try_lock_for(Duration::from_secs(CONTEXT_LOCK_TIMEOUT_SECS))
             .expect("Could not lock adapter context. This is most-likely a deadlock.");
 
-        let egl = self.egl.as_ref().map(|egl| {
-            egl.make_current();
-            EglContextLock {
-                instance: &egl.instance,
-                display: egl.display,
-            }
+        let egl = self.egl.as_ref().map(|egl| EglContextLock {
+            instance: &egl.instance,
+            display: egl.display,
         });
 
         AdapterContextLock { glow, egl }
@@ -1085,6 +1093,8 @@ impl super::Device {
 
 #[derive(Debug)]
 pub struct Swapchain {
+    #[cfg(target_os = "android")]
+    window: Option<Arc<android::Window>>,
     surface: khronos_egl::Surface,
     wl_window: Option<*mut wayland_sys::egl::wl_egl_window>,
     framebuffer: glow::Framebuffer,
@@ -1136,6 +1146,38 @@ impl Surface {
                 crate::SurfaceError::Lost
             })?;
 
+        let result = unsafe { self.swap(&gl, sc) };
+        self.egl
+            .instance
+            .make_current(self.egl.display, None, None, None)
+            .map_err(|e| {
+                log::error!("make_current(null) failed: {e}");
+                crate::SurfaceError::Lost
+            })?;
+        result
+    }
+
+    unsafe fn swap(&self, gl: &glow::Context, sc: &Swapchain) -> Result<(), crate::SurfaceError> {
+        #[cfg(target_os = "android")]
+        let direct = match &sc.window {
+            Some(window) => window.present_direct(&self.egl)?,
+            None => false,
+        };
+        #[cfg(not(target_os = "android"))]
+        let direct = false;
+        if !direct {
+            unsafe { self.blit(gl, sc) };
+        }
+        self.egl
+            .instance
+            .swap_buffers(self.egl.display, sc.surface)
+            .map_err(|e| {
+                log::error!("swap_buffers failed: {e}");
+                crate::SurfaceError::Lost
+            })
+    }
+
+    unsafe fn blit(&self, gl: &glow::Context, sc: &Swapchain) {
         unsafe { gl.disable(glow::SCISSOR_TEST) };
         unsafe { gl.color_mask(true, true, true, true) };
 
@@ -1171,24 +1213,6 @@ impl Surface {
         }
 
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
-
-        self.egl
-            .instance
-            .swap_buffers(self.egl.display, sc.surface)
-            .map_err(|e| {
-                log::error!("swap_buffers failed: {e}");
-                crate::SurfaceError::Lost
-                // TODO: should we unset the current context here?
-            })?;
-        self.egl
-            .instance
-            .make_current(self.egl.display, None, None, None)
-            .map_err(|e| {
-                log::error!("make_current(null) failed: {e}");
-                crate::SurfaceError::Lost
-            })?;
-
-        Ok(())
     }
 
     unsafe fn unconfigure_impl(
@@ -1411,6 +1435,9 @@ impl crate::Surface for Surface {
 
         let mut swapchain = self.swapchain.write();
         *swapchain = Some(Swapchain {
+            #[cfg(target_os = "android")]
+            window: android::Window::new(self, gl, config, surface, renderbuffer, framebuffer)
+                .map(Arc::new),
             surface,
             wl_window,
             renderbuffer,
@@ -1449,10 +1476,18 @@ impl crate::Surface for Surface {
         let sc = swapchain.as_ref().ok_or(crate::SurfaceError::Other(
             "Surface has no swap-chain configured",
         ))?;
+        let inner = super::TextureInner::Renderbuffer {
+            raw: sc.renderbuffer,
+        };
+        #[cfg(target_os = "android")]
+        let inner = if let Some(window) = &sc.window {
+            window.acquire();
+            super::TextureInner::AndroidWindow(Arc::clone(window))
+        } else {
+            inner
+        };
         let texture = super::Texture {
-            inner: super::TextureInner::Renderbuffer {
-                raw: sc.renderbuffer,
-            },
+            inner,
             drop_guard: None,
             array_layer_count: 1,
             mip_level_count: 1,

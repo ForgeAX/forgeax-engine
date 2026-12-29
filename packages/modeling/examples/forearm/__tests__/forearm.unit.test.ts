@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { type Model, sel } from '@forgeax/engine-modeling';
+import { type Model, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, type RecordedStep, recordingSessions } from '../../case/record';
 import { buildForearm, compareFits, FOREARM_DEFAULTS, type ForearmParameters } from '../forearm';

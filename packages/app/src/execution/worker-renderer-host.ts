@@ -34,6 +34,14 @@ export interface ConstructWorkerRendererHostParams extends WorkerRendererArchite
   readonly water?: AppWater | undefined;
   /** Explicit decoder subset when the realm selects `assetDecoderMode: 'explicit'`. */
   readonly assetDecoderContributions?: readonly AssetDecoderContributionRef[] | undefined;
+  /** Demand-driven pure-ESM Cordis render plugins installed onto the renderer slot host. */
+  readonly renderPlugins?: NonNullable<
+    Parameters<typeof createKernelCompatRenderer>[1]
+  >['renderPlugins'];
+  /** Target capability set used to prune unsupported render plugins. */
+  readonly targetCapabilities?: NonNullable<
+    Parameters<typeof createKernelCompatRenderer>[1]
+  >['targetCapabilities'];
 }
 
 export interface ConstructedWorkerRendererHost {
@@ -62,6 +70,10 @@ export async function constructWorkerRendererHost(
     ...(params.assetDecoderContributions === undefined
       ? {}
       : { assetDecoderContributions: params.assetDecoderContributions }),
+    ...(params.renderPlugins === undefined ? {} : { renderPlugins: params.renderPlugins }),
+    ...(params.targetCapabilities === undefined
+      ? {}
+      : { targetCapabilities: params.targetCapabilities }),
     ...(params.gpuDeviceObserver === undefined
       ? {}
       : { gpuDeviceObserver: params.gpuDeviceObserver }),

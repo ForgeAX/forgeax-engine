@@ -3,6 +3,7 @@ import { ChangedShadowBoundsTracker } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { ok } from '../errors.js';
 import { compileKernelRenderPipeline } from '../graph/builder.js';
+import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { TextureId } from '../handles.js';
 import {
@@ -13,6 +14,7 @@ import {
   StandardRendererPasses,
   type StandardRendererPassHost,
 } from '../pipeline/standard-renderer-passes.js';
+import { csmShadowPlugin } from '../plugins/csm-shadow.js';
 
 function makeUiOverlayFeature(): KernelRenderFeature<KernelStandardPipelineFrame> {
   return {
@@ -198,7 +200,9 @@ describe('1-Pass Forward LDR direct-to-swapchain graph', () => {
       },
     } as unknown as StandardRendererPassHost;
 
-    const passes = new StandardRendererPasses(mockHost);
+    const mockSlots = new RenderPluginSlotRegistry();
+    mountRenderPluginsSync(mockSlots, [csmShadowPlugin]);
+    const passes = new StandardRendererPasses({ ...mockHost, slots: mockSlots });
     const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
     const mainCamera = {
       position: [0, 2, 5] as readonly [number, number, number],

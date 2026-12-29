@@ -109,4 +109,64 @@ describe('Water authoring ergonomics & built-in content', () => {
       oceanExtentM: [640, 640],
     });
   });
+
+  it('produces standalone custom SLW material assets with zero required texture inputs', () => {
+    const standalone = createWaterMaterialAsset({
+      kind: 'custom',
+      overrides: {
+        absorptionDistanceM: [0.35, 1.4, 2.8],
+        absorptionScale: 2.5,
+        scatteringColor: [0.02, 0.14, 0.22],
+        scatteringScalePerM: 0.06,
+        waterRoughness: 0.03,
+      },
+    });
+    expect(standalone.surface?.model).toBe('single-layer-water');
+    expect(standalone.values?.absorptionDistanceM).toEqual([0.35, 1.4, 2.8]);
+    expect(standalone.values?.absorptionScale).toBe(2.5);
+    expect(standalone.values?.scatteringColor).toEqual([0.02, 0.14, 0.22]);
+    expect(standalone.values?.scatteringScalePerM).toBe(0.06);
+    expect(standalone.values?.waterRoughness).toBe(0.03);
+    expect(standalone.values?.waterNormalTexture).toBeUndefined();
+  });
+
+  it('reports field-level diagnostics for invalid WaterZone fields instead of opaque schema errors', async () => {
+    const guid = (k: string) => AssetGuid.format(AssetGuid.derive(pkgId, k));
+    const invalidZone = {
+      kind: 'water-zone',
+      extentM: { spanXM: 640, spanZM: 640 },
+      waterInfo: {
+        resolution: { widthPx: 256, heightPx: 256 },
+        blurRadius: 1.5,
+      },
+      farOwnerBodyGuid: guid('body/ocean'),
+    } as unknown as WaterZoneSourceInput;
+    const waves: WaterWaveSetSourceInput = {
+      kind: 'water-wave-set',
+      waveSource: { kind: 'generated', seed: 1, generatorConfig: { count: 4 } },
+    };
+    const ocean: WaterBodySourceInput = {
+      kind: 'water-body',
+      type: 'ocean',
+      zoneGuid: guid('zone/ocean'),
+      waveSetGuid: guid('waves/ocean'),
+      spline: {
+        closed: true,
+        points: [
+          { positionM: [-8, 0, -8] },
+          { positionM: [8, 0, -8] },
+          { positionM: [8, 0, 8] },
+          { positionM: [-8, 0, 8] },
+        ],
+      },
+    };
+
+    const cooked = await buildWaterPackOutputs(
+      { 'zone/ocean': invalidZone, 'waves/ocean': waves, 'body/ocean': ocean },
+      { packageId: pkgId },
+    );
+    expect(cooked.ok).toBe(false);
+    if (cooked.ok) return;
+    expect(JSON.stringify(cooked.error)).toContain('waterInfo.blurRadius');
+  });
 });

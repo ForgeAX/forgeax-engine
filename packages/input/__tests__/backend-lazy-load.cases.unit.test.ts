@@ -28,6 +28,7 @@ import {
   platformFromUserAgent,
   selectBestMappingEntry,
 } from '../src/controller-db';
+import { installGamepadControllerDb } from '../src/gamepad-plugin';
 import type {
   Capabilities,
   GamepadSlotSample,
@@ -190,6 +191,7 @@ type __MergedKeep = Capabilities | FakeListenerStore | GamepadSlotSample | Input
   };
 
   describe('backend lazy-load remap (m3t3, D-2 / D-13)', () => {
+    installGamepadControllerDb();
     it('first non-standard gamepad triggers loadControllerDb; later frames remap via loaded DB', async () => {
       const { canvas, doc, win } = inertDom();
       let loadCalls = 0;

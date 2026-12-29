@@ -6,6 +6,7 @@
 //    memory reclamation + clean recovery.
 
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   computeHzbPyramidBytes,
   type KernelStandardFrameInput,
@@ -16,6 +17,7 @@ import {
   packKernelMeshVertices,
   reduceReverseZHzbLevelCpu,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 function makeBoxGeometry(halfX: number, halfY: number, halfZ: number) {
@@ -177,6 +179,7 @@ describe('P1 HZB Occlusion Pyramid & GPU-Driven Compute Culling (Dawn GPU)', () 
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       headless: true,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const wallGeo = makeBoxGeometry(1.2, 1.2, 0.25);
       renderer
@@ -274,6 +277,7 @@ describe('P1 HZB Occlusion Pyramid & GPU-Driven Compute Culling (Dawn GPU)', () 
       const renderer = KernelStandardSceneRenderer.create(kernel, {
         headless: true,
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       try {
         const wallGeo = makeBoxGeometry(2.2, 2.2, 0.2);
         const targetGeo = makeBoxGeometry(0.65, 0.65, 0.2);
@@ -450,6 +454,7 @@ describe('P1 HZB Occlusion Pyramid & GPU-Driven Compute Culling (Dawn GPU)', () 
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       headless: true,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const boxGeo = makeBoxGeometry(0.6, 0.6, 0.25);
       const wallGeo = makeBoxGeometry(2.0, 2.0, 0.2);

@@ -54,9 +54,8 @@ owns packaged dev/prod manifest projection. Both paths feed the same plugin
 manifest owner and the same `SHADER_MANIFEST_PATH` constant.
 
 The stock import catalog includes the dependencies of its published modules.
-`loadCloudRendererModules()` consumes that same catalog; registering a new
-imported module belongs to the Engine source loader, not a Cloud-specific
-exception or a caller-maintained substitute catalog.
+The catalog supplies shared shadow sampling to geometry and atmosphere.
+Volume programs are compiled from Pack sources by the DevKit cloud cookers.
 
 Source receipts can move with their declared layout into a disposable project.
 The receipt names the shader payload next to it and admission checks that path,

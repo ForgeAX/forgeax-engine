@@ -3,20 +3,22 @@ import {
   kernelMat4Invert,
 } from '@forgeax/engine-shader/kernel-srp';
 
+export type {
+  InstallPlanarMipPassesOptions,
+  PlanarPrefilterMipGenDesc,
+  PlanarReflectionKernelFeatureHandle,
+  PlanarReflectionKernelFeatureOptions,
+  PlanarReflectionRuntimeParams,
+} from '@forgeax/engine-shader/kernel-srp';
 export {
   createPlanarMipDownsampleShader,
   createPlanarReflectionKernelFeature,
-  type InstallPlanarMipPassesOptions,
   installPlanarMipPasses,
   PLANAR_DEPTH_PREFILTER_WGSL,
   PLANAR_MIP_DOWNSAMPLE_WGSL,
   PLANAR_REFLECTION_INLINE_EXTRA_KEY,
-  type PlanarPrefilterMipGenDesc,
-  type PlanarReflectionKernelFeatureHandle,
-  type PlanarReflectionKernelFeatureOptions,
-  type PlanarReflectionRuntimeParams,
   recordPlanarPrefilterMipPasses,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-planar-reflection';
 
 export function packPlanarDepthPrefilterUbo(
   out: Float32Array,

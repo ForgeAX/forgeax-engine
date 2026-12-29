@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { decompressZstd } from '../zstd.js';
+import { enableWasmZstdDecoder } from '../zstd-wasm.js';
 
 const native = vi.hoisted(() => ({
   load: vi.fn(async () => {
@@ -9,6 +10,7 @@ const native = vi.hoisted(() => ({
 vi.mock('@hpcc-js/wasm-zstd', () => ({ Zstd: native }));
 
 it('uses the existing JS decoder after native init failure, including concurrent callers', async () => {
+  enableWasmZstdDecoder();
   const frame = Uint8Array.of(0x28, 0xb5, 0x2f, 0xfd, 0x20, 3, 25, 0, 0, 11, 22, 33);
   const expected = { ok: true, value: Uint8Array.of(11, 22, 33) };
   expect(await Promise.all(Array.from({ length: 5 }, () => decompressZstd(frame)))).toEqual(

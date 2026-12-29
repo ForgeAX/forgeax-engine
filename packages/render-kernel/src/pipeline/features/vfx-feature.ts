@@ -8,4 +8,4 @@ export {
   type VfxParticleSpawnDesc,
   type VfxSimulationMode,
   type VfxUnsupportedDiagnostic,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-vfx';

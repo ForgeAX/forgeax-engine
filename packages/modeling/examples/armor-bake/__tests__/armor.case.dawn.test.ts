@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bakeSurface, MATERIAL_ID_PALETTE, type StandardMaterialOptions, type TextureSink, textureFrom } from '@forgeax/engine-modeling/bake';
 import { decodeSnapshot, EditMesh, encodeSnapshot, measureUv } from '@forgeax/engine-modeling/recipes';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { createModelingTools } from '@forgeax/engine-modeling/tools';
 import { deriveVertexLayoutProjection, unpackInterleavedVertexAttributes } from '@forgeax/engine-geometry';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';

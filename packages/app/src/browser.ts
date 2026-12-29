@@ -416,6 +416,13 @@ export { assembleAssetRuntime } from './asset-runtime-core';
 export { EngineConfigurationError, withEngineSettings } from './configuration';
 export { createRendererInspectionError } from './errors';
 export { activateExecutionRoot } from './execution/project-root';
+export { DEFAULT_WEBGPU_STUB_PROFILE } from './execution/webgpu-stub';
+export {
+  BROWSER_APP_KERNEL_PLUGIN_ID,
+  browserAppKernelPlugin,
+  WORKER_EXECUTION_PLUGIN_ID,
+  workerExecutionPlugin,
+} from './execution/worker-execution-plugin';
 export { gameHostPlugin } from './game-context';
 export { createBrowserGameSaves, createRecordGameSaves } from './game-saves';
 export type { CreateKernelBrowserAppOptions, KernelBrowserApp } from './kernel-browser-app';

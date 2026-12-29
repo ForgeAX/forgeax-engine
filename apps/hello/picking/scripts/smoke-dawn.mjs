@@ -19,6 +19,9 @@
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 
 import { setTimeout as delay } from 'node:timers/promises';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 const SMOKE_DURATION_MS = Number.parseInt(process.env.SMOKE_DURATION_MS ?? '5000', 10);
 const SMOKE_MIN_FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
@@ -129,7 +132,7 @@ const { Materials } = await import('@forgeax/engine-render');
 let renderer;
 let assets;
 try {
-  const constructed = await createKernelCompatRenderer(mockCanvas);
+  const constructed = await createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()] });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

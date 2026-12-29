@@ -6,7 +6,7 @@ export default defineConfig({
   // Three entries: main surface (index) + the pure controller-db parser +
   // the lazily-imported 554KB vendored data (M3 D-2). The data entry is a
   // separate chunk so the 554KB txt never enters dist/index.mjs.
-  entry: ['src/index.ts', 'src/controller-db.ts', 'src/controller-db-data.ts'],
+  entry: ['src/index.ts', 'src/controller-db.ts', 'src/controller-db-data.ts', 'src/gamepad-plugin.ts'],
   // esbuild text loader inlines the vendored gamecontrollerdb.txt as a
   // string into dist/controller-db-data.mjs (M3 D-2 step 2).
   loader: { '.txt': 'text' },

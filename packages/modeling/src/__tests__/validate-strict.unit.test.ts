@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { model } from '../edit/index';
 import type { Tuple3 } from '../geom';
-import { model } from '../index';
 import type { ValidateOptions } from '../model-validation';
 import { type NurbsSurface, nurbs } from '../nurbs';
 import type { Drawing } from '../recipes/index';

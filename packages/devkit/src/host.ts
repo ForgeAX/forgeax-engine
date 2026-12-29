@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createRequire, isBuiltin } from 'node:module';
+import { homedir } from 'node:os';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
@@ -72,6 +73,7 @@ import {
   authoredRuntimePackImports,
   prepareAuthoredRuntimePacks,
 } from './build/authored-runtime-packs.js';
+import { type ProjectBuildClosure, resolveProjectBuildClosure } from './build/closure.js';
 import { loadProjectCookers } from './build/cookers.js';
 import type { prepareDesktopBuild } from './build/desktop.js';
 import { executionBootstrapEntry, executionWorkerEntries } from './build/execution-workers.js';
@@ -89,9 +91,11 @@ import {
   pluginRootDescriptor,
   pluginRuntimeProjection,
 } from './build/plugin-programs.js';
+import { selectDemandedRenderPlugins } from './build/render-plugin-selection.js';
 import { runtimePacksModuleSource } from './build/runtime-packs-source.js';
 import type { prepareWechatBuild } from './build/wechat.js';
 import { createDefaultCloudCookers } from './cloud-cookers.js';
+import { sharedBuildCacheDirectory } from './compile-cache.js';
 import type { DistManifest } from './dist.js';
 import { readEngineBuildCache } from './engine-authoring.js';
 import {
@@ -104,7 +108,7 @@ import {
 } from './engine-binding.js';
 import { environmentExecutionWorkers } from './execution-workers.js';
 import { filesystemPathRelative, isFilesystemPathWithin } from './filesystem-path.js';
-import { gameVfxSource } from './game-vfx-source.js';
+import { emptyGameVfxSource, gameVfxSource } from './game-vfx-source.js';
 import { buildTargetForPlatform } from './host/browser-target.js';
 import {
   engineConfigurationForAppOptions,
@@ -415,16 +419,170 @@ function hostStorageSource(_target: BuildOptions['target'], projectId: string) {
   };
 }
 
-/** The project's `devkitAppOptions.water` decides whether generated Apps load the water package. */
-function appWaterImport(appOptions: DevKitAppOptions): string {
-  return appOptions.water === true ? "import { appWater } from '@forgeax/engine/water/app';\n" : '';
+/**
+ * Water is automatically enabled when project source or Packs reference `@forgeax/engine/water`
+ * (`features.water`), and `devkitAppOptions.water` can explicitly force `true` or `false`.
+ */
+function isWaterEnabled(appOptions: DevKitAppOptions, features: HostEnabledFeatures): boolean {
+  return appOptions.water ?? features.water;
 }
 
-function appWaterOption(appOptions: DevKitAppOptions): string {
-  return appOptions.water === true ? 'water: appWater, ' : '';
+function appWaterImport(appOptions: DevKitAppOptions, features: HostEnabledFeatures): string {
+  return isWaterEnabled(appOptions, features)
+    ? "import { appWater } from '@forgeax/engine/water/app';\n"
+    : '';
+}
+
+function appWaterOption(appOptions: DevKitAppOptions, features: HostEnabledFeatures): string {
+  return isWaterEnabled(appOptions, features) ? 'water: appWater, ' : '';
+}
+
+interface HostEnabledFeatures {
+  readonly audio: boolean;
+  readonly skinning: boolean;
+  readonly vfx: boolean;
+  readonly animation: boolean;
+  readonly input: boolean;
+  readonly gamepad: boolean;
+  readonly physics: boolean;
+  readonly terrain: boolean;
+  readonly water: boolean;
+  readonly ui: boolean;
+  readonly videoBridge: boolean;
+  readonly runtimePacks: boolean;
+  readonly rhiDebug: boolean;
+  readonly profiler: boolean;
+}
+
+const ALL_HOST_FEATURES: HostEnabledFeatures = Object.freeze({
+  audio: true,
+  skinning: true,
+  vfx: true,
+  animation: true,
+  input: true,
+  gamepad: true,
+  physics: true,
+  terrain: true,
+  water: true,
+  ui: true,
+  videoBridge: true,
+  runtimePacks: true,
+  rhiDebug: true,
+  profiler: true,
+});
+
+function hostOptionalPlugins(features: HostEnabledFeatures, appOptions: DevKitAppOptions = {}) {
+  return {
+    audio: features.audio,
+    animation: features.animation,
+    input: features.input,
+    gamepad: features.gamepad,
+    physics: features.physics,
+    terrain: features.terrain,
+    water: isWaterEnabled(appOptions, features),
+    ui: features.ui,
+    videoBridge: features.videoBridge,
+  };
+}
+
+function hostFeatureImports(features: HostEnabledFeatures, includeHostAudio: boolean): string {
+  const lines: string[] = [];
+  if (features.audio) {
+    lines.push("import { audioPlugin } from '@forgeax/engine/audio';");
+    lines.push("import { audioDecoderPlugin } from '@forgeax/engine/audio/decoder';");
+    if (includeHostAudio) {
+      lines.push(
+        "import { createHostAudioConsumer, installAudioHostHooks } from '@forgeax/engine/audio/webaudio';",
+      );
+    } else {
+      lines.push("import { createAudioIntentBackend } from '@forgeax/engine/audio';");
+    }
+  }
+  if (features.skinning) {
+    lines.push("import { skinningPlugin } from '@forgeax/engine/geometry/skinning';");
+  }
+  if (features.animation) {
+    lines.push(
+      "import { animationClipsPlugin, animationPlugin } from '@forgeax/engine/animation';",
+    );
+    lines.push("import { animationVisibilityPlugin } from '@forgeax/engine/animation/visibility';");
+  }
+  if (features.vfx) {
+    lines.push("import { vfxCorePlugin } from '@forgeax/engine/vfx';");
+  }
+  if (features.gamepad) {
+    lines.push("import { gamepadPlugin } from '@forgeax/engine/input/gamepad';");
+  }
+  if (features.physics) {
+    lines.push("import { physicsComponentsPlugin } from '@forgeax/engine/physics';");
+  }
+  if (features.terrain) {
+    lines.push("import { terrainCorePlugin } from '@forgeax/engine/terrain';");
+    lines.push("import { terrainAssetPlugin } from '@forgeax/engine/terrain/assets';");
+    lines.push(
+      "import { installTerrainRenderHostBridge, terrainRenderPlugin } from '@forgeax/engine/terrain/render';",
+    );
+  }
+  if (features.rhiDebug) {
+    lines.push("import { installRhiDebugHostHooks } from '@forgeax/engine/rhi-debug';");
+  }
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+function hostFeaturePluginExprs(features: HostEnabledFeatures): string[] {
+  const list: string[] = [];
+  if (features.audio) list.push('audioPlugin()', 'audioDecoderPlugin()');
+  if (features.skinning) list.push('skinningPlugin()');
+  if (features.vfx) list.push('vfxCorePlugin()');
+  if (features.gamepad) list.push('gamepadPlugin()');
+  if (features.physics) list.push('physicsComponentsPlugin()');
+  if (features.terrain) {
+    list.push('terrainCorePlugin()', 'terrainAssetPlugin()', 'terrainRenderPlugin()');
+  }
+  return list;
+}
+
+function hostAnimationPluginsExpr(features: HostEnabledFeatures): string {
+  return features.animation
+    ? 'animationPlugins: [animationPlugin(), animationClipsPlugin(), animationVisibilityPlugin()], '
+    : '';
+}
+
+function hostAudioBackendFactoryExpr(features: HostEnabledFeatures): string {
+  return features.audio ? 'createAudioBackend: createAudioIntentBackend, ' : '';
+}
+
+function hostProfilerFactoryExpr(features: HostEnabledFeatures): string {
+  return features.profiler ? 'createProfiler, ' : '';
+}
+
+function hostProfilerImportExpr(features: HostEnabledFeatures): string {
+  return features.profiler ? "import { createProfiler } from '@forgeax/engine/profiler';\n" : '';
+}
+
+function hostBootstrapWaterImport(
+  appOptions: DevKitAppOptions,
+  features: HostEnabledFeatures,
+): string {
+  return appWaterImport(appOptions, features);
+}
+
+function hostBootstrapWaterOption(
+  appOptions: DevKitAppOptions,
+  features: HostEnabledFeatures,
+): string {
+  return appWaterOption(appOptions, features);
+}
+
+function hostRhiDebugInstallerExpr(features: HostEnabledFeatures): string {
+  const parts: string[] = [];
+  if (features.rhiDebug) parts.push('installRhiDebug: installRhiDebugHostHooks');
+  if (features.terrain) parts.push('installTerrainRender: installTerrainRenderHostBridge');
+  return parts.length > 0 ? `${parts.join(', ')}, ` : '';
 }
 
 function executionBootstrapSource(
+  factsRoot: string,
   bootstrapRoot: BootstrapRoot,
   sessionGeneration: number,
   ssrIdentity: SsrAdmissionIdentity,
@@ -433,21 +591,37 @@ function executionBootstrapSource(
   appOptions: DevKitAppOptions = {},
   staticPrograms = false,
   programNamespace?: string,
+  features: HostEnabledFeatures = ALL_HOST_FEATURES,
 ): string {
   const storage = hostStorageSource(target, projectId);
   const isProject = bootstrapRoot === 'project-bootstrap';
-  return `import { audioPlugin } from '@forgeax/engine/audio';
-${appWaterImport(appOptions)}import { ${storage.appImport}, type GameHost } from '@forgeax/engine/app';
+  const optionalPlugins = hostOptionalPlugins(features, appOptions);
+  const bootstrapPlugins = [
+    ...hostFeaturePluginExprs(features),
+    ...(features.vfx ? ['vfx.plugin'] : []),
+    '...gameFeatures.plugins',
+    'bridge',
+  ].join(', ');
+  const bootstrapFeatures = [
+    ...(features.vfx ? ['vfx.feature'] : []),
+    '...gameFeatures.features',
+  ].join(', ');
+  const renderSelection = selectDemandedRenderPlugins(factsRoot, {
+    target: target ?? 'browser',
+    hasVfx: isProject && features.vfx && (appOptions.vfxDependencies?.length ?? 0) > 0,
+    hasWater: appOptions.water === true,
+  });
+  return `${renderSelection.importBlock}${hostFeatureImports(features, false)}${hostProfilerImportExpr(features)}${hostBootstrapWaterImport(appOptions, features)}import { ${storage.appImport} } from '@forgeax/engine/app/browser';
+import type { GameHost } from '@forgeax/engine/app';
 import { ${storage.platformImports} } from '@forgeax/engine/platform/browser';
-import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
 import { root, createPrograms } from '${pluginProgramModule('engine', programNamespace)}';
 import { runtimeBinding } from 'virtual:forgeax/pack-runtime';
 import { createRuntimePackOptions${staticPrograms ? '' : ', createRuntimePackDeliveryClient'} } from './runtime-packs';
-import { createGameVfx } from './game-vfx';
-import { createGameRenderFeatures } from './game-render-features';
+${features.vfx ? "import { createGameVfx } from './game-vfx';\n" : ''}import { createGameRenderFeatures } from './game-render-features';
 export default async function executionBootstrap(data) {
+  ${features.rhiDebug ? 'installRhiDebugHostHooks();' : ''}
   const gameFeatures = ${JSON.stringify(isProject)} ? createGameRenderFeatures() : { features: [], plugins: [], vfxProviders: [], vfxProvidersForWorld: undefined };
-  const vfx = createGameVfx({ isolateViewGraph: data?.isolateVfxViewGraph === true, instanceArenas: data?.vfxInstanceArenas !== false, nativePlanning: data?.vfxNativePlanning !== false, retainedResources: data?.vfxRetainedResources !== false, dependencies: ${JSON.stringify(isProject ? (appOptions.vfxDependencies ?? []) : [])}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });
+  ${features.vfx ? `const vfx = createGameVfx({ isolateViewGraph: data?.isolateVfxViewGraph === true, instanceArenas: data?.vfxInstanceArenas !== false, nativePlanning: data?.vfxNativePlanning !== false, retainedResources: data?.vfxRetainedResources !== false, dependencies: ${JSON.stringify(isProject ? (appOptions.vfxDependencies ?? []) : [])}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });` : ''}
   ${staticPrograms ? '' : `let prepareDelivery: ReturnType<typeof createRuntimePackDeliveryClient> = async () => ({ error: 'Runtime Pack page bridge is not ready' });`}
   const bridge = {
     name: 'forgeax:worker-game-host', inject: ['world', 'assets', 'executionBootstrapHost'],
@@ -463,11 +637,12 @@ export default async function executionBootstrap(data) {
   const runtimePacks = ${storage.options(`await createRuntimePackOptions(runtimeBinding.scopeId${staticPrograms ? '' : ', () => prepareDelivery()'})`)};
   const pluginPrograms = createPrograms(${BROWSER_RANDOM_UUID_EXPR}, 'engine-worker', ${sessionGeneration}, runtimePacks.programHost);
   return {
-    ${appWaterOption(appOptions)}ssrIdentity: ${JSON.stringify(ssrIdentity)},
-    runtimePacks: { ...runtimePacks, programHost: pluginPrograms.programHost ?? runtimePacks.programHost }, features: [vfx.feature, ...gameFeatures.features], plugins: [audioPlugin(), skinningPlugin(), vfx.plugin, ...gameFeatures.plugins, bridge], pluginPrograms, ...(root === null || ${JSON.stringify(bootstrapRoot === 'resource-bootstrap')} ? {} : { root: { guid: root } }),
+    ${hostBootstrapWaterOption(appOptions, features)}optionalPlugins: ${JSON.stringify(optionalPlugins)},
+    renderPlugins: ${renderSelection.listExpr}, targetCapabilities: ${JSON.stringify(renderSelection.targetCapabilities)},
+    ${hostAnimationPluginsExpr(features)}${hostAudioBackendFactoryExpr(features)}${hostProfilerFactoryExpr(features)}${hostRhiDebugInstallerExpr(features)}ssrIdentity: ${JSON.stringify(ssrIdentity)},
+    runtimePacks: { ...runtimePacks, programHost: pluginPrograms.programHost ?? runtimePacks.programHost }, features: [${bootstrapFeatures}], plugins: [${bootstrapPlugins}], pluginPrograms, ...(root === null || ${JSON.stringify(bootstrapRoot === 'resource-bootstrap')} ? {} : { root: { guid: root } }),
   };
-}
-`;
+}`;
 }
 
 interface HostPreviewFragments {
@@ -495,6 +670,11 @@ function buildHostPreviewFragments(
   rhiWindow: ReturnType<typeof previewRhiWindowFragments>,
   pluginsExpr: string,
   waterOption: string,
+  startupTimeout: string,
+  vfxEnabled = true,
+  physicsFeatureEnabled = true,
+  renderPluginsExpr = 'undefined',
+  targetCapabilitiesExpr = 'undefined',
 ): HostPreviewFragments {
   if (!enabled)
     return {
@@ -509,8 +689,9 @@ function buildHostPreviewFragments(
       snapshotLocals: '',
       notifyLostExpr: 'undefined',
       workspacePluginsExpr: '',
-      appFeaturesExpr:
-        '...(gameVfx === undefined ? {} : { features: [gameVfx.feature, ...gameFeatures.features] }),',
+      appFeaturesExpr: vfxEnabled
+        ? '...(gameVfx === undefined ? {} : { features: [gameVfx.feature, ...gameFeatures.features] }),'
+        : '...(gameFeatures.features.length === 0 ? {} : { features: gameFeatures.features }),',
       workspaceActivationBlock: '',
       startupPluginsTail: 'appBootstrapPlugin',
       workspaceModeBoot: '',
@@ -519,8 +700,7 @@ function buildHostPreviewFragments(
   return {
     numMipImport: ', numMipLevels',
     extraImports: `import { HOST_ASSEMBLY_SERVICE, HOST_ASSEMBLY_CHANGED_TOPIC } from '@forgeax/engine/devkit/host/transport';
-import { physicsComponentsPlugin } from '@forgeax/engine/physics';
-${previewSource.imports}
+${physicsFeatureEnabled ? '' : "import { physicsComponentsPlugin } from '@forgeax/engine/physics';\n"}${previewSource.imports}
 ${rhiWindow.imports}`,
     resourceExpr:
       "query.get('forgeax-resource-preview'), resource = resourceValue === null ? undefined : JSON.parse(resourceValue)",
@@ -543,28 +723,51 @@ const recipeValue = query.get('forgeax-tool-recipe');`,
       activateWorkspace = async () => {
         if (hostTransport === undefined || workerExecution) throw new Error('Workspace requires its main-realm Host transport');
         const extent = (name, fallback) => { const value = Number(query.get(name)); return Number.isSafeInteger(value) && value > 0 ? value : fallback; };
+        const headed = query.get('forgeaxWorkspaceHeaded') !== '0';
+        const alignedExtent = workspaceGame ? await waitForWorkspacePlayExtentFrame(canvas, app.world.identity, resizeCanvas, { headed }) : undefined;
+        if (workspaceGame) {
+          const firstFrameAbort = new AbortController();
+          const onFirstFrameHide = () => firstFrameAbort.abort();
+          window.addEventListener('pagehide', onFirstFrameHide, { once: true });
+          const firstFrameReady = await waitForWorkspacePlayFirstFrame(canvas, app.world.identity, { timeoutMs: ${startupTimeout}, signal: firstFrameAbort.signal }).finally(() => window.removeEventListener('pagehide', onFirstFrameHide));
+          if (!firstFrameReady && !firstFrameAbort.signal.aborted) {
+            throw Object.assign(new Error('Play timed out waiting for the first presented frame'), {
+              code: 'engine-workspace-first-frame-timeout',
+              expected: 'the Play target to complete its first presented frame before reporting running',
+              hint: 'Inspect renderer startup logs or slow asset/shader compilation and restart Play.',
+              detail: { worldId: app.world.identity, targetId: workspaceTargetId, timeoutMs: ${startupTimeout} },
+            });
+          }
+          if (firstFrameAbort.signal.aborted) return;
+        }
         const { engineWorkspaceBrowserPlugin } = await import('@forgeax/engine/app/workspace');
         const fiber = await ctx.plugin(engineWorkspaceBrowserPlugin, {
           app, canvas, surface: engineWorkspaceSurface, transport: hostTransport,
           ...(workspaceMode ? { createPreviewApp: async ({ context, canvas: previewCanvas, asset, targetId }) => {
             const vfx = asset.kind === 'vfx' ? await makeVfxRuntimeHost() : undefined;
+            const previewWater = ${waterOption ? 'undefined' : "asset.kind === 'material' && await isSingleLayerWaterPreviewAsset(app.assets, asset.guid) ? (await import('@forgeax/engine/water/app')).appWater : undefined"};
             ${rhiWindow.create}
             const created = await createApp(previewCanvas, {
-              context, assetCatalog: app.pluginContext.get('runtimePacks')?.catalog ?? assetCatalog, plugins: [physicsComponentsPlugin()], ${waterOption}
+              context, assetCatalog: app.pluginContext.get('runtimePacks')?.catalog ?? assetCatalog, plugins: [physicsComponentsPlugin()], ${waterOption}...(previewWater ? { water: previewWater } : {}),
+              renderPlugins: ${renderPluginsExpr}, targetCapabilities: ${targetCapabilitiesExpr},
               ${previewSource.childAppOptions} ${rhiWindow.options}
               ...(asset.kind === 'scene' ? { viewportHitWarmup: true } : {}), ${vpDebug.previewOption} ...(vfx ? { features: [vfx.feature] } : {}),
               ...(import.meta.env.DEV ? { assetRuntimeBinding: runtimeScopeBinding } : {}), pointerLockAllowed: () => false,
             }, bundler);
             if (!created.ok) throw created.error;
+            if (import.meta.env.DEV && typeof attachDevCatalogHotReload === 'function' && typeof context?.effect === 'function' && created.value?.assets) {
+              const detachPreviewCatalogHotReload = attachDevCatalogHotReload(created.value.assets, { transport: hostTransport, invalidateCatalogCache: clearCatalogEnumerateCache });
+              context.effect(() => () => detachPreviewCatalogHotReload(), 'devkit/preview-catalog-hot-reload');
+            }
             ${rhiWindow.arm}
             if (vfx) previewVfxHosts.set(created.value, vfx);
             return created.value;
           } } : {}),
           ...(workspaceGame ? { input: ctx.engineWorkspaceInput, gameReads: function* () { if (pageHidden || appState.current !== app) return; for (const entry of gameProjectionDefinitions.values()) if (entry.kind === 'read' && entry.definition.workspace) yield entry.definition; } } : {}),
           project: { id: ${JSON.stringify(facts.id)}, root: ${JSON.stringify(facts.root)}, name: ${JSON.stringify(facts.name)}, assetRoots: ${JSON.stringify(facts.assetRoots)}, assetLibraries: ${JSON.stringify(facts.assetLibraries.map((library) => library.specifier))} },
-          target: { sessionId: query.get('forgeaxWorkspaceSession'), targetId: query.get('forgeaxWorkspaceTarget'), worldId: app.world.identity, headed: query.get('forgeaxWorkspaceHeaded') !== '0', width: extent('forgeaxWorkspaceWidth', 1280), height: extent('forgeaxWorkspaceHeight', 720), url: (() => { const value = new URL(location.href); value.searchParams.delete(${JSON.stringify(LIVE_BRIDGE_OWNER_PARAM)}); return value.href; })() },
-          openResourcePreview: async ({ app: previewApp, asset, canvas: previewCanvas }) => {
-            const owner = await prepareResourcePreview(previewApp, { kind: asset.kind, guid: asset.guid }, previewCanvas);
+          target: { sessionId: query.get('forgeaxWorkspaceSession'), targetId: query.get('forgeaxWorkspaceTarget'), worldId: app.world.identity, headed, width: alignedExtent && alignedExtent.width > 0 ? alignedExtent.width : extent('forgeaxWorkspaceWidth', 1280), height: alignedExtent && alignedExtent.height > 0 ? alignedExtent.height : extent('forgeaxWorkspaceHeight', 720), url: (() => { const value = new URL(location.href); value.searchParams.delete(${JSON.stringify(LIVE_BRIDGE_OWNER_PARAM)}); return value.href; })() },
+          openResourcePreview: async ({ app: previewApp, asset, canvas: previewCanvas, runtimeSnapshot }) => {
+            const owner = await prepareResourcePreview(previewApp, { kind: asset.kind, guid: asset.guid, ...(runtimeSnapshot === undefined ? {} : { runtimeSnapshot }) }, previewCanvas);
             return { close: owner.close, refreshContent: owner.refreshContent, assetBinding: owner.assetBinding, ...(owner.material === undefined ? {} : { material: owner.material }), ...(owner.texture === undefined ? {} : { texture: owner.texture }), ...(owner.display === undefined ? {} : { display: owner.display }) };
           },
           ${previewSource.sceneOption}
@@ -579,8 +782,7 @@ const recipeValue = query.get('forgeax-tool-recipe');`,
   const appFiber = hostContext.plugin(appBootstrapPlugin);
   try { await appFiber.await(); } catch (error) {
     await appFiber.dispose(); globalThis.__forgeaxStartup?.fail?.(error);
-    if (workspaceResultService !== undefined)
-      await hostTransport?.request(workspaceResultService, { kind: 'failed', id: 'workspace-bootstrap-failed', sessionId: query.get('forgeaxWorkspaceSession'), targetId: workspaceTargetId, error: { code: error?.code ?? 'engine-workspace-bootstrap-failed', expected: error?.expected ?? 'the workspace renderer to initialize', hint: error?.hint ?? String(error), detail: error?.detail ?? {} } });
+    await reportWorkspaceFailure('workspace-bootstrap-failed', error);
   }
 }
 `,
@@ -642,35 +844,95 @@ interface HostSourceInput {
   readonly staticPrograms: boolean;
   readonly programNamespace?: string | undefined;
   readonly viewportDebugView: boolean;
+  readonly features?: HostEnabledFeatures | undefined;
 }
 
-function hostSource(input: HostSourceInput): string {
+function hostProfilerSource(
+  devMode: boolean,
+  profilerEnabled = false,
+): {
+  readonly importSource: string;
+  readonly initExpr: string;
+} {
+  return devMode || profilerEnabled
+    ? {
+        importSource: "import { createProfiler } from '@forgeax/engine/profiler';",
+        initExpr: devMode
+          ? 'createProfiler()'
+          : 'cpuProfileRequested ? createProfiler() : undefined',
+      }
+    : {
+        importSource: '',
+        initExpr: 'undefined',
+      };
+}
+
+function hostUiInspectionSource(devMode: boolean): string {
+  return devMode
+    ? "() => import('@forgeax/engine/ui').then((m) => m.inspectUi)"
+    : "async () => () => ({ ok: false, error: 'UI inspection runs only on a development host' })";
+}
+
+function hostRenderPluginSelection(input: HostSourceInput) {
+  return selectDemandedRenderPlugins(input.facts.root, {
+    target: input.target ?? 'browser',
+    devMode: input.devMode,
+    hasVfx:
+      input.bootstrapRoot !== 'resource-bootstrap' &&
+      (input.features?.vfx ?? true) &&
+      (input.appOptions.vfxDependencies?.length ?? 0) > 0,
+    hasWater: input.bootstrapRoot !== 'resource-bootstrap' && input.appOptions.water === true,
+    includePreviewPlugins:
+      input.bootstrapRoot === 'resource-bootstrap' ||
+      (input.binding !== undefined && input.binding.workspace?.execution !== 'game'),
+  });
+}
+
+function hostExecutionFlags(input: HostSourceInput) {
+  const isResourceRoot = input.bootstrapRoot === 'resource-bootstrap';
+  const includePreviewRuntime = input.devMode || isResourceRoot || input.binding !== undefined;
+  const features = input.features ?? ALL_HOST_FEATURES;
+  return {
+    isResourceRoot,
+    includePreviewRuntime,
+    previewRhiWindow: includePreviewRuntime && input.previewRhiWindow && !input.rhiCaptureEnabled,
+    executionWorkersJson: JSON.stringify(
+      isResourceRoot || input.binding !== undefined
+        ? null
+        : environmentExecutionWorkers(input.appOptions.execution?.workers),
+    ),
+    startupTimeout: JSON.stringify(input.facts.startupTimeoutMs ?? null),
+    frameTimeout: JSON.stringify(
+      input.facts.frameTimeoutMs === undefined ? 15_000 : input.facts.frameTimeoutMs,
+    ),
+    plugins: isResourceRoot ? [] : hostFeaturePluginExprs(features),
+  };
+}
+
+function prepareHostSourceFragments(input: HostSourceInput) {
   const {
     facts,
-    bootstrapRoot,
-    canonicalEnvironmentGuid,
     binding,
-    rhiCaptureEnabled,
     devMode,
-    initialAssembly,
-    ssrIdentity,
-    previewRhiWindow,
-    animation,
     target,
     appOptions,
-    materialProfile,
     staticPrograms,
     programNamespace,
     viewportDebugView,
+    features = ALL_HOST_FEATURES,
   } = input;
-  const includePreviewRuntime =
-    devMode || bootstrapRoot === 'resource-bootstrap' || binding !== undefined;
+  const {
+    includePreviewRuntime,
+    previewRhiWindow: showPreviewRhiWindow,
+    executionWorkersJson,
+    startupTimeout,
+    frameTimeout,
+    plugins,
+  } = hostExecutionFlags(input);
   const previewSource = workspacePreviewSource(binding, appOptions.canvasPixelRatio);
   const vpDebug = viewportDebugViewSourceFragments(devMode, viewportDebugView);
   const storage = hostStorageSource(target, facts.id);
-  const rhiWindow = previewRhiWindowFragments(
-    includePreviewRuntime && previewRhiWindow && !rhiCaptureEnabled,
-  );
+  const rhiWindow = previewRhiWindowFragments(showPreviewRhiWindow);
   const packHostArg = staticPrograms
     ? ''
     : ", undefined, ctx.get('frontendPlatform', false)?.createPackProgramHost";
@@ -678,14 +940,11 @@ function hostSource(input: HostSourceInput): string {
     `await createRuntimePackOptions(runtimeScopeBinding.scopeId${packHostArg})`,
   );
   const deliverySource = nativeProgramSource(staticPrograms, appOptions, programNamespace);
-  const isResourceRoot = bootstrapRoot === 'resource-bootstrap';
-  const plugins = isResourceRoot ? [] : [`audioPlugin()`, `skinningPlugin()`];
+  const optionalPlugins = hostOptionalPlugins(features, appOptions);
+  const optionalPluginsExpr = `optionalPlugins: ${JSON.stringify(optionalPlugins)},`;
   const pluginsPrefix = plugins.length > 0 ? `${plugins.join(', ')}, ` : '';
-  const startupTimeout = JSON.stringify(facts.startupTimeoutMs ?? null);
-  const frameTimeout = JSON.stringify(
-    facts.frameTimeoutMs === undefined ? 15_000 : facts.frameTimeoutMs,
-  );
   const bound = boundRootActivationSource(binding, startupTimeout);
+  const renderSelection = hostRenderPluginSelection(input);
   const pv = buildHostPreviewFragments(
     includePreviewRuntime,
     facts,
@@ -693,12 +952,12 @@ function hostSource(input: HostSourceInput): string {
     vpDebug,
     rhiWindow,
     plugins.join(', '),
-    appWaterOption(appOptions),
-  );
-  const executionWorkersJson = JSON.stringify(
-    isResourceRoot || binding !== undefined
-      ? null
-      : environmentExecutionWorkers(appOptions.execution?.workers),
+    appWaterOption(appOptions, features),
+    startupTimeout,
+    features.vfx,
+    features.physics,
+    renderSelection.listExpr,
+    JSON.stringify(renderSelection.targetCapabilities),
   );
   const deliveryChannelSetup = staticPrograms
     ? ''
@@ -706,14 +965,73 @@ function hostSource(input: HostSourceInput): string {
   const disposePreparedFrontend = binding?.frontendModule?.prepare
     ? 'await preparedFrontend.value.dispose();'
     : '';
-  const appOptionSource = `configuration,
-            uiRoot: document.querySelector('#game-ui') ?? document.body,`;
-  const appDeviceSource = `...(pointerLockAllowed === undefined ? {} : { pointerLockAllowed }),
-            ...(gpuStub === undefined ? {} : { gpuStub }),`;
+  const profilerSource = hostProfilerSource(devMode, features.profiler);
+  const uiInspectionSource = hostUiInspectionSource(devMode);
+  return {
+    features,
+    previewSource,
+    vpDebug,
+    storage,
+    runtimePackOptions,
+    deliverySource,
+    optionalPluginsExpr,
+    pluginsPrefix,
+    startupTimeout,
+    frameTimeout,
+    bound,
+    pv,
+    executionWorkersJson,
+    deliveryChannelSetup,
+    disposePreparedFrontend,
+    profilerSource,
+    uiInspectionSource,
+    renderSelection,
+    appOptionSource: `configuration,
+            uiRoot: document.querySelector('#game-ui') ?? document.body,`,
+    appDeviceSource: `...(pointerLockAllowed === undefined ? {} : { pointerLockAllowed }),
+            ...(gpuStub === undefined ? {} : { gpuStub }),`,
+  };
+}
 
-  return `import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
-import { createProfiler } from '@forgeax/engine/profiler';
-${appWaterImport(appOptions)}import type { App } from '@forgeax/engine/app';
+function hostSource(input: HostSourceInput): string {
+  const {
+    facts,
+    bootstrapRoot,
+    canonicalEnvironmentGuid,
+    rhiCaptureEnabled,
+    initialAssembly,
+    ssrIdentity,
+    animation,
+    appOptions,
+    materialProfile,
+    programNamespace,
+  } = input;
+  const {
+    features,
+    previewSource,
+    vpDebug,
+    storage,
+    runtimePackOptions,
+    deliverySource,
+    optionalPluginsExpr,
+    pluginsPrefix,
+    startupTimeout,
+    frameTimeout,
+    bound,
+    pv,
+    executionWorkersJson,
+    deliveryChannelSetup,
+    disposePreparedFrontend,
+    profilerSource,
+    uiInspectionSource,
+    renderSelection,
+    appOptionSource,
+    appDeviceSource,
+  } = prepareHostSourceFragments(input);
+
+  return `${renderSelection.importBlock}import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
+${profilerSource.importSource}
+${appWaterImport(appOptions, features)}import type { App } from '@forgeax/engine/app';
 import { ${STARTUP_PROGRESS_IMPORTS}${pv.numMipImport} } from '@forgeax/engine/types';
 import { activateExecutionRoot, assembleAssetRuntime, assembleRuntimePacks, createApp, createBrowserConfigurationHost, createRendererInspectionError, EngineConfigurationError, gameHostPlugin, ${storage.appImport}, syncCanvasDrawingBuffer, withEngineSettings } from '@forgeax/engine/app/browser';
 import { Context, startNativePlugin } from '@forgeax/engine/plugin';
@@ -725,15 +1043,15 @@ import { root as engineRoot, createPrograms as enginePrograms } from '${pluginPr
 import { root as hostRoot, rootDescriptor as hostDescriptor, createPrograms as hostPrograms } from '${pluginProgramModule('frontend', programNamespace)}';
 import { AssetRegistry, createCatalogSource, createCatalogHotSubscription } from '@forgeax/engine/assets-runtime';
 import { createRuntimeAssetImportTransport, runtimeBinding } from 'virtual:forgeax/pack-runtime';
-import { createFrontendHost } from '@forgeax/engine/devkit/host/frontend';
+import { attachDevCatalogHotReload, createFrontendHost, waitForWorkspacePlayExtentFrame, waitForWorkspacePlayFirstFrame } from '@forgeax/engine/devkit/host/frontend';
 import { createBrowserFrontendPlatform, createFrontendPlatformPlugin } from '@forgeax/engine/devkit/host/platform';
 import { createHostAssembly, canonicalHostJson } from '@forgeax/engine/devkit/host/protocol';
 ${pv.extraImports}
-import { audioPlugin } from '@forgeax/engine/audio';
-import { createHostAudioConsumer } from '@forgeax/engine/audio/webaudio';
-import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
+${hostFeatureImports(features, true)}
 
 const initialAssembly = createHostAssembly({ ...${JSON.stringify(initialAssembly)}, ...(hostDescriptor === null ? {} : { root: hostDescriptor }) });
+${features.rhiDebug ? 'installRhiDebugHostHooks();' : ''}
+${features.audio ? 'installAudioHostHooks();' : ''}
 const hostContext = new Context();
 ${bound.preActivate}
 const preparedPlatform = hostContext.get('frontendPlatform', false), frontendPlatform = preparedPlatform ?? createBrowserFrontendPlatform(), location = frontendPlatform.window.location;
@@ -749,17 +1067,22 @@ const workerExecution = executionWorkers !== null;
 const animation = ${JSON.stringify(animation)};
 const canvas = document.querySelector('#app');
 if (!(canvas instanceof HTMLCanvasElement)) throw new Error('forgeax: missing canvas');
-const engineWorkspaceSurface = canvas.parentElement ?? canvas, resizeCanvas = () => syncCanvasDrawingBuffer(canvas), resizeObserver = new ResizeObserver(resizeCanvas);
+let configuredCanvasPixelRatio = ${appOptions.canvasPixelRatio === undefined ? 'undefined' : JSON.stringify(appOptions.canvasPixelRatio)};
+const engineWorkspaceSurface = canvas.parentElement ?? canvas, resizeCanvas = () => syncCanvasDrawingBuffer(canvas, undefined, configuredCanvasPixelRatio), resizeObserver = new ResizeObserver(resizeCanvas);
 if (!workerExecution) { resizeObserver.observe(canvas); resizeCanvas(); }
 const runtimeScopeBinding = runtimeBinding;
 if (runtimeScopeBinding === undefined) throw new Error('forgeax: Vite Pack runtime binding is required in the generated host');
 const assetCatalog = createCatalogSource({ url: import.meta.env.DEV ? runtimeScopeBinding.catalogUrl : new URL('pack-index.json', document.baseURI).href, ...(import.meta.env.DEV ? { expectedScope: runtimeScopeBinding, subscribe: createCatalogHotSubscription(import.meta.hot) } : {}) });
 const bundlerAdapter = forgeaxBundlerAdapter(), bundler = { ...bundlerAdapter, shaderManifestUrl: new URL(bundlerAdapter.shaderManifestUrl, location.href).href, ...(import.meta.env.DEV ? { importTransport: createRuntimeAssetImportTransport(runtimeScopeBinding) } : {}) };
 const assetPreparation = new WeakMap();
+let clearCatalogEnumerateCache: (() => void) | undefined;
 {
   const rawEnumerate = assetCatalog.enumerate.bind(assetCatalog);
   const rawSubscribe = assetCatalog.subscribe.bind(assetCatalog);
   let cachedCatalogPromise: ReturnType<typeof assetCatalog.enumerate> | undefined;
+  clearCatalogEnumerateCache = () => {
+    cachedCatalogPromise = undefined;
+  };
   assetCatalog.enumerate = () => {
     if (cachedCatalogPromise !== undefined) return cachedCatalogPromise;
     const p = rawEnumerate().then(
@@ -791,7 +1114,7 @@ ${gameProjectionSource}
 const gameTime = import.meta.env.DEV ? (await import('@forgeax/engine/devkit/host/game-time')).createGameTimeControl({ now: () => performance.now(), delay: (ms) => new Promise((r) => setTimeout(r, ms)), idle: () => new Promise((resolve) => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); resolve(); }; c.port2.postMessage(0); }) }) : undefined;
 const advanceGameTime = async (app, request) => gameTime?.advance(app, request) ?? { ok: false, frames: 0, error: 'advance runs only on a development host' };
 const clockGameTime = (app, request) => gameTime?.clock(app, request) ?? { running: false, error: 'the time scale runs only on a development host' };
-const loadUiInspection = () => import('@forgeax/engine/ui').then((m) => m.inspectUi);
+const loadUiInspection = ${uiInspectionSource};
 async function inspectGameRenderer(app, isCurrent) {
   const failure = (reason, cause) => { const e = createRendererInspectionError(reason, typeof cause === 'string' ? cause : undefined); return { ok: false, error: { code: e.code, expected: e.expected, hint: e.hint, detail: e.detail } }; };
   if (!isCurrent()) return failure('stale-session');
@@ -847,7 +1170,7 @@ const renderPipelineCapacity = ({ '2': 2, '3': 3, '4': 4 })[query.get('forgeax-r
 const dynamicGeometryMeshBudgetBytes = query.has('forgeax-dynamic-mesh-budget-bytes') ? Number(query.get('forgeax-dynamic-mesh-budget-bytes')) : ${JSON.stringify(appOptions.dynamicGeometryMeshBudgetBytes)};
 const textureMipSkip = query.has('forgeax-texture-mip-skip') ? Number(query.get('forgeax-texture-mip-skip')) : ${JSON.stringify(appOptions.textureMipSkip)};
 const cpuProfileRequested = query.get('forgeax-cpu-profile') === '1', rhiCaptureRequested = query.get('forgeax-rhi-capture') === '1' || ${JSON.stringify(rhiCaptureEnabled)};
-const gpuStub = query.get('forgeax-gpu-stub') === '1' ? (await import('@forgeax/engine/app')).DEFAULT_WEBGPU_STUB_PROFILE : undefined;
+const gpuStub = query.get('forgeax-gpu-stub') === '1' ? (await import('@forgeax/engine/app/browser')).DEFAULT_WEBGPU_STUB_PROFILE : undefined;
 const renderBackendValue = query.get('forgeax-render-backend');
 const renderBackend = renderBackendValue === 'auto' || renderBackendValue === 'webgpu' || renderBackendValue === 'webgl2' ? renderBackendValue : undefined;
 if (query.has('forgeax-render-backend') && renderBackend === undefined) throw new EngineConfigurationError('configuration-invalid', { path: 'rendering.renderBackend', reason: 'unknown backend selector' });
@@ -856,7 +1179,11 @@ const configuration = withEngineSettings(${JSON.stringify(engineConfigurationFor
   rendering: { ...(query.has('forgeax-dynamic-mesh-budget-bytes') ? { resources: { dynamicGeometryMeshBudgetBytes } } : {}), ...(query.has('forgeax-texture-mip-skip') ? { qualityLimits: { textureMipSkip } } : {}), ...(renderBackend === undefined ? {} : { renderBackend }) },
   execution: { ...(query.has('forgeax-render-pipeline-capacity') ? { renderPipelineCapacity } : {}), ...(executionWorkers === null || Object.keys(executionWorkers).length === 0 ? {} : { workers: executionWorkers }) },
 });
-const profiler = ${JSON.stringify(devMode)} || cpuProfileRequested ? createProfiler() : undefined;
+if (configuration.settings?.presentation?.canvasPixelRatio !== undefined) {
+  configuredCanvasPixelRatio = configuration.settings.presentation.canvasPixelRatio;
+  if (!workerExecution) resizeCanvas();
+}
+const profiler = ${profilerSource.initExpr};
 ${pv.workspaceLocals}
 const startupCover = bootstrapRoot === 'project-bootstrap' && recipeValue === null ? globalThis.__forgeaxStartup : undefined;
 ${startupProgressSource(appOptions.loadingLabels)}${pv.snapshotLocals}
@@ -901,17 +1228,23 @@ const appBootstrapPlugin = {
     const runtimePacks = workerExecution ? undefined : ${runtimePackOptions};
     const pluginPrograms = workerExecution ? undefined : enginePrograms(${BROWSER_RANDOM_UUID_EXPR}, 'engine-main', initialAssembly.sessionGeneration, runtimePacks.programHost);
     const hasGameFeatures = !workerExecution && bootstrapRoot === 'project-bootstrap' && !workspaceMode && resource === undefined && recipeValue === null;
-    const localGameModules = hasGameFeatures ? await Promise.all([import('./game-render-features'), import('./game-vfx')]) : undefined;
+    ${
+      features.vfx
+        ? `const localGameModules = hasGameFeatures ? await Promise.all([import('./game-render-features'), import('./game-vfx')]) : undefined;
     const gameFeatures = localGameModules?.[0].createGameRenderFeatures() ?? { features: [], plugins: [], vfxProviders: [], vfxProvidersForWorld: undefined };
-    const gameVfx = localGameModules?.[1].createGameVfx({ isolateViewGraph: isolateVfxViewGraph, instanceArenas: vfxInstanceArenas, nativePlanning: vfxNativePlanning, retainedResources: vfxRetainedResources, dependencies: ${JSON.stringify(appOptions.vfxDependencies ?? [])}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });
-    let hostAudio: ReturnType<typeof createHostAudioConsumer> | undefined;
+    const gameVfx = localGameModules?.[1].createGameVfx({ isolateViewGraph: isolateVfxViewGraph, instanceArenas: vfxInstanceArenas, nativePlanning: vfxNativePlanning, retainedResources: vfxRetainedResources, dependencies: ${JSON.stringify(appOptions.vfxDependencies ?? [])}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });`
+        : `const localGameModules = hasGameFeatures ? await Promise.all([import('./game-render-features')]) : undefined;
+    const gameFeatures = localGameModules?.[0].createGameRenderFeatures() ?? { features: [], plugins: [], vfxProviders: [], vfxProvidersForWorld: undefined };
+    const gameVfx = undefined;`
+    }
+    ${features.audio ? 'let hostAudio: ReturnType<typeof createHostAudioConsumer> | undefined;' : 'const hostAudio = undefined;'}
     ${vpDebug.setup}
     const result = await createApp(
       canvas,
       workerExecution ? {
         ${appOptionSource}
         execution: {
-          workers: executionWorkers, ${deliverySource.bootstrapOption}
+          workers: executionWorkers, ${optionalPluginsExpr} ${deliverySource.bootstrapOption}
           bootstrapData: ${storage.bootstrapData(deliverySource.bootstrapData)},
           ...(gameChannel === undefined ? {} : { bootstrapPort: gameChannel.port2 }),
           frameTimeoutMs: ${frameTimeout},
@@ -928,12 +1261,19 @@ const appBootstrapPlugin = {
         ${appDeviceSource}
       } : {
         ${appOptionSource}
-        ${appWaterOption(appOptions)}context: ctx.root,
+        ${optionalPluginsExpr}
+        ${appWaterOption(appOptions, features)}context: ctx.root,
+        renderPlugins: ${renderSelection.listExpr}, targetCapabilities: ${JSON.stringify(renderSelection.targetCapabilities)},
         ${ssrIdentity === undefined ? '' : `ssrIdentity: ${JSON.stringify(ssrIdentity)},`}
         assetCatalog, pluginPrograms, runtimePacks: { ...runtimePacks, programHost: pluginPrograms.programHost ?? runtimePacks.programHost },
         gpuPassTiming, ...(renderAblation === undefined ? {} : { renderAblation }), ...(shadowWorkload === undefined ? {} : { shadowWorkload }),
         profiler, ...(workspaceTarget ? { viewportHitWarmup: true } : {}), ${vpDebug.appOption} ...(workspaceGame ? { input: ctx.engineWorkspaceInput.game } : {}),
-        plugins: [${pluginsPrefix}${pv.workspacePluginsExpr}...(gameVfx === undefined ? [] : [gameVfx.plugin]), ...gameFeatures.plugins],
+        ${
+          features.animation
+            ? 'animationPlugins: [animationPlugin(), animationClipsPlugin(), animationVisibilityPlugin()],'
+            : ''
+        }
+        plugins: [${pluginsPrefix}${pv.workspacePluginsExpr}${features.vfx ? '...(gameVfx === undefined ? [] : [gameVfx.plugin]), ' : ''}...gameFeatures.plugins],
         ${pv.appFeaturesExpr}
         ...(import.meta.env.DEV ? { assetRuntimeBinding: runtimeScopeBinding } : {}),
         ${appDeviceSource}
@@ -941,12 +1281,16 @@ const appBootstrapPlugin = {
       {
         ...bundler, ...(Reflect.has(globalThis, '__forgeaxSingleHtml') ? { workerScriptDelivery: 'embedded' } : {}),
         configurationHost: bundler.configurationHost ?? createBrowserConfigurationHost(${JSON.stringify(facts.id)}),
-        ...(workerExecution || bootstrapRoot !== 'resource-bootstrap' ? {
+        ${
+          features.audio
+            ? `...(workerExecution || bootstrapRoot !== 'resource-bootstrap' ? {
           createHostAudio: (options?: Parameters<typeof createHostAudioConsumer>[1]) => {
             const factory = bundler.createHostAudio ?? ctx.get('executionHostAudioFactory');
             return (hostAudio = factory === undefined ? createHostAudioConsumer(undefined, options) : factory(options));
           },
-        } : {}),
+        } : {}),`
+            : ''
+        }
         ...(workerExecution ? { importTransport: undefined } : {}),
       },
     );
@@ -957,6 +1301,10 @@ const appBootstrapPlugin = {
       if (!selected.ok) throw selected.error;
     }
     appState.current = app;
+    if (import.meta.env.DEV && !workerExecution) {
+      const detachCatalogHotReload = attachDevCatalogHotReload(app.assets, { transport: hostTransport, invalidateCatalogCache: clearCatalogEnumerateCache });
+      ctx.effect(() => () => detachCatalogHotReload(), 'devkit/dev-catalog-hot-reload');
+    }
     ${vpDebug.globalSetup}
     ctx.effect(() => async () => { (await app.dispose()).unwrap(); if (appState.current === app) appState.current = undefined; }, 'devkit/generated-app-resource');
     ${materialBuildCapabilityGuard(materialProfile)}
@@ -969,7 +1317,7 @@ const appBootstrapPlugin = {
       const uiRoot = document.querySelector('#game-ui');
       ctx.provide('assets', assets);
       const host = {
-        app, assets, get audio() { return hostAudio?.engine; }, ${storage.gameHost} ...(gameChannel === undefined ? {} : { port: gameChannel.port1 }),
+        app, assets, ${features.audio ? 'get audio() { return hostAudio?.engine; }, ' : ''}${storage.gameHost} ...(gameChannel === undefined ? {} : { port: gameChannel.port1 }),
         get canvas() { return ('canvas' in app ? app.canvas : undefined) ?? canvas; },
         drawingBufferSize: () => { const current = ('canvas' in app ? app.canvas : undefined) ?? canvas; return { width: current.width, height: current.height }; },
         uiRoot: uiRoot instanceof HTMLElement ? uiRoot : document.body, controlMode,
@@ -1022,7 +1370,7 @@ ${pv.workspaceActivationBlock}
         if (assets === undefined) throw new Error('forgeax: generated App did not provide assets');
         const uiRoot = document.querySelector('#game-ui');
         gameHostFiber = await ctx.root.plugin(gameHostPlugin({
-          app, assets, canvas, renderer: app.renderer, ...(hostAudio === undefined ? {} : { audio: hostAudio.engine }), ${storage.gameHost}
+          app, assets, canvas, renderer: app.renderer, ${features.audio ? '...(hostAudio === undefined ? {} : { audio: hostAudio.engine }), ' : ''}${storage.gameHost}
           drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }),
           ...(gameChannel === undefined ? {} : { port: gameChannel.port2, presentationPort: gameChannel.port1 }),
           ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}),
@@ -1051,6 +1399,79 @@ const hostTransport = import.meta.env.DEV ? await frontendPlatform.connectHost((
   if (workspaceTarget) for (const k of ['forgeaxWorkspaceSession', 'forgeaxWorkspaceTarget', 'forgeaxWorkspaceToken']) { const v = query.get(k); if (v !== null) hostUrl.searchParams.set(k, v); }
   return hostUrl.href;
 })()) : undefined;
+async function reportWorkspaceFailure(id, error) {
+  if (workspaceResultService === undefined || hostTransport === undefined) return;
+  const serializeCause = (value, depth = 0, seen = new Set()) => {
+    if (value === null || value === undefined || depth > 6) return undefined;
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
+    if (typeof value !== 'object' || seen.has(value)) return undefined;
+    seen.add(value);
+    if (Array.isArray(value)) return value.slice(0, 16).map((v) => serializeCause(v, depth + 1, seen));
+    const out = {};
+    for (const key of ['name', 'message', 'stack', 'code', 'expected', 'hint', 'reason']) {
+      if (typeof value[key] === 'string') out[key] = value[key];
+    }
+    if (value.detail !== null && typeof value.detail === 'object') out.detail = serializeCause(value.detail, depth + 1, seen);
+    const next = value.cause ?? value.rootCause ?? value.error;
+    if (next !== undefined) out.cause = serializeCause(next, depth + 1, seen);
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
+  const serialized = serializeCause(error);
+  const structured = error !== null && typeof error === 'object' ? error : undefined;
+  let deepest = serialized;
+  for (let i = 0; i < 6 && deepest && typeof deepest === 'object'; i += 1) {
+    const next = deepest.cause ?? deepest.detail?.cause;
+    if (!next || typeof next !== 'object') break;
+    deepest = next;
+  }
+  const code = typeof structured?.code === 'string'
+    ? structured.code
+    : typeof deepest?.code === 'string'
+      ? deepest.code
+      : 'engine-workspace-bootstrap-failed';
+  const expected = typeof structured?.expected === 'string'
+    ? structured.expected
+    : typeof deepest?.expected === 'string'
+      ? deepest.expected
+      : 'the workspace renderer to initialize';
+  const hint = typeof structured?.hint === 'string'
+    ? structured.hint
+    : typeof deepest?.hint === 'string'
+      ? deepest.hint
+      : typeof deepest?.message === 'string'
+        ? deepest.message
+        : error instanceof Error
+          ? error.message
+          : String(error);
+  const message = error instanceof Error
+    ? error.message
+    : typeof structured?.message === 'string'
+      ? structured.message
+      : hint;
+  const serializedCause = serialized?.cause ?? serialized?.detail?.cause;
+  const detail = structured?.detail !== null && typeof structured?.detail === 'object'
+    ? {
+        ...structured.detail,
+        ...(serialized?.detail?.cause === undefined ? {} : { cause: serialized.detail.cause }),
+      }
+    : { message };
+  try {
+    await hostTransport.request(workspaceResultService, {
+      kind: 'failed',
+      id,
+      sessionId: query.get('forgeaxWorkspaceSession'),
+      targetId: workspaceTargetId,
+      error: {
+        code,
+        message,
+        expected,
+        hint,
+        detail,
+        ...(serializedCause === undefined ? {} : { cause: serializedCause }),
+      },
+    });
+  } catch {}
+}
 const frontendHost = await createFrontendHost({
   context: hostContext, startupTimeoutMs: ${startupTimeout},
   startupPlugins: [...(preparedPlatform ? [] : [createFrontendPlatformPlugin(frontendPlatform)]), hostLifecyclePlugin, ${pv.startupPluginsTail}],
@@ -1074,6 +1495,10 @@ const frontendHost = await createFrontendHost({
     return activateExecutionRoot(scope, { guid: hostRoot }, { signal, timeoutMs: startupTimeoutMs });
   },
   ...(hostTransport === undefined ? {} : { transport: hostTransport }), autoActivate: false,
+}).catch(async (error) => {
+  globalThis.__forgeaxStartup?.fail?.(error);
+  if (workspaceTarget) await reportWorkspaceFailure('workspace-bootstrap-failed', error);
+  throw error;
 });
 disposeFrontendHost = () => frontendHost.dispose();
 ${pv.workspaceModeBoot}const app = appState.current;
@@ -1084,12 +1509,18 @@ if (app !== undefined) {
     if (!workspaceMode && bootstrapRoot !== 'resource-bootstrap') { app.start().unwrap(); appStarted = true; await frontendHost.activate(); }
     const pluginProjectionBridge = globalThis.__forgeaxPluginProjection;
     if (pluginProjectionBridge !== undefined) pluginProjectionBridge.current = { inspect() { const live = frontendHost.assembly.inspection; return { desired: initialAssembly.root ? [initialAssembly.root] : [], live, entries: live, liveState: 'attached' }; } };
-  } catch (error) { if (appStarted) app.stop(); await frontendHost.dispose().catch(() => {}); throw error; }
 ${pv.postStartBranch}
     if (bootstrapRoot === 'project-bootstrap' && recipeValue === null) { (globalThis as typeof globalThis & { __forgeaxStartup?: { readonly prepare?: () => void } }).__forgeaxStartup?.prepare?.(); startupProgress?.firstFrame(); }
     if (workspaceGame) await activateWorkspace?.();
     if (!appStarted) app.start().unwrap();
     if (query.has('forgeaxCapture')) document.documentElement.dataset.forgeaxCaptureReady = 'true';
+    }
+  } catch (error) {
+    if (appStarted) app.stop();
+    globalThis.__forgeaxStartup?.fail?.(error);
+    if (workspaceGame) await reportWorkspaceFailure('workspace-game-startup-failed', error);
+    await frontendHost.dispose().catch(() => {});
+    throw error;
   }
 }
 `;
@@ -1559,10 +1990,14 @@ function devkitRuntimeIdentity(): Promise<string> {
   return cachedDevkitRuntimeIdentity;
 }
 
-async function metadataCacheNamespace(projectRoot: string): Promise<string> {
+async function metadataCacheNamespace(
+  projectRoot: string,
+  includeProjectRoot = true,
+): Promise<string> {
   const hash = createHash('sha256').update('pack-metadata-cache:v1\0');
   const devkitId = await devkitRuntimeIdentity();
-  hash.update(devkitId).update('\0').update(projectRoot).update('\0');
+  hash.update(devkitId).update('\0');
+  if (includeProjectRoot) hash.update(projectRoot).update('\0');
   const lockfiles = ['package.json', 'pnpm-lock.yaml', 'package-lock.json', 'bun.lock'] as const;
   const contents = await Promise.all(
     lockfiles.map(async (name) => ({
@@ -1576,12 +2011,26 @@ async function metadataCacheNamespace(projectRoot: string): Promise<string> {
   return hash.digest('hex');
 }
 
+function portableMetadataKeyPath(realProjectRoot: string): (path: string) => string {
+  return (path: string) => {
+    const normalized = path.replaceAll('\\', '/');
+    const enginePkg = normalized.match(/(?:^|\/)node_modules\/(@forgeax\/[^/]+\/.+)$/);
+    if (enginePkg?.[1] !== undefined) return `pkg:${enginePkg[1]}`;
+    return filesystemPathRelative(realProjectRoot, path, false) ?? normalized;
+  };
+}
+
 async function admitInitialSourceSnapshot(
   facts: ProjectFacts,
   initialSources: PluginSourceInventory | undefined,
   metadataCache?: ScriptablePackMetadataCache,
+  metadataKeyPath?: (path: string) => string,
 ): Promise<PluginSourceInventory['sourceSnapshot']> {
-  if (initialSources === undefined) return createScriptablePackSourceSnapshot({ metadataCache });
+  if (initialSources === undefined)
+    return createScriptablePackSourceSnapshot({
+      metadataCache,
+      ...(metadataKeyPath === undefined ? {} : { metadataKeyPath }),
+    });
   await assertPluginSourceInputs(initialSources, facts.root);
   return initialSources.sourceSnapshot;
 }
@@ -1692,15 +2141,210 @@ async function rhiDebugPlugins(projectRoot: string): Promise<Plugin[]> {
 function viteResolveOptions(
   native: boolean,
   frontendAlias: { readonly find: string; readonly replacement: string } | undefined,
-  consumerAliases: readonly { readonly find: string; readonly replacement: string }[],
+  consumerAliases: readonly {
+    readonly find: string;
+    readonly replacement: string;
+    readonly customResolver?: (id: string) => string | null;
+  }[],
 ): NonNullable<InlineConfig['resolve']> {
+  const staticAliases = consumerAliases.filter(
+    (alias) => typeof alias.customResolver !== 'function',
+  );
   return {
     ...(native
       ? { conditions: ['forgeax-native', 'module', 'browser', 'development|production'] }
       : {}),
-    alias: [...(frontendAlias === undefined ? [] : [frontendAlias]), ...consumerAliases],
+    alias: [...(frontendAlias === undefined ? [] : [frontendAlias]), ...staticAliases],
     dedupe: engineDedupe(consumerAliases),
   };
+}
+
+/**
+ * Resolve View-pinned Engine packages via `resolveId` after `executionWorkerEntries`
+ * instead of `resolve.alias` `customResolver`, which in Vite 8 runs before `enforce: 'pre'`
+ * plugins and strips `engineCapabilityMeta`.
+ */
+function consumerEngineAliasesPlugin(
+  aliases: readonly {
+    readonly find: string;
+    readonly replacement: string;
+    readonly customResolver?: (id: string) => string | null;
+  }[],
+): Plugin | undefined {
+  const resolvers = aliases.filter(
+    (
+      alias,
+    ): alias is {
+      readonly find: string;
+      readonly replacement: string;
+      readonly customResolver: (id: string) => string | null;
+    } => typeof alias.customResolver === 'function',
+  );
+  if (resolvers.length === 0) return undefined;
+  return {
+    name: 'forgeax:consumer-engine-aliases',
+    enforce: 'pre',
+    resolveId(id) {
+      for (const alias of resolvers) {
+        if (id === alias.find || id.startsWith(`${alias.find}/`)) {
+          const resolved = alias.customResolver(id);
+          if (resolved !== null) return resolved;
+        }
+      }
+      return null;
+    },
+  };
+}
+
+const IMMUTABLE_DEP_EXTENSION = /\.(?:m?js|cjs|wasm|css)$/i;
+const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+
+function hasCacheBypassQuery(url: URL): boolean {
+  return (
+    url.searchParams.get('forgeax-startup-cache-reset') === '1' ||
+    url.searchParams.has('t') ||
+    url.searchParams.has('forgeax-program-session')
+  );
+}
+
+function isImmutableDepPathname(pathname: string, hasVersionParam: boolean): boolean {
+  if (
+    pathname.startsWith('/__forgeax/') ||
+    pathname.startsWith('/@id/') ||
+    pathname.startsWith('/@vite/') ||
+    pathname.startsWith('/@react-refresh') ||
+    !IMMUTABLE_DEP_EXTENSION.test(pathname) ||
+    pathname.includes('.pack.')
+  ) {
+    return false;
+  }
+  if (pathname.includes('/.vite/deps/') || pathname.includes('/.forgeax/vite-cache/')) {
+    return hasVersionParam && pathname.includes('/deps/');
+  }
+  const inPackageDist =
+    pathname.includes('/node_modules/') || /\/packages\/[^/]+\/(?:dist|pkg)\//.test(pathname);
+  if (!inPackageDist) return false;
+  // Unversioned JS/MJS under node_modules or packages/*/dist have their bare CJS imports
+  // rewritten by Vite to `?v=<browserHash>`; caching them as immutable poisons reloads with
+  // 504 (Outdated Optimize Dep) whenever Vite re-optimizes deps. Pure `.wasm` binaries and
+  // explicitly versioned (`?v=`) URLs are safe to cache immutably.
+  return pathname.endsWith('.wasm') || hasVersionParam;
+}
+
+/**
+ * True only for immutable prebuilt/content-hashed dev dependencies safe for long-lived
+ * HTTP caching. User authored sources, HTML documents, virtual modules, and HMR/reset
+ * queries always return false so hot-reload and error recovery stay exact.
+ */
+export function isImmutableDevDependencyUrl(requestUrl: string, realProjectRoot: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(requestUrl, 'http://127.0.0.1/');
+  } catch {
+    return false;
+  }
+  if (hasCacheBypassQuery(url)) return false;
+  let pathname: string;
+  try {
+    pathname = decodeURIComponent(url.pathname).replaceAll('\\', '/');
+  } catch {
+    return false;
+  }
+  const normalizedRoot = realProjectRoot.replaceAll('\\', '/').replace(/\/+$/, '');
+  const fsPrefix = `/@fs${normalizedRoot.startsWith('/') ? '' : '/'}${normalizedRoot}/`;
+  if (
+    pathname.startsWith(fsPrefix) &&
+    !pathname.startsWith(`${fsPrefix}node_modules/`) &&
+    !pathname.startsWith(`${fsPrefix}.forgeax/vite-cache/`)
+  ) {
+    return false;
+  }
+  return isImmutableDepPathname(pathname, url.searchParams.has('v'));
+}
+
+function applyImmutableCacheControl(
+  response: import('node:http').ServerResponse,
+  statusCode: number,
+): void {
+  if (response.headersSent || statusCode < 200 || statusCode >= 300) return;
+  const existing = String(response.getHeader('Cache-Control') ?? '').toLowerCase();
+  if (!existing.includes('no-store')) {
+    response.setHeader('Cache-Control', IMMUTABLE_CACHE_CONTROL);
+  }
+}
+
+function updateWriteHeadCacheControl(headersArg: unknown): boolean {
+  if (headersArg === null || typeof headersArg !== 'object' || Array.isArray(headersArg)) {
+    return false;
+  }
+  const headers = headersArg as Record<string, unknown>;
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() !== 'cache-control') continue;
+    if (
+      String(headers[key] ?? '')
+        .toLowerCase()
+        .includes('no-store')
+    )
+      return true;
+    headers[key] = IMMUTABLE_CACHE_CONTROL;
+    return true;
+  }
+  return false;
+}
+
+function immutableDevDepsCachePlugin(realProjectRoot: string): Plugin {
+  return {
+    name: 'forgeax:immutable-dev-deps-cache',
+    configureServer(server: ViteDevServer) {
+      server.middlewares.use((request, response, next) => {
+        if (
+          request.method !== 'GET' ||
+          request.url === undefined ||
+          !isImmutableDevDependencyUrl(request.url, realProjectRoot)
+        ) {
+          next();
+          return;
+        }
+        const originalWriteHead = response.writeHead;
+        const originalEnd = response.end;
+        response.writeHead = function (...args: unknown[]) {
+          const statusCode = typeof args[0] === 'number' ? args[0] : this.statusCode;
+          if (statusCode >= 200 && statusCode < 300) {
+            const headersArg = typeof args[1] === 'string' ? args[2] : args[1];
+            if (!updateWriteHeadCacheControl(headersArg)) {
+              applyImmutableCacheControl(this, statusCode);
+            }
+          }
+          return Reflect.apply(originalWriteHead, this, args);
+        };
+        response.end = function (...args: unknown[]) {
+          applyImmutableCacheControl(this, this.statusCode);
+          return Reflect.apply(originalEnd, this, args);
+        };
+        next();
+      });
+    },
+  };
+}
+
+const IGNORED_FORGEAX_WATCH_SUBDIRS = new Set([
+  'vite-cache',
+  'ddc',
+  'build-cache',
+  'run-snapshots',
+  'history',
+  'dev-state',
+]);
+
+function isIgnoredProjectWatchSegments(
+  segments: readonly string[],
+  ignoredDirNames: ReadonlySet<string>,
+  ignoredDirPrefix: RegExp,
+): boolean {
+  if (segments[0] === '.forgeax' && IGNORED_FORGEAX_WATCH_SUBDIRS.has(segments[1] ?? '')) {
+    return true;
+  }
+  return segments.some((segment) => ignoredDirNames.has(segment) || ignoredDirPrefix.test(segment));
 }
 
 function viteServerOptions(
@@ -1728,13 +2372,14 @@ function viteServerOptions(
     for (const root of normalizedProjectRoots) {
       const rel = relative(root, resolved);
       if (rel === '' || rel.startsWith('..') || rel.startsWith(sep)) continue;
-      for (const segment of rel.split(/[\\/]+/)) {
-        if (ignoredDirNames.has(segment) || ignoredDirPrefix.test(segment)) return true;
+      if (isIgnoredProjectWatchSegments(rel.split(/[\\/]+/), ignoredDirNames, ignoredDirPrefix)) {
+        return true;
       }
     }
     return false;
   };
   return {
+    host: '127.0.0.1',
     ...port,
     ...(liveManaged
       ? { watch: null }
@@ -1839,10 +2484,10 @@ function isSessionSourceUpdate(
   changedModules: ReadonlySet<ModuleNode> | undefined,
   input: HotUpdateInputs,
 ): boolean {
+  if (input.projectInputPaths.has(sourcePath) || input.definitions.has(sourcePath)) return true;
+  if (isAsset && input.declarations.has(sourcePath)) return false;
   return (
-    input.projectInputPaths.has(sourcePath) ||
     (!isAsset && input.sourceInputs.has(sourcePath)) ||
-    input.definitions.has(sourcePath) ||
     [...(changedModules ?? [])].some((mod) => moduleBelongsToDefinitions(mod, input.definitions))
   );
 }
@@ -2061,10 +2706,46 @@ function buildShaderPlugin(
   }) as Plugin;
 }
 
+function pluginPublicationSignature(
+  scopeId: string,
+  published: PluginSourceInventory,
+  catalogRows: ReturnType<ReturnType<typeof pluginPack>['catalogSnapshot']>,
+): string {
+  const byGuid = new Map(catalogRows.map((row) => [row.guid, row.publication]));
+  const tuples = [...published.assets.keys()].sort().map((guid) => {
+    const pub = byGuid.get(guid);
+    return [
+      guid,
+      scopeId,
+      pub?.generation ?? null,
+      pub?.digest ?? null,
+      pub?.outputSetDigest ?? null,
+    ];
+  });
+  return JSON.stringify(tuples);
+}
+
+function diffSourceInputPaths(
+  previous: ReadonlyMap<string, string>,
+  next: ReadonlyMap<string, string>,
+): readonly string[] {
+  const changed = new Set<string>();
+  for (const [path, digest] of previous) {
+    if (next.get(path) !== digest) changed.add(path);
+  }
+  for (const path of next.keys()) {
+    if (!previous.has(path)) changed.add(path);
+  }
+  return [...changed];
+}
+
 function createPrepareGameAction(input: {
   readonly gamePrograms: ReturnType<typeof pluginProgramsBuild> | undefined;
   readonly host: DevKitHostBinding | undefined;
-  readonly sourceInventory: PluginSourceInventory;
+  readonly getSourceInventory: () => PluginSourceInventory;
+  readonly setSourceInventory: (next: PluginSourceInventory) => void;
+  readonly runtimeProjection: ReturnType<typeof pluginRuntimeProjection>;
+  readonly productCache: Parameters<typeof discoverPluginAssets>[3];
   readonly facts: ProjectFacts;
   readonly sourceRoots: readonly string[];
   readonly scriptablePackMetadata: ScriptablePackMetadataCache | undefined;
@@ -2075,19 +2756,41 @@ function createPrepareGameAction(input: {
 }): (() => Promise<HostAssembly>) | undefined {
   const { gamePrograms } = input;
   if (!gamePrograms) return undefined;
+  let prepared = false;
+  let lastPublicationKey: string | undefined;
   return async () => {
     await input.host?.backend.context.get('devkitBackend')?.assertCurrent();
-    await assertPluginSourceInputs(input.sourceInventory, input.facts.root);
     const freshFacts = await readProjectFacts(input.facts.root);
     if (!freshFacts.ok) throw freshFacts.error;
     if (JSON.stringify(freshFacts.value) !== JSON.stringify(input.facts))
       hostBindingError('project inputs changed; reopen the project before Play');
+    const strictSnapshot = createScriptablePackSourceSnapshot({
+      metadataCache: input.scriptablePackMetadata,
+    });
     const strictScan = await scanProjectSources(input.facts, input.sourceRoots, {
-      sourceSnapshot: createScriptablePackSourceSnapshot({
-        metadataCache: input.scriptablePackMetadata,
-      }),
+      sourceSnapshot: strictSnapshot,
     });
     if (!strictScan.ok) throw strictScan.error;
+    const previousInventory = input.getSourceInventory();
+    const verified = await previousInventory.sourceSnapshot.verify();
+    let inventoryRefreshed = false;
+    let changedPaths: readonly string[] = [];
+    if (!verified.ok) {
+      const nextInventory = await resolveProjectSourceInventory(
+        input.facts,
+        undefined,
+        strictScan.value,
+        strictSnapshot,
+        input.productCache,
+      );
+      changedPaths = diffSourceInputPaths(
+        previousInventory.sourceInputs,
+        nextInventory.sourceInputs,
+      );
+      input.setSourceInventory(nextInventory);
+      input.runtimeProjection.updateSourceInputs(nextInventory.sourceInputs);
+      inventoryRefreshed = true;
+    }
     await input.pack.ready();
     const published = await input.inventory();
     const root = input.facts.roots.frontend
@@ -2095,8 +2798,9 @@ function createPrepareGameAction(input: {
       : undefined;
     if (input.facts.roots.frontend && !root)
       hostBindingError('game frontend root has no published definition');
+    const catalogRows = input.pack.catalogSnapshot();
     const publication = root
-      ? input.pack.catalogSnapshot().find((row) => row.guid === root.definition.guid)?.publication
+      ? catalogRows.find((row) => row.guid === root.definition.guid)?.publication
       : undefined;
     if (root && !publication) hostBindingError('game frontend root has no publication evidence');
     const nextAssembly = createHostAssembly({
@@ -2110,7 +2814,14 @@ function createPrepareGameAction(input: {
           }
         : {}),
     });
-    await gamePrograms.prepare();
+    const publicationKey = pluginPublicationSignature(input.scopeId, published, catalogRows);
+    if (inventoryRefreshed || (prepared && publicationKey !== lastPublicationKey)) {
+      await gamePrograms.refreshInPlace(published, changedPaths);
+    } else {
+      await gamePrograms.prepare();
+    }
+    prepared = true;
+    lastPublicationKey = publicationKey;
     return nextAssembly;
   };
 }
@@ -2163,6 +2874,194 @@ function sessionInputPaths(
     .sort();
 }
 
+function resolveHostBuildFeatures(input: {
+  readonly realProjectRoot: string;
+  readonly target: BuildOptions['target'];
+  readonly player: boolean | undefined;
+  readonly serving: boolean;
+  readonly appOptions: DevKitAppOptions;
+  readonly facts: ProjectFacts;
+  readonly declarations: ScanInventory['declarations'];
+  readonly sourceInventory: PluginSourceInventory;
+  readonly authoredPacks: readonly import('@forgeax/engine-app').AuthoredRuntimePack[];
+}): { readonly hostFeatures: HostEnabledFeatures; readonly runtimeImports: readonly string[] } {
+  const closureTarget =
+    input.target === 'native' && input.player === true ? 'player' : (input.target ?? 'browser');
+  const closure: ProjectBuildClosure = resolveProjectBuildClosure({
+    projectRoot: input.realProjectRoot,
+    target: closureTarget,
+    serving: input.serving,
+    appOptions: input.appOptions,
+    facts: input.facts,
+    declarations: input.declarations,
+    sourceInventory: input.sourceInventory,
+    authoredPacks: input.authoredPacks,
+  });
+  const hostFeatures: HostEnabledFeatures = input.serving
+    ? ALL_HOST_FEATURES
+    : {
+        audio: closure.audio,
+        skinning: closure.skinning,
+        vfx: closure.vfx,
+        animation: closure.animation,
+        input: closure.input,
+        gamepad: closure.gamepad,
+        physics: closure.physics,
+        terrain: closure.terrain,
+        water: closure.water,
+        ui: closure.ui,
+        videoBridge: closure.videoBridge,
+        runtimePacks: closure.runtimePacks,
+        rhiDebug: closure.rhiDebug || process.env.FORGEAX_ENGINE_RHI_DEBUG === '1',
+        profiler: closure.profiler,
+      };
+  const runtimeImports = hostFeatures.runtimePacks
+    ? authoredRuntimePackImports(input.authoredPacks)
+    : [];
+  return { hostFeatures, runtimeImports };
+}
+
+function shouldEmitGameVfxSource(
+  serving: boolean,
+  hostFeatures: HostEnabledFeatures,
+  target: BuildOptions['target'],
+): boolean {
+  return serving || hostFeatures.vfx || (target !== undefined && target !== 'browser');
+}
+
+async function resolvePersistentMetadataCache(
+  options: {
+    readonly scriptablePackMetadata?: ScriptablePackMetadataCache;
+    readonly initialSources?: PluginSourceInventory;
+  },
+  realProjectRoot: string,
+  sharedBuildCacheRoot: string | undefined,
+  buildCacheRoot: string,
+): Promise<ReturnType<typeof createPersistentScriptablePackMetadataCache> | undefined> {
+  if (options.scriptablePackMetadata !== undefined || options.initialSources !== undefined) {
+    return undefined;
+  }
+  const sharedMetadataNamespace = await metadataCacheNamespace(
+    realProjectRoot,
+    sharedBuildCacheRoot === undefined,
+  );
+  if (sharedMetadataNamespace === undefined) return undefined;
+  return createPersistentScriptablePackMetadataCache({
+    filePath:
+      sharedBuildCacheRoot !== undefined
+        ? resolve(
+            sharedBuildCacheRoot,
+            'pack-metadata',
+            `${sharedMetadataNamespace.slice(0, 16)}.json`,
+          )
+        : resolve(buildCacheRoot, 'pack-metadata-v1.json'),
+    namespace: sharedMetadataNamespace,
+  });
+}
+
+async function resolveProjectSourceInventory(
+  facts: ProjectFacts,
+  initialSources: PluginSourceInventory | undefined,
+  scannedValue: Parameters<typeof discoverPluginAssets>[1],
+  sourceSnapshot: Parameters<typeof discoverPluginAssets>[2],
+  productCache: Parameters<typeof discoverPluginAssets>[3],
+): Promise<PluginSourceInventory> {
+  if (initialSources !== undefined) return initialSources;
+  const sharedExecutors = createScriptablePackModuleExecutorPool({
+    maxWorkers: 4,
+    maxTasksPerWorker: 16,
+  });
+  try {
+    return await discoverPluginAssets(facts, scannedValue, sourceSnapshot, productCache, {
+      executors: sharedExecutors,
+    });
+  } finally {
+    await sharedExecutors.dispose();
+  }
+}
+
+function resolveViteAnimationPlayback(
+  option: AnimationPlaybackOptions | undefined,
+): AnimationPlaybackOptions {
+  return option === undefined ? environmentAnimationPlayback() : animationPlayback(option);
+}
+
+async function createViteProductCache(
+  facts: ProjectFacts,
+  ddcBuildCacheRoot: string,
+  sharedBuildCacheRoot: string | undefined,
+  outputVersions: ReturnType<
+    ReturnType<typeof createStandardAssetOutputProducerRegistry>['versions']
+  >,
+  cookers: Parameters<typeof createProjectPackProductCache>[1]['cookers'],
+) {
+  const buildCacheSeedRoot = await readEngineBuildCache(facts.root);
+  const productCache = await createProjectPackProductCache(buildCacheSeedRoot, {
+    root: ddcBuildCacheRoot,
+    ...(sharedBuildCacheRoot === undefined ? {} : { sharedWriteRoot: sharedBuildCacheRoot }),
+    identityRoot: facts.root,
+    outputVersions,
+    cookers,
+  });
+  return { buildCacheSeedRoot, productCache };
+}
+
+async function resolveExtraServedRoots(realProjectRoot: string): Promise<readonly string[]> {
+  const linkedNodeModules = await realpath(resolve(realProjectRoot, 'node_modules')).catch(
+    () => undefined,
+  );
+  if (
+    linkedNodeModules === undefined ||
+    isFilesystemPathWithin(realProjectRoot, linkedNodeModules)
+  ) {
+    return [];
+  }
+  return [linkedNodeModules];
+}
+
+function viteServeCacheConfig(
+  serving: boolean,
+  realProjectRoot: string,
+  bootstrapRoot: 'project-bootstrap' | 'resource-bootstrap',
+  host: DevKitHostBinding | undefined,
+): Pick<InlineConfig, 'cacheDir'> {
+  if (!serving) return {};
+  const execution = host?.workspace?.execution;
+  const bucket =
+    execution === 'preview'
+      ? 'workspace-preview'
+      : execution === 'game'
+        ? 'workspace-play'
+        : bootstrapRoot === 'resource-bootstrap'
+          ? 'resource-preview'
+          : 'serve';
+  return { cacheDir: resolve(realProjectRoot, '.forgeax', 'vite-cache', bucket) };
+}
+
+function isIgnoredViteInventoryPath(path: string, failedSources: ReadonlySet<string>): boolean {
+  return (
+    ignoreDevKitCatalogPath(path) ||
+    path.endsWith('.wgsl.meta.json') ||
+    path.endsWith('target-profile.json.meta.json') ||
+    failedSources.has(path)
+  );
+}
+
+function executionWorkerClosure(
+  hostFeatures: HostEnabledFeatures,
+  facts: ProjectFacts,
+): {
+  readonly runtimePacks: boolean;
+  readonly videoBridge: boolean;
+  readonly shaderPublication: 'compiled' | 'source';
+} {
+  return {
+    runtimePacks: hostFeatures.runtimePacks,
+    videoBridge: hostFeatures.videoBridge,
+    shaderPublication: facts.shaderPublication ?? 'source',
+  };
+}
+
 export async function createViteConfig(
   facts: ProjectFacts,
   command: 'serve' | 'build',
@@ -2179,6 +3078,11 @@ export async function createViteConfig(
     readonly server?: ProjectPortOptions;
     readonly host?: DevKitHostBinding;
     readonly onPackProgress?: (event: PluginPackProgress) => void;
+    readonly onCatalogRebuildResult?: (result: {
+      readonly sourcePath: string;
+      readonly published: boolean;
+      readonly error?: unknown;
+    }) => void;
     readonly onPreparation?: (
       operation: NonNullable<EngineWorkspaceProjectPreparation['operation']>,
     ) => void;
@@ -2188,6 +3092,7 @@ export async function createViteConfig(
     readonly platform?: BuildOptions['platform'];
     readonly arch?: BuildOptions['arch'];
     readonly target?: BuildOptions['target'];
+    readonly player?: BuildOptions['player'];
     readonly generatedRoot?: string;
     readonly scriptablePackMetadata?: ScriptablePackMetadataCache;
     readonly liveManaged?: boolean;
@@ -2203,10 +3108,7 @@ export async function createViteConfig(
   preparation('project-config');
   assertMaterialProfileTarget(options.materialProfile, options.target);
   const htmlHead = await readBuildHtmlHead(facts, options.target, options.htmlHead);
-  const animation =
-    options.animation === undefined
-      ? environmentAnimationPlayback()
-      : animationPlayback(options.animation);
+  const animation = resolveViteAnimationPlayback(options.animation);
   const timing = createViteConfigTiming(facts, command, options.host);
   const bootstrapRoot = options.bootstrapRoot ?? 'project-bootstrap';
   await assertHostBindingAdmission(facts, command, bootstrapRoot, options.host);
@@ -2223,24 +3125,25 @@ export async function createViteConfig(
     const projectRoots = facts.assetRoots.map((root) => resolve(facts.root, root));
     const sourceRoots = projectSourceRoots(facts);
     const failedSources = new Set<string>();
-    const ignorePath = (path: string) =>
-      ignoreDevKitCatalogPath(path) ||
-      path.endsWith('.wgsl.meta.json') ||
-      path.endsWith('target-profile.json.meta.json') ||
-      failedSources.has(path);
+    const ignorePath = (path: string) => isIgnoredViteInventoryPath(path, failedSources);
     const ddc = devKitDdcRoots(facts.root);
-    const persistentMetadata =
-      options.scriptablePackMetadata === undefined && options.initialSources === undefined
-        ? createPersistentScriptablePackMetadataCache({
-            filePath: resolve(ddc.buildCacheRoot, 'pack-metadata-v1.json'),
-            namespace: await metadataCacheNamespace(realProjectRoot),
-          })
-        : undefined;
+    const sharedBuildCacheRoot = sharedBuildCacheDirectory(
+      process.env,
+      process.platform,
+      homedir(),
+    );
+    const persistentMetadata = await resolvePersistentMetadataCache(
+      options,
+      realProjectRoot,
+      sharedBuildCacheRoot,
+      ddc.buildCacheRoot,
+    );
     preparation('source-inventory');
     const sourceSnapshot = await admitInitialSourceSnapshot(
       facts,
       options.initialSources,
       options.scriptablePackMetadata ?? persistentMetadata,
+      sharedBuildCacheRoot !== undefined ? portableMetadataKeyPath(realProjectRoot) : undefined,
     );
     timing('project-inventory-start');
     const [scanned, workspace] = await Promise.all([
@@ -2282,29 +3185,22 @@ export async function createViteConfig(
           : [],
       ),
     ).versions();
-    const buildCacheSeedRoot = await readEngineBuildCache(facts.root);
-    const productCache = await createProjectPackProductCache(buildCacheSeedRoot, {
-      root: ddc.buildCacheRoot,
-      identityRoot: facts.root,
+    const { buildCacheSeedRoot, productCache } = await createViteProductCache(
+      facts,
+      ddc.buildCacheRoot,
+      sharedBuildCacheRoot,
       outputVersions,
-      cookers: [...builtinCookers, ...defaultCookers],
-    });
+      [...builtinCookers, ...defaultCookers],
+    );
     timing('plugin-assets-start');
     preparation('plugin-programs');
-    const sourceInventory = await (async () => {
-      if (options.initialSources !== undefined) return options.initialSources;
-      const sharedExecutors = createScriptablePackModuleExecutorPool({
-        maxWorkers: 4,
-        maxTasksPerWorker: 16,
-      });
-      try {
-        return await discoverPluginAssets(facts, scanned.value, sourceSnapshot, productCache, {
-          executors: sharedExecutors,
-        });
-      } finally {
-        await sharedExecutors.dispose();
-      }
-    })();
+    const sourceInventory = await resolveProjectSourceInventory(
+      facts,
+      options.initialSources,
+      scanned.value,
+      sourceSnapshot,
+      productCache,
+    );
     for (const path of await sourceSnapshot.observePaths(facts.root, () =>
       listMaterialSourcePaths(projectRoots),
     ))
@@ -2358,7 +3254,17 @@ export async function createViteConfig(
       sourceSnapshot,
       options.target,
     );
-    const runtimeImports = authoredRuntimePackImports(authoredPacks);
+    const { hostFeatures, runtimeImports } = resolveHostBuildFeatures({
+      realProjectRoot,
+      target: options.target,
+      player: options.player,
+      serving,
+      appOptions: cookerSession.appOptions,
+      facts,
+      declarations: inventory.declarations,
+      sourceInventory,
+      authoredPacks,
+    });
     const writeHostEntries = async () => {
       const { appOptions } = cookerSession;
       const versions = await hostVersions(facts);
@@ -2413,11 +3319,13 @@ export async function createViteConfig(
               staticPrograms,
               programNamespace: page.namespace,
               viewportDebugView: options.viewportDebugView === true,
+              features: hostFeatures,
             }),
           ),
           writeFile(
             resolve(generated, bootstrapEntry),
             executionBootstrapSource(
+              facts.root,
               bootstrapRoot,
               page.assembly.sessionGeneration,
               ssrIdentity,
@@ -2426,6 +3334,7 @@ export async function createViteConfig(
               appOptions,
               staticPrograms,
               page.namespace,
+              hostFeatures,
             ),
           ),
         ];
@@ -2454,7 +3363,12 @@ export async function createViteConfig(
           ? writePage({ assembly: gameAssembly, binding: gameBinding, namespace: 'game' })
           : []),
         writeFile(resolve(generated, 'runtime-packs.ts'), runtimePacks),
-        writeFile(resolve(generated, 'game-vfx.ts'), gameVfxSource),
+        writeFile(
+          resolve(generated, 'game-vfx.ts'),
+          shouldEmitGameVfxSource(serving, hostFeatures, options.target)
+            ? gameVfxSource
+            : emptyGameVfxSource,
+        ),
         writeFile(
           resolve(generated, 'game-render-features.ts'),
           gameRenderFeaturesSource(facts.root, generated, appOptions.renderFeatures),
@@ -2491,10 +3405,20 @@ export async function createViteConfig(
       ]));
     assertNoBuiltinImporterOverride(cookerSession.importers);
     let initialSourceSnapshot: typeof sourceSnapshot | undefined = sourceSnapshot;
-    const sourceIdentityFor = (sourcePath: string) =>
-      assetLibrarySourceIdentity(facts.assetLibraries, sourcePath) ??
-      filesystemPathRelative(facts.root, sourcePath, false) ??
-      sourcePath;
+    const sourceIdentityFor = (sourcePath: string) => {
+      const canonicalRel =
+        canonicalKit === undefined
+          ? undefined
+          : filesystemPathRelative(canonicalKit.root, sourcePath, false);
+      if (canonicalRel !== undefined) {
+        return `@forgeax/engine-devkit/canonical-kit/${canonicalRel}`;
+      }
+      return (
+        assetLibrarySourceIdentity(facts.assetLibraries, sourcePath) ??
+        filesystemPathRelative(facts.root, sourcePath, false) ??
+        sourcePath
+      );
+    };
     const pack = pluginPack({
       onProgress:
         options.onPackProgress === undefined
@@ -2521,7 +3445,13 @@ export async function createViteConfig(
       runtimeBinding,
       sourceIdentityFor,
       ...devPackReadinessOptions(facts),
-      ddc: { ...ddc, buildCacheSeedRoot },
+      ddc: {
+        ...ddc,
+        buildCacheSeedRoot,
+        ...(sharedBuildCacheRoot === undefined
+          ? {}
+          : { buildCacheSharedRoot: sharedBuildCacheRoot }),
+      },
       watch: false,
       importers: [...importerSession.importers, ...cookerSession.importers],
       producerIdentity: cookerSession.producerIdentity,
@@ -2532,14 +3462,16 @@ export async function createViteConfig(
       options.programDelivery,
       platformBuild.kind !== 'browser',
     );
+    let currentSourceInventory = sourceInventory;
     const programInputs = {
       delivery,
       projectRoot: facts.root,
       tools: projectTools,
-      inventory: () => publishedPluginInventory(facts.root, sourceInventory, pack),
+      inventory: () => publishedPluginInventory(facts.root, currentSourceInventory, pack),
       binding: runtimeBinding,
       pack,
     };
+    const runtimeProjection = pluginRuntimeProjection(facts.root, sourceInventory.sourceInputs);
     const gamePrograms = sharedPages
       ? pluginProgramsBuild({
           ...programInputs,
@@ -2551,10 +3483,15 @@ export async function createViteConfig(
     const prepareGame = createPrepareGameAction({
       gamePrograms,
       host: options.host,
-      sourceInventory,
+      getSourceInventory: () => currentSourceInventory,
+      setSourceInventory: (next) => {
+        currentSourceInventory = next;
+      },
+      runtimeProjection,
+      productCache,
       facts,
       sourceRoots,
-      scriptablePackMetadata: options.scriptablePackMetadata,
+      scriptablePackMetadata: options.scriptablePackMetadata ?? persistentMetadata,
       pack,
       inventory: programInputs.inventory,
       scopeId: runtimeBinding.scopeId,
@@ -2577,7 +3514,6 @@ export async function createViteConfig(
           ...(root ? { root: pluginRootDescriptor(root.definition) } : {}),
         });
       });
-    const runtimeProjection = pluginRuntimeProjection(facts.root, sourceInventory.sourceInputs);
     const mainPrograms = pluginProgramsBuild({
       ...programInputs,
       ...(platformBuild.kind === 'native' ? { desktopAdapter: platformBuild.adapter } : {}),
@@ -2604,8 +3540,10 @@ export async function createViteConfig(
       runtimeProjection,
       mainPrograms,
     });
+    const consumerAliasPlugin = consumerEngineAliasesPlugin(consumerAliases);
     const plugins: Plugin[] = [
       startupCacheHttp(),
+      ...servesPlugin(serving, () => immutableDevDepsCachePlugin(realProjectRoot)),
       ...servesPlugin(serving, () => previewInputsPlugin(pack)),
       ...(platformBuild.kind === 'browser' ? [] : [platformBuild.plugin]),
       ...projectWatchPlugins(serving, liveRefresher, projectWatchPaths),
@@ -2615,9 +3553,11 @@ export async function createViteConfig(
         realGeneratedRoot,
         platformExecutionWorkers(platformBuild, cookerSession.appOptions),
         authoredRuntimePackIdentity(authoredPacks),
+        executionWorkerClosure(hostFeatures, facts),
       ),
       executionBootstrapEntry(realGeneratedRoot),
       ...servesPlugin(serving, () => generatedHostOwnerPlugin(generated)),
+      ...(consumerAliasPlugin === undefined ? [] : [consumerAliasPlugin]),
       ...workspace.plugins(),
       ...(serving ? await rhiDebugPlugins(facts.root) : []),
       buildShaderPlugin(
@@ -2701,15 +3641,27 @@ export async function createViteConfig(
             void pack
               .rebuildCatalogInPlace([decision.sourcePath])
               .then((published) => {
+                options.onCatalogRebuildResult?.({
+                  sourcePath: decision.sourcePath,
+                  published: Boolean(published),
+                });
                 if (published)
                   try {
                     options.host?.backend.context.get('engineWorkspaceCatalog')?.notePublished();
                   } catch {}
               })
               .catch((cause) => {
-                context.server.config.logger.error(
-                  cause instanceof Error ? cause.message : String(cause),
-                );
+                options.onCatalogRebuildResult?.({
+                  sourcePath: decision.sourcePath,
+                  published: false,
+                  error: cause,
+                });
+                const error = cause instanceof Error ? cause : new Error(String(cause));
+                context.server.config.logger.error(error.message);
+                environment.hot.send({
+                  type: 'error',
+                  err: { name: error.name, message: error.message, stack: error.stack ?? '' },
+                });
               });
             return [];
           }
@@ -2741,10 +3693,19 @@ export async function createViteConfig(
               replacementStarted = true;
               await applyServerReplacement(context.server, candidate, realProjectRoot);
               owner.generation = generation;
+              options.onCatalogRebuildResult?.({
+                sourcePath: context.file,
+                published: true,
+              });
             });
           owner.tail = next;
           void next.catch((cause) => {
             if (sessionClosed && !replacementStarted) return;
+            options.onCatalogRebuildResult?.({
+              sourcePath: context.file,
+              published: false,
+              error: cause,
+            });
             const error = cause instanceof Error ? cause : new Error(JSON.stringify(cause));
             context.server.config.logger.error(error.message);
             environment.hot.send({
@@ -2757,8 +3718,10 @@ export async function createViteConfig(
       },
     ];
     addWorkspaceTimingPlugins(plugins, options.host, timing);
+    const extraServedRoots = await resolveExtraServedRoots(realProjectRoot);
     return {
       root: generated,
+      ...viteServeCacheConfig(serving, realProjectRoot, bootstrapRoot, options.host),
       logLevel: 'warn',
       customLogger: createLogger('warn', {
         allowClearScreen: false,
@@ -2776,7 +3739,7 @@ export async function createViteConfig(
       resolve: viteResolveOptions(platformBuild.kind !== 'browser', frontendAlias, consumerAliases),
       server: viteServerOptions(
         options.server,
-        [facts.root, realProjectRoot, generated, realGeneratedRoot, ...roots],
+        [facts.root, realProjectRoot, generated, realGeneratedRoot, ...roots, ...extraServedRoots],
         [facts.root, realProjectRoot],
         engineWorkspaceRoot,
         frontendAlias,

@@ -2081,6 +2081,21 @@ pub fn shell_full(
     }
 
     let factors = opts.direction.factors();
+    if faces.len() == mesh.face_count() && crate::mesh::geom::is_closed(mesh) && !faces.is_empty() {
+        let fv = mesh.face_vertices(faces[0]);
+        if !fv.is_empty() {
+            let pivot = mesh.position(fv[0]);
+            let vol = crate::mesh::geom::faces_volume_about(mesh, faces.iter().copied(), pivot);
+            if vol <= 0.0 {
+                return Err(BevelError {
+                    code: "model-precondition",
+                    message: "the solid encloses a positive volume (outward-facing)".to_string(),
+                    detail_json: format!("{{\"volume\":{}}}", fmt_f64(vol)),
+                    hint: Some("orient the solid outward before shelling".to_string()),
+                });
+            }
+        }
+    }
     for fl in &opts.folds {
         if fl.radius == 0.0 {
             continue;

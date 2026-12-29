@@ -9,17 +9,17 @@ export { needsForwardInDeferred };
 
 import type { StandardRendererPassHost } from './standard-renderer-pass-host.js';
 import type { CachedMaterialRecord } from './standard-renderer-resources.js';
-import { isVirtualShadowMapOptionEnabled } from './virtual-shadow-map/vsm-types.js';
 // Internal pure packing, topology, texture-upload, and culling helpers for KernelStandardSceneRenderer.
 
 import { resolveBloomQualityLevel } from './bloom-kernels.js';
 import { computePointShadowFaceMatricesReverseZ } from './csm-math.js';
-import { ATMOSPHERE_SKY_FEATURE_NAME } from './features/atmosphere-sky-feature.js';
 import {
+  ATMOSPHERE_SKY_FEATURE_NAME,
+  FEATURE_SCENE_VELOCITY,
+  invokeLightShaftFeatureView,
+  isVirtualShadowMapOptionEnabled,
   LIGHT_SHAFT_OCCLUSION_FEATURE_NAME,
-  prepareLightShaftFeatureView,
-} from './features/light-shafts-feature.js';
-import { FEATURE_SCENE_VELOCITY } from './features/scene-velocity-feature.js';
+} from './feature-keys.js';
 import {
   resolveAtmosphereSunLightIndex,
   resolveFrameGroundSolarTransmittance,
@@ -29,6 +29,7 @@ import {
   CULL_FLAG_INCLUDE_SHADOW_ONLY,
   type KernelAssetApi,
   type KernelCullParams,
+  type KernelCullSummary,
   type KernelTextureDesc,
   type RenderKernelExecutionTarget,
 } from './kernel-interfaces.js';
@@ -58,6 +59,8 @@ import {
   kernelMat4Multiply,
   kernelMat4OrthoReverseZ,
   normalizeSceneScale,
+  projectionFar,
+  resolveRenderScaledExtent,
 } from './math.js';
 import { packDirectOutputUniform, resolveOutputPremultipliedAlpha } from './output-effects.js';
 import {
@@ -66,12 +69,19 @@ import {
   SCENE_DELTA_HEADER_BYTES,
   type SceneDeltaWriter,
 } from './scene-delta.js';
-import { quantizeDistSqU16 } from './scene-objects.js';
+import {
+  type KernelSceneObjects,
+  type MutableTranslucencyCountAccumulator,
+  quantizeDistSqU16,
+} from './scene-objects.js';
+import type { KernelSceneSource } from './scene-source.js';
+import { extractFrustumPlanes } from './shadow-cache.js';
 import {
   dielectricReflectance,
   KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
   KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
+  KERNEL_VIEW_TRANSMISSION_BACKDROP_BIT,
   type KernelViewUniform,
   materialMipBias,
   VIEW_ATMOSPHERE_OFFSET,
@@ -83,7 +93,6 @@ import type {
   KernelStandardPrepassMode,
 } from './standard-graph-passes.js';
 import {
-  computePreViewTranslationF64,
   encodeKernelShadingModelCode,
   getCachedBufferI32View,
   getCachedBufferU32View,
@@ -147,10 +156,15 @@ export function encodeFeatureTopologyKey(
   for (let i = 0; i < len; i++) {
     const f = features[i];
     if (f === undefined || f.enabled === false) continue;
-    const extra =
-      topology !== undefined && f.topologyKey !== undefined ? `(${f.topologyKey(topology)})` : '';
-    const token = `${f.stage}:${f.name}${extra}`;
-    out = out.length === 0 ? token : `${out},${token}`;
+    if (out.length > 0) out += ',';
+    out += f.stage;
+    out += ':';
+    out += f.name;
+    if (topology !== undefined && f.topologyKey !== undefined) {
+      out += '(';
+      out += f.topologyKey(topology);
+      out += ')';
+    }
   }
   return out;
 }
@@ -179,7 +193,10 @@ export function resolveTextureUploadConfig(input: KernelStandardTextureInput): {
       : typeof input.format === 'string'
         ? gpuTextureFormatToCode(input.format)
         : input.format;
-  const arrayLayerCount = Math.max(1, input.arrayLayerCount ?? 1);
+  const arrayLayerCount = Math.max(
+    1,
+    input.arrayLayerCount ?? (input.textureBindingViewDimension === 'cube' ? 6 : 1),
+  );
   const canMipGen =
     input.generateMips === true &&
     input.dimension !== '3d' &&
@@ -701,8 +718,16 @@ export function resolveForwardVisibility(
 ) {
   const single = t.sampleCount !== 4;
   const early = t.forwardPrepass === true || requiresPreOpaqueDepth(t);
-  const retest =
-    single && features.some((f) => f.enabled !== false && f.stage === 'after-opaque-visible');
+  let retest = false;
+  if (single) {
+    for (let i = 0; i < features.length; i++) {
+      const f = features[i];
+      if (f !== undefined && f.enabled !== false && f.stage === 'after-opaque-visible') {
+        retest = true;
+        break;
+      }
+    }
+  }
   return {
     hasOcclusionRetest: retest && !early,
     prepassOcclusionRetest: retest && early && prepassMode === 'single-sample',
@@ -813,7 +838,8 @@ function topologyPostVariantKey(topology: KernelStandardGraphTopology): string {
     topology.forwardGtao === true
       ? `:fgtao-${Number(topology.forwardGtaoSpatialFilter !== false)}${Number(topology.forwardGtaoTemporalFilter !== false)}${Number(topology.forwardGtaoCompute === true)}`
       : '';
-  return `${gtaoDownsample}:${topology.forwardScreenShadow?.sceneReceiver ? 'scene' : (topology.forwardScreenShadow?.format ?? '')}:${lensFlare}${scaled}${levelsTag}${fwdGtaoTag}`;
+  const velPolicyTag = `${topology.velocityOutputPass ?? ''}:${Number(topology.computeAoBeforeBasePass === true)}${Number(topology.selectiveBasePassOutputs === true)}${Number(topology.dbufferDecals === true)}${Number(topology.virtualTexturing === true)}${Number(topology.stencilLodDither === true)}`;
+  return `${gtaoDownsample}:${topology.forwardScreenShadow?.sceneReceiver ? 'scene' : (topology.forwardScreenShadow?.format ?? '')}:${lensFlare}${scaled}${levelsTag}${fwdGtaoTag}:${velPolicyTag}`;
 }
 
 function topologyShadowArrayKey(topology: KernelStandardGraphTopology): string {
@@ -912,7 +938,10 @@ function formatTopologyKeyString(
     (Number(topology.hwrtDirectionalShadow === true) << 17) |
     (Number(topology.forwardPrepass === 'auto') << 18) |
     (Number(topology.forwardPrepass === false) << 19) |
-    (Number(topology.planarDepthPrefilter === true) << 20);
+    (Number(topology.planarDepthPrefilter === true) << 20) |
+    (Number(topology.cloudDirect === true) << 21) |
+    (Number(topology.waterPossiblyIntersecting === true) << 22) |
+    (Number(topology.cloudReflection === true) << 23);
   const outFmts =
     base.outputColorFormats.length === 0
       ? ''
@@ -925,7 +954,7 @@ function formatTopologyKeyString(
       : topology.extraReadbackFormats.length === 1
         ? topology.extraReadbackFormats[0]
         : topology.extraReadbackFormats.join(',');
-  return `${topology.hdrFormat}:${topology.outputFormat}:${topology.prepassMode}:${outFmts}:${topology.bloomFormat ?? topology.hdrFormat}:${topology.sampleCount}:${topology.hzbMipCount}:${topology.fixedSceneScale ? 'fixed' : ''}${topology.renderScale ?? 1}:${topology.snapshotCopyCount ?? 0}:${rbFmts}:${topologyPostVariantKey(topology)}:${topology.outputContract ?? 'v2'}:${topology.outputColorSpace ?? 'srgb'}:${topology.bloomQuality ?? 5}:${topology.forwardScreenRoute ?? 'none'}:${topologyShadowArrayKey(topology)}:${b0}:${b1}:${b2}:${featureKey}`;
+  return `${topology.hdrFormat}:${topology.outputFormat}:${topology.prepassMode}:${outFmts}:${topology.bloomFormat ?? topology.hdrFormat}:${topology.sampleCount}:${topology.hzbMipCount}:${topology.fixedSceneScale ? 'fixed' : ''}${topology.renderScale ?? 1}:${topology.snapshotCopyCount ?? 0}:${rbFmts}:${topologyPostVariantKey(topology)}:${topology.outputContract ?? 'v2'}:${topology.outputColorSpace ?? 'srgb'}:${topology.bloomQuality ?? 5}:${topology.bloomGaussianTier ?? ''}:${topology.forwardScreenRoute ?? 'none'}:${topologyShadowArrayKey(topology)}:${b0}:${b1}:${b2}:${featureKey}`;
 }
 
 function resolveForwardScreenRouteTopology(
@@ -970,11 +999,43 @@ function resolveWaveBcdOutputFlags(
     ...(premultipliedAlpha ? { premultipliedAlpha: true } : {}),
     ...(hasColorLut ? { hasColorLut: true } : {}),
     bloomQuality,
+    bloomGaussianTier: input.camera.bloom?.gaussianTier,
     ...(hasPartialViewport ? { hasPartialViewport: true } : {}),
     ...(rawMipBias !== undefined && Number.isFinite(rawMipBias)
       ? { surfaceMipBias: rawMipBias }
       : {}),
   };
+}
+
+function usesDirectCloudRendering(
+  camera: KernelStandardFrameInput['camera'],
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+): boolean {
+  return (
+    (camera.skipTemporal === true || isStandardCameraOrtho(camera)) &&
+    features.some((f) => f.enabled !== false && f.name === 'kernel.volumetric-cloud')
+  );
+}
+
+function needsOpaqueFog(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  deferredPath: boolean,
+  shaftOcclusion: boolean,
+  hasAboveWaterSlw: boolean,
+): boolean {
+  const aerialAtmoFeature = features.find(
+    (f) => f.name === `${ATMOSPHERE_SKY_FEATURE_NAME}.aerial`,
+  );
+  const hasFullAtmoFeature =
+    features.some((f) => f.enabled !== false && f.name === ATMOSPHERE_SKY_FEATURE_NAME) &&
+    (aerialAtmoFeature === undefined || aerialAtmoFeature.enabled !== false);
+  const hasAnalyticFog = input.fog !== undefined && input.fog.mode !== 'none';
+  // Vertex fog cannot sample the mask produced after opaque geometry, and above-water SLW
+  // must refract pre-fog SceneWithoutWater opaque color before fullscreen fog runs over water.
+  return (
+    hasFullAtmoFeature || (hasAnalyticFog && (deferredPath || shaftOcclusion || hasAboveWaterSlw))
+  );
 }
 
 function resolveWaveBcdTopologyExtras(
@@ -986,22 +1047,12 @@ function resolveWaveBcdTopologyExtras(
   deferredPath: boolean,
   effectiveForwardScreenShadow: StandardTopologyBaseInput['forwardScreenShadow'],
 ): Partial<KernelStandardGraphTopology> {
-  const aerialAtmoFeature = features.find(
-    (f) => f.name === `${ATMOSPHERE_SKY_FEATURE_NAME}.aerial`,
-  );
-  const hasFullAtmoFeature =
-    features.some((f) => f.enabled !== false && f.name === ATMOSPHERE_SKY_FEATURE_NAME) &&
-    (aerialAtmoFeature === undefined || aerialAtmoFeature.enabled !== false);
   const activeScene = !compositeOnly && !base.directTargetOutput;
-  const hasAnalyticFog = input.fog !== undefined && input.fog.mode !== 'none';
+  const cloudDirect = activeScene && usesDirectCloudRendering(input.camera, features);
   const hasAboveWaterSlw =
     !base.directTargetOutput && input.hasWaterSlw === true && input.waterUnderwater !== true;
-  // Vertex fog cannot sample the mask produced after opaque geometry, and above-water SLW
-  // must refract pre-fog SceneWithoutWater opaque color before fullscreen fog runs over water.
   const hasOpaqueFog =
-    activeScene &&
-    (hasFullAtmoFeature ||
-      (hasAnalyticFog && (deferredPath || shaftOcclusion || hasAboveWaterSlw)));
+    activeScene && needsOpaqueFog(input, features, deferredPath, shaftOcclusion, hasAboveWaterSlw);
   const unfoggedOpaque = hasOpaqueFog && !deferredPath && input.unfoggedOpaque === true;
   const forwardScreenRoute = resolveForwardScreenRouteTopology(
     input,
@@ -1013,6 +1064,14 @@ function resolveWaveBcdTopologyExtras(
   return {
     ...resolveWaveBcdOutputFlags(input),
     forwardScreenRoute,
+    ...(cloudDirect ? { cloudDirect: true } : {}),
+    ...(cloudDirect && input.camera.skipTemporal ? { cloudReflection: true } : {}),
+    ...(hasAboveWaterSlw &&
+    input.waterPossiblyIntersecting &&
+    !cloudDirect &&
+    features.some((f) => f.enabled !== false && f.installBeforeWater)
+      ? { waterPossiblyIntersecting: true }
+      : {}),
     ...(hasOpaqueFog ? { hasOpaqueFog: true } : {}),
     ...(unfoggedOpaque ? { unfoggedOpaque: true } : {}),
     ...(activeScene && input.oitEnabled === true ? { oitEnabled: true } : {}),
@@ -1099,19 +1158,6 @@ function standardSceneScale(
     : undefined;
 }
 
-function forwardAoScaleOptions(
-  input: Omit<KernelStandardFrameInput, 'objects'>,
-  fullDepth: boolean | undefined,
-  hasScreenShadow: boolean,
-) {
-  const enabled =
-    fullDepth || (hasScreenShadow && input.forwardScreenShadow?.ambientOcclusion === true);
-  const scale = input.forwardSsaoScale;
-  return enabled && scale !== undefined && scale > 0 && scale < 1
-    ? { forwardSsaoScale: scale }
-    : {};
-}
-
 function inlineReflectionMipCount(
   input: Pick<KernelStandardFrameInput, 'width' | 'height'>,
   scaleFactor = 1,
@@ -1133,7 +1179,7 @@ function prepareLightShaftTopology(
   for (let i = 0; i < features.length; i++) {
     const feature = features[i];
     if (!feature || feature.enabled === false) continue;
-    const key = prepareLightShaftFeatureView(feature, input.camera, directOutput);
+    const key = invokeLightShaftFeatureView(feature, input.camera, directOutput);
     if (key !== undefined) {
       shaftKey += `:${key}`;
       if (!key) continue;
@@ -1141,6 +1187,112 @@ function prepareLightShaftTopology(
     if (feature.name === LIGHT_SHAFT_OCCLUSION_FEATURE_NAME) shaftOcclusion = true;
   }
   return { shaftKey, shaftOcclusion };
+}
+
+type MutableStandardGraphTopology = {
+  -readonly [K in keyof KernelStandardGraphTopology]: KernelStandardGraphTopology[K];
+};
+
+function applyDeferredTopologyFields(
+  view: MutableStandardGraphTopology,
+  deferred: ReturnType<typeof resolveDeferredTopology>,
+): void {
+  if (deferred.deferredAoLevels !== undefined) view.deferredAoLevels = deferred.deferredAoLevels;
+  if (deferred.deferredGtao) view.deferredGtao = true;
+  if (deferred.deferredGtaoSpatialFilter !== undefined) {
+    view.deferredGtaoSpatialFilter = deferred.deferredGtaoSpatialFilter;
+  }
+  if (deferred.deferredGtaoTemporalFilter !== undefined) {
+    view.deferredGtaoTemporalFilter = deferred.deferredGtaoTemporalFilter;
+  }
+  if (deferred.deferredGtaoDownsample !== undefined) {
+    view.deferredGtaoDownsample = deferred.deferredGtaoDownsample;
+  }
+  if (deferred.deferredGtaoUseNormals !== undefined) {
+    view.deferredGtaoUseNormals = deferred.deferredGtaoUseNormals;
+  }
+  if (deferred.deferredGtaoCompute !== undefined) {
+    view.deferredGtaoCompute = deferred.deferredGtaoCompute;
+  }
+  if (deferred.deferredSubsurface) view.deferredSubsurface = true;
+  if (deferred.hasForwardOnlyDeferred) view.hasForwardOnlyDeferred = true;
+  if (deferred.hasDeferredSceneData) view.hasDeferredSceneData = true;
+}
+
+function applyForwardTopologyFields(
+  view: MutableStandardGraphTopology,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  forwardPost: ReturnType<typeof resolveForwardPostTopology>,
+  hasScreenShadow: boolean,
+  opaqueHzbTwoPhase: boolean,
+  hasWaterSlw: boolean,
+  hasUnderwaterPostProcess: boolean,
+  forwardPositionOnlyDepth: boolean | undefined,
+  renderScale: number | undefined,
+  bloomFormat: GPUTextureFormat | undefined,
+): void {
+  if (forwardPost.compactGbufferChannels) view.compactGbufferChannels = true;
+  if (forwardPost.forwardAoLevels !== undefined) {
+    view.forwardAoLevels = forwardPost.forwardAoLevels;
+  }
+  if (forwardPost.forwardGtao) view.forwardGtao = true;
+  if (forwardPost.forwardGtaoSpatialFilter !== undefined) {
+    view.forwardGtaoSpatialFilter = forwardPost.forwardGtaoSpatialFilter;
+  }
+  if (forwardPost.forwardGtaoTemporalFilter !== undefined) {
+    view.forwardGtaoTemporalFilter = forwardPost.forwardGtaoTemporalFilter;
+  }
+  if (forwardPost.forwardGtaoDownsample !== undefined) {
+    view.forwardGtaoDownsample = forwardPost.forwardGtaoDownsample;
+  }
+  if (forwardPost.forwardGtaoCompute !== undefined) {
+    view.forwardGtaoCompute = forwardPost.forwardGtaoCompute;
+  }
+  const ssaoScale = input.forwardSsaoScale;
+  if (
+    (forwardPost.forwardFullDepthSsao ||
+      (hasScreenShadow && input.forwardScreenShadow?.ambientOcclusion === true)) &&
+    ssaoScale !== undefined &&
+    ssaoScale > 0 &&
+    ssaoScale < 1
+  ) {
+    view.forwardSsaoScale = ssaoScale;
+  }
+  if (opaqueHzbTwoPhase) view.opaqueHzbTwoPhase = true;
+  if (hasWaterSlw) view.hasWaterSlw = true;
+  if (hasUnderwaterPostProcess) view.hasUnderwaterPostProcess = true;
+  if (forwardPositionOnlyDepth !== undefined) {
+    view.forwardPositionOnlyDepth = forwardPositionOnlyDepth;
+  }
+  if (renderScale !== undefined) {
+    view.renderScale = renderScale;
+    view.fixedSceneScale = input.fixedSceneScale;
+  }
+  if (bloomFormat !== undefined) view.bloomFormat = bloomFormat;
+}
+
+function applyWaveBcdTopologyFields(
+  view: MutableStandardGraphTopology,
+  wave: Partial<KernelStandardGraphTopology>,
+): void {
+  view.outputDither = wave.outputDither;
+  view.outputContract = wave.outputContract;
+  view.outputColorSpace = wave.outputColorSpace;
+  if (wave.premultipliedAlpha !== undefined) view.premultipliedAlpha = wave.premultipliedAlpha;
+  if (wave.hasColorLut !== undefined) view.hasColorLut = wave.hasColorLut;
+  view.bloomQuality = wave.bloomQuality;
+  view.bloomGaussianTier = wave.bloomGaussianTier;
+  if (wave.hasPartialViewport !== undefined) view.hasPartialViewport = wave.hasPartialViewport;
+  if (wave.surfaceMipBias !== undefined) view.surfaceMipBias = wave.surfaceMipBias;
+  view.forwardScreenRoute = wave.forwardScreenRoute;
+  if (wave.cloudDirect !== undefined) view.cloudDirect = wave.cloudDirect;
+  if (wave.cloudReflection !== undefined) view.cloudReflection = wave.cloudReflection;
+  if (wave.waterPossiblyIntersecting !== undefined) {
+    view.waterPossiblyIntersecting = wave.waterPossiblyIntersecting;
+  }
+  if (wave.hasOpaqueFog !== undefined) view.hasOpaqueFog = wave.hasOpaqueFog;
+  if (wave.unfoggedOpaque !== undefined) view.unfoggedOpaque = wave.unfoggedOpaque;
+  if (wave.oitEnabled !== undefined) view.oitEnabled = wave.oitEnabled;
 }
 
 export function buildStandardTopologyKey(
@@ -1226,7 +1378,8 @@ export function buildStandardTopologyKey(
   const hzbMipCount = forwardPost.forwardInlineSsr
     ? inlineReflectionMipCount(input, renderScale)
     : 0;
-  const view: KernelStandardGraphTopology = {
+  const lens = forwardPost.lensTopo;
+  const view: MutableStandardGraphTopology = {
     ...base,
     supportsCompute,
     compositeOnly,
@@ -1249,28 +1402,49 @@ export function buildStandardTopologyKey(
     aoEnabled: forwardPost.aoEnabled,
     mrtGBuffer: forwardPost.mrtGBuffer,
     compactGbuffer: forwardPost.compactGbuffer,
-    ...(forwardPost.compactGbufferChannels ? { compactGbufferChannels: true } : {}),
     deferredPath,
-    ...buildDeferredGtaoTopologyOptions(deferred),
+    deferredAo: deferred.deferredAo,
+    deferredSsr: deferred.deferredSsr,
+    deferredVisibleSurface: deferred.deferredVisibleSurface,
+    deferredVisibleSurfaceTwoPhase: deferred.deferredVisibleSurfaceTwoPhase,
     forwardInlineSsr: forwardPost.forwardInlineSsr,
     forwardFullDepthSsao: forwardPost.forwardFullDepthSsao,
-    ...buildForwardAoTopologyOptions(forwardPost),
-    ...forwardAoScaleOptions(
-      input,
-      forwardPost.forwardFullDepthSsao,
-      effectiveForwardScreenShadow !== undefined,
-    ),
     hzbMipCount,
-    ...(opaqueHzbTwoPhase ? { opaqueHzbTwoPhase: true } : {}),
     forwardScreenShadow: effectiveForwardScreenShadow,
-    ...(hasWaterSlw ? { hasWaterSlw: true } : {}),
-    ...(featureFlags.hasUnderwaterPostProcess ? { hasUnderwaterPostProcess: true } : {}),
-    ...(base.forwardPositionOnlyDepth === undefined
-      ? {}
-      : { forwardPositionOnlyDepth: base.forwardPositionOnlyDepth }),
-    ...(renderScale === undefined ? {} : { renderScale, fixedSceneScale: input.fixedSceneScale }),
-    ...buildBloomAndReadbackTopologyOptions(input, base, forwardPost.lensTopo),
-    ...resolveWaveBcdTopologyExtras(
+    bloomEnabled: !base.directTargetOutput && input.camera.bloom?.enabled === true,
+    bloomPrefilter: (input.camera.bloom?.threshold ?? 1.0) >= 0,
+    fxaaEnabled: !base.directTargetOutput && input.camera.fxaa === true,
+    surfaceWidth: input.width,
+    surfaceHeight: input.height,
+    hasReadback: input.readbackTicketId !== undefined,
+    hasHdrReadback: input.hdrReadbackTicketId !== undefined,
+    hasLdrReadback: input.ldrReadbackTicketId !== undefined,
+    snapshotCopyCount: input.snapshotCopies?.length ?? 0,
+    hasBarrelDistortion: lens.hasBarrelDistortion,
+    hasLensFlare: lens.hasLensFlare,
+    lensFlareConsumerKind: lens.lensFlareConsumerKind,
+    lensFlarePortable: lens.lensFlarePortable,
+    hasMotionBlur: lens.hasMotionBlur,
+  };
+  applyDeferredTopologyFields(view, deferred);
+  applyForwardTopologyFields(
+    view,
+    input,
+    forwardPost,
+    effectiveForwardScreenShadow !== undefined,
+    opaqueHzbTwoPhase,
+    hasWaterSlw,
+    featureFlags.hasUnderwaterPostProcess,
+    base.forwardPositionOnlyDepth,
+    renderScale,
+    base.bloomFormat,
+  );
+  if (input.extraReadbacks !== undefined) {
+    view.extraReadbackFormats = input.extraReadbacks.map((r) => r.format);
+  }
+  applyWaveBcdTopologyFields(
+    view,
+    resolveWaveBcdTopologyExtras(
       shaftOcclusion,
       input,
       base,
@@ -1279,86 +1453,19 @@ export function buildStandardTopologyKey(
       deferredPath,
       effectiveForwardScreenShadow,
     ),
-  };
-  const topology = { ...view, ...resolveStandardPrepassPlan(view, features, featureFlags) };
+  );
+  const prepass = resolveStandardPrepassPlan(view, features, featureFlags);
+  view.msaaTemporal = prepass.msaaTemporal;
+  view.prepassMode = prepass.prepassMode;
+  view.needsMsaaDepthResolve = prepass.needsMsaaDepthResolve;
+  view.hasLabeledSceneDepth = prepass.hasLabeledSceneDepth;
+  view.forwardPrepassDepth = prepass.forwardPrepassDepth;
+  const topology: KernelStandardGraphTopology = view;
   const featureKey = encodeFeatureTopologyKey(features, topology);
   return {
     topology,
     featureKey,
     topoKey: formatTopologyKeyString(topology, base, featureKey) + shaftKey,
-  };
-}
-
-function buildForwardAoTopologyOptions(forwardPost: ReturnType<typeof resolveForwardPostTopology>) {
-  return {
-    ...(forwardPost.forwardAoLevels === undefined
-      ? {}
-      : { forwardAoLevels: forwardPost.forwardAoLevels }),
-    ...(forwardPost.forwardGtao ? { forwardGtao: true } : {}),
-    ...(forwardPost.forwardGtaoSpatialFilter === undefined
-      ? {}
-      : { forwardGtaoSpatialFilter: forwardPost.forwardGtaoSpatialFilter }),
-    ...(forwardPost.forwardGtaoTemporalFilter === undefined
-      ? {}
-      : { forwardGtaoTemporalFilter: forwardPost.forwardGtaoTemporalFilter }),
-    ...(forwardPost.forwardGtaoDownsample === undefined
-      ? {}
-      : { forwardGtaoDownsample: forwardPost.forwardGtaoDownsample }),
-    ...(forwardPost.forwardGtaoCompute === undefined
-      ? {}
-      : { forwardGtaoCompute: forwardPost.forwardGtaoCompute }),
-  };
-}
-
-function buildDeferredGtaoTopologyOptions(deferred: ReturnType<typeof resolveDeferredTopology>) {
-  return {
-    deferredAo: deferred.deferredAo,
-    ...(deferred.deferredAoLevels === undefined
-      ? {}
-      : { deferredAoLevels: deferred.deferredAoLevels }),
-    ...(deferred.deferredGtao ? { deferredGtao: true } : {}),
-    ...(deferred.deferredGtaoSpatialFilter === undefined
-      ? {}
-      : { deferredGtaoSpatialFilter: deferred.deferredGtaoSpatialFilter }),
-    ...(deferred.deferredGtaoTemporalFilter === undefined
-      ? {}
-      : { deferredGtaoTemporalFilter: deferred.deferredGtaoTemporalFilter }),
-    ...(deferred.deferredGtaoDownsample === undefined
-      ? {}
-      : { deferredGtaoDownsample: deferred.deferredGtaoDownsample }),
-    ...(deferred.deferredGtaoUseNormals === undefined
-      ? {}
-      : { deferredGtaoUseNormals: deferred.deferredGtaoUseNormals }),
-    ...(deferred.deferredGtaoCompute === undefined
-      ? {}
-      : { deferredGtaoCompute: deferred.deferredGtaoCompute }),
-    deferredSsr: deferred.deferredSsr,
-    ...(deferred.deferredSubsurface ? { deferredSubsurface: true } : {}),
-    ...(deferred.hasForwardOnlyDeferred ? { hasForwardOnlyDeferred: true } : {}),
-    ...(deferred.hasDeferredSceneData ? { hasDeferredSceneData: true } : {}),
-    deferredVisibleSurface: deferred.deferredVisibleSurface,
-    deferredVisibleSurfaceTwoPhase: deferred.deferredVisibleSurfaceTwoPhase,
-  };
-}
-
-function buildBloomAndReadbackTopologyOptions(
-  input: Omit<KernelStandardFrameInput, 'objects'>,
-  base: StandardTopologyBaseInput,
-  lensTopo: ReturnType<typeof resolveForwardPostTopology>['lensTopo'],
-) {
-  return {
-    bloomEnabled: !base.directTargetOutput && input.camera.bloom?.enabled === true,
-    bloomPrefilter: (input.camera.bloom?.threshold ?? 1.0) >= 0,
-    ...(base.bloomFormat === undefined ? {} : { bloomFormat: base.bloomFormat }),
-    fxaaEnabled: !base.directTargetOutput && input.camera.fxaa === true,
-    ...lensTopo,
-    surfaceWidth: input.width,
-    surfaceHeight: input.height,
-    hasReadback: input.readbackTicketId !== undefined,
-    hasHdrReadback: input.hdrReadbackTicketId !== undefined,
-    hasLdrReadback: input.ldrReadbackTicketId !== undefined,
-    snapshotCopyCount: input.snapshotCopies?.length ?? 0,
-    extraReadbackFormats: input.extraReadbacks?.map((r) => r.format),
   };
 }
 
@@ -1394,7 +1501,7 @@ export function packSpotShadowUniforms(
     const vpBase = SPOT_SHADOW_VP_FLOAT_OFFSET + ss.localSlot * 16;
     const vp = activeCascadeVps?.[ss.atlasSlot];
     if (vp !== undefined) {
-      f.set(vp.subarray(0, 16), vpBase);
+      for (let m = 0; m < 16; m++) f[vpBase + m] = vp[m] as number;
     }
     const rectBase = SPOT_SHADOW_ATLAS_RECT_FLOAT_OFFSET + ss.localSlot * 4;
     f[rectBase] = (ss.atlasSlot % cSafe) * wScale;
@@ -1513,6 +1620,7 @@ export function packBackgroundCubeUniform(
   directModePlusOne = 0,
   directEncodeSrgb = false,
   directExposure = 1,
+  directFlags = 0,
 ): void {
   out.set(invViewProj, 0);
   const r = input.backgroundRotationRows;
@@ -1568,10 +1676,10 @@ export function packBackgroundCubeUniform(
   out[32] = directModePlusOne;
   out[33] = directEncodeSrgb ? 1 : 0;
   out[34] = directExposure;
-  out[35] = 0;
+  out[35] = directFlags;
 }
 
-function isStandardCameraOrtho(camera: KernelStandardCameraInput): boolean {
+export function isStandardCameraOrtho(camera: KernelStandardCameraInput): boolean {
   const { proj, projection, viewProj } = camera;
   if (projection === 'orthographic') return true;
   if (proj !== undefined && proj.length >= 16) {
@@ -1591,7 +1699,7 @@ function writeViewMatrixOrIdentity(
   offset: number,
 ): void {
   if (view !== undefined && view.length >= 16) {
-    f.set(view.subarray(0, 16), offset);
+    for (let i = 0; i < 16; i++) f[offset + i] = view[i] as number;
     return;
   }
   f[offset] = 1;
@@ -1702,7 +1810,7 @@ export function packStandardViewTailUniforms(
     tailExtras?.hwrtDirectionalShadowActive === true,
     solarSunLightIdx,
   );
-  packStandardViewWaveETail(f, u32, input, temporalActive, temporalFrameIndex, tailExtras);
+  packStandardViewWaveETail(f, u32, input, tailExtras);
 }
 
 function packStandardViewEnvAndPointShadowHeader(
@@ -1737,6 +1845,15 @@ function packStandardViewEnvAndPointShadowHeader(
   }
 }
 
+function copyFloatsOffset(
+  dst: Float32Array,
+  dstOff: number,
+  src: ArrayLike<number>,
+  count: number,
+): void {
+  for (let i = 0; i < count; i++) dst[dstOff + i] = src[i] as number;
+}
+
 function packStandardViewEnvAndInvVpTail(
   f: Float32Array,
   input: Omit<KernelStandardFrameInput, 'objects'>,
@@ -1745,11 +1862,15 @@ function packStandardViewEnvAndInvVpTail(
   if (f.length >= envRotOffset + 4) {
     const er = input.envCubeRotation;
     if (er !== undefined) {
-      const len = Math.hypot(er[0] ?? 0, er[1] ?? 0, er[2] ?? 0, er[3] ?? 1) || 1;
-      f[envRotOffset] = (er[0] ?? 0) / len;
-      f[envRotOffset + 1] = (er[1] ?? 0) / len;
-      f[envRotOffset + 2] = (er[2] ?? 0) / len;
-      f[envRotOffset + 3] = (er[3] ?? 1) / len;
+      const ex = er[0] ?? 0;
+      const ey = er[1] ?? 0;
+      const ez = er[2] ?? 0;
+      const ew = er[3] ?? 1;
+      const len = Math.sqrt(ex * ex + ey * ey + ez * ez + ew * ew) || 1;
+      f[envRotOffset] = ex / len;
+      f[envRotOffset + 1] = ey / len;
+      f[envRotOffset + 2] = ez / len;
+      f[envRotOffset + 3] = ew / len;
     } else {
       f[envRotOffset] = 0;
       f[envRotOffset + 1] = 0;
@@ -1761,7 +1882,7 @@ function packStandardViewEnvAndInvVpTail(
   if (f.length >= envSkyShOffset + 28) {
     const sh = input.envSkySh;
     if (sh !== undefined && sh.length >= 28) {
-      f.set(sh.subarray(0, 28), envSkyShOffset);
+      copyFloatsOffset(f, envSkyShOffset, sh, 28);
       f[envSkyShOffset + 27] = 1.0;
     } else {
       f.fill(0, envSkyShOffset, envSkyShOffset + 28);
@@ -1826,9 +1947,9 @@ function packForwardSsrViewUniform(
 ): void {
   if (f.length < offset + 24) return;
   if (forwardSsrUniform !== undefined && forwardSsrUniform.prevViewProj.length >= 16) {
-    f.set(forwardSsrUniform.prevViewProj.subarray(0, 16), offset);
+    copyFloatsOffset(f, offset, forwardSsrUniform.prevViewProj, 16);
   } else {
-    f.set(input.camera.viewProj.subarray(0, 16), offset);
+    copyFloatsOffset(f, offset, input.camera.viewProj, 16);
   }
   f[offset + 16] = forwardSsrUniform?.active === true ? 1.0 : 0.0;
   f[offset + 17] = forwardSsrUniform?.maxDistance ?? 12.0;
@@ -1836,7 +1957,7 @@ function packForwardSsrViewUniform(
   f[offset + 19] = forwardSsrUniform?.maxRoughness ?? 0.65;
   const camNear =
     input.camera.near !== undefined && input.camera.near > 0 ? input.camera.near : 0.1;
-  const rawFar = input.camera.far;
+  const rawFar = projectionFar(input.camera);
   const camFar =
     rawFar === undefined
       ? 100
@@ -1966,6 +2087,170 @@ function packPointShadowBiasUniform(
 
 type StandardCullTarget = Pick<RenderKernelExecutionTarget, 'cull'> | KernelCullParams[];
 
+export interface StandardTranslucencyCullScratch {
+  readonly planes24: Float32Array;
+  readonly accum: MutableTranslucencyCountAccumulator;
+  result?: import('./types.js').KernelVisibleTranslucencyCounts | undefined;
+}
+
+export function createStandardTranslucencyCullScratch(): StandardTranslucencyCullScratch {
+  return {
+    planes24: new Float32Array(24),
+    accum: {
+      standardTransparentCount: 0,
+      waterSlwCount: 0,
+      trackedStandardTotal: 0,
+      trackedWaterSlwTotal: 0,
+      standardTransparentConservative: false,
+      waterSlwConservative: false,
+    },
+  };
+}
+
+export interface StandardFrameCullTranslucencyContext {
+  readonly rootObjects: KernelSceneObjects;
+  readonly sceneSources: ReadonlyMap<unknown, KernelSceneSource> | Iterable<KernelSceneSource>;
+  readonly externalHasTransparent: boolean;
+  readonly hasWaterSlw: boolean;
+  readonly customTransparentCount: number;
+  readonly fallbackTransparentCount: number;
+  readonly scratch: StandardTranslucencyCullScratch;
+}
+
+function isSceneSourceMap(
+  sceneSources: ReadonlyMap<unknown, KernelSceneSource> | Iterable<KernelSceneSource>,
+): sceneSources is ReadonlyMap<unknown, KernelSceneSource> {
+  return (
+    typeof (sceneSources as ReadonlyMap<unknown, KernelSceneSource>).get === 'function' &&
+    typeof (sceneSources as ReadonlyMap<unknown, KernelSceneSource>).values === 'function'
+  );
+}
+
+function iterateSceneSources(
+  sceneSources: ReadonlyMap<unknown, KernelSceneSource> | Iterable<KernelSceneSource>,
+): Iterable<KernelSceneSource> {
+  return isSceneSourceMap(sceneSources) ? sceneSources.values() : sceneSources;
+}
+
+function resetTranslucencyAccumulator(accum: MutableTranslucencyCountAccumulator): void {
+  accum.standardTransparentCount = 0;
+  accum.waterSlwCount = 0;
+  accum.trackedStandardTotal = 0;
+  accum.trackedWaterSlwTotal = 0;
+  accum.standardTransparentConservative = false;
+  accum.waterSlwConservative = false;
+}
+
+function buildVisibleTranslucencyCounts(
+  standardTransparentCount: number,
+  waterSlwCount: number,
+  customTransparentCount: number,
+  standardTransparentConservative: boolean,
+  waterSlwConservative: boolean,
+): import('./types.js').KernelVisibleTranslucencyCounts {
+  return {
+    standardTransparentCount,
+    waterSlwCount,
+    customTransparentCount,
+    ...(standardTransparentConservative ? { standardTransparentConservative: true } : {}),
+    ...(waterSlwConservative ? { waterSlwConservative: true } : {}),
+  };
+}
+
+function scanSceneTranslucencySources(
+  cullViewProj: Float32Array | undefined,
+  layerMask: number,
+  ctx: StandardFrameCullTranslucencyContext,
+): { readonly tracked: boolean; readonly untracked: boolean; readonly invalidVp: boolean } {
+  const { planes24, accum } = ctx.scratch;
+  resetTranslucencyAccumulator(accum);
+  let tracked = false;
+  let untracked = ctx.externalHasTransparent;
+  let planesReady = false;
+  const hasValidVp = cullViewProj !== undefined && cullViewProj.length >= 16;
+  const ensurePlanes = (): boolean => {
+    if (!hasValidVp) return false;
+    if (!planesReady) {
+      extractFrustumPlanes(cullViewProj, planes24, false);
+      planesReady = true;
+    }
+    return true;
+  };
+  if (ctx.rootObjects.transparent > 0) {
+    tracked = true;
+    if (ensurePlanes()) {
+      ctx.rootObjects.accumulateVisibleTranslucencyCounts(planes24, layerMask, accum);
+    }
+  }
+  for (const src of iterateSceneSources(ctx.sceneSources)) {
+    if (src.hasUntrackedTransparent) untracked = true;
+    if (!src.hasTrackedTransparent) continue;
+    tracked = true;
+    if (ensurePlanes()) {
+      src.accumulateVisibleTranslucencyCounts(planes24, layerMask, accum);
+    }
+  }
+  return { tracked, untracked, invalidVp: tracked && !hasValidVp };
+}
+
+function resolveViewVisibleTranslucencyCounts(
+  supportsScene4Bgl: boolean,
+  camera: KernelStandardCameraInput,
+  cullViewProj: Float32Array | undefined,
+  mainSummary: KernelCullSummary | undefined,
+  ctx: StandardFrameCullTranslucencyContext,
+): import('./types.js').KernelVisibleTranslucencyCounts {
+  const customCount = ctx.customTransparentCount;
+  if (!supportsScene4Bgl) {
+    return buildVisibleTranslucencyCounts(
+      ctx.fallbackTransparentCount,
+      0,
+      customCount,
+      false,
+      false,
+    );
+  }
+  const layerMask = (camera.cullMask ?? 0xffff_ffff) >>> 0;
+  const scan = scanSceneTranslucencySources(cullViewProj, layerMask, ctx);
+  const summaryCount =
+    typeof mainSummary?.visibleTransparentCount === 'number'
+      ? mainSummary.visibleTransparentCount
+      : undefined;
+  if (scan.invalidVp) {
+    return buildVisibleTranslucencyCounts(0, 0, customCount, true, ctx.hasWaterSlw);
+  }
+  if (!scan.tracked) {
+    const stdCount = summaryCount ?? 0;
+    const stdConservative = scan.untracked && summaryCount === undefined;
+    return buildVisibleTranslucencyCounts(
+      stdCount,
+      0,
+      customCount,
+      stdConservative,
+      ctx.hasWaterSlw,
+    );
+  }
+  const { accum } = ctx.scratch;
+  // Reconcile against the authoritative Rust cull summary so untracked or externally mutated
+  // transparent draws never falsely skip standard transparent composition, while preserving
+  // SLW-only separation (`summaryCount - accum.waterSlwCount === 0`).
+  const unaccountedSummary =
+    summaryCount !== undefined ? Math.max(0, summaryCount - accum.waterSlwCount) : 0;
+  const standardCount = Math.max(accum.standardTransparentCount, unaccountedSummary);
+  const stdConservative =
+    accum.standardTransparentConservative ||
+    (scan.untracked && (summaryCount === undefined || summaryCount > 0));
+  const slwConservative =
+    accum.waterSlwConservative || (ctx.hasWaterSlw && accum.trackedWaterSlwTotal === 0);
+  return buildVisibleTranslucencyCounts(
+    standardCount,
+    accum.waterSlwCount,
+    customCount,
+    stdConservative,
+    slwConservative,
+  );
+}
+
 // A new recorder starts at cull ID 1. An immediate backend supplies its own IDs.
 // Both transports consume the same ordered sequence, including planar captures.
 function issueStandardCull(target: StandardCullTarget, request: KernelCullParams) {
@@ -1973,6 +2258,39 @@ function issueStandardCull(target: StandardCullTarget, request: KernelCullParams
   const result = target.cull(request);
   return result.ok ? result.value.cullId : result;
 }
+
+function cullingViewProjection(camera: KernelStandardCameraInput): Float32Array {
+  const { near, far, viewProj } = camera;
+  if (
+    near === undefined ||
+    far === undefined ||
+    !Number.isFinite(far) ||
+    !(far > near) ||
+    projectionFar(camera) !== Infinity
+  )
+    return viewProj;
+  // Keep the raster matrix (including jitter) intact. Remap only its clip Z row
+  // from infinite reverse Z to the finite range used for visibility tests.
+  const cull = viewProj.slice();
+  for (let i = 2; i < 16; i += 4) {
+    cull[i] = ((viewProj[i] ?? 0) * far - (viewProj[i + 1] ?? 0) * near) / (far - near);
+  }
+  return cull;
+}
+
+function issueStandardCullWithSummary(
+  target: StandardCullTarget,
+  request: KernelCullParams,
+): Result<
+  { readonly cullId: CullId; readonly summary?: KernelCullSummary | undefined },
+  KernelError
+> {
+  if (Array.isArray(target)) return ok({ cullId: target.push(request) as CullId });
+  const result = target.cull(request);
+  return result.ok ? ok({ cullId: result.value.cullId, summary: result.value }) : result;
+}
+
+const EMPTY_CULL_IDS: readonly CullId[] = Object.freeze([]);
 
 export function runStandardFrameCulls(
   target: StandardCullTarget,
@@ -1984,6 +2302,7 @@ export function runStandardFrameCulls(
   cascadeLayerMasks: Uint32Array,
   camera: KernelStandardCameraInput,
   planarCaptures?: readonly KernelStandardPlanarCaptureInput[],
+  translucency?: StandardFrameCullTranslucencyContext,
 ): Result<
   {
     readonly mainCullId: CullId;
@@ -1993,10 +2312,24 @@ export function runStandardFrameCulls(
   KernelError
 > {
   if (!supportsScene4Bgl) {
-    return ok({ mainCullId: 1 as CullId, shadowCullIds: [], planarCullIds: [] });
+    if (translucency !== undefined) {
+      translucency.scratch.result = resolveViewVisibleTranslucencyCounts(
+        false,
+        camera,
+        undefined,
+        undefined,
+        translucency,
+      );
+    }
+    return ok({
+      mainCullId: 1 as CullId,
+      shadowCullIds: EMPTY_CULL_IDS,
+      planarCullIds: EMPTY_CULL_IDS,
+    });
   }
-  const shadowCullIds: CullId[] = [];
-  if (renderShadowPass) {
+  let shadowCullIds: CullId[] | readonly CullId[] = EMPTY_CULL_IDS;
+  if (renderShadowPass && cascadeCount > 0) {
+    const arr: CullId[] = [];
     for (let c = 0; c < cascadeCount; c++) {
       const sc = issueStandardCull(target, {
         viewProj: cascadeVps[c] as Float32Array,
@@ -2005,31 +2338,44 @@ export function runStandardFrameCulls(
         flags: CULL_FLAG_INCLUDE_SHADOW_ONLY,
       });
       if (typeof sc !== 'number') return sc;
-      shadowCullIds.push(sc);
+      arr.push(sc);
     }
+    shadowCullIds = arr;
   }
-  const planarCullIds: CullId[] = [];
+  let planarCullIds: CullId[] | readonly CullId[] = EMPTY_CULL_IDS;
   if (planarCaptures !== undefined && planarCaptures.length > 0) {
+    const arr: CullId[] = [];
     for (let i = 0; i < planarCaptures.length; i++) {
       const cap = planarCaptures[i] as KernelStandardPlanarCaptureInput;
       const pc = issueStandardCull(target, {
-        viewProj: cap.camera.viewProj,
+        viewProj: cullingViewProjection(cap.camera),
         cameraPos: cap.camera.position,
         layerMask: cap.camera.cullMask ?? 0xffff_ffff,
         flags: 0,
       });
       if (typeof pc !== 'number') return pc;
-      planarCullIds.push(pc);
+      arr.push(pc);
     }
+    planarCullIds = arr;
   }
-  const mc = issueStandardCull(target, {
-    viewProj: camera.viewProj,
+  const mainCullVp = cullingViewProjection(camera);
+  const mcRes = issueStandardCullWithSummary(target, {
+    viewProj: mainCullVp,
     cameraPos: camera.position,
     layerMask: camera.cullMask ?? 0xffff_ffff,
     flags: 0,
   });
-  if (typeof mc !== 'number') return mc;
-  return ok({ mainCullId: mc, shadowCullIds, planarCullIds });
+  if (!mcRes.ok) return mcRes;
+  if (translucency !== undefined) {
+    translucency.scratch.result = resolveViewVisibleTranslucencyCounts(
+      true,
+      camera,
+      mainCullVp,
+      mcRes.value.summary,
+      translucency,
+    );
+  }
+  return ok({ mainCullId: mcRes.value.cullId, shadowCullIds, planarCullIds });
 }
 
 function clampUnit(v: number): number {
@@ -2558,7 +2904,7 @@ export function computeSingleCascadeMatrix(
 ): Float32Array {
   const explicitVp = light.shadowCascadeVps?.[c] ?? (c === 0 ? light.shadowViewProj : undefined);
   if (explicitVp !== undefined) {
-    vpOut.set(explicitVp.subarray(0, 16), 0);
+    for (let m = 0; m < 16; m++) vpOut[m] = explicitVp[m] as number;
     const eye = light.shadowCascadePositions?.[c] ??
       light.position ?? [
         target[0] - dir[0] * baseDist,
@@ -2850,12 +3196,33 @@ function resolveStandardViewMipBias(
   return materialMipBias(mipBias);
 }
 
+function cameraTransmissionBackdropBit(camera: KernelStandardCameraInput): number {
+  return camera.hasTransmission === true && camera.skipTransparent !== true
+    ? KERNEL_VIEW_TRANSMISSION_BACKDROP_BIT
+    : 0;
+}
+
+function packStandardViewEnvTint(
+  f: Float32Array,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+): void {
+  const eqTint = input.envCubeSource === 'specified-equirect' ? input.envCubeTint : undefined;
+  const base = VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET;
+  if (eqTint === undefined) {
+    f[base + 1] = 0.0;
+    f[base + 2] = 0.0;
+    f[base + 3] = 0.0;
+    return;
+  }
+  f[base + 1] = eqTint[0] - 1.0;
+  f[base + 2] = eqTint[1] - 1.0;
+  f[base + 3] = eqTint[2] - 1.0;
+}
+
 function packStandardViewWaveETail(
   f: Float32Array,
   u32: Uint32Array,
   input: Omit<KernelStandardFrameInput, 'objects'>,
-  temporalActive: boolean,
-  temporalFrameIndex: number,
   tailExtras?: {
     readonly surfaceMipBias?: number | undefined;
     readonly lumenTranslucencyFlags?: number | undefined;
@@ -2868,11 +3235,7 @@ function packStandardViewWaveETail(
   if (f.length < 512) return;
   packStandardViewExtraClipPlanes(f, input.camera.clippingPlanes);
   f[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET] = resolveStandardViewMipBias(input, tailExtras);
-  f[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 1] =
-    ((temporalFrameIndex & 0xff) * ((Math.sqrt(5) - 1) * 0.5)) % 1;
-  f[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 2] = temporalActive ? 1 : 0;
-  f[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 3] =
-    input.camera.fogStartsAtMirror === true ? 1 : 0;
+  packStandardViewEnvTint(f, input);
   const vp = input.camera.viewport;
   const elapsedSeconds = input.elapsedSeconds ?? 0;
   const timeSec = Number.isFinite(elapsedSeconds) ? elapsedSeconds : 0;
@@ -2884,10 +3247,16 @@ function packStandardViewWaveETail(
   f[VIEW_UNIFORM_FRAME_TIME_VIEWPORT_FLOAT_OFFSET + 2] = vp?.[0] ?? 0;
   f[VIEW_UNIFORM_FRAME_TIME_VIEWPORT_FLOAT_OFFSET + 3] = vp?.[1] ?? 0;
   const rawPvt = input.camera.preViewTranslation;
-  const pvt = rawPvt ?? computePreViewTranslationF64(input.camera.position);
-  f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET] = pvt[0];
-  f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 1] = pvt[1];
-  f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 2] = pvt[2];
+  if (rawPvt !== undefined) {
+    f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET] = rawPvt[0];
+    f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 1] = rawPvt[1];
+    f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 2] = rawPvt[2];
+  } else {
+    const camPos = input.camera.position;
+    f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET] = -camPos[0];
+    f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 1] = -camPos[1];
+    f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 2] = -camPos[2];
+  }
   f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 3] =
     input.camera.sunSourceRadius ?? 0.00465;
   const volMaxDist =
@@ -2901,7 +3270,10 @@ function packStandardViewWaveETail(
   u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 1] = input.compactGbuffer === true ? 1 : 0;
   u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 2] = rawPvt !== undefined ? 1 : 0;
   u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 3] =
-    ((tailExtras?.lumenTranslucencyFlags ?? 0) | (volMaxDist > 0 ? 16 : 0)) >>> 0;
+    ((tailExtras?.lumenTranslucencyFlags ?? 0) |
+      (volMaxDist > 0 ? 16 : 0) |
+      cameraTransmissionBackdropBit(input.camera)) >>>
+    0;
 }
 
 type BackgroundFormatShader =
@@ -2971,7 +3343,7 @@ export function recordPreviousUnjitteredViewProj(
 ): void {
   const prevVpSrc = camera.unjitteredViewProj ?? camera.viewProj;
   if (prevVpSrc.length >= 16) {
-    dst.set(prevVpSrc.subarray(0, 16));
+    for (let i = 0; i < 16; i++) dst[i] = prevVpSrc[i] as number;
   }
 }
 
@@ -3171,7 +3543,7 @@ export function canMergeDirectForwardOutput(
     input.directOutput === true &&
     output.outputColorFormats.length <= 1 &&
     input.outputDepthTextureId === undefined &&
-    input.camera.hasTransmission !== true &&
+    cameraTransmissionBackdropBit(input.camera) === 0 &&
     input.needOpaqueDepthSnapshot !== true &&
     input.needOpaqueColorSnapshot !== true &&
     !hasRenderableDebugLines(host)
@@ -3204,5 +3576,6 @@ export function resolveRoundedScaledExtent(
     renderScale !== undefined && renderScale < 0.999
       ? normalizeSceneScale(renderScale, fixedSceneScale)
       : 1;
-  return [Math.max(1, Math.round(width * s)), Math.max(1, Math.round(height * s))];
+  const extent = resolveRenderScaledExtent(width, height, s, fixedSceneScale);
+  return [extent.width, extent.height];
 }

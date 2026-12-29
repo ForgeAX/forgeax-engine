@@ -13,6 +13,9 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -132,7 +135,7 @@ const host = createVfxRuntimeHost({
     }),
   ],
 });
-const constructed = await createKernelCompatRenderer(shim.mockCanvas, { features: falsifier === 'strike-only' ? [] : [host.feature], bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) } });
+const constructed = await createKernelCompatRenderer(shim.mockCanvas, { renderPlugins: [standard3dBrowserPlugin()], features: falsifier === 'strike-only' ? [] : [host.feature], bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) } });
 if (!constructed.ok) throw constructed.error;
 (await constructed.value.initialization).unwrap();
 const renderer = constructed.value.renderer;
@@ -361,7 +364,7 @@ if (m35Mode) {
       },
     }),
   ]);
-  const createdHealthy = await createKernelCompatRenderer(healthyCanvas, { features: [feature], bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) } });
+  const createdHealthy = await createKernelCompatRenderer(healthyCanvas, { renderPlugins: [standard3dBrowserPlugin()], features: [feature], bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) } });
   if (!createdHealthy.ok) throw createdHealthy.error;
   healthyRenderer = createdHealthy.value.renderer;
   const initializedHealthy = await createdHealthy.value.initialization;

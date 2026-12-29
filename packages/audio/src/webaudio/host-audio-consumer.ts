@@ -1,5 +1,7 @@
 import type { Plugin } from '@forgeax/engine-plugin';
+import { definePlugin } from '@forgeax/engine-plugin/core';
 import { type AudioClipAsset, AudioError } from '@forgeax/engine-types';
+import { registerAudioHostHooks } from '@forgeax/engine-types/internal/domain-hooks';
 import {
   type AudioBackend,
   type AudioClipIdentity,
@@ -496,17 +498,41 @@ export function createWebAudioBackend(
   });
 }
 
+/** Register Web Audio host consumer and intent backend factories for decoupled App hosts. */
+export function installAudioHostHooks(): void {
+  registerAudioHostHooks({
+    createHostAudioConsumer: (engine, budget) =>
+      createHostAudioConsumer(
+        engine as WebAudioEngine | undefined,
+        budget as HostAudioConsumerOptions | undefined,
+      ),
+    createAudioIntentBackend: (options) =>
+      createAudioIntentBackend(options as AudioIntentBackendOptions),
+  });
+}
+
 export function webAudioPlugin(
   engine = new WebAudioEngine(),
   options?: Parameters<typeof createWebAudioBackend>[1],
 ): Plugin {
-  return {
-    name: 'web-audio',
-    provide: 'audio',
-    apply(ctx) {
-      const backend = createWebAudioBackend(engine, options);
-      ctx.effect(() => () => backend.destroy(), 'audio/destroy-webaudio');
-      ctx.provide('audio', backend);
+  return definePlugin(
+    {
+      id: 'forgeax:webaudio',
+      displayName: 'Web Audio',
+      realm: 'host',
+      capabilities: ['webaudio'],
+      origin: 'engine',
+      summary: 'Provides the browser Web Audio backend and host audio consumer hooks.',
     },
-  };
+    {
+      name: 'web-audio',
+      provide: 'audio',
+      apply(ctx) {
+        installAudioHostHooks();
+        const backend = createWebAudioBackend(engine, options);
+        ctx.effect(() => () => backend.destroy(), 'audio/destroy-webaudio');
+        ctx.provide('audio', backend);
+      },
+    },
+  );
 }

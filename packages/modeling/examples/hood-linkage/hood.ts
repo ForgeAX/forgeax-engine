@@ -1,17 +1,5 @@
-import {
-  type DesignedContact,
-  type FaceSelector,
-  type LoopSpec,
-  type Model,
-  model,
-  type Point2,
-  type PosePath,
-  type Rig,
-  type RigSpec,
-  rig,
-  sel,
-  type Tuple3,
-} from '@forgeax/engine-modeling';
+import { type DesignedContact, type FaceSelector, type LoopSpec, type Model, model, type Point2, type PosePath, type Rig, type RigSpec, rig, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { BOW1, BOW2, G1, G2, HOOD, M1, M2, SKIN, TARGET } from './hood-data.ts';

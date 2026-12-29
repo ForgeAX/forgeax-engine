@@ -6,8 +6,12 @@ import {
   Camera,
   DirectionalLight,
   Materials,
+  MeshFilter,
+  MeshRenderer,
   perspective,
   SceneInstance,
+  SkyboxBackground,
+  Skylight,
 } from '@forgeax/engine-render';
 import { ChildOf, Children, GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { createToolApi } from '@forgeax/engine-tool-runtime';
@@ -27,7 +31,7 @@ import {
 } from '../workspace';
 import { workspaceAssetFacts } from '../workspace-asset-facts';
 import type { EngineWorkspacePickGranularity } from '../workspace-target-tools';
-import { createEngineWorkspaceTools } from '../workspace-tools';
+import { createEngineWorkspaceTools, snapshotEngineWorkspace } from '../workspace-tools';
 import { publishWorkspaceAssets } from './workspace-asset-fixture';
 
 const SCENE_GUID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -166,6 +170,38 @@ describe('Engine workspace public runtime', () => {
     } finally {
       await reopened.close?.();
       assets.release(retained);
+      assets.dispose();
+    }
+  });
+
+  it('spawns an opaque fallback Camera (clearColor alpha=1) for an Empty Scene preview', async () => {
+    const { app, assets } = fixtureApp(false);
+    publishWorkspaceAssets(assets, [
+      {
+        guid: SCENE_GUID,
+        asset: { kind: 'scene', entities: {} },
+      },
+    ]);
+    const preview = await createEngineWorkspaceAppPreview({
+      app,
+      assets,
+      asset: { guid: SCENE_GUID, kind: 'scene' },
+      target: {
+        targetId: 'empty-scene',
+        sessionId: 'session',
+        worldId: app.world.identity,
+        width: 320,
+        height: 240,
+        headed: true,
+      },
+    });
+    try {
+      const cameras = [...app.world.query({ read: [Camera] }).unwrap()];
+      expect(cameras).toHaveLength(1);
+      const clearColor = Array.from(cameras[0]?.get(Camera).clearColor ?? []);
+      expect(clearColor).toEqual([0, 0, 0, 1]);
+    } finally {
+      await preview.close?.();
       assets.dispose();
     }
   });
@@ -2193,5 +2229,211 @@ it('requires targetId and targetGeneration (not projectId) for viewport.output.g
   } finally {
     await provider.revoke();
     await runtime.dispose();
+  }
+});
+
+it('serializes preview failure metadata in snapshotEngineWorkspace for previews and active preview', async () => {
+  const failure = {
+    code: 'render-backend-error',
+    expected: 'Unified RenderKernel host operation to succeed',
+    hint: 'shader-module-not-found: every referenced module exists in the source catalog',
+    detail: { module: 'forgeax::missing' },
+  };
+  const runtime = createEngineWorkspaceRuntime({
+    openProject: ({ root, generation }) =>
+      projectSessionFixture(root, generation, { handle: root }),
+    closeProject() {},
+    listAssets: () => [{ guid: SCENE_GUID, kind: 'material', name: 'Broken' }],
+    openPreview: ({ asset, width, height }) => ({
+      target: {
+        targetId: 'preview-fail',
+        sessionId: 's-fail',
+        worldId: 'w-fail',
+        headed: true,
+        width,
+        height,
+      },
+      asset,
+      failure,
+      getCamera: () => ({}),
+    }),
+  });
+  try {
+    const opened = await runtime.openProject({ root: '/p-fail' });
+    await runtime.openPreview({
+      project: opened.project,
+      asset: { guid: SCENE_GUID, kind: 'material', name: 'Broken' },
+      width: 256,
+      height: 256,
+    });
+    const snap = snapshotEngineWorkspace(runtime);
+    expect(snap.preview).toMatchObject({ failure });
+    expect(snap.previews).toEqual([expect.objectContaining({ failure })]);
+  } finally {
+    await runtime.dispose();
+  }
+});
+
+it('preserves unassigned slot sentinel 0 in loadEngineWorkspaceMaterialSlots so authored meshes retain neutral backdrop', async () => {
+  const assets = new AssetRegistry();
+  const defaultMatGuid = '019fc0e7-1000-7000-8000-000000000201';
+  publishWorkspaceAssets(assets, [
+    {
+      guid: defaultMatGuid,
+      asset: Materials.standard({ baseColor: [0.8, 0.8, 0.8, 1] }) as unknown as Asset,
+    },
+  ]);
+  const origEnumerate = assets.enumerateCatalog.bind(assets);
+  assets.enumerateCatalog = async () => {
+    const res = await origEnumerate();
+    if (!res.ok) return res;
+    return ok(
+      res.value.map((entry) =>
+        entry.guid === defaultMatGuid ? { ...entry, sourceKey: 'material/default' } : entry,
+      ),
+    );
+  };
+  const handles = await loadEngineWorkspaceMaterialSlots(assets, [
+    { slotName: 'unassigned' },
+  ] as never);
+  expect(handles).toEqual([0]);
+  assets.dispose();
+});
+
+it('frames flat runtime meshes with studio skybox, double-sided lit fallback material, and elevated camera pitch', async () => {
+  const assets = new AssetRegistry();
+  const world = new World({ assets });
+  for (const component of [
+    Camera,
+    Transform,
+    GlobalTransform,
+    MeshFilter,
+    MeshRenderer,
+    Skylight,
+    SkyboxBackground,
+    DirectionalLight,
+  ]) {
+    world.components.register(component).unwrap();
+  }
+  assets.installDecoder(
+    { kind: 'equirect', version: 1 },
+    {
+      decode: () => ok({ kind: 'equirect' } as unknown as Asset),
+      prepare: (value) => ok(value as Asset),
+    },
+  );
+  const equirectHandle = assets
+    .create({
+      kind: 'equirect',
+      width: 4,
+      height: 2,
+      format: 'rgba16float',
+      colorSpace: 'linear',
+      data: new Uint8Array(4 * 2 * 8),
+    } as Asset)
+    .unwrap() as AssetHandle<'equirect'>;
+  const flatFloor = createBoxGeometry(17.6, 6e-7, 17.6).unwrap();
+  const meshHandle = assets.create(flatFloor as unknown as Asset).unwrap() as AssetHandle<'mesh'>;
+  const app = {
+    world,
+    assets,
+    observation: createAppObservation(world, {} as never, { report: () => ({}) }),
+  } as unknown as App;
+  const runtimeGuid = `runtime:${world.identity}:mesh:${Number(meshHandle)}`;
+  let previewEntities: number[] = [];
+  const preview = await createEngineWorkspaceAppPreview({
+    app,
+    assets,
+    asset: { guid: runtimeGuid, kind: 'mesh', name: 'Runtime floor' },
+    target: {
+      targetId: 'mesh-preview',
+      sessionId: 's',
+      worldId: world.identity,
+      width: 512,
+      height: 512,
+      headed: true,
+    },
+    openResourcePreview() {
+      // Simulate neutralMeshBackdrop path when mesh has no static material slots.
+      const meshEnt = world
+        .spawn(
+          { component: Transform, data: { pos: [0, 0, 0] } },
+          { component: MeshFilter, data: { assetHandle: meshHandle } },
+          { component: MeshRenderer, data: { materials: [0] } },
+        )
+        .unwrap();
+      const camEnt = world
+        .spawn(
+          {
+            component: Camera,
+            data: {
+              fov: Math.PI / 4,
+              aspect: 1,
+              near: 0.1,
+              far: 200,
+              clearColor: new Float32Array([0.02, 0.02, 0.02, 1]),
+            },
+          },
+          { component: Transform, data: { pos: [0, 0, 30] } },
+        )
+        .unwrap();
+      const skyEnt = world
+        .spawn({ component: Skylight, data: { equirect: equirectHandle } })
+        .unwrap();
+      previewEntities = [meshEnt, camEnt, skyEnt];
+      return {
+        close() {
+          for (const e of previewEntities) {
+            world.despawn(e as never);
+          }
+        },
+      };
+    },
+  });
+  try {
+    // 1. MeshRenderer must receive a non-zero double-sided lit fallback material.
+    const meshEnt = previewEntities[0] as never;
+    const mr = world.get(meshEnt, MeshRenderer).unwrap();
+    expect(mr.materials.length).toBeGreaterThan(0);
+    const matHandle = mr.materials[0] as AssetHandle;
+    expect(Number(matHandle)).toBeGreaterThan(0);
+    const matAsset = assets.read(matHandle).unwrap() as {
+      passes?: readonly { renderState?: { cullMode?: string } }[];
+    };
+    expect(matAsset.passes?.[0]?.renderState?.cullMode).toBe('none');
+
+    // 2. Studio SkyboxBackground must be spawned so neutralMeshBackdrop does not leave dark silhouette.
+    let skyboxCount = 0;
+    for (const span of world
+      .query({ with: [SkyboxBackground] })
+      .unwrap()
+      .spans()
+      .unwrap()) {
+      skyboxCount += span.length;
+    }
+    expect(skyboxCount).toBe(1);
+
+    // 3. Preview camera must be elevated (~20–25 deg above horizon), not dead-level edge-on at y=0.
+    const camEnt = previewEntities[1] as never;
+    const camTransform = world.get(camEnt, Transform).unwrap();
+    const horizDist = Math.hypot(camTransform.pos[0] ?? 0, camTransform.pos[2] ?? 0);
+    const pitchDeg = (Math.atan2(camTransform.pos[1] ?? 0, horizDist) * 180) / Math.PI;
+    expect(pitchDeg).toBeGreaterThanOrEqual(18);
+    expect(pitchDeg).toBeLessThanOrEqual(28);
+  } finally {
+    await preview.close?.();
+    // Cleanup must despawn any injected skybox and release fallback material cleanly.
+    let skyboxAfter = 0;
+    for (const span of world
+      .query({ with: [SkyboxBackground] })
+      .unwrap()
+      .spans()
+      .unwrap()) {
+      skyboxAfter += span.length;
+    }
+    expect(skyboxAfter).toBe(0);
+    assets.release(meshHandle);
+    assets.release(equirectHandle);
+    assets.dispose();
   }
 });

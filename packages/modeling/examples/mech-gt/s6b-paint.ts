@@ -1,5 +1,6 @@
 import { fractalNoise, normalFromHeight, proceduralMaterials, type StandardMaterialOptions, type TextureSink, textureFrom } from '@forgeax/engine-modeling/bake';
-import { type Model, type Point2, region2d, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, type Point2, region2d, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { textStrokes } from '@forgeax/engine-modeling/recipes';
 import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { PAINT } from '../body-panels/panels.ts';

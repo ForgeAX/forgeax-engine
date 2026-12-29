@@ -1,169 +1,106 @@
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
-import type { CloudParameter, CloudParameterValue } from '../contracts';
-export function cloudRendererParameterNames(
-  parameters: Readonly<Record<string, CloudParameter>>,
-): readonly string[] {
+import { tokenizeWgsl } from '@forgeax/engine-shader';
+import { RENDER_CLOUD_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-cloud';
+import type { CloudParameter, CloudParameterValue, VolumeMaterialSettings } from '../contracts';
+
+type Parameters = Readonly<Record<string, CloudParameter>>;
+
+/** Stable across JSON key order, worker structured cloning, and material replacement. */
+export function volumeTextureNames(parameters: Parameters): readonly string[] {
   return Object.keys(parameters)
-    .sort()
-    .filter((name) => {
-      const kind = parameters[name]?.kind;
-      return kind !== 'static' && kind !== 'texture';
-    });
+    .filter((name) => parameters[name]?.kind === 'texture')
+    .sort();
 }
-export function encodeCloudRendererParameters(
-  parameters: Readonly<Record<string, CloudParameter>>,
-  values: Readonly<Record<string, CloudParameterValue>>,
-): Float32Array {
-  const slots = cloudRendererParameterSlots(parameters);
-  const names = slots.map((slot) => slot.name);
-  const offsets = slots.map((slot) => slot.offset);
-  const last = slots[slots.length - 1];
-  const cursor = last === undefined ? 0 : last.offset + last.width;
-  const data = new Float32Array(Math.max(4, Math.ceil(cursor / 4) * 4));
-  for (const [index, name] of names.entries()) {
-    const parameter = parameters[name];
-    const value = values[name];
-    if (parameter?.kind === 'scalar' && typeof value === 'number' && Number.isFinite(value))
-      data[offsets[index] ?? 0] = value;
-    else if (
-      parameter?.kind === 'vector' &&
-      Array.isArray(value) &&
-      value.length === parameter.default.length &&
-      value.every(Number.isFinite)
-    )
-      data.set(value, offsets[index] ?? 0);
-    else throw new Error(`Invalid cooked cloud renderer parameter ${name}`);
-  }
-  return data;
-}
-export const CLOUD_PROGRAM_PARAMETER_VEC4S = 8;
-export function cloudRendererParameterSlots(
-  parameters: Readonly<Record<string, CloudParameter>>,
-): readonly { readonly name: string; readonly offset: number; readonly width: number }[] {
+
+/** WGSL uniform layout for scalar, vec3f and vec4f members. A vec3f may share its tail. */
+function uniformLayout(parameters: Parameters) {
+  const members: { name: string; width: number; offset: number }[] = [];
   let cursor = 0;
-  return cloudRendererParameterNames(parameters).map((name) => {
+  for (const name of Object.keys(parameters).sort()) {
     const parameter = parameters[name];
-    const width = parameter?.kind === 'vector' ? parameter.default.length : 1;
+    if (parameter?.kind !== 'vector' && parameter?.kind !== 'scalar') continue;
+    const width = parameter.kind === 'vector' ? parameter.default.length : 1;
     if (width > 1) cursor = Math.ceil(cursor / 4) * 4;
-    const offset = cursor;
+    members.push({ name, width, offset: cursor });
     cursor += width;
-    return { name, offset, width };
-  });
+  }
+  return { members, length: Math.max(4, Math.ceil(cursor / 4) * 4) };
 }
-function formatCloudModuleWrapper(
-  source: string,
-  parameters: Readonly<Record<string, CloudParameter>>,
-  switches: Readonly<Record<string, boolean>>,
-): string {
-  const slots = cloudRendererParameterSlots(parameters);
-  const last = slots[slots.length - 1];
-  if (last !== undefined && last.offset + last.width > CLOUD_PROGRAM_PARAMETER_VEC4S * 4)
-    throw new Error(
-      `Cloud renderer parameters exceed ${CLOUD_PROGRAM_PARAMETER_VEC4S} vec4f slots`,
-    );
-  const fields = slots.map(({ name, width }) => `${name}: ${width > 1 ? `vec${width}f` : 'f32'},`);
-  const values = slots.map(({ offset, width }) => {
-    const slot = `data[${Math.floor(offset / 4)}]`;
-    return width === 4 ? slot : `${slot}.${'xyzw'.slice(offset % 4, (offset % 4) + width)}`;
-  });
-  return RENDER_WGSL_ASSETS['cloud/authoring/slot']
-    .replaceAll('__FX_RTPL_0__', String(fields.length ? fields.join(' ') : 'unused: f32,'))
-    .replaceAll(
-      '__FX_RTPL_1__',
-      String(
-        Object.entries(switches)
-          .map(([name, value]) => `const ${name} = ${value};`)
-          .join('\n'),
-      ),
-    )
-    .replaceAll('__FX_RTPL_2__', String(source))
-    .replaceAll('__FX_RTPL_3__', String(CLOUD_PROGRAM_PARAMETER_VEC4S))
-    .replaceAll('__FX_RTPL_4__', String(values.length ? values.join(', ') : '0.0'));
+
+export function encodeCloudRendererParameters(
+  parameters: Parameters,
+  values: Readonly<Record<string, CloudParameterValue>>,
+): Uint8Array {
+  const { length, members } = uniformLayout(parameters);
+  const words = new Float32Array(length);
+  for (const { name, width, offset } of members) {
+    const value = values[name];
+    if (width === 1 && typeof value === 'number') words[offset] = value;
+    else if (Array.isArray(value) && value.length === width) words.set(value, offset);
+    else throw new Error(`Invalid resolved volume parameter ${name}`);
+  }
+  if (!words.every(Number.isFinite)) throw new Error('Volume parameter exceeds f32 range');
+  return new Uint8Array(words.buffer);
 }
-/**
- * The medium of one cooked program variant as kernel WGSL: the author's
- * `evaluateCloudMedium`, the types it is written against, the variant's switches, and
- * `cloud_program_parameters`, which rebuilds `CloudParameters` from the frame's parameter slots.
- * It declares no binding and no entry point; the kernel cloud trace appends its own.
- */
+
+export const volumeInterfaceWgsl = RENDER_WGSL_ASSETS['cloud/authoring/slot'];
+
 export function cloudMediumModule(
   source: string,
-  parameters: Readonly<Record<string, CloudParameter>>,
+  parameters: Parameters,
+  settings: VolumeMaterialSettings,
   switches: Readonly<Record<string, boolean>>,
 ): string {
-  if (Object.values(parameters).some((parameter) => parameter.kind === 'texture'))
-    throw new Error('Textureless cloud renderer received texture parameters');
-  return formatCloudModuleWrapper(source, parameters, switches);
-}
-function isOneArgEvaluateCloudMedium(source: string): boolean {
-  const match = /\bfn\s+evaluateCloudMedium\s*\(([^)]*)\)/.exec(source);
-  if (match === null) return false;
-  const params = match[1]?.trim() ?? '';
-  if (params.length === 0) return false;
-  let angleDepth = 0;
-  let parenDepth = 0;
-  for (let i = 0; i < params.length; i++) {
-    const ch = params[i];
-    if (ch === '<') angleDepth++;
-    else if (ch === '>') angleDepth = Math.max(0, angleDepth - 1);
-    else if (ch === '(') parenDepth++;
-    else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
-    else if (ch === ',' && angleDepth === 0 && parenDepth === 0) return false;
+  const tokens = tokenizeWgsl(source);
+  const reserved = new Set(['group', 'binding', 'vertex', 'fragment', 'compute']);
+  for (const [index, token] of tokens.entries()) {
+    if (token.text === '@' && reserved.has(tokens[index + 1]?.text ?? ''))
+      throw new Error('The Volume domain owns entry points and resource bindings');
   }
-  return true;
-}
-function stripAuthoredProgramBindings(
-  source: string,
-  textureNames: readonly string[],
-): { readonly code: string; readonly samplerName: string | undefined } {
-  let samplerName: string | undefined;
-  const textureSet = new Set(textureNames);
-  const code = source.replace(
-    /@group\(\s*\d+\s*\)\s*@binding\(\s*\d+\s*\)\s*var\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*([^;]+);/g,
-    (full, name: string, typeExpr: string) => {
-      const normalizedType = typeExpr.replace(/\s+/g, '');
-      if (normalizedType === 'sampler') {
-        samplerName ??= name;
-        return '';
-      }
-      if (textureSet.has(name) && /^texture_(?:2d|3d)<f32>$/.test(normalizedType)) {
-        return '';
-      }
-      return full;
-    },
+  const textures = volumeTextureNames(parameters);
+  const { members } = uniformLayout(parameters);
+  const fields = members.map(
+    ({ name, width }) => `    ${name}: ${width === 1 ? 'f32' : `vec${width}f`},`,
   );
-  return { code, samplerName };
+  const declarations = textures.map((name, index) => {
+    const parameter = parameters[name];
+    if (parameter?.kind !== 'texture') throw new Error(`Missing texture ${name}`);
+    return `@group(0) @binding(${33 + index}) var ${name}: texture_${parameter.dimension}<f32>;`;
+  });
+  if (textures.length)
+    declarations.push(`@group(0) @binding(${33 + textures.length}) var volumeSampler: sampler;`);
+  // Keep the same function signatures in every pass, including non-advanced materials.
+  // VolumetricCloud.usf MainCommon evaluates phase and scattering separately from density.
+  return [
+    volumeInterfaceWgsl,
+    'struct VolumeParameters {',
+    ...(fields.length ? fields : ['    unused: vec4f,']),
+    '}',
+    '@group(0) @binding(32) var<uniform> volumeParameters: VolumeParameters;',
+    ...declarations,
+    ...Object.entries(switches).map(([name, value]) => `const ${name}: bool = ${value};`),
+    `const VOLUME_OCTAVES = ${settings.octaves}u;
+const VOLUME_GRAYSCALE = ${settings.grayscale};
+const VOLUME_GROUND = ${settings.ground};
+const VOLUME_RAYMARCH_SHADOW = ${settings.raymarchShadow};
+const VOLUME_PER_SAMPLE_PHASE = ${settings.perSamplePhase};
+const VOLUME_OVERRIDE_AO = ${settings.overrideAO};
+const VOLUME_CONSERVATIVE = ${settings.conservative};`,
+    source,
+    `fn volumeConservativeDensity(ctx: VolumeContext) -> vec4f {
+    return ${settings.conservative ? 'evaluateConservativeDensity(ctx, volumeParameters)' : 'vec4f(1.0)'};
 }
-/**
- * Adapts either an already-wrapped `cloudMediumModule` or raw authored `evaluateCloudMedium` WGSL
- * (including 1-argument `evaluateCloudMedium(ctx)` and texture/sampler bindings) into the kernel
- * program medium contract.
- */
-export function adaptCloudProgramModule(
-  source: string,
-  parameters: Readonly<Record<string, CloudParameter>>,
-  switches: Readonly<Record<string, boolean>>,
-  textureNames: readonly string[],
-): { readonly wgsl: string; readonly samplerName: string | undefined } {
-  const { code: stripped, samplerName } =
-    textureNames.length > 0
-      ? stripAuthoredProgramBindings(source, textureNames)
-      : { code: source, samplerName: undefined };
-  if (/\bfn\s+cloud_program_parameters\s*\(/.test(stripped)) {
-    return {
-      wgsl: stripped,
-      samplerName: textureNames.length > 0 ? (samplerName ?? 'cloudSampler') : undefined,
-    };
-  }
-  let body = stripped;
-  if (isOneArgEvaluateCloudMedium(body)) {
-    body = RENDER_WGSL_ASSETS['cloud/authoring/evaluate-cloud-medium'].replaceAll(
-      '__FX_RTPL_0__',
-      String(body.replace(/\bfn\s+evaluateCloudMedium\b/, 'fn _authored_evaluateCloudMedium')),
-    );
-  }
-  return {
-    wgsl: formatCloudModuleWrapper(body, parameters, switches),
-    samplerName: textureNames.length > 0 ? (samplerName ?? 'cloudSampler') : undefined,
-  };
+
+fn volumeEmptySpace(ctx: VolumeContext) -> f32 {
+    return ${settings.emptySpaceSkipping ? 'evaluateEmptySpace(ctx, volumeParameters)' : '1.0'};
+}
+
+fn volumePhase(ctx: VolumeContext) -> vec3f {
+    return ${settings.advanced ? 'evaluateVolumePhase(ctx, volumeParameters)' : 'vec3f(0.0)'};
+}
+
+fn volumeScattering(ctx: VolumeContext) -> vec3f {
+    let factors = ${settings.advanced ? 'evaluateVolumeScattering(ctx, volumeParameters)' : 'vec3f(1.0)'};
+    return vec3f(${settings.clampMultiScatteringContribution ? 'saturate(factors.x)' : 'factors.x'}, saturate(factors.yz));
+}`,
+  ].join('\n');
 }

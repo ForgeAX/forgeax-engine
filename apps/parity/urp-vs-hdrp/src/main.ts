@@ -39,6 +39,7 @@ import {
   type RenderWorldLease,
   type Renderer,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
@@ -95,10 +96,12 @@ async function bootstrap() {
   console.info('[parity-standard-lanes:startup]', 'hosts-start', 0);
   const [directRendererResult, clusteredRendererResult] = await Promise.all([
     createKernelCompatRenderer(directCanvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       standardProfile: { ...PARITY_PROFILE, renderPath: 'forward' },
       bundler: forgeaxBundlerAdapter(),
     }),
     createKernelCompatRenderer(clusteredCanvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       standardProfile: { ...PARITY_PROFILE, renderPath: 'deferred' },
       bundler: forgeaxBundlerAdapter(),
     }),

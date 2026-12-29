@@ -1,7 +1,5 @@
-import {
-  createDepthPyramidKernelFeature,
-  createOcclusionCullKernelFeature,
-} from '@forgeax/engine-shader/kernel-srp';
+import { createDepthPyramidKernelFeature } from '@forgeax/engine-shader/srp-hzb';
+import { createOcclusionCullKernelFeature } from '@forgeax/engine-shader/srp-occlusion-cull';
 import { expect, it, vi } from 'vitest';
 import { NativeRenderKernel } from '../desktop/index.js';
 

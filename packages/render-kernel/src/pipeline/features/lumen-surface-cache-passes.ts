@@ -1,1 +1,1 @@
-export * from '@forgeax/engine-shader/kernel-srp';
+export * from '@forgeax/engine-shader/srp-lumen-hwrt';

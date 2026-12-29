@@ -902,3 +902,62 @@ it('relocates cached paths across POSIX and Windows root separators and aligns a
   const hit = await readerCache.read(aliasedSubject);
   expect(hit?.product.sourceKey).toBe(aliasedSourcePath);
 });
+
+it('aligns cached sourceKey and sourceDependencies across sibling monorepo worktrees sharing a parent-relative pack', async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'forgeax-pack-cache-worktree-')));
+  onTestFinished(() => rm(base, { recursive: true, force: true }));
+  const cacheRoot = join(base, 'shared-cache');
+  const setupWorktree = async (name: string) => {
+    const appRoot = join(base, name, 'apps', 'demo');
+    const sharedPack = join(
+      base,
+      name,
+      'packages',
+      'engine',
+      'content',
+      'assets',
+      'checker.pack.ts',
+    );
+    await Promise.all([
+      mkdir(appRoot, { recursive: true }),
+      mkdir(join(sharedPack, '..'), { recursive: true }),
+    ]);
+    await writeFile(sharedPack, 'checker');
+    return {
+      appRoot,
+      subject: {
+        sourcePath: sharedPack,
+        sourceClosure: [{ path: sharedPack, digest: revision('checker') }],
+        definition: packDefinition('019fc0e7-1000-7000-8000-000000000002', () => ok({})),
+      },
+    };
+  };
+  const [writer, reader] = await Promise.all([
+    setupWorktree('worktree-a'),
+    setupWorktree('worktree-b'),
+  ]);
+  const writerCache = await createScriptablePackProductCache({
+    root: cacheRoot,
+    identityRoot: writer.appRoot,
+    outputVersions: {},
+    cookers: [],
+  });
+  await writerCache.write(
+    writer.subject,
+    fixtureProduct({
+      assets: [{ kind: 'texture', payload: { format: 'rgba8unorm' } }],
+      sourceKey: writer.subject.sourcePath,
+      sourceDependencies: [writer.subject.sourcePath],
+    }),
+  );
+
+  const readerCache = await createScriptablePackProductCache({
+    root: cacheRoot,
+    identityRoot: reader.appRoot,
+    outputVersions: {},
+    cookers: [],
+  });
+  const hit = await readerCache.read(reader.subject);
+  expect(hit?.product.sourceKey).toBe(reader.subject.sourcePath);
+  expect(hit?.product.sourceDependencies).toEqual([reader.subject.sourcePath]);
+});

@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { model, sel } from '@forgeax/engine-modeling';
 import {
   type BakeExecutor,
   type BakeOptions,
@@ -13,6 +12,7 @@ import {
   createBakeCooker,
   WorkMeter,
 } from '@forgeax/engine-modeling/bake';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { bakeWorkers } from '@forgeax/engine-modeling/tools';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';

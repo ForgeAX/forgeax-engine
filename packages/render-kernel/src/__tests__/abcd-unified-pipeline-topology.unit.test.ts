@@ -10,30 +10,37 @@ import type {
 } from '@forgeax/engine-shader/kernel-srp';
 import {
   addOpaqueScenePass,
-  addStandardTypedShadowPasses,
   buildStandardTopologyKey,
   createForwardDirectionalShadowRouteAShaders,
   createForwardScreenDataShaders,
-  createKernelDeferredSsrShaders,
-  createKernelDepthPyramidShaders,
-  createOpaqueFogShaderCache,
   FALLBACK_SCENE_DIRECT_OFFSET,
   FALLBACK_SCENE_PCSS_OFFSET,
   FALLBACK_SCENE_UBO_FLOATS,
   FORWARD_SCREEN_SURFACE_EXTRA_KEY,
   KernelTypedShadowArrayCache,
-  KernelTypedShadowArrayPool,
   packFallbackSceneUniform,
   packSkinUniformTaskBytes,
   packStandardViewTailUniforms,
-  partitionFallbackTransparentOitDraws,
   SKIN_UNIFORM_TASK_BYTE_LENGTH,
   SKIN_UNIFORM_TASK_MAX_JOINTS,
 } from '@forgeax/engine-shader/kernel-srp';
+import { createOpaqueFogShaderCache } from '@forgeax/engine-shader/srp-atmosphere-sky';
+import {
+  addStandardTypedShadowPasses,
+  KernelTypedShadowArrayPool,
+} from '@forgeax/engine-shader/srp-csm-shadow';
+import { createKernelDepthPyramidShaders } from '@forgeax/engine-shader/srp-hzb';
+import { partitionFallbackTransparentOitDraws } from '@forgeax/engine-shader/srp-oit';
+import { createKernelDeferredSsrShaders } from '@forgeax/engine-shader/srp-ssr';
 import { describe, expect, it, vi } from 'vitest';
 import type { KernelAssetApi, KernelShaderProgramDesc, KernelTextureDesc } from '../contract.js';
 import { ok } from '../errors.js';
 import { compileKernelRenderPipeline, createPipelineTargets } from '../graph/builder.js';
+import {
+  mountRenderPluginsSync,
+  RenderPluginSlotRegistry,
+  withSlotWgslProviders,
+} from '../graph/render-plugin-host.js';
 import type { TemporalHistoryPool } from '../graph/temporal-history.js';
 import type {
   KernelGraphFrameResources,
@@ -50,6 +57,21 @@ import type {
   TextureId,
 } from '../handles.js';
 import * as renderKernelIndex from '../index.js';
+import { csmShadowPlugin } from '../plugins/csm-shadow.js';
+import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
+import { hzbPlugin } from '../plugins/hzb.js';
+import { oitPlugin } from '../plugins/oit.js';
+import { ssrPlugin } from '../plugins/ssr.js';
+
+const testSlots = new RenderPluginSlotRegistry();
+mountRenderPluginsSync(testSlots, [
+  deferredPipelinePlugin,
+  csmShadowPlugin,
+  hzbPlugin,
+  ssrPlugin,
+  oitPlugin,
+]);
+
 import {
   ATMOSPHERE_BACKGROUND_PRE_OPAQUE_EXTRA_KEY,
   ATMOSPHERE_EXTRAS_KEY,
@@ -256,6 +278,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     const defRes = compileKernelRenderPipeline(
       createKernelStandardPipeline(
         makeBaseTopology({ headless: true, deferredPath: true, compactGbuffer: true }),
+        { slots: testSlots },
       ),
       [atmoPreOpaque],
       { surfaceSize: { width: 1280, height: 720 } },
@@ -400,8 +423,11 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
         },
       },
       {
-        name: 'kernel.volumetric-clouds',
+        name: 'kernel.volumetric-cloud',
         stage: 'after-opaque',
+        installBeforeWater(builder, targets) {
+          return ok(() => this.install(builder, targets));
+        },
         install(builder, t) {
           return builder.addRasterPass('clouds-compose', {
             colorAttachments: [{ target: t.sceneColor, loadOp: 'load', storeOp: 'store' }],
@@ -452,6 +478,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
           hasTransparent: true,
         }),
         {
+          slots: testSlots,
           historyPool: createMockHistoryPool(),
           depthPyramidShaders: depthPyramidShaders.value,
           hdrpAoShaders: hdrpAoShaders.value,
@@ -740,7 +767,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
       'rg11b10ufloat',
       true,
       true,
-      { float16Filterable: false },
+      withSlotWgslProviders(testSlots, { float16Filterable: false }),
     );
     expect(resManual.ok).toBe(true);
     if (resManual.ok) {
@@ -809,6 +836,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
           spotArrayLayers: 2,
           pointCubeArrayLayers: 24,
         }),
+        { slots: testSlots },
       ),
       [],
       { surfaceSize: { width: 1280, height: 720 } },
@@ -877,6 +905,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
             hasTransparent: true,
           }),
           {
+            slots: testSlots,
             historyPool: createMockHistoryPool(),
             depthPyramidShaders: webgl2DepthPyramid.value,
             hdrpAoShaders: webgl2Ao.value,
@@ -918,6 +947,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
             bloomQuality: 3,
           }),
           {
+            slots: testSlots,
             depthPyramidShaders: webgl2DepthPyramid.value,
             forwardRouteBShaders: webgl2RouteB.value,
             hdrpAoShaders: webgl2Ao.value,
@@ -1470,6 +1500,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
           hasForwardOnlyDeferred: true,
         }),
         {
+          slots: testSlots,
           historyPool: createMockHistoryPool(),
           depthPyramidShaders: depthPyramidShaders.value,
           hdrpAoShaders: hdrpAoShaders.value,

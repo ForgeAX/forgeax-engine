@@ -1,7 +1,6 @@
 import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
 import type { GameProjectRoots } from '@forgeax/engine-devkit/project';
 import type { ArtifactRef, JsonValue, ToolRuntimeError } from '@forgeax/engine-tool-runtime';
-import type { BrowserCarrierAdapter, BrowserCarrierRunIdentity } from './tools/display-carrier.js';
 
 /** Physical preview root that a browser host boots. */
 export type BootstrapRoot = 'project-bootstrap' | 'resource-bootstrap';
@@ -181,13 +180,6 @@ export interface BrowserCaptureOptions extends ProjectCommandOptions {
   readonly requireUi?: boolean;
   readonly deterministic?: boolean;
   readonly headless?: boolean;
-  /**
-   * Existing browser-page owner for an eligible headed run. The owner keeps
-   * the Page alive; DevKit only borrows and releases its exact lease.
-   */
-  readonly carrier?: BrowserCarrierAdapter;
-  readonly carrierRun?: BrowserCarrierRunIdentity;
-  readonly carrierGeneration?: number;
 }
 
 export interface AssetAddOptions extends ProjectCommandOptions {

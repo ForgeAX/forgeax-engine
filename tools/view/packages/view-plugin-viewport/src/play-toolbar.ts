@@ -6,6 +6,11 @@ import type {
 } from '@forgeax/view-workspace-core/contract';
 import { VIEW_WORKSPACE_TAB_ID } from '@forgeax/view-workspace-core/contract';
 import { selectWorkspaceSceneSurfaceTarget } from '@forgeax/view-workspace-core/resource-open';
+import {
+  clearRendererHealth,
+  formatPlayFailureAlert,
+  reportRendererHealth,
+} from '@forgeax/view-workspace-core/renderer-health';
 import { createWorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
 import { t, subscribeLocale } from './i18n/index.ts';
 import { mountSceneLighting } from './scene-lighting.ts';
@@ -45,17 +50,6 @@ export function mountPlayToolbar({ document, element, client }: { document: Docu
   const status = document.createElement('span');
   status.setAttribute('role', 'status');
   status.style.color = 'var(--fx-color-text-secondary)';
-  const navHint = document.createElement('div');
-  navHint.className = 'fx-viewport-navigation-hint';
-  navHint.hidden = true;
-  navHint.textContent = t('viewport.navigation');
-  Object.assign(navHint.style, {
-    position: 'absolute', right: '8px', bottom: '6px', zIndex: '1',
-    fontSize: '11px', lineHeight: '1.4', pointerEvents: 'none', userSelect: 'none',
-    color: 'var(--fx-color-text-secondary)', opacity: '0.75',
-    textShadow: '0 1px 2px var(--fx-color-background, rgba(0,0,0,0.5))',
-  });
-  surface.append(navHint);
   const args = () => ({ targetId: state!.play!.target.targetId, targetGeneration: state!.play!.target.generation });
   const control = () => state?.targetBinding === 'play' ? (state?.preview?.camera as { control?: string } | undefined)?.control : undefined;
   const running = () => state?.play?.phase === 'running' && state?.targetBinding === 'play';
@@ -72,7 +66,16 @@ export function mountPlayToolbar({ document, element, client }: { document: Docu
       const action = label();
       pending.add(action); errorText = ''; render();
       try { await run(action); if (!disposed) state = await client.getState(); }
-      catch (error) { if (!disposed) errorText = error instanceof Error ? ('hint' in error && typeof error.hint === 'string' ? error.hint : error.message) : String(error); }
+      catch (error) {
+        if (!disposed) {
+          if (action === 'Play') {
+            errorText = '';
+            reportRendererHealth(formatPlayFailureAlert(error, { targetId: state?.play?.target?.targetId }));
+          } else {
+            errorText = error instanceof Error ? ('hint' in error && typeof error.hint === 'string' ? error.hint : error.message) : String(error);
+          }
+        }
+      }
       finally { pending.delete(action); if (!disposed) render(); }
     });
     buttons.push({ button, label, icon, available, visible }); toolbar.append(button);
@@ -80,9 +83,11 @@ export function mountPlayToolbar({ document, element, client }: { document: Docu
   add(() => state?.play || pending.has('Play') ? 'Stop' : 'Play', () => state?.play || pending.has('Play') ? 'square' : 'play', async (action) => {
     if (action === 'Stop') {
       playRequest?.abort();
+      clearRendererHealth(state?.play?.target?.targetId, 'play-failed');
       if (state?.play) await client.call('play.stop', args());
       return;
     }
+    clearRendererHealth(undefined, 'play-failed');
     const controller = new AbortController();
     const started = performance.now();
     const log = (stage: string) => console.info('[forgeax.play]', JSON.stringify({
@@ -93,7 +98,14 @@ export function mountPlayToolbar({ document, element, client }: { document: Docu
       log('click');
       const options = { signal: controller.signal };
       log('play.start');
-      const opened = await client.call<WorkspaceState>('play.start', { projectId: state!.project!.id }, options);
+      const dpr = Math.max(1, document.defaultView?.devicePixelRatio ?? 1);
+      const rect = surface.getBoundingClientRect?.();
+      const startWidth = rect && rect.width > 0 ? Math.round(rect.width * dpr) : undefined;
+      const startHeight = rect && rect.height > 0 ? Math.round(rect.height * dpr) : undefined;
+      const opened = await client.call<WorkspaceState>('play.start', {
+        projectId: state!.project!.id,
+        ...(startWidth && startHeight ? { width: startWidth, height: startHeight } : {}),
+      }, options);
       log('play.start-returned');
       controller.signal.throwIfAborted();
       state = opened;
@@ -109,13 +121,19 @@ export function mountPlayToolbar({ document, element, client }: { document: Docu
       log('camera.get');
       await client.call('camera.get', target, options);
       log('camera.get-returned');
+      clearRendererHealth(target.targetId, 'play-failed');
     } catch (error) {
       if (!controller.signal.aborted) throw error;
     } finally {
       playStage = '';
       if (playRequest === controller) playRequest = undefined;
     }
-  }, () => !!state?.project || !!state?.play || pending.has('Play'), () => true);
+  }, () => {
+    if (state?.play || pending.has('Play')) return true;
+    if (!state?.project) return false;
+    const phase = state.projectStatus?.phase ?? state.projectPhase;
+    return phase !== 'preparing' && phase !== 'starting' && phase !== 'failed';
+  }, () => true);
   add('Eject', () => 'log-out', () => client.call('target.control', { ...args(), mode: 'observer' }), () => running() && control() !== 'observer');
   add('Possess', () => 'gamepad2', () => client.call('target.control', { ...args(), mode: 'player' }), () => running() && control() === 'observer');
   add('Scene', () => 'mouse-pointer2', () => client.call('target.select', { targetId: state!.scenePreview!.target.targetId }), () => !!state?.scenePreview && state?.targetBinding === 'play');
@@ -175,6 +193,7 @@ export function mountPlayToolbar({ document, element, client }: { document: Docu
 
   let outputInspection: ViewportOutputInspection | null = null;
   let outputTargetKey = '';
+  let outputSyncedRevision: number | undefined;
   let outputBusy = false;
   let outputMenuOpen = false;
   let outputRequest: AbortController | undefined;
@@ -341,13 +360,46 @@ export function mountPlayToolbar({ document, element, client }: { document: Docu
         render();
       });
   };
-  toolbar.append(outputButton);
+  const outputCaveatBadge = document.createElement('span');
+  outputCaveatBadge.className = 'fx-viewport-output-caveat';
+  outputCaveatBadge.setAttribute('data-testid', 'viewport-output-caveats');
+  outputCaveatBadge.setAttribute('role', 'status');
+  outputCaveatBadge.hidden = true;
+  Object.assign(outputCaveatBadge.style, {
+    display: 'inline-flex',
+    alignItems: 'center',
+    padding: '1px 6px',
+    borderRadius: '4px',
+    border: '1px solid var(--fx-color-border-subtle)',
+    background: 'var(--fx-color-status-warning-bg, var(--fx-color-surface-inset))',
+    color: 'var(--fx-color-status-warning-fg, var(--fx-color-text-secondary))',
+    fontSize: '11px',
+    lineHeight: '1.3',
+    whiteSpace: 'nowrap',
+    maxWidth: '220px',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  });
+  const formatCaveat = (caveat: string) => {
+    const key = `viewport.caveats.${caveat}`;
+    const label = t(key);
+    return label === key ? caveat : label;
+  };
+  toolbar.append(outputButton, outputCaveatBadge);
   const lighting = mountSceneLighting({ document, toolbar, client });
-  toolbar.append(status);
+  const toolbarHint = document.createElement('span');
+  toolbarHint.className = 'fx-viewport-toolbar-hint';
+  toolbarHint.hidden = true;
+  Object.assign(toolbarHint.style, {
+    marginLeft: 'auto', fontSize: '11px', lineHeight: '1.3',
+    color: 'var(--fx-color-text-secondary)', opacity: '0.82',
+    whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+    pointerEvents: 'none', userSelect: 'none', paddingRight: '4px',
+  });
+  toolbar.append(toolbarHint, status);
   const render = () => {
     lighting.sync(state);
     toolbar.setAttribute('aria-label', t('viewport.execution'));
-    navHint.textContent = t('viewport.navigation');
     outputButton.setAttribute('aria-label', t('viewport.outputMode'));
     outputMenu.setAttribute('aria-label', t('viewport.outputMode'));
     for (const { el, groupKey } of outputMenuTitles) el.textContent = t(groupKey);
@@ -355,9 +407,18 @@ export function mountPlayToolbar({ document, element, client }: { document: Docu
     const nextKey = outTarget ? `${outTarget.targetId}:${outTarget.targetGeneration ?? ''}` : '';
     if (nextKey !== outputTargetKey) {
       outputTargetKey = nextKey;
+      outputSyncedRevision = state?.revision;
       outputInspection = null;
       closeOutputMenu();
       if (outTarget) refreshOutputInspection(outTarget);
+    } else if (
+      outTarget &&
+      !outputBusy &&
+      state?.revision !== undefined &&
+      state.revision !== outputSyncedRevision
+    ) {
+      outputSyncedRevision = state.revision;
+      refreshOutputInspection(outTarget);
     }
     const outputEnabled = outTarget !== null && (outputInspection === null || outputInspection.enabled);
     outputButton.style.display =
@@ -379,10 +440,32 @@ export function mountPlayToolbar({ document, element, client }: { document: Docu
     if (outputInspection?.unavailableReason) {
       tipParts.push(`${t('viewport.outputUnavailable')} (${outputInspection.unavailableReason})`);
     }
-    if (outputInspection && outputInspection.caveats.length > 0) {
-      tipParts.push(outputInspection.caveats.join(', '));
+    const caveats = outputInspection?.caveats ?? [];
+    const formattedCaveats = caveats.map(formatCaveat);
+    if (caveats.length > 0) {
+      tipParts.push(
+        caveats
+          .map((raw, index) => {
+            const formatted = formattedCaveats[index] ?? raw;
+            return formatted === raw ? raw : `${formatted} (${raw})`;
+          })
+          .join(', '),
+      );
     }
     outputButton.title = tipParts.join(' — ');
+    const showCaveats = outputButton.style.display !== 'none' && formattedCaveats.length > 0;
+    outputCaveatBadge.hidden = !showCaveats;
+    outputCaveatBadge.style.display = showCaveats ? 'inline-flex' : 'none';
+    if (showCaveats) {
+      const caveatText = formattedCaveats.join(' · ');
+      outputCaveatBadge.textContent = caveatText;
+      outputCaveatBadge.title = caveatText;
+      outputCaveatBadge.setAttribute('data-caveats', caveats.join(','));
+    } else {
+      outputCaveatBadge.textContent = '';
+      outputCaveatBadge.title = '';
+      outputCaveatBadge.removeAttribute?.('data-caveats');
+    }
     for (const { button, label, icon, available, visible } of buttons) {
       const action = label();
       const translated = t(`viewport.${action.toLowerCase()}`);
@@ -403,17 +486,40 @@ export function mountPlayToolbar({ document, element, client }: { document: Docu
       && state?.selectedTabId === VIEW_WORKSPACE_TAB_ID
       && target === 'scene' && state?.play?.phase !== 'starting'
       && selectWorkspaceSceneSurfaceTarget(state) !== null;
-    navHint.hidden = !sceneAvailable;
+    const ejectedPlayAvailable = state?.selectedTabId === VIEW_WORKSPACE_TAB_ID
+      && target === 'play' && state?.play?.phase === 'running' && control() === 'observer';
+    const hintHidden = !sceneAvailable && !ejectedPlayAvailable;
+    const hintText = t('viewport.navigation');
+    toolbarHint.hidden = hintHidden;
+    if (toolbarHint.textContent !== hintText) {
+      toolbarHint.textContent = hintText;
+      toolbarHint.title = hintText;
+    }
     const nextStatus = errorText || (pending.has('Stop') ? t('viewport.stopping')
       : pending.has('Play') ? t(`viewport.${playStage || 'preparing'}`)
       : state?.play?.phase === 'starting' ? t('viewport.preparing') : '');
     status.hidden = !nextStatus;
     if (status.textContent !== nextStatus) status.textContent = nextStatus;
   };
-  const reader = createWorkspaceStateReader(client);
-  const unsubscribe = reader.subscribe(() => { if (!disposed) { state = reader.getSnapshot(); render(); } });
+  let prevPlayPhase: string | undefined;
+  const reader = createWorkspaceStateReader(client, { notifyOnRevisionChange: true });
+  const unsubscribe = reader.subscribe(() => {
+    if (!disposed) {
+      state = reader.getSnapshot();
+      const nextPhase = state?.play?.phase;
+      if (
+        nextPhase === 'running'
+        || (prevPlayPhase !== undefined && prevPlayPhase !== 'stopped' && (nextPhase === undefined || nextPhase === 'stopped'))
+      ) {
+        errorText = '';
+        clearRendererHealth(undefined, 'play-failed');
+      }
+      prevPlayPhase = nextPhase;
+      render();
+    }
+  });
   const unsubscribeLocale = subscribeLocale(render);
   render();
   return { surface,
-    dispose() { disposed = true; lighting.dispose(); closeOutputMenu(); win?.removeEventListener?.('pointerdown', onOutsidePointer); win?.removeEventListener?.('keydown', onEscapeKey); playRequest?.abort(); outputRequest?.abort(); unsubscribe(); unsubscribeLocale(); toolbar.remove(); surface.remove(); } };
+    dispose() { disposed = true; clearRendererHealth(undefined, 'play-failed'); lighting.dispose(); closeOutputMenu(); win?.removeEventListener?.('pointerdown', onOutsidePointer); win?.removeEventListener?.('keydown', onEscapeKey); playRequest?.abort(); outputRequest?.abort(); unsubscribe(); unsubscribeLocale(); toolbar.remove(); surface.remove(); } };
 }

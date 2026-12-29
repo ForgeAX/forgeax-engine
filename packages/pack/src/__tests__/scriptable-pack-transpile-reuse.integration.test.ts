@@ -613,7 +613,7 @@ it('malformed current author syntax still reports real TS owner and cleans its W
     expect(result).toMatchObject({
       ok: false,
       error: {
-        code: 'pack-parameter-invalid',
+        code: 'pack-source-syntax-error',
         detail: {
           phase: 'module-load',
           sourcePath: f.source,

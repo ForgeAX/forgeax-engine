@@ -2,6 +2,10 @@ import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { FixedTime, type World } from '@forgeax/engine-ecs';
 import { serveTaskClient } from '@forgeax/engine-platform';
+import type { ProfileCapture, Profiler } from '@forgeax/engine-profiler';
+
+type ProfileCaptureLimits = Parameters<Profiler['startCapture']>[0];
+
 import {
   DynamicGeometryError,
   type FeatureTextureObservation,
@@ -14,11 +18,7 @@ import {
   type RenderSceneBounds,
 } from '@forgeax/engine-render';
 import { sourceMaterialProgramDemand } from '@forgeax/engine-render/internal';
-import {
-  type CaptureFrameOptions,
-  createRhiDebugError,
-  tapeArtifact,
-} from '@forgeax/engine-rhi-debug';
+import type { CaptureFrameOptions } from '@forgeax/engine-rhi-debug';
 import {
   createDynamicGeometryLifecycle,
   createRenderPublisher,
@@ -41,11 +41,35 @@ import {
   type TaskExecutor,
   textureFormatBlock,
 } from '@forgeax/engine-types';
+import { getRhiDebugHostHooks } from '@forgeax/engine-types/internal/domain-hooks';
 import { createRandomUuid } from '@forgeax/engine-types/internal/random-uuid';
 import { textureReadbackLayout } from '@forgeax/engine-types/internal/rhi';
 import type { EngineStartupPlan } from '../configuration';
 import { ConfigurationRequests, staleConfiguration } from '../configuration-apply';
-import { type RhiCapture, toArtifact, uploadRhiTape } from '../internal/rhi-capture';
+import {
+  makeRhiDebugError,
+  type RhiCapture,
+  toArtifact,
+  uploadRhiTape,
+} from '../internal/rhi-capture';
+
+function remoteTapeArtifact(bytes: Uint8Array): Parameters<typeof toArtifact>[0] {
+  const hook = getRhiDebugHostHooks()?.tapeArtifact;
+  if (hook !== undefined) return hook(bytes) as Parameters<typeof toArtifact>[0];
+  return {
+    byteLength: bytes.byteLength,
+    bytes,
+    digest: '',
+    chunks: function* (maxChunkBytes = bytes.byteLength || 1) {
+      const step = Math.max(1, maxChunkBytes);
+      for (let offset = 0; offset < bytes.byteLength; offset += step) {
+        const end = Math.min(bytes.byteLength, offset + step);
+        yield { offset, bytes: bytes.subarray(offset, end) };
+      }
+    },
+  } as Parameters<typeof toArtifact>[0];
+}
+
 import type { CandidateRenderHost } from '../levels/candidate-render-source';
 import { forwardGpuStub } from './gpu-stub';
 import {
@@ -308,6 +332,7 @@ export class SourceRenderWorker {
   private latestCompletedTerrainFrame: number | undefined;
   private readonly boundsRequests = new PendingRpcTable<BoundsRpcResult>();
   private readonly terrainRequests = new PendingRpcTable<TerrainRpcResult>();
+  private readonly profileRequests = new PendingRpcTable<ProfileCapture | undefined>();
   /** At most one in-flight one-shot diagnostic frame per kind. */
   private readonly oneShotSlots = {
     geometry: new OneShotRpcSlot<ExecutionGeometryObservationResult>(),
@@ -716,6 +741,38 @@ export class SourceRenderWorker {
           prepareInitialSourcePrograms(message);
           return;
         }
+        const receiveRequestResult = (): boolean => {
+          if (message.kind === 'terrain-height-result') {
+            this.terrainRequests.resolve(
+              message.requestId,
+              message.result.ok ? ok(message.result.value) : err(message.result.error),
+            );
+            return true;
+          }
+          if (message.kind === 'bounds-result') {
+            this.boundsRequests.resolve(message.requestId, { ok: true, value: message.bounds });
+            return true;
+          }
+          if (message.kind === 'profile-result') {
+            this.profileRequests.resolve(message.requestId, message.capture);
+            return true;
+          }
+          if (message.kind === 'capture-result') {
+            this.captureSlot.resolve(
+              message.requestId,
+              message.result.ok
+                ? ok(
+                    toArtifact(
+                      remoteTapeArtifact(message.result.value.bytes),
+                      message.result.value.submittedFrame,
+                    ),
+                  )
+                : err(message.result.error),
+            );
+            return true;
+          }
+          return false;
+        };
         const receiveSceneResult = () => {
           if (message.kind === 'scene-index-demand') {
             receiveSceneIndexDemand(message);
@@ -736,31 +793,7 @@ export class SourceRenderWorker {
             }
             return true;
           }
-          if (message.kind === 'terrain-height-result') {
-            this.terrainRequests.resolve(
-              message.requestId,
-              message.result.ok ? ok(message.result.value) : err(message.result.error),
-            );
-            return true;
-          }
-          if (message.kind === 'bounds-result') {
-            this.boundsRequests.resolve(message.requestId, { ok: true, value: message.bounds });
-            return true;
-          }
-          if (message.kind === 'capture-result') {
-            this.captureSlot.resolve(
-              message.requestId,
-              message.result.ok
-                ? ok(
-                    toArtifact(
-                      tapeArtifact([message.result.value.bytes]),
-                      message.result.value.submittedFrame,
-                    ),
-                  )
-                : err(message.result.error),
-            );
-            return true;
-          }
+          if (receiveRequestResult()) return true;
           if (message.kind === 'renderer-error') {
             if (
               this.disposed ||
@@ -1083,6 +1116,7 @@ export class SourceRenderWorker {
         ...taskPort.fields,
         worldIdentity: this.world.identity,
         ...(this.init.diagnostics?.rhiCapture === true ? { rhiCapture: true } : {}),
+        ...(this.init.diagnostics?.profiler === true ? { profiler: true } : {}),
         ...forwardGpuStub(this.init),
         ...rendererStartupFields(this.init.diagnostics, [
           'shadowWorkload',
@@ -1169,6 +1203,40 @@ export class SourceRenderWorker {
     this.capacityWaiters = [];
     for (const resolve of waiters) resolve();
   }
+  startProfileCapture(
+    captureId: string,
+    limits: ProfileCaptureLimits,
+    originEpochMs: number,
+  ): void {
+    const worker = this.worker;
+    if (worker === undefined || this.disposed) return;
+    try {
+      worker.postMessage({
+        kind: 'profile-start',
+        captureId,
+        limits,
+        originEpochMs,
+      } satisfies RenderWorkerInput);
+    } catch {}
+  }
+
+  finishProfileCapture(): Promise<ProfileCapture | undefined> {
+    const worker = this.worker;
+    if (worker === undefined || this.disposed) return Promise.resolve(undefined);
+    const id = ++this.nextRequestId;
+    return dispatchWorkerRpc<ProfileCapture | undefined>({
+      timeoutMs: 5_000,
+      register: (finish) => this.profileRequests.register(id, finish),
+      send: () =>
+        worker.postMessage({
+          kind: 'profile-finish',
+          requestId: id,
+        } satisfies RenderWorkerInput),
+      onTimeout: () => undefined,
+      onSendError: () => undefined,
+    });
+  }
+
   /**
    * `engineUpdateMs` / `engineCreditWaitMs` ride on the draw message for the
    * Render Worker's always-on stall accounting; they do not affect drawing.
@@ -1178,6 +1246,7 @@ export class SourceRenderWorker {
     sampleTimeSeconds: number,
     engineUpdateMs = 0,
     engineCreditWaitMs = 0,
+    profile?: { readonly captureId: string; readonly frameId: number },
   ): void | Promise<void> {
     const publisher = this.publisher,
       worker = this.worker;
@@ -1244,6 +1313,9 @@ export class SourceRenderWorker {
         sourceFixedStep,
         engineUpdateMs,
         engineCreditWaitMs,
+        ...(profile === undefined
+          ? {}
+          : { profileCaptureId: profile.captureId, profileFrameId: profile.frameId }),
       } satisfies RenderWorkerInput;
       if (this.inFlightTransferBytes + transferBytes <= this.transferBudgetBytes) {
         this.sendPublication(
@@ -1596,6 +1668,7 @@ export class SourceRenderWorker {
     else this.oneShotSlots.hdr.resolve(message.requestId, message.result);
   }
   private finishOneShotRequests(): void {
+    this.profileRequests.clearWith(() => undefined);
     this.viewportHitSlot.clearWith({ kind: 'stale', reason: 'session-ended' });
     this.oneShotSlots.geometry.clearWith(rendererInspectionFailure('session-ended'));
     this.oneShotSlots.hdr.clearWith(rendererInspectionFailure('session-ended'));
@@ -1643,7 +1716,7 @@ export class SourceRenderWorker {
 
   captureFrame(options: CaptureFrameOptions = {}): Promise<CaptureResult> {
     const unavailable = (cause: string): CaptureResult =>
-      err(createRhiDebugError('capture-unavailable', { stage: 'capture', cause }));
+      err(makeRhiDebugError('capture-unavailable', { stage: 'capture', cause }));
     const worker = this.worker;
     if (
       worker === undefined ||
@@ -1658,7 +1731,7 @@ export class SourceRenderWorker {
     if (this.captureSlot.busy)
       return Promise.resolve(
         err(
-          createRhiDebugError('capture-busy', {
+          makeRhiDebugError('capture-busy', {
             stage: 'capture',
             cause: 'a Render Worker capture is active',
           }),
@@ -1772,7 +1845,7 @@ export class SourceRenderWorker {
     }));
     this.captureSlot.clearWith(
       err(
-        createRhiDebugError('capture-unavailable', {
+        makeRhiDebugError('capture-unavailable', {
           stage: 'capture',
           cause: 'Render Worker session ended',
         }),

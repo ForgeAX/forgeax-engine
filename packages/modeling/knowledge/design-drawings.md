@@ -72,7 +72,7 @@ distinct view axes: the quickest honest hull. Contour i grows outward by i x `cl
 `examples/body-blockout`, which adds wheel arches, glass assignment and wheels:
 
 ```ts
-import { model } from '@forgeax/engine/modeling';
+import { model } from '@forgeax/engine/modeling/edit';
 import { attachDrawing, intersectThreeView, type Drawing } from '@forgeax/engine/modeling/recipes';
 
 const closed = (id: string, view: string, points: [number, number][]) =>
@@ -136,7 +136,7 @@ each curve along the shared axis, joins them and fits a cubic NURBS (4 to 32 con
 points) within the tightest tolerance:
 
 ```ts
-import { model } from '@forgeax/engine/modeling';
+import { model } from '@forgeax/engine/modeling/edit';
 import { drawingCurve3, resolveDrawing } from '@forgeax/engine/modeling/recipes';
 
 // D has a `feature` item per view, both with link 'shoulder' (side and plan)

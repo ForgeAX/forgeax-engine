@@ -363,9 +363,10 @@ describe('Native HWRT Lumen reflections-off resource lifecycle & history isolati
       historyPool.advanceFrame();
       const offMirror = sampleRegionRgb(offPixels, W, H, 0.16, 0.35, 0.38, 0.65);
       const offWall = sampleRegionRgb(offPixels, W, H, 0.62, 0.35, 0.84, 0.65);
-      // Mirror is pure metallic (kd = 0), so specular off must make it dark while diffuse wall GI is blue.
-      expect(offMirror.r).toBeLessThan(0.05);
-      expect(offMirror.b).toBeLessThan(0.05);
+      // UE 5.9.0 P0-03: With reflections off and GI on, Screen Probe Rough Specular keeps the
+      // metallic mirror lit with the live BLUE scene (zero stale RED history) while diffuse wall GI is blue.
+      expect(offMirror.b).toBeGreaterThan(0.25);
+      expect(offMirror.b).toBeGreaterThan(offMirror.r * 2.0);
       expect(offWall.b).toBeGreaterThan(0.25);
       expect(offWall.b).toBeGreaterThan(offWall.r * 2.0);
 
@@ -462,19 +463,19 @@ describe('Native HWRT Lumen reflections-off resource lifecycle & history isolati
     const allOff = runMode('all-off');
     if (!giOnly || !allOff) return;
 
-    // 1. No reflection passes or sp-oct-mip executed in gi-only.
+    // 1. No dedicated reflection passes executed in gi-only; sp-oct-mip remains active for Rough Specular GI.
     expect(giOnly.passes.some((p) => p.includes('.refl-'))).toBe(false);
-    expect(giOnly.passes.some((p) => p.includes('.sp-oct-mip'))).toBe(false);
+    expect(giOnly.passes.some((p) => p.includes('.sp-oct-mip'))).toBe(true);
     expect(allOn.passes.some((p) => p.includes('.refl-trace'))).toBe(true);
 
-    // 2. No reflection history slots allocated in gi-only or all-off.
+    // 2. Dedicated reflection history slots stay unallocated in gi-only; rough-spec-history belongs to GI.
     expect(allOn.hasReflHist).toBe(true);
     expect(allOn.hasReflMeta).toBe(true);
     expect(allOn.hasRoughSpec).toBe(true);
     expect(giOnly.hasReflHist).toBe(false);
     expect(giOnly.hasReflMeta).toBe(false);
-    expect(giOnly.hasRoughSpec).toBe(false);
-    expect(giOnly.slotCount).toBe(allOn.slotCount - 3);
+    expect(giOnly.hasRoughSpec).toBe(true);
+    expect(giOnly.slotCount).toBe(allOn.slotCount - 2);
 
     // 3. Actual GPU memory drops substantially on cold start with reflections off (>= 12 MiB at 640x360).
     const savedBytes = allOn.gpuMemoryBytes - giOnly.gpuMemoryBytes;
@@ -537,11 +538,11 @@ describe('Native HWRT Lumen reflections-off resource lifecycle & history isolati
       }
       expect(historyPool.peek('lumen-hwrt.refl-history')).toBeUndefined();
       expect(historyPool.peek('lumen-hwrt.refl-meta-history')).toBeUndefined();
-      expect(historyPool.peek('lumen-hwrt.rough-spec-history')).toBeUndefined();
+      expect(historyPool.peek('lumen-hwrt.rough-spec-history')).toBeDefined();
       const memHotOff = kernel.getThreadStats().unwrap().gpuMemoryBytes;
       expect(memAllOn - memHotOff).toBeGreaterThanOrEqual(12 * 1024 * 1024);
 
-      // 4. Resize while reflections are OFF (640x360 -> 768x432): reflection slots must stay unallocated.
+      // 4. Resize while reflections are OFF (640x360 -> 768x432): dedicated reflection slots stay unallocated.
       const frame1 = makeRoomFrame(W1, H1, 'mat-emissive-blue');
       for (let i = 0; i < 6; i++) {
         expect(renderer.renderFrame(frame1).ok).toBe(true);
@@ -549,7 +550,7 @@ describe('Native HWRT Lumen reflections-off resource lifecycle & history isolati
       }
       expect(historyPool.peek('lumen-hwrt.refl-history')).toBeUndefined();
       expect(historyPool.peek('lumen-hwrt.refl-meta-history')).toBeUndefined();
-      expect(historyPool.peek('lumen-hwrt.rough-spec-history')).toBeUndefined();
+      expect(historyPool.peek('lumen-hwrt.rough-spec-history')).toBeDefined();
 
       // 5. Re-enable at new resolution 768x432 and verify clean reflection output + dimensions.
       lumen.setParams({ reflectionsEnabled: true });

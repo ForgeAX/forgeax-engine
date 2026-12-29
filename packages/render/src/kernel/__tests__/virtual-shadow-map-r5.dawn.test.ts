@@ -20,6 +20,7 @@ import {
   kernelMat4LookAt,
   type VirtualShadowMapOptions,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   attachGpuDeviceRecorder,
   buildFrameModel,
@@ -236,6 +237,7 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
     });
     const scene = buildSimpleVsmWorld();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       hdrFormat: 'rgba16float',
       outputFormat: 'rgba8unorm',
@@ -328,6 +330,7 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
       await native.queue.onSubmittedWorkDone();
       await new Promise((r) => setTimeout(r, 0));
 
+      const published = mustDefined(host.getVirtualShadowMapDiagnostics());
       // Later-view failure inside same batch:
       // View 1 edits LEFT caster & succeeds in batch; View 2 edits RIGHT caster & hits submitFault -> abortFrameBatch!
       const mapCallsBeforeTwoViewAbort = mustDefined(
@@ -349,7 +352,7 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
       scene.world.set(scene.rightCaster, Transform, { pos: [1.9, 2.0, -10.5] }).unwrap();
       propagateTransforms(scene.world).unwrap();
 
-      activeFault = 'after-record';
+      activeFault = { code: 'r5-later-before-raw' };
       const view2Res = host.renderWorld(scene.world, {
         width: 192,
         height: 128,
@@ -358,6 +361,11 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
       });
       activeFault = undefined;
       expect(view2Res.ok).toBe(false);
+      if (!view2Res.ok) {
+        expect(view2Res.error.code).toBe('kernel-backend-runtime-error');
+        expect(view2Res.error.owner).toBe('WasmWgpuRenderKernel');
+        expect(view2Res.error.expected).toBe('r5-later-before-raw');
+      }
       host.abortFrameBatch();
 
       expect(mustDefined(host.getVirtualShadowMapDiagnostics()).submissionState).toBe('discarded');
@@ -379,15 +387,24 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
         mapCallsBeforeTwoViewAbort + 1,
       );
       expect(mustDefined(host.getVirtualShadowMapDiagnostics()).submissionState).toBe('committed');
-      expect(mustDefined(host.getVirtualShadowMapDiagnostics()).invalidRectCount).toBeGreaterThan(
-        0,
+      // The controller cannot assume that abort undid an accepted view on every backend.
+      const retryDiag = mustDefined(host.getVirtualShadowMapDiagnostics());
+      expect(retryDiag.fullLayerInvalidated).toBe(true);
+      expect(mustDefined(retryDiag.buffers).depthPoolBuffer).toBe(
+        mustDefined(published.buffers).depthPoolBuffer,
       );
+      expect(retryDiag.cacheMode).toBe('uncached');
+      expect(retryDiag.resetReason).toBe('manual-invalidation');
+      expect(retryDiag.invalidationReasons).toContain('manual-invalidation');
+      expect(retryDiag.invalidRectCount).toBe(0);
+      expect(retryDiag.committedSubmissionSerial).toBe(published.committedSubmissionSerial + 1);
+      expect(retryDiag.projectionGeneration).toBeGreaterThan(published.projectionGeneration);
       const retryImg = (await host.readbackTicket(901)).unwrap();
       expect(retryRes.frameId).toBeGreaterThan(0);
 
       // Single-frame submitFault outside batch still works cleanly
       scene.world.set(scene.leftCaster, Transform, { pos: [-1.8, 2.0, -7.5] }).unwrap();
-      activeFault = 'after-record';
+      activeFault = { code: 'r5-single-before-raw' };
       const singleFail = host.renderWorld(scene.world, {
         width: 192,
         height: 128,
@@ -396,6 +413,11 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
       });
       activeFault = undefined;
       expect(singleFail.ok).toBe(false);
+      if (!singleFail.ok) {
+        expect(singleFail.error.code).toBe('kernel-backend-runtime-error');
+        expect(singleFail.error.owner).toBe('WasmWgpuRenderKernel');
+        expect(singleFail.error.expected).toBe('r5-single-before-raw');
+      }
       expect(mustDefined(host.getVirtualShadowMapDiagnostics()).submissionState).toBe('discarded');
 
       // Cold-start reference on the exact same edited left + right caster state
@@ -410,10 +432,69 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
         })
         .unwrap();
       const coldImg = (await host.readbackTicket(902)).unwrap();
+      expect(retryImg.format).toBe(coldImg.format);
+      for (const image of [retryImg, coldImg]) {
+        expect([image.width, image.height, image.pixels.byteLength]).toEqual([
+          192,
+          128,
+          192 * 128 * 4,
+        ]);
+      }
 
       const diff = compareRgba(retryImg.pixels, coldImg.pixels);
       expect(diff.maxByteDiff).toBe(0);
       expect(diff.diffPixels).toBe(0);
+
+      // The first view fails before the raw submit, with the published pool unchanged.
+      const cold = mustDefined(host.getVirtualShadowMapDiagnostics());
+      const next = {
+        width: 192,
+        height: 128,
+        renderPath: 'deferred' as const,
+        virtualShadowMap: vsmOpts,
+      };
+      scene.world.set(scene.leftCaster, Transform, { pos: [-3.6, 2.0, -9.0] }).unwrap();
+      propagateTransforms(scene.world).unwrap();
+      host.beginFrameBatch();
+      activeFault = { code: 'r5-first-before-raw' };
+      const firstFailed = host.renderWorld(scene.world, next);
+      activeFault = undefined;
+      expect(firstFailed.ok).toBe(false);
+      if (!firstFailed.ok) {
+        expect(firstFailed.error.code).toBe('kernel-backend-runtime-error');
+        expect(firstFailed.error.owner).toBe('WasmWgpuRenderKernel');
+        expect(firstFailed.error.expected).toBe('r5-first-before-raw');
+      }
+      host.abortFrameBatch();
+      expect(mustDefined(host.getVirtualShadowMapDiagnostics()).submissionState).toBe('discarded');
+      host.renderWorld(scene.world, { ...next, readbackTicketId: 903 }).unwrap();
+      const local = mustDefined(host.getVirtualShadowMapDiagnostics());
+      expect(local.fullLayerInvalidated).toBe(false);
+      expect(mustDefined(local.buffers).depthPoolBuffer).toBe(
+        mustDefined(cold.buffers).depthPoolBuffer,
+      );
+      expect(local.submissionState).toBe('committed');
+      expect(local.committedSubmissionSerial).toBe(cold.committedSubmissionSerial + 1);
+      expect(local.cacheMode).toBe('cached');
+      expect(local.projectionGeneration).toBe(cold.projectionGeneration);
+      expect(local.resetReason).toBeNull();
+      expect(local.invalidationReasons).toContain('bounds-update');
+      expect(local.invalidRectCount).toBeGreaterThan(0);
+      const retained = (await host.readbackTicket(903)).unwrap();
+      host.invalidateVirtualShadowMap('all');
+      host.renderWorld(scene.world, { ...next, readbackTicketId: 904 }).unwrap();
+      const refreshed = (await host.readbackTicket(904)).unwrap();
+      expect(retained.format).toBe(refreshed.format);
+      for (const image of [retained, refreshed]) {
+        expect([image.width, image.height, image.pixels.byteLength]).toEqual([
+          192,
+          128,
+          192 * 128 * 4,
+        ]);
+      }
+      const localDiff = compareRgba(retained.pixels, refreshed.pixels);
+      expect(localDiff.maxByteDiff).toBe(0);
+      expect(localDiff.diffPixels).toBe(0);
 
       expect(await native.popErrorScope()).toBeNull();
     } finally {
@@ -438,6 +519,7 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
       const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
       const scene = buildSimpleVsmWorld();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         hdrFormat: 'rgba16float',
         outputFormat: 'rgba8unorm',
@@ -484,6 +566,7 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
       });
       const scene = buildSimpleVsmWorld();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         hdrFormat: 'rgba16float',
         outputFormat: 'rgba8unorm',
@@ -556,6 +639,7 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
       shadowDistance: 80,
     });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       hdrFormat: 'rgba16float',
       outputFormat: 'rgba8unorm',
@@ -851,6 +935,7 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
         shadowDistance: 80,
       });
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         hdrFormat: 'rgba16float',
         outputFormat: 'rgba8unorm',
@@ -996,6 +1081,7 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
       const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
       const scene = buildSimpleVsmWorld();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         hdrFormat: 'rgba16float',
         outputFormat: 'rgba8unorm',
@@ -1018,7 +1104,7 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
                     ...vsmDynOn,
                     dynamicBudget: { enabled: false },
                     levelSelectionPolicy: {
-                      kind: 'radial-3d',
+                      distanceMetric: 'radial-3d',
                       resolutionLodBias: matchedLodBias,
                     },
                   }
@@ -1040,6 +1126,7 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
     const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
     const scene = buildSimpleVsmWorld();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       hdrFormat: 'rgba16float',
       outputFormat: 'rgba8unorm',
@@ -1250,6 +1337,7 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
       shadowDistance: 110,
     });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       hdrFormat: 'rgba16float',
       outputFormat: 'rgba8unorm',

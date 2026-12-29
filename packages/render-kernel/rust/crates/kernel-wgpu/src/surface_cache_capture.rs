@@ -1024,9 +1024,38 @@ impl WgpuKernelExecutor {
         if self.surface_cache.pending_captures().is_empty() {
             return;
         }
-        let captures: Vec<PendingCardCapture> = self.surface_cache.pending_captures().to_vec();
+        let raw_captures: Vec<PendingCardCapture> = self.surface_cache.pending_captures().to_vec();
         self.surface_cache.clear_pending_captures();
         if self.scene_4bgl.is_none() || self.surface_cache.atlases.is_none() {
+            return;
+        }
+
+        // Resolve GPU object rows up front so any member whose batch row is not yet synchronized
+        // is skipped safely (leaving `needs_capture = true` for retry) instead of panicking.
+        let mut captures: Vec<PendingCardCapture> = Vec::with_capacity(raw_captures.len());
+        let mut capture_object_rows: Vec<u32> = Vec::with_capacity(raw_captures.len());
+        let mut missing_pages: Vec<u32> = Vec::new();
+        {
+            let Some(s4) = self.scene_4bgl.as_ref() else {
+                return;
+            };
+            for cap in raw_captures {
+                let object_row = match cap.batch_offset {
+                    None => Some(cap.scene_row),
+                    Some(offset) => s4.batch_object_row(offset),
+                };
+                if let Some(row) = object_row {
+                    captures.push(cap);
+                    capture_object_rows.push(row);
+                } else {
+                    missing_pages.push(cap.gpu_page_index);
+                }
+            }
+        }
+        if !missing_pages.is_empty() {
+            self.surface_cache.mark_pages_needs_capture(&missing_pages);
+        }
+        if captures.is_empty() {
             return;
         }
 
@@ -1039,10 +1068,22 @@ impl WgpuKernelExecutor {
             let ext_vb_vertex = cap.skin_slot != 0
                 && self
                     .meshes
-                    .external_vb
                     .get(&cap.mesh_id)
-                    .and_then(|bid| self.buffers.get(bid))
-                    .is_some_and(|b| b.usage().contains(wgpu::BufferUsages::VERTEX));
+                    .filter(|m| m.vertex_count > 0)
+                    .and_then(|m| {
+                        let bid = self.meshes.external_vb.get(&cap.mesh_id)?;
+                        let b = self.buffers.get(bid)?;
+                        if !b.usage().contains(wgpu::BufferUsages::VERTEX) {
+                            return None;
+                        }
+                        let vcount = u64::from(m.vertex_count);
+                        let min_bytes_80 = vcount.checked_mul(80)?;
+                        // Only pick the 80B interleaved skinned external_vb path when the buffer
+                        // actually carries an 80-byte per-vertex stride (pos/norm/uv/tan + joints +
+                        // weights), not a 48-byte rigid morph or mismatched custom stride.
+                        Some(b.size() >= min_bytes_80 && (b.size() / vcount) == 80)
+                    })
+                    .unwrap_or(false);
             capture_use_ext_vb.push(ext_vb_vertex);
             let effective_shader_id = if cap.skin_slot != 0 {
                 self.resolve_skinned_card_capture_shader(
@@ -1120,15 +1161,7 @@ impl WgpuKernelExecutor {
         for (k, cap) in captures.iter().enumerate() {
             let ubo = build_card_capture_view_uniform(cap);
             view_bytes[k * view_stride..(k + 1) * view_stride].copy_from_slice(&ubo);
-            let object_row = match cap.batch_offset {
-                None => cap.scene_row,
-                Some(offset) => self
-                    .scene_4bgl
-                    .as_ref()
-                    .unwrap()
-                    .batch_object_row(offset)
-                    .expect("a scheduled member must have a synchronized GPU object row"),
-            };
+            let object_row = capture_object_rows[k];
             row_bytes.extend_from_slice(&object_row.to_le_bytes());
 
             let has_resample = !cap.is_recapture && !cap.resample_sources.is_empty();
@@ -1208,8 +1241,11 @@ impl WgpuKernelExecutor {
             }
         }
 
-        let bgl_view = &self.scene_4bgl.as_ref().unwrap().bgl_view;
-        let bgl_instances = &self.scene_4bgl.as_ref().unwrap().bgl_instances;
+        let Some(s4) = self.scene_4bgl.as_ref() else {
+            return;
+        };
+        let bgl_view = &s4.bgl_view;
+        let bgl_instances = &s4.bgl_instances;
         let device = &self.device;
         let queue = &self.queue;
 
@@ -1472,6 +1508,27 @@ impl WgpuKernelExecutor {
         }
     }
 
+    /// Removes synthetic skinned card-capture shaders derived from `base_shader_id` from both
+    /// `SurfaceCacheState` and the executor's shader/PSO registries.
+    #[allow(dead_code)]
+    pub(crate) fn clear_skinned_card_shaders_for(&mut self, base_shader_id: u32) {
+        let removed = self
+            .surface_cache
+            .clear_skinned_card_shaders_for(base_shader_id);
+        for synth_id in removed {
+            self.destroy_shader_program(synth_id);
+        }
+    }
+
+    /// Removes all synthetic skinned card-capture shaders registered by Surface Cache capture.
+    #[allow(dead_code)]
+    pub(crate) fn dispose_skinned_card_shaders(&mut self) {
+        let removed = self.surface_cache.drain_skinned_card_shader_ids();
+        for synth_id in removed {
+            self.destroy_shader_program(synth_id);
+        }
+    }
+
     fn resolve_skinned_card_capture_shader(
         &mut self,
         base_shader_id: u32,
@@ -1481,6 +1538,7 @@ impl WgpuKernelExecutor {
     ) -> u32 {
         let base_key = Self::shader_map_key(base_shader_id);
         let Some(base_desc) = self.shaders.get(&base_key).map(|s| s.desc.clone()) else {
+            self.clear_skinned_card_shaders_for(base_shader_id);
             return base_shader_id;
         };
         if base_desc.code.contains("s_skin_joints") {
@@ -1491,6 +1549,7 @@ impl WgpuKernelExecutor {
         } else {
             self.meshes.vertex_streams.get(&mesh_id)
         };
+        let has_split_streams = streams.is_some();
         let mut joints_is_u32 = false;
         let mut uses_packed_frame14 = false;
         if let Some(ss) = streams {
@@ -1512,15 +1571,64 @@ impl WgpuKernelExecutor {
         ) {
             joints_is_u32 = true;
         }
+        // When binding a single interleaved VB (no split streams) against a 48B base card shader,
+        // verify the bound VB actually has an 80-byte skinned stride before specializing to 80B.
+        let needs_80b_upgrade = base_desc.vertex_buffer_layouts.len() == 1
+            && base_desc.vertex_buffer_layouts[0].array_stride == 48
+            && !base_desc.vertex_buffer_layouts[0]
+                .attributes
+                .iter()
+                .any(|a| a.shader_location == 4 || a.shader_location == 5);
+        if !has_split_streams && needs_80b_upgrade {
+            let bound_vb_is_80b = self
+                .meshes
+                .get(&mesh_id)
+                .filter(|m| m.vertex_count > 0)
+                .is_some_and(|m| {
+                    let vcount = u64::from(m.vertex_count);
+                    let Some(min_bytes_80) = vcount.checked_mul(80) else {
+                        return false;
+                    };
+                    if use_ext_vb {
+                        self.meshes
+                            .external_vb
+                            .get(&mesh_id)
+                            .and_then(|bid| self.buffers.get(bid))
+                            .is_some_and(|b| b.size() >= min_bytes_80 && (b.size() / vcount) == 80)
+                    } else {
+                        m.raw_vertex_stride == 80 && m.vb.size() >= min_bytes_80
+                    }
+                });
+            if !bound_vb_is_80b {
+                return base_shader_id;
+            }
+        }
+        let mut code_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in base_desc.code.as_bytes() {
+            code_hash = (code_hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
         let variant_bits = u8::from(joints_is_u32) | (u8::from(uses_packed_frame14) << 1);
         if let Some(&cached_id) = self
             .surface_cache
             .skinned_card_shaders
             .get(&(base_shader_id, variant_bits))
         {
-            if self.shaders.contains_key(&Self::shader_map_key(cached_id)) {
+            let hash_matches = self
+                .surface_cache
+                .skinned_card_shader_hashes
+                .get(&(base_shader_id, variant_bits))
+                .copied()
+                == Some(code_hash);
+            if hash_matches && self.shaders.contains_key(&Self::shader_map_key(cached_id)) {
                 return cached_id;
             }
+            self.surface_cache
+                .skinned_card_shaders
+                .remove(&(base_shader_id, variant_bits));
+            self.surface_cache
+                .skinned_card_shader_hashes
+                .remove(&(base_shader_id, variant_bits));
+            self.destroy_shader_program(cached_id);
         }
         let Some(skinned_wgsl) = specialize_card_capture_wgsl_for_skinning(
             &base_desc.code,
@@ -1539,13 +1647,7 @@ impl WgpuKernelExecutor {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("kernel.sc.card_capture")
         ));
-        if new_desc.vertex_buffer_layouts.len() == 1
-            && new_desc.vertex_buffer_layouts[0].array_stride == 48
-            && !new_desc.vertex_buffer_layouts[0]
-                .attributes
-                .iter()
-                .any(|a| a.shader_location == 4 || a.shader_location == 5)
-        {
+        if needs_80b_upgrade {
             let vb0 = &mut new_desc.vertex_buffer_layouts[0];
             vb0.array_stride = 80;
             vb0.attributes.push(NativeVertexAttribute {
@@ -1563,12 +1665,33 @@ impl WgpuKernelExecutor {
                 shader_location: 5,
             });
         }
-        let synth_id =
-            SC_SKINNED_SHADER_ID_BASE | (self.surface_cache.skinned_card_shaders.len() as u32 & 0xFFFF);
+        let mut allocated_synth_id = None;
+        for _ in 0..=0xFFFFu32 {
+            let seq = self.surface_cache.next_skinned_card_shader_seq & 0xFFFF;
+            self.surface_cache.next_skinned_card_shader_seq =
+                self.surface_cache.next_skinned_card_shader_seq.wrapping_add(1);
+            let candidate = SC_SKINNED_SHADER_ID_BASE | seq;
+            if !self.shaders.contains_key(&Self::shader_map_key(candidate))
+                && !self
+                    .surface_cache
+                    .skinned_card_shaders
+                    .values()
+                    .any(|&v| v == candidate)
+            {
+                allocated_synth_id = Some(candidate);
+                break;
+            }
+        }
+        let Some(synth_id) = allocated_synth_id else {
+            return base_shader_id;
+        };
         if self.register_shader_program(synth_id, new_desc).is_ok() {
             self.surface_cache
                 .skinned_card_shaders
                 .insert((base_shader_id, variant_bits), synth_id);
+            self.surface_cache
+                .skinned_card_shader_hashes
+                .insert((base_shader_id, variant_bits), code_hash);
             synth_id
         } else {
             base_shader_id
@@ -1716,7 +1839,7 @@ fn ensure_copy_pipelines(device: &wgpu::Device, atlases: &mut SurfaceCacheAtlase
                     module: &module,
                     entry_point: Some("fs_copy_depth"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[mk_target(wgpu::TextureFormat::R16Float)],
+                    targets: &[mk_target(atlases.depth_format)],
                 }),
                 primitive: prim,
                 depth_stencil: None,
@@ -1740,7 +1863,7 @@ fn ensure_copy_pipelines(device: &wgpu::Device, atlases: &mut SurfaceCacheAtlase
                     entry_point: Some("fs_main"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[
-                        mk_target(wgpu::TextureFormat::R16Float),
+                        mk_target(atlases.depth_format),
                         mk_target(atlases.albedo_format),
                         mk_target(atlases.normal_format),
                         mk_target(atlases.emissive_format),
@@ -2140,9 +2263,12 @@ fn upload_capture_transient_buffers(
                 mapped_at_creation: false,
             },
         );
+        let Some(ref copy_bgl) = atlases.copy_bgl else {
+            return;
+        };
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kernel.sc.copy.bg"),
-            layout: atlases.copy_bgl.as_ref().unwrap(),
+            layout: copy_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,

@@ -18,7 +18,7 @@ description: 受控多题 A/B 视觉质量、Token 与耗时评测流程，将 F
    - `arm-vanilla-three`：极简 Vite + TypeScript + 上游 `three`（`three@0.187.0`、`@types/three`、`vite` 及 Playwright 截图脚本）项目，**零 `@forgeax/*` 依赖**。
 2. **本地封包引擎候选 `.tgz`**：
    - 在独立 `.worktrees/<branch>` 内保持**干净的 git 工作区**（`pack-engine.mjs` 拒绝 dirty checkout）。
-   - 全新工作树构建前先同步固定版本 View（`node scripts/ci/prepare-view-checkout.mjs`）、子模块（`third_party/blitz`、`third_party/wgpu`）以及 WASM 产物（`pnpm -F @forgeax/engine-render-wasm fetch-wasm` 等）。
+   - 全新工作树构建前先同步子模块（`third_party/blitz`、`third_party/wgpu`）以及 WASM 产物（`pnpm -F @forgeax/engine-render-wasm fetch-wasm` 等）。
    - 使用 `--templates empty` 封包：
      ```bash
      node scripts/forgeax/pack-engine.mjs --version 0.8.0-vsthree.rN --templates empty --output /tmp/engine-pack-out

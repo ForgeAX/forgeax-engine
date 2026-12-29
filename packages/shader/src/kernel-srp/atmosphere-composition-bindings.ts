@@ -1,7 +1,8 @@
 import {
   bindAtmosphereTransport,
+  FAST_ATLAS_BINDING,
   type KernelGraphAtmosphereBundle,
-} from './features/atmosphere-sky-feature.js';
+} from './feature-keys.js';
 import type {
   KernelGraphFrameResources,
   KernelGraphTextureHandle,
@@ -32,7 +33,8 @@ export function prepareFastComposition(view: Float32Array): FastComposition {
   )
     return 'fast';
   const exponent = -(view[288] ?? 0) * (view[25] ?? 0);
-  const density = (view[287] ?? 0) * Math.exp(Math.max(-60, Math.min(60, exponent)));
+  const density =
+    (view[287] ?? 0) * Math.exp(Math.max(-125 * Math.LN2, Math.min(126 * Math.LN2, exponent)));
   if (!Number.isFinite(Math.fround(density))) return 'fast';
   view[325] = density;
   return 'fast-height';
@@ -86,10 +88,10 @@ export function createAtmosphereCompositionBindings(
     res.bindTexture(b, 1, depthView);
     if (mask) res.bindTexture(b, 9, mask);
     if (lut !== undefined) {
-      // This entry has no direct solar lookup. Packed aerial uses textureLoad.
+      // This entry has no direct solar lookup. Both volume layouts use linear filtering.
       res.bindTexture(b, 6, atmosphere.distantSkyLight);
-      if (atmosphere.supportsCompute || mask) b.bindSampler(7, frame.postSampler);
-      res.bindTexture(b, atmosphere.supportsCompute ? 4 : 8, lut);
+      b.bindSampler(7, frame.postSampler);
+      res.bindTexture(b, atmosphere.supportsCompute ? 4 : FAST_ATLAS_BINDING, lut);
       return b.finish() as BindingSetId;
     }
     return bindAtmosphereTransport(

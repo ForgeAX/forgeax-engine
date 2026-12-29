@@ -127,3 +127,4 @@ export {
   type VfxGpuRecoveryError,
 } from './recovery-input-history.js';
 export * from './structured-input.js';
+export { vfxCorePlugin } from './vfx-core-plugin.js';

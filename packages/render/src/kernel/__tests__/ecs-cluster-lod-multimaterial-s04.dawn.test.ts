@@ -14,6 +14,7 @@ import {
   validateSceneGeometryInventory,
   verifyRawRoutingHitsAgainstReferenceMask,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Name, propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, MaterialAsset, MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -510,6 +511,7 @@ describe.skipIf(SKIP_DAWN)(
     it('matches whole-ordinary reference across depth, world-normal, UV base-color, material bins, lit CSM shadow, zero seam cracks, non-zero batch indices, and live slot swaps on Standard GBuffer and Visibility Buffer', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 512,
@@ -1104,6 +1106,7 @@ describe.skipIf(SKIP_DAWN)(
     it('synchronizes single-instance overflow fallback across all material sections with zero double-draw while keeping sibling multi-material instances clustered', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 256,
@@ -1287,6 +1290,7 @@ describe.skipIf(SKIP_DAWN)(
     it('isolates custom incompatible materials (VB dpdx trigger without VB sample mixing, per-instance deform_vertex / alpha-clip, and unknown .clod version) while preserving ordinary, manual LOD, and standalone VB paths', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 256,

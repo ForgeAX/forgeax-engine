@@ -1,4 +1,4 @@
-import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling/edit';
 import { buildBlockout } from './blockout.ts';
 import { withDetails } from './g4-details.pack.ts';
 

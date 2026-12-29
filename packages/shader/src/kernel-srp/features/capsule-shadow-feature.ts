@@ -1,4 +1,7 @@
-import { buildCapsuleShadowFallbackWgsl, buildCapsuleShadowWgsl } from '../../kernel/index.js';
+import {
+  buildCapsuleShadowFallbackWgsl,
+  buildCapsuleShadowWgsl,
+} from '../../kernel/features-wgsl/capsule-shadow.js';
 // Screen-space tiled Capsule Shadows KernelRenderFeature (UE5-aligned).
 // Directly consumes `CAPSULE_SHADOW_WGSL` (`capsuleVisibility`) from `@forgeax/engine-shader`
 // and bins light-swept world capsules into 16x16 screen tiles.

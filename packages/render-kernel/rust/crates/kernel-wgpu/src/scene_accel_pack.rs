@@ -38,6 +38,7 @@ pub(crate) fn compute_mesh_rt_triangles(
     raw_vertex_stride: u64,
     streams: Option<&[crate::types::NativeMeshVertexStreamDesc]>,
     indices: Option<&[u32]>,
+    submeshes: Option<&[forgeax_render_kernel_core::scene::SubmeshRange]>,
     topology: u8,
 ) -> Option<Vec<[u32; 12]>> {
     if topology != 0 || vertex_count < 3 {
@@ -278,13 +279,41 @@ pub(crate) fn compute_mesh_rt_triangles(
         if tri_count == 0 {
             return None;
         }
+        let has_nonzero_base_vertex =
+            submeshes.is_some_and(|sms| sms.iter().any(|sm| sm.base_vertex != 0));
         let mut out = Vec::with_capacity(tri_count);
-        for t in 0..tri_count {
-            out.push(pack_tri(
-                idx[t * 3] as usize,
-                idx[t * 3 + 1] as usize,
-                idx[t * 3 + 2] as usize,
-            ));
+        if has_nonzero_base_vertex {
+            let mut tri_base_vertex = vec![0i32; tri_count];
+            if let Some(sms) = submeshes {
+                for sm in sms {
+                    if sm.index_count < 3 {
+                        continue;
+                    }
+                    let t_start = (sm.first_index as usize / 3).min(tri_count);
+                    let t_end = ((sm.first_index as usize)
+                        .saturating_add(sm.index_count as usize)
+                        / 3)
+                    .min(tri_count);
+                    if t_start < t_end {
+                        tri_base_vertex[t_start..t_end].fill(sm.base_vertex);
+                    }
+                }
+            }
+            for (t, &bv_i32) in tri_base_vertex.iter().enumerate() {
+                let bv = i64::from(bv_i32);
+                let i0 = usize::try_from(i64::from(idx[t * 3]) + bv).unwrap_or(usize::MAX);
+                let i1 = usize::try_from(i64::from(idx[t * 3 + 1]) + bv).unwrap_or(usize::MAX);
+                let i2 = usize::try_from(i64::from(idx[t * 3 + 2]) + bv).unwrap_or(usize::MAX);
+                out.push(pack_tri(i0, i1, i2));
+            }
+        } else {
+            for t in 0..tri_count {
+                out.push(pack_tri(
+                    idx[t * 3] as usize,
+                    idx[t * 3 + 1] as usize,
+                    idx[t * 3 + 2] as usize,
+                ));
+            }
         }
         Some(out)
     } else {

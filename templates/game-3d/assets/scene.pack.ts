@@ -2,6 +2,7 @@ import { quat } from '@forgeax/engine/math';
 import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 import { ColliderShapeValue, RigidBodyTypeValue } from '@forgeax/engine/physics';
 import {
+  LOCAL_EXPOSURE_INHERIT,
   perspective,
   REFLECTION_PROBE_UPDATE_ON_CHANGE,
 } from '@forgeax/engine/render';
@@ -163,6 +164,10 @@ function showcaseScene(): SceneAsset {
               aspect: 16 / 9,
             }),
             clearColor: [0.08, 0.12, 0.2, 1],
+          },
+          LocalExposure: {
+            highlightContrastScale: LOCAL_EXPOSURE_INHERIT,
+            shadowContrastScale: LOCAL_EXPOSURE_INHERIT,
           },
         },
       }),

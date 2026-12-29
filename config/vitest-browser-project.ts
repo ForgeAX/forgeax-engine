@@ -16,6 +16,7 @@ import { gameCapabilityAssetRoots } from '../apps/preview/src/template-asset-roo
 import { renderWorkerCommands } from '../packages/app/__tests__/render-worker.commands';
 import { materialTemplateWorkerCommands } from '../packages/app/src/__tests__/material-template-worker.commands';
 import { pcmRangeFixture } from '../packages/audio/src/webaudio/__tests__/support/pcm-range-fixture';
+import { createDefaultCloudCookers } from '../packages/devkit/src/cloud-cookers';
 import { textureGeneratorCommands } from '../packages/render/src/__tests__/texture-generators.commands';
 import { nativeBindingCommands } from '../packages/render-wasm/scripts/__tests__/native-binding.commands.mjs';
 import { productionCspCommands } from '../packages/render-wasm/scripts/__tests__/production-csp.commands.mjs';
@@ -71,6 +72,7 @@ const waterTiersPackRoots = [
   resolve(rootDir, 'packages/engine/src/__tests__/fixtures/water-tiers.pack.ts'),
   resolve(rootDir, 'packages/engine/content/assets/water/impulse-noise.pack.ts'),
 ];
+const cloudTiersPackRoot = resolve(rootDir, 'packages/engine/content/assets/clouds.pack.ts');
 const surfaceEvidencePackRoots = [
   ...waterStockContentPackRoots,
   resolve(rootDir, 'templates/game-3d/assets/materials.pack.ts'),
@@ -203,6 +205,7 @@ export function createBrowserProject() {
     ['packages/three/src/__tests__/targets-environment.browser.test.ts', []],
     ['packages/runtime/src/__tests__/optional-pipeline-library.browser.test.ts', []],
     ['packages/engine/src/__tests__/water-tiers.browser.test.ts', waterTiersPackRoots],
+    ['packages/engine/src/__tests__/cloud-tiers.browser.test.ts', [cloudTiersPackRoot]],
     [
       'packages/runtime/src/__tests__/surface-standard-lifecycle.browser.test.ts',
       surfaceEvidencePackRoots,
@@ -243,6 +246,7 @@ export function createBrowserProject() {
               ...templatePackRoots,
               waterVisibilityPackRoot,
               ...waterTiersPackRoots,
+              cloudTiersPackRoot,
               ...surfaceEvidencePackRoots,
               ...previewExternalRoots,
             ]),
@@ -274,6 +278,9 @@ export function createBrowserProject() {
         targetProfileImporter(),
       ],
       cookers: [
+        ...createDefaultCloudCookers(undefined, [
+          resolve(rootDir, 'packages/engine/content/assets'),
+        ]),
         createParticleCodeNativeCookerFromRoots([
           templateAssetRoot,
           resolve(rootDir, 'apps/preview/assets'),
@@ -318,7 +325,6 @@ export function createBrowserProject() {
         // Cold Worker/scene imports must not reload a running Audio transport test.
         '@forgeax/engine-pack > acorn',
         '@forgeax/engine-app > @forgeax/engine-water > clipper2-ts',
-        '@forgeax/engine-geometry > earcut',
         // The plugin context is first reached by a render test's late material imports.
         '@forgeax/engine-app > @forgeax/engine-plugin > @deepseek-ai/cordis',
         ...(parityComparison ? ['ajv/dist/2020.js'] : []),
@@ -342,6 +348,10 @@ export function createBrowserProject() {
       alias: [
         ...createRenderSourceAliases(),
         ...createRhiDebugSourceAliases(),
+        {
+          find: /^@forgeax\/engine-render-kernel\/plugins\/(.+)$/,
+          replacement: resolve(rootDir, 'packages/render-kernel/src/plugins/$1.ts'),
+        },
         {
           find: /^@forgeax\/engine-render-kernel$/,
           replacement: resolve(rootDir, 'packages/render-kernel/src/index.ts'),

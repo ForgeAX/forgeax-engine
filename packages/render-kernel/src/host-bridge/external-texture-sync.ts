@@ -1,7 +1,7 @@
 // Synchronizes caller-imported ExternalTextureSource references (gpu-texture and live
 // HTMLVideoElement / VideoFrame) and 3D Camera Color LUTs onto KernelSceneSource.
 
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
+import { RENDER_CORE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-core';
 import type {
   KernelResourceKey,
   KernelSceneSource,

@@ -1014,7 +1014,15 @@ export class FrameRecorder {
     this.wordCursor = p;
   }
 
-  generateMips(tex: TextureOrTempId): void {
+  generateMips(tex: TextureOrTempId, baseLayer?: number, layerCount?: number): void {
+    if (baseLayer !== undefined && layerCount !== undefined) {
+      this.ensureWords(4);
+      this.cmds[this.wordCursor++] = cmdHeader(CMD_GENERATE_MIPS, 4);
+      this.cmds[this.wordCursor++] = tex >>> 0;
+      this.cmds[this.wordCursor++] = baseLayer >>> 0;
+      this.cmds[this.wordCursor++] = layerCount >>> 0;
+      return;
+    }
     this.ensureWords(2);
     this.cmds[this.wordCursor++] = cmdHeader(CMD_GENERATE_MIPS, 2);
     this.cmds[this.wordCursor++] = tex >>> 0;

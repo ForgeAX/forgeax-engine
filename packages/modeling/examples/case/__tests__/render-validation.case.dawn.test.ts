@@ -1,4 +1,4 @@
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 import { expect, it } from 'vitest';
 import { createCaseRenderer, frameModel } from '../render';
 

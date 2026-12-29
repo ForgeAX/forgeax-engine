@@ -1,4 +1,5 @@
-import { type DesignedContact, type FaceSelector, type JointSpec, type Model, model, path, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type DesignedContact, type FaceSelector, type JointSpec, type Model, model, path, type Point2, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { nurbs } from '@forgeax/engine-modeling/surface';
 import type { StandardMaterialOptions, TextureSink } from '@forgeax/engine-modeling/bake';
 import { rotateMatrix, scaleMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';

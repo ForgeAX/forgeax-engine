@@ -1,16 +1,17 @@
-import { PIPELINE_WGSL_ASSETS as assets } from './pipeline-wgsl-assets.js';
+import { getPhysicalMaterialWgsl } from '../physical-material-registry.js';
 import {
   StandardMaterialLayer as Layer,
   UNIFORM_COAT_BINDING,
   UNIFORM_COAT_ROUGHNESS_BINDING,
   type UniformCoatMap,
 } from './standard-material-slots.js';
+import { CORE_WGSL_ASSETS } from './wgsl-slices/core.js';
 
 const [coatParams = '', otherParams = ''] =
-  assets['core/passes/uniform-physical-parameters'].split('__FX_SHEEN_PARAMS__');
+  CORE_WGSL_ASSETS['core/passes/uniform-physical-parameters'].split('__FX_SHEEN_PARAMS__');
 const [sheenParams = '', anisoParams = ''] = otherParams.split('__FX_ANISO_PARAMS__');
 const [sheenIndirect = '', coatIndirect = ''] =
-  assets['core/passes/uniform-physical-indirect'].split('__FX_COAT_INDIRECT__');
+  CORE_WGSL_ASSETS['core/passes/uniform-physical-indirect'].split('__FX_COAT_INDIRECT__');
 
 // Match the canonical material layer bits. The general program (-1) keeps
 // every lobe, while the standard program (0) has no physical parameters.
@@ -18,7 +19,7 @@ export function uniformPhysicalSections(bits: number) {
   const coat = (bits & Layer.clearcoat) !== 0;
   const sheen = (bits & Layer.sheen) !== 0;
   const aniso = (bits & Layer.anisotropy) !== 0;
-  const irid = (bits & Layer.iridescence) !== 0;
+  const irid = (bits & Layer.iridescence) !== 0 && Boolean(getPhysicalMaterialWgsl().iridescence);
   const params =
     (coat ? coatParams : '  const fb_clearcoat = 0.0; const fb_cc_rough = 1.0;\n') +
     (sheen
@@ -28,8 +29,8 @@ export function uniformPhysicalSections(bits: number) {
       ? anisoParams
       : '  const fb_aniso = 0.0; const fb_aniso_t = vec3<f32>(0.0); const fb_aniso_b = vec3<f32>(0.0);\n');
   return {
-    irid: irid ? assets['core/passes/uniform-physical-iridescence'] : '',
-    physNormal: aniso ? assets['core/passes/uniform-physical-normal'] : '',
+    irid: irid ? CORE_WGSL_ASSETS['core/passes/uniform-physical-iridescence'] : '',
+    physNormal: aniso ? CORE_WGSL_ASSETS['core/passes/uniform-physical-normal'] : '',
     physParams: coat || sheen || aniso ? params : '',
     physIndirect: (sheen ? sheenIndirect : '') + (coat ? coatIndirect : ''),
   };

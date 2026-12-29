@@ -1,4 +1,6 @@
-import { dirname, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, isAbsolute, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   commandContribution,
   isToolCommandContract,
@@ -78,10 +80,58 @@ export async function discoverHostPackTools(
 ): Promise<readonly ProjectToolBinding[]> {
   const pack = resolve(hostPack);
   const root = dirname(pack);
-  const inventory = await discoverPluginAssets({ root, assetRoots: [pack] });
+  const inventory = await discoverPluginAssets(
+    { root, assetRoots: [pack] },
+    undefined,
+    undefined,
+    undefined,
+    { includePluginModuleClosure: false },
+  );
   if (inventory.deferred.length)
     throw new Error(`Host Pack command discovery is deferred: ${pack}`);
   return readProjectToolContracts(root, inventory);
+}
+
+const NATIVE_JS_MODULE_RE = /\.[cm]?js$/;
+
+async function tryLoadNativeToolContractModule(
+  root: string,
+  inventory: PluginSourceInventory,
+  moduleName: string,
+): Promise<unknown | undefined> {
+  if (!isAbsolute(moduleName) || !NATIVE_JS_MODULE_RE.test(moduleName) || !existsSync(moduleName)) {
+    return undefined;
+  }
+  let bailToVite = false;
+  const resolveNative = async (
+    specifier: string,
+    importer: string,
+  ): Promise<string | undefined> => {
+    if (specifier.startsWith('.') || isAbsolute(specifier)) {
+      const candidate = specifier.startsWith('.')
+        ? resolve(dirname(importer), specifier)
+        : specifier;
+      if (!NATIVE_JS_MODULE_RE.test(candidate) || !existsSync(candidate)) {
+        bailToVite = true;
+        return undefined;
+      }
+      return candidate;
+    }
+    return undefined;
+  };
+  await capturePluginProgramInputs(root, inventory, moduleName, resolveNative);
+  if (bailToVite) {
+    inventory.sourceSnapshot.releaseResolvers();
+    return undefined;
+  }
+  try {
+    const rev = await inventory.sourceSnapshot.digest(moduleName);
+    const url = `${pathToFileURL(moduleName).href}?forgeax-rev=${encodeURIComponent(rev)}`;
+    return await import(url);
+  } catch {
+    inventory.sourceSnapshot.releaseResolvers();
+    return undefined;
+  }
 }
 
 /** Read known tool declarations from an already admitted source inventory. */
@@ -105,9 +155,15 @@ export async function readProjectToolContracts(
         moduleName = reference.specifier.startsWith('.')
           ? resolve(dirname(record.sourcePath), reference.specifier)
           : reference.specifier;
-        loader ??= await createModuleLoader(root);
-        await capturePluginProgramInputs(root, inventory, moduleName, loader.resolve);
-        const module = await loader.load(moduleName);
+        let module: unknown;
+        if (options.moduleLoader === undefined) {
+          module = await tryLoadNativeToolContractModule(root, inventory, moduleName);
+        }
+        if (module === undefined) {
+          loader ??= await createModuleLoader(root);
+          await capturePluginProgramInputs(root, inventory, moduleName, loader.resolve);
+          module = await loader.load(moduleName);
+        }
         contract =
           module !== null && typeof module === 'object'
             ? Reflect.get(module, reference.export ?? 'default')

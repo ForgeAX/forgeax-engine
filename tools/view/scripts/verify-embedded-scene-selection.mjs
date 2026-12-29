@@ -52,7 +52,7 @@ try {
   const tools = (await client.listTools()).tools;
   const opening = tools.find(tool => tool.name === 'forgeax_view_start');
   const carrier = (await client.readResource({ uri: opening._meta.ui.resourceUri })).contents[0].text;
-  const reference = await build({ entryPoints: [join(source, 'test/app/reference-host.ts')], bundle: true,
+  const reference = await build({ entryPoints: [join(source, '__tests__/app/reference-host.ts')], bundle: true,
     write: false, format: 'esm', platform: 'browser' });
   const html = `<!doctype html><html><style>html,body{margin:0;height:100%}#app{width:100%;height:100%;border:0}button,output,pre{display:none}</style><body>
     <button id="reopen"></button><button id="restart"></button><button id="close"></button><button id="light"></button><button id="dark"></button>

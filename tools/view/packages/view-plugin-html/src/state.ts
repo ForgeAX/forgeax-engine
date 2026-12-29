@@ -34,6 +34,20 @@ export function presetSize(preset: HtmlViewportPreset, orientation: HtmlOrientat
     : { width: preset.long, height: preset.short };
 }
 
+export function actualZoomPan(
+  space: { width: number; height: number },
+  extent: { width: number; height: number },
+) {
+  const margin = 24;
+  const x = space.width > 0 && extent.width > space.width - margin * 2
+    ? Math.round((extent.width - space.width) / 2 + margin)
+    : 0;
+  const y = space.height > 0 && extent.height > space.height - margin * 2
+    ? Math.round((extent.height - space.height) / 2 + margin)
+    : 0;
+  return { x, y };
+}
+
 export type HtmlUiViewState = {
   file: ViewFileOpenRequest['file'] | null;
   revision: number;
@@ -63,7 +77,8 @@ export function createHtmlUiViewState() {
     open(file: ViewFileOpenRequest['file']) { update({ file, revision: state.revision + 1, pan: { x: 0, y: 0 }, status: 'loading', issues: [], size: undefined, mtime: undefined }); },
     selectDevice(device: HtmlDevice) {
       if (device === state.device) return;
-      update({ device, ...presetSize(HTML_DEVICE_PRESETS[device][0]!, state.orientation), zoom: 'fit', pan: { x: 0, y: 0 } });
+      const orientation: HtmlOrientation = device === 'desktop' ? 'landscape' : state.orientation;
+      update({ device, orientation, ...presetSize(HTML_DEVICE_PRESETS[device][0]!, orientation), zoom: 'fit', pan: { x: 0, y: 0 } });
     },
     selectPreset(id: string) {
       const preset = HTML_DEVICE_PRESETS[state.device].find((item) => item.id === id);
@@ -82,7 +97,7 @@ export function createHtmlUiViewState() {
       if (width === state.width && height === state.height) return;
       update({ width, height, orientation: width === height ? state.orientation : width > height ? 'landscape' : 'portrait', zoom: 'fit', pan: { x: 0, y: 0 } });
     },
-    setZoom(zoom: 'fit' | 'actual') { update({ zoom, pan: { x: 0, y: 0 } }); },
+    setZoom(zoom: 'fit' | 'actual', pan: { x: number; y: number } = { x: 0, y: 0 }) { update({ zoom, pan }); },
     zoomAt(zoom: number, pan: { x: number; y: number }) { update({ zoom, pan }); },
     panBy(x: number, y: number) { update({ pan: { x: state.pan.x + x, y: state.pan.y + y } }); },
     update,

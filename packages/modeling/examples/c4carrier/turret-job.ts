@@ -1,7 +1,7 @@
 import { generatePackMeshLods } from '@forgeax/engine-import/mesh-lod-generator';
 import { type AssetsJob, createMeshJobCooker } from '@forgeax/engine-modeling/tools';
 import { type BakeMapKind, bakeMapsParallel, mipChain } from '@forgeax/engine-modeling/bake';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import type { PackOutput } from '@forgeax/engine-pack/source';
 import { type Asset, ok, type TextureAsset } from '@forgeax/engine-types';
 import { composeVariant, prepareSet } from '../scifi-mech/maps.ts';

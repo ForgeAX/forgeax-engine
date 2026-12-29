@@ -59,12 +59,15 @@ async function checkShaderCompilation(module: GPUShaderModule): Promise<string |
   }
 }
 
+type CommandScope = <T>(issue: () => T) => T;
+
 async function depthBlitBindings(
   device: GPUDevice,
   source: GPUTexture,
   mipLevel: number,
   arrayLayer: number,
   arrayed: boolean,
+  issueCommands: CommandScope,
   isCancelled?: () => boolean,
 ): Promise<Result<{ pipeline: GPURenderPipeline; bindGroup: GPUBindGroup }, RhiDebugError>> {
   try {
@@ -95,21 +98,23 @@ async function depthBlitBindings(
       return readbackFailure(`depth readback shader failed: ${compileError}`);
     }
     if (isCancelled?.()) return readbackFailure('depth snapshot was cancelled');
-    const pipeline = device.createRenderPipeline({
-      layout: pipelineLayout,
-      vertex: { module: shader, entryPoint: 'vs_main', buffers: [] },
-      fragment: {
-        module: shader,
-        entryPoint: 'fs_main',
-        targets: [{ format: 'rgba32float' }],
-      },
-      primitive: { topology: 'triangle-list' },
+    return issueCommands(() => {
+      const pipeline = device.createRenderPipeline({
+        layout: pipelineLayout,
+        vertex: { module: shader, entryPoint: 'vs_main', buffers: [] },
+        fragment: {
+          module: shader,
+          entryPoint: 'fs_main',
+          targets: [{ format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+      const bindGroup = device.createBindGroup({
+        layout,
+        entries: [{ binding: 0, resource: sourceView }],
+      });
+      return ok({ pipeline, bindGroup });
     });
-    const bindGroup = device.createBindGroup({
-      layout,
-      entries: [{ binding: 0, resource: sourceView }],
-    });
-    return ok({ pipeline, bindGroup });
   } catch (cause) {
     return readbackFailure(`depth readback setup failed: ${errorMessage(cause)}`);
   }
@@ -125,6 +130,7 @@ export async function readbackDepthTexture(
   arrayed: boolean,
   isCancelled?: () => boolean,
   copySource = false,
+  issueCommands: CommandScope = (fn) => fn(),
 ): Promise<Result<Uint8Array, RhiDebugError>> {
   const device = unwrapGpuDevice(rawDevice);
   let output: GPUTexture | undefined;
@@ -145,47 +151,46 @@ export async function readbackDepthTexture(
       mipLevel,
       arrayLayer,
       arrayed,
+      issueCommands,
       isCancelled,
     );
     if (!bindings.ok) return bindings;
 
-    output = device.createTexture({
-      size: { width, height, depthOrArrayLayers: 1 },
-      format: 'rgba32float',
-      dimension: '2d',
-      mipLevelCount: 1,
-      sampleCount: 1,
-      usage: 0x11,
-    });
-    const outputView = output.createView({ dimension: '2d' });
-    const encoder = device.createCommandEncoder({});
-    const pass = encoder.beginRenderPass({
-      colorAttachments: [
-        {
-          view: outputView,
-          loadOp: 'clear',
-          storeOp: 'store',
-          clearValue: { r: 0, g: 0, b: 0, a: 1 },
-        },
-      ],
-    });
-    pass.setPipeline(bindings.value.pipeline);
-    pass.setBindGroup(0, bindings.value.bindGroup);
-    pass.draw(3, 1, 0, 0);
-    pass.end();
-    device.queue.submit([encoder.finish()]);
+    const read = await issueCommands(() => {
+      output = device.createTexture({
+        size: { width, height, depthOrArrayLayers: 1 },
+        format: 'r32float',
+        dimension: '2d',
+        mipLevelCount: 1,
+        sampleCount: 1,
+        usage: 0x11,
+      });
+      const outputView = output.createView({ dimension: '2d' });
+      const encoder = device.createCommandEncoder({});
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: outputView,
+            loadOp: 'clear',
+            storeOp: 'store',
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          },
+        ],
+      });
+      pass.setPipeline(bindings.value.pipeline);
+      pass.setBindGroup(0, bindings.value.bindGroup);
+      pass.draw(3, 1, 0, 0);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
 
-    const read = await readbackSingleTextureSlice(device, 'depth-output', output, width, height, {
-      bytesPerBlock: 16,
-      isCancelled,
+      return readbackSingleTextureSlice(device, 'depth-output', output, width, height, {
+        bytesPerBlock: 4,
+        isCancelled,
+      });
     });
     if (!read.ok) return read;
-    const pixels = read.value;
-    const bytes = new Uint8Array(width * height * 4);
-    for (let pixel = 0; pixel < width * height; pixel++) {
-      bytes.set(pixels.subarray(pixel * 16, pixel * 16 + 4), pixel * 4);
-    }
-    return ok(bytes);
+    const count = width * height * 4;
+    return ok(read.value.byteLength === count ? read.value : read.value.subarray(0, count));
   } catch (cause) {
     return readbackFailure(`depth readback failed: ${errorMessage(cause)}`);
   } finally {

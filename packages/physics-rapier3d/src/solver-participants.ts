@@ -47,9 +47,18 @@ export class SolverParticipants {
   constructor(private readonly canSubmit: () => boolean = () => true) {}
 
   get hasWorker(): boolean {
-    return [...this.participants.values()].some(
-      (record) => !record.disposed && record.input.workerUrl !== undefined,
-    );
+    for (const record of this.participants.values()) {
+      if (!record.disposed && record.input.workerUrl !== undefined) return true;
+    }
+    return false;
+  }
+
+  get hasInline(): boolean {
+    if (this.participants.size === 0) return false;
+    for (const record of this.participants.values()) {
+      if (!record.disposed && record.input.workerUrl === undefined) return true;
+    }
+    return false;
   }
 
   private releaseTask(record: ParticipantRecord, task: PhysicsSolverTask): void {
@@ -239,9 +248,17 @@ export class SolverParticipants {
   }
 
   complete(step: number): void {
+    if (this.participants.size === 0) return;
     for (const record of this.participants.values()) {
-      record.outputs.push(...record.completing.filter((output) => output.completedStep === step));
-      record.completing = record.completing.filter((output) => output.completedStep > step);
+      const completing = record.completing;
+      if (completing.length === 0) continue;
+      let writeIdx = 0;
+      for (let i = 0; i < completing.length; i++) {
+        const output = completing[i] as PhysicsSolverOutput;
+        if (output.completedStep === step) record.outputs.push(output);
+        else if (output.completedStep > step) completing[writeIdx++] = output;
+      }
+      completing.length = writeIdx;
     }
   }
 

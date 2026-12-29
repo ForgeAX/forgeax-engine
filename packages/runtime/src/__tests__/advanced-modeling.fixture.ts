@@ -1,14 +1,217 @@
 import { World } from '@forgeax/engine-ecs';
 import {
-  createExtrusionGeometry,
-  createProfileSweepGeometry,
   deriveVertexCount,
   deriveVertexLayoutProjection,
   interleaveStaticMeshVertexStreams,
+  meshFromInterleaved,
   projectStaticMeshVertexStreams,
   type Vec2Point,
   type Vec3Point,
 } from '@forgeax/engine-geometry';
+
+function pushBoxPart(
+  verts: number[],
+  indices: number[],
+  cx: number,
+  cy: number,
+  cz: number,
+  sx: number,
+  sy: number,
+  sz: number,
+) {
+  const hx = sx / 2;
+  const hy = sy / 2;
+  const hz = sz / 2;
+  const faces: ReadonlyArray<{ n: Vec3Point; p: readonly Vec3Point[] }> = [
+    {
+      n: [0, 0, 1],
+      p: [
+        [-hx, -hy, hz],
+        [hx, -hy, hz],
+        [hx, hy, hz],
+        [-hx, hy, hz],
+      ],
+    },
+    {
+      n: [0, 0, -1],
+      p: [
+        [hx, -hy, -hz],
+        [-hx, -hy, -hz],
+        [-hx, hy, -hz],
+        [hx, hy, -hz],
+      ],
+    },
+    {
+      n: [1, 0, 0],
+      p: [
+        [hx, -hy, hz],
+        [hx, -hy, -hz],
+        [hx, hy, -hz],
+        [hx, hy, hz],
+      ],
+    },
+    {
+      n: [-1, 0, 0],
+      p: [
+        [-hx, -hy, -hz],
+        [-hx, -hy, hz],
+        [-hx, hy, hz],
+        [-hx, hy, -hz],
+      ],
+    },
+    {
+      n: [0, 1, 0],
+      p: [
+        [-hx, hy, hz],
+        [hx, hy, hz],
+        [hx, hy, -hz],
+        [-hx, hy, -hz],
+      ],
+    },
+    {
+      n: [0, -1, 0],
+      p: [
+        [-hx, -hy, -hz],
+        [hx, -hy, -hz],
+        [hx, -hy, hz],
+        [-hx, -hy, hz],
+      ],
+    },
+  ];
+  for (const f of faces) {
+    const base = verts.length / 8;
+    const uvs = [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+    ] as const;
+    f.p.forEach((pt, idx) => {
+      const uv = uvs[idx] as readonly [number, number];
+      verts.push(cx + pt[0], cy + pt[1], cz + pt[2], f.n[0], f.n[1], f.n[2], uv[0], uv[1]);
+    });
+    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
+}
+
+function buildFrameFixture(
+  depth: number,
+  holeHalf: number,
+  withConcave = false,
+  withBevel = false,
+): MeshAsset {
+  const verts: number[] = [];
+  const indices: number[] = [];
+  const h = withBevel ? holeHalf + 0.08 : holeHalf;
+  if (withConcave) {
+    // Two rectangular holes in a U-notched outer plate composed from disjoint slabs.
+    pushBoxPart(verts, indices, 0, -1.35, 0, 3.0, 0.3, depth);
+    pushBoxPart(verts, indices, -1.35, 0.15, 0, 0.3, 2.7, depth);
+    pushBoxPart(verts, indices, 1.35, 0.15, 0, 0.3, 2.7, depth);
+    pushBoxPart(verts, indices, -0.5, -0.85, 0, 0.4, 0.7, depth);
+    pushBoxPart(verts, indices, 0.5, -0.85, 0, 0.4, 0.7, depth);
+    pushBoxPart(verts, indices, 0, -0.1, 0, 2.4, 0.8, depth);
+  } else {
+    const outer = 1.5;
+    const band = outer - h;
+    pushBoxPart(verts, indices, 0, -(h + band / 2), 0, outer * 2, band, depth);
+    pushBoxPart(verts, indices, 0, h + band / 2, 0, outer * 2, band, depth);
+    pushBoxPart(verts, indices, -(h + band / 2), 0, 0, band, h * 2, depth);
+    pushBoxPart(verts, indices, h + band / 2, 0, 0, band, h * 2, depth);
+    if (withBevel) {
+      pushBoxPart(verts, indices, 0, -(h - 0.04), 0, h * 2, 0.08, depth * 0.7);
+      pushBoxPart(verts, indices, 0, h - 0.04, 0, h * 2, 0.08, depth * 0.7);
+    }
+  }
+  return meshFromInterleaved(new Float32Array(verts), new Uint32Array(indices)).unwrap();
+}
+
+function buildSolidFixture(depth: number): MeshAsset {
+  const verts: number[] = [];
+  const indices: number[] = [];
+  pushBoxPart(verts, indices, 0, 0, 0, 3.0, 3.0, depth);
+  return meshFromInterleaved(new Float32Array(verts), new Uint32Array(indices)).unwrap();
+}
+
+function normalizeVec3(v: Vec3Point): Vec3Point {
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+
+function crossVec3(a: Vec3Point, b: Vec3Point): Vec3Point {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+
+function buildSweepFrames(
+  path: readonly Vec3Point[],
+): { pos: Vec3Point; r: Vec3Point; u: Vec3Point }[] {
+  const frames: { pos: Vec3Point; r: Vec3Point; u: Vec3Point }[] = [];
+  let prevR: Vec3Point = [1, 0, 0];
+  for (let i = 0; i < path.length; i++) {
+    const pos = path[i] as Vec3Point;
+    const prev = path[Math.max(0, i - 1)] as Vec3Point;
+    const next = path[Math.min(path.length - 1, i + 1)] as Vec3Point;
+    const t = normalizeVec3([next[0] - prev[0], next[1] - prev[1], next[2] - prev[2]]);
+    let r: Vec3Point;
+    if (i === 0) {
+      const ref: Vec3Point = Math.abs(t[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+      r = normalizeVec3(crossVec3(ref, t));
+    } else {
+      const d = prevR[0] * t[0] + prevR[1] * t[1] + prevR[2] * t[2];
+      r = normalizeVec3([prevR[0] - d * t[0], prevR[1] - d * t[1], prevR[2] - d * t[2]]);
+    }
+    const u = normalizeVec3(crossVec3(t, r));
+    prevR = r;
+    frames.push({ pos, r, u });
+  }
+  return frames;
+}
+
+function buildSweepFixture(section: readonly Vec2Point[], path: readonly Vec3Point[]): MeshAsset {
+  const frames = buildSweepFrames(path);
+  const verts: number[] = [];
+  const indices: number[] = [];
+  const pointAt = (f: { pos: Vec3Point; r: Vec3Point; u: Vec3Point }, p: Vec2Point): Vec3Point => [
+    f.pos[0] + p.x * f.r[0] + p.y * f.u[0],
+    f.pos[1] + p.x * f.r[1] + p.y * f.u[1],
+    f.pos[2] + p.x * f.r[2] + p.y * f.u[2],
+  ];
+  const normalAt = (
+    f: { pos: Vec3Point; r: Vec3Point; u: Vec3Point },
+    nx: number,
+    ny: number,
+  ): Vec3Point =>
+    normalizeVec3([
+      nx * f.r[0] + ny * f.u[0],
+      nx * f.r[1] + ny * f.u[1],
+      nx * f.r[2] + ny * f.u[2],
+    ]);
+  for (let i = 0; i < frames.length - 1; i++) {
+    const f0 = frames[i] as { pos: Vec3Point; r: Vec3Point; u: Vec3Point };
+    const f1 = frames[i + 1] as { pos: Vec3Point; r: Vec3Point; u: Vec3Point };
+    for (let s = 0; s < section.length; s++) {
+      const p0 = section[s] as Vec2Point;
+      const p1 = section[(s + 1) % section.length] as Vec2Point;
+      const ex = p1.x - p0.x;
+      const ey = p1.y - p0.y;
+      const len = Math.hypot(ex, ey) || 1;
+      const n0 = normalAt(f0, ey / len, -ex / len);
+      const n1 = normalAt(f1, ey / len, -ex / len);
+      const base = verts.length / 8;
+      for (const [pt, n, u, v] of [
+        [pointAt(f0, p0), n0, s / section.length, i / (frames.length - 1)],
+        [pointAt(f0, p1), n0, (s + 1) / section.length, i / (frames.length - 1)],
+        [pointAt(f1, p1), n1, (s + 1) / section.length, (i + 1) / (frames.length - 1)],
+        [pointAt(f1, p0), n1, s / section.length, (i + 1) / (frames.length - 1)],
+      ] as const) {
+        verts.push(pt[0], pt[1], pt[2], n[0], n[1], n[2], u, v);
+      }
+      indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+  }
+  return meshFromInterleaved(new Float32Array(verts), new Uint32Array(indices)).unwrap();
+}
+
 import { halfFloat } from '@forgeax/engine-math';
 import {
   Camera,
@@ -40,18 +243,6 @@ import { testAssets } from './helpers/runtime-assets';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 export type ModelingSave = (name: string, bytes: Uint8Array) => void | Promise<void>;
-const contour: Vec2Point[] = [
-  { x: -1.5, y: -1.5 },
-  { x: 1.5, y: -1.5 },
-  { x: 1.5, y: 1.5 },
-  { x: -1.5, y: 1.5 },
-];
-const hole: Vec2Point[] = [
-  { x: -0.65, y: -0.65 },
-  { x: 0.65, y: -0.65 },
-  { x: 0.65, y: 0.65 },
-  { x: -0.65, y: 0.65 },
-];
 function floats(bytes: Uint8Array, width: number, height: number, stride: number): number[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return Array.from({ length: width * height * 4 }, (_, i) =>
@@ -144,7 +335,7 @@ export async function verifyAdvancedModeling(
   const material = testAssets(world)
     .create(Materials.standard({ baseColor: [0.08, 0.45, 0.8, 1], roughness: 0.32, metallic: 0.2 }))
     .unwrap();
-  const initial = createExtrusionGeometry(contour, 0.8, { holes: [hole] }).unwrap();
+  const initial = buildFrameFixture(0.8, 0.65);
   const entity = world
     .spawn(
       { component: Transform, data: { pos: [0, 0, -6] } },
@@ -202,56 +393,10 @@ export async function verifyAdvancedModeling(
   ];
   const cases = [
     { name: 'holes', mesh: initial, rotation: 0 },
-    {
-      name: 'concave-holes',
-      mesh: createExtrusionGeometry(
-        [
-          { x: -1.5, y: -1.5 },
-          { x: 1.5, y: -1.5 },
-          { x: 1.5, y: 1.5 },
-          { x: 0.5, y: 1.5 },
-          { x: 0.5, y: 0.3 },
-          { x: -0.5, y: 0.3 },
-          { x: -0.5, y: 1.5 },
-          { x: -1.5, y: 1.5 },
-        ],
-        0.8,
-        {
-          holes: [
-            [
-              { x: -1.2, y: -1.2 },
-              { x: -0.5, y: -1.2 },
-              { x: -0.5, y: -0.5 },
-              { x: -1.2, y: -0.5 },
-            ],
-            [
-              { x: 0.5, y: -1.2 },
-              { x: 1.2, y: -1.2 },
-              { x: 1.2, y: -0.5 },
-              { x: 0.5, y: -0.5 },
-            ],
-          ],
-          bevelSize: 0.08,
-          bevelSegments: 3,
-        },
-      ).unwrap(),
-      rotation: 0.3,
-    },
-    { name: 'solid-control', mesh: createExtrusionGeometry(contour, 0.8).unwrap(), rotation: 0 },
-    {
-      name: 'bevel',
-      mesh: createExtrusionGeometry(contour, 0.8, {
-        holes: [hole],
-        bevelSize: 0.18,
-        bevelSegments: 6,
-      }).unwrap(),
-      rotation: 0.5,
-    },
-    {
-      name: 'profile-sweep',
-      mesh: createProfileSweepGeometry({ contour: section }, path).unwrap(),
-      rotation: 0.35,
-    },
+    { name: 'concave-holes', mesh: buildFrameFixture(0.8, 0.65, true, false), rotation: 0.3 },
+    { name: 'solid-control', mesh: buildSolidFixture(0.8), rotation: 0 },
+    { name: 'bevel', mesh: buildFrameFixture(0.8, 0.65, false, true), rotation: 0.5 },
+    { name: 'profile-sweep', mesh: buildSweepFixture(section, path), rotation: 0.35 },
   ];
   const report: unknown[] = [],
     devices: GPUDevice[] = [];

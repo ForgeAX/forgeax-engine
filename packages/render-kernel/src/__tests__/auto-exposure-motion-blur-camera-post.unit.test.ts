@@ -3,20 +3,24 @@ import type {
   KernelStandardPipelineFrame,
 } from '@forgeax/engine-shader/kernel-srp';
 import {
-  addLocalExposurePasses,
-  addMotionBlurPass,
   EMPTY_MOTION_BLUR_HANDLES,
   type KernelStandardGraphTopology,
-  LocalExposureResources,
-  linearizeMotionBlurReverseZ,
-  localExposureActive,
-  localExposureRoute,
   MOTION_BLUR_DEPTH_PARAMS_OFFSET_F32,
   MOTION_BLUR_UBO_FLOATS,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  addLocalExposurePasses,
+  LocalExposureResources,
+  localExposureActive,
+  localExposureRoute,
+} from '@forgeax/engine-shader/srp-auto-exposure';
+import {
+  addMotionBlurPass,
+  linearizeMotionBlurReverseZ,
   MotionBlurResources,
   packMotionBlurUniform,
-} from '@forgeax/engine-shader/kernel-srp';
-import { describe, expect, it } from 'vitest';
+} from '@forgeax/engine-shader/srp-scene-velocity';
+import { describe, expect, it, vi } from 'vitest';
 import {
   BINDING_KIND_BUFFER,
   CMD_BEGIN_COMPUTE_PASS,
@@ -36,6 +40,7 @@ import { kernelErr, ok } from '../errors.js';
 import { createPipelineTargets, KernelRenderGraphBuilder } from '../graph/builder.js';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { BufferId, SamplerId, ShaderProgramId, TextureOrTempId } from '../handles.js';
+import { buildCameraBasePostInput } from '../host-bridge/scene-helpers.js';
 import {
   AUTO_EXPOSURE_CANDIDATE_EXTRA_KEY,
   AUTO_EXPOSURE_STATE_BUFFER_BYTES,
@@ -44,6 +49,7 @@ import {
 } from '../pipeline/features/auto-exposure-feature.js';
 import { createCameraPostEffectsKernelFeature } from '../pipeline/features/camera-post-effects-feature.js';
 import { SCENE_VELOCITY_EXTRA_KEY } from '../pipeline/features/scene-velocity-feature.js';
+import { StandardPreExposureController } from '../pipeline/pre-exposure.js';
 
 const POST_SCENE_COLOR_HALF_EXTRA_SLOT = 'post-scene-color-half';
 const GPU_BUFFER_STORAGE = 0x80;
@@ -279,6 +285,40 @@ function decodeRecordedCommands(words: Uint32Array): DecodedCommands {
 }
 
 describe('Stream C2: Auto-Exposure (1-Pass Compute & WebGL2 UBO-Persistent Raster)', () => {
+  it('keeps outdoor gain below 1e-4 and never reuses another view’s delayed readback', () => {
+    const { assets } = createMockAssets();
+    const meter = createAutoExposureKernelFeature(assets, { mode: 'auto' }).unwrap();
+    const controller = new StandardPreExposureController();
+    const sample = Math.fround(6.0593472881e-5);
+    const bytes = new Uint8Array(Float32Array.of(sample, 1, 2, sample / 2).buffer);
+    const backend = { ...assets, beginReadBuffer: () => 1, pollReadBuffer: () => bytes };
+    const prepare = (viewHistoryKey: string) =>
+      controller.prepareFrame(
+        backend,
+        {
+          camera: { ...makeStandardFrame().camera, viewHistoryKey },
+          width: 1920,
+          height: 1080,
+          lights: [],
+        },
+        false,
+        [meter.feature],
+        1920,
+        1080,
+      );
+    expect(prepare('outdoor').preExposure).toBe(1);
+    controller.commitSubmitted(backend);
+    const measured = prepare('outdoor');
+    expect(measured.preExposure).toBe(sample);
+    expect(measured.oneOverPreExposure * sample).toBeCloseTo(1, 6);
+    expect(measured.prevSceneColorPreExposureCorrection).toBe(sample);
+    controller.commitSubmitted(backend);
+    expect(prepare('other-camera').preExposure).toBe(1);
+    controller.discardSubmitted();
+    expect(prepare('outdoor').prevSceneColorPreExposureCorrection).toBe(1);
+    meter.dispose();
+  });
+
   it('Compute path fuses clear/histogram/adapt into 1 compute pass auto-exposure-meter and deletes halfResFeature', () => {
     const harness = createMockAssets();
     const aeRes = createAutoExposureKernelFeature(harness.assets, {
@@ -331,7 +371,7 @@ describe('Stream C2: Auto-Exposure (1-Pass Compute & WebGL2 UBO-Persistent Raste
     expect(decoded.computePasses).toHaveLength(1);
     expect(decoded.computePasses[0]?.dispatches.map((d) => [d.x, d.y, d.z])).toEqual([
       [1, 1, 1],
-      [4, 8, 1],
+      [2, 2, 1],
       [1, 1, 1],
     ]);
 
@@ -348,6 +388,13 @@ describe('Stream C2: Auto-Exposure (1-Pass Compute & WebGL2 UBO-Persistent Raste
 
     const candFrame0 = ae.getCandidateBufferId();
     expect(candFrame0).toBe(stateBufs[1]?.id);
+    expect(ae.inspect().actualState).toBe('preparing');
+    ae.feature.onFrameDiscarded?.();
+    recorder.reset();
+    compiled.record(recorder, makeStandardFrame());
+    expect(ae.getCandidateBufferId()).toBe(candFrame0);
+    ae.feature.onFrameSubmitted?.();
+    expect(ae.inspect().actualState).toBe('gpu-resident');
     recorder.reset();
     compiled.record(recorder, makeStandardFrame());
     const candFrame1 = ae.getCandidateBufferId();
@@ -490,6 +537,7 @@ describe('Stream C2: Auto-Exposure (1-Pass Compute & WebGL2 UBO-Persistent Raste
       .find((e) => e.slot === 3 && e.kind === BINDING_KIND_BUFFER);
     expect(f0BoundPrev?.handle).toBe(stateA);
 
+    ae.feature.onFrameSubmitted?.();
     // Frame 1: flips parity -> reads stateB (preserving GPU validFlag == 1.0!), copies -> stateA
     recorder.reset();
     compiled.record(recorder, makeStandardFrame());
@@ -503,6 +551,7 @@ describe('Stream C2: Auto-Exposure (1-Pass Compute & WebGL2 UBO-Persistent Raste
       .find((e) => e.slot === 3 && e.kind === BINDING_KIND_BUFFER);
     expect(f1BoundPrev?.handle).toBe(stateB);
 
+    ae.feature.onFrameSubmitted?.();
     // Frame 2 (manual mode): skips copyTextureToBuffer and publishes neutral candidate without clobbering stateBufs
     ae.setParams({ mode: 'manual' });
     recorder.reset();
@@ -875,9 +924,24 @@ describe('Bilateral local exposure', () => {
     expect(harness.buffers).toHaveLength(0);
     expect(prepare(settings).topology.localExposure).toBe('fast');
     const fast = prepare(settings);
+    const gridOnly = prepare({ ...settings, blurredLuminanceBlend: 0 });
+    expect(gridOnly.topology.localExposure).toBe('grid');
+    expect(gridOnly.topoKey).not.toBe(fast.topoKey);
+    expect(prepare(settings).topoKey).toBe(fast.topoKey);
     const full = prepare({ ...settings, blurredLuminanceKernelSizePercent: 10 });
     expect(full.topology.localExposure).toBe('full');
     expect(full.topoKey).not.toBe(fast.topoKey);
+    // Keep the view and filter fixed while changing only the effective post-processing tier.
+    const modes = (width: number) => {
+      base.topology = { ...base.topology, surfaceWidth: width };
+      return ([0, 1, 2, 3, 4] as const).map(
+        (blurTier) => prepare({ ...settings, blurTier }).topology.localExposure,
+      );
+    };
+    expect(modes(1280)).toEqual(['fast', 'fast', 'fast', 'full', 'full']);
+    expect(modes(384)).toEqual(['fast', 'fast', 'fast', 'full', 'full']);
+    expect(modes(256)).toEqual(['fast', 'fast', 'full', 'full', 'full']);
+    expect(modes(128)).toEqual(['fast', 'full', 'full', 'full', 'full']);
     expect(prepare(undefined)).toBe(base);
     expect(resources.status).toBe('off');
     expect(resources.active).toBeUndefined();
@@ -958,9 +1022,14 @@ describe('Bilateral local exposure', () => {
       );
   });
   it.each([
-    false,
-    true,
-  ])('records real pass dependencies without overwriting shared HDR or metering input (bloom %s)', (bloomEnabled) => {
+    { bloomEnabled: false, blur: true },
+    { bloomEnabled: true, blur: true },
+    { bloomEnabled: false, blur: false },
+    { bloomEnabled: true, blur: false },
+  ])('keeps HDR and metering inputs separate (bloom $bloomEnabled, blur $blur)', ({
+    bloomEnabled,
+    blur,
+  }) => {
     const harness = createMockAssets();
     const width = 259,
       height = 131;
@@ -995,7 +1064,7 @@ describe('Bilateral local exposure', () => {
       {
         surfaceWidth: width,
         surfaceHeight: height,
-        localExposure: 'full',
+        localExposure: blur ? 'full' : 'grid',
         bloomEnabled,
       } as KernelStandardGraphTopology,
       targets,
@@ -1007,15 +1076,34 @@ describe('Bilateral local exposure', () => {
     const graph = builder.compile({ surfaceSize: { width, height } }).unwrap();
     const names = graph.inspect().passes.map((p) => p.name);
     expect(names.includes('local-exposure-bloom')).toBe(bloomEnabled);
-    expect(names.indexOf('local-exposure-scene')).toBeGreaterThan(
-      names.indexOf('local-exposure-blur-y'),
+    expect(names.filter((name) => name.startsWith('local-exposure-'))).toEqual([
+      'local-exposure-grid-build',
+      ...(blur
+        ? [
+            'local-exposure-down-4',
+            'local-exposure-down-8',
+            'local-exposure-down-16',
+            'local-exposure-log',
+            'local-exposure-blur-x',
+            'local-exposure-blur-y',
+          ]
+        : []),
+      'local-exposure-scene',
+      ...(bloomEnabled ? ['local-exposure-bloom'] : []),
+    ]);
+    expect(names.indexOf('auto-exposure-meter')).toBeGreaterThanOrEqual(0);
+    expect(names.indexOf('auto-exposure-meter')).toBeLessThan(
+      names.indexOf('local-exposure-scene'),
     );
     const recorder = new FrameRecorder();
     const frame = makeStandardFrame({
       width,
       height,
       localExposure,
-      camera: { ...makeStandardFrame().camera, localExposure: settings },
+      camera: {
+        ...makeStandardFrame().camera,
+        localExposure: { ...settings, blurredLuminanceBlend: blur ? 0.6 : 0 },
+      },
     });
     graph.record(recorder, frame);
     const passes = decodeRecordedCommands(recorder.commandSlice).computePasses;
@@ -1026,5 +1114,98 @@ describe('Bilateral local exposure', () => {
     ).toMatchObject({ x: 3, y: 2, z: 1 });
     resources.dispose();
     ae.dispose();
+  });
+});
+
+describe('buildCameraBasePostInput: unified auto-exposure default & non-binary bloom warning', () => {
+  const baseCam = {
+    near: 0.1,
+    far: 1000,
+    fov: Math.PI / 4,
+    exposure: 1,
+    bloom: 0,
+    bloomThreshold: -1,
+    bloomIntensity: 0.09,
+    bloomRadius: 0,
+    exposureMode: 1,
+    compensationEv: 1.0,
+    temperature: 6504,
+    tint: 0,
+  };
+
+  it('defaults non-finite auto compensationEv to +1.0 EV while preserving explicit 0 and negative values', () => {
+    const defaulted = buildCameraBasePostInput(
+      { ...baseCam, compensationEv: Number.NaN },
+      undefined,
+      undefined,
+      1280,
+      720,
+      1,
+      1,
+    ) as { autoExposure?: { compensationEv: number } };
+    expect(defaulted.autoExposure?.compensationEv).toBe(1.0);
+
+    const zero = buildCameraBasePostInput(
+      { ...baseCam, compensationEv: 0 },
+      undefined,
+      undefined,
+      1280,
+      720,
+      1,
+      1,
+    ) as { autoExposure?: { compensationEv: number } };
+    expect(zero.autoExposure?.compensationEv).toBe(0);
+
+    const negative = buildCameraBasePostInput(
+      { ...baseCam, compensationEv: -0.5 },
+      undefined,
+      undefined,
+      1280,
+      720,
+      1,
+      1,
+    ) as { autoExposure?: { compensationEv: number } };
+    expect(negative.autoExposure?.compensationEv).toBe(-0.5);
+  });
+
+  it('warns once and disables bloom when Camera.bloom receives a non-0/1 float such as 0.14', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const first = buildCameraBasePostInput(
+        { ...baseCam, bloom: 0.14, bloomIntensity: 0.24 },
+        undefined,
+        undefined,
+        1280,
+        720,
+        1,
+        1,
+      );
+      const second = buildCameraBasePostInput(
+        { ...baseCam, bloom: 0.14, bloomIntensity: 0.24 },
+        undefined,
+        undefined,
+        1280,
+        720,
+        1,
+        1,
+      );
+      expect(first.bloom).toBeUndefined();
+      expect(second.bloom).toBeUndefined();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toContain('BLOOM_ENABLED');
+
+      const enabled = buildCameraBasePostInput(
+        { ...baseCam, bloom: 1, bloomIntensity: 0.09 },
+        undefined,
+        undefined,
+        1280,
+        720,
+        1,
+        1,
+      ) as { bloom?: { enabled: boolean; intensity: number; threshold: number } };
+      expect(enabled.bloom).toEqual({ enabled: true, intensity: 0.09, threshold: -1, radius: 0 });
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

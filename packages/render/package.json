@@ -52,6 +52,14 @@
     "./debug-draw": {
       "types": "./dist/debug-draw/index.d.ts",
       "import": "./dist/debug-draw/index.mjs"
+    },
+    "./cloud": {
+      "types": "./dist/cloud/plugin.d.ts",
+      "import": "./dist/cloud/plugin.mjs"
+    },
+    "./glyph": {
+      "types": "./dist/glyph/index.d.ts",
+      "import": "./dist/glyph/index.mjs"
     }
   },
   "files": [
@@ -69,7 +77,6 @@
     "bench:json": "FORGEAX_BENCH=fast vitest bench --run --outputJson bench-result.json"
   },
   "dependencies": {
-    "@forgeax/engine-terrain": "workspace:*",
     "@forgeax/engine-codec": "workspace:*",
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-profiler": "workspace:*",
@@ -78,17 +85,25 @@
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-pack": "workspace:^",
     "@forgeax/engine-platform": "workspace:*",
-    "@forgeax/engine-physics": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-render-kernel": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@noble/hashes": "^2.2.0",
-    "uuidv7": "^1.2.1",
+    "uuidv7": "^1.2.1"
+  },
+  "peerDependencies": {
     "@forgeax/engine-font": "workspace:*"
   },
+  "peerDependenciesMeta": {
+    "@forgeax/engine-font": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@forgeax/engine-terrain": "workspace:*",
+    "@forgeax/engine-font": "workspace:*",
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-render-wasm": "workspace:*",
     "@webgpu/types": "^0.1.74",

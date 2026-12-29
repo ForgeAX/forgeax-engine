@@ -1103,6 +1103,7 @@ dependencies = [
  "glamx",
  "image",
  "libloading 0.8.9",
+ "log",
  "naga",
  "naga_oil",
  "napi",

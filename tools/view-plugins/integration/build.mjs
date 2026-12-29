@@ -19,7 +19,7 @@ style.root.walkRules(rule => {
  if (rule.parent?.type === 'atrule' && /keyframes$/.test(rule.parent.name)) return;
  rule.selectors = rule.selectors.map(selector => `.fx-rhi-tool ${selector}`);
 });
-style.root.append(postcss.rule({selector:'.fx-rhi-tool > .rhi-viewer',nodes:[postcss.decl({prop:'height',value:'100%'})]}));
+style.root.append(postcss.rule({selector:'.fx-rhi-tool > .rhi-viewer',nodes:[postcss.decl({prop:'height',value:'100%'}),postcss.decl({prop:'max-height',value:'100%'})]}));
 await writeFile(resolve(root, 'tools/view-plugins/rhi-debug/viewer.css'), style.root.toString());
 const result = spawnSync('node', ['scripts/build-tool.mjs'], {
  cwd: view, stdio: 'inherit', env: { ...process.env,

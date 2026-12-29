@@ -34,6 +34,7 @@
     "@forgeax/engine-input": "workspace:*",
     "@forgeax/engine-native-runtime": "workspace:*",
     "@forgeax/engine-platform": "workspace:*",
+    "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-render-kernel": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/engine-ui": "workspace:*",

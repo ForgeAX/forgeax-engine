@@ -1,4 +1,3 @@
-import * as cook from '@forgeax/engine-pack/material-cook';
 import * as T from '@forgeax/engine-types';
 import { completeSourceMaterialPayload, createMaterialLoader } from './loader.js';
 
@@ -147,6 +146,7 @@ async function decodeTemplate(
   payload: Record<string, unknown>,
   { envelope, artifacts }: MatDecInput,
 ) {
+  const cook = await import('@forgeax/engine-pack/material-cook');
   const src = cook.validateMaterialTemplatePublication(payload.template);
   const fail = (r: string) => invalid(envelope.guid, 'a verified material template publication', r);
   if (!src.ok) return fail(src.error);
@@ -177,6 +177,7 @@ async function decodeCookedV6(
   payload: T.MaterialAsset,
   cooked: Record<string, unknown>,
 ) {
+  const cook = await import('@forgeax/engine-pack/material-cook');
   const cmp = cook.validateSourceCookedMaterialRecord(cooked);
   if (!cmp.ok) return invalid(envelope.guid, cmp.error.expected, cmp.error.detail.field);
   const desc = envelope.artifacts[cook.MATERIAL_RASTER_SOURCES_PATH];

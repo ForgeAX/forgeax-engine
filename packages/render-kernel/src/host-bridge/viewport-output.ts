@@ -1,6 +1,24 @@
-import { PIPELINE_WGSL_ASSETS, RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
-import { kernelMat4Invert, kernelMat4Multiply } from '@forgeax/engine-shader/kernel-srp';
+import { RENDER_CORE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-core';
+import {
+  applyPassViewportScissor,
+  DRAW_FLAG_INSTANCING,
+  DRAW_FLAG_SEEDED_DEPTH,
+  depthFormatHasStencil,
+  encodeClusterLodPairedIndirectDraws,
+  forEachUnexcludedQueueRange,
+  KERNEL_VERTEX_LAYOUT_SKINNED,
+  KERNEL_VERTEX_LAYOUT_STANDARD,
+  type KernelStandardPipelineFrame,
+  kernelMat4Invert,
+  kernelMat4Multiply,
+  LAYOUT_FAMILY_SCENE_4BGL,
+  PASS_TAG_FORWARD_OPAQUE,
+  prepareClusterLodRowSliceBindings,
+  SORT_FRONT_TO_BACK,
+  SORT_MATERIAL_PSO,
+  WGSL_KERNEL_4BGL_GBUFFER_EMISSIVE,
+  WGSL_KERNEL_4BGL_GBUFFER_EMISSIVE_SKINNED,
+} from '@forgeax/engine-shader/kernel-srp';
 import type { RhiCaps, RhiRayQueryCaps } from '@forgeax/engine-types/internal/rhi';
 import type {
   KernelAssetApi,
@@ -28,6 +46,7 @@ import {
   type TextureFormatCode,
 } from '../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../errors.js';
+import type { SurfaceCacheDebugWgsl } from '../graph/render-plugin-host.js';
 import type {
   KernelGraphBufferHandle,
   KernelGraphTextureHandle,
@@ -147,6 +166,7 @@ export class KernelDisplayCameraViews {
 
 export const FEATURE_VIEWPORT_OUTPUT = 'kernel.viewport-output';
 const AUTO_EXPOSURE_SLOT = 'auto-exposure-candidate';
+const PASS_ATTACHMENT_ID_VIEWPORT_EMISSIVE = 16;
 const RC_SPARSE_MAX_PROBES = 8192;
 const RC_SPHERE_RADIUS_SCALE = 0.055;
 const SC_VIS_MAX_OBB_CARDS = 4096;
@@ -180,7 +200,7 @@ export interface ViewportOutputFrameParams {
 }
 
 const MODE_ORDER =
-  'lit base-color world-normal geometric-normal metallic roughness material-ao screen-ao emissive depth lighting-only overview indirect-gi reflections screen-probes radiance-cache gi-history velocity radiance-cache-surface radiance-cache-atlas'.split(
+  'lit base-color world-normal geometric-normal metallic roughness material-ao screen-ao emissive depth lighting-only overview indirect-gi reflections screen-probes radiance-cache gi-history velocity radiance-cache-surface radiance-cache-atlas lumen-overview lumen-performance-overview'.split(
     ' ',
   );
 
@@ -228,8 +248,18 @@ function registerScGeomShaders(
   assets: KernelAssetApi,
   hdrFormat: GPUTextureFormat,
   shIds: ShaderProgramId[],
+  surfaceCacheWgsl: SurfaceCacheDebugWgsl | undefined,
 ) {
-  const scDirectCommon = PIPELINE_WGSL_ASSETS['lumen/surface-cache/direct-common'];
+  if (surfaceCacheWgsl === undefined) {
+    return {
+      scObb: undefined,
+      scObbMsaa: undefined,
+      scCards3dClear: undefined,
+      scCards3dBuild: undefined,
+      scCards3dDraw: undefined,
+    };
+  }
+  const scDirectCommon = surfaceCacheWgsl.directCommon;
   const obbBase = RENDER_WGSL_ASSETS['viewport-output/sc-card-bounds-obb'].replaceAll(
     '__FX_RTPL_SC_DIRECT_COMMON__',
     scDirectCommon,
@@ -293,6 +323,7 @@ function createOwnedRes(
   assets: KernelAssetApi,
   hdrFormat: GPUTextureFormat,
   supportsRayQuery = false,
+  surfaceCacheWgsl?: SurfaceCacheDebugWgsl,
 ) {
   const shIds: ShaderProgramId[] = [];
   const txIds: TextureId[] = [];
@@ -327,6 +358,27 @@ function createOwnedRes(
   if (!vis.ok || !sph.ok) return rollback();
   const visMsaa = regSh('viewport-output/viewport-output-vis', true, 'vis.msaa', false);
   const sphMsaa = regSh('viewport-output/rc-probe-spheres', true, 'rc-spheres.msaa', true);
+  const regEmissive = (skinned: boolean) => {
+    const r = assets.registerShaderProgram({
+      code: skinned ? WGSL_KERNEL_4BGL_GBUFFER_EMISSIVE_SKINNED : WGSL_KERNEL_4BGL_GBUFFER_EMISSIVE,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_main',
+      layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+      vertexBufferLayouts: skinned ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD,
+      colorTargets: [{ format: 'rgba16float', blendMode: 'none' }],
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'greater-equal',
+      },
+      sampleCount: 1,
+      label: `${FEATURE_VIEWPORT_OUTPUT}.emissive-gbuffer${skinned ? '-skinned' : ''}`,
+    });
+    if (r.ok) shIds.push(r.value);
+    return r.ok ? r.value : undefined;
+  };
+  const emissiveGbuf = regEmissive(false);
+  const emissiveGbufSkinned = regEmissive(true);
   const scAtlas = assets.registerShaderProgram({
     code: RENDER_WGSL_ASSETS['viewport-output/sc-atlas-vis'],
     vertexEntryPoint: 'vs_main',
@@ -336,22 +388,22 @@ function createOwnedRes(
     label: `${FEATURE_VIEWPORT_OUTPUT}.sc-atlas`,
   });
   if (scAtlas.ok) shIds.push(scAtlas.value);
-  const sc3dCode = RENDER_WGSL_ASSETS['viewport-output/sc-cards-3d-vis'].replaceAll(
-    '__FX_RTPL_SC_COMMON__',
-    PIPELINE_WGSL_ASSETS['lumen/surface-cache/common'],
-  );
-  const sc3d = supportsRayQuery
-    ? assets.registerShaderProgram({
-        code: sc3dCode,
-        vertexEntryPoint: 'vs_main',
-        fragmentEntryPoint: 'fs_main',
-        layoutFamilyId: 0,
-        colorFormats: [hdrFormat],
-        label: `${FEATURE_VIEWPORT_OUTPUT}.sc-3d`,
-      })
-    : undefined;
+  const sc3d =
+    supportsRayQuery && surfaceCacheWgsl?.cards3dVis !== undefined
+      ? assets.registerShaderProgram({
+          code: surfaceCacheWgsl.cards3dVis.replaceAll(
+            '__FX_RTPL_SC_COMMON__',
+            surfaceCacheWgsl.common,
+          ),
+          vertexEntryPoint: 'vs_main',
+          fragmentEntryPoint: 'fs_main_masked',
+          layoutFamilyId: 0,
+          colorFormats: [hdrFormat],
+          label: `${FEATURE_VIEWPORT_OUTPUT}.sc-3d`,
+        })
+      : undefined;
   if (sc3d?.ok) shIds.push(sc3d.value);
-  const scGeom = registerScGeomShaders(assets, hdrFormat, shIds);
+  const scGeom = registerScGeomShaders(assets, hdrFormat, shIds, surfaceCacheWgsl);
   for (const [fmt, n, tag] of [
     [TEXTURE_FORMAT_RGBA16_FLOAT, 8, 'dummy-f16'],
     [TEXTURE_FORMAT_R32_UINT, 4, 'dummy-u32'],
@@ -373,7 +425,10 @@ function createOwnedRes(
   aeInit[0] = 1;
   aeInit[2] = 0.18;
   for (const [bytes, usage, tag] of [
-    [new Uint8Array(aeInit.buffer), 0x48, 'neutral-ae'],
+    // UNIFORM (0x40) | COPY_DST (0x08) | COPY_SRC (0x04): TSR's `tsr-opaque-exposure-sync`
+    // copies the leading exposure float via CopyBufferToBuffer when viewport debug modes
+    // substitute `neutral-ae` into `auto-exposure-candidate`.
+    [new Uint8Array(aeInit.buffer), 0x4c, 'neutral-ae'],
     [new Uint8Array(256), 0x48, 'dummy-rc-params'],
     [new Uint8Array(16).fill(0xff), 0x88, 'dummy-rc-indir'],
     [new Uint8Array(64), 0x88, 'dummy-rc-meta'],
@@ -411,6 +466,8 @@ function createOwnedRes(
     visMsaa: visMsaa.ok ? visMsaa.value : undefined,
     sph: sph.value,
     sphMsaa: sphMsaa.ok ? sphMsaa.value : undefined,
+    emissiveGbuf,
+    emissiveGbufSkinned,
     scAtlas: scAtlas.ok ? scAtlas.value : undefined,
     sc3d: sc3d?.ok ? sc3d.value : undefined,
     ...scGeom,
@@ -475,6 +532,9 @@ function resolveExtras(
   const ex = targets.extras;
   const aoH = ex?.lumenHzb ?? ex?.deferredAoWritten ?? ex?.['ssgi-ao'];
   const isReflActive = targets.extraMeta?.lumenReflectionsActive as (() => boolean) | undefined;
+  const getSpDownsampleFactor = targets.extraMeta?.lumenSpDownsampleFactor as
+    | (() => number)
+    | undefined;
   let dummyF16: KernelGraphTextureHandle | undefined;
   const impDummy = (tag: string, format: GPUTextureFormat, id: TextureId) =>
     builder.importTexture(
@@ -509,10 +569,8 @@ function resolveExtras(
     if (!dRes.ok) return dRes;
     f16.push(dRes.value);
   }
-  if (isReflActive !== undefined) {
-    const dRes = ensureDummyF16();
-    if (!dRes.ok) return dRes;
-  }
+  const dRes = ensureDummyF16();
+  if (!dRes.ok) return dRes;
   const rawVel = ex?.sceneVelocity;
   const velRes =
     rawVel !== undefined && (rawVel.format === 'r32uint' || rawVel.format === 'rg32uint')
@@ -541,6 +599,7 @@ function resolveExtras(
     visTex,
     dummyF16,
     isReflActive,
+    getSpDownsampleFactor,
     aoCh: ex?.lumenHzb !== undefined ? 2 : 0,
     hasRealAo: aoH !== undefined,
     ...bufs.value,
@@ -805,6 +864,10 @@ function addSurfaceCacheVisPasses(
         b.bindSceneScDirectAtlas(12);
         b.bindSceneScFinalAtlas(13);
         b.bindSceneScIndirectAtlas(14);
+        b.bindSceneRtTexTable(15);
+        b.bindSampler(16, frame.defaultMaterialSampler);
+        b.bindSceneFarFieldTlas(17);
+        b.bindSceneFarFieldRtInstances(18);
         sc3dBgId = b.finish();
       },
       encode: (pass) => {
@@ -850,6 +913,7 @@ export class KernelViewportOutputController {
   private readonly mats = Array.from({ length: 4 }, () => new Float32Array(16));
   private hasPrevVp = false;
   private fp: ViewportOutputFrameParams = DEFAULT_FP;
+  private getSpDownsampleFactor: (() => number) | undefined;
   constructor(private readonly hdrFormat: GPUTextureFormat) {}
   getMode = (): ViewportOutputMode => this.mode;
   isActive = (): boolean => this.mode !== 'lit';
@@ -874,10 +938,15 @@ export class KernelViewportOutputController {
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: ViewportOutputHostAdapter,
     supportsRayQuery = false,
+    surfaceCacheWgsl?: SurfaceCacheDebugWgsl,
   ): ViewportOutputInspection {
     this.mode = mode;
     const want = mode !== 'lit';
-    if (want && !this.installed && this.installFeature(assets, host, supportsRayQuery)) {
+    if (
+      want &&
+      !this.installed &&
+      this.installFeature(assets, host, supportsRayQuery, surfaceCacheWgsl)
+    ) {
       this.installed = true;
       this.enabled = true;
     } else if (this.installed && this.enabled !== want) {
@@ -924,6 +993,9 @@ export class KernelViewportOutputController {
       frame.oneOverPreExposure > 0
         ? frame.oneOverPreExposure
         : 1.0;
+    const rawSpDs = this.getSpDownsampleFactor?.();
+    u[46] = rawSpDs !== undefined && Number.isFinite(rawSpDs) && rawSpDs > 0 ? rawSpDs : 16;
+    u[47] = 0;
     const preExp =
       frame.preExposure !== undefined && Number.isFinite(frame.preExposure) && frame.preExposure > 0
         ? frame.preExposure
@@ -955,13 +1027,23 @@ export class KernelViewportOutputController {
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: ViewportOutputHostAdapter,
     supportsRayQuery = false,
+    surfaceCacheWgsl?: SurfaceCacheDebugWgsl,
   ): boolean {
-    const owned = createOwnedRes(assets, this.hdrFormat, supportsRayQuery);
+    const owned = createOwnedRes(assets, this.hdrFormat, supportsRayQuery, surfaceCacheWgsl);
     if (owned === undefined) return false;
     this.ownedAssets = assets;
     this.owned = owned;
     const visMsaa = owned.visMsaa ?? owned.vis;
     const sphMsaa = owned.sphMsaa ?? owned.sph;
+    const resolveEmissiveTextureSize = (targets: {
+      readonly sceneExtent?: { readonly width: number; readonly height: number };
+      readonly sceneScale?: number;
+    }) =>
+      targets.sceneExtent !== undefined
+        ? { width: targets.sceneExtent.width, height: targets.sceneExtent.height }
+        : targets.sceneScale !== undefined
+          ? { scale: targets.sceneScale }
+          : {};
 
     const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
       name: FEATURE_VIEWPORT_OUTPUT,
@@ -997,6 +1079,7 @@ export class KernelViewportOutputController {
         const ex = resolved.value;
         this.hasRealScreenAo = ex.hasRealAo;
         this.screenAoChannel = ex.aoCh;
+        this.getSpDownsampleFactor = ex.getSpDownsampleFactor;
 
         const outRes = builder.createTexture(`${FEATURE_VIEWPORT_OUTPUT}.output`, {
           format: this.hdrFormat,
@@ -1004,12 +1087,108 @@ export class KernelViewportOutputController {
         const rcDepth = builder.createTexture(`${FEATURE_VIEWPORT_OUTPUT}.rc-vis-depth`, {
           format: 'depth32float',
         });
+        const emissiveSizeDesc = resolveEmissiveTextureSize(targets);
+        const emissiveTex = builder.createTexture(`${FEATURE_VIEWPORT_OUTPUT}.emissive`, {
+          format: 'rgba16float',
+          ...emissiveSizeDesc,
+        });
         if (!outRes.ok) return outRes;
         if (!rcDepth.ok) return rcDepth;
+        if (!emissiveTex.ok) return emissiveTex;
+        const wantsEmissivePass = () => this.mode === 'emissive' || this.mode === 'overview';
+        const depthHasStencil = depthFormatHasStencil(targets.sceneDepth.format);
+        const emissiveClusterRows: BindingSetId[] = [];
+        const emissivePassRes = builder.addRasterPass('viewport-output-emissive-gbuffer', {
+          when: (frame) => !frame.compositeOnly && frame.sampleCount !== 4 && wantsEmissivePass(),
+          colorAttachments: [
+            {
+              target: emissiveTex.value,
+              loadOp: 'clear',
+              storeOp: 'store',
+              clearColor: [0, 0, 0, 0],
+            },
+          ],
+          depthAttachment: {
+            target: targets.sceneDepth,
+            loadOp: 'load',
+            storeOp: 'store',
+            ...(depthHasStencil
+              ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const }
+              : {}),
+          },
+          prepare: (frame, res) => {
+            prepareClusterLodRowSliceBindings(
+              res,
+              frame.clusterLodMainPlan?.draws,
+              emissiveClusterRows,
+            );
+          },
+          encode: (pass, frame) => {
+            if (
+              !frame.supportsScene4Bgl ||
+              frame.skipScene4BglDraw ||
+              owned.emissiveGbuf === undefined
+            )
+              return;
+            applyPassViewportScissor(pass, frame);
+            const mask = frame.camera.cullMask ?? 0xffff_ffff;
+            const drawFlags = DRAW_FLAG_INSTANCING | DRAW_FLAG_SEEDED_DEPTH;
+            const customQueues = frame.customGBufferQueues ?? [];
+            const emitBand = (
+              minQ: number,
+              maxQ: number,
+              overrideShader: ShaderProgramId,
+              sortMode: typeof SORT_FRONT_TO_BACK | typeof SORT_MATERIAL_PSO,
+            ) => {
+              forEachUnexcludedQueueRange(
+                minQ,
+                maxQ,
+                customQueues,
+                () => true,
+                (qMin, qMax) => {
+                  pass.drawRenderers({
+                    cullId: frame.mainCullId,
+                    passTag: PASS_TAG_FORWARD_OPAQUE,
+                    sortMode,
+                    drawFlags,
+                    queueMin: qMin,
+                    queueMax: qMax,
+                    layerMask: mask,
+                    viewUniformOffset: frame.viewUniformOffset,
+                    viewUniformLength: frame.viewUniformLength,
+                    overrideShader,
+                    passAttachmentId: PASS_ATTACHMENT_ID_VIEWPORT_EMISSIVE,
+                  });
+                },
+              );
+            };
+            emitBand(0, 2450, owned.emissiveGbuf, SORT_FRONT_TO_BACK);
+            emitBand(2491, 2500, owned.emissiveGbuf, SORT_MATERIAL_PSO);
+            if (frame.skinnedObjectCount > 0 && owned.emissiveGbufSkinned !== undefined) {
+              emitBand(2451, 2490, owned.emissiveGbufSkinned, SORT_MATERIAL_PSO);
+            }
+            if (emissiveClusterRows.length > 0) {
+              encodeClusterLodPairedIndirectDraws(
+                pass,
+                frame.clusterLodMainPlan?.draws,
+                emissiveClusterRows,
+                {
+                  consumer: 'gbuffer',
+                  viewUniformOffset: frame.viewUniformOffset,
+                  extraBindings: 0,
+                  passAttachmentId: PASS_ATTACHMENT_ID_VIEWPORT_EMISSIVE,
+                  seededDepth: true,
+                  overrideShader: owned.emissiveGbuf,
+                },
+              );
+            }
+          },
+        });
+        if (!emissivePassRes.ok) return emissivePassRes;
         let bgId = 0;
         const passRes = builder.addRasterPass('viewport-output-visualizer', {
           when: () => !isClusterOrVisibilityViewportMode(this.mode),
-          reads: ex.reads,
+          reads: [...new Set<KernelGraphTextureRef>([...ex.reads, emissiveTex.value])],
           bufferReads: ex.bufReads,
           colorAttachments: [
             { target: outRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
@@ -1031,6 +1210,11 @@ export class KernelViewportOutputController {
             for (let i = 0; i < 3; i++)
               b.bindBuffer(15 + i, (ex.resolveRc[i] as () => BufferId)(), 0);
             res.bindTexture(b, 18, ex.f16[6] as KernelGraphTextureHandle);
+            const emissiveRef =
+              frame.sampleCount !== 4 && wantsEmissivePass()
+                ? emissiveTex.value
+                : (ex.dummyF16 ?? emissiveTex.value);
+            res.bindTexture(b, 19, emissiveRef);
             bgId = b.finish();
           },
           encode: (pass, frame) => {
@@ -1124,6 +1308,8 @@ export class KernelViewportOutputController {
         o.vis,
         o.sphMsaa,
         o.sph,
+        o.emissiveGbuf,
+        o.emissiveGbufSkinned,
         o.scAtlas,
         o.sc3d,
         o.scObbMsaa,
@@ -1175,6 +1361,9 @@ function isSurfaceCacheViewportMode(mode: ViewportOutputMode): boolean {
 
 function topologyBucketForMode(mode: ViewportOutputMode): ViewportOutputTopologyBucket | undefined {
   if (isSurfaceCacheViewportMode(mode)) return 'lighting-only';
+  const modeStr = mode as string;
+  if (modeStr === 'lumen-overview') return 'overview';
+  if (modeStr === 'lumen-performance-overview') return 'lighting-only';
   switch (mode) {
     case 'lit':
       return undefined;
@@ -1311,6 +1500,12 @@ const FMT_MAP: Readonly<Record<string, TextureFormatCode>> = {
 export const kernelTextureFormatCode = (f: TextureFormatCode | string): TextureFormatCode =>
   typeof f === 'number' ? f : (FMT_MAP[f] ?? TEXTURE_FORMAT_RGBA8_UNORM);
 
+function readKernelCapFlag(raw: Record<string, unknown>, key: string, fallback: boolean): boolean {
+  const member = raw[key];
+  if (typeof member === 'function') return (member as () => boolean).call(raw) === true;
+  return typeof member === 'boolean' ? member : fallback;
+}
+
 export function resolveKernelCapabilities(
   kernel: RenderKernelExecutionTarget,
   renderer: Pick<
@@ -1320,19 +1515,12 @@ export function resolveKernelCapabilities(
   hdrFormat: GPUTextureFormat,
 ) {
   const raw = kernel as unknown as Record<string, unknown>;
-  const flag = (k: string, fb: boolean) =>
-    typeof raw[k] === 'function'
-      ? (raw[k] as () => boolean).call(raw) === true
-      : typeof raw[k] === 'boolean'
-        ? (raw[k] as boolean)
-        : fb;
-  const [sb, comp] = [renderer.supportsScene4Bgl, renderer.supportsCompute];
-  const [hdr, d32s8, rg11, accel] = [
-    flag('supportsHdrColorTargets', hdrFormat === 'rgba16float' || sb),
-    flag('supportsDepth32FloatStencil8', false),
-    flag('supportsRg11b10ufloatRenderable', false),
-    flag('supportsSceneAccel', false),
-  ];
+  const sb = renderer.supportsScene4Bgl;
+  const comp = renderer.supportsCompute;
+  const hdr = readKernelCapFlag(raw, 'supportsHdrColorTargets', hdrFormat === 'rgba16float' || sb);
+  const d32s8 = readKernelCapFlag(raw, 'supportsDepth32FloatStencil8', false);
+  const rg11 = readKernelCapFlag(raw, 'supportsRg11b10ufloatRenderable', false);
+  const accel = readKernelCapFlag(raw, 'supportsSceneAccel', false);
   const backendKind: 'webgpu' | 'wgpu-native' | 'wgpu-webgl2' =
     raw.backendKind === 'rust-wgpu-native' || raw.backendKind === 'native-cabi'
       ? 'wgpu-native'
@@ -1356,6 +1544,8 @@ export function resolveKernelCapabilities(
             maxAccelerationStructuresPerShaderStage:
               deviceLimits?.maxAccelerationStructuresPerShaderStage ?? 0,
           };
+  const period = kernel.timestampPeriodNanoseconds?.();
+  const hasTiming = period !== undefined && Number.isFinite(period) && period > 0;
   const rhiCaps: RhiCaps = {
     backendKind,
     compute: comp,
@@ -1363,24 +1553,27 @@ export function resolveKernelCapabilities(
     storageTexture: comp,
     depthTextureLoad: sb,
     indirectDrawing: sb,
-    firstInstanceIndirect: flag('supportsIndirectFirstInstance', false),
+    firstInstanceIndirect: readKernelCapFlag(raw, 'supportsIndirectFirstInstance', false),
     multiDrawIndirect: false,
     pushConstants: false,
     textureBindingArray: false,
     samplerAliasing: true,
-    timestampQuery: false,
-    timestampPeriodNanoseconds: null,
-    float32Filterable: false,
+    timestampQuery: hasTiming,
+    timestampPeriodNanoseconds: hasTiming ? period : null,
+    float32Filterable: kernel.float32Filterable === true,
     textureImport: false,
     externalTexture: false,
     rgba16floatRenderable: hdr,
     rgba32floatRenderable: hdr,
     rg16floatRenderable: hdr,
+    rgba16floatStorageLoad: comp && readKernelCapFlag(raw, 'supportsRgba16FloatStorageLoad', false),
+    rg16floatStorageLoad: comp && readKernelCapFlag(raw, 'supportsRg16FloatStorageLoad', false),
+    r16floatStorageLoad: comp && readKernelCapFlag(raw, 'supportsR16FloatStorageLoad', false),
     rg11b10ufloatRenderable: rg11,
     maxColorAttachments: deviceLimits?.maxColorAttachments ?? (sb ? 8 : 4),
-    textureCompressionBc: false,
-    textureCompressionEtc2: false,
-    textureCompressionAstc: false,
+    textureCompressionBc: kernel.textureCompressionBc === true,
+    textureCompressionEtc2: kernel.textureCompressionEtc2 === true,
+    textureCompressionAstc: kernel.textureCompressionAstc === true,
     rayQuery,
   };
   return {

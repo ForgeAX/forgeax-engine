@@ -193,12 +193,16 @@ it.each([
       source.indexOf('releases.push(() => graphics.renderer.dispose());'),
     );
     const kernelWater = () => undefined;
+    const hzbPlugin = () => ({ id: 'hzb' });
+    const waterSlwPlugin = () => ({ id: 'water-slw' });
     const options = await runInNewContext(
       `(async () => { let graphics; ${call} return graphics; })()`,
       {
         plan,
         configured,
         kernelWater,
+        hzbPlugin,
+        waterSlwPlugin,
         createKernelCompatRenderer: async (_canvas: unknown, options: unknown) => ({
           ok: true,
           value: options,
@@ -216,6 +220,7 @@ it.each([
     expect(options.dynamicGeometryMeshBudgetBytes).toBe(budget);
     // The native Host loads and renders water only for a project that declares it.
     expect(options.water).toBe(budget === undefined ? undefined : kernelWater);
+    expect(options.renderPlugins).toEqual(budget === undefined ? [] : [hzbPlugin, waterSlwPlugin]);
     expect(source.includes('@forgeax/engine/water')).toBe(budget !== undefined);
     expect(options.textureMipSkip).toBe(budget === undefined ? 0 : 2);
     const world = runInNewContext(

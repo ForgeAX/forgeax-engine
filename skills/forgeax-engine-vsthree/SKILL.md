@@ -18,7 +18,7 @@ Keep every variable outside the rendering stack identical so blind verdicts, tim
    - `arm-vanilla-three`: Minimal Vite + TypeScript + upstream `three` project (`three@0.187.0`, `@types/three`, `vite`, Playwright capture script) with **zero** `@forgeax/*` packages installed.
 2. **Packing a local Engine candidate tarball**:
    - Work in an isolated `.worktrees/<branch>` worktree with a **clean git working tree** (`pack-engine.mjs` rejects dirty checkouts).
-   - In a fresh worktree, ensure pinned View (`node scripts/ci/prepare-view-checkout.mjs`), submodules (`third_party/blitz`, `third_party/wgpu`), and refreshed WASM (`pnpm -F @forgeax/engine-render-wasm fetch-wasm`, plus any updated WASM crates) before building.
+   - In a fresh worktree, ensure submodules (`third_party/blitz`, `third_party/wgpu`) and refreshed WASM (`pnpm -F @forgeax/engine-render-wasm fetch-wasm`, plus any updated WASM crates) before building.
    - Pack with `--templates empty`:
      ```bash
      node scripts/forgeax/pack-engine.mjs --version 0.8.0-vsthree.rN --templates empty --output /tmp/engine-pack-out

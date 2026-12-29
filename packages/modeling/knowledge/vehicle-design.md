@@ -78,7 +78,8 @@ lines, meeting at G0 creases that are held by small blends. Trimmed from
 `examples/quality-body` (hood, fender and door of one side; x along the car, y up, z outward):
 
 ```ts
-import { model, type Tuple3 } from '@forgeax/engine/modeling';
+import { type Tuple3 } from '@forgeax/engine/modeling';
+import { model } from '@forgeax/engine/modeling/edit';
 import { nurbs, type NurbsCurve } from '@forgeax/engine/modeling/surface';
 
 const unwrap = <T>(r: { ok: true; value: T } | { ok: false; error: Error }): T => {

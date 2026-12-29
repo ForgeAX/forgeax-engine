@@ -1,11 +1,11 @@
 import { createHash, webcrypto } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
-import { decompressZstd } from '@forgeax/engine-codec';
+import { decompressZstd } from '@forgeax/engine-codec/zstd';
 import { ok } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readArtifact } from '../registry/artifact-io';
 
-vi.mock('@forgeax/engine-codec', () => ({ decompressZstd: vi.fn() }));
+vi.mock('@forgeax/engine-codec/zstd', () => ({ decompressZstd: vi.fn() }));
 
 function request(bytes: Uint8Array) {
   return {

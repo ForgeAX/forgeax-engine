@@ -879,6 +879,7 @@ let steadyBenchmark = null;
 {
   const benchKernel = await WasmWgpuRenderKernel.createForCanvas(wasmMod, null, 'webgpu');
   const benchHost = KernelRenderHost.create(benchKernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba8unorm',
     shadowMapSize: 2048,
@@ -1075,11 +1076,15 @@ console.log(
   `[capture-showcase] Phase 2: Capturing RHI Debug v7 tape + 1920x1080 telemetry-annotated PNGs into ${EVIDENCE_DIR}...`,
 );
 
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 const rhiRec = kernelDeviceRecorder();
 const kernel = await WasmWgpuRenderKernel.createForCanvas(wasmMod, null, 'webgpu', {
   gpuDeviceObserver: rhiRec.observer,
 });
 const host = KernelRenderHost.create(kernel, {
+  renderPlugins: [standard3dBrowserPlugin()],
   headless: true,
   outputFormat: 'rgba8unorm',
   shadowMapSize: 2048,

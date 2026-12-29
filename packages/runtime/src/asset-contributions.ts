@@ -1,4 +1,3 @@
-import { animationClipContribution } from '@forgeax/engine-animation';
 import {
   type AssetRegistry,
   gpuTextureContribution,
@@ -7,8 +6,6 @@ import {
   textureGeneratorContribution,
   videoContribution,
 } from '@forgeax/engine-assets-runtime';
-import { terrainContribution } from '@forgeax/engine-assets-runtime/terrain';
-import { audioContribution } from '@forgeax/engine-audio/decoder';
 import { fontContribution } from '@forgeax/engine-font';
 import {
   clothAssetContribution,
@@ -29,7 +26,6 @@ import {
 } from '@forgeax/engine-render/authoring';
 import { sceneAssetContribution, worldAssetContribution } from '@forgeax/engine-scene';
 import type { AssetDecoderContributionRef } from '@forgeax/engine-types';
-import { particleEffectContribution } from '@forgeax/engine-vfx';
 import { installAssetDecoderContributions } from './install-asset-decoders';
 
 /**
@@ -57,10 +53,6 @@ const typedDefaultAssetDecoderContributions = [
   videoContribution,
   skeletonContribution,
   skinContribution,
-  animationClipContribution,
-  audioContribution,
-  particleEffectContribution,
-  terrainContribution,
   navigationMeshContribution,
   worldAssetContribution,
   iesProfileContribution,

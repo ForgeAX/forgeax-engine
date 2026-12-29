@@ -1,650 +1,555 @@
-import type { CloudRgb, CloudTracePolicy } from '../contracts';
-import type { ExtractedCloudLayer } from '../extract';
-import { ue5CloudShadowTraceSamples } from '../tracing/policy';
-import { type CloudShadowSpatialLayout, cloudShadowSpatialLayout } from './shadow-spatial-layout';
+import {
+  type BindingSetBuilder,
+  type BindingSetId,
+  type KernelAssetApi,
+  type KernelError,
+  type KernelGraphFrameResources,
+  type KernelGraphTextureHandle,
+  type KernelPipelineTargets,
+  type KernelRenderFeature,
+  type KernelRenderGraphBuilderLike,
+  type KernelStandardCloudShadow,
+  type KernelStandardCloudShadowSource,
+  type KernelStandardPipelineFrame,
+  ok,
+  type Result,
+  TEXTURE_FORMAT_RGBA16_FLOAT,
+  type TemporalHistorySlot,
+  type TextureId,
+} from '@forgeax/engine-render-kernel';
+import { preprocessWgslDefines } from '@forgeax/engine-shader';
+import { CLOUD_SHADOW_FILTER_WGSL, CLOUD_WGSL } from '@forgeax/engine-shader/embedded/cloud';
+import { RENDER_CLOUD_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-cloud';
+import {
+  CLOUD_KERNEL_SHADOW_FEATURE,
+  type CloudKernelFeatureOptions,
+  type CloudKernelLayer,
+  type CloudRenderContext,
+} from '../kernel-types';
+import { cloudEye } from '../tracing/frame';
+import type { CloudMapSettings, CloudRgb } from './environment';
 
-export const CLOUD_UNTRACED_DEPTH_METERS = 65_504_000;
+type Frame = KernelStandardPipelineFrame;
+type Graph = KernelRenderGraphBuilderLike<Frame>;
+type MapIndex = 0 | 1 | 2;
+type Projection = Omit<KernelStandardCloudShadow, 'texture' | 'strength'> & {
+  readonly samples: number;
+  readonly anchor: CloudRgb;
+  readonly lightPosition: CloudRgb;
+};
 
-export interface CloudRay {
-  readonly cameraRelativeToPlanetMeters: CloudRgb;
-  readonly direction: CloudRgb;
-}
-
-export interface CloudShell {
-  readonly planetRadiusMeters: number;
-  readonly bottomMeters: number;
-  readonly thicknessMeters: number;
-}
-
-export interface CloudTraceClip {
-  readonly tracingStartMaxDistanceMeters: number;
-  readonly tracingMaxDistanceMeters: number;
-  readonly tracingMaxDistanceMode: CloudTracePolicy['tracingMaxDistanceMode'];
-  readonly tracingStartDistanceFromCameraMeters: number;
-  readonly sceneDistanceMeters: number;
-}
-
-export interface CloudInterval {
-  readonly entryMeters: number;
-  readonly exitMeters: number;
-}
-
-export function sphereInterval(
-  radialDistance: number,
-  projection: number,
-  radius: number,
-): CloudInterval | undefined {
-  const c = (radialDistance - radius) * (radialDistance + radius);
-  const discriminant = projection * projection - c;
-  if (discriminant <= 0) return undefined;
-  const q = -projection - (projection >= 0 ? 1 : -1) * Math.sqrt(discriminant);
-  const second = c / q;
-  return { entryMeters: Math.min(q, second), exitMeters: Math.max(q, second) };
-}
-
-function validCloudShell(
-  shell: CloudShell,
-  clip: CloudTraceClip,
-  radial: number,
-  projection: number,
-): boolean {
-  const { planetRadiusMeters, bottomMeters, thicknessMeters } = shell;
-  return (
-    Number.isFinite(radial) &&
-    Number.isFinite(projection) &&
-    Number.isFinite(planetRadiusMeters) &&
-    planetRadiusMeters > 0 &&
-    Number.isFinite(bottomMeters) &&
-    bottomMeters >= 0 &&
-    Number.isFinite(thicknessMeters) &&
-    thicknessMeters > 0 &&
-    clip.tracingStartMaxDistanceMeters >= 0 &&
-    clip.tracingMaxDistanceMeters > 0 &&
-    clip.tracingStartDistanceFromCameraMeters >= 0 &&
-    clip.sceneDistanceMeters >= 0 &&
-    radial >= planetRadiusMeters &&
-    (radial !== planetRadiusMeters || projection >= 0)
-  );
-}
-
-/** First continuous visible interval in the shell. Rays entering the planet terminate there. */
-export function cloudShellInterval(
-  ray: CloudRay,
-  shell: CloudShell,
-  clip: CloudTraceClip,
-): CloudInterval | undefined {
-  const { planetRadiusMeters, bottomMeters, thicknessMeters } = shell;
-  const origin = ray.cameraRelativeToPlanetMeters;
-  const direction = ray.direction;
-  const radial = Math.hypot(...origin);
-  const projection = origin[0] * direction[0] + origin[1] * direction[1] + origin[2] * direction[2];
-  if (!validCloudShell(shell, clip, radial, projection)) return undefined;
-  const innerRadius = planetRadiusMeters + bottomMeters;
-  const outer = sphereInterval(radial, projection, innerRadius + thicknessMeters);
-  if (outer === undefined || outer.exitMeters <= 0) return undefined;
-  let entryMeters = Math.max(0, outer.entryMeters);
-  let exitMeters = outer.exitMeters;
-  const inner = sphereInterval(radial, projection, innerRadius);
-  if (inner !== undefined && inner.exitMeters > entryMeters && inner.entryMeters < exitMeters) {
-    if (inner.entryMeters <= entryMeters) entryMeters = inner.exitMeters;
-    else exitMeters = inner.entryMeters;
-  }
-  if (entryMeters > clip.tracingStartMaxDistanceMeters) return undefined;
-  const ground = sphereInterval(radial, projection, planetRadiusMeters);
-  const groundDistance =
-    ground !== undefined && ground.exitMeters > 0 ? Math.max(0, ground.entryMeters) : Infinity;
-  const maxDistance =
-    clip.tracingMaxDistanceMode === 'from-layer-entry'
-      ? entryMeters + clip.tracingMaxDistanceMeters
-      : clip.tracingMaxDistanceMeters;
-  entryMeters = Math.max(entryMeters, clip.tracingStartDistanceFromCameraMeters);
-  exitMeters = Math.min(exitMeters, groundDistance, maxDistance, clip.sceneDistanceMeters);
-  return exitMeters > entryMeters ? { entryMeters, exitMeters } : undefined;
-}
-
-/** UE shadow near-plane rules, independent of camera clipping and planet visibility. */
-export function cloudBsmTraceInterval(
-  origin: CloudRgb,
-  direction: CloudRgb,
-  radius: number,
-  bottom: number,
-  thickness: number,
-): readonly [number, number] {
-  const radial = Math.hypot(...origin);
-  const projection = origin[0] * direction[0] + origin[1] * direction[1] + origin[2] * direction[2];
-  const outer = sphereInterval(radial, projection, radius + bottom + thickness);
-  if (outer === undefined) return [-1, -1];
-  const inner = sphereInterval(radial, projection, radius + bottom);
-  if (inner !== undefined) {
-    if (inner.entryMeters <= 0 || inner.exitMeters <= 0) return [0, 0];
-    return [Math.max(0, outer.entryMeters), Math.max(0, inner.entryMeters)];
-  }
-  return [Math.max(0, outer.entryMeters), Math.max(0, outer.exitMeters)];
-}
-/** Derive the selected camera's shadow inputs without mutating its captured source layer. */
-export function prepareCloudShadowView(
-  layer: ExtractedCloudLayer | undefined,
-  cameraPosition: ArrayLike<number>,
-): ExtractedCloudLayer | undefined {
-  if (layer?.shadowSettings === undefined) return layer;
-  return { ...layer, shadowMap: viewCloudShadowProjection(layer.shadowSettings, cameraPosition) };
-}
-
-export interface CloudShadowProjection {
-  readonly revision: number;
-  readonly resolution: number;
-  readonly range: number;
-  readonly texelSize: number;
-  readonly center: CloudRgb;
-  readonly origin: CloudRgb;
-  readonly right: CloudRgb;
-  readonly up: CloudRgb;
-  readonly sunDirection: CloudRgb;
-  readonly lowSun: boolean;
-}
-
-function normalize(vector: ArrayLike<number>): CloudRgb {
-  const x = vector[0] ?? 0,
-    y = vector[1] ?? 0,
-    z = vector[2] ?? 0;
+const SKY_AO = 2;
+const SNAP = 20000;
+const MAP_INDICES = [0, 1, 2] as const;
+const TRACE_BINDINGS = [{ binding: 10, buffer: { type: 'uniform' } }] as const;
+const dot = (a: CloudRgb, b: CloudRgb) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+function normalize(x: number, y: number, z: number): CloudRgb {
   const length = Math.hypot(x, y, z);
-  return length <= 1e-8 ? [0, 1, 0] : [x / length, y / length, z / length];
+  return length > 0 ? [x / length, y / length, z / length] : [0, 1, 0];
 }
-
 function cross(a: CloudRgb, b: CloudRgb): CloudRgb {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  return normalize(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]);
 }
 
-function dot(a: ArrayLike<number>, b: ArrayLike<number>): number {
-  return (a[0] ?? 0) * (b[0] ?? 0) + (a[1] ?? 0) * (b[1] ?? 0) + (a[2] ?? 0) * (b[2] ?? 0);
+function addScaled(a: CloudRgb, b: CloudRgb, scale: number): CloudRgb {
+  return [a[0] + b[0] * scale, a[1] + b[1] * scale, a[2] + b[2] * scale];
 }
 
-function offsetOrigin(origin: CloudRgb, direction: CloudRgb, distance: number): CloudRgb {
-  return [
-    origin[0] + direction[0] * distance,
-    origin[1] + direction[1] * distance,
-    origin[2] + direction[2] * distance,
-  ];
-}
-
-function stableRevision(values: readonly number[]): number {
-  let hash = 2166136261;
-  const bits = new Float32Array(values);
-  for (const byte of new Uint8Array(bits.buffer)) hash = Math.imul(hash ^ byte, 16777619);
-  return hash >>> 0;
-}
-
-/**
- * Build a camera-independent light-space projection. The center is a world
- * anchor chosen by Render (usually the active scene bounds), and is snapped to
- * one texel so camera motion cannot crawl the cloud shadow.
- */
-export function createCloudShadowProjection(input: {
-  readonly center: CloudRgb;
-  readonly sunDirection: CloudRgb;
-  readonly range: number;
-  readonly resolution?: number;
-  readonly verticalBasisThreshold?: number;
-  readonly snapTexelSize?: number;
-}): CloudShadowProjection {
-  const sunDirection = normalize(input.sunDirection);
-  const resolution = Math.max(1, Math.floor(input.resolution ?? 1024));
-  const range = Math.max(1, input.range);
-  const texelSize = range / resolution;
-  const reference: CloudRgb =
-    Math.abs(sunDirection[1]) < (input.verticalBasisThreshold ?? 0.95) ? [0, 1, 0] : [1, 0, 0];
-  const snapTexelSize = input.snapTexelSize ?? texelSize;
-  const right = normalize(cross(reference, sunDirection));
-  const up = normalize(cross(sunDirection, right));
-  const center = input.center;
-  const snappedX = Math.floor(dot(center, right) / snapTexelSize + 0.5) * snapTexelSize;
-  const snappedY = Math.floor(dot(center, up) / snapTexelSize + 0.5) * snapTexelSize;
-  const lightZ = dot(center, sunDirection);
-  const origin: [number, number, number] = [
-    right[0] * snappedX + up[0] * snappedY + sunDirection[0] * lightZ,
-    right[1] * snappedX + up[1] * snappedY + sunDirection[1] * lightZ,
-    right[2] * snappedX + up[2] * snappedY + sunDirection[2] * lightZ,
-  ];
-  return Object.freeze({
-    revision: stableRevision([...center, ...sunDirection, range, resolution]),
-    resolution,
-    range,
-    texelSize,
-    center: Object.freeze([...center] as [number, number, number]),
-    origin: Object.freeze(origin),
+/** VolumetricCloudRendering.cpp 1819–1965. FReversedZOrthoMatrix takes
+ * half-widths. UE passes the diameter, so one UV spans four authored radii. */
+export function projectCloudMap(
+  layer: CloudKernelLayer,
+  camera: CloudRgb,
+  map: CloudMapSettings,
+  index: MapIndex,
+): Projection {
+  const radius = layer.lighting.planetRadiusMeters ?? layer.planetRadiusMeters;
+  const up = normalize(camera[0], camera[1] + radius, camera[2]);
+  const snap = (v: number) => Math.floor(v / SNAP + 0.5) * SNAP;
+  const anchor: CloudRgb = [snap(radius * up[0]), snap(radius * (up[1] - 1)), snap(radius * up[2])];
+  const ao = index === SKY_AO;
+  const direction = ao
+    ? normalize(anchor[0], anchor[1] + radius, anchor[2])
+    : (layer.lighting.sun[index]?.direction ?? up);
+  const right = cross(Math.abs(direction[1]) > 0.99 ? [1, 0, 0] : [0, 1, 0], direction);
+  const vertical = cross(direction, right);
+  const width = 4 * map.extentMeters;
+  const distance = ao ? layer.bottomMeters + layer.thicknessMeters + SNAP : width * 0.5;
+  const lightPosition = addScaled(anchor, direction, distance);
+  let origin = lightPosition;
+  if (!ao) {
+    const grid = (2 * width) / map.resolution;
+    for (const axis of [right, vertical]) {
+      const x = dot(lightPosition, axis);
+      origin = addScaled(origin, axis, -Math.round(-x / grid) * grid - x);
+    }
+  }
+  const factor = Math.min(1, 0.2 / Math.abs(dot(up, direction)));
+  const samples = ao
+    ? layer.rendering.skyAOTraceSampleCount
+    : Math.max(4, Math.min(128, 16 * map.sampleScale)) * (1 + factor);
+  return {
+    origin,
     right,
-    up,
-    sunDirection,
-    lowSun: sunDirection[1] <= 0.08,
-  });
+    up: vertical,
+    directionToLight: direction,
+    extentMeters: width,
+    depthMeters: distance * 2,
+    samples,
+    anchor,
+    lightPosition,
+  };
 }
 
-export function projectCloudShadowUv(
-  projection: CloudShadowProjection,
-  position: readonly [number, number, number],
-): { readonly uv: readonly [number, number]; readonly inRange: boolean } {
-  const relative: [number, number, number] = [
-    position[0] - projection.origin[0],
-    position[1] - projection.origin[1],
-    position[2] - projection.origin[2],
-  ];
-  const x = dot(relative, projection.right);
-  const y = dot(relative, projection.up);
-  const uv: [number, number] = [0.5 + x / projection.range, 0.5 + y / projection.range];
-  return { uv, inRange: uv[0] >= 0 && uv[0] <= 1 && uv[1] >= 0 && uv[1] <= 1 };
+function packProjection(data: Float32Array, at: number, projection: Projection): void {
+  data.set(projection.origin, at);
+  data[at + 3] = projection.depthMeters;
+  data.set(projection.right, at + 4);
+  data[at + 7] = projection.extentMeters;
+  data.set(projection.up, at + 8);
+  data.set(projection.directionToLight, at + 12);
 }
 
-export interface CloudShadowSample {
-  readonly frontDepthMeters: number;
-  readonly meanExtinctionPerMeter: number;
-  readonly maxOpticalDepth: number;
+interface CloudMap {
+  readonly index: MapIndex;
+  readonly label: string;
+  readonly temporal: boolean;
+  readonly filters: number;
+  readonly outputSize: number;
+  readonly texture: TextureId | undefined;
+  readonly data: Float32Array;
+  settings: CloudMapSettings;
+  slot: TemporalHistorySlot | undefined;
+  previous: Projection | undefined;
+  pending: Projection | undefined;
+  phase: number;
 }
 
-export interface CloudShadowSegment {
-  readonly midpointMeters: number;
-  readonly lengthMeters: number;
+function matchesMapLayout(
+  map: CloudMap,
+  resolution: number,
+  temporal: boolean,
+  filters: number,
+): boolean {
+  return (
+    map.settings.resolution === resolution && map.temporal === temporal && map.filters === filters
+  );
 }
 
-/** Secondary rays cluster samples near the receiving point. */
-export function cloudShadowSegment(
-  index: number,
-  count: number,
-  distanceMeters: number,
-): CloudShadowSegment {
-  if (
-    !Number.isInteger(count) ||
-    count < 1 ||
-    !Number.isInteger(index) ||
-    index < 0 ||
-    index >= count ||
-    !Number.isFinite(distanceMeters) ||
-    distanceMeters < 0
+function mapKey(index: MapIndex): string {
+  return index === SKY_AO ? 'cloud-sky-ao' : `cloud-shadow-${index}`;
+}
+
+function mapSettings(layer: CloudKernelLayer | undefined, index: MapIndex) {
+  if (!layer) return;
+  if (index === SKY_AO) return layer.rendering.skyAO ? layer.lighting.ambientOcclusion : undefined;
+  return layer.rendering.shadowMap ? layer.lighting.sun[index]?.shadow : undefined;
+}
+
+/** Externally sampled textures live with the layer. Intermediate reductions
+ * belong to the render graph. Only the temporal mode acquires a history pair. */
+export class CloudShadows {
+  private readonly maps: Array<CloudMap | undefined> = [];
+  private readonly compute: boolean;
+  private atlas: { texture: TextureId; first: 0 | 1; width: number; height: number } | undefined;
+  private identity: string | undefined;
+  key = '';
+  enabled = false;
+  constructor(
+    private readonly assets: KernelAssetApi,
+    private readonly context: CloudRenderContext,
+    private readonly options: CloudKernelFeatureOptions,
   ) {
-    throw new RangeError('Invalid cloud shadow segment');
+    this.compute = !!options.capabilities.compute && !!options.capabilities.storageTexture;
   }
-  const start = (index / count) ** 2;
-  const end = ((index + 1) / count) ** 2;
-  return {
-    midpointMeters: distanceMeters * (start + end) * 0.5,
-    lengthMeters: distanceMeters * (end - start),
-  };
-}
-
-function nonnegative(value: number): number {
-  if (!Number.isFinite(value) || value < 0)
-    throw new RangeError('Invalid cloud shadow coefficient');
-  return value;
-}
-
-export function cloudRayShadowTransmittance(
-  distanceMeters: number,
-  count: number,
-  sampleExtinction: (distanceMeters: number) => number,
-  occlusion: number,
-  extraOctaves: 0 | 1 | 2,
-): readonly number[] {
-  nonnegative(occlusion);
-  const tau = new Array<number>(extraOctaves + 1).fill(0);
-  for (let index = 0; index < count; index++) {
-    const segment = cloudShadowSegment(index, count, distanceMeters);
-    let extinction = nonnegative(sampleExtinction(segment.midpointMeters));
-    let factor = Math.min(1, occlusion);
-    for (let octave = 0; octave <= extraOctaves; octave++) {
-      tau[octave] = (tau[octave] ?? 0) + extinction * segment.lengthMeters;
-      extinction *= factor;
-      factor *= factor;
-    }
+  resolution(index: number): number {
+    return this.maps[index]?.outputSize ?? 0;
   }
-  // Validate zero-count inputs as well as normal segments.
-  cloudShadowSegment(0, count, distanceMeters);
-  return tau.map((value) => Math.exp(-value));
-}
-
-/** BSM uses linear midpoint samples, unlike the secondary ray distribution. */
-export function buildCloudShadowSample(
-  startMeters: number,
-  endMeters: number,
-  count: number,
-  sampleExtinction: (distanceMeters: number) => CloudRgb,
-  strength = 1,
-  depthBiasMeters = 0,
-): CloudShadowSample {
-  nonnegative(startMeters);
-  nonnegative(endMeters);
-  nonnegative(strength);
-  if (
-    endMeters < startMeters ||
-    !Number.isInteger(count) ||
-    count < 1 ||
-    !Number.isFinite(depthBiasMeters)
-  )
-    throw new RangeError('Invalid cloud shadow map interval');
-  const step = (endMeters - startMeters) / count;
-  let front = endMeters;
-  let sum = 0;
-  let nonempty = 0;
-  for (let index = 0; index < count; index++) {
-    const distance = startMeters + (index + 0.5) * step;
-    const extinction = sampleExtinction(distance);
-    const gray =
-      (nonnegative(extinction[0]) + nonnegative(extinction[1]) + nonnegative(extinction[2])) / 3;
-    if (gray > 0) {
-      front = Math.min(front, distance);
-      nonempty++;
-    }
-    sum += gray;
+  private get usage(): number {
+    return 0x01 | 0x04 | 0x10 | (this.compute ? 0x08 : 0);
   }
-  return {
-    frontDepthMeters: Math.max(0, front + depthBiasMeters),
-    meanExtinctionPerMeter: (strength * sum) / Math.max(1, nonempty),
-    maxOpticalDepth: strength * sum * step,
-  };
-}
-
-export function cloudShadowOpticalDepth(sample: CloudShadowSample, depthMeters: number): number {
-  return Math.min(
-    sample.maxOpticalDepth,
-    sample.meanExtinctionPerMeter * Math.max(0, depthMeters - sample.frontDepthMeters),
-  );
-}
-
-export function cloudMapShadowTransmittance(
-  tau: number,
-  occlusion: number,
-  octave: 0 | 1 | 2,
-): number {
-  return Math.exp(
-    -nonnegative(tau) * (octave === 0 ? 1 : Math.min(1, nonnegative(occlusion)) ** octave),
-  );
-}
-
-/** Bilinear filtering interpolates encoded values before evaluating optical depth. */
-export function filterCloudShadowSamples(
-  samples: readonly [CloudShadowSample, CloudShadowSample, CloudShadowSample, CloudShadowSample],
-  x: number,
-  y: number,
-): CloudShadowSample {
-  const u = Math.min(1, Math.max(0, x));
-  const v = Math.min(1, Math.max(0, y));
-  const weights = [(1 - u) * (1 - v), u * (1 - v), (1 - u) * v, u * v];
-  const weighted = (field: keyof CloudShadowSample): number =>
-    samples.reduce((sum, sample, index) => sum + sample[field] * (weights[index] ?? 0), 0);
-  return {
-    frontDepthMeters: weighted('frontDepthMeters'),
-    meanExtinctionPerMeter: weighted('meanExtinctionPerMeter'),
-    maxOpticalDepth: weighted('maxOpticalDepth'),
-  };
-}
-
-export type CloudShadowQuery =
-  | { readonly covered: true; readonly opticalDepth: number; readonly transmittance: number }
-  | { readonly covered: false; readonly fallback: 'secondary-ray' | 'unshadowed-surface' };
-
-export function queryCloudShadow(
-  sample: CloudShadowSample | undefined,
-  depthMeters: number,
-  receiver: 'cloud' | 'surface',
-): CloudShadowQuery {
-  if (!sample)
-    return {
-      covered: false,
-      fallback: receiver === 'cloud' ? 'secondary-ray' : 'unshadowed-surface',
-    };
-  const opticalDepth = cloudShadowOpticalDepth(sample, depthMeters);
-  return { covered: true, opticalDepth, transmittance: Math.exp(-opticalDepth) };
-}
-
-export interface CookedCloudShadow {
-  readonly lightDistanceMeters?: number;
-  readonly directionToLight: CloudRgb;
-  readonly origin: CloudRgb;
-  readonly right: CloudRgb;
-  readonly up: CloudRgb;
-  readonly extentMeters: number;
-  readonly depthMeters: number;
-  readonly resolution: number;
-  readonly mapSamples: number;
-  readonly ue5Reference?: boolean;
-  readonly spatialPasses?: number;
-  /** Resolved floating-point midpoint budget for this view. */
-  readonly traceSamples?: number;
-  readonly mode: number;
-  readonly cast: boolean;
-  readonly biasMeters: number;
-  readonly strength: number;
-  readonly surfaceStrength: number;
-  readonly atmosphereStrength?: number;
-}
-
-export type CloudShadowSettings = Omit<
-  CookedCloudShadow,
-  'origin' | 'right' | 'up' | 'traceSamples'
->;
-export const CLOUD_BSM_LIGHT_DISTANCE_METERS = 300_000;
-
-/** View-owned UE projection: ground anchor, independent light distance and finite depth. */
-export function viewCloudShadowProjection(
-  input: CloudShadowSettings,
-  cameraPosition: ArrayLike<number>,
-): CookedCloudShadow {
-  const lightDistanceMeters = input.lightDistanceMeters ?? CLOUD_BSM_LIGHT_DISTANCE_METERS;
-  const radius = 6_360_000;
-  const radial = normalize([
-    cameraPosition[0] ?? 0,
-    (cameraPosition[1] ?? 0) + radius,
-    cameraPosition[2] ?? 0,
-  ]);
-  const ground: CloudRgb = [radial[0] * radius, radial[1] * radius - radius, radial[2] * radius];
-  const snapWorld = (meters: number) => Math.floor(meters / 20_000 + 0.5) * 20_000;
-  const anchor: CloudRgb = input.ue5Reference
-    ? [snapWorld(ground[0]), snapWorld(ground[1]), snapWorld(ground[2])]
-    : ground;
-  const projection = createCloudShadowProjection({
-    center: anchor,
-    ...(input.ue5Reference
-      ? {
-          verticalBasisThreshold: 0.99,
-          snapTexelSize: (2 * input.extentMeters) / input.resolution,
-        }
-      : {}),
-    sunDirection: input.directionToLight,
-    range: input.extentMeters,
-    resolution: cloudShadowSpatialLayout(input.resolution, input.spatialPasses, input.ue5Reference)
-      .filteredResolution,
-  });
-  return {
-    ...input,
-    ...(input.ue5Reference
-      ? {
-          traceSamples: ue5CloudShadowTraceSamples(
-            input.mapSamples,
-            dot(radial, projection.sunDirection),
-          ),
-        }
-      : {}),
-    directionToLight: projection.sunDirection,
-    right: projection.right,
-    up: projection.up,
-    origin: offsetOrigin(projection.origin, projection.sunDirection, lightDistanceMeters),
-  };
-}
-
-/** One detached projection feeds map production, cloud queries and ground queries. */
-export function cookedCloudShadowProjection(
-  input: CloudShadowSettings,
-  bottomMeters: number,
-  thicknessMeters: number,
-): CookedCloudShadow {
-  const projection = createCloudShadowProjection({
-    center: [0, bottomMeters + thicknessMeters * 0.5, 0],
-    sunDirection: input.directionToLight,
-    range: input.extentMeters,
-    resolution: input.resolution,
-  });
-  // The sampled-cloud geometry uses this same planet at world (0, -radius, 0).
-  const planetRadiusMeters = 6_360_000;
-  const innerRadius = planetRadiusMeters + bottomMeters;
-  const outerRadius = innerRadius + thicknessMeters;
-  const planetRelative: CloudRgb = [
-    -projection.origin[0],
-    -planetRadiusMeters - projection.origin[1],
-    -projection.origin[2],
-  ];
-  const halfExtent = projection.range * 0.5;
-  const x = Math.abs(dot(planetRelative, projection.right));
-  const y = Math.abs(dot(planetRelative, projection.up));
-  // Distance extrema over the whole rectangle, including an interior nearest point.
-  const nearestRadius = Math.hypot(Math.max(0, x - halfExtent), Math.max(0, y - halfExtent));
-  const farthestRadius = Math.hypot(x + halfExtent, y + halfExtent);
-  // Bound f32 basis/origin packing and near-plane reconstruction in meters.
-  // Expand lateral bounds too: rounding across the inner tangent changes the
-  // first interval's far endpoint discontinuously to the outer back surface.
-  const packingMargin =
-    8 * 2 ** -23 * Math.max(outerRadius, halfExtent, Math.hypot(...projection.origin));
-  const nearestBound = Math.max(0, nearestRadius - packingMargin);
-  const farthestBound = farthestRadius + packingMargin;
-  let near = input.depthMeters * 0.5;
-  let depthMeters = input.depthMeters;
-  if (nearestBound < outerRadius) {
-    const sphereHeight = (radius: number, lateral: number) =>
-      Math.sqrt(Math.max(0, (radius - lateral) * (radius + lateral)));
-    const axis = dot(planetRelative, projection.sunDirection);
-    const nearSurface = sphereHeight(outerRadius, nearestBound);
-    // A ray hitting the inner sphere stops at its front surface. At/above its
-    // tangent it instead crosses the outer sphere: the far extremum can lie
-    // inside the rectangle at lateral radius innerRadius, not at a corner.
-    const farSurface =
-      farthestBound < innerRadius
-        ? sphereHeight(innerRadius, farthestBound)
-        : -sphereHeight(outerRadius, Math.max(innerRadius, nearestBound));
-    near = axis + nearSurface + packingMargin;
-    depthMeters = Math.max(input.depthMeters, nearSurface - farSurface + 2 * packingMargin);
+  private release(index: MapIndex): void {
+    const map = this.maps[index];
+    if (!map) return;
+    if (map.texture !== undefined) this.assets.destroyTexture(map.texture);
+    if (map.temporal) this.options.historyPool.release(map.label);
+    this.maps[index] = undefined;
   }
-  return {
-    ...input,
-    depthMeters,
-    directionToLight: projection.sunDirection,
-    right: projection.right,
-    up: projection.up,
-    origin: offsetOrigin(projection.origin, projection.sunDirection, near),
-  };
-}
-
-export interface CloudLightSettings {
-  readonly directionToLight: CloudRgb;
-  readonly illuminance: CloudRgb;
-  readonly selfShadow: 'raymarch' | 'beer-map';
-  readonly castCloudShadows: boolean;
-  readonly shadowExtentMeters: number;
-  readonly shadowDepthBiasMeters: number;
-  readonly shadowTracingDistanceMeters: number;
-  readonly shadowViewSampleCountScale: number;
-  readonly shadowMapSampleScale: number;
-  readonly shadowResolutionScale: number;
-  readonly shadowStrength: number;
-  readonly surfaceShadowStrength: number;
-  readonly atmosphereShadowStrength: number;
-}
-
-export type CloudLightPreparation =
-  | {
-      readonly ok: true;
-      readonly settings: CloudLightSettings;
-      readonly requiresShadowMap: boolean;
-    }
-  | {
-      readonly ok: false;
-      readonly reason: 'missing-sun' | 'invalid-light-settings';
-      readonly field: string;
-    };
-
-/** Validate the actual primary sun; no synthetic light or white-map fallback. */
-export function prepareCloudLight(settings: CloudLightSettings | undefined): CloudLightPreparation {
-  if (!settings) return { ok: false, reason: 'missing-sun', field: 'sun' };
-  const directionLength = Math.hypot(...settings.directionToLight);
-  if (!Number.isFinite(directionLength) || directionLength === 0)
-    return { ok: false, reason: 'invalid-light-settings', field: 'directionToLight' };
-  for (const value of settings.illuminance) {
-    if (!Number.isFinite(value) || value < 0)
-      return { ok: false, reason: 'invalid-light-settings', field: 'illuminance' };
-  }
-  const positive = [
-    'shadowExtentMeters',
-    'shadowViewSampleCountScale',
-    'shadowMapSampleScale',
-    'shadowResolutionScale',
-  ] as const;
-  const nonnegative = [
-    'shadowTracingDistanceMeters',
-    'shadowStrength',
-    'surfaceShadowStrength',
-    'atmosphereShadowStrength',
-  ] as const;
-  for (const field of positive)
-    if (!Number.isFinite(settings[field]) || settings[field] <= 0)
-      return { ok: false, reason: 'invalid-light-settings', field };
-  for (const field of nonnegative)
-    if (!Number.isFinite(settings[field]) || settings[field] < 0)
-      return { ok: false, reason: 'invalid-light-settings', field };
-  if (!Number.isFinite(settings.shadowDepthBiasMeters))
-    return { ok: false, reason: 'invalid-light-settings', field: 'shadowDepthBiasMeters' };
-  return {
-    ok: true,
-    settings: {
-      ...settings,
-      directionToLight: [
-        settings.directionToLight[0] / directionLength,
-        settings.directionToLight[1] / directionLength,
-        settings.directionToLight[2] / directionLength,
-      ],
-    },
-    requiresShadowMap: settings.selfShadow === 'beer-map' || settings.castCloudShadows,
-  };
-}
-
-export function cloudConsumerShadow(transmittance: number, strength: number): number {
-  return 1 + (transmittance - 1) * Math.min(1, Math.max(0, strength));
-}
-
-export function cloudShadowProjectionFor(cloudLayer: ExtractedCloudLayer | undefined):
-  | (CloudShadowProjection & {
-      readonly baseHeight: number;
-      readonly thickness: number;
-      readonly beerMap?: boolean;
-      readonly ue5ReferenceFarDepthMeters?: number;
-      readonly surfaceStrength?: number;
-      readonly atmosphereStrength?: number;
-      readonly rawResolution: number;
-      readonly spatialLayout: CloudShadowSpatialLayout;
-    })
-  | undefined {
-  if (cloudLayer !== undefined && cloudLayer.shadowMap !== undefined) {
-    const map = cloudLayer.shadowMap;
-    const spatialLayout = cloudShadowSpatialLayout(
-      map.resolution,
-      map.spatialPasses,
-      map.ue5Reference,
+  private history(label: string, size: number, touch: boolean) {
+    return this.options.historyPool.acquire(
+      label,
+      { width: size, height: size, format: 'rgba16float', usage: this.usage, labelPrefix: label },
+      'main',
+      touch,
     );
-    return {
-      ...createCloudShadowProjection({
-        center: map.origin,
-        sunDirection: map.directionToLight,
-        range: map.extentMeters,
-        resolution: spatialLayout.filteredResolution,
-      }),
-      origin: map.origin,
-      rawResolution: map.resolution,
-      spatialLayout,
-      right: map.right,
-      up: map.up,
-      lowSun: false,
-      beerMap: true,
-      ...(map.ue5Reference ? { ue5ReferenceFarDepthMeters: map.depthMeters } : {}),
-      surfaceStrength: map.cast ? map.surfaceStrength : 0,
-      atmosphereStrength: map.cast ? (map.atmosphereStrength ?? 1) : 0,
-      baseHeight: cloudLayer.bottomMeters,
-      thickness: cloudLayer.thicknessMeters,
-    };
   }
-  return undefined;
+  setLayer(layer: CloudKernelLayer | undefined): Result<void, KernelError> {
+    const identity = layer
+      ? `${layer.owner}:${layer.material.cookIdentity}:${layer.material.programIdentity}`
+      : undefined;
+    let key = '';
+    for (const index of MAP_INDICES) {
+      const settings = mapSettings(layer, index);
+      if (!settings || !layer) {
+        this.release(index);
+        continue;
+      }
+      const label = mapKey(index);
+      const n = settings.resolution;
+      const ao = index === SKY_AO;
+      const temporal = !ao && n >= 2 && layer.rendering.shadowTemporalNewFrameWeight < 1;
+      const filters = ao
+        ? +layer.rendering.skyAOFiltering
+        : Math.min(layer.rendering.shadowSpatialFiltering, Math.floor(Math.log2(n)));
+      const outputSize = ao ? n : n >> filters;
+      key += `${index}:${n}:${filters}:${+temporal}|`;
+      let map = this.maps[index];
+      if (!map || !matchesMapLayout(map, n, temporal, filters)) {
+        this.release(index);
+        let texture: TextureId | undefined;
+        if (!temporal || filters > 0) {
+          const allocation = this.assets.createTexture({
+            width: outputSize,
+            height: outputSize,
+            format: TEXTURE_FORMAT_RGBA16_FLOAT,
+            usage: this.usage,
+            label,
+          });
+          if (!allocation.ok) return allocation;
+          texture = allocation.value;
+        }
+        map = {
+          index,
+          label,
+          temporal,
+          filters,
+          outputSize,
+          texture,
+          settings,
+          data: new Float32Array(52),
+          phase: 0,
+          slot: undefined,
+          pending: undefined,
+          previous: undefined,
+        };
+        this.maps[index] = map;
+      }
+      map.settings = settings;
+      if (identity !== this.identity) {
+        map.phase = 0;
+        map.previous = undefined;
+      }
+      if (temporal) {
+        const slot = this.history(label, n, false);
+        if (!slot.ok) return slot;
+        map.slot = slot.value;
+      }
+    }
+    const atlas = this.updateSurfaceAtlas();
+    if (!atlas.ok) return atlas;
+    if (this.atlas) key += `atlas:${this.atlas.first}`;
+    this.identity = identity;
+    this.enabled = key.length > 0;
+    this.key = key;
+    return atlas;
+  }
+
+  private updateSurfaceAtlas(): Result<void, KernelError> {
+    const left = this.maps[0],
+      right = this.maps[1];
+    if (left && right && left.settings.surfaceStrength > 0 && right.settings.surfaceStrength > 0) {
+      const first = left.outputSize >= right.outputSize ? 0 : 1;
+      const width = left.outputSize + right.outputSize;
+      const height = Math.max(left.outputSize, right.outputSize);
+      if (!this.atlas || this.atlas.width !== width || this.atlas.height !== height) {
+        const result = this.assets.createTexture({
+          width,
+          height,
+          format: TEXTURE_FORMAT_RGBA16_FLOAT,
+          usage: 0x02 | 0x04,
+          label: 'cloud-shadow-surface-atlas',
+        });
+        if (!result.ok) return result;
+        this.releaseAtlas();
+        this.atlas = { texture: result.value, first, width, height };
+      }
+      this.atlas.first = first;
+    } else this.releaseAtlas();
+    return ok(undefined);
+  }
+
+  private releaseAtlas(): void {
+    if (this.atlas) this.assets.destroyTexture(this.atlas.texture);
+    this.atlas = undefined;
+  }
+
+  private source(
+    camera: CloudRgb,
+    index: MapIndex,
+    atmosphere: boolean,
+  ): KernelStandardCloudShadow | undefined {
+    const layer = this.context.layer,
+      map = this.maps[index];
+    if (!layer || !map) return;
+    const texture = map.texture ?? map.slot?.write;
+    const strength =
+      index === SKY_AO
+        ? 1
+        : atmosphere
+          ? map.settings.atmosphereStrength
+          : map.settings.surfaceStrength;
+    if (texture === undefined || !(strength > 0)) return;
+    return { ...projectCloudMap(layer, camera, map.settings, index), strength, texture };
+  }
+
+  readonly surface: KernelStandardCloudShadowSource = (camera) => {
+    if (!this.atlas) return this.source(camera, 0, false) ?? this.source(camera, 1, false);
+    const first = this.source(camera, this.atlas.first, false);
+    const second = this.source(camera, this.atlas.first === 0 ? 1 : 0, false);
+    return first && second ? { ...first, texture: this.atlas.texture, second } : (first ?? second);
+  };
+  readonly atmosphere: KernelStandardCloudShadowSource = (camera, index: MapIndex = 0) =>
+    this.source(camera, index, true);
+
+  private installSurfaceAtlas(
+    builder: Graph,
+    targets: KernelPipelineTargets,
+  ): Result<void, KernelError> {
+    const atlas = this.atlas;
+    if (!atlas) return ok(undefined);
+    const { width, height, first } = atlas;
+    const target = builder.importTexture(
+      'cloud-shadow-surface-atlas',
+      { format: 'rgba16float', width, height },
+      () => this.atlas?.texture as TextureId,
+    );
+    if (!target.ok) return target;
+    for (const index of [0, 1]) {
+      const source = targets.extras?.[mapKey(index as MapIndex)];
+      if (!source) continue;
+      const size = index === first ? height : width - height;
+      const pass = builder.addCopyTexturePass(`cloud-shadow-copy-${index}`, {
+        source,
+        destination: target.value,
+        width: size,
+        height: size,
+        origin: () => ({ srcX: 0, srcY: 0, dstX: index === first ? 0 : height, dstY: 0 }),
+      });
+      if (!pass.ok) return pass;
+    }
+    return ok(undefined);
+  }
+
+  pack(out: Float32Array, at: number, index: number, frame: Frame): void {
+    const map = this.maps[index];
+    const layer = this.context.layer;
+    if (!map || !layer) return;
+    const projection =
+      map.pending ?? projectCloudMap(layer, cloudEye(frame), map.settings, map.index);
+    packProjection(out, at, projection);
+  }
+
+  private prepare(map: CloudMap, frame: Frame): void {
+    const layer = this.context.layer as CloudKernelLayer;
+    const current = projectCloudMap(layer, cloudEye(frame), map.settings, map.index);
+    const { settings, data, phase, previous } = map;
+    map.pending = current;
+    packProjection(data, 0, current);
+    data[32] = settings.resolution;
+    data[33] = current.samples;
+    data[34] = settings.strength;
+    data[35] = settings.biasMeters * 0.001;
+    data[36] = map.temporal ? 2 : 1;
+    data[37] = +(phase === 1 || phase === 2);
+    data[38] = +(phase === 1 || phase === 3);
+    data[39] = 0;
+    data[40] = layer.rendering.shadowTemporalNewFrameWeight;
+    data[42] = settings.aperture;
+    data[43] = layer.bottomMeters / settings.extentMeters;
+    if (!map.temporal) return;
+    const slot = this.history(map.label, settings.resolution, true);
+    if (!slot.ok) return;
+    map.slot = slot.value;
+    if (!previous || !slot.value.historyValid) return;
+    packProjection(data, 16, previous);
+    const cut = (layer.rendering.shadowTemporalLightRotationCutDegrees * Math.PI) / 180;
+    data[39] = +(dot(current.directionToLight, previous.directionToLight) >= Math.cos(cut));
+    data[41] = +previous.anchor.some((v, i) => v !== current.anchor[i]);
+    data.set(current.lightPosition, 44);
+    data.set(previous.lightPosition, 48);
+  }
+
+  private installMap(
+    builder: Graph,
+    targets: KernelPipelineTargets,
+    index: MapIndex,
+  ): Result<void, KernelError> {
+    const map = this.maps[index];
+    if (!map) return ok(undefined);
+    // Read the current slot on every replay. The graph may survive a layer replacement.
+    const get = () => this.maps[index] as CloudMap;
+    const { label, temporal, filters, outputSize } = map;
+    const n = map.settings.resolution;
+    const desc = (size: number) => ({ format: 'rgba16float' as const, width: size, height: size });
+    const output = builder.importTexture(
+      label,
+      desc(outputSize),
+      () => (get().texture ?? get().slot?.write) as TextureId,
+    );
+    if (!output.ok) return output;
+    targets.setExtra?.(label, output.value);
+    const raw =
+      temporal || filters
+        ? builder.createTexture(`${label}-raw`, desc(temporal ? n >> 1 : n))
+        : output;
+    if (!raw.ok) return raw;
+    const shader = this.context.programs.raster(
+      'shadow.trace',
+      () =>
+        [
+          this.context.volumeWgsl('shadow'),
+          preprocessWgslDefines(CLOUD_SHADOW_FILTER_WGSL, new Set(['CLOUD_TRACE_SHADOW'])),
+          RENDER_WGSL_ASSETS['cloud/kernel/cloud-shadow-trace'],
+        ].join('\n'),
+      ['rgba16float'],
+      undefined,
+      'vs_main',
+      1,
+      TRACE_BINDINGS,
+    );
+    if (!shader.ok) return shader;
+    let bindings: BindingSetId;
+    const trace = builder.addRasterPass(`${label}-trace`, {
+      colorAttachments: [
+        { target: raw.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+      ],
+      prepare: (frame, res) => {
+        const current = get();
+        this.prepare(current, frame);
+        const set = res.beginBindingSet();
+        this.context.bindVolume(set, res, frame, 'shadow', current.pending?.lightPosition);
+        const slice = res.writeUniform(current.data);
+        bindings = set.bindUniformSlice(10, slice.offset, slice.length).finish();
+      },
+      encode: (pass) => pass.drawFullscreen(shader.value, bindings),
+    });
+    if (!trace.ok) return trace;
+    let source = raw.value;
+    if (temporal) {
+      const previous = builder.importTexture(
+        `${label}-previous`,
+        desc(n),
+        () => get().slot?.read as TextureId,
+      );
+      if (!previous.ok) return previous;
+      const next = filters
+        ? builder.importTexture(`${label}-current`, desc(n), () => get().slot?.write as TextureId)
+        : output;
+      if (!next.ok) return next;
+      const pass = this.filter(builder, get, source, next.value, n, 0, previous.value);
+      if (!pass.ok) return pass;
+      source = next.value;
+    }
+    for (let step = 1; step <= filters; step++) {
+      const size = index === SKY_AO ? n : n >> step;
+      const next =
+        step === filters ? output : builder.createTexture(`${label}-reduced-${step}`, desc(size));
+      if (!next.ok) return next;
+      const pass = this.filter(builder, get, source, next.value, size, step);
+      if (!pass.ok) return pass;
+      source = next.value;
+    }
+    return ok(undefined);
+  }
+
+  private filter(
+    builder: Graph,
+    get: () => CloudMap,
+    source: KernelGraphTextureHandle,
+    target: KernelGraphTextureHandle,
+    size: number,
+    step: number,
+    previous?: KernelGraphTextureHandle,
+  ): Result<void, KernelError> {
+    const map = get();
+    const ao = map.index === SKY_AO;
+    const kind = previous ? 'temporal' : ao ? 'hemisphere' : 'spatial';
+    const key = `shadow.${kind}`;
+    const code = () => {
+      const flags = new Set<string>();
+      if (previous) flags.add('CLOUD_SHADOW_TEMPORAL');
+      if (ao) flags.add('CLOUD_SKY_AO');
+      if (this.compute) flags.add('CLOUD_FILTER_COMPUTE');
+      return (
+        (this.compute ? '' : `${CLOUD_WGSL.frame}\n`) +
+        preprocessWgslDefines(CLOUD_SHADOW_FILTER_WGSL, flags)
+      );
+    };
+    const shader = this.compute
+      ? this.context.programs.compute(key, code)
+      : this.context.programs.raster(key, code, ['rgba16float']);
+    if (!shader.ok) return shader;
+    const reads = previous ? [source, previous] : [source];
+    let bindings: BindingSetId;
+    const prepare = (frame: Frame, res: KernelGraphFrameResources) => {
+      const set: BindingSetBuilder = res.beginBindingSet();
+      res.bindTexture(set, 11, source);
+      if (previous || ao) {
+        const slice = res.writeUniform(get().data);
+        set.bindUniformSlice(10, slice.offset, slice.length);
+        set.bindSampler(13, frame.postSampler);
+        if (previous) res.bindTexture(set, 12, previous);
+      }
+      if (this.compute) res.bindTexture(set, 14, target);
+      bindings = set.finish();
+    };
+    const name = `${map.label}-${kind}-${step}`;
+    const groups = Math.ceil(size / 8);
+    return this.compute
+      ? builder.addComputePass(name, {
+          textureReads: reads,
+          textureWrites: [target],
+          prepare,
+          encode: (pass) => pass.dispatch(shader.value, bindings, 0, 0, groups, groups, 1),
+        })
+      : builder.addRasterPass(name, {
+          reads,
+          colorAttachments: [
+            { target, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+          ],
+          prepare,
+          encode: (pass) => pass.drawFullscreen(shader.value, bindings),
+        });
+  }
+
+  readonly feature: KernelRenderFeature<Frame> = {
+    name: CLOUD_KERNEL_SHADOW_FEATURE,
+    stage: 'before-shadow',
+    enabled: false,
+    topologyKey: () => this.key,
+    install: (builder, targets) => {
+      for (const index of MAP_INDICES) {
+        const result = this.installMap(builder, targets, index);
+        if (!result.ok) return result;
+      }
+      const primary = targets.extras?.['cloud-shadow-0'];
+      if (primary !== undefined) targets.setExtra?.('kernel.cloud.shadow-map', primary);
+      return this.installSurfaceAtlas(builder, targets);
+    },
+    onFrameSubmitted: () => {
+      for (const map of this.maps)
+        if (map?.pending) {
+          map.previous = map.pending;
+          map.pending = undefined;
+          if (map.temporal) map.phase = (map.phase + 1) % 4;
+        }
+    },
+    onFrameDiscarded: () => {
+      for (const map of this.maps) if (map) map.pending = undefined;
+    },
+  };
+  dispose(): void {
+    this.releaseAtlas();
+    for (const index of MAP_INDICES) this.release(index);
+  }
 }

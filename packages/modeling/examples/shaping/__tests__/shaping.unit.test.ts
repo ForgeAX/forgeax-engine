@@ -1,5 +1,5 @@
 import { draft } from '@forgeax/engine-modeling/surface';
-import { type Model, sel } from '@forgeax/engine-modeling';
+import { type Model, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import {
   buildGradientPlate,

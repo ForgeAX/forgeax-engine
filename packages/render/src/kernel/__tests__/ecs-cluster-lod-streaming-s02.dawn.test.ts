@@ -10,6 +10,7 @@ import {
   decodeGeometryRoutingPixelReadback,
   validateSceneGeometryInventory,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Name, propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -62,6 +63,7 @@ describe.skipIf(SKIP_DAWN)(
     it('boots from FXCR root pack without full .clod, holds coarse span across B+A arrival & C request-pause / retry-x2 / upload-pending-confirm, switches atomically on C confirm with zero co-depth overdraw, falls back cleanly on B eviction, and fails closed on coarse+fine duplicate overlap', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 512,

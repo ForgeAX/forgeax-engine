@@ -1,4 +1,4 @@
-import { type Model, model } from '@forgeax/engine-modeling';
+import { type Model, model } from '@forgeax/engine-modeling/edit';
 import { type ThinHolePlan, thinHole } from '@forgeax/engine-modeling/recipes';
 
 /**

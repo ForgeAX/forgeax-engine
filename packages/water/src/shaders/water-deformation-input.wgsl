@@ -56,18 +56,20 @@ fn waterDeformationInput(
   var waveCount = 0u;
   var scaledVertexFlowMps = vertexFlowMPerSec;
 
-  if (bodyCount > 0u) {
-    let body = waterBodyData[min(bodyRenderIndex, bodyCount - 1u)];
-    let waveBody = waterBodyData[min(resolvedWaveBodyIndex, bodyCount - 1u)];
-    timeSeconds = waveBody.timeAndMask.x;
-    prevTimeSeconds = waveBody.timeAndMask.y;
+  if (bodyCount > 0u && bodyRenderIndex < bodyCount) {
+    let body = waterBodyData[bodyRenderIndex];
     waterInfoSlice = u32(max(body.header.x, 0));
     waterInfoEncoding = u32(max(body.header.w, 0));
-    waveFirst = u32(max(waveBody.header.y, 0));
-    waveCount = u32(max(waveBody.header.z, 0));
     if (body.depthsAndHeight.w > 0.0) {
       scaledVertexFlowMps = vertexFlowMPerSec * (body.depthsAndHeight.w / WATER_DEFAULT_MAX_FLOW_VELOCITY_MPS);
     }
+  }
+  if (bodyCount > 0u && resolvedWaveBodyIndex < bodyCount) {
+    let waveBody = waterBodyData[resolvedWaveBodyIndex];
+    timeSeconds = waveBody.timeAndMask.x;
+    prevTimeSeconds = waveBody.timeAndMask.y;
+    waveFirst = u32(max(waveBody.header.y, 0));
+    waveCount = u32(max(waveBody.header.z, 0));
   }
 
   return WaterDeformationInput(

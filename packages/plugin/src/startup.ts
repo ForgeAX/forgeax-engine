@@ -68,6 +68,7 @@ function observedTree(observed: ReadonlySet<Fiber>, root: Fiber, liveOnly = fals
 export interface PluginCleanupResult {
   readonly cleanup: 'completed' | 'timeout' | 'failed';
   readonly cause?: unknown;
+  readonly cleanupCause?: unknown;
 }
 
 function observeCleanupFailures(ctx: Context, accepts: (fiber: Fiber) => boolean) {
@@ -97,11 +98,16 @@ async function settlePluginDisposal(
   try {
     return await Promise.race([
       (async (): Promise<PluginCleanupResult> => {
+        // Inspect fibers already in FAILED state before disposal cancels pending parents/siblings.
+        const ordered = [
+          ...tree.filter((fiber) => fiber.state === 3),
+          ...tree.filter((fiber) => fiber.state !== 3),
+        ];
         await root.dispose();
         let cause: unknown;
         // Native await retains startup errors after disposal and joins any
         // remaining lifecycle work. Both belong inside the cleanup deadline.
-        for (const fiber of tree) {
+        for (const fiber of ordered) {
           try {
             await fiber.await();
           } catch (error) {
@@ -109,7 +115,13 @@ async function settlePluginDisposal(
           }
         }
         for (const [fiber, error] of failures) {
-          if (descendant(fiber, root)) return { cleanup: 'failed', cause: error };
+          if (descendant(fiber, root)) {
+            return {
+              cleanup: 'failed',
+              cause: cause ?? error,
+              ...(cause !== undefined && error !== cause ? { cleanupCause: error } : {}),
+            };
+          }
         }
         return { cleanup: 'completed', ...(cause === undefined ? {} : { cause }) };
       })(),

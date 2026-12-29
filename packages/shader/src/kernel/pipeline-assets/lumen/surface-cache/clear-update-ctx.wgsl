@@ -22,7 +22,8 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
     atomicStore(&ctx.card_tile_count, 0u);
     atomicStore(&ctx.light_tile_count, 0u);
     atomicStore(&ctx.shadow_trace_count, 0u);
-    ctx.pad0 = 0u;
+    atomicStore(&ctx.rad_probe_count, 0u);
+    atomicStore(&ctx.reserved_tile_count, 0u);
     // 4 indirect dispatch triplets at u32 offsets 0, 4, 8, 12 (byte offsets 0, 16, 32, 48).
     for (var i = 0u; i < 4u; i = i + 1u) {
       atomicStore(&sc_indirect_args_a[i * 4u + 0u], 0u);

@@ -15,7 +15,6 @@ export {
 } from './configuration-core';
 export {
   captureWebGpuStubProfile,
-  DEFAULT_WEBGPU_STUB_PROFILE,
   installedWebGpuStub,
   installWebGpuStub,
   type WebGpuStubProfile,
@@ -189,7 +188,6 @@ export {
   type WorldStreamingPluginOptions,
   type WorldStreamingService,
   WorldStreamingSet,
-  worldStreamingPlugin,
 } from './streaming/world-streaming-plugin';
 export { createTextureWorkspacePreview } from './texture-preview';
 export {

@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "ForgeaX View design tokens, themes, and reusable React components",
+  "description": "ForgeAX View design tokens, themes, and reusable React components",
   "sideEffects": [
     "./src/styles.css",
     "./src/styles/*.css"

@@ -31,7 +31,7 @@ vi.mock('node:child_process', async (importOriginal) => {
   };
 });
 
-import { currentLiveDevBuild, liveDevControl, startLiveDev } from '../live-dev.js';
+import { currentLiveDevBuild, liveDevControl, liveDevStatus, startLiveDev } from '../live-dev.js';
 import { inspectStartLock } from '../live-dev-owner.js';
 import { runUnifiedCli } from '../unified-cli.js';
 
@@ -759,4 +759,99 @@ describe('live command transport', () => {
       daemonFixture.entry = undefined;
     }
   });
+
+  it('includes --rhi-capture true in live-not-running guidance for rhi/capture', async () => {
+    const root = await project();
+    const result = await liveDevControl(root, 'rhi/capture');
+    expect(result).toMatchObject({
+      ok: false,
+      error: {
+        code: 'live-not-running',
+        hint: expect.stringContaining('--rhi-capture true'),
+        detail: {
+          operation: 'rhi/capture',
+          start: expect.arrayContaining(['--rhi-capture', 'true']),
+        },
+      },
+    });
+  });
+
+  it('reaps the spawned snapshot daemon on startup failure and omits misleading edit-source hints for read-only engine libraries', async () => {
+    const root = await project();
+    const runsDir = await project();
+    const prevRunsDir = process.env.FORGEAX_RUNS_DIR;
+    process.env.FORGEAX_RUNS_DIR = runsDir;
+    const { runStateDirectory } = await import('../run-snapshot.js');
+    const stateDir = runStateDirectory(root);
+    const entry = join(root, 'daemon-snapshot-fail.mjs');
+    await writeFile(
+      entry,
+      `
+      import { createServer } from 'node:http';
+      import { mkdir, writeFile } from 'node:fs/promises';
+      import { join } from 'node:path';
+      const root = process.argv[3], port = Number(process.argv[4]);
+      const stateDir = ${JSON.stringify(stateDir)};
+      const server = createServer((req, res) => {
+        res.setHeader('content-type', 'application/json');
+        if (req.url === '/stop') {
+          res.end(JSON.stringify({ ok: true, value: { root, phase: 'stopped' } }));
+          server.close(() => process.exit(0));
+          return;
+        }
+        res.end(JSON.stringify({
+          ok: true,
+          value: {
+            root,
+            phase: 'failed',
+            error: 'pack-source-output-invalid: one terminal dynamic Pack product for every source subject',
+            errorDetail: {
+              code: 'pack-source-output-invalid',
+              expected: 'one terminal dynamic Pack product for every source subject',
+              hint: 'rerun the bounded generation worklist and inspect its subject map',
+              detail: {
+                sourcePath: '/Users/test/.local/share/ForgeaX/runs/abc/dependencies/def/node_modules/@forgeax/engine/content/assets/checker.pack.ts',
+              },
+            },
+          },
+        }));
+      });
+      await new Promise(resolve => server.listen(port, '127.0.0.1', resolve));
+      await mkdir(stateDir, { recursive: true });
+      await writeFile(join(stateDir, 'session.json'), JSON.stringify({
+        root, endpoint: 'http://127.0.0.1:' + port, pid: process.pid,
+      }));
+      setTimeout(() => process.exit(1), 15000).unref();
+    `,
+    );
+    daemonFixture.entry = entry;
+    try {
+      const outcome = (await startLiveDev(root, { snapshot: true })) as {
+        ok: boolean;
+        error?: { code?: string; hint?: string };
+      };
+      expect(outcome.ok).toBe(false);
+      expect(outcome.error?.code).toBe('live-not-ready');
+      expect(outcome.error?.hint ?? '').not.toContain('Edit the failing source');
+      expect(outcome.error?.hint ?? '').not.toContain('dev reload');
+      const child = daemonFixture.children.at(-1);
+      expect(child).toBeDefined();
+      if (child && child.exitCode === null && child.signalCode === null) {
+        await Promise.race([
+          once(child, 'exit'),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('zombie snapshot daemon was not reaped')), 3000),
+          ),
+        ]);
+      }
+      expect(await liveDevStatus(root, { snapshot: true })).toMatchObject({
+        ok: true,
+        value: { phase: 'stopped' },
+      });
+    } finally {
+      daemonFixture.entry = undefined;
+      if (prevRunsDir === undefined) delete process.env.FORGEAX_RUNS_DIR;
+      else process.env.FORGEAX_RUNS_DIR = prevRunsDir;
+    }
+  }, 20_000);
 });

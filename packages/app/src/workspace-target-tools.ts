@@ -2,6 +2,7 @@ import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { Disabled, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import type { CanvasInputBoundary } from '@forgeax/engine-input';
 import type { Plugin } from '@forgeax/engine-plugin';
+import { definePlugin } from '@forgeax/engine-plugin/core';
 import type {
   RenderInspection,
   ViewportOutputInspection,
@@ -534,408 +535,419 @@ export const engineWorkspaceTargetToolsPlugin: Plugin.Object<{
   input?: CanvasInputBoundary;
   display?: { canvas: HTMLCanvasElement; app: App };
   gameReads?: () => Iterable<GameReadDef>;
-}> = {
-  name: 'forgeax:workspace-target-tools',
-  inject: ['world'],
-  provide: ['engineWorkspaceTargetTools'],
-  apply(ctx, options) {
-    if (!options?.targetId?.trim()) throw new TypeError('Target tools require a target identity');
-    const display = options.display;
-    const boundary = options.input;
-    const inspection = createObservationInspection(
-      ctx.world,
-      options.targetId,
-      () => ctx.get('assets', false) || undefined,
-    );
-    const assistanceOwner = {};
-    const editor =
-      display === undefined
-        ? undefined
-        : createWorkspaceEditorAssistance(ctx.world, options.targetId, display.canvas);
-    let available = true;
-    let ownsObservation = false;
-    let controlOwner: string | undefined;
-    const release = () => {
-      if (ownsObservation) options.observation?.release();
-      ownsObservation = false;
-      controlOwner = undefined;
-      options.input?.grantGame();
-    };
-    ctx.effect(() => () => {
-      available = false;
-      editor?.dispose();
-      release();
-      readEditorAssistance(ctx.world)?.releaseSelection(assistanceOwner);
-    });
-    const assertAvailable = () => {
-      requireWorkspaceCapability(
-        available,
-        'The target tools plugin is unavailable',
-        'Enable the Engine target tools plugin on this target and refresh its capabilities.',
+}> = /*#__PURE__*/ definePlugin(
+  {
+    id: 'forgeax.app.workspace.target-tools',
+    displayName: 'Workspace Target Tools',
+    realm: 'host',
+    tier: 'domain',
+    origin: 'engine',
+    summary: 'Optional workspace entity inspection, picking, and editor assistance tools.',
+  },
+  {
+    name: 'forgeax:workspace-target-tools',
+    inject: ['world'],
+    provide: ['engineWorkspaceTargetTools'],
+    apply(ctx, options) {
+      if (!options?.targetId?.trim()) throw new TypeError('Target tools require a target identity');
+      const display = options.display;
+      const boundary = options.input;
+      const inspection = createObservationInspection(
+        ctx.world,
+        options.targetId,
+        () => ctx.get('assets', false) || undefined,
       );
-    };
-    ctx.provide('engineWorkspaceTargetTools', {
-      ...(editor === undefined ? {} : { revokeConnection: editor.revoke }),
-      ...(editor === undefined
-        ? {}
-        : {
-            assistance: (request: EngineWorkspaceAssistanceRequest) => {
-              assertAvailable();
-              return editor.invoke(request);
-            },
-          }),
-      ...(display
-        ? {
-            pick({
-              x,
-              y,
-              granularity = 'bounds',
-              signal,
-              ...submitted
-            }: {
-              x: number;
-              y: number;
-              granularity?: EngineWorkspacePickGranularity;
-              frameId?: number;
-              deviceGeneration?: number;
-              viewIdentity?: string;
-              signal?: AbortSignal;
-            }) {
-              assertAvailable();
-              if (
-                granularity !== 'bounds' &&
-                granularity !== 'triangle' &&
-                granularity !== 'visible-entity'
-              )
-                throw new TypeError('Unsupported pick granularity');
-              signal?.throwIfAborted();
-              const canvas = display.canvas;
-              const frame = requirePickDisplayFrame(canvas, ctx.world.identity);
-              const helper = editor?.pick({ x, y, ...submitted });
-              const buildPickResult = (params: {
-                readonly frameId: number;
-                readonly deviceGeneration: number;
-                readonly viewIdentity: string;
-                readonly mapping: SubmittedDisplayMapping;
-                readonly scenePoint: { readonly x: number; readonly y: number };
-                readonly entityHandle: EntityHandle | null;
-                readonly configurationRevision?: number | undefined;
-                readonly publicationRevision?: number | undefined;
-                readonly helperKind?: string | undefined;
-              }): EngineWorkspacePickResult => {
-                const entityId =
-                  params.entityHandle === null
-                    ? null
-                    : `${options.targetId}:${ctx.world.identity}:${params.entityHandle}`;
-                const entityInfo: EngineWorkspacePickEntityIdentity | null =
-                  params.entityHandle === null
-                    ? null
-                    : {
-                        handle: params.entityHandle,
-                        index: unpackSlot(params.entityHandle),
-                        generation: unpackGen(params.entityHandle),
-                        name: observationEntityName(ctx.world, params.entityHandle) ?? null,
-                      };
-                const assetProvenance =
-                  params.entityHandle === null
-                    ? []
-                    : collectEntityAssetProvenance(
-                        ctx.world,
-                        ctx.get('assets', false) || undefined,
-                        params.entityHandle,
-                      );
-                const camera = params.mapping.camera;
-                return {
-                  targetId: options.targetId,
-                  worldId: ctx.world.identity,
-                  frameId: params.frameId,
-                  deviceGeneration: params.deviceGeneration,
-                  viewIdentity: params.viewIdentity,
-                  entityId,
-                  entity: entityInfo,
-                  granularity,
-                  objectIdentityAvailable: true,
-                  viewport: {
-                    width: params.mapping.width,
-                    height: params.mapping.height,
-                    canvasWidth: canvas.width,
-                    canvasHeight: canvas.height,
-                  },
-                  coordinates: {
-                    display: { x, y },
-                    scene: { x: params.scenePoint.x, y: params.scenePoint.y },
-                    normalized: {
-                      u: params.mapping.width > 0 ? x / params.mapping.width : 0,
-                      v: params.mapping.height > 0 ? y / params.mapping.height : 0,
+      const assistanceOwner = {};
+      const editor =
+        display === undefined
+          ? undefined
+          : createWorkspaceEditorAssistance(ctx.world, options.targetId, display.canvas);
+      let available = true;
+      let ownsObservation = false;
+      let controlOwner: string | undefined;
+      const release = () => {
+        if (ownsObservation) options.observation?.release();
+        ownsObservation = false;
+        controlOwner = undefined;
+        options.input?.grantGame();
+      };
+      ctx.effect(() => () => {
+        available = false;
+        editor?.dispose();
+        release();
+        readEditorAssistance(ctx.world)?.releaseSelection(assistanceOwner);
+      });
+      const assertAvailable = () => {
+        requireWorkspaceCapability(
+          available,
+          'The target tools plugin is unavailable',
+          'Enable the Engine target tools plugin on this target and refresh its capabilities.',
+        );
+      };
+      ctx.provide('engineWorkspaceTargetTools', {
+        ...(editor === undefined ? {} : { revokeConnection: editor.revoke }),
+        ...(editor === undefined
+          ? {}
+          : {
+              assistance: (request: EngineWorkspaceAssistanceRequest) => {
+                assertAvailable();
+                return editor.invoke(request);
+              },
+            }),
+        ...(display
+          ? {
+              pick({
+                x,
+                y,
+                granularity = 'bounds',
+                signal,
+                ...submitted
+              }: {
+                x: number;
+                y: number;
+                granularity?: EngineWorkspacePickGranularity;
+                frameId?: number;
+                deviceGeneration?: number;
+                viewIdentity?: string;
+                signal?: AbortSignal;
+              }) {
+                assertAvailable();
+                if (
+                  granularity !== 'bounds' &&
+                  granularity !== 'triangle' &&
+                  granularity !== 'visible-entity'
+                )
+                  throw new TypeError('Unsupported pick granularity');
+                signal?.throwIfAborted();
+                const canvas = display.canvas;
+                const frame = requirePickDisplayFrame(canvas, ctx.world.identity);
+                const helper = editor?.pick({ x, y, ...submitted });
+                const buildPickResult = (params: {
+                  readonly frameId: number;
+                  readonly deviceGeneration: number;
+                  readonly viewIdentity: string;
+                  readonly mapping: SubmittedDisplayMapping;
+                  readonly scenePoint: { readonly x: number; readonly y: number };
+                  readonly entityHandle: EntityHandle | null;
+                  readonly configurationRevision?: number | undefined;
+                  readonly publicationRevision?: number | undefined;
+                  readonly helperKind?: string | undefined;
+                }): EngineWorkspacePickResult => {
+                  const entityId =
+                    params.entityHandle === null
+                      ? null
+                      : `${options.targetId}:${ctx.world.identity}:${params.entityHandle}`;
+                  const entityInfo: EngineWorkspacePickEntityIdentity | null =
+                    params.entityHandle === null
+                      ? null
+                      : {
+                          handle: params.entityHandle,
+                          index: unpackSlot(params.entityHandle),
+                          generation: unpackGen(params.entityHandle),
+                          name: observationEntityName(ctx.world, params.entityHandle) ?? null,
+                        };
+                  const assetProvenance =
+                    params.entityHandle === null
+                      ? []
+                      : collectEntityAssetProvenance(
+                          ctx.world,
+                          ctx.get('assets', false) || undefined,
+                          params.entityHandle,
+                        );
+                  const camera = params.mapping.camera;
+                  return {
+                    targetId: options.targetId,
+                    worldId: ctx.world.identity,
+                    frameId: params.frameId,
+                    deviceGeneration: params.deviceGeneration,
+                    viewIdentity: params.viewIdentity,
+                    entityId,
+                    entity: entityInfo,
+                    granularity,
+                    objectIdentityAvailable: true,
+                    viewport: {
+                      width: params.mapping.width,
+                      height: params.mapping.height,
+                      canvasWidth: canvas.width,
+                      canvasHeight: canvas.height,
                     },
-                    customDisplayMapping: params.mapping.mapDisplayToScene !== undefined,
-                  },
-                  ...(camera === undefined
-                    ? {}
-                    : {
-                        camera: {
-                          projection: camera.projection,
-                          far: camera.far,
-                          viewMatrix: Array.from(camera.viewMatrix),
-                          projectionMatrix: Array.from(camera.projectionMatrix),
-                        },
-                      }),
-                  ...(params.configurationRevision === undefined
-                    ? {}
-                    : { configurationRevision: params.configurationRevision }),
-                  ...(params.publicationRevision === undefined
-                    ? {}
-                    : { publicationRevision: params.publicationRevision }),
-                  ...(params.helperKind === undefined ? {} : { helper: params.helperKind }),
-                  ...(assetProvenance.length > 0 ? { assetProvenance } : {}),
+                    coordinates: {
+                      display: { x, y },
+                      scene: { x: params.scenePoint.x, y: params.scenePoint.y },
+                      normalized: {
+                        u: params.mapping.width > 0 ? x / params.mapping.width : 0,
+                        v: params.mapping.height > 0 ? y / params.mapping.height : 0,
+                      },
+                      customDisplayMapping: params.mapping.mapDisplayToScene !== undefined,
+                    },
+                    ...(camera === undefined
+                      ? {}
+                      : {
+                          camera: {
+                            projection: camera.projection,
+                            far: camera.far,
+                            viewMatrix: Array.from(camera.viewMatrix),
+                            projectionMatrix: Array.from(camera.projectionMatrix),
+                          },
+                        }),
+                    ...(params.configurationRevision === undefined
+                      ? {}
+                      : { configurationRevision: params.configurationRevision }),
+                    ...(params.publicationRevision === undefined
+                      ? {}
+                      : { publicationRevision: params.publicationRevision }),
+                    ...(params.helperKind === undefined ? {} : { helper: params.helperKind }),
+                    ...(assetProvenance.length > 0 ? { assetProvenance } : {}),
+                  };
                 };
-              };
-              const resolveScenePoint = (
-                mapping: SubmittedDisplayMapping,
-                fallback?: { readonly x: number; readonly y: number },
-              ) => {
-                if (fallback !== undefined) return fallback;
-                const point = { x, y };
-                displayToScenePixel(point, mapping, x, y);
-                return point;
-              };
-              if (helper?.action !== undefined) {
-                const helperMapping = helper.frame.displayMapping ?? frame.displayMapping;
-                if (helperMapping === undefined)
-                  throw new EngineWorkspaceError(
-                    'engine-workspace-frame-unavailable',
-                    'A submitted display mapping',
-                  );
-                return buildPickResult({
-                  frameId: helper.frame.frameId,
-                  deviceGeneration: helper.frame.deviceGeneration,
-                  viewIdentity: helper.viewIdentity ?? submitted.viewIdentity ?? 'primary',
-                  mapping: helperMapping,
-                  scenePoint: helper.point,
-                  entityHandle: helper.action.entity,
-                  configurationRevision: helper.frame.configurationRevision,
-                  helperKind: helper.action.kind,
-                });
-              }
-              const matched = helper?.frame ?? frame;
-              const mapping = matched.displayMapping;
-              if (mapping?.camera === undefined)
-                throw new EngineWorkspaceError(
-                  'engine-workspace-frame-unavailable',
-                  'A submitted camera mapping',
-                );
-              const viewIdentity = helper?.viewIdentity ?? submitted.viewIdentity ?? 'primary';
-              const scenePoint = resolveScenePoint(mapping, helper?.point);
-              if (granularity === 'visible-entity') {
-                const unavailable = (reason: string) =>
-                  new EngineWorkspaceError(
-                    'engine-workspace-capability-unavailable',
-                    'GPU picking for the submitted view',
-                    'Wait for an eligible frame or explicitly request geometry picking.',
-                    { reason },
-                  );
-                const request = display.app.renderer.requestViewportHit?.(
-                  {
-                    x,
-                    y,
-                    width: canvas.width,
-                    height: canvas.height,
-                    afterFrameId: matched.frameId,
-                    worldIdentity: ctx.world.identity,
-                    deviceGeneration: matched.deviceGeneration,
-                  },
-                  signal,
-                );
-                if (request === undefined) throw unavailable('renderer');
-                return request.then((result) => {
-                  assertAvailable();
-                  signal?.throwIfAborted();
-                  const current = readBrowserFrameSubmitted(canvas);
-                  const currentMapping = current?.displayMapping;
-                  if (
-                    result.kind === 'stale' ||
-                    current?.worldIdentity !== matched.worldIdentity ||
-                    current?.deviceGeneration !== matched.deviceGeneration ||
-                    current.configurationRevision !== matched.configurationRevision ||
-                    canvas.width !== mapping.width ||
-                    canvas.height !== mapping.height ||
-                    currentMapping === undefined ||
-                    currentMapping.width !== mapping.width ||
-                    currentMapping.height !== mapping.height
-                  )
+                const resolveScenePoint = (
+                  mapping: SubmittedDisplayMapping,
+                  fallback?: { readonly x: number; readonly y: number },
+                ) => {
+                  if (fallback !== undefined) return fallback;
+                  const point = { x, y };
+                  displayToScenePixel(point, mapping, x, y);
+                  return point;
+                };
+                if (helper?.action !== undefined) {
+                  const helperMapping = helper.frame.displayMapping ?? frame.displayMapping;
+                  if (helperMapping === undefined)
                     throw new EngineWorkspaceError(
                       'engine-workspace-frame-unavailable',
-                      'The same view, World and device throughout GPU picking',
-                      'Wait for a current frame and pick again.',
-                      { reason: result.kind === 'stale' ? result.reason : 'frame-identity' },
-                    );
-                  if (result.kind === 'unavailable') throw unavailable(result.reason);
-                  const entityHandle =
-                    result.entity === null ? null : (result.entity as EntityHandle);
-                  if (entityHandle !== null)
-                    observationEntity(
-                      ctx.world,
-                      `${options.targetId}:${ctx.world.identity}:${entityHandle}`,
-                      options.targetId,
+                      'A submitted display mapping',
                     );
                   return buildPickResult({
-                    frameId: result.frameId,
-                    deviceGeneration: current.deviceGeneration,
-                    viewIdentity,
-                    mapping: currentMapping,
-                    scenePoint: resolveScenePoint(currentMapping),
-                    entityHandle,
-                    configurationRevision: current.configurationRevision,
-                    publicationRevision: result.publicationRevision,
+                    frameId: helper.frame.frameId,
+                    deviceGeneration: helper.frame.deviceGeneration,
+                    viewIdentity: helper.viewIdentity ?? submitted.viewIdentity ?? 'primary',
+                    mapping: helperMapping,
+                    scenePoint: helper.point,
+                    entityHandle: helper.action.entity,
+                    configurationRevision: helper.frame.configurationRevision,
+                    helperKind: helper.action.kind,
                   });
-                });
-              }
-              let entityHandle: EntityHandle | null;
-              if (granularity === 'triangle') {
-                const result = pickTriangleDisplay(
-                  ctx.world,
-                  x,
-                  y,
-                  mapping,
-                  canvas.width,
-                  canvas.height,
-                );
-                if (result.status === 'unavailable')
-                  throw new EngineWorkspaceError(
-                    'engine-workspace-capability-unavailable',
-                    'CPU triangle geometry for the exact display ray',
-                    'Wait for supported current mesh geometry or request bounds picking.',
-                    { reason: result.reason, entities: result.entities },
-                  );
-                entityHandle = result.status === 'hit' ? (result.hit.entity as EntityHandle) : null;
-              } else {
-                const result = pickDisplay(ctx.world, x, y, mapping, canvas.width, canvas.height);
-                entityHandle = result ? (result.entity as EntityHandle) : null;
-              }
-              return buildPickResult({
-                frameId: matched.frameId,
-                deviceGeneration: matched.deviceGeneration,
-                viewIdentity,
-                mapping,
-                scenePoint,
-                entityHandle,
-                configurationRevision: matched.configurationRevision,
-              });
-            },
-            highlight(input: { entityId?: string }) {
-              assertAvailable();
-              if (input.entityId === undefined)
-                readEditorAssistance(ctx.world)?.releaseSelection(assistanceOwner);
-              else {
-                const entity = observationEntity(ctx.world, input.entityId, options.targetId);
-                const assistance = editorAssistance(ctx.world);
-                assistance.configure({ enabled: true, camera: undefined }).unwrap();
-                assistance.select([entity], undefined, assistanceOwner).unwrap();
-              }
-              editor?.observe();
-              return { entityId: input.entityId ?? null };
-            },
-            viewportOutput: {
-              get(): ViewportOutputInspection {
-                assertAvailable();
-                return (
-                  display.app.renderer.getViewportOutput?.() ??
-                  defaultViewportOutputInspection(false)
-                );
-              },
-              set(input: { mode: ViewportOutputMode }): ViewportOutputInspection {
-                assertAvailable();
-                if (!isViewportOutputMode(input.mode))
-                  throw new TypeError(`Unsupported viewport output mode: ${String(input.mode)}`);
-                const setter = display.app.renderer.setViewportOutput;
-                if (setter === undefined)
-                  throw new EngineWorkspaceError(
-                    'engine-workspace-capability-unavailable',
-                    'Viewport output visualization tools',
-                  );
-                const result = setter.call(display.app.renderer, input.mode);
-                if (!result.ok) throw result.error;
-                return result.value;
-              },
-            },
-          }
-        : {}),
-      ...(boundary
-        ? {
-            control: {
-              mode: () =>
-                boundary.owner() === 'game' ? ('player' as const) : ('observer' as const),
-              set(input: { mode: 'player' | 'observer'; connectionId?: string }) {
-                assertAvailable();
-                if (ownsObservation && controlOwner !== input.connectionId)
-                  throw new EngineWorkspaceError(
-                    'engine-workspace-target-busy',
-                    'The current observation control owner',
-                  );
-                if (input.mode === 'player') release();
-                else {
-                  requireWorkspaceCapability(options.observation, 'App observation');
-                  options.observation.camera.set({});
-                  ownsObservation = true;
-                  controlOwner = input.connectionId;
-                  boundary.revokeGame();
                 }
-                return { mode: input.mode, camera: options.observation?.camera.get() };
+                const matched = helper?.frame ?? frame;
+                const mapping = matched.displayMapping;
+                if (mapping?.camera === undefined)
+                  throw new EngineWorkspaceError(
+                    'engine-workspace-frame-unavailable',
+                    'A submitted camera mapping',
+                  );
+                const viewIdentity = helper?.viewIdentity ?? submitted.viewIdentity ?? 'primary';
+                const scenePoint = resolveScenePoint(mapping, helper?.point);
+                if (granularity === 'visible-entity') {
+                  const unavailable = (reason: string) =>
+                    new EngineWorkspaceError(
+                      'engine-workspace-capability-unavailable',
+                      'GPU picking for the submitted view',
+                      'Wait for an eligible frame or explicitly request geometry picking.',
+                      { reason },
+                    );
+                  const request = display.app.renderer.requestViewportHit?.(
+                    {
+                      x,
+                      y,
+                      width: canvas.width,
+                      height: canvas.height,
+                      afterFrameId: matched.frameId,
+                      worldIdentity: ctx.world.identity,
+                      deviceGeneration: matched.deviceGeneration,
+                    },
+                    signal,
+                  );
+                  if (request === undefined) throw unavailable('renderer');
+                  return request.then((result) => {
+                    assertAvailable();
+                    signal?.throwIfAborted();
+                    const current = readBrowserFrameSubmitted(canvas);
+                    const currentMapping = current?.displayMapping;
+                    if (
+                      result.kind === 'stale' ||
+                      current?.worldIdentity !== matched.worldIdentity ||
+                      current?.deviceGeneration !== matched.deviceGeneration ||
+                      current.configurationRevision !== matched.configurationRevision ||
+                      canvas.width !== mapping.width ||
+                      canvas.height !== mapping.height ||
+                      currentMapping === undefined ||
+                      currentMapping.width !== mapping.width ||
+                      currentMapping.height !== mapping.height
+                    )
+                      throw new EngineWorkspaceError(
+                        'engine-workspace-frame-unavailable',
+                        'The same view, World and device throughout GPU picking',
+                        'Wait for a current frame and pick again.',
+                        { reason: result.kind === 'stale' ? result.reason : 'frame-identity' },
+                      );
+                    if (result.kind === 'unavailable') throw unavailable(result.reason);
+                    const entityHandle =
+                      result.entity === null ? null : (result.entity as EntityHandle);
+                    if (entityHandle !== null)
+                      observationEntity(
+                        ctx.world,
+                        `${options.targetId}:${ctx.world.identity}:${entityHandle}`,
+                        options.targetId,
+                      );
+                    return buildPickResult({
+                      frameId: result.frameId,
+                      deviceGeneration: current.deviceGeneration,
+                      viewIdentity,
+                      mapping: currentMapping,
+                      scenePoint: resolveScenePoint(currentMapping),
+                      entityHandle,
+                      configurationRevision: current.configurationRevision,
+                      publicationRevision: result.publicationRevision,
+                    });
+                  });
+                }
+                let entityHandle: EntityHandle | null;
+                if (granularity === 'triangle') {
+                  const result = pickTriangleDisplay(
+                    ctx.world,
+                    x,
+                    y,
+                    mapping,
+                    canvas.width,
+                    canvas.height,
+                  );
+                  if (result.status === 'unavailable')
+                    throw new EngineWorkspaceError(
+                      'engine-workspace-capability-unavailable',
+                      'CPU triangle geometry for the exact display ray',
+                      'Wait for supported current mesh geometry or request bounds picking.',
+                      { reason: result.reason, entities: result.entities },
+                    );
+                  entityHandle =
+                    result.status === 'hit' ? (result.hit.entity as EntityHandle) : null;
+                } else {
+                  const result = pickDisplay(ctx.world, x, y, mapping, canvas.width, canvas.height);
+                  entityHandle = result ? (result.entity as EntityHandle) : null;
+                }
+                return buildPickResult({
+                  frameId: matched.frameId,
+                  deviceGeneration: matched.deviceGeneration,
+                  viewIdentity,
+                  mapping,
+                  scenePoint,
+                  entityHandle,
+                  configurationRevision: matched.configurationRevision,
+                });
               },
-              revoke(connectionId: string) {
-                if (controlOwner === connectionId) release();
+              highlight(input: { entityId?: string }) {
+                assertAvailable();
+                if (input.entityId === undefined)
+                  readEditorAssistance(ctx.world)?.releaseSelection(assistanceOwner);
+                else {
+                  const entity = observationEntity(ctx.world, input.entityId, options.targetId);
+                  const assistance = editorAssistance(ctx.world);
+                  assistance.configure({ enabled: true, camera: undefined }).unwrap();
+                  assistance.select([entity], undefined, assistanceOwner).unwrap();
+                }
+                editor?.observe();
+                return { entityId: input.entityId ?? null };
               },
+              viewportOutput: {
+                get(): ViewportOutputInspection {
+                  assertAvailable();
+                  return (
+                    display.app.renderer.getViewportOutput?.() ??
+                    defaultViewportOutputInspection(false)
+                  );
+                },
+                set(input: { mode: ViewportOutputMode }): ViewportOutputInspection {
+                  assertAvailable();
+                  if (!isViewportOutputMode(input.mode))
+                    throw new TypeError(`Unsupported viewport output mode: ${String(input.mode)}`);
+                  const setter = display.app.renderer.setViewportOutput;
+                  if (setter === undefined)
+                    throw new EngineWorkspaceError(
+                      'engine-workspace-capability-unavailable',
+                      'Viewport output visualization tools',
+                    );
+                  const result = setter.call(display.app.renderer, input.mode);
+                  if (!result.ok) throw result.error;
+                  return result.value;
+                },
+              },
+            }
+          : {}),
+        ...(boundary
+          ? {
+              control: {
+                mode: () =>
+                  boundary.owner() === 'game' ? ('player' as const) : ('observer' as const),
+                set(input: { mode: 'player' | 'observer'; connectionId?: string }) {
+                  assertAvailable();
+                  if (ownsObservation && controlOwner !== input.connectionId)
+                    throw new EngineWorkspaceError(
+                      'engine-workspace-target-busy',
+                      'The current observation control owner',
+                    );
+                  if (input.mode === 'player') release();
+                  else {
+                    requireWorkspaceCapability(options.observation, 'App observation');
+                    options.observation.camera.set({});
+                    ownsObservation = true;
+                    controlOwner = input.connectionId;
+                    boundary.revokeGame();
+                  }
+                  return { mode: input.mode, camera: options.observation?.camera.get() };
+                },
+                revoke(connectionId: string) {
+                  if (controlOwner === connectionId) release();
+                },
+              },
+            }
+          : {}),
+        tree(input) {
+          assertAvailable();
+          return inspection.tree(input);
+        },
+        focus(input) {
+          assertAvailable();
+          if (options.input?.owner() === 'game')
+            throw new EngineWorkspaceError(
+              'engine-workspace-control-required',
+              'Eject before controlling the game camera',
+            );
+          const entity = observationEntity(ctx.world, input.entityId, options.targetId);
+          requireWorkspaceCapability(
+            options.observation,
+            'Observation is unavailable on this target',
+          );
+          const result = options.observation.focus({ entity });
+          ownsObservation = true;
+          return result;
+        },
+        inspect(input) {
+          assertAvailable();
+          input.signal?.throwIfAborted();
+          const entity = inspection.inspect(input);
+          if (display?.app.world !== ctx.world) return entity;
+          const gameObservations =
+            options.gameReads === undefined ? [] : inspectGameReads(options.gameReads(), entity);
+          input.signal?.throwIfAborted();
+          assertAvailable();
+          if (display.app.world !== ctx.world)
+            throw new EngineWorkspaceError(
+              'engine-workspace-target-stale',
+              'The same App World after the inspection',
+            );
+          const observed = gameObservations.length ? { ...entity, gameObservations } : entity;
+          if (!entity.components.some((component) => component.name === 'VolumetricCloudLayer'))
+            return observed;
+          const renderer = display.app.renderer.inspect({ fields: ['frame', 'cloudLayer'] });
+          return {
+            ...observed,
+            rendererObservation: {
+              targetId: options.targetId,
+              worldId: ctx.world.identity,
+              frame: renderer.frame,
+              ...(renderer.cloudLayer === undefined ? {} : { cloudLayer: renderer.cloudLayer }),
             },
-          }
-        : {}),
-      tree(input) {
-        assertAvailable();
-        return inspection.tree(input);
-      },
-      focus(input) {
-        assertAvailable();
-        if (options.input?.owner() === 'game')
-          throw new EngineWorkspaceError(
-            'engine-workspace-control-required',
-            'Eject before controlling the game camera',
-          );
-        const entity = observationEntity(ctx.world, input.entityId, options.targetId);
-        requireWorkspaceCapability(
-          options.observation,
-          'Observation is unavailable on this target',
-        );
-        const result = options.observation.focus({ entity });
-        ownsObservation = true;
-        return result;
-      },
-      inspect(input) {
-        assertAvailable();
-        input.signal?.throwIfAborted();
-        const entity = inspection.inspect(input);
-        if (display?.app.world !== ctx.world) return entity;
-        const gameObservations =
-          options.gameReads === undefined ? [] : inspectGameReads(options.gameReads(), entity);
-        input.signal?.throwIfAborted();
-        assertAvailable();
-        if (display.app.world !== ctx.world)
-          throw new EngineWorkspaceError(
-            'engine-workspace-target-stale',
-            'The same App World after the inspection',
-          );
-        const observed = gameObservations.length ? { ...entity, gameObservations } : entity;
-        if (!entity.components.some((component) => component.name === 'VolumetricCloudLayer'))
-          return observed;
-        const renderer = display.app.renderer.inspect({ fields: ['frame', 'cloudLayer'] });
-        return {
-          ...observed,
-          rendererObservation: {
-            targetId: options.targetId,
-            worldId: ctx.world.identity,
-            frame: renderer.frame,
-            ...(renderer.cloudLayer === undefined ? {} : { cloudLayer: renderer.cloudLayer }),
-          },
-        };
-      },
-    });
+          };
+        },
+      });
+    },
   },
-};
+);

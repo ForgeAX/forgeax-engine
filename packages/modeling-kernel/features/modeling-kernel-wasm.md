@@ -9,7 +9,7 @@
 Consumer games author meshes through `@forgeax/engine/modeling` rather than invoking low-level protocol RPCs directly:
 
 ```ts
-import { model } from '@forgeax/engine/modeling';
+import { model } from '@forgeax/engine/modeling/edit';
 
 const m = model();
 void m;

@@ -117,6 +117,27 @@ const MESH_COMPONENTS = ['MeshFilter', 'MeshRenderer', 'Skin', 'Instances'] as c
 
 export { formatInspectorFieldLabel };
 
+export function inspectorEntityHasTransform(source: InspectorEntity | null | undefined): boolean {
+  return Boolean(source?.components.some(component => component.name === 'Transform'));
+}
+
+export function isRuntimeAssetGuid(guid: unknown): guid is string {
+  return typeof guid === 'string' && guid.startsWith('runtime:');
+}
+
+export function isRuntimeAssetReference(
+  reference: Partial<InspectorResourceReference> | null | undefined,
+): boolean {
+  if (!reference) return false;
+  if (isRuntimeAssetGuid(reference.guid)) return true;
+  return (reference.bindingSource as string | undefined) === 'runtime';
+}
+
+export function isRuntimeCatalogIdentityError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /asset-reference-catalog-identity-unavailable/i.test(message);
+}
+
 function quaternionDegrees(value: unknown): { x: number; y: number; z: number } | null {
   const components = Array.isArray(value) ? value : value && typeof value === 'object'
     ? ['x', 'y', 'z', 'w'].map(axis => (value as Record<string, unknown>)[axis]) : null;
@@ -189,9 +210,27 @@ export function inspectorEntityFromInspection(
     const projected = { ...inspectorResourceReference(value, kind, assets),
       ...(reference ? { slotName: reference.slotName, bindingSource: reference.origin, status: reference.status } : {}) };
     if (reference?.status !== 'resolved' || !reference.guid) return projected;
-    const asset = assets.find(asset => asset.guid.toLowerCase() === reference.guid!.toLowerCase() && (!reference.kind || asset.kind === reference.kind));
-    return { ...projected, guid: reference.guid, kind: asset?.kind ?? reference.kind ?? kind, asset,
-      inherited: reference.origin !== 'component', slotName: reference.slotName, status: asset ? reference.status : 'missing' };
+    const matchedAsset = assets.find(asset => asset.guid.toLowerCase() === reference.guid!.toLowerCase() && (!reference.kind || asset.kind === reference.kind));
+    const runtimeRef = isRuntimeAssetGuid(reference.guid) || (reference.origin as string | undefined) === 'runtime';
+    const resolvedKind = matchedAsset?.kind ?? reference.kind ?? kind;
+    const handle = typeof value === 'number' ? value : undefined;
+    const asset = matchedAsset ?? (runtimeRef
+      ? {
+          guid: reference.guid,
+          kind: resolvedKind,
+          name: handle !== undefined ? `Runtime ${resolvedKind} #${handle}` : `Runtime ${resolvedKind}`,
+          previewable: true,
+        }
+      : undefined);
+    return {
+      ...projected,
+      guid: reference.guid,
+      kind: resolvedKind,
+      asset,
+      inherited: reference.origin !== 'component',
+      slotName: reference.slotName,
+      status: asset ? reference.status : 'missing',
+    };
   };
   const materialReferences = references.filter(reference => reference.component === 'MeshRenderer' && reference.field === 'materials' && reference.index !== undefined);
   const slotCount = Math.max(overrides?.length ?? 0, ...materialReferences.map(reference => reference.index! + 1), 0);
@@ -338,27 +377,70 @@ export function inspectorGroupsForComponents(source: InspectorEntity, components
   return inspectorGroups(source).filter(group => inspectorSectionsForComponents(source, group, components).length > 0);
 }
 
+type LegacyCloudRuntimeFacts = {
+  readonly status?: unknown;
+  readonly resourceStage?: unknown;
+  readonly mode0?: {
+    readonly viewId?: unknown;
+    readonly deviceGeneration?: unknown;
+    readonly materialIdentity?: unknown;
+    readonly historyValid?: unknown;
+    readonly preparedPhase?: unknown;
+    readonly acceptedFrame?: unknown;
+    readonly acceptedPhase?: unknown;
+    readonly resetReasons?: unknown;
+  };
+};
+
+type NativeCloudViewFacts = {
+  readonly viewId?: unknown;
+  readonly frame?: unknown;
+  readonly path?: unknown;
+  readonly historyUsed?: unknown;
+  readonly programIdentity?: unknown;
+  readonly resetReasons?: unknown;
+};
+
 function cloudRuntimeSections(source: InspectorEntity): InspectorSection[] {
   const observation = source.raw.rendererObservation;
   const valid = observation !== undefined && typeof observation.targetId === 'string' && observation.targetId.length > 0
     && typeof observation.worldId === 'string' && observation.worldId.length > 0 && observation.targetId === source.raw.targetId
     && observation.worldId === source.raw.worldId;
-  const rows = valid ? Object.entries(observation.cloudLayer ?? {}).filter(([view, facts]) =>
-    facts.mode0?.viewId === view && facts.mode0.deviceGeneration === observation.frame.deviceGeneration) : [];
   const field = (key: string, rawValue: unknown): InspectorField => ({key,label:formatInspectorFieldLabel(key),
     kind:'text',value:rawValue === undefined ? '' : Array.isArray(rawValue) ? JSON.stringify(rawValue) : String(rawValue),
     rawValue,...(rawValue === undefined ? {unavailable:true} : {})});
-  if (!rows.length) return [{key:'VolumetricCloudLayer.runtime',component:'VolumetricCloudLayer',
+  const sections: InspectorSection[] = [];
+  if (valid) {
+    for (const [view, raw] of Object.entries(observation.cloudLayer ?? {})) {
+      if (!raw || typeof raw !== 'object') continue;
+      if ('mode0' in raw) {
+        const facts = raw as LegacyCloudRuntimeFacts;
+        if (facts.mode0?.viewId !== view || facts.mode0.deviceGeneration !== observation.frame.deviceGeneration) continue;
+        sections.push({key:`VolumetricCloudLayer.runtime.${view}`,component:'VolumetricCloudLayer',
+          titleKey:'cloudRuntime',kind:'fields',defaultCollapsed:true,fields:[
+            field('runtimeViewId',view),field('runtimeFrame',observation.frame.frameId),
+            field('runtimeDeviceGeneration',observation.frame.deviceGeneration),field('runtimeStatus',facts.status),
+            field('runtimeResourceStage',facts.resourceStage),field('runtimeMaterialIdentity',facts.mode0.materialIdentity),
+            field('runtimeHistoryValid',facts.mode0.historyValid),field('runtimePreparedPhase',facts.mode0.preparedPhase),
+            field('runtimeAcceptedFrame',facts.mode0.acceptedFrame),field('runtimeAcceptedPhase',facts.mode0.acceptedPhase),
+            field('runtimeResetReasons',facts.mode0.resetReasons),
+          ]});
+      } else if ('viewId' in raw) {
+        const facts = raw as NativeCloudViewFacts;
+        if (facts.viewId !== view) continue;
+        sections.push({key:`VolumetricCloudLayer.runtime.${view}`,component:'VolumetricCloudLayer',
+          titleKey:'cloudRuntime',kind:'fields',defaultCollapsed:true,fields:[
+            field('runtimeViewId',view),field('runtimeFrame',facts.frame ?? observation.frame.frameId),
+            field('runtimeDeviceGeneration',observation.frame.deviceGeneration),field('runtimeStatus',facts.path),
+            field('runtimeMaterialIdentity',facts.programIdentity),field('runtimeHistoryValid',facts.historyUsed),
+            field('runtimeResetReasons',facts.resetReasons),
+          ]});
+      }
+    }
+  }
+  if (!sections.length) return [{key:'VolumetricCloudLayer.runtime',component:'VolumetricCloudLayer',
     titleKey:'cloudRuntime',kind:'fields',fields:[field('runtimeObservation',undefined)],defaultCollapsed:true}];
-  return rows.map(([view, facts]) => ({key:`VolumetricCloudLayer.runtime.${view}`,component:'VolumetricCloudLayer',
-    titleKey:'cloudRuntime',kind:'fields',defaultCollapsed:true,fields:[
-      field('runtimeViewId',view),field('runtimeFrame',observation!.frame.frameId),
-      field('runtimeDeviceGeneration',observation!.frame.deviceGeneration),field('runtimeStatus',facts.status),
-      field('runtimeResourceStage',facts.resourceStage),field('runtimeMaterialIdentity',facts.mode0?.materialIdentity),
-      field('runtimeHistoryValid',facts.mode0?.historyValid),field('runtimePreparedPhase',facts.mode0?.preparedPhase),
-      field('runtimeAcceptedFrame',facts.mode0?.acceptedFrame),field('runtimeAcceptedPhase',facts.mode0?.acceptedPhase),
-      field('runtimeResetReasons',facts.mode0?.resetReasons),
-    ]}));
+  return sections;
 }
 
 function cloudSections(component: InspectorComponent, source: InspectorEntity): InspectorSection[] {
@@ -424,7 +506,34 @@ export function compactInspectorTransform(field: InspectorField): InspectorField
     [axis, typeof value === 'number' && Number.isFinite(value) ? Number(value.toPrecision(6)) : value])) };
 }
 
+export function isBitmaskFieldKey(key: string): boolean {
+  return /mask|channels/i.test(key);
+}
+
+export function formatInspectorBitmask(value: number): string {
+  const unsigned = value >>> 0;
+  const hex = `0x${unsigned.toString(16).toUpperCase().padStart(8, '0')}`;
+  if (unsigned === 0xFFFFFFFF) return `${hex} (all 32)`;
+  if (unsigned === 0) return `${hex} (none)`;
+  const bits: number[] = [];
+  for (let bit = 0; bit < 32; bit += 1) {
+    if (((unsigned >>> bit) & 1) !== 0) bits.push(bit);
+  }
+  if (bits.length <= 4) return `${hex} (bits ${bits.join(', ')})`;
+  return `${hex} (${bits.length} bits)`;
+}
+
 export function compactInspectorDisplay(field: InspectorField): InspectorField {
+  if (
+    field.kind === 'number'
+    && typeof field.value === 'number'
+    && isBitmaskFieldKey(field.key)
+    && Number.isInteger(field.value)
+    && field.value >= 0
+    && field.value <= 0xFFFFFFFF
+  ) {
+    return { ...field, kind: 'text', value: formatInspectorBitmask(field.value) };
+  }
   const format = (value: unknown) => {
     if (typeof value !== 'number' || !Number.isFinite(value)) return value;
     const compact = Number.isInteger(value) ? value : Number(value.toPrecision(6));

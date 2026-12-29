@@ -1,6 +1,6 @@
 import { translateMatrix } from '@forgeax/engine/modeling/recipes';
-import { model, sel, type Model, type Tuple3 } from '@forgeax/engine/modeling';
-
+import { model, sel, type Model } from '@forgeax/engine/modeling/edit';
+import type { Tuple3 } from '@forgeax/engine/modeling';
 export interface ConvoyBinding { readonly tag: string; readonly joint: string }
 
 /** One paired part owns its bake identity and rigid binding in both sources. */

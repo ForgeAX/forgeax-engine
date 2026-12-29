@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { Zstd } from '@hpcc-js/wasm-zstd';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { _setZstdImporter, decompressZstd } from '../zstd.js';
+import { enableWasmZstdDecoder } from '../zstd-wasm.js';
 
 function join(...parts: Uint8Array[]): Uint8Array {
   const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
@@ -25,6 +26,10 @@ function rawFrame(bytes: Uint8Array, known = false): Uint8Array {
   }
   return join(...parts);
 }
+
+beforeEach(() => {
+  enableWasmZstdDecoder();
+});
 
 afterEach(() => {
   _setZstdImporter();

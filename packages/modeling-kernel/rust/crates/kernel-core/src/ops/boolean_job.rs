@@ -1238,7 +1238,7 @@ pub fn close_soup(
     positions: &[Vec3],
     eps: f64,
 ) -> CloseSoupResult {
-    let mut parent: Vec<usize> = (0..positions.len()).collect();
+    let parent: Vec<usize> = (0..positions.len()).collect();
     let find = |parent: &mut [usize], mut x: usize| -> usize {
         let mut r = x;
         while parent[r] != r {
@@ -1251,14 +1251,22 @@ pub fn close_soup(
         }
         r
     };
-    let mut collapsed = 0usize;
-    let mut loops: Vec<(Vec<usize>, usize)> = Vec::new();
-    let mut slivers = 0usize;
-    let mut inserted = 0usize;
+    let mut best_loops: Vec<(Vec<usize>, usize)> = Vec::new();
+    let mut best_slivers = 0usize;
+    let mut best_inserted = 0usize;
+    let mut best_collapsed = 0usize;
+    let mut best_open = usize::MAX;
+    let mut base_parent: Option<Vec<usize>> = None;
 
     for &radius in &[0.0, eps * 4.0, eps * 16.0] {
+        let mut iter_parent = if let Some(ref bp) = base_parent {
+            bp.clone()
+        } else {
+            parent.clone()
+        };
+        let mut iter_collapsed = 0usize;
         if radius > 0.0 {
-            let open = open_edges_of(&loops);
+            let open = open_edges_of(&best_loops);
             if open.is_empty() {
                 break;
             }
@@ -1288,34 +1296,52 @@ pub fn close_soup(
                     if d0 * d0 + d1 * d1 + d2 * d2 > r2 {
                         continue;
                     }
-                    let ra = find(&mut parent, a);
-                    let rb = find(&mut parent, b);
+                    let ra = find(&mut iter_parent, a);
+                    let rb = find(&mut iter_parent, b);
                     if ra != rb {
-                        parent[ra.max(rb)] = ra.min(rb);
-                        collapsed += 1;
+                        iter_parent[ra.max(rb)] = ra.min(rb);
+                        iter_collapsed += 1;
                     }
                 }
             }
         }
-        let (cleaned, sl) = clean_loops(ids, sources, positions, &mut parent, eps);
+        let (cleaned, sl) = clean_loops(ids, sources, positions, &mut iter_parent, eps);
         let raw_loops: Vec<Vec<usize>> = cleaned.iter().map(|(l, _)| l.clone()).collect();
         let (seg_loops, ins) = segment_insertions(raw_loops, positions, eps);
-        loops = seg_loops
+        let cur_loops: Vec<(Vec<usize>, usize)> = seg_loops
             .into_iter()
             .zip(cleaned.into_iter().map(|(_, s)| s))
             .collect();
-        slivers = sl;
-        inserted = ins;
-        if radius == 0.0 && open_edges_of(&loops).is_empty() {
-            break;
+        let cur_open = open_edges_of(&cur_loops).len();
+        if radius == 0.0 {
+            base_parent = Some(iter_parent);
+            best_loops = cur_loops;
+            best_slivers = sl;
+            best_inserted = ins;
+            best_collapsed = 0;
+            best_open = cur_open;
+            if best_open == 0 {
+                break;
+            }
+        } else if cur_open < best_open {
+            // Keep the best strictly improved seam closure so larger weld radii never worsen openings.
+            base_parent = Some(iter_parent);
+            best_loops = cur_loops;
+            best_slivers = sl;
+            best_inserted = ins;
+            best_collapsed += iter_collapsed;
+            best_open = cur_open;
+            if best_open == 0 {
+                break;
+            }
         }
     }
 
     CloseSoupResult {
-        loops,
-        slivers,
-        inserted,
-        collapsed,
+        loops: best_loops,
+        slivers: best_slivers,
+        inserted: best_inserted,
+        collapsed: best_collapsed,
     }
 }
 
@@ -1559,12 +1585,16 @@ fn assemble(
     })
 }
 
-const ATTEMPTS: [(f64, bool); 6] = [
+const ATTEMPTS: [(f64, bool); 10] = [
     (1.0, true),
     (0.25, true),
+    (0.0625, true),
+    (0.015625, true),
+    (0.00390625, true),
     (4.0, true),
     (1.0, false),
     (0.25, false),
+    (0.0625, false),
     (4.0, false),
 ];
 
@@ -1586,6 +1616,16 @@ pub fn run_boolean_job(
     let b = prepare_operand(mesh_b, 1, &mut sources)?;
     let mut originals = a.originals.clone();
     originals.extend(b.originals.iter().copied());
+    let max_coord = a
+        .components
+        .iter()
+        .chain(b.components.iter())
+        .flatten()
+        .flat_map(|poly| poly.points.iter())
+        .flatten()
+        .map(|c| c.abs())
+        .fold(1.0f64, f64::max);
+    let eps_floor = max_coord * 1e-12;
 
     let ops: Vec<BooleanJobOp> = if op == BooleanJobOp::Split {
         vec![BooleanJobOp::Difference, BooleanJobOp::Intersection]
@@ -1598,15 +1638,37 @@ pub fn run_boolean_job(
         let mut best: Option<BooleanOutputMesh> = None;
         let mut attempts = 0usize;
         for &(scale_f, settle) in &ATTEMPTS {
+            let scaled_eps = eps * scale_f;
+            if scaled_eps < eps_floor {
+                continue;
+            }
             attempts += 1;
             let (polys, tree_nodes, fragments) =
-                evaluate_single(&a, &b, sub_op, eps * scale_f, settle, &mut spent, work_budget)?;
-            let mut assembled = assemble(&polys, &originals, &sources, eps * scale_f, idx as u8)?;
+                evaluate_single(&a, &b, sub_op, scaled_eps, settle, &mut spent, work_budget)?;
+            let mut assembled = assemble(&polys, &originals, &sources, scaled_eps, idx as u8)?;
             assembled.metrics.tree_nodes = tree_nodes;
             assembled.metrics.fragments = fragments;
             assembled.metrics.attempts = attempts;
             let clean = assembled.metrics.open_edges == 0 && assembled.metrics.non_manifold == 0;
-            best = Some(assembled);
+            let is_better = match &best {
+                None => true,
+                Some(prev) => {
+                    let cur_key = (
+                        assembled.metrics.open_edges + assembled.metrics.non_manifold,
+                        assembled.metrics.collapsed,
+                        assembled.metrics.slivers,
+                    );
+                    let prev_key = (
+                        prev.metrics.open_edges + prev.metrics.non_manifold,
+                        prev.metrics.collapsed,
+                        prev.metrics.slivers,
+                    );
+                    cur_key < prev_key
+                }
+            };
+            if is_better {
+                best = Some(assembled);
+            }
             if clean {
                 break;
             }

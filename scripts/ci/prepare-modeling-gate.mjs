@@ -3,16 +3,16 @@ import { existsSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 /** Submodules the gate's install and build need beside packages/modeling. */
-export const GATE_SUBMODULES = ['tools/view', 'third_party/wgpu', 'third_party/blitz'];
+export const GATE_SUBMODULES = ['third_party/wgpu', 'third_party/blitz'];
 
 /** Exact failure text when the gate cannot run pnpm (child builds otherwise report only "failed <pkg>"). */
 export const PNPM_MISSING = 'pnpm not on PATH (use corepack shim)';
 
 /**
  * Local object sources for one submodule, most specific first: the root checkout's own
- * working copy or module directory, any other worktree's module directory, and for View
- * the separate forgeax-view clone. `--reference --dissociate` copies their objects
- * instead of downloading them, without leaving an alternate on a removable worktree.
+ * working copy or module directory, and any other worktree's module directory.
+ * `--reference --dissociate` copies their objects instead of downloading them, without
+ * leaving an alternate on a removable worktree.
  */
 export function submoduleReferences(path, { commonDir }) {
   // A working copy is a reference through its .git; a module directory through its HEAD.
@@ -28,15 +28,12 @@ export function submoduleReferences(path, { commonDir }) {
     names = readdirSync(worktrees).sort();
   } catch {}
   for (const name of names) candidates.push(gitDirectory(join(worktrees, name, 'modules', path)));
-  if (path === 'tools/view')
-    candidates.push(workingCopy(join(dirname(dirname(commonDir)), 'forgeax-view')));
   return candidates;
 }
 
 /**
- * Initialize every missing gate submodule: the root lockfile lists tools/view as an
- * importer, so a frozen install fails with ERR_PNPM_OUTDATED_LOCKFILE without it, and
- * the Engine build needs wgpu and blitz. Returns the failure hints (empty when ready).
+ * Initialize every missing gate submodule: the Engine build needs wgpu and blitz.
+ * Returns the failure hints (empty when ready).
  */
 export function ensureGateSubmodules({
   root,

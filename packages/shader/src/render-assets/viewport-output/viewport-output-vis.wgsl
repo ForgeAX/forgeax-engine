@@ -12,7 +12,7 @@ struct VisUniforms {
   depth_tuning: vec4<f32>,
   // x=aoChannel (0=r,1=g,2=b,3=a), y=hasRealAo (0/1), z=camPosX, w=camPosY
   ao_cam_xy: vec4<f32>,
-  // x=camPosZ, y=oneOverPreExposure (<=0 -> 1.0), z=0, w=0
+  // x=camPosZ, y=oneOverPreExposure (<=0 -> 1.0), z=spDownsampleFactor (<=0 -> 16.0), w=0
   cam_z_pad: vec4<f32>,
 };
 
@@ -66,6 +66,7 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
 @group(0) @binding(16) var<storage, read> rc_indir: array<u32>;
 @group(0) @binding(17) var<storage, read> rc_meta: array<RcProbeMeta>;
 @group(0) @binding(18) var t_lumen_rc_occ: texture_2d<f32>;
+@group(0) @binding(19) var t_gbuf_emissive: texture_2d<f32>;
 
 fn srgb_ch_to_linear(c: f32) -> f32 {
   let x = saturate(c);
@@ -316,8 +317,10 @@ fn glyph_pixel(ch: u32, gx: i32, gy: i32) -> bool {
   switch (ch) {
     case 65u: { bits = (2u << 12u) | (5u << 9u) | (7u << 6u) | (5u << 3u) | 5u; }
     case 66u: { bits = (6u << 12u) | (5u << 9u) | (6u << 6u) | (5u << 3u) | 6u; }
+    case 67u: { bits = (3u << 12u) | (4u << 9u) | (4u << 6u) | (4u << 3u) | 3u; }
     case 68u: { bits = (6u << 12u) | (5u << 9u) | (5u << 6u) | (5u << 3u) | 6u; }
     case 69u: { bits = (7u << 12u) | (4u << 9u) | (6u << 6u) | (4u << 3u) | 7u; }
+    case 70u: { bits = (7u << 12u) | (4u << 9u) | (6u << 6u) | (4u << 3u) | 4u; }
     case 71u: { bits = (3u << 12u) | (4u << 9u) | (5u << 6u) | (5u << 3u) | 3u; }
     case 72u: { bits = (5u << 12u) | (5u << 9u) | (7u << 6u) | (5u << 3u) | 5u; }
     case 73u: { bits = (7u << 12u) | (2u << 9u) | (2u << 6u) | (2u << 3u) | 7u; }
@@ -398,6 +401,56 @@ fn tile_label_char(tile_idx: u32, char_idx: i32) -> u32 {
   }
 }
 
+fn lumen_overview_label_char(tile_idx: u32, char_idx: i32, has_rc: bool) -> u32 {
+  switch (tile_idx) {
+    case 0u: {
+      if (char_idx == 0) { return 76u; }
+      if (char_idx == 1) { return 73u; }
+      if (char_idx == 2) { return 84u; }
+      return 0u;
+    }
+    case 1u: {
+      if (char_idx == 0) { return 71u; }
+      if (char_idx == 1) { return 73u; }
+      return 0u;
+    }
+    case 2u: {
+      if (char_idx == 0) { return 82u; }
+      if (char_idx == 1) { return 69u; }
+      if (char_idx == 2) { return 70u; }
+      if (char_idx == 3) { return 76u; }
+      return 0u;
+    }
+    default: {
+      if (has_rc) {
+        if (char_idx == 0) { return 82u; }
+        if (char_idx == 1) { return 67u; }
+        return 0u;
+      }
+      if (char_idx == 0) { return 83u; }
+      if (char_idx == 1) { return 80u; }
+      return 0u;
+    }
+  }
+}
+
+fn lumen_perf_cost_ramp(cost_in: f32) -> vec3<f32> {
+  let t = saturate(cost_in);
+  let c0 = vec3<f32>(0.08, 0.56, 0.32); // Low cost: rough Screen Probe reuse
+  let c1 = vec3<f32>(0.94, 0.78, 0.14); // Medium cost: glossy transition / adaptive probes
+  let c2 = vec3<f32>(0.96, 0.24, 0.12); // High cost: dedicated reflection rays
+  let c3 = vec3<f32>(0.95, 0.12, 0.72); // Peak cost: dedicated reflection + adaptive probe hot spot
+  var srgb = c3;
+  if (t < 0.35) {
+    srgb = mix(c0, c1, t / 0.35);
+  } else if (t < 0.72) {
+    srgb = mix(c1, c2, (t - 0.35) / 0.37);
+  } else {
+    srgb = mix(c2, c3, (t - 0.72) / 0.28);
+  }
+  return data_to_linear(srgb);
+}
+
 fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> vec3<f32> {
   let inv_pre_exp = select(1.0, u_vis.cam_z_pad.y, u_vis.cam_z_pad.y > 0.0);
   let lit_col = load_f32_uv(t_scene, sample_uv).rgb * inv_pre_exp;
@@ -414,11 +467,13 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
     // fill 100% of the viewport at 1:1 aspect ratio without vertical squashing.
     let sp_dims = vec2<i32>(textureDimensions(t_lumen_sp_oct, 0));
     let scene_dims = vec2<i32>(textureDimensions(t_scene, 0));
-    let grid_w = max(1, (scene_dims.x + 15) / 16);
+    let sp_ds_f = select(16.0, u_vis.cam_z_pad.z, u_vis.cam_z_pad.z > 0.5);
+    let sp_ds = max(1, i32(round(sp_ds_f)));
+    let grid_w = max(1, (scene_dims.x + sp_ds - 1) / sp_ds);
     var sp_px = clamp(vec2<i32>(floor(sample_uv * vec2<f32>(sp_dims))), vec2<i32>(0), sp_dims - vec2<i32>(1));
     if (sp_dims.x >= grid_w && sp_dims.y > 1) {
       let oct_res = f32(sp_dims.x) / f32(grid_w);
-      let uniform_px = sample_uv * vec2<f32>(scene_dims) * (oct_res / 16.0);
+      let uniform_px = sample_uv * vec2<f32>(scene_dims) * (oct_res / f32(sp_ds));
       sp_px = clamp(vec2<i32>(floor(uniform_px)), vec2<i32>(0), sp_dims - vec2<i32>(1));
     }
     let sp = textureLoad(t_lumen_sp_oct, sp_px, 0);
@@ -470,6 +525,9 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
   if (!valid) {
     if (mode == 10u || mode == 18u) {
       return aces_preview(lit_col * exp_mul);
+    }
+    if (mode == 21u) {
+      return aces_preview(lit_col * exp_mul) * 0.22;
     }
     return background_checker(screen_px);
   }
@@ -532,9 +590,8 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
       return data_to_linear(vec3<f32>(mat_ao));
     }
     case 8u: {
-      let max_diff = max(base_linear, vec3<f32>(0.02)) * 1.15;
-      let est_emissive = max(lit_col - max_diff, vec3<f32>(0.0));
-      return saturate(est_emissive);
+      let em = max(load_f32_uv(t_gbuf_emissive, sample_uv).rgb, vec3<f32>(0.0));
+      return aces_preview(em);
     }
     case 9u: {
       // Reverse-Z depth linearization: depth=1.0 at near, depth=0.0 at far.
@@ -629,6 +686,23 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
       }
       return aces_preview(rc_irr.rgb * 0.18 * exp_mul);
     }
+    case 21u: {
+      // Mode 21 (lumen-performance-overview): UE 5.9.0 LumenVisualize Performance Overview
+      // visualizing dedicated reflection ray tier (roughness/metallic) + Screen Probe adaptive/fast-update cost.
+      let refl_tier = saturate((0.40 - roughness) / 0.28);
+      let mirror_boost = select(0.0, 0.18, roughness <= 0.15 || metallic > 0.75);
+      let gi_geom = load_f32_uv(t_lumen_gi_geom, sample_uv);
+      let num_frames = floor(max(gi_geom.w, 0.0) / 32.0) * 0.25;
+      let history_churn = saturate(1.0 - num_frames / 8.0);
+      let d_rx = textureLoad(t_depth, clamp(d_px + vec2<i32>(1, 0), vec2<i32>(0), d_dims - vec2<i32>(1)), 0);
+      let d_ry = textureLoad(t_depth, clamp(d_px + vec2<i32>(0, 1), vec2<i32>(0), d_dims - vec2<i32>(1)), 0);
+      let depth_grad = max(abs(depth - d_rx), abs(depth - d_ry)) / max(depth, 1e-4);
+      let adaptive_cost = saturate(depth_grad * 12.0) * 0.35 + history_churn * 0.25;
+      let total_cost = saturate(refl_tier * 0.62 + mirror_boost + adaptive_cost);
+      let heat = lumen_perf_cost_ramp(total_cost);
+      let backdrop = aces_preview(lit_col * exp_mul) * 0.25;
+      return mix(backdrop, heat, 0.78);
+    }
     default: {
       return base_linear;
     }
@@ -639,6 +713,51 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let mode = u32(u_vis.mode_dims.x + 0.5);
   let screen_px = vec2<i32>(floor(in.pos.xy));
+
+  if (mode == 20u) {
+    // Mode 20 (lumen-overview): UE 5.9.0-style 2x2 composite overview
+    // (TL: Lit Scene, TR: Indirect GI, BL: Reflections, BR: Radiance Cache Surface / Screen Probes).
+    let grid = vec2<f32>(2.0, 2.0);
+    let scaled = in.uv * grid;
+    let tile_coord = clamp(vec2<u32>(floor(scaled)), vec2<u32>(0u), vec2<u32>(1u));
+    let local_uv = fract(scaled);
+    let tile_idx = tile_coord.y * 2u + tile_coord.x;
+    let has_rc = u_rc.params2.y != 0u;
+    var tile_mode: u32 = 0u;
+    if (tile_idx == 1u) {
+      tile_mode = 12u;
+    } else if (tile_idx == 2u) {
+      tile_mode = 13u;
+    } else if (tile_idx == 3u) {
+      tile_mode = select(14u, 18u, has_rc);
+    }
+    let out_size = vec2<f32>(max(u_vis.mode_dims.y, 1.0), max(u_vis.mode_dims.z, 1.0));
+    let tile_size = out_size / grid;
+    let tile_px = vec2<i32>(floor(local_uv * tile_size));
+    let tile_max = vec2<i32>(floor(tile_size));
+    if (tile_px.x <= 0 || tile_px.y <= 0 || tile_px.x >= tile_max.x - 1 || tile_px.y >= tile_max.y - 1) {
+      return vec4<f32>(data_to_linear(vec3<f32>(0.22, 0.25, 0.30)), 1.0);
+    }
+    var color = evaluate_channel(tile_mode, local_uv, screen_px);
+    let pill_x = tile_px.x - 6;
+    let pill_y = tile_px.y - 6;
+    if (pill_x >= 0 && pill_x < 36 && pill_y >= 0 && pill_y < 14) {
+      color = color * 0.22;
+      let tx = (pill_x - 3) / 2;
+      let ty = (pill_y - 2) / 2;
+      if (tx >= 0 && ty >= 0 && ty < 5) {
+        let char_idx = tx / 4;
+        let gx = tx % 4;
+        if (char_idx >= 0 && char_idx < 4 && gx < 3) {
+          let ch = lumen_overview_label_char(tile_idx, char_idx, has_rc);
+          if (ch != 0u && glyph_pixel(ch, gx, ty)) {
+            color = data_to_linear(vec3<f32>(0.96, 0.92, 0.55));
+          }
+        }
+      }
+    }
+    return vec4<f32>(color, 1.0);
+  }
 
   if (mode != 11u) {
     return vec4<f32>(evaluate_channel(mode, in.uv, screen_px), 1.0);

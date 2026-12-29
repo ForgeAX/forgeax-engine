@@ -155,7 +155,7 @@ it('retains concurrent work, bounds snapshots and coalesces source notifications
   preparation.close();
 });
 
-it('fences older generations and disposed sessions and retains failed work', () => {
+it('fences older generations and disposed sessions and clears active work on failure', () => {
   vi.useFakeTimers();
   const changed = vi.fn();
   const preparation = createWorkspacePreparation(changed);
@@ -173,7 +173,7 @@ it('fences older generations and disposed sessions and retains failed work', () 
     },
   });
   preparation.observe({ generation: 2, kind: 'stage', stage: 'failed' });
-  expect(preparation.read()).toMatchObject({ stage: 'failed', activeCount: 1 });
+  expect(preparation.read()).toMatchObject({ stage: 'failed', activeCount: 0, active: [] });
   const snapshot = preparation.read();
   preparation.close();
   preparation.observe({ generation: 3, kind: 'stage', stage: 'inventory' });

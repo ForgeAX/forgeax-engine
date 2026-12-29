@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 // Dawn WebGPU E2E verification for the two restored & adapted RenderKernel subsystems:
 // 1. Real GPU Viewport Hit Proxy via `createKernelCompatRenderer` (without CPU `pickViewportHit`).
 // 2. Real GPU Cloth & Flesh Deformation (`createClothFeature`, `createFleshFeature`,
@@ -86,6 +87,7 @@ function wrapFeatureStorageLess<T>(feature: RenderFeature<T>): RenderFeature<T> 
 describe('RenderKernel GPU Viewport Hit Proxy & Cloth/Flesh Deformation (Dawn WebGPU)', () => {
   it('picks overlapping meshes with depth occlusion and misses background via real GPU Hit Proxy without pickViewportHit', async () => {
     const compatRes = await createKernelCompatRenderer(null, {
+      renderPlugins: [standard3dBrowserPlugin()],
       width: 128,
       height: 128,
     });
@@ -271,6 +273,7 @@ describe('RenderKernel GPU Viewport Hit Proxy & Cloth/Flesh Deformation (Dawn We
     const feature = storageLess ? wrapFeatureStorageLess(baseFeature) : baseFeature;
 
     const compatRes = await createKernelCompatRenderer(null, {
+      renderPlugins: [standard3dBrowserPlugin()],
       width: 128,
       height: 128,
       features: [feature as RenderFeature<unknown>],

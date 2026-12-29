@@ -138,6 +138,8 @@ export interface PendingTsrFrameCommit {
   readonly currPreExposure: number;
   readonly useEyeAdapt: boolean;
   readonly leanTemporal: boolean;
+  readonly flickering: boolean;
+  readonly resurrection: boolean;
   readonly thinCoverageCommitted: boolean;
   readonly thinUseLine: boolean;
   readonly thinUseTrans: boolean;

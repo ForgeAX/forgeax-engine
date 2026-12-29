@@ -12,8 +12,14 @@ describe('glTF transmission carrier route', () => {
         'KHR_materials_transmission',
         'KHR_materials_ior',
         'KHR_materials_volume',
+        'KHR_materials_dispersion',
       ],
-      extensionsUsed: ['KHR_materials_transmission', 'KHR_materials_ior', 'KHR_materials_volume'],
+      extensionsUsed: [
+        'KHR_materials_transmission',
+        'KHR_materials_ior',
+        'KHR_materials_volume',
+        'KHR_materials_dispersion',
+      ],
       materials: [
         {
           name: 'TransmissionSphere',
@@ -30,6 +36,7 @@ describe('glTF transmission carrier route', () => {
               attenuationColor: [0.9, 0.97, 1],
               attenuationDistance: 3,
             },
+            KHR_materials_dispersion: { dispersion: 0.08 },
           },
         },
       ],
@@ -46,6 +53,7 @@ describe('glTF transmission carrier route', () => {
       transmissionFactor: 1,
       ior: 1.45,
       thicknessFactor: 0.12,
+      dispersion: 0.08,
       attenuationColor: [0.9, 0.97, 1],
       attenuationDistance: 3,
     });
@@ -75,6 +83,7 @@ describe('glTF transmission carrier route', () => {
       transmission: 1,
       ior: 1.45,
       thickness: 0.12,
+      dispersion: 0.08,
       attenuationColor: [0.9, 0.97, 1],
       attenuationDistance: 3,
     });

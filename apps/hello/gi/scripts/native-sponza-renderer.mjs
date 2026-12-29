@@ -1,6 +1,7 @@
 // @ts-check
 import { World } from '@forgeax/engine-ecs';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
+import { standard3dBrowserPlugin } from '../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs';
 
 /** @typedef {ReturnType<import('@forgeax/engine-render').Renderer['inspect']>['gi']} NativeGiInspection */
 /**
@@ -121,7 +122,11 @@ export function assembleNativeSponzaRendererHost(created, errors = []) {
  */
 export async function createNativeSponzaRendererHost(canvas, options, bundler, errors = []) {
   return assembleNativeSponzaRendererHost(
-    await createKernelCompatRenderer(canvas, { ...options, bundler }),
+    await createKernelCompatRenderer(canvas, {
+      ...options,
+      renderPlugins: options.renderPlugins ?? [standard3dBrowserPlugin()],
+      bundler,
+    }),
     errors,
   );
 }

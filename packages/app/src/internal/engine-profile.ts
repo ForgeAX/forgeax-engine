@@ -1,9 +1,8 @@
-import { type AnimationPlaybackOptions, animationPlugin } from '@forgeax/engine-animation';
-import { type AudioBackend, audioBackendPlugin } from '@forgeax/engine-audio';
+import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
+import type { AudioBackend } from '@forgeax/engine-audio';
 import { inputBackendPlugin, ownedInputBackendPlugin } from '@forgeax/engine-input';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { renderComponentsPlugin } from '@forgeax/engine-render';
-import { animationVisibilityPlugin } from '@forgeax/engine-runtime';
 import { pointerTargetsPlugin } from '@forgeax/engine-runtime/picking';
 import { scenePlugin } from '@forgeax/engine-scene';
 import { inputPlugin } from '../input-plugin';
@@ -24,10 +23,18 @@ export {
 
 export interface EngineProfileOptions extends CoreEngineProfileOptions {
   readonly animation?: AnimationPlaybackOptions | undefined;
+  readonly animationEnabled?: boolean | undefined;
+  readonly animationPlugins?: readonly Plugin[] | undefined;
   readonly audio?: AudioBackend | undefined;
+  readonly audioBackendPlugin?: Plugin | undefined;
 }
 
-/** Full 3D Engine plugin preset shared by main-thread and Worker realms. */
+/**
+ * Full 3D Engine plugin preset shared by main-thread and Worker realms.
+ * Optional domain addons (`animation`, `audio`, `physics`, `terrain`, `vfx`)
+ * are injected via explicit plugin options or `extensions` so kernel builds
+ * never statically import them.
+ */
 export function engineProfile(options: EngineProfileOptions): Plugin[] {
   return [
     ...(options.renderer === undefined ? [] : [ownedRendererPlugin(options.renderer)]),
@@ -43,7 +50,22 @@ export function engineProfile(options: EngineProfileOptions): Plugin[] {
             ? inputBackendPlugin(options.input)
             : ownedInputBackendPlugin(options.input, options.inputDispose),
         ]),
-    ...(options.audio === undefined ? [] : [audioBackendPlugin(options.audio)]),
+    ...(options.audio === undefined
+      ? []
+      : options.audioBackendPlugin !== undefined
+        ? [options.audioBackendPlugin]
+        : [
+            {
+              name: 'audio-backend',
+              provide: 'audio',
+              apply(ctx) {
+                (ctx as unknown as { provide(key: string, value: unknown): void }).provide(
+                  'audio',
+                  options.audio,
+                );
+              },
+            } satisfies Plugin,
+          ]),
     scenePlugin(),
     ...(options.water === undefined
       ? []
@@ -54,8 +76,7 @@ export function engineProfile(options: EngineProfileOptions): Plugin[] {
               : { fluidImpulses: options.waterFluidImpulses },
           ),
         ]),
-    animationPlugin(options.animation),
-    animationVisibilityPlugin(),
+    ...(options.animationEnabled === false ? [] : (options.animationPlugins ?? [])),
     ...(options.onDebugDrawReady === undefined || options.rendererDebugDrawHost === undefined
       ? []
       : [debugDrawPlugin(options.rendererDebugDrawHost, options.onDebugDrawReady)]),

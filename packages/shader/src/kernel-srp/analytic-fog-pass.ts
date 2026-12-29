@@ -24,7 +24,7 @@ import {
   ANALYTIC_FOG_MSAA_OCCLUSION_WGSL,
   ANALYTIC_FOG_MSAA_WGSL,
   ANALYTIC_FOG_REVERSE_Z_LINEAR_DEPTH_WGSL,
-} from '../kernel/index.js';
+} from '../kernel/features-wgsl/analytic-fog.js';
 import {
   createAtmosphereCompositionBindings,
   type FastComposition,
@@ -34,10 +34,15 @@ import { extractProjectionNearFar } from './depth-pyramid.js';
 import {
   ATMOSPHERE_COMPOSITION_PASS_NAME,
   ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_KEY,
+  type ForwardOpaqueFogSplitInput,
+  forwardOpaqueFogSplit,
   type KernelGraphAtmosphereBundle,
+  LIGHT_SHAFT_OCCLUSION_EXTRA_KEY,
   readGraphAtmosphereBundle,
-} from './features/atmosphere-sky-feature.js';
-import { LIGHT_SHAFT_OCCLUSION_EXTRA_KEY } from './features/light-shafts-feature.js';
+} from './feature-keys.js';
+
+export { type ForwardOpaqueFogSplitInput, forwardOpaqueFogSplit };
+
 import { packFogExclusion } from './height-fog-range.js';
 import type {
   KernelAssetApi,
@@ -66,6 +71,7 @@ export const ANALYTIC_FOG_POST_PROCESS_ID = 'forgeax.analytic-fog';
 /** Canonical `struct View` size matching `@forgeax/engine-shader` `common.wgsl` (1408 B). */
 const VIEW_UNIFORM_FLOATS = 352;
 const VIEW_FOG_SUN_SCATTER_FLOAT = 324;
+const VIEW_FOG_CUTOFF_FLOAT = 326;
 const VIEW_PRE_EXPOSURE_FLOAT = 327;
 
 /** Premultiplied alpha blend for standalone `analytic-fog`: `out = fog.rgb + dst.rgb * (1 - fog.a)`. */
@@ -147,31 +153,6 @@ export function linearizeAnalyticFogReverseZDepth(
   return safeNear / Math.max(depth + (1 - depth) * safeNear * invFar, 1e-7);
 }
 
-/** Input contract for determining whether Forward opaque draws split into `main` -> fog -> `main-unfogged`. */
-export interface ForwardOpaqueFogSplitInput {
-  readonly lane?: 'forward' | 'deferred' | undefined;
-  readonly analyticFog: boolean;
-  readonly clouds?: boolean | undefined;
-  readonly hasUnfoggedOpaque: boolean;
-  readonly atmosphere?: boolean | undefined;
-  readonly atmosphereBackgroundOnly?: boolean | undefined;
-}
-
-/**
- * Returns `true` when Forward opaque geometry should split into:
- * `main` (fogged opaque) -> `addOpaqueFogPasses` -> `main-unfogged` (`Material.fog === false`).
- */
-export function forwardOpaqueFogSplit(input: ForwardOpaqueFogSplitInput): boolean {
-  return (
-    input.lane !== 'deferred' &&
-    input.atmosphere === true &&
-    input.atmosphereBackgroundOnly !== true &&
-    input.clouds !== true &&
-    input.hasUnfoggedOpaque === true &&
-    input.analyticFog === true
-  );
-}
-
 function resolvePrimaryDirectionalLight(
   frame: KernelStandardPipelineFrame,
   outDir: [number, number, number],
@@ -209,7 +190,7 @@ function packAnalyticFogProjection(
 ): void {
   const vp = frame.camera.viewProj;
   if (vp.length >= 16) {
-    out.set(vp.subarray(0, 16), 0);
+    for (let i = 0; i < 16; i++) out[i] = vp[i] as number;
     kernelMat4Invert(vp, invVpScratch);
     out.set(invVpScratch, 44);
   } else {
@@ -263,6 +244,9 @@ function packAnalyticFogMedium(out: Float32Array, frame: KernelStandardPipelineF
     out[320] = fog.skyOpacity ?? 1;
     out[321] = 0;
     out[VIEW_FOG_SUN_SCATTER_FLOAT] = Math.max(0, fog.sunScatter ?? 0);
+    out[325] = Math.min(1000, Math.max(1e-6, fog.directionalInscatteringExponent ?? 4));
+    out[323] = Math.max(0, fog.directionalInscatteringStartDistance ?? 100);
+    out[VIEW_FOG_CUTOFF_FLOAT] = Math.max(0, fog.cutoffDistance ?? 0);
   }
   out[351] = frame.camera.fogStartsAtMirror === true ? 1 : 0;
 }

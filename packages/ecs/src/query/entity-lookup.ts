@@ -63,6 +63,29 @@ interface CachedColumns extends EntityLookupColumns {
 
 const EMPTY: CachedColumns = { version: -1, fields: [], added: [], changed: [] };
 
+/** Build outside the version-check path so V8 allocates no closure context on cache hits. */
+function buildLookupColumns(
+  target: Table,
+  ids: readonly number[],
+  fields: readonly (readonly [component: number, field: string])[],
+): CachedColumns {
+  const fieldCount = fields.length;
+  const columns = new Array<Column | undefined>(fieldCount);
+  for (let i = 0; i < fieldCount; i++) {
+    const entry = fields[i] as readonly [component: number, field: string];
+    columns[i] = target.storage.get(ids[entry[0]] as number)?.fields.get(entry[1]);
+  }
+  const idCount = ids.length;
+  const added = new Array<Float64Array | undefined>(idCount);
+  const changed = new Array<ChangeColumn | undefined>(idCount);
+  for (let i = 0; i < idCount; i++) {
+    const storage = target.storage.get(ids[i] as number);
+    added[i] = storage?.added;
+    changed[i] = storage?.changed;
+  }
+  return { version: target.version, fields: columns, added, changed };
+}
+
 export function createEntityLookup(
   world: World,
   components: readonly Component[],
@@ -72,22 +95,15 @@ export function createEntityLookup(
   const graph = internal.graph;
   const records = internal.records;
   const arrays = internal.arrayStore;
-  const ids = components.map((component) => componentId(component));
+  const ids = new Array<number>(components.length);
+  for (let i = 0; i < components.length; i++) ids[i] = componentId(components[i] as Component);
   const cache: (CachedColumns | undefined)[] = [];
   let located: CachedColumns = EMPTY;
 
   const columnsOf = (target: Table): CachedColumns => {
     const cached = cache[target.id];
     if (cached?.version === target.version) return cached;
-    const columns = fields.map(([component, field]) =>
-      target.storage.get(ids[component] as number)?.fields.get(field),
-    );
-    const built: CachedColumns = {
-      version: target.version,
-      fields: columns,
-      added: ids.map((id) => target.storage.get(id)?.added),
-      changed: ids.map((id) => target.storage.get(id)?.changed),
-    };
+    const built = buildLookupColumns(target, ids, fields);
     cache[target.id] = built;
     return built;
   };

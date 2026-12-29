@@ -1,6 +1,7 @@
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createRuntimeAssetImportTransport, runtimeBinding } from 'virtual:forgeax/pack-runtime';
 import type { Renderer } from '@forgeax/engine-render';
+import { cloudSyncPlugin } from '@forgeax/engine-render/cloud';
 import { expect, onTestFinished } from 'vitest';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import {
@@ -56,6 +57,7 @@ export async function createSurfaceBrowserFixture() {
       canvas.remove();
     }
   });
+  cloudSyncPlugin.install();
   const constructed = await constructRuntimeRendererHost(
     canvas,
     {

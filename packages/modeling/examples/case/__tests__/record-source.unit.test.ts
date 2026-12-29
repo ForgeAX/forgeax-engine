@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { sel } from '@forgeax/engine-modeling';
+import { sel } from '@forgeax/engine-modeling/edit';
 import { attachSourceLines, recordingSessions } from '../record';
 
 let directory: string | undefined;

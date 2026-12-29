@@ -5,19 +5,27 @@ export type {
   PackDraftReply,
   PackDraftRequest,
   PackDraftSnapshot,
-} from '@forgeax/engine-pack/source';
+} from '@forgeax/engine-pack/contract';
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, Time, Update, type World } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
-import type { PackProgramSource } from '@forgeax/engine-pack/runtime';
 import type {
   PackDraftRequest,
   PackDraftSnapshot,
   PackDraftUpdate,
-} from '@forgeax/engine-pack/source';
-import { isScriptablePackAssetKind } from '@forgeax/engine-pack/source';
-import { Camera, perspective } from '@forgeax/engine-render';
+} from '@forgeax/engine-pack/contract';
+import { isScriptablePackAssetKind } from '@forgeax/engine-pack/contract';
+import type { PackProgramSource } from '@forgeax/engine-pack/runtime';
+import {
+  Camera,
+  Materials,
+  MeshFilter,
+  MeshRenderer,
+  perspective,
+  SkyboxBackground,
+  Skylight,
+} from '@forgeax/engine-render';
 import { Transform, worldDespawnScene, worldSceneEntityAddressOf } from '@forgeax/engine-scene';
 import type { ToolCallerIdentity } from '@forgeax/engine-tool-runtime';
 import {
@@ -42,7 +50,13 @@ function ensureFallbackCamera(world: World, aspect = 1): ReturnType<World['spawn
   }
   return world.spawn(
     { component: Transform, data: { pos: [0, 0.6, 5] } },
-    { component: Camera, data: perspective({ fov: Math.PI / 3, aspect, far: 1000 }) },
+    {
+      component: Camera,
+      data: {
+        ...perspective({ fov: Math.PI / 3, aspect, far: 1000 }),
+        clearColor: new Float32Array([0, 0, 0, 1]),
+      },
+    },
   );
 }
 
@@ -56,7 +70,15 @@ import {
   workspaceAssetFacts,
   workspaceAssetKind,
 } from './workspace-asset-facts';
+import {
+  isInspectableRuntimeAssetKind,
+  isRuntimeAssetGuid,
+  parseRuntimeAssetGuid,
+} from './workspace-asset-references';
 import { inspectWorkspaceCloudMaterial } from './workspace-cloud-material';
+
+export { isInspectableRuntimeAssetKind };
+
 import type { EngineWorkspaceRuntimePackRequest } from './workspace-runtime-pack';
 import type {
   OpenWorkspaceScenePreview,
@@ -105,8 +127,9 @@ export class EngineWorkspaceError extends Error {
     readonly expected: string,
     readonly hint: string = expected,
     readonly detail: Readonly<Record<string, unknown>> = {},
+    override readonly cause?: unknown,
   ) {
-    super(expected);
+    super(expected, cause !== undefined ? { cause } : undefined);
     this.name = 'EngineWorkspaceError';
   }
 }
@@ -280,7 +303,15 @@ export interface EngineWorkspacePreviewDisplay {
   };
 }
 
+export interface EngineWorkspacePreviewFailure {
+  readonly code: string;
+  readonly expected: string;
+  readonly hint: string;
+  readonly detail?: Readonly<Record<string, unknown>>;
+}
+
 export interface EngineWorkspacePreview {
+  readonly failure?: EngineWorkspacePreviewFailure | undefined;
   readonly lighting?: ScenePreviewLightingControl;
   readonly material?: import('./workspace-material-preview').MaterialPreviewControl;
   readonly writeAssetField?: (input: WorkspaceAssetFieldWrite) => Promise<void>;
@@ -351,12 +382,13 @@ export interface EngineWorkspacePreview {
   readonly close?: (input?: { readonly targetId?: string }) => Promise<void> | void;
 }
 
-export interface EngineWorkspacePlay extends Omit<EngineWorkspacePreview, 'target'> {
+export interface EngineWorkspacePlay extends Omit<EngineWorkspacePreview, 'target' | 'failure'> {
   /** A published page has a surface identity before its real World authenticates. */
   readonly target: Omit<EngineWorkspaceTarget, 'worldId'> & { readonly worldId?: string };
   readonly phase: 'starting' | 'running' | 'failed';
   /** Accepted browser handshakes; absent providers have not reported one yet. */
   readonly browserGeneration?: number | undefined;
+  readonly failure?: unknown;
   readonly ready: (signal?: AbortSignal) => Promise<void>;
 }
 
@@ -376,6 +408,18 @@ export interface EngineWorkspaceResourcePreviewOwner {
   readonly assetBinding?: EngineWorkspaceAssetBinding;
   readonly display?: EngineWorkspacePreview['display'];
   readonly close?: () => Promise<void> | void;
+}
+
+async function findBuiltinDefaultMaterialGuid(assets: AssetRegistry): Promise<string | undefined> {
+  if (typeof assets.enumerateCatalog !== 'function') return undefined;
+  const catalog = await assets.enumerateCatalog();
+  if (!catalog.ok) return undefined;
+  for (const entry of catalog.value) {
+    if (entry.kind === 'material' && entry.sourceKey === 'material/default') {
+      return entry.guid;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -438,6 +482,15 @@ export interface EngineWorkspaceProjectPreparation {
     readonly progress?: { readonly completed: number; readonly total: number };
   }[];
   readonly recent: readonly { readonly source: string; readonly cacheHit: boolean }[];
+  readonly error?: {
+    readonly code: string;
+    readonly message: string;
+    readonly hint?: string;
+    readonly filePath?: string;
+    readonly line?: number;
+    readonly column?: number;
+    readonly diagnosticMessage?: string;
+  };
 }
 
 type WorkspaceProjectState<Target, Failure> = {
@@ -483,6 +536,7 @@ export interface EngineWorkspaceProjectFailure {
   readonly expected: string;
   readonly hint: string;
   readonly detail?: Readonly<Record<string, unknown>>;
+  readonly cause?: unknown;
   readonly detailOmitted?: {
     readonly reason: 'not-a-record' | 'non-json-value';
     readonly summary: string;
@@ -530,7 +584,19 @@ export type EngineWorkspaceProjectSession = EngineWorkspaceProjectHandle & {
   readonly runtimePack?: (
     input: Omit<EngineWorkspaceRuntimePackInput, 'project' | 'handle'>,
   ) => Promise<unknown>;
-  readonly startPlay?: (input: { readonly signal?: AbortSignal }) => Promise<EngineWorkspacePlay>;
+  readonly startPlay?: (input: {
+    readonly width?: number;
+    readonly height?: number;
+    readonly signal?: AbortSignal;
+  }) => Promise<EngineWorkspacePlay>;
+  readonly rebuildAssetSource?: (input: {
+    readonly guid?: string;
+    readonly sourcePath?: string;
+    readonly mode: 'rebuild' | 'cold-cook';
+    readonly requestId?: string;
+    readonly expectedRevision?: string;
+    readonly signal?: AbortSignal;
+  }) => Promise<unknown>;
   /**
    * Local sessions expose the concrete App and AssetRegistry. A browser-realm
    * session may omit them and implement the operation methods below; App/World
@@ -602,14 +668,21 @@ export interface EngineWorkspaceProvider {
     },
   ) => unknown | Promise<unknown>;
   readonly startPlay?: (
-    input: EngineWorkspaceProjectReference & { readonly signal?: AbortSignal },
+    input: EngineWorkspaceProjectReference & {
+      readonly width?: number;
+      readonly height?: number;
+      readonly signal?: AbortSignal;
+    },
   ) => Promise<EngineWorkspacePlay>;
   readonly inspectAsset?: (input: EngineWorkspaceAssetInput) => unknown | Promise<unknown>;
   readonly rebuildAssetSource?: (
-    input: EngineWorkspaceAssetInput & {
+    input: EngineWorkspaceProjectReference & {
+      readonly guid?: string;
+      readonly sourcePath?: string;
       readonly mode: 'rebuild' | 'cold-cook';
-      readonly requestId: string;
-      readonly expectedRevision: string;
+      readonly requestId?: string;
+      readonly expectedRevision?: string;
+      readonly signal?: AbortSignal;
     },
   ) => unknown | Promise<unknown>;
   readonly openProject: (input: {
@@ -713,7 +786,28 @@ export function createEngineWorkspaceProvider(
     async startPlay(input) {
       const session = sessionFor(input.handle);
       requireWorkspaceCapability(session.startPlay, 'An Engine Play provider');
-      return session.startPlay(input.signal ? { signal: input.signal } : {});
+      return session.startPlay({
+        ...(input.width === undefined ? {} : { width: input.width }),
+        ...(input.height === undefined ? {} : { height: input.height }),
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+    },
+    async rebuildAssetSource(input) {
+      const session = matchedSession(input.handle, input.project.id);
+      requireWorkspaceCapability(
+        session.rebuildAssetSource,
+        'Asset source rebuild in the project session',
+      );
+      return session.rebuildAssetSource({
+        ...(input.guid === undefined ? {} : { guid: input.guid }),
+        ...(input.sourcePath === undefined ? {} : { sourcePath: input.sourcePath }),
+        mode: input.mode,
+        ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
+        ...(input.expectedRevision === undefined
+          ? {}
+          : { expectedRevision: input.expectedRevision }),
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
     },
     async openProject(input) {
       const session = await factory.openProjectSession(input);
@@ -1378,7 +1472,13 @@ export function createEngineWorkspaceRuntime(
     stopPlay: (play) => enqueue(() => stopPlay(play)),
     ...(startPlay
       ? {
-          startPlay: (input: EngineWorkspaceProjectReference & { signal?: AbortSignal }) =>
+          startPlay: (
+            input: EngineWorkspaceProjectReference & {
+              readonly width?: number;
+              readonly height?: number;
+              readonly signal?: AbortSignal;
+            },
+          ) =>
             enqueue(async () => {
               abortError(input.signal);
               if (state.disposed || !state.project || input.handle !== state.project.handle)
@@ -1402,6 +1502,9 @@ export function createEngineWorkspaceRuntime(
                   },
                   get browserGeneration() {
                     return opened.browserGeneration;
+                  },
+                  get failure() {
+                    return opened.failure;
                   },
                   get target() {
                     return { ...opened.target, generation: 1 };
@@ -1695,6 +1798,303 @@ async function loadWorkspaceScenePreview(
   return { scene, root, assetBinding, camera: fallback?.value };
 }
 
+function cloneMaterialDoubleSided(
+  asset: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const passes = Array.isArray(asset.passes)
+    ? (asset.passes as readonly Record<string, unknown>[])
+    : undefined;
+  if (!passes || passes.length === 0) return { ...asset };
+  const pass0 = passes[0] ?? {};
+  const renderState =
+    pass0.renderState && typeof pass0.renderState === 'object'
+      ? (pass0.renderState as Record<string, unknown>)
+      : {};
+  return {
+    ...asset,
+    passes: [{ ...pass0, renderState: { ...renderState, cullMode: 'none' } }, ...passes.slice(1)],
+  };
+}
+
+/**
+ * Upgrade runtime and thin/flat mesh previews when their source material identity is unavailable
+ * or the default level camera leaves flat horizontal geometry edge-on invisible.
+ */
+function firstEntityFromQuery(
+  world: World,
+  components: NonNullable<Parameters<World['query']>[0]['with']>,
+): EntityHandle | undefined {
+  const query = world.query({ with: components });
+  if (!query.ok) return undefined;
+  for (const span of query.value.spans().unwrap()) {
+    if (span.length > 0) return span.entities[0] as EntityHandle;
+  }
+  return undefined;
+}
+
+function readValidMeshAabb(
+  aabb: MeshAsset['aabb'],
+): readonly [number, number, number, number, number, number] | undefined {
+  if (
+    aabb === undefined ||
+    (!Array.isArray(aabb) && !ArrayBuffer.isView(aabb)) ||
+    aabb.length < 6
+  ) {
+    return undefined;
+  }
+  const vals = Array.from(aabb).slice(0, 6);
+  if (!vals.every((v) => typeof v === 'number' && Number.isFinite(v))) return undefined;
+  return vals as unknown as readonly [number, number, number, number, number, number];
+}
+
+async function createFallbackPreviewMaterial(
+  assets: AssetRegistry,
+  isThinFlat: boolean,
+): Promise<AssetHandle | undefined> {
+  const defaultGuid = await findBuiltinDefaultMaterialGuid(assets);
+  if (defaultGuid !== undefined) {
+    const loaded = await assets.load(defaultGuid, 'material');
+    if (loaded.ok) {
+      if (isThinFlat) {
+        const readDefault = assets.read(loaded.value);
+        if (readDefault.ok) {
+          const doubleSided = assets.create(
+            cloneMaterialDoubleSided(
+              readDefault.value as unknown as Record<string, unknown>,
+            ) as unknown as Asset,
+          );
+          if (doubleSided.ok) {
+            assets.release(loaded.value);
+            return doubleSided.value;
+          }
+        }
+      }
+      return loaded.value;
+    }
+  }
+  const baseFallback = Materials.standard({
+    baseColor: [0.76, 0.78, 0.82, 1],
+    roughness: 0.55,
+    metallic: 0.0,
+  }) as unknown as Record<string, unknown>;
+  const created = assets.create(
+    (isThinFlat ? cloneMaterialDoubleSided(baseFallback) : baseFallback) as unknown as Asset,
+  );
+  return created.ok ? created.value : undefined;
+}
+
+function restoreStudioSkyboxFromSkylight(world: World, spawnedEntities: EntityHandle[]): void {
+  if (firstEntityFromQuery(world, [SkyboxBackground]) !== undefined) return;
+  const skylightEntity = firstEntityFromQuery(world, [Skylight]);
+  if (skylightEntity === undefined) return;
+  const sl = world.get(skylightEntity, Skylight);
+  if (!sl.ok || typeof sl.value.equirect !== 'number' || sl.value.equirect <= 0) return;
+  const spawned = world.spawn({
+    component: SkyboxBackground,
+    data: { equirect: sl.value.equirect },
+  });
+  if (spawned.ok) spawnedEntities.push(spawned.value);
+}
+
+function makeThinRuntimeMeshDoubleSided(
+  world: World,
+  assets: AssetRegistry,
+  meshEntity: EntityHandle,
+  currentMaterials: readonly unknown[],
+  ownedHandles: AssetHandle[],
+): void {
+  const firstHandle = currentMaterials[0] as AssetHandle;
+  const readMat = assets.read(firstHandle);
+  if (!readMat.ok) return;
+  const rawMat = readMat.value as unknown as {
+    passes?: readonly { renderState?: { cullMode?: string } }[];
+  };
+  if (rawMat.passes?.[0]?.renderState?.cullMode === 'none') return;
+  const cloned = assets.create(
+    cloneMaterialDoubleSided(rawMat as unknown as Record<string, unknown>) as unknown as Asset,
+  );
+  if (!cloned.ok) return;
+  ownedHandles.push(cloned.value);
+  world
+    .set(meshEntity, MeshRenderer, {
+      materials: currentMaterials.map(() => cloned.value as AssetHandle<'material'>),
+    })
+    .unwrap();
+}
+
+function isDarkNeutralPreviewClearColor(
+  hasNoMaterial: boolean,
+  clearColor: ArrayLike<number> | undefined,
+): boolean {
+  return (
+    hasNoMaterial &&
+    clearColor !== undefined &&
+    Math.abs((clearColor[0] ?? 0) - 0.02) < 1e-3 &&
+    Math.abs((clearColor[1] ?? 0) - 0.02) < 1e-3 &&
+    Math.abs((clearColor[2] ?? 0) - 0.02) < 1e-3
+  );
+}
+
+function frameElevatedMeshPreviewCamera(
+  world: World,
+  meshPos: ArrayLike<number>,
+  validAabb: readonly [number, number, number, number, number, number] | undefined,
+  extents: readonly [number, number, number],
+  hasNoMaterial: boolean,
+): readonly [number, number, number] | undefined {
+  const camEntity = firstEntityFromQuery(world, [Camera, Transform]);
+  if (camEntity === undefined) return undefined;
+  const cam = world.get(camEntity, Camera);
+  const camTransform = world.get(camEntity, Transform);
+  if (!cam.ok || !camTransform.ok) return undefined;
+  const localCenter: [number, number, number] = validAabb
+    ? [
+        (validAabb[0] + validAabb[3]) / 2,
+        (validAabb[1] + validAabb[4]) / 2,
+        (validAabb[2] + validAabb[5]) / 2,
+      ]
+    : [0, 0, 0];
+  const worldCenter: [number, number, number] = [
+    (meshPos[0] ?? 0) + localCenter[0],
+    (meshPos[1] ?? 0) + localCenter[1],
+    (meshPos[2] ?? 0) + localCenter[2],
+  ];
+  const radius = Math.max(1e-3, 0.5 * Math.hypot(extents[0], extents[1], extents[2]));
+  const fov = cam.value.fov > 0 ? cam.value.fov : Math.PI / 4;
+  const aspect = cam.value.aspect > 0 ? cam.value.aspect : 1;
+  const halfAngle = Math.min(fov / 2, Math.atan(Math.tan(fov / 2) * aspect));
+  const fittedDistance = (radius / Math.max(Math.sin(halfAngle), 0.1)) * 1.15;
+  const curPos = camTransform.value.pos;
+  const currentDistance = Math.hypot(
+    (curPos[0] ?? 0) - worldCenter[0],
+    (curPos[1] ?? 0) - worldCenter[1],
+    (curPos[2] ?? 0) - worldCenter[2],
+  );
+  const distance = Math.max(fittedDistance, currentDistance > 1e-4 ? currentDistance : 0);
+  const pitchRad = (22.5 * Math.PI) / 180;
+  const elevatedPos: [number, number, number] = [
+    worldCenter[0],
+    worldCenter[1] + distance * Math.sin(pitchRad),
+    worldCenter[2] + distance * Math.cos(pitchRad),
+  ];
+  const orientation = quat.fromLookAt(quat.create(), elevatedPos, worldCenter, [0, 1, 0]);
+  world.set(camEntity, Transform, { pos: elevatedPos, quat: orientation }).unwrap();
+  const useStudioClear = isDarkNeutralPreviewClearColor(hasNoMaterial, cam.value.clearColor);
+  world
+    .set(camEntity, Camera, {
+      near: Math.min(cam.value.near, Math.max(0.01, distance * 0.01)),
+      far: Math.max(cam.value.far, distance + radius * 3),
+      ...(useStudioClear ? { clearColor: new Float32Array([0.12, 0.14, 0.17, 1]) } : {}),
+    })
+    .unwrap();
+  return worldCenter;
+}
+
+async function applyRuntimeMeshPreviewMaterial(input: {
+  readonly world: World;
+  readonly assets: AssetRegistry;
+  readonly meshEntity: EntityHandle;
+  readonly currentMaterials: readonly unknown[];
+  readonly hasNoMaterial: boolean;
+  readonly isThinFlat: boolean;
+  readonly ownedHandles: AssetHandle[];
+  readonly spawnedEntities: EntityHandle[];
+}): Promise<void> {
+  const {
+    world,
+    assets,
+    meshEntity,
+    currentMaterials,
+    hasNoMaterial,
+    isThinFlat,
+    ownedHandles,
+    spawnedEntities,
+  } = input;
+  if (hasNoMaterial) {
+    const fallbackHandle = await createFallbackPreviewMaterial(assets, isThinFlat);
+    if (fallbackHandle !== undefined) {
+      ownedHandles.push(fallbackHandle);
+      const slotCount = Math.max(1, currentMaterials.length);
+      world
+        .set(meshEntity, MeshRenderer, {
+          materials: Array.from(
+            { length: slotCount },
+            () => fallbackHandle as AssetHandle<'material'>,
+          ),
+        })
+        .unwrap();
+    }
+    restoreStudioSkyboxFromSkylight(world, spawnedEntities);
+    return;
+  }
+  if (isThinFlat) {
+    makeThinRuntimeMeshDoubleSided(world, assets, meshEntity, currentMaterials, ownedHandles);
+  }
+}
+
+async function enhanceMeshPreviewPresentation(input: {
+  readonly world: World;
+  readonly assets: AssetRegistry;
+  readonly asset: EngineWorkspaceAsset;
+}): Promise<{
+  readonly pivot?: readonly [number, number, number];
+  readonly close: () => void;
+}> {
+  const { world, assets, asset } = input;
+  const ownedHandles: AssetHandle[] = [];
+  const spawnedEntities: EntityHandle[] = [];
+  const close = () => {
+    for (const entity of spawnedEntities) world.despawn(entity);
+    spawnedEntities.length = 0;
+    for (let i = ownedHandles.length - 1; i >= 0; i--) {
+      const handle = ownedHandles[i];
+      if (handle !== undefined) assets.release(handle);
+    }
+    ownedHandles.length = 0;
+  };
+  const meshEntity = firstEntityFromQuery(world, [MeshFilter, MeshRenderer, Transform]);
+  if (meshEntity === undefined) return { close };
+  const meshFilter = world.get(meshEntity, MeshFilter);
+  const meshRenderer = world.get(meshEntity, MeshRenderer);
+  const meshTransform = world.get(meshEntity, Transform);
+  if (!meshFilter.ok || !meshRenderer.ok || !meshTransform.ok) return { close };
+  const meshRead = assets.read(meshFilter.value.assetHandle as AssetHandle);
+  if (!meshRead.ok || (meshRead.value as { kind?: unknown }).kind !== 'mesh') return { close };
+  const validAabb = readValidMeshAabb((meshRead.value as MeshAsset).aabb);
+  const extX = validAabb ? Math.abs(validAabb[3] - validAabb[0]) : 0;
+  const extY = validAabb ? Math.abs(validAabb[4] - validAabb[1]) : 0;
+  const extZ = validAabb ? Math.abs(validAabb[5] - validAabb[2]) : 0;
+  const horizMax = Math.max(extX, extZ);
+  const isThinFlat = horizMax > 1e-6 && extY < 0.05 * horizMax;
+  const isRuntime = isRuntimeAssetGuid(asset.guid);
+  const currentMaterials = Array.from(meshRenderer.value.materials ?? []);
+  const hasNoMaterial =
+    currentMaterials.length === 0 || currentMaterials.every((h) => Number(h) === 0);
+
+  if (isRuntime) {
+    await applyRuntimeMeshPreviewMaterial({
+      world,
+      assets,
+      meshEntity,
+      currentMaterials,
+      hasNoMaterial,
+      isThinFlat,
+      ownedHandles,
+      spawnedEntities,
+    });
+  }
+
+  if (!isRuntime && !isThinFlat) return { close };
+  const pivot = frameElevatedMeshPreviewCamera(
+    world,
+    meshTransform.value.pos,
+    validAabb,
+    [extX, extY, extZ],
+    hasNoMaterial,
+  );
+  return pivot === undefined ? { close } : { pivot, close };
+}
+
 export async function createEngineWorkspaceAppPreview(
   input: EngineWorkspaceAppTargetOptions & {
     readonly assets: AssetRegistry;
@@ -1762,6 +2162,25 @@ export async function createEngineWorkspaceAppPreview(
     if (resourceOwner === null || typeof resourceOwner !== 'object')
       throw new TypeError('Engine workspace type-preview owner must return a resource owner');
     assetBinding = resourceOwner.assetBinding;
+    if (input.asset.kind === 'mesh') {
+      const enhanced = await enhanceMeshPreviewPresentation({
+        world: input.app.world,
+        assets: input.assets,
+        asset: input.asset,
+      });
+      const baseOwner = resourceOwner;
+      resourceOwner = {
+        ...baseOwner,
+        ...(enhanced.pivot === undefined ? {} : { initialCameraPivot: enhanced.pivot }),
+        async close() {
+          try {
+            enhanced.close();
+          } finally {
+            await baseOwner.close?.();
+          }
+        },
+      };
+    }
   }
   const authoring = createWorkspaceAssetAuthoring({
     assets: input.assets,
@@ -2261,6 +2680,81 @@ export function createEngineWorkspaceAppTarget(
   return preview;
 }
 
+async function inspectRuntimeWorkspaceAsset(
+  assets: AssetRegistry,
+  guid: string,
+  runtimeRef: NonNullable<ReturnType<typeof parseRuntimeAssetGuid>>,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const handle = runtimeRef.handle as AssetHandle;
+  if (!assets.validate(handle, runtimeRef.kind).ok)
+    throw new EngineWorkspaceError(
+      'asset-not-found',
+      'The runtime asset handle in the active World',
+    );
+  const payload = assets.read(handle).unwrap() as {
+    readonly name?: unknown;
+    readonly kind?: string;
+  };
+  const kind = payload?.kind ?? runtimeRef.kind;
+  const loadedParents: AssetHandle<'material'>[] = [];
+  try {
+    const materialDomain =
+      kind === 'material'
+        ? await inspectWorkspaceMaterialDomain(
+            assets,
+            handle as AssetHandle<'material'>,
+            loadedParents,
+            signal,
+          )
+        : undefined;
+    const name =
+      typeof payload?.name === 'string' && payload.name.trim() !== ''
+        ? payload.name
+        : `Runtime ${kind} #${runtimeRef.handle}`;
+    return {
+      guid,
+      asset: { guid, kind, name, previewable: true },
+      readOnly: true,
+      runtimeHandle: runtimeRef.handle,
+      ...captureEngineWorkspaceAssetBinding(
+        assets,
+        handle,
+        materialDomain === undefined ? undefined : { materialDomain },
+      ),
+    };
+  } finally {
+    for (let i = loadedParents.length - 1; i >= 0; i -= 1) {
+      const parentHandle = loadedParents[i];
+      if (parentHandle !== undefined) assets.release(parentHandle);
+    }
+  }
+}
+
+type InspectableWorkspaceLoadableKind =
+  | 'mesh'
+  | 'material'
+  | 'texture'
+  | 'equirect'
+  | 'texture-generator'
+  | 'gpu-texture';
+
+const INSPECTABLE_WORKSPACE_LOADABLE_KINDS: ReadonlySet<string> =
+  new Set<InspectableWorkspaceLoadableKind>([
+    'mesh',
+    'material',
+    'texture',
+    'equirect',
+    'texture-generator',
+    'gpu-texture',
+  ]);
+
+function isInspectableWorkspaceLoadableKind(
+  kind: string,
+): kind is InspectableWorkspaceLoadableKind {
+  return INSPECTABLE_WORKSPACE_LOADABLE_KINDS.has(kind);
+}
+
 /** Bounded inspection facts from the current Registry payload, without transporting buffers. */
 export async function inspectEngineWorkspaceAsset(
   assets: AssetRegistry,
@@ -2268,6 +2762,8 @@ export async function inspectEngineWorkspaceAsset(
   signal?: AbortSignal,
 ): Promise<unknown> {
   signal?.throwIfAborted();
+  const runtimeRef = parseRuntimeAssetGuid(guid);
+  if (runtimeRef) return inspectRuntimeWorkspaceAsset(assets, guid, runtimeRef, signal);
   const entries =
     assets.catalogSnapshot() === undefined ? undefined : (await assets.enumerateCatalog()).unwrap();
   signal?.throwIfAborted();
@@ -2280,15 +2776,7 @@ export async function inspectEngineWorkspaceAsset(
   const kind = entry?.kind ?? 'mesh';
   if (kind === 'cloud-material' || kind === 'cloud-material-instance')
     return { ...identity, ...(await inspectWorkspaceCloudMaterial(assets, guid, kind, signal)) };
-  if (
-    kind !== 'mesh' &&
-    kind !== 'material' &&
-    kind !== 'texture' &&
-    kind !== 'equirect' &&
-    kind !== 'texture-generator' &&
-    kind !== 'gpu-texture'
-  )
-    return identity;
+  if (!isInspectableWorkspaceLoadableKind(kind)) return identity;
   const handle = (await assets.load(guid, kind, signal === undefined ? {} : { signal })).unwrap();
   const loadedParents: AssetHandle<'material'>[] = [];
   try {
@@ -2416,6 +2904,42 @@ export function projectEngineWorkspaceAssets(
   });
 }
 
+function copyFailureFields(
+  record: Record<string, unknown>,
+  seen: Set<object>,
+  depth: number,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of ['name', 'message', 'code', 'expected', 'hint'] as const) {
+    if (typeof record[key] === 'string') out[key] = record[key];
+  }
+  for (const key of ['detail', 'cause', 'rootCause'] as const) {
+    const cloned =
+      record[key] === undefined ? undefined : serializeFailureValue(record[key], seen, depth + 1);
+    if (cloned !== undefined) out[key] = cloned;
+  }
+  for (const [key, entry] of Object.entries(record)) {
+    if (key in out || entry === undefined) continue;
+    const cloned = serializeFailureValue(entry, seen, depth + 1);
+    if (cloned !== undefined) out[key] = cloned;
+  }
+  return out;
+}
+
+function serializeFailureValue(value: unknown, seen: Set<object>, depth: number): unknown {
+  if (depth > 8) return undefined;
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : String(value);
+  if (typeof value !== 'object' || seen.has(value)) return undefined;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => serializeFailureValue(item, seen, depth + 1));
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (!(value instanceof Error) && proto !== Object.prototype && proto !== null) return undefined;
+  return copyFailureFields(value as Record<string, unknown>, seen, depth);
+}
+
 function workspaceFailureDetail(
   value: unknown,
 ): Pick<EngineWorkspaceProjectFailure, 'detail' | 'detailOmitted'> | Record<string, never> {
@@ -2427,28 +2951,8 @@ function workspaceFailureDetail(
         summary: 'The original failure detail remains available from its owning project session.',
       },
     };
-  const seen = new Set<object>();
-  const jsonCompatible = (current: unknown): boolean => {
-    if (current === null || typeof current === 'string' || typeof current === 'boolean')
-      return true;
-    if (typeof current === 'number') return Number.isFinite(current);
-    if (typeof current !== 'object' || seen.has(current)) return false;
-    const proto = Object.getPrototypeOf(current);
-    if (!Array.isArray(current) && proto !== Object.prototype && proto !== null) return false;
-    seen.add(current);
-    return (Array.isArray(current) ? current : Object.values(current)).every(jsonCompatible);
-  };
-  if (!jsonCompatible(value))
-    return {
-      detailOmitted: {
-        reason: 'non-json-value',
-        summary:
-          'The original failure detail contains non-JSON values and remains available from its owning project session.',
-      },
-    };
-  try {
-    return { detail: JSON.parse(JSON.stringify(value)) as Record<string, unknown> };
-  } catch {
+  const serialized = serializeFailureValue(value, new Set(), 0);
+  if (serialized === null || typeof serialized !== 'object' || Array.isArray(serialized)) {
     return {
       detailOmitted: {
         reason: 'non-json-value',
@@ -2457,12 +2961,16 @@ function workspaceFailureDetail(
       },
     };
   }
+  return { detail: serialized as Record<string, unknown> };
 }
 
-function workspaceFailureSnapshot(value: unknown): EngineWorkspaceProjectFailure {
+export function workspaceFailureSnapshot(value: unknown): EngineWorkspaceProjectFailure {
   if (value && typeof value === 'object') {
     const details = value as Record<string, unknown>;
     const fallback = value instanceof Error ? value.message : undefined;
+    const rawCause = details.cause ?? details.rootCause;
+    const cause =
+      rawCause === undefined ? undefined : serializeFailureValue(rawCause, new Set(), 0);
     return {
       code: typeof details.code === 'string' ? details.code : 'engine-workspace-project-failed',
       expected:
@@ -2470,6 +2978,7 @@ function workspaceFailureSnapshot(value: unknown): EngineWorkspaceProjectFailure
           ? details.expected
           : (fallback ?? 'Project startup to succeed'),
       hint: typeof details.hint === 'string' ? details.hint : (fallback ?? String(value)),
+      ...(cause === undefined ? {} : { cause }),
       ...workspaceFailureDetail(details.detail),
     };
   }
@@ -2503,6 +3012,7 @@ export function snapshotEngineWorkspaceProjectStatus(
               ...(progress === undefined ? {} : { progress: { ...progress } }),
             })),
             recent: prep.recent.map(({ source, cacheHit }) => ({ source, cacheHit })),
+            ...(prep.error === undefined ? {} : { error: { ...prep.error } }),
           },
         }),
     sessionId: lifecycle.sessionId,

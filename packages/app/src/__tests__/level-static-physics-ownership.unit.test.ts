@@ -1,7 +1,10 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { Disabled, World } from '@forgeax/engine-ecs';
 import {
+  Collider,
   ColliderShapeValue,
+  installPhysicsDomainHooks,
+  RigidBody,
   type StaticPhysicsGroup,
   type StaticPhysicsGroupOwner,
   StaticResidencyError,
@@ -13,7 +16,7 @@ import type {
 } from '@forgeax/engine-runtime/internal/publication';
 import { sceneAssetContribution } from '@forgeax/engine-scene';
 import { err, ok, type SceneAsset } from '@forgeax/engine-types';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { AppLevelOwner } from '../levels/app-level-owner';
 import type { CandidateRenderHost, CandidateRenderSource } from '../levels/candidate-render-source';
 import { LEVEL_STREAMING_SOURCE_COMPONENTS } from '../levels/source-preflight';
@@ -80,7 +83,7 @@ function makeWorld(withCollider: boolean) {
   const assets = new AssetRegistry();
   assets.installDecoder(sceneAssetContribution.kind, sceneAssetContribution.decoder);
   const world = new World({ assets });
-  for (const component of LEVEL_STREAMING_SOURCE_COMPONENTS)
+  for (const component of [...LEVEL_STREAMING_SOURCE_COMPONENTS, Collider, RigidBody])
     world.components.register(component).unwrap();
   const scene = makeScene(assets, withCollider);
   return { assets, world, scene };
@@ -149,6 +152,9 @@ function createFakeStaticPhysicsSolver(options: { failDeactivate?: boolean } = {
 }
 
 describe('AppLevelOwner static physics group ownership protocol (03 + 10)', () => {
+  beforeAll(() => {
+    installPhysicsDomainHooks();
+  });
   it('creates no static physics group when a level has no colliders, even with an unsupported solver', async () => {
     const { assets, world, scene } = makeWorld(false);
     const unsupportedSolver = { dispose: vi.fn() };

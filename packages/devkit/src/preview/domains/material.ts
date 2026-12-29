@@ -11,7 +11,7 @@ import {
   readResourceSubject,
   requireReadyRenderer,
   resolveOwnerFacts,
-  type subjectFailure,
+  subjectFailure,
   subjectKindMismatch,
 } from './subject.js';
 
@@ -141,18 +141,41 @@ export async function executeMaterialPreview(
   const ready = requireReadyRenderer(input);
   if (!ready.ok) return ready;
   const { renderer, observation: obs } = ready;
+  const rendererErrors = renderer.rendererErrors ?? [];
   const observed: MaterialOracleInput['observed'] = {
     ...obsStrings(obs, ['subjectDigest', 'program', 'pass', 'bindingsDigest', 'closureDigest']),
-    rendererHealthy: renderer.rendererReady && renderer.worldReady,
+    rendererHealthy: renderer.rendererReady && renderer.worldReady && rendererErrors.length === 0,
     drawCalls: renderer.drawCalls,
     nonBlackPixels: renderer.nonBlackPixels,
   };
+  const oracle = evaluateMaterialOracle({ requested: inspected.value, observed });
+  if (rendererErrors.length > 0) {
+    return subjectFailure(
+      'resource-preview-oracle-failed',
+      'the material shader to compile and render without renderer errors',
+      {
+        phase: 'oracle',
+        runId: input.runId,
+        ...oracle.detail,
+        oracle: {
+          status: oracle.status,
+          rendererHealthy: oracle.rendererHealthy,
+          drawCalls: oracle.drawCalls,
+        },
+        compileErrors: rendererErrors.map((entry) => ({
+          code: entry.code,
+          message: entry.message,
+          ...(entry.frame === undefined ? {} : { frame: entry.frame }),
+        })),
+      },
+    );
+  }
   return finishPreviewResult(
     'material',
     args.guid,
     inspected.value.subjectDigest,
     input,
-    evaluateMaterialOracle({ requested: inspected.value, observed }),
+    oracle,
     'the rendered material observation to match the loaded owner facts',
     sampledTextureBudget === undefined ? undefined : { sampledTextureBudget },
   );

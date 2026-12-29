@@ -5,17 +5,21 @@
 // - `trimPoolTextures()` recovery and idle retirement
 
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
-  createMorphGeometryKernelFeature,
   type KernelStandardFrameInput,
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
-  MORPH_CHANNEL_POSITION,
   type MorphGeometrySourceDesc,
   packKernelMeshVertices,
 } from '../index.js';
+import {
+  createMorphGeometryKernelFeature,
+  MORPH_CHANNEL_POSITION,
+} from '../pipeline/features/morph-geometry-feature.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 function makeBoxGeometry(halfX: number, halfY: number, halfZ: number) {
@@ -154,6 +158,7 @@ describe('GPU Morph Geometry Compute (Dawn GPU)', () => {
       headless: true,
       shadowMapSize: 256,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const kernelAssets = kernel.assets;
     if (kernelAssets === undefined) throw new Error('missing kernel.assets');
     const morphFeature = createMorphGeometryKernelFeature(kernelAssets, {

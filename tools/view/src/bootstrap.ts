@@ -15,8 +15,6 @@ import { createViewBackend } from './plugins/backend.ts';
  */
 export async function startView(options: ViewStartOptions = {}) {
   const backend = await createViewBackend({
-    platform: options.platform,
-    capabilities: options.capabilities,
     frontendConfig: options.frontendConfig,
     disabledPages: options.disabledPages,
     workspaceEngine: options.workspaceEngine,

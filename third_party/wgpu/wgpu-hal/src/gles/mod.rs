@@ -94,6 +94,8 @@ mod command;
 mod conv;
 mod device;
 mod fence;
+#[cfg(any(test, target_os = "android"))]
+mod presentation;
 mod queue;
 
 pub use fence::Fence;
@@ -446,6 +448,8 @@ pub enum TextureInner {
         raw: glow::Renderbuffer,
     },
     DefaultRenderbuffer,
+    #[cfg(target_os = "android")]
+    AndroidWindow(Arc<egl::android::Window>),
     Texture {
         raw: glow::Texture,
         target: BindTarget,
@@ -476,6 +480,8 @@ unsafe impl Send for TextureInner {}
 impl TextureInner {
     fn as_native(&self) -> (glow::Texture, BindTarget) {
         match *self {
+            #[cfg(target_os = "android")]
+            Self::AndroidWindow(_) => panic!("Unexpected window renderbuffer"),
             Self::Renderbuffer { .. } | Self::DefaultRenderbuffer => {
                 panic!("Unexpected renderbuffer");
             }
@@ -758,6 +764,8 @@ type SamplerBindMap = [Option<u8>; MAX_TEXTURE_SLOTS];
 
 #[derive(Debug)]
 struct PipelineInner {
+    #[cfg(target_os = "android")]
+    can_mirror: bool,
     program: glow::Program,
     sampler_map: SamplerBindMap,
     first_instance_location: Option<glow::UniformLocation>,
@@ -1014,6 +1022,8 @@ enum Command {
     },
     ResetFramebuffer {
         is_default: bool,
+        #[cfg(target_os = "android")]
+        window_pass: bool,
     },
     BindAttachment {
         attachment: u32,
@@ -1028,6 +1038,8 @@ enum Command {
     },
     InvalidateAttachments(InvalidatedAttachments),
     SetDrawColorBuffers(u8),
+    #[cfg(target_os = "android")]
+    EndWindowPass,
     ClearColorF {
         draw_buffer: u32,
         color: [f32; 4],
@@ -1117,6 +1129,8 @@ enum Command {
 
 #[derive(Default)]
 pub struct CommandBuffer {
+    #[cfg(target_os = "android")]
+    window_use: presentation::Use,
     label: Option<String>,
     commands: Vec<Command>,
     data_bytes: Vec<u8>,

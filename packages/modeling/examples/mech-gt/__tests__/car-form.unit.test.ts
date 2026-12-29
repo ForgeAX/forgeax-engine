@@ -1,4 +1,4 @@
-import { model, rig, sel } from '@forgeax/engine-modeling';
+import { model, rig, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { buildS3Car, buildS3Mech } from '../s3-rough';
 import { buildS5Internals } from '../s5-chassis';

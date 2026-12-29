@@ -16,15 +16,21 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Whole reference, all files: rendering entries (full Materials.standard PBR/texture/transmission/
-// triplanar fields, lights, sky, fog, volumetric fog/clouds, planar/SSR/probe reflections, AO,
+// Whole reference, all files: rendering entries (Materials.standard/surface/unlit/volume,
+// GpuTextures, lights, sky, fog, volumetric fog/clouds, planar/SSR/probe reflections, AO,
 // post-processing, instancing), core POD asset contracts (Texture/Sampler/Equirect/Mesh/Submesh/
-// VertexAttributeMap), geometry builders/vertex colors, water pack inputs, and playthrough helpers.
-export const API_INDEX_MAX_BYTES = 48 * 1024;
+// VertexAttributeMap), geometry builders/branching/ribbons/scatter/normals/UVs/instancing,
+// terrain, water, and playthrough.
+export const API_INDEX_MAX_BYTES = 56 * 1024;
 // One file is read in a single tool call; keep each well under a context-heavy read.
 export const API_FILE_MAX_BYTES = 12 * 1024;
 /** The directory file; domain files live beside it under `api/`. */
 export const API_INDEX_FILE = 'api-index.md';
+/** Sorted JSON ledger classifying intentionally unindexed runtime exports per curated facade. */
+export const API_OMISSIONS_FILE = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  'api-index-omissions.json',
+);
 
 const DOMAINS = [
   {
@@ -77,7 +83,7 @@ const DOMAINS = [
           'sceneEntity',
           'readPresentationWorldMatrix',
           'setTransformLookAt',
-          '+Name worldDespawnScene GlobalTransform ChildOf Children PropagateTransforms PropagateTransformsFixed',
+          '+Name worldDespawnScene GlobalTransform ChildOf Children PropagateTransforms PropagateTransformsFixed DebugLines debugLines MorphWeights Mobility',
         ],
       ],
       [
@@ -89,7 +95,7 @@ const DOMAINS = [
           'ray: getOrigin getDirection',
           'rng: create',
           'EulerOrder',
-          '+vec2 vec4 mat3 euler color box3',
+          '+vec2 vec4 mat3 euler color box3 curve3 frustum sphere',
         ],
       ],
       ['pack/source', ['definePack', 'definePackageId', 'gpuTextureOutputs', '+AssetGuid']],
@@ -106,9 +112,9 @@ const DOMAINS = [
   },
   {
     id: 'render',
-    title: 'Rendering: camera, lights, sky, fog, reflections, clouds, materials',
+    title: 'Rendering',
     covers:
-      'Camera, lights, Atmosphere, Fog/VolumetricFog, PlanarReflection/SSR/Probes, Clouds, AO, Materials, Instances',
+      'Camera, lights, Atmosphere, Fog/VolumetricFog, PlanarReflection/SSR/Probes, Clouds, AO, Materials, GpuTextures, Instances',
     sections: [
       [
         'render',
@@ -116,16 +122,17 @@ const DOMAINS = [
           'perspective(opts): fov aspect near far autoAspect',
           'orthographic(opts): left right bottom top near far',
           'Camera: clearColor tonemap exposure exposureMode compensationEv rangeEv rates antialias bloom bloomThreshold bloomIntensity',
-          'DirectionalLight: direction color useTemperature temperature intensity castShadow cascadeCount mapSize shadowDistance depthBias normalBias shadowFilter shadowRadius shadowIntensity contactShadowLength sourceAngle',
+          'DirectionalLight: direction color useTemperature temperature intensity castShadow cascadeCount mapSize shadowDistance depthBias normalBias shadowFilter shadowRadius shadowIntensity contactShadowLength sourceAngle castCloudShadows',
           'PointLight: color useTemperature temperature intensity range decay sourceRadius sourceLength',
           'PointLightShadow: *',
           'SpotLight: direction color useTemperature temperature intensity range innerConeDeg outerConeDeg castShadow mapSize depthBias normalBias shadowIntensity',
           'RectAreaLight: color useTemperature temperature intensity width height range',
-          'Skylight: color intensity equirect rotation',
+          'Skylight: color intensity equirect rotation realTimeCapture cloudAmbientOcclusion',
           'Fog: color mode density heightFalloff maxOpacity near far skyOpacity sunScatter',
           'VolumetricFog: boundsMin boundsMax extinction albedo emission anisotropy maxDistance sampling',
           'Atmosphere: *',
-          'VolumetricCloudLayer: material materialInstance enabled bottomMeters thicknessMeters traceLimitMeters viewSampleCountScale viewMinSamples viewDistanceToMaxSamplesMeters viewTraceDownsample extinctionOverridePerMeter coverageBias windOffsetMeters phaseG phaseG2 msContribution selfShadow shadowSamples shadowDistanceMeters castCloudShadows',
+          'VolumetricCloudLayer: material materialInstance enabled bottomMeters thicknessMeters entryLimitMeters traceLimitMeters viewSampleCountScale shadowDistanceMeters',
+          'VolumetricCloudRendering: blueNoise timeSeconds distanceToMaxSamplesMeters sampleMinCount mode upsamplingMode',
           'PlanarReflection: normal distance clipBias distortion distanceFadeStartM distanceFadeEndM angleFadeStartDegrees angleFadeEndDegrees captureExtraFovDegrees resolutionScale generateMipmaps updateIntervalFrames',
           'ReflectionProbe: *',
           'ScreenSpaceReflection: *',
@@ -138,39 +145,37 @@ const DOMAINS = [
           'Instances: *',
           'Points: *',
           'Lines: *',
-          'Materials.standard(options): baseColor metallic roughness emissive emissiveIntensity baseColorTexture metallicRoughnessTexture metallicTexture roughnessTexture normalTexture normalScale normalMapSpace occlusionTexture occlusionStrength emissiveTexture alphaTexture alphaCutoff alphaHash alphaMode shadowAlphaMode clearcoat clearcoatRoughness transmission transmissionTexture ior thickness thicknessTexture attenuationColor attenuationDistance diffuseTransmission diffuseTransmissionColor sheenColor sheenRoughness anisotropyStrength iridescence triplanar planarReflection displacementTexture displacementScale displacementMode flatShading skinned renderState queue staticSwitches surfaceModule parameters values',
+          'Materials.standard(options): baseColor metallic roughness emissive emissiveIntensity baseColorTexture metallicRoughnessTexture normalTexture normalScale normalMapSpace occlusionTexture occlusionStrength emissiveTexture alphaTexture alphaCutoff alphaHash alphaMode twoSidedNormalFlip clearcoat clearcoatRoughness transmission ior thickness attenuationColor attenuationDistance diffuseTransmission diffuseTransmissionColor sheenColor sheenRoughness anisotropyStrength iridescence triplanar planarReflection renderState queue surfaceModule parameters values',
           'Materials.unlit(opts): baseColorTexture alphaTexture alphaCutoff alphaMode blendMode renderState queue',
           'Materials.volume: cloud cloudInstance',
-          '+setActiveCamera SkyboxBackground CAMERA_EXPOSURE_MODE_AUTO CAMERA_EXPOSURE_MODE_MANUAL TONEMAP_FILMIC TONEMAP_NONE ANTIALIAS_INHERIT BLOOM_ENABLED FogModeValue VisibilityStateValue CanvasTexture',
+          'Materials: surface decal lightFunction postProcess lambert matcap normal srgb',
+          'GpuTextures: *',
+          '+setActiveCamera getActiveCamera SkyboxBackground ProjectedDecal DepthOfField MotionBlur Outline LensFlare LocalExposure LOCAL_EXPOSURE_INHERIT CapsuleShadow CubeCamera ClippingPlanes DynamicResolution DirectionalShadowFilterValue PointShapeValue PointSizeUnitsValue CAMERA_EXPOSURE_MODE_AUTO CAMERA_EXPOSURE_MODE_MANUAL TONEMAP_FILMIC TONEMAP_NONE ANTIALIAS_INHERIT ANTIALIAS_NONE ANTIALIAS_FXAA ANTIALIAS_SMAA ANTIALIAS_MSAA ANTIALIAS_MSAA_FXAA ANTIALIAS_TAA ANTIALIAS_TSR BLOOM_DISABLED BLOOM_ENABLED FogModeValue VisibilityStateValue CanvasTexture',
         ],
       ],
       ['render/authoring', ['+cloudMaterialKind cloudMaterialInstanceKind']],
     ],
     gotchas: [
-      '`perspective({ fov, aspect })` takes radians. `Camera.tonemap` defaults to `TONEMAP_FILMIC` (8) for scene + opaque `clearColor` (`TONEMAP_NONE` = 0 bypasses; independent of quality). `SkyboxBackground`/`Skylight` accept HDR equirects. `DirectionalLight.direction` points along incoming rays.',
-      'Manual exposure is linear; Auto (`CAMERA_EXPOSURE_MODE_AUTO`) meters `rangeEv` at `rates` EV/s + `compensationEv`, and `exposure` is then the fallback multiplier until metering commits (camera changes restart adaptation).',
-      'Light units: `PointLight` / `SpotLight` `intensity` is candela (`I/d^2` at `d` m); `DirectionalLight` is illuminance. Bloom starts at `bloomThreshold` (post-exposure; `-1` blooms all, `1` keeps >1 highlights).',
-      '`Atmosphere` draws sky + sun disc opposite `DirectionalLight.direction` (first shadow-casting else first). With `Atmosphere`, `Fog` already scatters sky/sun and adds `color`: keep black default or horizon turns white.',
-      'Under `Atmosphere`, a `Skylight` without `equirect` scales sky radiance by `intensity`.',
-      'No `opacity` field: use `baseColor` alpha + `renderState: { blend, depthWriteEnabled: false }` + `queue: RenderQueue.Transparent` (per-entity: `assets.copy` + `assets.update`). Additive: `src-alpha`/`one`.',
-      "`triplanar: { space: 'world' | 'object', scale, sharpness }` (`scale > 0`, `sharpness >= 1`) projects PBR maps without UVs; conflicts with `normalMapSpace: 'object'`, `alphaCutoff > 0`, `alphaHash`, `bumpTexture`, `displacementTexture`, and extension textures (`clearcoat*`/`transmission*`/`sheen*`/`anisotropy*`/`specular*`/`iridescence*Texture`).",
-      '`SpotLight` uses `Transform` pos + world `direction` (ignores rotation); cone angles are half-degrees. Beam: `createConeGeometry(r, h, 48, 1, true)`. Blended-only meshes need `ShadowParticipation { cast: true }` to cast shadows.',
-      '`Instances.transforms` is flat `Float32Array(16 * count)` column-major 4x4 matrices. Particles: `point-list` + `color`/`uv1` + `Points { size, sizeUnits: world, shape: soft }` + blended unlit + `writeRange`; 10k+: VFX.',
-      'Custom lit shader: `Materials.standard({ surfaceModule, parameters, values })` names an `assets/` `.wgsl` (`#define_import_path`) exporting `evaluate_surface(input: SurfaceInput) -> SurfaceData` (`forgeax_material::surface_v1`); read `material.<name>`, `input.color`/`worldPosition`/`worldNormal`/`frameTime`; update via `assets.update(h, { values })`.',
-      "Cloud program: `Materials.volume.cloud({ model: { kind: 'program', source: 'cloud.wgsl' }, parameters })` in `*.pack.ts` cooks `evaluateCloudMedium(ctx, params) -> CloudMediumSample`; load via `cloudMaterialKind` (`@forgeax/engine/render/authoring`); presets: `EngineContent.clouds`.",
+      '`perspective({ fov, aspect })` uses radians. `Camera.tonemap` defaults to `TONEMAP_FILMIC` (1; `TONEMAP_NONE` = 0 bypasses). `SkyboxBackground`/`Skylight` take HDR equirects; `DirectionalLight.direction` is incoming ray dir.',
+      "Auto exposure (`CAMERA_EXPOSURE_MODE_AUTO` / `perspective({ exposure: { kind: 'auto' } })`) meters `rangeEv` at `rates` EV/s + `compensationEv` (`+1.0 EV`); `exposure` is then the fallback multiplier.",
+      'Light units: `PointLight` / `SpotLight` `intensity` is candela (`I/d^2` at `d` m); `DirectionalLight` is illuminance. `Camera.bloom`: `BLOOM_DISABLED`/`BLOOM_ENABLED`, `bloomIntensity` `0.09`, `bloomThreshold` `-1` all.',
+      '`Atmosphere` draws sky+sun opposite `DirectionalLight.direction`; keep `Fog.color` black default (scatters sky/sun); `Skylight` without `equirect` scales sky by `intensity`.',
+      "Transparency: `baseColor` alpha + `renderState: { blend, depthWriteEnabled: false }` + `queue: RenderQueue.Transparent`. `triplanar` conflicts with `normalMapSpace: 'object'`, `alphaCutoff > 0`, `alphaHash`, ext textures.",
+      '`SpotLight` uses `Transform` pos + world `direction` (half-deg cones). `Instances.transforms`: flat col-major `Float32Array(16*n)`; blended meshes need `ShadowParticipation { cast: true }`.',
+      '`Materials.surface` runs inline WGSL; `Materials.standard({ surfaceModule, parameters, values })` loads cooked WGSL. `GpuTextures.bakePbr`/`pbrBindings` bake PBR/cutout maps; `bakeStudioEnvironment` bakes studio IBL.',
+      '`Materials.volume.cloud({ source, parameters })` cooks `evaluateVolume(ctx: VolumeContext, p: VolumeParameters, density: vec4f) -> VolumeSample` (`cloudMaterialKind`; presets in `EngineContent.clouds`).',
     ],
   },
   {
     id: 'geometry',
     title: 'Geometry and runtime assets',
     covers:
-      'mesh factories, Shape2D, extrusions/sweeps, parametric grids, displace/normals, TRS/between, GeometryBatcher, MeshBuilder, AssetRegistry',
+      'sync zero-WASM primitives, Platonic polyhedra, TRS/between transforms, batching, vertex layout, AssetRegistry',
     sections: [
       [
         'geometry',
         [
           'createBoxGeometry',
-          'createRoundedBoxGeometry',
           'createSphereGeometry',
           'createPlaneGeometry',
           'createRingGeometry',
@@ -179,36 +184,27 @@ const DOMAINS = [
           'createCapsuleGeometry',
           'createConeGeometry',
           'createTorusGeometry',
-          'createShape2D',
-          'Shape2D: moveTo lineTo absarc arc quadraticCurveTo bezierCurveTo closePath getPoints getTuples',
-          'createShapeGeometry',
-          'createRevolutionGeometry',
-          'createExtrusionGeometry',
-          'ExtrusionOptions: *',
-          'createProfileSweepGeometry',
-          'createSweepGeometry',
-          'SweepGeometryOptions: *',
-          'createParametricGridGeometry',
-          'ParametricGridSample: *',
-          'ParametricGridOptions: *',
-          'recomputeNormals',
-          'displaceGeometry',
-          'remapBoxFaceUvs',
           'transformGeometry',
+          'composeTrsMatrix',
+          'composeBetweenMatrix',
           'GeometryTransformTRS: *',
           'orientGeometryBetween',
           'OrientGeometryBetweenOptions: *',
           'GeometryBatcher: add addTransformed addBetween build keys count clear',
+          'InstanceBatcher: add addBetween build count clear',
           'mergeGeometries',
           'createMeshBuilder',
           'MeshBuilder: *',
           'meshFromInterleaved',
           'meshAttributeWindow',
+          'copyMeshAttributeStorage',
+          'geometryError',
+          'readMeshTriangles',
           'withVertexColor',
           'withVertexColors',
           'buildMeshCollision',
           'PROCEDURAL_FLOATS_PER_VERTEX',
-          '+createIcosahedronGeometry createDodecahedronGeometry createOctahedronGeometry createTetrahedronGeometry createEdgesGeometry PolygonShape Vec2Point Vec3Point',
+          '+createIcosahedronGeometry createDodecahedronGeometry createOctahedronGeometry createTetrahedronGeometry createEdgesGeometry createDecalGeometry createWireframeGeometry bakeClothSurface Vec2Point Vec3Point',
         ],
       ],
       [
@@ -220,28 +216,55 @@ const DOMAINS = [
       ],
     ],
     gotchas: [
-      'Orientation & units: `createPlaneGeometry` is XY (`+Z` normal; rotate `-Math.PI / 2` on X for XZ ground). `createExtrusionGeometry` is Z-centered `[-depth/2, +depth/2]` with `{ holes }`. `createRevolutionGeometry` revolves `(x = radius, y = height)` around `+Y`. In `createSweepGeometry`, `radius` and `radiusFn(t)` are **absolute meters** (`radiusFn` overrides `radius`); use `radiusScaleFn(t)` (`>= 0`) to multiply `radius` and `radialModulation(t, theta)` for angular modulation.',
+      'Orientation & units: `createPlaneGeometry` is XY (`+Z` normal; rotate `-Math.PI / 2` on X for XZ ground). For extrusions, sweeps, revolutions, bevels, booleans, auto-UVs, branching skeletons, ribbons, parametric grids, scatter, and normal transfer, use `@forgeax/engine/modeling`.',
       'Pack or runtime: build-time assets live in `.pack.ts` (`AssetGuid.derive(packageId, sourceKey)` + `assets.load`). Play-time meshes use `assets.create(mesh)` (bind then `release`); edit vertices via `writeRange` or `replace`.',
-      'Multi-part: batch with `GeometryBatcher`, `transformGeometry` (matrix or `{ pos, quat | euler, scale }`), `orientGeometryBetween`, `mergeGeometries`, `createMeshBuilder` (multi-`materialSlot`), or `@forgeax/engine/modeling` (booleans/bevels/UVs). Vertex colors: `withVertexColor(s)`.',
-      'PBR needs normal, uv, vec4 `tangent` (auto-derived for triangle-list factories/`createMeshBuilder`). Keep procedural variation deterministic via `seed` / `rng.create(seed)` (never `Math.random()` in a Pack).',
+      'Multi-part: batch with `GeometryBatcher`, `InstanceBatcher`, `transformGeometry` (`{ pos, quat | euler, scale }`), `orientGeometryBetween`, `mergeGeometries`, `createMeshBuilder`, or `@forgeax/engine/modeling`. Keep procedural variation deterministic via `seed` / `rng.create(seed)`.',
     ],
   },
   {
     id: 'modeling',
-    title: 'Modeling: editable n-gon kernel, surfaces, recipes, and texture bakes',
+    title: 'Modeling: composable Solid, foliage/surface helpers, /edit legacy, recipes, and bake',
     covers:
-      'model()/sel/path, loadModelingKernelPoly, NURBS surfaces, recipes (arrays/pipes/panel lines), bakeMaps/textureFrom',
+      'loadModeling/modelingScope (Solid), ribbons/branching/grids/frames/scatter/normal transfer, /edit (model/sel/rig), NURBS, recipes, bakeMaps',
     sections: [
       [
         'modeling',
+        [
+          'loadModeling',
+          'modelingScope',
+          'createRibbonGeometry',
+          'createParametricGridGeometry',
+          'ParametricGridSample: *',
+          'ParametricGridOptions: *',
+          'generateBranchSkeleton',
+          'buildBranchSkeletonGeometry',
+          'generatePhyllotaxisFrames',
+          'generatePolylineFrames',
+          'samplePoissonDisk2D',
+          'scatterOnMesh',
+          'scatterOnLobeField',
+          'recomputeNormals',
+          'withNormals',
+          'transferRadialNormals',
+          'transferLobeFieldNormals',
+          'transferNormalsFromMesh',
+          'bakeColorRamp',
+          'displaceGeometry',
+          'remapBoxFaceUvs',
+          '+branchAnchorToMat4 branchAnchorToTrs placementFrameToMat4 placementFrameToTrs surfaceFrameToMat4 surfaceFrameToTrs',
+        ],
+      ],
+      [
+        'modeling/edit',
         [
           'model',
           'Model: box cylinder cone sphere torus plane polygon extrudePolygon revolve inset extrude bevel shell mirror boolean sweep loft subdivide transform attributes toMesh finish try',
           'sel: all tag createdBy facing edges',
           'path: polyline catmullRom arc helix curve sample',
           'loadModelingKernel',
+          'loadModelingFull',
           'loadModelingKernelPoly',
-          '+rig region2d sketch',
+          '+rig region2d sketch Rig Selector batchMeshDeliveryParts modelingCorePlugin',
         ],
       ],
       [
@@ -277,9 +300,10 @@ const DOMAINS = [
       ],
     ],
     gotchas: [
-      'Build-time vs runtime: in `*.pack.ts`, call `model()` and return `m.finish({ key })` (zero runtime WASM). In browser or Worker runtime code, initialize the WASM kernel once via `await loadModelingKernelPoly()`, then export via `m.toMesh().unwrap().mesh` and register with `assets.create(mesh)`.',
-      'Topology edits clear UVs on newly created faces: run `m.uv.project(...)` / `m.uv.unwrap(...)` / `m.uv.auto(...)` after the last topology edit (`finish()` and `toMesh()` require complete UVs for PBR).',
-      'Selectors (`sel.*`) re-evaluate at every operation; never cache raw face/edge indices. Empty selections fail closed with `model-selection-empty` and poison the session until reported by `finish()`/`toMesh()` (wrap speculative steps in `m.try(...)`).',
+      "Composable `Solid` path (preferred): `await loadModeling()` loads core WASM only (0 B `modeling_kernel.wasm`; coexists with `loadModelingFull()`/`loadModelingKernelPoly()` via `solidCachedExports`). Wrap work in `modelingScope((m) => ...)`; `m.torus()` defaults to XY (`rot:[90,0,0]` for XZ); apply `rotate()` after semantic `bevel()`/`inset()`; use `m.join()` vs `.add()`/`.cut()`; single-material assigns emit `['<name>']` slot 0; interleaved export uses stride 12 (`pos[0..2], normal[3..5], uv[6..7], tangent[8..11]`, empty `attributes.uv`).",
+      "Zero-WASM foliage helpers (root `@forgeax/engine/modeling`): `createRibbonGeometry` (`+Y`, `pivot:'base'|'center'|'top'`, `droop` rad, `crossCount:1|2|3`); `buildBranchSkeletonGeometry` `rootFlare`/`collarFlare>=1`; pair transferred normals with `twoSidedNormalFlip: false`.",
+      'Legacy `@forgeax/engine/modeling/edit` (`model()`/`sel`/`rig`): `*.pack.ts` returns `m.finish({ key })`; browser/Worker calls `await loadModelingFull()` (full) or `await loadModelingKernelPoly()` (poly), then `m.toMesh().unwrap().mesh`.',
+      'Topology edits clear UVs on newly created faces: run `unwrapUvs()` (or legacy `m.uv.*`) last. Selectors (`sel.*`) re-evaluate every op; empty selections fail closed with `model-selection-empty`.',
     ],
   },
   {
@@ -289,7 +313,15 @@ const DOMAINS = [
       'InputSnapshot, viewportToWorld/pick, RigidBody/Collider/PhysicsWorld, AnimationPlayer, AudioSource, mountUi',
     sections: [
       ['input', ['INPUT_SNAPSHOT_RESOURCE_KEY', 'InputSnapshot: keyboard mouse']],
-      ['runtime/picking', ['viewportToWorld', 'pick', 'PickHit: *', '+pickTriangle pickVertex']],
+      [
+        'runtime/picking',
+        [
+          'viewportToWorld',
+          'pick',
+          'PickHit: *',
+          '+pickTriangle pickVertex Pickable PointerTargets',
+        ],
+      ],
       [
         'physics',
         [
@@ -308,14 +340,26 @@ const DOMAINS = [
           'AnimationPlayer: clips times speeds looping',
           'bindAnimationTargets',
           'deriveAnimationTargetId',
+          '+AnimationLod createIKSolver createBlendSpace1D createBlendSpace2D',
         ],
       ],
       [
         'audio',
-        ['AudioSource: clip playing loop volume spatialBlend bus', '+AudioListener audioPlugin'],
+        [
+          'AudioSource: clip playing loop volume spatialBlend bus',
+          '+AudioListener audioPlugin createSoundCuePlayer',
+        ],
       ],
       ['vfx', ['ParticleEffectPlayer: effect playing seed timeScale']],
-      ['ui', ['mountUi', 'mountUi(options): root layer onAction', 'UiInstance: host dispose']],
+      [
+        'ui',
+        [
+          'mountUi',
+          'mountUi(options): root layer onAction',
+          'UiInstance: host dispose',
+          '+inspectUi',
+        ],
+      ],
       ['geometry/navmesh', ['createNavigationMesh']],
       ['scene/path', ['preparePath', 'advancePathDistance']],
     ],
@@ -376,9 +420,43 @@ const DOMAINS = [
       ['water/app', ['appWater: plugin kernel receivedWorld']],
     ],
     gotchas: [
-      'Cook water packs via `buildWaterPackOutputs(entries, { packageId })` (pass `sceneComponents: WATER_SCENE_COMPONENTS` to `definePack` for Pack `SceneAsset`s) and mount `"assetLibraries": ["@forgeax/engine/content"]` in `forge.json`; enable water in your build plugin via `ctx.provide(\'devkitAppOptions\', { water: true })` (installs `appWater`).',
-      '`ocean` vs `lake`: `ocean` omits `spline` (or passes a closed island cutout `spline`) and uses `WaterZoneSourceInput.farExtentM` for the horizon skirt; `lake` requires `spline: { closed: true, points: [{ positionM: [x, y, z] }, ...] }` (>= 3 points) plus `zoneGuid`.',
-      'Omitted material slots auto-populate from `WaterContent.materials` (`@forgeax/engine/water/content`); pass per-body `materialOverrides` / `staticSwitches` on `WaterBodySourceInput` or call `createWaterMaterialAsset` / `createWaterMaterialFamilyClosure` for custom material closures.',
+      'DevKit auto-enables `appWater` when source or Packs reference `@forgeax/engine/water` (zero cost otherwise; opt out with `devkitAppOptions: { water: false }`).',
+      "Standalone pools, fountains, or stepped basins bind `assets.create(createWaterMaterialAsset({ kind: 'custom', overrides }))` directly on `MeshRenderer` (no `WaterZone`/`WaterBody`/pack needed).",
+      'For waves, rivers, foam, underwater, or buoyancy: cook `WaterZoneSourceInput`/`WaterWaveSetSourceInput`/`WaterBodySourceInput` via `buildWaterPackOutputs` (`sceneComponents: WATER_SCENE_COMPONENTS` for Pack scenes) with `"@forgeax/engine/content"` in `forge.json`.',
+      '`ocean` omits `spline` (or passes an island cutout); `lake` needs closed `spline` (>=3 pts); `river` needs open `spline` with `{ positionM, widthM, depthM, velocityMPerSec }`.',
+    ],
+  },
+  {
+    id: 'terrain',
+    title: 'Terrain: heightfields, splat layers, queries, and scatter',
+    covers:
+      'Terrain component, slope/height splat weights, triplanar/macro layers, world surface queries, scatterOnTerrain',
+    sections: [
+      [
+        'terrain',
+        [
+          'Terrain: asset lod0Diameter forcedLod',
+          'terrainWeightsFromSlopeHeight',
+          'TerrainSlopeHeightRule: *',
+          'terrainHeight',
+          'terrainNormal',
+          'terrainSlope',
+          'terrainLayerWeights',
+          'terrainSampleWorld',
+          'TerrainWorldSample: *',
+          'scatterOnTerrain',
+          'TerrainScatterOptions: *',
+          'TerrainScatterPlacement: *',
+          'terrainHeightfield',
+          '+validateTerrain terrainSampleHeight',
+        ],
+      ],
+    ],
+    gotchas: [
+      "Create via `assets.create({ kind: 'terrain', columns, rows, spacing, subsectionVertices, heights, weights, layers, surfaceWgsl?, surfaceParams? })` (`subsectionVertices` power-of-two `2..128`; `Transform` translation-only).",
+      "`layers[]`: `{ material, blend: 'weight'|'height'|'alpha', period?, projection?: 'planar' | 'triplanar', triplanarSharpness?, macroPeriod?, macroVariation? }` (`triplanar` fixes steep cliffs; `macro*` breaks tiling).",
+      'Optional `surfaceWgsl` declares `fn evaluate_terrain_surface(in: TerrainSurfaceInput, base: TerrainSurface) -> TerrainSurface` (runs post-blend on WebGPU & WebGL2; `in` has `worldPos`/`localPos`/`geomNormal`/`slope`/`viewDir`/`time`/`params` + `terrainLayerWeight(in, idx)`).',
+      'Section LOD stitches borders crack-free automatically (`forcedLod >= 0` locks LOD; `lod0Diameter` scales distance); `terrainSampleWorld` & `scatterOnTerrain` feed `InstanceBatcher.add`.',
     ],
   },
 ];
@@ -519,18 +597,25 @@ function formatComponentField(kind, fallback, codes) {
   return `${kind}${codes === undefined ? '' : ` ${codes}`}${literal ? ` = ${fallback}` : ''}`;
 }
 
-function resolveSchemaHelperField(initializer) {
+function resolveSchemaHelperField(initializer, checker) {
   const helper = initializer.expression.getText();
   const kind = SCHEMA_HELPER_TYPES.get(helper);
   if (kind === undefined) return undefined;
-  const fallback =
-    helper === 'cvec3' || helper === 'cvec4'
-      ? `[${initializer.arguments.map((arg) => arg.getText()).join(', ')}]`
-      : initializer.arguments[0]?.getText();
+  let fallback;
+  if (helper === 'cvec3' || helper === 'cvec4') {
+    fallback = `[${initializer.arguments.map((arg) => arg.getText()).join(', ')}]`;
+  } else {
+    const arg = initializer.arguments[0];
+    const resolved =
+      arg !== undefined && ts.isIdentifier(arg) && checker !== undefined
+        ? literalOf(checker.getTypeAtLocation(arg))
+        : undefined;
+    fallback = resolved ?? arg?.getText();
+  }
   return formatComponentField(kind, fallback, undefined);
 }
 
-function defineComponentFields(declaration) {
+function defineComponentFields(declaration, checker) {
   const call = declaration.initializer;
   if (call === undefined || !ts.isCallExpression(call)) return undefined;
   if (!/(^|\.)defineComponent$/.test(call.expression.getText())) return undefined;
@@ -540,7 +625,7 @@ function defineComponentFields(declaration) {
   for (const property of schema.properties) {
     if (!ts.isPropertyAssignment(property)) continue;
     if (ts.isCallExpression(property.initializer)) {
-      const rendered = resolveSchemaHelperField(property.initializer);
+      const rendered = resolveSchemaHelperField(property.initializer, checker);
       if (rendered !== undefined) fields.set(property.name.getText(), rendered);
       continue;
     }
@@ -740,7 +825,9 @@ class ApiIndexBuilder {
     const target = parameter ? undefined : this.resolvePath(facade, name);
     const declarations = target && 'escapedName' in target ? (target.declarations ?? []) : [];
     const members = parameter?.members ?? this.members(target);
-    const fields = declarations.map(defineComponentFields).find((value) => value !== undefined);
+    const fields = declarations
+      .map((declaration) => defineComponentFields(declaration, this.checker))
+      .find((value) => value !== undefined);
     const available = fields ?? members;
     const wanted = memberList === '*' ? [...available.keys()] : memberList.split(' ');
     const rendered = wanted.map((memberName) => {
@@ -775,7 +862,9 @@ class ApiIndexBuilder {
     const declarations = symbol.declarations ?? [];
     const signatures = renderFunction(name, declarations);
     if (signatures !== undefined) return `\`${signatures}\``;
-    const fields = declarations.map(defineComponentFields).find((value) => value !== undefined);
+    const fields = declarations
+      .map((declaration) => defineComponentFields(declaration, this.checker))
+      .find((value) => value !== undefined);
     if (fields !== undefined) {
       const body = [...fields].map(([field, type]) => `${field}: ${type}`).join('; ');
       return `\`${name} {${body === '' ? '' : ` ${body} `}}\` component`;
@@ -820,20 +909,185 @@ export const apiDomainFile = (id) => `api/${id}.md`;
 /** Every file of the reference, relative to its directory. */
 export const API_REFERENCE_FILES = [API_INDEX_FILE, ...DOMAINS.map(({ id }) => apiDomainFile(id))];
 
-/**
- * Renders the API reference as `{ [relativePath]: markdown }`: the directory
- * `api-index.md` first, then one `api/<domain>.md` per domain.
- */
-export function renderApiReference({ domains = DOMAINS } = {}) {
+function buildApiContext(domains) {
   const referenced = domains.flatMap(({ gotchas }) =>
     gotchas.flatMap((text) => [...text.matchAll(REFERENCE)].map((match) => match[1])),
   );
-  const builder = new ApiIndexBuilder([
+  return new ApiIndexBuilder([
     ...new Set([
       ...domains.flatMap(({ sections }) => sections.map(([facade]) => facade)),
       ...referenced,
     ]),
   ]);
+}
+
+function parseSectionCoverage(items) {
+  const topLevel = new Set();
+  const dotted = new Map();
+  const memberSpecs = new Map();
+  for (const spec of items) {
+    if (spec.startsWith('+')) {
+      for (const token of spec.slice(1).trim().split(/\s+/)) {
+        if (token) topLevel.add(token);
+      }
+      continue;
+    }
+    const [headRaw, memberList] = spec.split(/:\s*/, 2);
+    const head = headRaw.replace(/\([^)]*\)$/, '').trim();
+    const dot = head.indexOf('.');
+    if (dot > 0) {
+      const owner = head.slice(0, dot);
+      const member = head.slice(dot + 1);
+      topLevel.add(owner);
+      if (!dotted.has(owner)) dotted.set(owner, new Set());
+      dotted.get(owner).add(member);
+      continue;
+    }
+    topLevel.add(head);
+    if (memberList !== undefined) memberSpecs.set(head, memberList.trim());
+  }
+  for (const [owner, members] of dotted) {
+    const extra = memberSpecs.get(owner);
+    if (extra === '*') {
+      dotted.set(owner, '*');
+    } else if (extra) {
+      for (const token of extra.split(/\s+/)) members.add(token);
+    }
+  }
+  return { topLevel, dotted, memberSpecs };
+}
+
+function exportedValueNames(builder, facade) {
+  const names = new Set();
+  const map = builder.exports.get(facade);
+  if (!map) return names;
+  for (const [name, sym] of map) {
+    const target = sym.flags & ts.SymbolFlags.Alias ? builder.checker.getAliasedSymbol(sym) : sym;
+    if (target.flags & ts.SymbolFlags.Value) names.add(name);
+  }
+  return names;
+}
+
+function isSortedUnique(list) {
+  for (let i = 1; i < list.length; i += 1) {
+    if (list[i - 1] >= list[i]) return false;
+  }
+  return true;
+}
+
+function validateOmissionsShape(omissions, validScopes) {
+  const failures = [];
+  if (omissions === null || typeof omissions !== 'object' || Array.isArray(omissions)) {
+    return ['api-index-omissions.json must be a JSON object mapping facade/scope to string[]'];
+  }
+  const keys = Object.keys(omissions);
+  if (!isSortedUnique(keys)) {
+    failures.push('api-index-omissions.json: top-level keys must be sorted lexicographically');
+  }
+  for (const key of keys) {
+    if (!validScopes.has(key)) {
+      failures.push(`api-index-omissions.json: unknown scope "${key}" not present in DOMAINS`);
+      continue;
+    }
+    const list = omissions[key];
+    if (!Array.isArray(list) || !list.every((entry) => typeof entry === 'string')) {
+      failures.push(`api-index-omissions.json: scope "${key}" must be an array of symbol strings`);
+    } else if (!isSortedUnique(list)) {
+      failures.push(`api-index-omissions.json: scope "${key}" must be sorted with unique entries`);
+    }
+  }
+  return failures;
+}
+
+function checkScopeClosure(label, actualNames, indexedNames, omittedList) {
+  const failures = [];
+  const omitted = new Set(omittedList);
+  const stale = [...omitted].filter((name) => !actualNames.has(name)).sort();
+  if (stale.length > 0) {
+    failures.push(
+      `api-index closure: ${label} has stale omission(s) no longer exported: ${stale.join(', ')}`,
+    );
+  }
+  const overlap =
+    indexedNames === '*'
+      ? [...omitted].sort()
+      : [...omitted].filter((name) => indexedNames.has(name)).sort();
+  if (overlap.length > 0) {
+    failures.push(
+      `api-index closure: ${label} lists symbol(s) in both DOMAINS and omissions: ${overlap.join(', ')}`,
+    );
+  }
+  const unaccounted =
+    indexedNames === '*'
+      ? []
+      : [...actualNames].filter((name) => !indexedNames.has(name) && !omitted.has(name)).sort();
+  if (unaccounted.length > 0) {
+    failures.push(
+      `api-index closure: ${label} has unaccounted value export(s): ${unaccounted.join(', ')} (add to DOMAINS or scripts/forgeax/api-index-omissions.json)`,
+    );
+  }
+  return failures;
+}
+
+/** Loads the checked-in omissions ledger (`scripts/forgeax/api-index-omissions.json`). */
+export function loadApiIndexOmissions(file = API_OMISSIONS_FILE) {
+  if (!existsSync(file)) {
+    throw new Error(`api-index closure: missing omissions ledger at ${file}`);
+  }
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+/**
+ * Verifies reverse-coverage closure: every runtime value export of every curated
+ * facade in `domains` (and every member of dotted namespace objects like `Materials.*`)
+ * must be classified either in `domains` (signature or `+Also:`) or in `omissions`.
+ */
+export function checkApiIndexClosure({
+  domains = DOMAINS,
+  omissions = loadApiIndexOmissions(),
+  builder = buildApiContext(domains),
+} = {}) {
+  const scopes = [];
+  const validScopeKeys = new Set();
+  for (const { sections } of domains) {
+    for (const [facade, items] of sections) {
+      const coverage = parseSectionCoverage(items);
+      validScopeKeys.add(facade);
+      scopes.push({
+        key: facade,
+        label: `@forgeax/engine/${facade}`,
+        actual: exportedValueNames(builder, facade),
+        indexed: coverage.topLevel,
+      });
+      for (const [owner, members] of coverage.dotted) {
+        const key = `${facade}#${owner}`;
+        validScopeKeys.add(key);
+        const memberMap = builder.members(builder.resolve(facade, owner));
+        scopes.push({
+          key,
+          label: `@forgeax/engine/${facade} ${owner}.*`,
+          actual: new Set([...memberMap.keys()].filter((name) => !name.startsWith('#'))),
+          indexed: members,
+        });
+      }
+    }
+  }
+  const failures = validateOmissionsShape(omissions, validScopeKeys);
+  if (failures.length > 0) return failures;
+  for (const scope of scopes) {
+    failures.push(
+      ...checkScopeClosure(scope.label, scope.actual, scope.indexed, omissions[scope.key] ?? []),
+    );
+  }
+  return failures;
+}
+
+/**
+ * Renders the API reference as `{ [relativePath]: markdown }`: the directory
+ * `api-index.md` first, then one `api/<domain>.md` per domain.
+ */
+export function renderApiReference({ domains = DOMAINS, builder } = {}) {
+  const activeBuilder = builder ?? buildApiContext(domains);
   // The authoring skill owns guide navigation; generation never fetches external manuals.
   const entry = readFileSync(resolve(root, 'skills/forgeax-engine-authoring/SKILL.md'), 'utf8');
   const threeGuide = entry.match(/\]\(([^)\s]*\/three-equivalents\.md)\)/)?.[1];
@@ -861,12 +1115,12 @@ export function renderApiReference({ domains = DOMAINS } = {}) {
   for (const { id, title, sections, gotchas } of domains) {
     const notes = gotchas.map(
       (text) =>
-        `- ${text.replace(REFERENCE, (_, facade, path) => builder.renderReference(facade, path))}`,
+        `- ${text.replace(REFERENCE, (_, facade, path) => activeBuilder.renderReference(facade, path))}`,
     );
     const body = sections.map(([facade, items]) =>
       [
         `## \`@forgeax/engine/${facade}\``,
-        ...items.map((item) => `- ${builder.renderItem(facade, item)}`),
+        ...items.map((item) => `- ${activeBuilder.renderItem(facade, item)}`),
       ].join('\n'),
     );
     files[apiDomainFile(id)] = `${[
@@ -892,14 +1146,16 @@ export function renderApiIndex(options) {
 }
 
 /**
- * Validates generation, the size budgets and that the directory links every
- * domain file; with `directory`, also that each written file is current.
+ * Validates generation, the size budgets, reverse-coverage closure and that the
+ * directory links every domain file; with `directory`, also that each written file is current.
  */
 export function checkApiIndex(directory) {
   const label = directory ?? 'api reference';
+  let builder;
   let files;
   try {
-    files = renderApiReference();
+    builder = buildApiContext(DOMAINS);
+    files = renderApiReference({ domains: DOMAINS, builder });
   } catch (error) {
     return [`${label}: ${error.message}`];
   }
@@ -917,6 +1173,11 @@ export function checkApiIndex(directory) {
   }
   if (total > API_INDEX_MAX_BYTES)
     failures.push(`${label}: ${total} bytes exceeds ${API_INDEX_MAX_BYTES}; trim DOMAINS`);
+  try {
+    failures.push(...checkApiIndexClosure({ domains: DOMAINS, builder }));
+  } catch (error) {
+    failures.push(`${label}: ${error.message}`);
+  }
   if (directory !== undefined) {
     for (const [path, expected] of Object.entries(files)) {
       const file = resolve(directory, path);

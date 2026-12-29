@@ -32,8 +32,8 @@ const defaultMaterial = Materials.standard({ baseColor: [0.8, 0.8, 0.8, 1] });
 | `EngineContent.meshes` | `cube`, `sphere`, `cylinder`, `cone`, `torus`, `capsule`, `plane`, `quad`, `nine-slice-quad`, `triangle` | Unit `[-0.5, 0.5]` bounds |
 | `EngineContent.materials` / `textures` / `samplers` | `materials.default`, `textures.checker`, `samplers.checker` | Mipmapped checker Standard material with 16x anisotropic repeat sampler |
 | `EngineContent.sounds` | `jump`, `land`, `step-1`, `step-2`, `step-3`, `pickup`, `confirm`, `cancel`, `hit`, `error` | Built-in `kind: 'audio'` starter cues |
-| `EngineContent.clouds` | `material` + presets `cumulus`, `stratocumulus`, `overcast`, `wispy`, plus `SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS` | Zero-WGSL UE `M_SimpleVolumetricCloud`-aligned procedural volumetric clouds |
-| `WaterContent` (`@forgeax/engine/water/content`) | `materials` (`ocean`, `ocean-surf`, `lake`, `river`, `far`, `water-info`, `underwater`, `*-lod`), `textures`, `sampler` | Opt-in Water asset library (requires `devkitAppOptions: { water: true }` in build plugin) |
+| `EngineContent.clouds` | `material` + presets `cumulus`, `stratocumulus`, `overcast`, `wispy`, plus `SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS` | Standalone procedural [Volume material](../../render/features/volumetric-clouds.md) with instance overrides. No custom WGSL required. |
+| `WaterContent` (`@forgeax/engine/water/content`) | `materials` (`ocean`, `ocean-surf`, `lake`, `river`, `far`, `water-info`, `underwater`, `*-lod`), `textures`, `sampler` | Built-in Water asset library (auto-enabled by DevKit whenever source or Packs reference `@forgeax/engine/water`) |
 
 ## Limits & Diagnostics
 

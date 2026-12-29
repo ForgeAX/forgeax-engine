@@ -1,5 +1,13 @@
 import type { Asset, AssetGuid, Result, TaskContext } from '@forgeax/engine-types';
-import { builtinAssetKinds, err, isValidAssetGuidString, ok } from '@forgeax/engine-types';
+import { err, isValidAssetGuidString, ok } from '@forgeax/engine-types';
+import {
+  definePackageId,
+  isPackageId,
+  isScriptablePackAssetKind,
+  projectScriptablePackRuntimeOutputs,
+  SCRIPTABLE_PACK_ASSET_KINDS,
+  type ScriptablePackAssetKind,
+} from './contract.js';
 import { authoringError, authoringFailure } from './errors.js';
 import type { AssetVerificationReport } from './evidence/verification-report.js';
 import {
@@ -23,13 +31,13 @@ import {
 import type { ScriptablePackSceneComponentInput } from './scriptable-pack.js';
 import { isScriptablePackField, projectPackParameters } from './scriptable-pack-wire.js';
 
-/** Pack discovery and producers expose the same ordered vocabulary as built-in assets. */
-export type ScriptablePackAssetKind = Asset['kind'];
-export const SCRIPTABLE_PACK_ASSET_KINDS = builtinAssetKinds();
-
-export function isScriptablePackAssetKind(value: string): value is ScriptablePackAssetKind {
-  return (SCRIPTABLE_PACK_ASSET_KINDS as readonly string[]).includes(value);
-}
+export {
+  definePackageId,
+  isScriptablePackAssetKind,
+  projectScriptablePackRuntimeOutputs,
+  SCRIPTABLE_PACK_ASSET_KINDS,
+  type ScriptablePackAssetKind,
+};
 
 /** Values deliberately stay finite and serialisable at the authoring boundary. */
 export type PackParameterScalar = boolean | number | string;
@@ -133,6 +141,8 @@ export type PackAuthoringErrorCode =
   | 'asset-not-found'
   | 'asset-subject-ambiguous'
   | 'pack-source-revision-conflict'
+  | 'pack-source-syntax-error'
+  | 'pack-source-load-failed'
   | 'pack-source-path-invalid'
   | 'pack-source-not-found'
   | 'pack-source-mutation-unsupported'
@@ -189,10 +199,6 @@ function validateSceneComponents(
     components.push({ name: candidate.name, fields });
   }
   return ok(components);
-}
-
-function isPackageId(value: unknown): value is PackageId {
-  return value instanceof Uint8Array && value.byteLength === 16;
 }
 
 function cloneValue<T>(value: T): T {
@@ -616,23 +622,6 @@ type ScriptablePackDefinitionInput<TParameters extends NonEmptyParameters> = Pac
   readonly build: (context: PackBuildContextWithParameters<TParameters>) => PackBuildResult;
 };
 
-/** Convert a UUID literal into the distinct Pack-level identity brand. */
-export function definePackageId(value: string | PackageId): PackageId {
-  if (isPackageId(value)) return value.slice() as PackageId;
-  const parsed = PackageId.parse(value);
-  if (!parsed.ok) {
-    const error = authoringError(
-      'pack-package-id-invalid',
-      'a 36-character RFC 4122 UUID packageId',
-      'use PackageId.random() or repair the packageId literal before loading the Pack',
-      { value },
-      value,
-    );
-    throw Object.assign(new TypeError(error.hint), error);
-  }
-  return parsed.value;
-}
-
 /**
  * Define the only executable authoring shape. A missing `parameters` property
  * is meaningful: its build context has no `values` member.
@@ -653,16 +642,6 @@ export function definePack(
 export type AnyScriptablePackDefinition =
   | ScriptablePackDefinition<PackParameterList>
   | ScriptablePackDefinition<undefined>;
-
-export function projectScriptablePackRuntimeOutputs(
-  definition: Pick<AnyScriptablePackDefinition, 'packageId' | 'runtime'>,
-): readonly { readonly guid: string; readonly sourceKey: string; readonly kind: string }[] {
-  return Object.entries(definition.runtime?.outputs ?? {}).map(([sourceKey, kind]) => ({
-    guid: AssetGuidCodec.format(AssetGuidCodec.derive(definition.packageId, sourceKey)),
-    sourceKey,
-    kind,
-  }));
-}
 
 export interface ScriptablePackSourceMeta {
   readonly schemaVersion: '2.0.0';

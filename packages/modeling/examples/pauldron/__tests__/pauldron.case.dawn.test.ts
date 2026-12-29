@@ -1,7 +1,7 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type FaceSelector, type Model, model, type Pose, rig, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, model, type Pose, rig, sel } from '@forgeax/engine-modeling/edit';
 import { createModelingTools } from '@forgeax/engine-modeling/tools';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { PNG } from 'pngjs';

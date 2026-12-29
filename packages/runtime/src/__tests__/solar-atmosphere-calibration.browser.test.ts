@@ -8,9 +8,16 @@ import {
   DirectionalLight,
 } from '@forgeax/engine-render';
 import { scenePlugin } from '@forgeax/engine-scene';
+import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { createWave1RenderingRecipe } from '../../../../scripts/dev-verify/wave1-rendering/recipe';
-import { createRenderer } from '../createRenderer';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
+
+async function createRenderer(...args: Parameters<typeof constructRuntimeRendererHost>) {
+  const r = await constructRuntimeRendererHost(...args);
+  return r.ok ? ok(r.value.renderer) : r;
+}
+
 import { testAssets } from './helpers/runtime-assets';
 import {
   attachRenderer,

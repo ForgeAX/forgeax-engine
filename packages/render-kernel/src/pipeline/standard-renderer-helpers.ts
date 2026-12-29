@@ -8,21 +8,35 @@ export {
 import {
   buildCustomShaderAttachments,
   buildCustomShaderPipelineOptions,
+  buildLazyDeferredGbufferQueueEntry,
+  type CachedMeshRecord,
   computeRectShadowMatrixReverseZ,
   computeSpotShadowMatrixReverseZ,
+  getCompiledCustomShaderId,
   isDirectionalShadowCaster,
+  isSceneShadowCaster,
+  isVirtualShadowMapPlanCurrent,
   type KernelCustomDeferredGbufferQueue,
   type KernelResourceKey,
+  type KernelStandardCameraInput,
+  type KernelStandardCloudShadow,
   type KernelStandardCompositeFrameInput,
   type KernelStandardCustomShaderOptions,
   type KernelStandardFrameInput,
   type KernelStandardLightInput,
   type KernelStandardMaterialInput,
+  type KernelStandardMeshInput,
+  type KernelStandardPipelineFrame,
   type KernelStandardRenderObjectInput,
   type KernelStandardSceneStats,
+  type KernelStandardSubmeshInput,
   type LumenCustomHitMaterialEntry,
+  type PlanarPrefilterMipGenDesc,
+  SINGLE_WEIGHT_VERTEX_BYTES,
+  type StandardRendererPassHost,
   stripUnsupportedForwardExtrasWgsl,
   stripUnsupportedPointShadowCubeArrayWgsl,
+  supportsSplitUpload,
 } from '@forgeax/engine-shader/kernel-srp';
 import type {
   FrameSubmitReceipt,
@@ -32,10 +46,17 @@ import type {
   RenderKernelExecutionTarget,
 } from '../contract.js';
 import { TEXTURE_FORMAT_RGBA8_UNORM, type TextureFormatCode } from '../dynamic-texture.js';
-import { type KernelError, ok, type Result } from '../errors.js';
-import type { CompiledKernelGraphInfo } from '../graph/types.js';
-import type { BufferId, DynamicTextureId, ShaderProgramId } from '../handles.js';
-import type { SceneDeltaWriter } from '../scene-delta.js';
+import { type KernelError, kernelErr, ok, type Result } from '../errors.js';
+import type { CompiledKernelGraphInfo, KernelRenderFeature } from '../graph/types.js';
+import type {
+  BufferId,
+  DynamicTextureId,
+  SamplerId,
+  ShaderProgramId,
+  TextureId,
+} from '../handles.js';
+import type { SceneDeltaWriter, SceneInstancedBatchInput } from '../scene-delta.js';
+import type { KernelSceneObjects, SceneObjectRecord } from '../scene-objects.js';
 import { KERNEL_VERTEX_LAYOUT_SKINNED, KERNEL_VERTEX_LAYOUT_STANDARD } from './shaders.js';
 import type {
   CachedCustomShaderRecord,
@@ -229,37 +250,75 @@ export function requiresSynchronousReadback(input: KernelStandardCompositeFrameI
   );
 }
 
-function resolveLazyTemporalShaderId(
-  customShaders: Map<KernelResourceKey, CachedCustomShaderRecord>,
-  registrar: {
-    registerCustomShader(
-      key: KernelResourceKey,
-      code: string,
-      options: KernelStandardCustomShaderOptions,
-    ): unknown;
-  },
-  key: KernelResourceKey | undefined,
-): ShaderProgramId | undefined {
-  const rec = key === undefined ? undefined : customShaders.get(key);
-  const variant = rec?.options.temporalVariant;
-  if (variant === undefined) return rec?.shaderId;
-  if (!customShaders.has(variant.key)) {
-    const built = variant.build();
-    registrar.registerCustomShader(variant.key, built.code, { ...built.options, lazy: true });
+export function resolveWaterSlwLumenPrepassKey(
+  customShaders: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord>,
+): KernelResourceKey | undefined {
+  if (customShaders.has('ecs.water:slw-lumen-prepass-4bgl')) {
+    return 'ecs.water:slw-lumen-prepass-4bgl';
   }
-  return customShaders.get(variant.key)?.shaderId;
+  return customShaders.has('ecs.water:slw-lumen-prepass-4bgl-compact')
+    ? 'ecs.water:slw-lumen-prepass-4bgl-compact'
+    : undefined;
+}
+
+export function assignCustomPassFrameFields(
+  out: {
+    resolveShaderForPass?: KernelStandardPipelineFrame['resolveShaderForPass'];
+    customDeferredGbufferQueues: KernelStandardPipelineFrame['customDeferredGbufferQueues'];
+    customScreenShadowQueues: KernelStandardPipelineFrame['customScreenShadowQueues'];
+    customGBufferQueues: KernelStandardPipelineFrame['customGBufferQueues'];
+    customCardCaptureQueues: KernelStandardPipelineFrame['customCardCaptureQueues'];
+    customHitEvalMaterials: KernelStandardPipelineFrame['customHitEvalMaterials'];
+    waterSlwLumenPrepassShaderKey: KernelResourceKey | undefined;
+    waterSlwLumenPrepassShaderId: ShaderProgramId | undefined;
+  },
+  host: Pick<
+    StandardRendererPassHost,
+    | 'resolveShaderForPass'
+    | 'customDeferredGbufferQueueList'
+    | 'customScreenShadowQueueList'
+    | 'customGBufferQueueList'
+    | 'customCardCaptureQueueList'
+    | 'customHitEvalMaterials'
+    | 'waterSlwLumenPrepassShaderKey'
+    | 'waterSlwLumenPrepassShaderId'
+  >,
+): void {
+  out.resolveShaderForPass = host.resolveShaderForPass;
+  out.customDeferredGbufferQueues = host.customDeferredGbufferQueueList;
+  out.customScreenShadowQueues = host.customScreenShadowQueueList;
+  out.customGBufferQueues = host.customGBufferQueueList;
+  out.customCardCaptureQueues = host.customCardCaptureQueueList;
+  out.customHitEvalMaterials = host.customHitEvalMaterials;
+  out.waterSlwLumenPrepassShaderKey = host.waterSlwLumenPrepassShaderKey;
+  out.waterSlwLumenPrepassShaderId = host.waterSlwLumenPrepassShaderId;
+}
+
+export function removeDerivedCustomShaders(
+  customShaders: Map<KernelResourceKey, CachedCustomShaderRecord>,
+  baseKey: KernelResourceKey,
+  baseRecord: CachedCustomShaderRecord,
+  destroyProgram: (id: ShaderProgramId) => void,
+): void {
+  const candidates: KernelResourceKey[] = [`${String(baseKey)}:full-sss`];
+  const baseTemp = baseRecord.options.temporalVariant?.key;
+  if (baseTemp !== undefined) {
+    candidates.push(baseTemp, `${String(baseTemp)}:full-sss`);
+  }
+  for (let i = 0; i < candidates.length; i++) {
+    const dk = candidates[i] as KernelResourceKey;
+    const derived = customShaders.get(dk);
+    if (derived === undefined || derived.derivedLazy !== true) continue;
+    customShaders.delete(dk);
+    if (derived.compiledShaderId !== undefined && derived.compiledShaderId !== 0) {
+      destroyProgram(derived.compiledShaderId);
+    }
+  }
 }
 
 export function upsertCustomSlwDeferredQueue(
   existing: readonly KernelCustomDeferredGbufferQueue[],
   customShaders: Map<KernelResourceKey, CachedCustomShaderRecord>,
-  registrar: {
-    registerCustomShader(
-      key: KernelResourceKey,
-      code: string,
-      options: KernelStandardCustomShaderOptions,
-    ): unknown;
-  },
   input: KernelStandardMaterialInput,
   fullSssKey: KernelResourceKey | undefined,
 ): KernelCustomDeferredGbufferQueue[] {
@@ -268,41 +327,15 @@ export function upsertCustomSlwDeferredQueue(
   const compactKey = input.compactDeferredShaderKey;
   const screenShadowKey = input.customScreenShadowShaderKey;
   const skinned = input.skinned === true;
-  const entry = {
-    queue: 2550,
-    __gbufKey: gbufKey,
-    __compactKey: compactKey,
-    __fullSssKey: fullSssKey,
-    __screenShadowKey: screenShadowKey,
-    ...(skinned ? { skinned: true } : {}),
-    get shaderId(): ShaderProgramId {
-      return customShaders.get(gbufKey)?.shaderId ?? (0 as ShaderProgramId);
-    },
-    get compactShaderId(): ShaderProgramId | undefined {
-      return compactKey === undefined ? undefined : customShaders.get(compactKey)?.shaderId;
-    },
-    get fullSssShaderId(): ShaderProgramId | undefined {
-      return fullSssKey === undefined ? undefined : customShaders.get(fullSssKey)?.shaderId;
-    },
-    get screenShadowShaderId(): ShaderProgramId | undefined {
-      return screenShadowKey === undefined
-        ? undefined
-        : customShaders.get(screenShadowKey)?.shaderId;
-    },
-    temporal: {
-      get shaderId(): ShaderProgramId {
-        return (
-          resolveLazyTemporalShaderId(customShaders, registrar, gbufKey) ?? (0 as ShaderProgramId)
-        );
-      },
-      get compactShaderId(): ShaderProgramId | undefined {
-        return resolveLazyTemporalShaderId(customShaders, registrar, compactKey);
-      },
-      get fullSssShaderId(): ShaderProgramId | undefined {
-        return resolveLazyTemporalShaderId(customShaders, registrar, fullSssKey);
-      },
-    },
-  } as KernelCustomDeferredGbufferQueue;
+  const entry = buildLazyDeferredGbufferQueueEntry(
+    customShaders,
+    2550,
+    gbufKey,
+    compactKey,
+    fullSssKey,
+    screenShadowKey,
+    skinned,
+  );
   return [...existing.filter((e) => Boolean(e.skinned) !== skinned), entry];
 }
 
@@ -318,6 +351,8 @@ export function buildCustomHitEvalMaterials(
     const hasHit = hitKey !== undefined && shaders.has(hitKey);
     const hasWpo = wpoKey !== undefined && shaders.has(wpoKey);
     if (!hasHit && !hasWpo) continue;
+    const hitId = hasHit ? getCompiledCustomShaderId(shaders.get(hitKey)) : undefined;
+    const wpoId = hasWpo ? getCompiledCustomShaderId(shaders.get(wpoKey)) : undefined;
     const extraBindings = mat.input.customRtHitEvalExtraBindings ?? emptyExtra;
     const variantIds = [
       mat.materialId,
@@ -329,19 +364,11 @@ export function buildCustomHitEvalMaterials(
       if (vid === undefined || vid === 0) continue;
       out.push({
         materialId: vid,
-        get evalShaderId(): ShaderProgramId {
-          return hasHit
-            ? (shaders.get(hitKey)?.shaderId ?? (0 as ShaderProgramId))
-            : (0 as ShaderProgramId);
-        },
+        ...(hasHit ? { evalShaderKey: hitKey } : {}),
+        ...(hitId === undefined ? {} : { evalShaderId: hitId }),
         extraBindings,
-        ...(hasWpo
-          ? {
-              get wpoDeformShaderId(): ShaderProgramId {
-                return shaders.get(wpoKey)?.shaderId ?? (0 as ShaderProgramId);
-              },
-            }
-          : {}),
+        ...(hasWpo ? { wpoDeformShaderKey: wpoKey } : {}),
+        ...(wpoId === undefined ? {} : { wpoDeformShaderId: wpoId }),
       });
     }
   }
@@ -600,35 +627,573 @@ export function computeLocalPerspectiveShadowMatrix(
 export class FrameBatchNotificationTracker {
   private depth = 0;
   private pendingStatus: 'ready' | 'pending-pipelines' | undefined;
+  private abortEpoch = 0;
+  private discardNotified = false;
 
   begin(): void {
+    if (this.depth === 0) this.discardNotified = false;
     this.depth += 1;
   }
 
-  settleFrame(ready: boolean, notify: (submitted: boolean) => void): void {
+  get nested(): boolean {
+    return this.depth > 1;
+  }
+
+  get readyForSubmission(): boolean {
+    return this.depth === 1 && this.pendingStatus === 'ready';
+  }
+
+  beginPreparation(): number {
+    this.discardNotified = false;
+    return this.abortEpoch;
+  }
+
+  // The current view can fail after a backend callback has aborted the batch.
+  // Keep its notification independent of earlier submitted views in the batch.
+  discardFrame(abortEpoch: number): boolean {
+    if (abortEpoch !== this.abortEpoch) return false;
+    this.discardNotified = true;
+    return true;
+  }
+
+  settleFrame(
+    ready: boolean,
+    notify: (submitted: boolean) => void,
+    abortEpoch = this.abortEpoch,
+  ): void {
+    // A canceled pending receipt cannot block a later batch's ready views.
+    if (!ready && abortEpoch !== this.abortEpoch) return;
     if (this.depth > 0) {
       this.pendingStatus =
         this.pendingStatus === 'pending-pipelines' || !ready ? 'pending-pipelines' : 'ready';
     } else {
+      this.discardNotified = !ready;
       notify(ready);
     }
   }
 
   end(ok: boolean, notify: (submitted: boolean) => void): void {
-    this.depth = Math.max(0, this.depth - 1);
+    if (this.depth === 0) return;
+    this.depth--;
     if (!ok) {
-      this.pendingStatus = undefined;
-      notify(false);
+      this.closeFailedBatch(notify);
     } else if (this.depth === 0 && this.pendingStatus !== undefined) {
       const st = this.pendingStatus;
       this.pendingStatus = undefined;
-      notify(st === 'ready');
+      this.settleFrame(st === 'ready', notify);
     }
   }
 
   abort(notify: (submitted: boolean) => void): void {
+    if (this.depth === 0) return;
     this.depth = 0;
+    this.closeFailedBatch(notify);
+  }
+
+  private closeFailedBatch(notify: (submitted: boolean) => void): void {
+    this.abortEpoch++;
     this.pendingStatus = undefined;
+    if (this.discardNotified) return;
+    this.discardNotified = true;
     notify(false);
+  }
+}
+
+export function normalizeStandardSubmeshes(
+  inputSubmeshes: readonly KernelStandardSubmeshInput[] | undefined,
+  vertexCount: number,
+  indexCount: number,
+) {
+  const raw =
+    inputSubmeshes && inputSubmeshes.length > 0
+      ? inputSubmeshes
+      : [{ firstIndex: 0, indexCount, baseVertex: 0, firstVertex: 0, vertexCount }];
+  return raw.map((s) => ({
+    firstIndex: s.firstIndex ?? 0,
+    indexCount: s.indexCount ?? indexCount,
+    baseVertex: s.baseVertex ?? 0,
+    firstVertex: s.firstVertex ?? 0,
+    vertexCount: s.vertexCount ?? (s.indexCount !== undefined ? 0 : vertexCount),
+  }));
+}
+
+export function resolveSplitMesh(
+  input: KernelStandardMeshInput,
+  scene4Bgl: boolean,
+  splitStreams?: boolean,
+): KernelStandardMeshInput | undefined {
+  if (
+    !supportsSplitUpload(scene4Bgl, splitStreams) ||
+    input.splitVertexData === undefined ||
+    input.vertexStreams === undefined ||
+    input.vertexStreams.length === 0
+  ) {
+    return undefined;
+  }
+  return input;
+}
+
+export function resolveStandardMeshVertexCount(
+  input: KernelStandardMeshInput,
+  stride: number,
+): number {
+  return input.vertexCount ?? Math.floor(input.vertices.length / stride);
+}
+
+export function buildCachedStandardMeshRecord(params: {
+  readonly meshId: import('../handles.js').MeshId;
+  readonly input: KernelStandardMeshInput;
+  readonly skinned: boolean;
+  readonly stride: number;
+  readonly vertexCount: number;
+  readonly indexCount: number;
+  readonly isUint32Index: boolean;
+  readonly topologyCode: number;
+  readonly submeshes: CachedMeshRecord['submeshes'];
+  readonly split: KernelStandardMeshInput | undefined;
+  readonly uvTail: KernelStandardMeshInput['uniformUvTail'];
+  readonly bounds: {
+    readonly min: readonly [number, number, number];
+    readonly max: readonly [number, number, number];
+  };
+}): CachedMeshRecord {
+  const { input, stride, split } = params;
+  return {
+    meshId: params.meshId,
+    skinned: params.skinned,
+    singleJointMax:
+      split === undefined && (stride === 20 || stride * 4 === SINGLE_WEIGHT_VERTEX_BYTES)
+        ? input.singleJointMax
+        : undefined,
+    indexCount: params.indexCount,
+    vertexCount: params.vertexCount,
+    isUint32Index: params.isUint32Index,
+    topologyCode: params.topologyCode,
+    vertexStrideBytes: stride * 4,
+    uniformUvStream: params.uvTail?.stream,
+    ...(split?.vertexStreams !== undefined
+      ? { hasSplitStreams: true, vertexStreams: split.vertexStreams }
+      : {}),
+    revision: 1,
+    submeshes: params.submeshes,
+    boundsMin: params.bounds.min,
+    boundsMax: params.bounds.max,
+  };
+}
+
+/** Full-row replacement may not resize a packed mesh back to the legacy layout.
+ * Return false to let the bridge register a new revision and reselect the layout. */
+export function acceptsVertexReplacement(mesh: CachedMeshRecord, vertices: Float32Array): boolean {
+  if (!mesh.skinned || mesh.vertexStrideBytes !== SINGLE_WEIGHT_VERTEX_BYTES) return true;
+  return (
+    vertices.byteLength ===
+    mesh.vertexCount * SINGLE_WEIGHT_VERTEX_BYTES + (mesh.uniformUvStream?.size ?? 0)
+  );
+}
+
+export function resolveHostShadowCasterCounts(
+  host: {
+    readonly objects: {
+      readonly staticShadowCasters: number;
+      readonly dynamicShadowCasters: number;
+    };
+    capturePendingVirtualShadowBounds(
+      opt: KernelStandardFrameInput['virtualShadowMap'],
+    ): { readonly staticCasterCount: number; readonly dynamicCasterCount: number } | undefined;
+  },
+  opt: KernelStandardFrameInput['virtualShadowMap'],
+): { readonly staticCasterCount: number; readonly dynamicCasterCount: number } {
+  return (
+    host.capturePendingVirtualShadowBounds(opt) ?? {
+      staticCasterCount: host.objects.staticShadowCasters,
+      dynamicCasterCount: host.objects.dynamicShadowCasters,
+    }
+  );
+}
+
+export class StandardShadowBoundsCoordinator {
+  private skinPoseDirty = false;
+  private readonly casterCounts = { staticCasterCount: 0, dynamicCasterCount: 0 };
+  private readonly rootObjects: KernelSceneObjects;
+  private readonly sceneSources: ReadonlyMap<
+    KernelResourceKey,
+    import('@forgeax/engine-shader/kernel-srp').KernelSceneSource
+  >;
+  private readonly getVsm: () =>
+    | import('@forgeax/engine-shader/srp-vsm').RendererVirtualShadowMapState
+    | undefined;
+
+  private readonly handleSceneObjectsCleared = (objects: KernelSceneObjects): void => {
+    if (objects !== this.rootObjects) this.rootObjects.consumeShadowChanges(objects, true);
+    this.getVsm()?.onSceneObjectsCleared(objects);
+  };
+
+  private readonly trackInstanceBatch = (batch: SceneInstancedBatchInput): void => {
+    this.rootObjects.recordInstanceBatch(this.findObjectRow(batch.objectId), batch);
+  };
+
+  constructor(
+    rootObjects: KernelSceneObjects,
+    sceneSources: ReadonlyMap<
+      KernelResourceKey,
+      import('@forgeax/engine-shader/kernel-srp').KernelSceneSource
+    >,
+    getVsm: () =>
+      | import('@forgeax/engine-shader/srp-vsm').RendererVirtualShadowMapState
+      | undefined,
+  ) {
+    this.rootObjects = rootObjects;
+    this.sceneSources = sceneSources;
+    this.getVsm = getVsm;
+    this.rootObjects.setBeforeClearShadowCastersHook(this.handleSceneObjectsCleared);
+  }
+
+  private findObjectRow(objectId: number): SceneObjectRecord | undefined {
+    const root = this.rootObjects.getByObjectId(objectId);
+    if (root !== undefined) return root;
+    for (const src of this.sceneSources.values()) {
+      const row = src.internalObjects.getByObjectId(objectId);
+      if (row !== undefined) return row;
+    }
+    return undefined;
+  }
+
+  attachSceneSource(source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource): void {
+    source.internalObjects.setBeforeClearShadowCastersHook(this.handleSceneObjectsCleared);
+  }
+
+  markSkinPoseDirty(): void {
+    this.skinPoseDirty = true;
+  }
+
+  runPartitionWrite(writer: SceneDeltaWriter, write: (w: SceneDeltaWriter) => void): void {
+    writer.onInstanceBatch = this.trackInstanceBatch;
+    try {
+      write(writer);
+    } finally {
+      writer.onInstanceBatch = undefined;
+    }
+    if (writer.hasSlabPoseChanges) this.skinPoseDirty = true;
+  }
+
+  capturePendingBounds(opt: KernelStandardFrameInput['virtualShadowMap']) {
+    const skinPoseDirty = this.skinPoseDirty;
+    this.skinPoseDirty = false;
+    if (skinPoseDirty) this.rootObjects.recordSkinnedShadowChanges();
+    const counts = this.casterCounts;
+    counts.staticCasterCount = this.rootObjects.staticShadowCasters;
+    counts.dynamicCasterCount = this.rootObjects.dynamicShadowCasters;
+    for (const src of this.sceneSources.values()) {
+      const objects = src.internalObjects;
+      if (skinPoseDirty) objects.recordSkinnedShadowChanges();
+      counts.staticCasterCount += objects.staticShadowCasters;
+      counts.dynamicCasterCount += objects.dynamicShadowCasters;
+      this.rootObjects.consumeShadowChanges(objects);
+    }
+    this.getVsm()?.captureRootShadowBounds(opt, this.rootObjects);
+    return counts;
+  }
+}
+
+export function bindStandardSlotSubsystems(
+  slots: import('../graph/render-plugin-host.js').RenderPluginSlotRegistry,
+  host: Parameters<
+    import('@forgeax/engine-shader/srp-vsm').RendererVirtualShadowMapState['bindHost']
+  >[0] & {
+    readonly sceneSources: ReadonlyMap<
+      string,
+      import('@forgeax/engine-shader/kernel-srp').KernelSceneSource
+    >;
+  },
+  kernel: import('../contract.js').RenderKernelExecutionTarget,
+  assets: KernelAssetApi,
+): {
+  vis?: import('@forgeax/engine-shader/srp-vis-buffer').VisibilityBufferController | undefined;
+  vsm?: import('@forgeax/engine-shader/srp-vsm').RendererVirtualShadowMapState | undefined;
+  readonly shadowBounds: StandardShadowBoundsCoordinator;
+} {
+  const subs: {
+    vis?: import('@forgeax/engine-shader/srp-vis-buffer').VisibilityBufferController | undefined;
+    vsm?: import('@forgeax/engine-shader/srp-vsm').RendererVirtualShadowMapState | undefined;
+    shadowBounds: StandardShadowBoundsCoordinator;
+  } = {
+    shadowBounds: undefined as unknown as StandardShadowBoundsCoordinator,
+  };
+  subs.shadowBounds = new StandardShadowBoundsCoordinator(
+    host.objects,
+    host.sceneSources,
+    () => subs.vsm,
+  );
+  slots.onSlotRegistered('vis-buffer', () => {
+    subs.vis ??= slots.get('vis-buffer')?.createController?.(kernel, assets);
+  });
+  slots.onSlotRegistered('vsm', () => {
+    if (subs.vsm !== undefined) return;
+    const s = slots.get('vsm')?.createRendererState?.(kernel, assets);
+    if (s === undefined) return;
+    s.bindHost(host, false);
+    subs.vsm = s;
+  });
+  return subs;
+}
+
+export function resolveEffectiveHasTransparent(
+  camera: KernelStandardCameraInput,
+  sceneHasTransparent: boolean,
+): boolean {
+  return camera.skipTransparent === true ? false : sceneHasTransparent;
+}
+
+export function hasActiveFeatureName(
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  name: string,
+): boolean {
+  for (let i = 0; i < features.length; i++) {
+    const f = features[i];
+    if (f !== undefined && f.enabled !== false && f.name === name) return true;
+  }
+  return false;
+}
+
+export function hasAnyFeatureName(
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  name: string,
+): boolean {
+  for (let i = 0; i < features.length; i++) {
+    if (features[i]?.name === name) return true;
+  }
+  return false;
+}
+
+export function hasTemporalNamedFeature(
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+): boolean {
+  for (let i = 0; i < features.length; i++) {
+    const name = features[i]?.name;
+    if (name !== undefined && (name.includes('taa') || name.includes('tsr'))) return true;
+  }
+  return false;
+}
+
+export function hasShadowCastingLight(
+  lights: readonly KernelStandardLightInput[] | undefined,
+): boolean {
+  if (lights === undefined) return false;
+  for (let i = 0; i < lights.length; i++) {
+    if (isSceneShadowCaster(lights[i] as KernelStandardLightInput)) return true;
+  }
+  return false;
+}
+
+export function unavailableVsmPlan(stage: 'prepare' | 'record'): Result<never, KernelError> {
+  if (stage === 'record')
+    return kernelErr(
+      'kernel-backend-runtime-error',
+      'VirtualShadowMap',
+      'a current shadow plan',
+      'The shadow plan was withdrawn during recording.',
+    );
+  return kernelErr(
+    'kernel-capability-unsupported',
+    'VirtualShadowMap',
+    'a supported directional VSM configuration',
+    'resource-allocation-failed',
+  );
+}
+
+// Only the standard renderer has committed to the built-in resolver.
+// Controller and bridge consumers can replace it after preparing their plan.
+export function prepareStandardVsmRasterPrograms(
+  vsm: KernelStandardPipelineFrame['virtualShadowMapPlan'],
+): boolean {
+  if (!vsm?.active) return true;
+  if (!isVirtualShadowMapPlanCurrent(vsm)) return false;
+  let previousKey: string | undefined;
+  for (let i = 0; i < vsm.regularDraws.length; i++) {
+    const layout = vsm.regularDraws[i]?.rasterLayout;
+    if (!layout || layout.key === previousKey) continue;
+    if (vsm.shaders.resolveRasterShader(layout) === 0) return false;
+    previousKey = layout.key;
+  }
+  // A resolver can synchronously prepare a different view on the same controller.
+  return isVirtualShadowMapPlanCurrent(vsm);
+}
+
+export interface MutableCloudShadowScratch {
+  texture: TextureId;
+  readonly origin: [number, number, number];
+  readonly right: [number, number, number];
+  readonly up: [number, number, number];
+  readonly directionToLight: [number, number, number];
+  extentMeters: number;
+  depthMeters: number;
+  strength: number;
+  second?: KernelStandardCloudShadow;
+  secondScratch?: MutableCloudShadowScratch;
+}
+
+export function createCloudShadowScratch(): MutableCloudShadowScratch {
+  return {
+    texture: 0 as TextureId,
+    origin: [0, 0, 0],
+    right: [1, 0, 0],
+    up: [0, 0, 1],
+    directionToLight: [0, 1, 0],
+    extentMeters: 0,
+    depthMeters: 0,
+    strength: 0,
+  };
+}
+
+export function copyCloudShadowInto(
+  dst: MutableCloudShadowScratch,
+  src: KernelStandardCloudShadow,
+): KernelStandardCloudShadow {
+  dst.texture = src.texture;
+  dst.origin[0] = src.origin[0];
+  dst.origin[1] = src.origin[1];
+  dst.origin[2] = src.origin[2];
+  dst.right[0] = src.right[0];
+  dst.right[1] = src.right[1];
+  dst.right[2] = src.right[2];
+  dst.up[0] = src.up[0];
+  dst.up[1] = src.up[1];
+  dst.up[2] = src.up[2];
+  dst.directionToLight[0] = src.directionToLight[0];
+  dst.directionToLight[1] = src.directionToLight[1];
+  dst.directionToLight[2] = src.directionToLight[2];
+  dst.extentMeters = src.extentMeters;
+  dst.depthMeters = src.depthMeters;
+  dst.strength = src.strength;
+  if (src.second !== undefined) {
+    dst.secondScratch ??= createCloudShadowScratch();
+    dst.second = copyCloudShadowInto(dst.secondScratch, src.second);
+  } else if (dst.second !== undefined) {
+    delete dst.second;
+  }
+  return dst;
+}
+
+/** Lanes 356 to 371 of the view uniform: pack cloud shadow parameters (or zero strength). */
+export function packCloudShadowInto(
+  f: Float32Array,
+  shadow: KernelStandardCloudShadow | undefined,
+  translation?: readonly [number, number, number],
+): void {
+  if (shadow === undefined) {
+    // A zero strength is what the shader tests; the bound map is then never read.
+    f.fill(0, 356, 372);
+    return;
+  }
+  const tx = translation?.[0] ?? 0;
+  const ty = translation?.[1] ?? 0;
+  const tz = translation?.[2] ?? 0;
+  f[356] = shadow.origin[0] + tx;
+  f[357] = shadow.origin[1] + ty;
+  f[358] = shadow.origin[2] + tz;
+  f[359] = shadow.extentMeters;
+  const second = shadow.second;
+  if (second) {
+    f.set(shadow.directionToLight, 360);
+    f[363] = shadow.strength;
+    f[364] = second.origin[0] + tx;
+    f[365] = second.origin[1] + ty;
+    f[366] = second.origin[2] + tz;
+    f[367] = second.extentMeters;
+    f.set(second.directionToLight, 368);
+    f[371] = second.strength;
+  } else {
+    f.set(shadow.right, 360);
+    f[363] = shadow.depthMeters;
+    f.set(shadow.up, 364);
+    f[367] = shadow.strength;
+    f.set(shadow.directionToLight, 368);
+    f[371] = 0;
+  }
+}
+
+export function isExternalTransparentView(input: object): boolean {
+  return (
+    'hasTransparent' in input &&
+    (input as { readonly hasTransparent?: boolean | undefined }).hasTransparent === true
+  );
+}
+
+export function emitStandardPostMipGens(args: {
+  readonly rec: ReturnType<RenderKernelExecutionTarget['beginFrame']> extends Result<
+    infer R,
+    KernelError
+  >
+    ? R
+    : never;
+  readonly ids: readonly TextureId[] | undefined;
+  readonly prefilters: readonly PlanarPrefilterMipGenDesc[] | undefined;
+  readonly hdrFormat: GPUTextureFormat;
+  readonly postSampler: SamplerId;
+  readonly assets: KernelAssetApi;
+  readonly planarPrefilterShaders: Map<GPUTextureFormat, ShaderProgramId>;
+  readonly planarSlot:
+    | {
+        readonly createMipDownsampleShader?:
+          | ((
+              assets: KernelAssetApi,
+              fmt: GPUTextureFormat,
+            ) => Result<ShaderProgramId, KernelError>)
+          | undefined;
+        readonly recordPrefilterMipPasses?:
+          | ((
+              rec: ReturnType<RenderKernelExecutionTarget['beginFrame']> extends Result<
+                infer R,
+                KernelError
+              >
+                ? R
+                : never,
+              shaderId: ShaderProgramId,
+              sampler: SamplerId,
+              desc: PlanarPrefilterMipGenDesc,
+            ) => void)
+          | undefined;
+      }
+    | undefined;
+}): void {
+  const {
+    rec,
+    ids,
+    prefilters,
+    hdrFormat,
+    postSampler,
+    assets,
+    planarPrefilterShaders,
+    planarSlot,
+  } = args;
+  if (ids !== undefined) {
+    for (let i = 0; i < ids.length; i++) rec.generateMips(ids[i] as TextureId);
+  }
+  if (prefilters === undefined || prefilters.length === 0) return;
+  if (
+    planarSlot?.createMipDownsampleShader === undefined ||
+    planarSlot.recordPrefilterMipPasses === undefined
+  ) {
+    for (let i = 0; i < prefilters.length; i++) {
+      const desc = prefilters[i] as PlanarPrefilterMipGenDesc;
+      if (desc.mipLevelCount > 1) rec.generateMips(desc.textureId);
+    }
+    return;
+  }
+  for (let i = 0; i < prefilters.length; i++) {
+    const desc = prefilters[i] as PlanarPrefilterMipGenDesc;
+    if (desc.mipLevelCount <= 1) continue;
+    const fmt = desc.format ?? hdrFormat;
+    let shaderId = planarPrefilterShaders.get(fmt);
+    if (shaderId === undefined) {
+      const created = planarSlot.createMipDownsampleShader(assets, fmt);
+      if (!created.ok) {
+        rec.generateMips(desc.textureId);
+        continue;
+      }
+      shaderId = created.value;
+      planarPrefilterShaders.set(fmt, shaderId);
+    }
+    planarSlot.recordPrefilterMipPasses(rec, shaderId, postSampler, desc);
   }
 }

@@ -1,6 +1,6 @@
 import { type AssetsJob, createMeshJobCooker } from '@forgeax/engine-modeling/tools';
 import { bakeMapsParallel, mipChain } from '@forgeax/engine-modeling/bake';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { type Asset, ok, type TextureAsset } from '@forgeax/engine-types';
 import { check, type Level, type Stage } from './kit.ts';
 import { composeVariant, prepareSet, type SetBake } from './maps.ts';

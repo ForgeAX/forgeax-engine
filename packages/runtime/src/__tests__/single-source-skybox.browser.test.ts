@@ -1,4 +1,5 @@
 import { createPrimitiveMesh, packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import type { AssetHandle } from '@forgeax/engine-types';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { testAssets } from './helpers/runtime-assets';
@@ -300,6 +301,7 @@ describe.skipIf(!browserReady)('single-source skybox and user mesh', () => {
     console.warn('[single-source-skybox] phase=construct-renderer');
     const rendererStartedAt = performance.now();
     const host = await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       bundler: {
         shaderManifestUrl: '/shaders/manifest.json',
       },

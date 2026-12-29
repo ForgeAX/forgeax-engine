@@ -1,4 +1,4 @@
-import { sel } from '@forgeax/engine-modeling';
+import { sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { bounds } from './bounds';
 import parts from '../parts.json' with { type: 'json' };

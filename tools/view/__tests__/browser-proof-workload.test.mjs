@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { browserProofWorkload } from '../scripts/browser-proof-workload.mjs';
+
+test('resource preview acceptance compiles before acquiring a browser', () => {
+  execFileSync(process.execPath, ['--check', fileURLToPath(new URL('../scripts/verify-resource-preview-lifecycle.mjs', import.meta.url))]);
+});
+
+test('installed Game3D fixture needs no contributor helper and preserves every light and cascade', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'view-public-game3d-fixture-'));
+  try {
+    const checkout = join(temp, 'sdk');
+    const assets = join(checkout, 'templates/game-3d/assets');
+    await mkdir(assets, { recursive: true });
+    const authored = 'DirectionalLight: { mapSize: 1024, cascadeCount: 3, castShadow: true },\nPointLight: { intensity: 52, range: 12 },\n';
+    await writeFile(join(assets, 'scene.pack.ts'), authored);
+    await writeFile(join(assets, 'geometry.pack.ts'), 'createSphereGeometry(1, 32, 24)');
+    const source = await readFile(new URL('../scripts/verify-game3d-workspace.mjs', import.meta.url), 'utf8');
+    const start = source.indexOf("  await cp(join(checkout, 'templates/game-3d/assets')");
+    const end = source.indexOf('  const manifest =', start);
+    assert.ok(start >= 0 && end > start);
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const prepare = new AsyncFunction('checkout', 'root', 'cp', 'join', 'process', 'pathToFileURL', 'readFile', 'writeFile', 'assert', source.slice(start, end));
+    for (const lightweight of [false, true]) {
+      const root = join(temp, lightweight ? 'ci-project' : 'ordinary-project');
+      await prepare(checkout, root, cp, join, { env: { FORGEAX_BROWSER_CI_LIGHTWEIGHT: lightweight ? '1' : '0' } }, pathToFileURL, readFile, writeFile, assert);
+      assert.equal(await readFile(join(root, 'assets/scene.pack.ts'), 'utf8'), lightweight ? authored.replace('mapSize: 1024,', 'mapSize: 256,') : authored);
+      assert.equal(await readFile(join(root, 'assets/geometry.pack.ts'), 'utf8'), 'createSphereGeometry(1, 32, 24)');
+      assert.equal(await readFile(join(assets, 'scene.pack.ts'), 'utf8'), authored);
+    }
+    for (const [name, sourceFields, expectedFields] of [
+      ['inherited', '', 'mapSize: 256, '],
+      ['smaller', 'mapSize: 128, cascadeCount: 3, ', 'mapSize: 128, cascadeCount: 3, '],
+      ['larger', 'mapSize: 512, cascadeCount: 3, ', 'mapSize: 256, cascadeCount: 3, '],
+    ]) {
+      const changed = authored.replace('mapSize: 1024, cascadeCount: 3, ', sourceFields);
+      await writeFile(join(assets, 'scene.pack.ts'), changed);
+      const root = join(temp, name);
+      await prepare(checkout, root, cp, join, { env: { FORGEAX_BROWSER_CI_LIGHTWEIGHT: '1' } }, pathToFileURL, readFile, writeFile, assert);
+      assert.equal(await readFile(join(root, 'assets/scene.pack.ts'), 'utf8'), authored.replace('mapSize: 1024, cascadeCount: 3, ', expectedFields));
+      assert.equal(await readFile(join(assets, 'scene.pack.ts'), 'utf8'), changed);
+    }
+    await writeFile(join(assets, 'scene.pack.ts'), authored.replace('mapSize: 1024,', 'mapSize: shadowSize,'));
+    await assert.rejects(prepare(checkout, join(temp, 'changed-project'), cp, join, { env: { FORGEAX_BROWSER_CI_LIGHTWEIGHT: '1' } }, pathToFileURL, readFile, writeFile, assert), /view-ci-shadow-fixture-changed/);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test('CI admits sixty completed frames and repeated device retirement; full diagnostics remain available', () => {
+  assert.deepEqual(browserProofWorkload(true), {
+    runtimeViewport: { width: 1000, height: 700 }, gameViewport: { width: 1000, height: 700 },
+    sceneFrames: 60, resourceCycles: 2, playCycles: 2,
+  });
+  assert.deepEqual(browserProofWorkload(false), {
+    runtimeViewport: { width: 1440, height: 1000 }, gameViewport: { width: 1440, height: 900 },
+    sceneFrames: 300, resourceCycles: 6, playCycles: 10,
+  });
+});
+
+test('both real browser probes retain readiness and retirement assertions with the CI workload', async () => {
+  const runtime = await readFile(new URL('../scripts/verify-runtime-content-engine.mjs', import.meta.url), 'utf8');
+  const game = await readFile(new URL('../scripts/verify-game3d-workspace.mjs', import.meta.url), 'utf8');
+  assert.match(runtime, /frameStart \+ workload.sceneFrames, \{ timeout: 180000 \}/);
+  assert.match(runtime, /completedFrames - frameStart >= workload.sceneFrames/);
+  assert.match(runtime, /index < workload.resourceCycles/);
+  assert.match(runtime, /const previewDevice = created.find\(device => device.id === open.previewDevice\)/);
+  assert.match(runtime, /assert.ok\(previewDevice, 'opening this dedicated preview must create its canvas-owned GPU device'\)/);
+  assert.match(runtime, /released\?\.buffers, 0/);
+  assert.match(runtime, /released\?\.textures, 0/);
+  assert.match(runtime, /pixels.count > 1000/);
+  assert.match(game, /workspace.capture\(args\)/);
+  assert.match(game, /forgeaxFrameProgress\?\.completed\?\.frameId \?\? 0\) >= 60, undefined, \{ timeout: 180_000 \}/);
+});
+
+test('Engine-owned View shards cover every required consumer group and specialist owners remain runnable', async () => {
+  const enginePackage = dirname(fileURLToPath(import.meta.resolve('@forgeax/engine/package.json')));
+  const engineRunner = resolve(enginePackage, '../../scripts/ci/run-view-integration.mjs');
+  const plan = (...args) => JSON.parse(execFileSync(process.execPath, [engineRunner, '--candidate', ...args], { encoding: 'utf8' }));
+  const ids = plan('--list-shards');
+  assert.ok(Array.isArray(ids) && ids.length > 0 && ids.every((id) => Number.isInteger(id) && id >= 0));
+  assert.equal(new Set(ids).size, ids.length);
+  // Engine #5354 retains these duplicate diagnostics and TS replay as runnable
+  // specialists; they are not part of the required daily shards.
+  const specialistOwners = ['diagnostic-texture', 'diagnostic-pack-authoring', 'diagnostic-gpu-2d', 'runtime-ts'];
+  const complete = plan('--dry-run');
+  for (const owner of specialistOwners) {
+    const expected = complete.filter(([group]) => group === owner).map(step => JSON.stringify(step));
+    assert.ok(expected.length > 0, `${owner} must remain independently runnable`);
+    const explicit = plan('--group', owner, '--dry-run').filter(([group]) => group !== 'prepare').map(step => JSON.stringify(step));
+    assert.deepEqual(explicit, expected);
+  }
+  const all = complete.filter(([owner]) => owner !== 'prepare' && !specialistOwners.includes(owner)).map(step => JSON.stringify(step)).sort();
+  const selected = ids.flatMap(id => plan('--shard', String(id), '--dry-run').filter(([owner]) => owner !== 'prepare').map(step => JSON.stringify(step))).sort();
+  assert.deepEqual(selected, all);
+});
+
+test('the Runtime Capture probe preserves its qualified independent-run dimensions under CI', async () => {
+  const source = await readFile(new URL('../scripts/verify-engine-plugin-boundary.mjs', import.meta.url), 'utf8');
+  assert.match(source, /FORGEAX_BROWSER_CI_VIEWPORT_WIDTH = '1280'/);
+  assert.match(source, /FORGEAX_BROWSER_CI_VIEWPORT_HEIGHT = '720'/);
+  const capture = await readFile(new URL('../scripts/verify-runtime-capture.mjs', import.meta.url), 'utf8');
+  assert.match(capture, /image.naturalWidth === 1280 && image.naturalHeight === 720/);
+  assert.match(capture, /assert.ok\(firstFrame >= 300\)/);
+  assert.match(capture, /timeout: 30_000/);
+});
+
+test('the combined plugin probe uses the selected Play workload and retains failure and capture checks', async () => {
+  const source = await readFile(new URL('../scripts/verify-engine-plugin-boundary.mjs', import.meta.url), 'utf8');
+  assert.match(source, /viewport: workload.gameViewport/);
+  assert.match(source, /FORGEAX_PLAY_CYCLES \?\? workload.playCycles/);
+  assert.match(source, /verifyScenePlay\(\{ page, live, sameRun, cycles: playCycles \}\)/);
+  assert.match(source, /verifyScenePlayFailure\(\{ page, live, sameRun \}\)/);
+  const inline = await readFile(new URL('../scripts/verify-inline-previews.mjs', import.meta.url), 'utf8');
+  assert.match(inline, /workspace.capture\(args\)/);
+  assert.match(inline, /visible previews render at the panel device-pixel extent/);
+});

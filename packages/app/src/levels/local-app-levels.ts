@@ -1,7 +1,6 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { AssetContentLease } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
-import { PhysicsWorldResource } from '@forgeax/engine-physics';
 import { MeshFilter, MeshRenderer, type Renderer } from '@forgeax/engine-render';
 import type { SourceViewPreparation } from '@forgeax/engine-render/internal';
 import {
@@ -10,6 +9,7 @@ import {
 } from '@forgeax/engine-runtime/internal/publication';
 import type { SceneRosterObservation } from '@forgeax/engine-scene/internal';
 import { err, ok } from '@forgeax/engine-types';
+import { getPhysicsDomainHooks } from '@forgeax/engine-types/internal/domain-hooks';
 import { AppLevelOwner } from './app-level-owner';
 import {
   type CandidateRenderHost,
@@ -113,17 +113,9 @@ export function createLocalLevelOwner(
       kernelHost = createKernelLocalLevelRenderHost(renderer, world);
       return kernelHost;
     },
-    physics: () =>
-      world.hasResource(PhysicsWorldResource) ? world.getResource(PhysicsWorldResource) : undefined,
+    physics: () => getPhysicsDomainHooks()?.getPhysicsWorld(world),
     disposeOwnedPhysics: () => {
-      if (!world.hasResource(PhysicsWorldResource)) return;
-      const physics = world.getResource(PhysicsWorldResource);
-      if (
-        physics !== undefined &&
-        physics !== null &&
-        typeof (physics as { dispose?: unknown }).dispose === 'function'
-      )
-        (physics as { dispose(): void }).dispose();
+      getPhysicsDomainHooks()?.disposeOwnedPhysics(world);
     },
   });
 }

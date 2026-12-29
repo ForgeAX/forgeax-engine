@@ -75,5 +75,3 @@ export function withWaterAssetExtensions<T>(value: T): T {
   registerWaterAssetExtensions();
   return value;
 }
-
-registerWaterAssetExtensions();

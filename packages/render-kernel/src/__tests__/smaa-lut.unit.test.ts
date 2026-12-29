@@ -7,21 +7,25 @@ import {
   ANTIALIAS_SMAA,
   ANTIALIAS_TAA,
   ANTIALIAS_TSR,
-  buildSmaaLookupData,
-  computeSmaaDiagArea,
-  computeSmaaOrthoArea,
   KernelAutowireSync,
   ok,
+} from '../index.js';
+import {
   packSmaaParams,
   resolveSmaaPreset,
-  SMAA_AREA_HEIGHT,
-  SMAA_AREA_WIDTH,
   SMAA_DEFAULT_EDGE_MODE,
   SMAA_DEFAULT_QUALITY,
   SMAA_PARAMS_UBO_FLOATS,
+} from '../pipeline/features/smaa-feature.js';
+import {
+  buildSmaaLookupData,
+  computeSmaaDiagArea,
+  computeSmaaOrthoArea,
+  SMAA_AREA_HEIGHT,
+  SMAA_AREA_WIDTH,
   SMAA_SEARCH_HEIGHT,
   SMAA_SEARCH_WIDTH,
-} from '../index.js';
+} from '../pipeline/features/smaa-lut.js';
 
 function readAreaRg(area: Uint8Array, tx: number, ty: number): readonly [number, number] {
   const idx = (ty * SMAA_AREA_WIDTH + tx) * 2;

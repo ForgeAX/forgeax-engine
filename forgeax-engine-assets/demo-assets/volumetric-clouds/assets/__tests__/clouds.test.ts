@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import { loadScriptablePack } from '@forgeax/engine/pack/source-node';
+import { proceduralCloudVariants, referenceParameters } from '../identity.ts';
 import cloudPack from '../clouds.pack.ts';
 import { referenceTexture, type CloudTextureValues } from '../reference-textures.ts';
 import { periodicPerlin, periodicWorley } from '../texture-noise.ts';
@@ -21,7 +22,16 @@ test('cold-generates the complete library closure and native sky Scene', async (
     readByGuid: async () => { throw new Error('Cloud generation must be self-contained'); },
   });
   if (!built.ok) throw built.error;
-  assert.equal(Object.keys(built.value).length, 11);
+  assert.equal(Object.keys(built.value).length, 10 + proceduralCloudVariants.length);
+  assert.equal(new Set(proceduralCloudVariants.map(v => v.ref.$asset)).size, 6);
+  for (const { key, octaves, raymarchShadow } of proceduralCloudVariants) {
+    const material = built.value[key];
+    if (material?.kind !== 'cloud-material') throw new Error('Missing procedural material');
+    const source = material.source as import('@forgeax/engine/render/authoring').CloudMaterialSource;
+    assert.deepEqual(source.parameters, referenceParameters);
+    assert.equal(source.settings?.octaves, octaves);
+    assert.equal(source.settings?.raymarchShadow, raymarchShadow);
+  }
   const sky = built.value['scene/sky'];
   assert.equal(sky?.kind, 'scene');
   if (sky?.kind !== 'scene') throw new Error('Sky Scene missing');

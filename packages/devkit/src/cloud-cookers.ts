@@ -3,7 +3,6 @@ import { readdir, readFile, realpath } from 'node:fs/promises';
 import { dirname, relative, resolve } from 'node:path';
 import { createCloudCookers } from '@forgeax/engine-render/authoring';
 import { compileShader, getShaderCompilerFingerprint } from '@forgeax/engine-shader-compiler';
-import { loadCloudRendererModules } from '@forgeax/engine-vite-plugin-shader';
 
 async function collectWgslFiles(dir: string, out: string[]): Promise<void> {
   let entries: readonly import('node:fs').Dirent[];
@@ -58,7 +57,6 @@ export function createDefaultCloudCookers(
   roots?: readonly string[],
 ): ReturnType<typeof createCloudCookers> {
   return createCloudCookers({
-    loadRendererModules: () => loadCloudRendererModules(readText),
     ...(roots === undefined
       ? {}
       : { sourceIdentity: () => computeCloudWgslSourceIdentity(roots, readText) }),
@@ -71,7 +69,6 @@ export function createDefaultCloudCookers(
     async compilerIdentity() {
       return (await getShaderCompilerFingerprint()).unwrap();
     },
-    compile: (source, id, imports) =>
-      compileShader(source, { id, ...(imports === undefined ? {} : { imports }) }),
+    compile: (source, id, defines) => compileShader(source, { id, defines }),
   });
 }

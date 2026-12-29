@@ -1,50 +1,49 @@
-# UE Texture Volumetric Clouds
+# UE volumetric clouds
 
-The UE-input comparison material and four converted textures from
-`apps/vc-ue5/assets/clouds/sample-ue/`, preserved as a self-contained asset library.
-The independent generator is in the parent directory, `../`.
+Private local comparison package for the exported UE 5.10.0 Volume material.
+See [terms and sources](ATTRIBUTION.md), [the bundled Unreal Engine agreement](UE-EULA.txt) and [source hashes](provenance.json).
+The parent procedural package is independent.
 
-| Output | Source Key |
-|:--|:--|
-| Cloud material | `material/sample-ue` (`2633e476-6b24-53de-bb5d-bde28fa24b96`) |
-| Layout pattern | `texture/layout-pattern` |
-| Layout mask | `texture/layout-mask` |
-| Height profile | `texture/height-profile` |
-| Volume noise | `texture/body-noise` |
+Add `@forgeax-assets/ue-volumetric-clouds` to the project's asset libraries.
+The standard Volume cookers compile `assets/simple-volume.wgsl` with both static
+permutations. The package has no project build plugin or runtime network request.
 
-The original package ID `019a50a5-0000-7000-8000-000000000006` and every output
-key are unchanged. `assets/identity.ts` derives their GUIDs.
+Import `ueCloudRefs`, `ueCloudParameters`, `ueCloudBalanced`, `ueCloudCompressed`
+and `ueCloudWeather` from `@forgeax-assets/ue-volumetric-clouds/references`.
+This entry does not import the image payloads. All references have a `$asset` GUID.
 
-## Consume
+| Reference | Role |
+|---|---|
+| material | Master with UE's actual black and default volume inputs |
+| balanced / compressed | Two cooked instance references with real pattern, mask, profile and volume |
+| noise / noiseCompressed / noiseSource | X0 platform RGBA8 sRGB, optimized linear BC3, optional original RGBA16F |
+| pattern / mask / profile / lightning | Authored material texture inputs |
+| black / defaultVolume | Master defaults |
+| blueNoise / blueNoiseMobile | R8 atlases for the rendering component |
 
-Install this directory as `@forgeax-assets/ue-volumetric-clouds` and add that name
-to `forge.json#assetLibraries`. `forgeax.library.assetRoot` mounts `assets/`;
-the Pack imports all four `.raw` payloads through the standard `?bytes` source
-snapshot route. Load `material/sample-ue` by its derived GUID and bind it to
-`VolumetricCloudLayer.material`, as with the procedural material.
+Use `material` on `VolumetricCloudLayer.material` and the chosen instance on
+`materialInstance`. The master's 29 adjustable definitions include labels,
+slider ranges, dependencies and vector channel labels. A separate fixed
+lightning texture expression is bound by the master. The weather array contains
+five sets of the thirteen values applied by CloudDemo. The game owns the clock,
+interpolation, lighting and layer geometry.
 
-Both variants use the same Engine cloud cookers. Mount
-`@forgeax-assets/volumetric-clouds` alongside this library and compose its build
-plugin `1d4af749-fdc2-5783-a980-f17772ce317c` into the project's build root once.
-The cloud material uses the local `reference-layout.wgsl` marker; the Engine
-supplies the density and lighting kernels. No demo app module is required.
+To edit a live instance, read the loaded instance, create a private copy with
+`assets.create(cloudMaterialInstanceKind, value)`, then use
+`assets.update(handle, { overrides: { ...value.overrides, ...controls } })`.
+Load new texture dependencies before selecting them and release acquired handles
+at teardown. Preserve the last accepted controls when the update returns an error.
 
-> [!IMPORTANT]
-> The exported UE pixels retain the upstream license in `LICENSE.md`.
-> This is a ForgeAX comparison material, not a native UE material graph.
-> No `.uasset` files or original source backups are included.
+From a built Engine checkout run
+`node node_modules/vitest/vitest.mjs run --config forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue/vitest.config.ts`.
 
-See `ATTRIBUTION.md` and `assets/texture-definitions.ts` for conversion details
-and immutable source hashes.
+## CloudDemo integration
 
-## Validate
-
-From the Engine checkout containing this asset submodule:
-
-```sh
-node node_modules/vitest/vitest.mjs run --config forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue/vitest.config.ts
-```
-
-The test cold-loads the actual Pack through the Engine Worker, checks all five
-outputs, verifies every texture's shape, format, byte length and SHA-256, and
-checks that the material's four references resolve to those sibling outputs.
+The optional `./demo/scene`, `./demo/engine` and `./demo/frontend` exports
+provide the reference sky, runtime controls and shared HUD. Both the ground
+reference and the wall demo use these entries. Each host supplies its own
+geometry, camera path, local scene components and build plugin. Its camera
+declares TSR and automatic exposure so DevKit can select the required render
+plugins from the project. The lightweight `./references` import stays independent
+of the sample runtime. The X0–X5 and weather tables are available through
+`./demo/presets` and `./demo/time-of-day`.

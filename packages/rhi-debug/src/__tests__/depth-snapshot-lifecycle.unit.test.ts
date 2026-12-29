@@ -104,3 +104,27 @@ it.each(['shader', 'drain'] as const)('does not seed depth retired during %s', a
   expect(recorder.getBlobPool().size).toBe(0);
   if (stage === 'shader') expect(submit).not.toHaveBeenCalled();
 });
+
+it('retains application bind groups created while a snapshot waits for the queue', async () => {
+  const device = createStubGpuDevice();
+  let resume!: () => void;
+  const drain = new Promise<undefined>((resolve) => {
+    resume = () => resolve(undefined);
+  });
+  vi.spyOn(device.queue, 'onSubmittedWorkDone').mockReturnValueOnce(drain);
+  const recorder = instrumentGpuDevice(device);
+  device.createBuffer({ size: 16, usage: 0x40 });
+  const layout = device.createBindGroupLayout({ entries: [] });
+  recorder.arm(1).unwrap();
+  const snapshot = recorder.snapshotAllLiveResources();
+  const group = device.createBindGroup({ layout, entries: [] });
+  resume();
+  (await snapshot).unwrap();
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  pass.setBindGroup(0, group);
+  pass.end();
+  device.queue.submit([encoder.finish()]);
+  expect(recorder.bootstrapEvents().filter((e) => e.kind === 'createBindGroup')).toHaveLength(1);
+  expect(recorder.readFrame()).not.toHaveProperty('code');
+});

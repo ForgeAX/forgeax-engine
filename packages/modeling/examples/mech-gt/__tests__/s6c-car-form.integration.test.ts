@@ -1,4 +1,4 @@
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { TriangleBvh } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { buildAssembly } from '../s7-assembly';

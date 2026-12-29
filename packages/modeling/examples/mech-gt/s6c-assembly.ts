@@ -1,4 +1,4 @@
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import type { StandardMaterialOptions, TextureSink } from '@forgeax/engine-modeling/bake';
 import type { SessionFactory } from '../case/record.ts';
 import { gtPaintScheme, stencilMaterial, stencilSlot } from './s6b-paint.ts';

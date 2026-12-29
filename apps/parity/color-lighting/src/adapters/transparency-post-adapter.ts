@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
 import { World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
@@ -124,7 +125,7 @@ export async function captureTransparencyForgeaxBrowser(
   const canvas = document.createElement('canvas');
   canvas.width = sceneCase.scene.width;
   canvas.height = sceneCase.scene.height;
-  const created = await createKernelCompatRenderer(canvas, {
+  const created = await createKernelCompatRenderer(canvas, { renderPlugins: [standard3dBrowserPlugin()],
     surfaceAlphaMode: 'premultiplied',
     bundler,
   });

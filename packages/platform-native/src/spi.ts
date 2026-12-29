@@ -86,6 +86,11 @@ export interface NativeVfsReadResult {
 export interface NativeHostSpi {
   readonly hostKind: 'node' | 'v8-host' | 'mock';
   readonly platform: NativeOsPlatform;
+  /** One-shot display wake for a visible window. Callbacks run on a later host turn. */
+  readonly displayClock?: {
+    requestAnimationFrame(callback: () => void): number;
+    cancelAnimationFrame(id: number): void;
+  };
   readonly arch: 'arm64' | 'x64';
   readonly hardwareConcurrency: number;
   readonly observedLogicalCores?: number;

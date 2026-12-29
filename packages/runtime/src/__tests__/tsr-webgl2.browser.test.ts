@@ -16,6 +16,7 @@ import {
   DynamicResolution,
   LensFlare,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   buildFrameModel,
   decodeTape,
@@ -487,6 +488,7 @@ it('runs TSR and mixed TAA views through real WebGL2, sixty-frame histories and 
   try {
     host = value(
       await createKernelCompatRenderer(canvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         ...recording.options,
         bundler: { shaderManifestUrl: '/shaders/manifest.json' },
       }),

@@ -493,7 +493,7 @@ function playerSource(
   config: PlayerConfig,
   versions: HostVersions,
 ): string {
-  const assembly = nativeHostSource(options, { target: 'player' });
+  const assembly = nativeHostSource(options, { target: 'player' }, facts.root);
   const loadingLabels = resolveLoadProgressLabels(options.loadingLabels);
   const windowOptions = JSON.stringify({
     title: config.title,
@@ -593,6 +593,7 @@ try {
   };
   const pump = createNativeFramePump({
     poll: () => value(kernel.pollWindowEvents()),
+    displayClock: spi.displayClock,
     ...(isTouchDevice ? {} : { requestRedraw: () => value(kernel.requestRedraw()) }),
     now: () => spi.nowMs(), fail,
   });

@@ -3,6 +3,7 @@ import type { RenderError, Renderer, RendererOptions } from '@forgeax/engine-ren
 import { RenderFeatureRegistrationConflictError } from '@forgeax/engine-render/internal';
 import { EngineEnvironmentError } from '@forgeax/engine-render/internal/backend-contract';
 import type { BundlerOptions } from '@forgeax/engine-render/internal/host-contract';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { RhiCanvasTarget } from '@forgeax/engine-types/internal/rhi';
 import {
@@ -42,10 +43,10 @@ export async function constructRuntimeRendererHost(
     return err(new EngineEnvironmentError('no usable rendering backend'));
   }
   try {
-    const compat = await createKernelCompatRenderer(
-      canvas as RhiCanvasTarget,
-      buildKernelCompatOptions(canvas as RhiCanvasTarget, options, bundler),
-    );
+    const compat = await createKernelCompatRenderer(canvas as RhiCanvasTarget, {
+      ...buildKernelCompatOptions(canvas as RhiCanvasTarget, options, bundler),
+      renderPlugins: [standard3dBrowserPlugin()],
+    });
     if (!compat.ok) {
       if (compat.error instanceof EngineEnvironmentError) return err(compat.error);
       if (compat.error instanceof RenderFeatureRegistrationConflictError) {

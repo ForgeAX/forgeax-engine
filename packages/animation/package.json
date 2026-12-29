@@ -27,6 +27,22 @@
     "./spline-ik": {
       "types": "./dist/spline-ik.d.ts",
       "import": "./dist/spline-ik.mjs"
+    },
+    "./visibility": {
+      "types": "./dist/visibility.d.ts",
+      "import": "./dist/visibility.mjs"
+    },
+    "./clip": {
+      "types": "./dist/clip.d.ts",
+      "import": "./dist/clip.mjs"
+    },
+    "./skeletal": {
+      "types": "./dist/skeletal.d.ts",
+      "import": "./dist/skeletal.mjs"
+    },
+    "./morph": {
+      "types": "./dist/morph.d.ts",
+      "import": "./dist/morph.mjs"
     }
   },
   "main": "./dist/index.mjs",
@@ -51,7 +67,9 @@
     "@noble/hashes": "^2.2.0",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
-    "@forgeax/engine-geometry": "workspace:*"
+    "@forgeax/engine-geometry": "workspace:*",
+    "@forgeax/engine-render": "workspace:*",
+    "@forgeax/engine-render-kernel": "workspace:*"
   },
   "forgeax": {
     "metrics": {

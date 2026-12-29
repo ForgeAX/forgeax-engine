@@ -1,4 +1,5 @@
-import type { JointSpec, Tuple3 } from '@forgeax/engine/modeling';
+import type { JointSpec } from '@forgeax/engine/modeling/edit';
+import type { Tuple3 } from '@forgeax/engine/modeling';
 import { vec3 } from '@forgeax/engine/math';
 import { CONVOY_LAYOUT, type ConvoyLayout } from './convoy-layout.ts';
 

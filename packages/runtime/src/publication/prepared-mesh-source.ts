@@ -27,6 +27,7 @@ import {
 } from '@forgeax/engine-render';
 import { GlyphText } from '@forgeax/engine-render/authoring';
 import {
+  getRegisteredRenderWorldExtensionComponents,
   isReflectedTransform,
   type SourceMaterialProgramDemand,
 } from '@forgeax/engine-render/internal';
@@ -46,7 +47,6 @@ import {
   type SceneRosterObservation,
   type SceneSourceGuard,
 } from '@forgeax/engine-scene/internal';
-import { Terrain } from '@forgeax/engine-terrain';
 import { type AssetHandle, err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
 import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import { readCandidateSkinBinding } from './candidate-skin-binding';
@@ -118,7 +118,6 @@ export class ScenePoseWriter {
 }
 export const RENDERABLE_SOURCE_COMPONENTS = [
   ChildOf,
-  Terrain,
   Cloth,
   Flesh,
   GlyphText,
@@ -137,10 +136,15 @@ export const RENDERABLE_SOURCE_COMPONENTS = [
 ] as const;
 export function renderSourceComponents(world: World) {
   const skin = (world.components.resolve(Skin.name) as typeof Skin | undefined) ?? Skin;
-  const terrain = (world.components.resolve(Terrain.name) as typeof Terrain | undefined) ?? Terrain;
-  return RENDERABLE_SOURCE_COMPONENTS.map((component) =>
-    component === Skin ? skin : component === Terrain ? terrain : component,
+  const base = RENDERABLE_SOURCE_COMPONENTS.map((component) =>
+    component === Skin ? skin : component,
   );
+  const ext = getRegisteredRenderWorldExtensionComponents();
+  if (ext.length === 0) return base;
+  return [
+    ...base,
+    ...ext.map((component) => world.components.resolve(component.name) ?? component),
+  ];
 }
 export type { MaterialSnapshot, RenderableSnapshot };
 export interface MaterialResourceLike {
@@ -356,10 +360,12 @@ function validateMember(
   if (world[worldRead].getFieldValue(entity, Entity, 'self') !== entity) return 'missing-member';
   if (!world.hasComponent(entity, Disabled)) return 'enabled-member';
   const skin = (world.components.resolve(Skin.name) as typeof Skin | undefined) ?? Skin;
+  const ext = getRegisteredRenderWorldExtensionComponents();
   if (
-    [skin, MorphWeights, CapsuleShadow, Lines, Points, Terrain, GlyphText].some((c) =>
-      world.hasComponent(entity, c),
-    )
+    [skin, MorphWeights, CapsuleShadow, Lines, Points, GlyphText, ...ext].some((c) => {
+      const resolved = world.components.resolve(c.name) ?? c;
+      return world.hasComponent(entity, resolved);
+    })
   ) {
     return 'unsupported-component';
   }

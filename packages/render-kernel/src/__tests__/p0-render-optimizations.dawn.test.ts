@@ -4,6 +4,7 @@
 // - P0-3: PR #5410 RGB11F Bloom + coarse-to-fine accumulation & Motion Blur tile classification culling
 
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   type KernelStandardFrameInput,
   KernelStandardSceneRenderer,
@@ -12,6 +13,7 @@ import {
   kernelMat4Perspective,
   packKernelMeshVertices,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 function makeBoxGeometry(halfX: number, halfY: number, halfZ: number) {
@@ -132,6 +134,7 @@ describe('P0 Render Optimizations (Dawn GPU)', () => {
       headless: true,
       shadowMapSize: 512,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const floorGeo = makeBoxGeometry(6, 0.1, 6);
       const casterGeo = makeBoxGeometry(0.6, 0.8, 0.6);
@@ -294,6 +297,7 @@ describe('P0 Render Optimizations (Dawn GPU)', () => {
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       headless: true,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const boxGeo = makeBoxGeometry(0.45, 0.45, 0.45);
       renderer
@@ -381,6 +385,7 @@ describe('P0 Render Optimizations (Dawn GPU)', () => {
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       headless: true,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const boxGeo = makeBoxGeometry(0.45, 0.45, 0.45);
       renderer

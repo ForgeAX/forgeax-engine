@@ -3,6 +3,7 @@ import type {
   KernelStandardCameraInput,
   KernelStandardFrameInput,
   KernelStandardLightInput,
+  LumenHwrtRuntimeParams,
 } from '@forgeax/engine-shader/kernel-srp';
 import {
   type AutoExposureKernelFeatureOptions,
@@ -18,6 +19,7 @@ import {
   type KernelOwnedAssetApi,
   type KernelRenderFeature,
   type KernelResourceKey,
+  type KernelRtCullConfig,
   type KernelStandardPipelineFrame,
   type KernelStandardSceneRenderer,
   type LumenHwrtKernelFeatureOptions,
@@ -77,6 +79,8 @@ export class KernelSrpHostBase<TWorld = unknown> {
   protected deviceMemory: (() => number | undefined) | undefined;
   protected workDone: (() => Promise<void> | undefined) | undefined;
   protected qualityBudgets: RenderQualityBudgets | undefined;
+  protected authoredGiProfile: StandardGiProfile | undefined;
+  protected savedRtCullConfig: KernelRtCullConfig | undefined;
   protected defaultAntialias: number | undefined;
   protected qualityShadowDirty = false;
   protected readonly reflectionSync = new KernelReflectionSync();
@@ -216,6 +220,7 @@ export class KernelSrpHostBase<TWorld = unknown> {
     return 2;
   }
   inspectGraph = () => this.renderer.inspectGraph();
+  getInstalledRenderPluginSlots = () => this.renderer.slots.listSlots();
   getVisibilityBufferDiagnostics = () => this.renderer.getVisibilityBufferDiagnostics();
   getClusterLodDiagnostics = () => this.renderer.getClusterLodDiagnostics();
   readClusterLodGpuCounters = () => this.renderer.readClusterLodGpuCounters();
@@ -246,6 +251,86 @@ export class KernelSrpHostBase<TWorld = unknown> {
     this.qualityBudgets = budgets;
     if (budgets !== undefined && budgets.shadowMapSize > 0) {
       this.renderer.setDefaultShadowMapSize?.(Math.min(budgets.shadowMapSize, 2048));
+    }
+    this.syncLumenQualityBudgets(budgets?.lumen, prev?.lumen);
+  }
+  private buildAuthoredLumenOverridesForBudget(
+    lumenBudget: NonNullable<RenderQualityBudgets['lumen']>,
+  ): LumenHwrtRuntimeParams | undefined {
+    const gi = this.authoredGiProfile;
+    if (gi === undefined) return undefined;
+    if (gi.mode === 'off' || lumenBudget.gather === 'off') {
+      return { mode: 'off', giEnabled: false, reflectionsEnabled: false };
+    }
+    const raw = gi as Record<string, unknown>;
+    const mapped = lumenOptionsFromStandardGi(gi);
+    if (mapped === undefined) return undefined;
+    const overrides: Record<string, unknown> = { ...mapped };
+    // Strip synthetic defaults injected by lumenOptionsFromStandardGi so tier budgets still
+    // govern unspecified gather/reflection fields while explicit authored overrides survive.
+    delete overrides.giEnabled;
+    if (gi.gather === undefined) delete overrides.mode;
+    if (raw.reflections === undefined && raw.reflectionsEnabled === undefined) {
+      delete overrides.reflectionsEnabled;
+    }
+    return overrides as LumenHwrtRuntimeParams;
+  }
+  private syncLumenQualityBudgets(
+    lumenBudget: RenderQualityBudgets['lumen'],
+    prevLumenBudget: RenderQualityBudgets['lumen'],
+  ): void {
+    const lumen = this.srp.lumen;
+    if (lumen === undefined || lumenBudget === undefined) return;
+    const prevActive = this.srp.lumenActive;
+    const authoredOverrides = this.buildAuthoredLumenOverridesForBudget(lumenBudget);
+    const updated = applyLumenScalabilityToOptions<LumenHwrtRuntimeParams>(
+      authoredOverrides,
+      lumenBudget,
+    );
+    if (updated !== undefined) {
+      lumen.setParams(updated);
+    }
+    const nextActive = this.srp.syncLumenState(
+      updated !== undefined
+        ? updated.mode !== 'off' && updated.giEnabled !== false
+        : lumenBudget.gather !== 'off',
+    );
+    const rtKernel = this.kernel as {
+      getRtCullConfig?: () => KernelRtCullConfig | undefined;
+      setRtCullConfig?: (cfg: KernelRtCullConfig | undefined) => void;
+    };
+    const existingRtCull = rtKernel.getRtCullConfig?.();
+    if (existingRtCull !== undefined) {
+      this.savedRtCullConfig = existingRtCull;
+    }
+    const baseRtCull = existingRtCull ?? this.savedRtCullConfig;
+    if (baseRtCull !== undefined && typeof rtKernel.setRtCullConfig === 'function') {
+      if (!nextActive) {
+        rtKernel.setRtCullConfig(undefined);
+      } else {
+        const rtSnap = lumen.getRtCullParams();
+        const nextRtCull: KernelRtCullConfig = {
+          ...baseRtCull,
+          rtSkinningEnabled: rtSnap.rtSkinningEnabled,
+          maxDynamicBlasUpdatesPerFrame: rtSnap.maxDynamicBlasUpdatesPerFrame,
+          cardTexelDensityScale: rtSnap.cardTexelDensityScale,
+          cardMinResolution: rtSnap.cardMinResolution,
+          cardMaxResolution: rtSnap.cardMaxResolution,
+          cardClipSphereRadius: rtSnap.cardClipSphereRadius,
+          tlasBuildMode: rtSnap.tlasBuildMode,
+          skeletalMeshCards: rtSnap.skeletalMeshCards,
+        };
+        this.savedRtCullConfig = nextRtCull;
+        rtKernel.setRtCullConfig(nextRtCull);
+      }
+    }
+    if (
+      prevActive !== nextActive ||
+      prevLumenBudget?.gather !== lumenBudget.gather ||
+      prevLumenBudget?.reflectionsEnabled !== lumenBudget.reflectionsEnabled ||
+      prevLumenBudget?.reflectionsDownsampleFactor !== lumenBudget.reflectionsDownsampleFactor
+    ) {
+      this.renderer.invalidateFeatureGraph();
     }
   }
   getQualityBudgets(): RenderQualityBudgets | undefined {
@@ -323,6 +408,7 @@ export class KernelSrpHostBase<TWorld = unknown> {
   getReflectionStatus = () => this.reflectionSync.getStatus();
   getGiDiagnostics = (): GiDiagnostics => this.srp.getGiDiagnostics() as unknown as GiDiagnostics;
   setGiConfig(gi: StandardGiProfile | undefined) {
+    this.authoredGiProfile = gi;
     const p = gi ?? DEFAULT_STANDARD_PROFILE.gi ?? { mode: 'off' };
     const hw = resolveKernelHwrtCapability(this.kernel);
     return this.srp.setGiProfile(
@@ -342,6 +428,7 @@ export class KernelSrpHostBase<TWorld = unknown> {
       this.assets,
       this,
       resolveKernelHwrtCapability(this.kernel).supported,
+      this.renderer.slots.get('lumen-hwrt')?.surfaceCacheDebugWgsl,
     );
   }
   protected shouldRecordSceneVelocity(
@@ -353,7 +440,12 @@ export class KernelSrpHostBase<TWorld = unknown> {
     if (visActive) return this.viewportOutput.getMode() === 'velocity';
     if (cam.motionBlur !== undefined) return true;
     if (cam.sampleCount === 4) return false;
-    return this.srp.taaFeatureActive || this.srp.tsrFeatureActive || cam.jitterNdc !== undefined;
+    return (
+      this.srp.taaFeatureActive ||
+      this.srp.tsrFeatureActive ||
+      this.srp.lumenActive ||
+      cam.jitterNdc !== undefined
+    );
   }
   protected getAutowireAtmosphereAerial():
     | KernelStandardFrameInput['atmosphereAerial']
@@ -417,6 +509,7 @@ export class KernelSrpHostBase<TWorld = unknown> {
     return {
       hdrFormat: this.hdrFormat,
       kernel: this.kernel,
+      getIblPmremWgsl: () => this.renderer.slots.get('ibl-pmrem')?.iblPrefilterPmremWgsl,
       outputFormat: this.outputFormat,
       inlinePlanarReflection: this.srp.hasScenePlanarReflectionBinding(this.kernel),
       setScenePlanarReflection: (t, b) => {

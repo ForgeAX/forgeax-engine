@@ -724,6 +724,7 @@ const LAYER_FIELDS = {
     'ior',
     'thicknessFactor',
     'thicknessTexture',
+    'dispersion',
     'attenuationColor',
     'attenuationDistance',
   ],
@@ -886,6 +887,7 @@ function writeExtensionValues(
       ior: mat.ior ?? 1.5,
       thickness: mat.thicknessFactor ?? 0,
       attenuationColor: mat.attenuationColor ?? [1, 1, 1],
+      ...(mat.dispersion === undefined ? {} : { dispersion: mat.dispersion }),
       ...(mat.attenuationDistance === undefined
         ? {}
         : { attenuationDistance: mat.attenuationDistance }),

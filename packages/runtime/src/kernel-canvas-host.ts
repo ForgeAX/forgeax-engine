@@ -47,6 +47,7 @@ export type OwnedCanvasOptions = KernelRenderHostOptions & {
   readonly hostSurface?: ((d: GPUDevice) => () => GPUTexture | null | undefined) | undefined;
   readonly journalBudgetBytes?: number | undefined;
   readonly captureTwin?: boolean | undefined;
+  readonly captureTwinModule?: WasmWgpuKernelModule | undefined;
 };
 
 export async function createKernelRenderHostForCanvas(
@@ -63,6 +64,7 @@ export async function createKernelRenderHostForCanvas(
       'hostSurface',
       'journalBudgetBytes',
       'captureTwin',
+      'captureTwinModule',
     ] as const)
       if (options[k] !== undefined) kOpts[k] = options[k];
     kernel = await WasmWgpuRenderKernel.createForCanvas(

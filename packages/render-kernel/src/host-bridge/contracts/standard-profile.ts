@@ -158,8 +158,14 @@ export type StandardLumenHwrtGi = {
   readonly shortRangeAoDownsampleFactor?: 1 | 2 | undefined;
   readonly shortRangeAoSliceCount?: 1 | 2 | undefined;
   readonly shortRangeAoBentNormal?: boolean | undefined;
-  readonly tvGridPixelSize?: 32 | 64 | undefined;
+  readonly shortRangeAoHardwareRayTracing?: boolean | undefined;
+  readonly tvGridPixelSize?: 32 | 64 | 128 | undefined;
   readonly tvSpatialFilter?: boolean | undefined;
+  readonly tvTraceFromVolume?: boolean | undefined;
+  readonly tvRcGridRes?: 12 | 24 | undefined;
+  readonly tvRcProbeResolution?: 8 | 16 | undefined;
+  readonly tvRcTraceBudget?: number | undefined;
+  readonly tvTracingOctRes?: 3 | 4 | undefined;
   readonly reflMaxRoughnessForFoliage?: number | undefined;
   readonly reflFrontLayerEnable?: boolean | undefined;
   readonly tlasBuildMode?: 'fast-build' | 'fast-trace' | undefined;
@@ -167,7 +173,8 @@ export type StandardLumenHwrtGi = {
   readonly rtSkinningEnabled?: boolean | undefined;
   readonly maxDynamicBlasUpdatesPerFrame?: number | undefined;
   readonly raysPerProbe?: 1 | 2 | 3 | 4 | undefined;
-  readonly maxReflectionBounces?: 1 | 2 | undefined;
+  readonly maxReflectionBounces?: number | undefined;
+  readonly cachedLightingPreExposureEv?: number | undefined;
   readonly skyColor?: readonly [number, number, number] | undefined;
   readonly farFieldEnabled?: boolean | undefined;
   readonly farFieldOcclusionOnly?: boolean | undefined;
@@ -235,8 +242,9 @@ export function validateLightShaftsProfile(
 }
 
 export type StandardProfile = {
-  readonly [K in 'atmosphereLutModel' | 'cloudMode0Model']?: 'ue5-desktop';
-} & { readonly [K in 'realtimeSkyCapture' | 'featureReadOnlyDepthBatching']?: boolean } & {
+  readonly atmosphereLutModel?: 'ue5-desktop';
+  readonly featureReadOnlyDepthBatching?: boolean;
+} & {
   readonly [K in 'directOutput' | 'roughRefraction']?: boolean;
 } & {
   /** Auto follows view dependencies. Explicit booleans force eligible Forward views on or off. */
@@ -361,8 +369,14 @@ const LUMEN_FORWARDED_KEYS = [
   'shortRangeAoDownsampleFactor',
   'shortRangeAoSliceCount',
   'shortRangeAoBentNormal',
+  'shortRangeAoHardwareRayTracing',
   'tvGridPixelSize',
   'tvSpatialFilter',
+  'tvTraceFromVolume',
+  'tvRcGridRes',
+  'tvRcProbeResolution',
+  'tvRcTraceBudget',
+  'tvTracingOctRes',
   'reflMaxRoughnessForFoliage',
   'reflFrontLayerEnable',
   'tlasBuildMode',
@@ -374,6 +388,7 @@ const LUMEN_FORWARDED_KEYS = [
   'raysPerProbe',
   'maxReflectionRoughness',
   'maxReflectionBounces',
+  'cachedLightingPreExposureEv',
   'temporalAlpha',
   'bounceFill',
   'aoRadius',

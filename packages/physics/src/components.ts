@@ -14,6 +14,7 @@ import {
   type ShapeOf,
   type World,
 } from '@forgeax/engine-ecs';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { TransformInterpolation } from '@forgeax/engine-scene';
 import type { RigidBodyType } from '@forgeax/engine-types';
 import { PhysicsError } from '@forgeax/engine-types';
@@ -56,10 +57,15 @@ export const RigidBodyTypeValue = {
   kinematic: 2,
 } as const;
 
-const RIGID_BODY_TYPES = Object.keys(RigidBodyTypeValue) as RigidBodyType[];
-
 export function rigidBodyTypeFromF32(n: number): RigidBodyType {
-  return RIGID_BODY_TYPES.find((type) => RigidBodyTypeValue[type] === n) ?? 'static';
+  switch (n) {
+    case RigidBodyTypeValue.dynamic:
+      return 'dynamic';
+    case RigidBodyTypeValue.kinematic:
+      return 'kinematic';
+    default:
+      return 'static';
+  }
 }
 
 export const ColliderShapeValue = {
@@ -72,10 +78,23 @@ export const ColliderShapeValue = {
   trimesh: 6,
 } as const;
 
-const COLLIDER_SHAPES = Object.keys(ColliderShapeValue) as ColliderShape[];
-
 export function colliderShapeFromF32(n: number): ColliderShape {
-  return COLLIDER_SHAPES.find((shape) => ColliderShapeValue[shape] === n) ?? 'cuboid';
+  switch (n) {
+    case ColliderShapeValue.sphere:
+      return 'sphere';
+    case ColliderShapeValue.capsule:
+      return 'capsule';
+    case ColliderShapeValue.cylinder:
+      return 'cylinder';
+    case ColliderShapeValue.cone:
+      return 'cone';
+    case ColliderShapeValue.convexHull:
+      return 'convexHull';
+    case ColliderShapeValue.trimesh:
+      return 'trimesh';
+    default:
+      return 'cuboid';
+  }
 }
 
 /**
@@ -217,8 +236,48 @@ export function readCharacterController(
   world: World | undefined,
   entity: number,
 ): CharacterControllerData {
-  const read = world?.get(entity as EntityHandle, CharacterController);
-  return read?.ok
+  if (world === undefined) {
+    return componentDefinition(CharacterController).defaults as unknown as CharacterControllerData;
+  }
+  const reader = world[worldRead];
+  if (reader !== undefined) {
+    const handle = entity as EntityHandle;
+    const offset = reader.getFieldValue(handle, CharacterController, 'offset');
+    if (offset !== undefined) {
+      return {
+        offset,
+        maxSlopeClimbDeg: reader.getFieldValue(
+          handle,
+          CharacterController,
+          'maxSlopeClimbDeg',
+        ) as number,
+        minSlopeSlideDeg: reader.getFieldValue(
+          handle,
+          CharacterController,
+          'minSlopeSlideDeg',
+        ) as number,
+        autoStepMaxHeight: reader.getFieldValue(
+          handle,
+          CharacterController,
+          'autoStepMaxHeight',
+        ) as number,
+        autoStepMinWidth: reader.getFieldValue(
+          handle,
+          CharacterController,
+          'autoStepMinWidth',
+        ) as number,
+        snapToGroundDist: reader.getFieldValue(
+          handle,
+          CharacterController,
+          'snapToGroundDist',
+        ) as number,
+        grounded: reader.getFieldValue(handle, CharacterController, 'grounded') === 1,
+      };
+    }
+    return componentDefinition(CharacterController).defaults as unknown as CharacterControllerData;
+  }
+  const read = world.get(entity as EntityHandle, CharacterController);
+  return read.ok
     ? read.value
     : (componentDefinition(CharacterController).defaults as unknown as CharacterControllerData);
 }

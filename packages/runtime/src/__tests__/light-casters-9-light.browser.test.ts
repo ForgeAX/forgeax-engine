@@ -1,4 +1,5 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import type { AssetHandle } from '@forgeax/engine-types';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { testAssets } from './helpers/runtime-assets';
@@ -355,6 +356,7 @@ function colourDistance(a: SampleColour, b: SampleColour): number {
 
 async function buildRenderer(canvas: HTMLCanvasElement): Promise<RendererHarness> {
   const host = await createKernelCompatRenderer(canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     bundler: {
       shaderManifestUrl: '/shaders/manifest.json',
     },

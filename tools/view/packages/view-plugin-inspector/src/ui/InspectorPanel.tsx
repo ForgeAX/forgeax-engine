@@ -7,7 +7,16 @@ import type { AssetBrowserReveal } from '@forgeax/view-workspace-core/frontend-c
 import { createWorkspaceObservation, createWorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
 import { VIEW_WORKSPACE_TAB_ID, jsonUnchanged, type WorkspaceState } from '@forgeax/view-workspace-core/contract';
 import { useTranslation } from '../i18n/useTranslation';
-import { inspectorEntityFromInspection, inspectorWorkspaceTarget, type EntityInspection, type InspectorEntity } from '../inspection.ts';
+import {
+  inspectorEntityFromInspection,
+  inspectorEntityHasTransform,
+  inspectorWorkspaceTarget,
+  isRuntimeAssetGuid,
+  isRuntimeAssetReference,
+  isRuntimeCatalogIdentityError,
+  type EntityInspection,
+  type InspectorEntity,
+} from '../inspection.ts';
 import { useInspectorAuthoring } from './InspectorAuthoring';
 import { EntityInspectorBody } from './EntityInspectorBody';
 import { InspectorThumbnailContext, useInspectorThumbnails } from './InspectorThumbnails';
@@ -78,13 +87,32 @@ export function InspectorPanel({ client, assetReferences, browseAsset, addConver
   const thumbnails = useInspectorThumbnails({ client, reader, workspace, source, active: connected && visible });
   const cloudReadOnly = source?.components.some(component => component.name === 'VolumetricCloudLayer') === true;
   const authoring = useInspectorAuthoring({ client, inspection: cloudReadOnly ? undefined : source?.raw, project: workspace?.project, target, projectId, sessionId: workspace?.projectTarget?.sessionId, targetId: target?.targetId, addConversationReference });
-  const submit = (operation: string, args: Record<string, unknown>) => {
-    if (!client || !connected || !target || !primary?.entityId) return;
+  const hasRuntimeReference = (entity: InspectorEntity | null, guid: string): boolean => {
+    if (isRuntimeAssetGuid(guid)) return true;
+    if (!entity) return false;
+    if (entity.meshReference.guid === guid && isRuntimeAssetReference(entity.meshReference)) return true;
+    return Boolean(entity.materialOverrides?.some(ref => ref.guid === guid && isRuntimeAssetReference(ref)));
+  };
+  const submit = (
+    operation: string,
+    args: Record<string, unknown>,
+    targetOverride?: { readonly targetId: string; readonly generation?: number } | null,
+  ) => {
+    const addressedTarget = targetOverride === undefined ? target : targetOverride;
+    if (!client || !connected || !primary?.entityId || (targetOverride === undefined && !addressedTarget)) return;
     const observation = createWorkspaceObservation(reader, matches);
     if (observation.signal.aborted) { observation.dispose(); return; }
     setActionFailure(null);
-    void client.call(operation, { projectId, tabId: VIEW_WORKSPACE_TAB_ID, targetId: target.targetId, targetGeneration: target.generation, ...args }, { signal: observation.signal })
-      .catch(error => { if (!observation.signal.aborted) setActionFailure(String(error)); })
+    const targetArgs = addressedTarget
+      ? { targetId: addressedTarget.targetId, targetGeneration: addressedTarget.generation }
+      : {};
+    void client.call(operation, { projectId, tabId: VIEW_WORKSPACE_TAB_ID, ...targetArgs, ...args }, { signal: observation.signal })
+      .catch(error => {
+        if (observation.signal.aborted) return;
+        if (operation === 'entity.focus' && /live-focus-invalid-entity|no transform/i.test(String(error))) return;
+        if (operation === 'asset.open' && isRuntimeAssetGuid(args.guid) && isRuntimeCatalogIdentityError(error)) return;
+        setActionFailure(String(error));
+      })
       .finally(() => observation.dispose());
   };
   return <div className="fx-inspector fx-ui" data-testid="panel-inspector" data-view-readonly={source?.raw.source && !cloudReadOnly ? undefined : "true"} data-entity-id={primary?.entityId} data-inspector-loading={primary && !source && loading ? 'true' : undefined}>
@@ -95,14 +123,32 @@ export function InspectorPanel({ client, assetReferences, browseAsset, addConver
         : <>
           {!cloudReadOnly && authoring.toolbar}
           <InspectorThumbnailContext.Provider value={thumbnails}><EntityInspectorBody renderAuthorField={cloudReadOnly ? undefined : authoring.renderField} key={selectionKey} source={source} selectionCount={workspace?.sceneSelection?.entityIds?.length ?? 1}
-            focus={() => submit('entity.focus', { entityId: primary.entityId })}
+            focus={inspectorEntityHasTransform(source) ? () => submit('entity.focus', { entityId: primary.entityId }) : undefined}
             openAsset={guid => {
               if (!matches(reader.getSnapshot())) return;
-              if (assetReferences?.getState().scope) void assetReferences.open(guid).catch(error => setActionFailure(String(error)));
-              else submit('asset.open', { guid });
-            }} browseAsset={browseAsset ? guid => { if (!matches(reader.getSnapshot()) || !projectId || !target) return; void browseAsset(guid, { projectId, targetId: target.targetId, targetGeneration: target.generation }).then(ok => {
-              if (!ok) throw new Error(t('inspector.resourceIdentityUnavailable'));
-            }).catch(error => setActionFailure(String(error))); } : undefined} /></InspectorThumbnailContext.Provider>
+              const openTarget = workspace?.projectTarget ?? null;
+              if (isRuntimeAssetGuid(guid) || hasRuntimeReference(source, guid)) {
+                submit('asset.open', { guid }, openTarget);
+                return;
+              }
+              if (assetReferences?.getState().scope) {
+                void assetReferences.open(guid).catch(error => {
+                  if (isRuntimeCatalogIdentityError(error) && hasRuntimeReference(source, guid)) return;
+                  setActionFailure(String(error));
+                });
+              } else {
+                submit('asset.open', { guid }, openTarget);
+              }
+            }} browseAsset={browseAsset ? guid => {
+              if (isRuntimeAssetGuid(guid) || hasRuntimeReference(source, guid)) return;
+              if (!matches(reader.getSnapshot()) || !projectId || !target) return;
+              void browseAsset(guid, { projectId, targetId: target.targetId, targetGeneration: target.generation }).then(ok => {
+                if (!ok) throw new Error(t('inspector.resourceIdentityUnavailable'));
+              }).catch(error => {
+                if (isRuntimeCatalogIdentityError(error) && hasRuntimeReference(source, guid)) return;
+                setActionFailure(String(error));
+              });
+            } : undefined} /></InspectorThumbnailContext.Provider>
           {actionFailure ? <Text as="div" role="alert" className="insp-action-error">{actionFailure}</Text> : null}
           {source.assetReferencesTruncated ? <Text as="div" role="status" className="insp-section-status">{t('inspector.assetReferencesTruncated')}</Text> : null}
           {assetReferences && !source.raw.assetReferences && ['failed', 'unavailable'].includes(referenceState?.phase ?? '') ? <Text as="div" role="status" className="insp-section-status" title={referenceState?.error}>{t('inspector.assetReferencesUnavailable')}</Text> : null}

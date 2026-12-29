@@ -148,8 +148,8 @@ try {
   page.on('console', message => { if (message.type() === 'error') {
     const stoppedTransport = stoppingView && [
       'Failed to load resource: net::ERR_CONNECTION_REFUSED',
-      'ForgeaX Host connection failed: host-transport-failure: service host/socket to remain connected',
-      'ForgeaX Host connection failed: Failed to fetch',
+      'ForgeAX Host connection failed: host-transport-failure: service host/socket to remain connected',
+      'ForgeAX Host connection failed: Failed to fetch',
     ].includes(message.text());
     if (!stoppedTransport) errors.push(message.text());
     console.error('CONSOLE', message.text());

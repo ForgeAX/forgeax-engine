@@ -2,7 +2,7 @@ import {
   PMREM_CUBE_UV_MIN_WIDTH_UNIT,
   PMREM_DEFAULT_FACES_PER_STEP,
   pmremCubeUvExtent,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-ibl-pmrem';
 import { describe, expect, it } from 'vitest';
 import {
   buildKernel4BglCustomSurfaceWgsl,
@@ -194,10 +194,19 @@ describe('prefilterEnvironmentCubemapRgba16f (GGX PMREM + cosine irradiance)', (
     for (const source of [WGSL_KERNEL_4BGL_PBR, custom]) {
       expect(source).not.toContain('let hemi_kd = eval_dielectric_diffuse_kd');
       expect(source).not.toContain('ambient = ambient + eval_ibl_multiscatter');
-      expect(source).toContain('env_rad, _spec_irr, env_irr + base_hemi_irr');
-      expect(source).toContain('env_irr * multi * ao');
+      // Horizon visibility affects reflected radiance, not the two irradiance inputs.
       expect(source).toContain(
-        'base_diff * kd * diffuse_irr * kernel_ao_multi_bounce(ao, base_diff)',
+        'let _horizon_ao = standardHorizonSpecularOcclusion(r_dir, geom_n);',
+      );
+      expect(source).toContain(
+        'env_rad * _horizon_ao, _spec_irr, env_irr + base_hemi_irr, surface_dfg',
+      );
+      // Both visibility paths share the same energy split before applying occlusion.
+      expect(source).toContain('let diffuse = base_diff * kd * diffuse_irr;');
+      expect(source).toContain('let scattered = env_irr * multi;');
+      expect(source).toContain('return KernelIblLighting(diffuse, specular + scattered);');
+      expect(source).toContain(
+        'return KernelIblLighting(diffuse * kernel_ao_multi_bounce(ao, base_diff), specular * spec_ao + scattered * ao);',
       );
     }
     expect(custom.split(hook)).toHaveLength(2);

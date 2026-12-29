@@ -29,7 +29,7 @@ export const EDGE_DEFAULT_PX = Object.freeze({
 });
 
 /** Open flyout size when no user resize var is set (interface edgeDrawer readSize / CSS fallback). */
-export const EDGE_DRAWER_OPEN_DEFAULT_PX = 300;
+export const EDGE_DRAWER_OPEN_DEFAULT_PX = 348;
 
 export const EDGE_DRAWER_SIZE_MIN_PX = 160;
 export const EDGE_DRAWER_SIZE_MAX_PX = 900;

@@ -1435,7 +1435,7 @@ async function bootstrap(canvas: HTMLCanvasElement): Promise<void> {
     },
     __setAtmosphereEvidence: async (settings: AtmosphereEvidenceSettings) => {
       app.pause().unwrap();
-      setAtmosphereSettings(settings);
+      await setAtmosphereSettings(settings);
       let timing;
       const timings=[];
       const cpuDrawMilliseconds=[];

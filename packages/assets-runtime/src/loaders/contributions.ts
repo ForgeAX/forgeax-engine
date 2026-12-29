@@ -1,6 +1,4 @@
-import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { validatePluginAsset } from '@forgeax/engine-pack/runtime';
-import { terrainDerivedLayoutValid, validateTerrain } from '@forgeax/engine-terrain';
 import {
   type Asset,
   type AssetDecoder,
@@ -17,7 +15,6 @@ import {
   type Result,
   type SubsurfaceProfileAsset,
   subsurfaceProfileShape,
-  type TerrainAsset,
   type TextureGeneratorAsset,
   validateTextureGenerator,
 } from '@forgeax/engine-types';
@@ -67,7 +64,7 @@ export function prepareGpuTextureAsset(
   const generator = source(reference.value.generator);
   if (generator?.kind !== 'texture-generator')
     return gpuInvalid('a loaded texture-generator dependency');
-  const valid = validateTextureGenerator(generator);
+  const valid = validateTextureGenerator(generator, generator.programs !== undefined);
   if (!valid.ok) return valid;
   const descriptor = generator.outputs[reference.value.output];
   if (descriptor === undefined) return gpuInvalid('a declared generator output');
@@ -190,73 +187,6 @@ export const subsurfaceProfileContribution: AssetDecoderContribution<
   },
 };
 
-function readTerrain(
-  payload: Record<string, unknown>,
-  refs?: readonly string[],
-): TerrainAsset | undefined {
-  const floats = (value: unknown) =>
-    value instanceof Float32Array
-      ? value
-      : Array.isArray(value) && value.every((v) => typeof v === 'number' && Number.isFinite(v))
-        ? Float32Array.from(value)
-        : undefined;
-  const heights = floats(payload.heights),
-    weights = floats(payload.weights);
-  if (!heights || !weights || payload.kind !== 'terrain') return undefined;
-  const terrain = { ...payload, heights, weights } as unknown as TerrainAsset;
-  if (!validateTerrain(terrain).ok || !terrainDerivedLayoutValid(terrain)) return undefined;
-  const dependencies = [
-    ...terrain.grids,
-    ...(terrain.weightDetail === undefined ? [] : [terrain.weightDetail.texture]),
-    ...terrain.layers.flatMap((l) =>
-      l.blend === 'height' ? [l.material, l.height] : [l.material],
-    ),
-    ...terrain.sections.flatMap((s) => [s.heightTexture, s.weightTexture, s.material]),
-  ];
-  return dependencies.some(
-    (guid) =>
-      typeof guid !== 'string' ||
-      !AssetGuid.parse(guid).ok ||
-      (refs !== undefined && !refs.includes(guid)),
-  )
-    ? undefined
-    : terrain;
-}
-
-export const terrainContribution: AssetDecoderContribution<TerrainAsset, 'terrain'> = {
-  kind: { kind: 'terrain' } as AssetKind<TerrainAsset, 'terrain'>,
-  consumer: 'Terrain',
-  decoder: {
-    async decode({ envelope, artifacts }) {
-      let payload = envelope.payload;
-      const body = envelope.artifacts.body;
-      if (body !== undefined) {
-        const bytes = await artifacts.read(body);
-        if (!bytes.ok) return bytes;
-        try {
-          payload = JSON.parse(new TextDecoder().decode(bytes.value));
-        } catch {
-          return packageInvalid(
-            envelope.guid,
-            'terrain JSON',
-            'recook the terrain body',
-            'invalid terrain body',
-          );
-        }
-      }
-      const value = readTerrain(payload as unknown as Record<string, unknown>, envelope.refs);
-      return value === undefined
-        ? packageInvalid(
-            envelope.guid,
-            'complete terrain data and declared references',
-            'recook the terrain closure',
-            'invalid terrain',
-          )
-        : ok(value);
-    },
-  },
-};
-
 export const textureGeneratorContribution: AssetDecoderContribution<
   TextureGeneratorAsset,
   'texture-generator'
@@ -309,7 +239,7 @@ export const textureGeneratorContribution: AssetDecoderContribution<
           );
     },
     prepare(value, context) {
-      const valid = validateTextureGenerator(value, true);
+      const valid = validateTextureGenerator(value, value.programs !== undefined);
       if (!valid.ok) return valid;
       for (const guid of Object.values(value.inputs)) {
         if (!context.reference(guid, 'texture').ok && !context.reference(guid, 'gpu-texture').ok) {

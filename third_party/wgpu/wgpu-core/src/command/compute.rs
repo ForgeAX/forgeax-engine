@@ -140,7 +140,9 @@ pub enum DispatchError {
     InvalidGroupSize { current: [u32; 3], limit: u32 },
     #[error(transparent)]
     BindingSizeTooSmall(#[from] LateMinBufferBindingSizeMismatch),
-    #[error("Not all immediate data required by the pipeline has been set via set_immediates (missing byte ranges: {missing})")]
+    #[error(
+        "Not all immediate data required by the pipeline has been set via set_immediates (missing byte ranges: {missing})"
+    )]
     MissingImmediateData {
         missing: naga::valid::ImmediateSlots,
     },
@@ -169,7 +171,9 @@ pub enum ComputePassErrorInner {
     DestroyedResource(#[from] DestroyedResourceError),
     #[error("Indirect buffer offset {0:?} is not a multiple of 4")]
     UnalignedIndirectBufferOffset(BufferAddress),
-    #[error("Indirect buffer of {args_size} bytes starting at offset {offset} would overrun buffer of size {buffer_size}")]
+    #[error(
+        "Indirect buffer of {args_size} bytes starting at offset {offset} would overrun buffer of size {buffer_size}"
+    )]
     IndirectBufferOverrun {
         args_size: u64,
         offset: u64,
@@ -702,7 +706,22 @@ pub(super) fn encode_compute_pass(
     // open HAL command buffer: each dispatch updates `parent_state.tracker` directly
     // and emits any required HAL barriers inline before dispatching, eliminating
     // per-pass command-list splits, Pre Pass swaps, and intermediate Tracker allocations.
+    // On Apple Silicon Metal (AGX), coalescing hardware ray-query passes (which bind
+    // TLAS acceleration structures) into a large multi-pass MTLCommandBuffer causes
+    // intermittent pass-selective ray misses and CDM/BIF0 recovery faults. Keep each
+    // RT pass in its own MTLCommandBuffer while continuing to coalesce non-RT passes.
+    let metal_uses_as = is_metal
+        && base.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                ArcComputeCommand::SetBindGroup {
+                    bind_group: Some(bg),
+                    ..
+                } if !bg.used.acceleration_structures.is_empty()
+            )
+        });
     let coalesce_in_open_cb = can_coalesce_backend
+        && !metal_uses_as
         && timestamp_writes.is_none()
         && (!parent_state.texture_memory_actions.has_discards()
             || !base.commands.iter().any(|cmd| {

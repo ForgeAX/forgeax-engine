@@ -57,7 +57,12 @@ import {
   SkyboxBackground,
   type SkyboxMode,
   SortKey,
+  TONEMAP_ACES_FILMIC,
+  TONEMAP_AGX,
+  TONEMAP_CINEON,
   TONEMAP_FILMIC,
+  TONEMAP_LINEAR,
+  TONEMAP_NEUTRAL,
   TONEMAP_NONE,
   TONEMAP_REINHARD,
   TONEMAP_REINHARD_EXTENDED,
@@ -181,14 +186,15 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       });
     });
 
-    it('Camera has 40 fields including target, targetLayer, exposure, and color grading columns', () => {
+    it('Camera has 44 fields including target, targetLayer, exposure, and color grading columns', () => {
       expect(Camera.name).toBe('Camera');
-      expect(Object.keys(componentSchema(Camera)).length).toBe(40);
+      expect(Object.keys(componentSchema(Camera)).length).toBe(44);
       expect(componentSchema(Camera).targetLayer).toBe('u32');
       expect(componentSchema(Camera).fov).toBe('f32');
       expect(componentSchema(Camera).aspect).toBe('f32');
       expect(componentSchema(Camera).near).toBe('f32');
       expect(componentSchema(Camera).far).toBe('f32');
+      expect(componentSchema(Camera).infiniteFarPlane).toBe('bool');
       expect(componentSchema(Camera).projection).toBe('f32');
       expect(componentSchema(Camera).left).toBe('f32');
       expect(componentSchema(Camera).right).toBe('f32');
@@ -199,12 +205,15 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(componentSchema(Camera).tonemap).toBe('f32');
       expect(componentSchema(Camera).exposure).toBe('f32');
       expect(componentSchema(Camera).whitePoint).toBe('f32');
+      expect(componentSchema(Camera).outputGamma).toBe('f32');
       expect(componentSchema(Camera).antialias).toBe('f32');
+      expect(componentSchema(Camera).tsrQuality).toBe('f32');
       // feat-20260531-bloom-first-declarative-render-graph-pass / w2.
       expect(componentSchema(Camera).bloom).toBe('f32');
       expect(componentSchema(Camera).bloomThreshold).toBe('f32');
       expect(componentSchema(Camera).bloomIntensity).toBe('f32');
       expect(componentSchema(Camera).bloomQuality).toBe('f32');
+      expect(componentSchema(Camera).bloomGaussianTier).toBe('f32');
       expect(componentSchema(Camera).bloomSmoothWidth).toBe('f32');
       expect(componentSchema(Camera).bloomRadius).toBe('f32');
       // feat-20260709 M3: clear-color quartet collapsed into one inline
@@ -235,9 +244,22 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       // feat-20260709 M2: direction/color collapsed from 6 per-axis scalars to
       // two array<f32,3> columns (3 light fields: direction + color + intensity).
       expect(DirectionalLight.name).toBe('DirectionalLight');
-      expect(Object.keys(componentSchema(DirectionalLight)).length).toBe(41);
+      expect(Object.keys(componentSchema(DirectionalLight)).length).toBe(54);
       expect(componentSchema(DirectionalLight).indirectLightingIntensity).toBe('f32');
       expect(componentSchema(DirectionalLight)).toMatchObject({
+        atmosphereSunLight: 'bool',
+        atmosphereSunLightIndex: 'u32',
+        castShadowsOnClouds: 'bool',
+        castShadowsOnAtmosphere: 'bool',
+        castCloudShadows: 'bool',
+        cloudShadowExtentMeters: 'f32',
+        cloudShadowMapResolutionScale: 'f32',
+        cloudShadowRaySampleCountScale: 'f32',
+        cloudShadowStrength: 'f32',
+        cloudShadowOnAtmosphereStrength: 'f32',
+        cloudShadowOnSurfaceStrength: 'f32',
+        cloudShadowDepthBiasMeters: 'f32',
+        cloudScatteredLuminanceScale: 'array<f32, 3>',
         lightShaftOcclusion: 'bool',
         occlusionMaskDarkness: 'f32',
         occlusionDepthRange: 'f32',
@@ -247,6 +269,21 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         bloomMaxBrightness: 'f32',
         bloomTint: 'array<f32, 3>',
         lightShaftOverrideDirection: 'array<f32, 3>',
+      });
+      expect(componentDefinition(DirectionalLight).defaults).toMatchObject({
+        atmosphereSunLight: true,
+        atmosphereSunLightIndex: 0,
+        castShadowsOnClouds: false,
+        castShadowsOnAtmosphere: false,
+        castCloudShadows: false,
+        cloudShadowExtentMeters: 150_000,
+        cloudShadowMapResolutionScale: 1,
+        cloudShadowRaySampleCountScale: 1,
+        cloudShadowStrength: 1,
+        cloudShadowOnAtmosphereStrength: 1,
+        cloudShadowOnSurfaceStrength: 1,
+        cloudShadowDepthBiasMeters: 0,
+        cloudScatteredLuminanceScale: new Float32Array([1, 1, 1]),
       });
       expect(componentSchema(DirectionalLight).lightingChannels).toBe('f64');
       expect(componentSchema(DirectionalLight).perPixelAtmosphereTransmittance).toBe('bool');
@@ -1289,7 +1326,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
   //        refactoring — every field value must stay byte-identical)
   // ────────────────────────────────────────────────────────────────────────────
 
-  describe('camera factory 39-field schema snapshot (w14 AC-07 invariant)', () => {
+  describe('camera factory 43-field schema snapshot (w14 AC-07 invariant)', () => {
     it('perspective({ fov: Math.PI/3, aspect: 16/9 }) — all 20 fields match reference', () => {
       const pod = perspective({ fov: Math.PI / 3, aspect: 16 / 9 });
       // Caller-supplied projection with shared clip defaults
@@ -1313,7 +1350,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.historyVersion).toBe(0);
       expect(pod.bloom).toBe(BLOOM_DISABLED);
       expect(pod.bloomThreshold).toBeCloseTo(-1, 6);
-      expect(pod.bloomIntensity).toBeCloseTo(0.5, 6);
+      expect(pod.bloomIntensity).toBeCloseTo(0.09, 6);
       expect(pod.bloomSmoothWidth).toBeCloseTo(0.01, 6);
       expect(pod.bloomRadius).toBeCloseTo(0, 6);
       // Clear-color default: transparent black array [0,0,0,0] (feat-20260709 M3;
@@ -1341,7 +1378,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.antialias).toBe(ANTIALIAS_INHERIT);
       expect(pod.bloom).toBe(BLOOM_DISABLED);
       expect(pod.bloomThreshold).toBeCloseTo(-1, 6);
-      expect(pod.bloomIntensity).toBeCloseTo(0.5, 6);
+      expect(pod.bloomIntensity).toBeCloseTo(0.09, 6);
       expect(pod.bloomSmoothWidth).toBeCloseTo(0.01, 6);
       expect(pod.bloomRadius).toBeCloseTo(0, 6);
     });
@@ -1368,7 +1405,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.historyVersion).toBe(0);
       expect(pod.bloom).toBe(BLOOM_DISABLED);
       expect(pod.bloomThreshold).toBeCloseTo(-1, 6);
-      expect(pod.bloomIntensity).toBeCloseTo(0.5, 6);
+      expect(pod.bloomIntensity).toBeCloseTo(0.09, 6);
       expect(pod.bloomSmoothWidth).toBeCloseTo(0.01, 6);
       expect(pod.bloomRadius).toBeCloseTo(0, 6);
       // Clear-color default: transparent black array [0,0,0,0] (feat-20260709 M3).
@@ -1392,16 +1429,18 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.tonemap).toBe(TONEMAP_FILMIC);
     });
 
-    it('perspective and orthographic return 39 Camera values with the generated LUT unset', () => {
+    it('perspective and orthographic return 43 Camera values with the generated LUT unset', () => {
       const p = perspective({ fov: Math.PI / 3, aspect: 4 / 3 });
       const o = orthographic({ left: -1, right: 1, bottom: -1, top: 1 });
-      // Both return exactly 39 values (including targetLayer 0): Camera.fields also
-      // includes the optional target reference, which factories intentionally leave unset.
-      // The returned values include exposure and color grading columns +
-      // autoAspect bool column; feat-20260709 M3 collapsed the 4-scalar
-      // clear-color quartet into one inline array<f32,4>).
-      expect(Object.keys(p).length).toBe(39);
-      expect(Object.keys(o).length).toBe(39);
+      // Both factories leave the optional target reference unset and include targetLayer.
+      expect(Object.keys(p).length).toBe(43);
+      expect(Object.keys(o).length).toBe(43);
+      for (const camera of [p, o]) {
+        expect(camera.infiniteFarPlane).toBe(false);
+        expect(camera.outputGamma).toBe(0);
+        expect(camera.tsrQuality).toBe(-1);
+        expect(camera.bloomGaussianTier).toBe(-1);
+      }
       expect(p.bloomQuality).toBe(5);
       expect(o.bloomQuality).toBe(5);
       expect(p.generatedColorLut).toBe(0);
@@ -1412,17 +1451,18 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
   });
 
   // ────────────────────────────────────────────────────────────────────────────
-  // Camera.fields reflection guard (AC-07 SSOT — 18 f32 fields)
+  // Camera.fields reflection guard (AC-07 SSOT)
   // ────────────────────────────────────────────────────────────────────────────
 
   describe('Camera.fields reflection (w14 AC-07 SSOT)', () => {
-    it('Camera.fields has exactly 40 keys matching the Camera column set', () => {
+    it('Camera.fields has exactly 44 keys matching the Camera column set', () => {
       const keys = Object.keys(Camera.fields).sort();
       expect(keys).toEqual([
         'antialias',
         'aspect',
         'autoAspect',
         'bloom',
+        'bloomGaussianTier',
         'bloomIntensity',
         'bloomQuality',
         'bloomRadius',
@@ -1440,9 +1480,11 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         'fov',
         'generatedColorLut',
         'historyVersion',
+        'infiniteFarPlane',
         'left',
         'near',
         'orderOpaqueByLayer',
+        'outputGamma',
         'postEffects',
         'postProcessing',
         'projection',
@@ -1458,6 +1500,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         'tonemap',
         'top',
         'transparency',
+        'tsrQuality',
         'whitePoint',
       ]);
     });
@@ -1467,7 +1510,10 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         const expected =
           key === 'postEffects'
             ? 'array<asset<material>>'
-            : key === 'autoAspect' || key === 'postProcessing' || key === 'orderOpaqueByLayer'
+            : key === 'autoAspect' ||
+                key === 'postProcessing' ||
+                key === 'orderOpaqueByLayer' ||
+                key === 'infiniteFarPlane'
               ? 'bool'
               : key === 'clearColor'
                 ? 'array<f32, 4>'
@@ -1507,13 +1553,16 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(d.tonemap.default).toBe(TONEMAP_FILMIC);
       expect(d.exposure.default).toBeCloseTo(1.0, 6);
       expect(d.whitePoint.default).toBeCloseTo(4.0, 6);
+      expect(d.outputGamma.default).toBe(0);
       expect(d.antialias.default).toBe(ANTIALIAS_INHERIT);
+      expect(d.tsrQuality.default).toBe(-1);
       expect(d.historyVersion.default).toBe(0);
       expect(d.targetLayer.default).toBe(0);
       expect(d.bloom.default).toBe(0);
       expect(d.bloomQuality.default).toBe(5);
+      expect(d.bloomGaussianTier.default).toBe(-1);
       expect(d.bloomThreshold.default).toBeCloseTo(-1, 6);
-      expect(d.bloomIntensity.default).toBeCloseTo(0.5, 6);
+      expect(d.bloomIntensity.default).toBeCloseTo(0.09, 6);
       expect(d.bloomSmoothWidth.default).toBeCloseTo(0.01, 6);
       expect(d.bloomRadius.default).toBeCloseTo(0, 6);
       // Clear-color default: explicit layer-2 transparent black array (feat-20260709
@@ -1524,7 +1573,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(d.autoAspect.default).toBe(true);
       expect(d.postProcessing.default).toBe(true);
       expect(d.exposureMode.default).toBe(0);
-      expect(d.compensationEv.default).toBe(0);
+      expect(d.compensationEv.default).toBe(1);
       expect(Array.from(d.rangeEv.default as Float32Array)).toEqual([-8, 8]);
       expect(Array.from(d.rates.default as Float32Array)).toEqual([3, 1]);
       expect(d.temperature.default).toBe(6504);
@@ -1538,6 +1587,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(d.aspect.default).toBeUndefined();
       expect(d.near.default).toBe(0.1);
       expect(d.far.default).toBe(2000);
+      expect(d.infiniteFarPlane.default).toBe(false);
     });
   });
 
@@ -1546,6 +1596,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(componentDefinition(Camera).defaults).toEqual({
         near: 0.1,
         far: 2000,
+        infiniteFarPlane: false,
         projection: 0,
         projectionOffset: new Float32Array([0, 0]),
         left: -1,
@@ -1555,14 +1606,17 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         tonemap: TONEMAP_FILMIC,
         exposure: 1.0,
         whitePoint: 4.0,
+        outputGamma: 0,
         antialias: ANTIALIAS_INHERIT,
+        tsrQuality: -1,
         historyVersion: 0,
         targetLayer: 0,
         cullMask: 0xffffffff,
         bloom: 0,
         bloomQuality: 5,
+        bloomGaussianTier: -1,
         bloomThreshold: -1,
-        bloomIntensity: 0.5,
+        bloomIntensity: 0.09,
         bloomSmoothWidth: 0.01,
         bloomRadius: 0,
         clearColor: new Float32Array([0, 0, 0, 0]),
@@ -1571,7 +1625,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         postEffects: [],
         orderOpaqueByLayer: false,
         exposureMode: 0,
-        compensationEv: 0,
+        compensationEv: 1,
         rangeEv: new Float32Array([-8, 8]),
         rates: new Float32Array([3, 1]),
         temperature: 6504,
@@ -1667,37 +1721,46 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
   });
 
   describe('Camera tonemap mapping (AC-01)', () => {
-    it('TONEMAP_NONE === 0 + TONEMAP_REINHARD_EXTENDED === 1 (numeric encoding)', () => {
+    it('reserves low IDs for native curves (0 = none, 1 = filmic) and places compatibility curves at 16..22', () => {
       expect(TONEMAP_NONE).toBe(0);
-      expect(TONEMAP_REINHARD_EXTENDED).toBe(1);
+      expect(TONEMAP_FILMIC).toBe(1);
+      expect(TONEMAP_LINEAR).toBe(16);
+      expect(TONEMAP_REINHARD).toBe(17);
+      expect(TONEMAP_REINHARD_EXTENDED).toBe(18);
+      expect(TONEMAP_CINEON).toBe(19);
+      expect(TONEMAP_ACES_FILMIC).toBe(20);
+      expect(TONEMAP_AGX).toBe(21);
+      expect(TONEMAP_NEUTRAL).toBe(22);
     });
 
-    it('tonemapFromF32(0) === "none" + tonemapFromF32(1) === "reinhard-extended"', () => {
+    it('tonemapFromF32(0) === "none" + tonemapFromF32(1) === "filmic"', () => {
       expect(tonemapFromF32(0)).toBe('none');
-      expect(tonemapFromF32(1)).toBe('reinhard-extended');
+      expect(tonemapFromF32(1)).toBe('filmic');
     });
 
-    it('tonemapFromF32 maps all 9 modes correctly', () => {
-      expect(tonemapFromF32(2)).toBe('linear');
-      expect(tonemapFromF32(3)).toBe('cineon');
-      expect(tonemapFromF32(4)).toBe('aces-filmic');
-      expect(tonemapFromF32(5)).toBe('agx');
-      expect(tonemapFromF32(6)).toBe('neutral');
-      expect(TONEMAP_REINHARD).toBe(7);
-      expect(tonemapFromF32(TONEMAP_REINHARD)).toBe('reinhard');
-      expect(TONEMAP_FILMIC).toBe(8);
+    it('tonemapFromF32 maps all 9 modes and keeps reserved native IDs (2..15) defensive', () => {
       expect(tonemapFromF32(TONEMAP_FILMIC)).toBe('filmic');
+      expect(tonemapFromF32(16)).toBe('linear');
+      expect(tonemapFromF32(17)).toBe('reinhard');
+      expect(tonemapFromF32(18)).toBe('reinhard-extended');
+      expect(tonemapFromF32(19)).toBe('cineon');
+      expect(tonemapFromF32(20)).toBe('aces-filmic');
+      expect(tonemapFromF32(21)).toBe('agx');
+      expect(tonemapFromF32(22)).toBe('neutral');
+      for (let reserved = 2; reserved <= 15; reserved += 1) {
+        expect(tonemapFromF32(reserved)).toBe('none');
+      }
     });
 
     it('tonemapFromF32 falls back to "none" for out-of-range numeric (defensive)', () => {
       expect(tonemapFromF32(-1)).toBe('none');
-      expect(tonemapFromF32(9)).toBe('none');
+      expect(tonemapFromF32(23)).toBe('none');
       expect(tonemapFromF32(NaN)).toBe('none');
     });
   });
 
   describe('Camera 7-field perspective + opt-in tonemap spawn (AC-01 runtime)', () => {
-    it('spawn with tonemap "reinhard-extended" path keeps numeric encoding 1', () => {
+    it('spawn with tonemap "reinhard-extended" path keeps compatibility encoding 18', () => {
       const world = new World();
       const e = world
         .spawn({
@@ -1780,7 +1843,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.exposure).toBeCloseTo(1.0, 6);
     });
 
-    it('perspective return value has all 39 factory Camera fields', () => {
+    it('perspective return value has all 43 factory Camera fields', () => {
       const pod = perspective({ fov: Math.PI / 3, aspect: 4 / 3 });
       const keys = Object.keys(pod).sort();
       expect(keys).toEqual([
@@ -1788,6 +1851,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         'aspect',
         'autoAspect',
         'bloom',
+        'bloomGaussianTier',
         'bloomIntensity',
         'bloomQuality',
         'bloomRadius',
@@ -1805,9 +1869,11 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         'fov',
         'generatedColorLut',
         'historyVersion',
+        'infiniteFarPlane',
         'left',
         'near',
         'orderOpaqueByLayer',
+        'outputGamma',
         'postEffects',
         'postProcessing',
         'projection',
@@ -1822,6 +1888,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         'tonemap',
         'top',
         'transparency',
+        'tsrQuality',
         'whitePoint',
       ]);
     });

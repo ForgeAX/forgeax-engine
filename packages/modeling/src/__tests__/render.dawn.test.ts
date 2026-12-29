@@ -15,6 +15,9 @@ import { describe, expect, it } from 'vitest';
 import { drawSceneFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { model } from '../model';
 import { sel } from '../selectors';
+import { initModelingKernel } from '../tools/kernel';
+
+initModelingKernel().unwrap();
 
 const SIZE = 192;
 const manifest = await buildEngineShaderManifest();

@@ -1,7 +1,7 @@
 #define_import_path forgeax_view::atmosphere
-#import forgeax_view::common::{View, view_atmosphere_aerial_enabled, view_atmosphere_light_enabled, view_atmosphere_ue5}
+#import forgeax_view::common::{View, view_atmosphere_aerial_enabled, view_atmosphere_light_enabled}
 #import forgeax_cloud::layer::{cloud_direct_solar_factor}
-#import forgeax_atmosphere::optics::{AtmosphereTransport, atmosphere_position, atmosphere_solar_transmittance, atmosphere_sun_luminance, atmosphere_ground_solar_transmittance}
+#import forgeax_atmosphere::optics::{AtmosphereTransport, atmosphere_position, atmosphere_solar_transmittance, atmosphere_ground_solar_transmittance}
 #import forgeax_cloud::layer::{viewLinearSampler}
 #ifndef STORAGE_BUFFER_AVAILABLE
 #ifdef CLUSTER_FORWARD_AVAILABLE
@@ -11,7 +11,7 @@
 #endif
 #endif
 #ifdef ATMOSPHERE_AVAILABLE
-#import forgeax_view::common::{atmosphereTransmittance, atmosphereMultiple, atmosphereAerialLuminance, atmosphereAerialTransmittance, atmosphereDistantSkyLight, atmosphereDistantSkyBuffer}
+#import forgeax_view::common::{atmosphereTransmittance, atmosphereMultiple, atmosphereAerialLuminance, atmosphereAerialTransmittance, atmosphereDistantSkyLight}
 #import forgeax_atmosphere::sampling::{atmosphere_aerial_sample}
 #endif
 
@@ -71,12 +71,11 @@ fn view_apply_ground_direct_solar(v: View, radiance: vec3<f32>, position: vec3<f
 
 fn view_distant_sky_light(v:View)->vec3<f32>{
 #ifdef ATMOSPHERE_AVAILABLE
-  if view_atmosphere_ue5(v.atmosphereControl) { return atmosphereDistantSkyBuffer.rgb; }
-  if view_atmosphere_aerial_enabled(v) { return textureLoad(atmosphereDistantSkyLight,vec2<i32>(0),0).rgb*atmosphere_sun_luminance(v.lightColor); }
+  if view_atmosphere_aerial_enabled(v) { return textureLoad(atmosphereDistantSkyLight,vec2<i32>(0),0).rgb; }
 #endif
 #ifndef STORAGE_BUFFER_AVAILABLE
 #ifdef CLUSTER_FORWARD_AVAILABLE
-  if view_atmosphere_aerial_enabled(v) {return atmosphere_table_sample(cluster_data_texture,viewLinearSampler,vec2<f32>(0.5),2u).rgb*atmosphere_sun_luminance(v.lightColor);}
+  if view_atmosphere_aerial_enabled(v) {return atmosphere_table_sample(cluster_data_texture,viewLinearSampler,vec2<f32>(0.5),2u).rgb;}
 #endif
 #endif
   return vec3<f32>(0.0);

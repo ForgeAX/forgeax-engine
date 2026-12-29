@@ -380,6 +380,12 @@ mod tests {
         if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             required_features |= wgpu::Features::TIMESTAMP_QUERY;
         }
+        if adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            required_features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        }
         let experimental_features = if require_ray_query {
             unsafe { wgpu::ExperimentalFeatures::enabled() }
         } else {

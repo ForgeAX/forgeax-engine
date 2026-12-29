@@ -12,7 +12,7 @@ import {
 } from '@forgeax/view-workspace-core/preview-camera';
 import { installNativePreviewHost } from '@forgeax/view-workspace-core/preview-surface';
 import type { PreviewOwner } from '@forgeax/view-workspace-core/engine-presentation';
-import { ViewWorkspaceInputController } from './workspace-shell.ts';
+import { ViewWorkspaceInputController, focusSceneEntityIfTransformable } from './workspace-shell.ts';
 
 /** Bind tools in the document that owns the exact canvas, including isolated Scene realms. */
 export const viewportInputPlugin: Plugin.Object = {
@@ -103,7 +103,14 @@ export const viewportInputPlugin: Plugin.Object = {
         api: createViewportInputApi(api, presentation, preview.target as EngineWorkspaceTarget), ...binding, window, document,
         shouldCapture: event => Boolean(surface.contains(event.target as Node)),
         onError: error => reportWorkspaceCommandError(error, { operation: 'camera.input' }),
-        onFocusSelection: () => state?.sceneSelection?.primary.entityId && api.call('entity.focus', { ...binding, entityId: state.sceneSelection.primary.entityId }),
+        onFocusSelection: () => focusSceneEntityIfTransformable({
+          api,
+          entityId: state?.sceneSelection?.primary.entityId,
+          projectId: state?.project?.id,
+          targetId: binding.targetId,
+          targetGeneration: binding.targetGeneration,
+          tabId: binding.tabId,
+        }),
       });
       remove = controller.attach(surface);
     };

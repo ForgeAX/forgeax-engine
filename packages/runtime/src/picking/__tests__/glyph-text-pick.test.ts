@@ -5,15 +5,26 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { CAMERA_PROJECTION_PERSPECTIVE, Camera } from '@forgeax/engine-render';
 import { GlyphText } from '@forgeax/engine-render/authoring';
+import { glyphGeometryPlugin } from '@forgeax/engine-render/glyph';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, FontAsset, GlyphMetric } from '@forgeax/engine-types';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pick } from '../pick-core';
 import { pickTriangle } from '../pick-triangle';
 import { pickVertex } from '../pick-vertex';
 
 describe('glyph-text-pick', () => {
   const VP = 600;
+  let disposeGlyph: (() => void) | undefined;
+
+  beforeAll(() => {
+    disposeGlyph = glyphGeometryPlugin.install();
+  });
+
+  afterAll(() => {
+    disposeGlyph?.();
+    disposeGlyph = undefined;
+  });
 
   function metric(): GlyphMetric {
     return {

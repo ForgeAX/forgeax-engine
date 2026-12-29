@@ -11,7 +11,6 @@ export {
   type RhiWebgpuRuntimeCause,
   type RhiWebgpuRuntimeDetail,
 } from '@forgeax/engine-types/internal/rhi';
-export { animationVisibilityPlugin } from './animation-visibility';
 export {
   defaultAssetDecoderContributions,
   installAssetDecoderContributions,
@@ -34,6 +33,7 @@ export {
 } from './createKernelRenderer';
 export { createRenderer } from './createRenderer';
 export { createDevImportTransport } from './dev-import-transport';
+export { RUNTIME_KERNEL_PLUGIN_ID, runtimeKernelPlugin } from './kernel-plugin';
 export {
   type AsyncDynamicGeometryHost,
   createAsyncDynamicGeometryHost,

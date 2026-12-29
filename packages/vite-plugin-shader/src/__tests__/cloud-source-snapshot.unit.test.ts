@@ -1,24 +1,17 @@
 import { readFile } from 'node:fs/promises';
 import { expect, it } from 'vitest';
-import {
-  loadCloudDensityModules,
-  loadCloudRendererModules,
-} from '../engine-inputs/load-engine-shader-entries.js';
+import { loadEngineShaderEntries } from '../engine-inputs/load-engine-shader-entries.js';
+import { engineManifestFiles } from '../index.js';
 
-it('uses the supplied source reader for cloud density and renderer imports', async () => {
-  const paths = new Set<string>();
-  const readText = async (path: string) => {
-    paths.add(path);
-    return `${await readFile(path, 'utf8')}\n// captured cloud source`;
-  };
-  const current = await loadCloudDensityModules();
-  const captured = await loadCloudDensityModules(readText);
-  expect(captured.identity).not.toBe(current.identity);
-  expect(captured.imports['forgeax_cloud::medium']).toContain('// captured cloud source');
-  const renderer = await loadCloudRendererModules(readText);
-  expect(renderer.imports['forgeax_view::common']).toContain('// captured cloud source');
-  expect([...paths].some((path) => path.replaceAll('\\', '/').endsWith('/cloud/medium.wgsl'))).toBe(
-    true,
-  );
-  expect(renderer.sourcePaths).toContain(captured.sourcePaths[0]);
+it('publishes the shared cloud shadow imports without registering any material permutations', async () => {
+  const entries = await loadEngineShaderEntries(async (path) => {
+    return `${await readFile(path, 'utf8')}\n// captured shader source`;
+  });
+  expect(entries.imports['forgeax_cloud::layer']).toContain('// captured shader source');
+  expect(entries.imports['forgeax_cloud::shadow']).toContain('// captured shader source');
+  expect(
+    engineManifestFiles(entries, []).some((entry) =>
+      entry.reservedIdentifier?.startsWith('forgeax::cloud-'),
+    ),
+  ).toBe(false);
 });

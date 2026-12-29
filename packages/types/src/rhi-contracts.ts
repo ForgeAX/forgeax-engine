@@ -78,6 +78,10 @@ export interface RhiCaps {
   readonly depth32floatSampled?: boolean;
   readonly rg16floatRenderable?: boolean;
   readonly rgba16floatStorage?: boolean;
+  /** Per-format storage texture load support, distinct from storage writes and sampling. */
+  readonly rgba16floatStorageLoad?: boolean;
+  readonly rg16floatStorageLoad?: boolean;
+  readonly r16floatStorageLoad?: boolean;
   readonly rgba32floatStorage?: boolean;
   readonly rg11b10ufloatRenderable: boolean;
   readonly float32Filterable: boolean;

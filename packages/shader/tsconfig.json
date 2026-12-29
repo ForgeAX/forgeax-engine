@@ -26,6 +26,9 @@
       "path": "../codec"
     },
     {
+      "path": "../math"
+    },
+    {
       "path": "../types"
     },
     {

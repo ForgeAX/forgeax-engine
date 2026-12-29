@@ -317,6 +317,12 @@ const mockCanvas = {
 };
 
 const { createApp } = await import('@forgeax/engine-app/browser');
+const { standard3dBrowserPlugin } = await import(
+  new URL(
+    '../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs',
+    import.meta.url,
+  ).href
+);
 
 const renderPkg = await import('@forgeax/engine/render');
 const scenePkg = await import('@forgeax/engine-scene');
@@ -342,9 +348,13 @@ process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
 const appResult = await createApp(
   mockCanvas,
-  { ...(CAPTURE_GPU_TIMINGS
-    ? { gpuPassTiming: { maxPassesPerFrame: 64, maxFramesInFlight: 8, retentionFrames: 8 } }
-    : {}), platform: createSmokePlatform(mockCanvas) },
+  {
+    renderPlugins: [standard3dBrowserPlugin()],
+    ...(CAPTURE_GPU_TIMINGS
+      ? { gpuPassTiming: { maxPassesPerFrame: 64, maxFramesInFlight: 8, retentionFrames: 8 } }
+      : {}),
+    platform: createSmokePlatform(mockCanvas),
+  },
   { shaderManifestUrl: MANIFEST_URL },
 ).catch((err) => {
   originalConsoleError(`[smoke] FAIL - createApp threw: ${err instanceof Error ? err.message : String(err)}`);

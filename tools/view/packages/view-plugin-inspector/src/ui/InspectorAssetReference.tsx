@@ -1,5 +1,5 @@
 import { AssetReferenceField, CollapsibleSection, PropertyRow, Text } from '@forgeax/view-components';
-import type { InspectorResourceReference } from '../inspection.ts';
+import { isRuntimeAssetReference, type InspectorResourceReference } from '../inspection.ts';
 import { useTranslation } from '../i18n/useTranslation';
 import { INSPECTOR_ACTIONS } from '../schema.ts';
 import { useInspectorThumbnail } from './InspectorThumbnails';
@@ -11,15 +11,17 @@ export function InspectorAssetReference({ reference, openAsset, browseAsset, inl
   inline?: boolean;
 }) {
   const { t, locale } = useTranslation();
+  const isRuntime = isRuntimeAssetReference(reference);
   const thumbnail = useInspectorThumbnail(reference.guid);
   const rawName = reference.rawValue && typeof reference.rawValue === 'object' && 'name' in reference.rawValue
     && typeof reference.rawValue.name === 'string' ? reference.rawValue.name : undefined;
   const name = reference.asset?.name || reference.asset?.sourceKey || rawName || reference.guid
     || (reference.handle === 0 ? t(reference.inherited ? 'inspector.materialInherited' : 'inspector.unbound') : reference.handle !== undefined
       ? t('inspector.handleReference', { handle: reference.handle }) : t('inspector.bindingUnavailable'));
-  const missing = reference.status === 'missing' || Boolean(reference.guid && !reference.asset)
-    || (reference.rawValue && typeof reference.rawValue === 'object' && 'missing' in reference.rawValue && reference.rawValue.missing === true);
-  const canOpen = Boolean(reference.guid && !missing && reference.asset);
+  const missing = !isRuntime && (reference.status === 'missing' || Boolean(reference.guid && !reference.asset)
+    || (reference.rawValue && typeof reference.rawValue === 'object' && 'missing' in reference.rawValue && reference.rawValue.missing === true));
+  const canOpen = Boolean(reference.guid && !missing && (reference.asset || isRuntime));
+  const canReveal = !isRuntime && canOpen && Boolean(reference.guid && browseAsset);
   const value = reference.guid ? { guid: reference.guid, name, kind: reference.kind, missing }
     : reference.rawValue === '' || reference.rawValue === null || reference.handle === 0 ? ''
       : { name, kind: reference.kind };
@@ -44,9 +46,9 @@ export function InspectorAssetReference({ reference, openAsset, browseAsset, inl
         thumbnail={canOpen ? { state: !thumbnail || thumbnail.state === 'queued' || thumbnail.state === 'cooking'
           ? 'loading' : thumbnail.state, src: thumbnail?.dataUrl, hint: thumbnail?.error?.hint } : undefined}
         onOpen={canOpen && reference.guid ? () => openAsset(reference.guid!) : undefined}
-        onReveal={canOpen && reference.guid && browseAsset ? () => browseAsset(reference.guid!) : undefined} />
+        onReveal={canReveal && reference.guid && browseAsset ? () => browseAsset(reference.guid!) : undefined} />
     </div>
-    {!reference.guid && reference.handle !== 0 && reference.rawValue !== '' && reference.rawValue !== null
+    {!isRuntime && !reference.guid && reference.handle !== 0 && reference.rawValue !== '' && reference.rawValue !== null
       ? <Text as="div" tone="muted" className="insp-resource-warning" role="status">{t('inspector.resourceIdentityUnavailable')}</Text> : null}
     {!inline && details.length > 0 ? <CollapsibleSection title={t('inspector.resourceDetails')} defaultOpen={false} className="insp-resource-details">
       {details.map(([label, value]) => <PropertyRow key={String(label)} label={String(label)}><span className="insp-resource-detail-value" title={String(value)}>{String(value)}</span></PropertyRow>)}

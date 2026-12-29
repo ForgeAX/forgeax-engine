@@ -97,7 +97,7 @@ function resampleGrid(grid: Float32Array, cells: number, size: number, volume: b
   }
 }
 
-/** Signed height-distance encoded around 0.5, as consumed by the canonical density kernel. */
+/** Signed height-distance encoded around 0.5, as consumed by reference-layout.wgsl. */
 export function profileValue(height: number, layout: number, channel: number, values: CloudTextureValues): number {
   const y = saturate(layout), root = Math.sqrt(y);
   const centers = [0.16 + 0.18 * y, 0.5 + 0.1 * y, 0.9, 0.76 - 0.26 * y];

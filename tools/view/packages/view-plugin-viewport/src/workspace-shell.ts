@@ -33,7 +33,7 @@ export type WorkspaceShellOptions = {
   inputControllerFactory?: (options: WorkspaceInputOptions) => ViewWorkspaceInputController;
 };
 import { createViewportInputApi } from '@forgeax/view-workspace-core/preview-camera';
-import { reportWorkspaceCommandError, workspaceDiagnosticRecord } from '@forgeax/view-workspace-core/command-error';
+import { reportWorkspaceCommandError } from '@forgeax/view-workspace-core/command-error';
 import {
   VIEW_DISPLAY_TAB_ID,
   VIEW_WORKSPACE_TAB_ID,
@@ -42,6 +42,11 @@ import {
   workspaceUiFingerprint,
 } from '@forgeax/view-workspace-core/contract';
 import { createWorkspaceId } from '@forgeax/view-workspace-core/id';
+import {
+  formatDeviceLostReason,
+  isDeviceLostError,
+  reportRendererHealth,
+} from '@forgeax/view-workspace-core/renderer-health';
 import { reopenWorkspaceProject } from '@forgeax/view-workspace-core/workspace-recovery';
 import { PAGE_TYPE } from './identity.ts';
 import { selectWorkspaceSceneSurfaceTarget } from '@forgeax/view-workspace-core/resource-open';
@@ -89,6 +94,60 @@ function safeError(error: unknown) {
   return hint && !message.includes(hint) ? `${message} (${hint})` : message;
 }
 
+/** Shared Transform-component guard reused by viewport shortcut F and Inspector focus controls. */
+export function workspaceEntityHasTransform(
+  inspection: { readonly components?: readonly { readonly name?: string }[] } | null | undefined,
+): boolean {
+  return Boolean(inspection?.components?.some((component) => component?.name === 'Transform'));
+}
+
+export async function focusSceneEntityIfTransformable({
+  api,
+  entityId,
+  projectId,
+  targetId,
+  targetGeneration,
+  tabId,
+}: {
+  api: Pick<ViewWorkspaceClient, 'call'> | undefined;
+  entityId: string | undefined;
+  projectId?: string;
+  targetId: string;
+  targetGeneration?: number;
+  tabId?: string;
+}): Promise<boolean> {
+  if (!api || !entityId) return false;
+  const scope = {
+    ...(projectId ? { projectId } : {}),
+    ...(tabId ? { tabId } : {}),
+    entityId,
+    targetId,
+    ...(targetGeneration === undefined ? {} : { targetGeneration }),
+  };
+  try {
+    const inspection = await api.call<{ components?: readonly { name?: string }[] }>(
+      'entity.inspect',
+      scope,
+      { reportError: false },
+    );
+    if (inspection && Array.isArray(inspection.components) && !workspaceEntityHasTransform(inspection)) {
+      return false;
+    }
+  } catch {
+    // Minimal test stubs may omit entity.inspect; fall back to guarded entity.focus below.
+  }
+  try {
+    await api.call('entity.focus', scope, { reportError: false });
+    return true;
+  } catch (error) {
+    const text = String(error instanceof Error ? error.message : error);
+    if (/live-focus-invalid-entity|no\s+transform|missing\s+transform/i.test(text)) {
+      return false;
+    }
+    throw error;
+  }
+}
+
 function groupAssetsBySource(assets: readonly WorkspaceAsset[] | null | undefined) {
   const groups: { key: string; assets: WorkspaceAsset[] }[] = [];
   const index = new Map<string, { key: string; assets: WorkspaceAsset[] }>();
@@ -130,56 +189,6 @@ export function isViewportWorkspaceInputEvent(event: Event, { surface, host }: {
   }
   if (!eventTarget.closest('[data-forgeax-view-mount-host="viewport"]')) return false;
   return Boolean(eventTarget.closest('[data-forgeax-view-workspace="preview"]'));
-}
-
-/**
- * Bind the CLI display tab to the iframe allocated by BrowserPagePlatform.
- * The platform owns that node and its browsing context; the workspace only
- * changes visibility and input affordances. In particular, this adapter never
- * appends, reorders, or removes the iframe because moving a live iframe can
- * detach the exact Engine Frame held by the carrier.
- */
-export function createBrowserPagePresentation({ document = globalThis.document }: { document?: Document } = {}): WorkspacePresentation {
-  return Object.freeze<EngineWorkspacePresentation>({
-    surfacePlacement: 'owner',
-    createSurface({ target, document: suppliedDocument = document }: Partial<Parameters<NonNullable<EngineWorkspacePresentation['createSurface']>>[0]> = {}) {
-      const displayTarget = workspaceDiagnosticRecord(target);
-      const surfaceId = displayTarget.surfaceId;
-      if (typeof surfaceId !== 'string' || surfaceId.length === 0) {
-        throw new TypeError('Engine display target must expose its exact surfaceId');
-      }
-      const ownerDocument = suppliedDocument as Document;
-      if (ownerDocument?.querySelectorAll === undefined) return null;
-      const matches = [...ownerDocument.querySelectorAll<HTMLIFrameElement>('iframe[data-forgeax-view-surface="engine-target"]')].filter(
-        (element) =>
-          element.dataset?.forgeaxViewSurface === 'engine-target' &&
-          element.dataset?.forgeaxViewTargetId === String(displayTarget.targetId) &&
-          element.dataset?.forgeaxViewLeaseId === String(displayTarget.leaseId) &&
-          element.dataset?.forgeaxViewGeneration === String(displayTarget.generation) &&
-          element.id === surfaceId,
-      );
-      if (matches.length > 1) {
-        throw new Error(`multiple Engine display surfaces match ${surfaceId}`);
-      }
-      return matches[0] ?? null;
-    },
-    attach({ target, element: suppliedElement }: Partial<Parameters<NonNullable<EngineWorkspacePresentation['attach']>>[0]> = {}) {
-      const element = workspaceDiagnosticRecord(suppliedElement);
-      const dataset = workspaceDiagnosticRecord(element.dataset);
-      const displayTarget = workspaceDiagnosticRecord(target);
-      if (
-        !suppliedElement ||
-        typeof element.tagName !== 'string' || element.tagName.toLowerCase() !== 'iframe' ||
-        element.id !== displayTarget.surfaceId ||
-        dataset.forgeaxViewLeaseId !== String(displayTarget.leaseId) ||
-        dataset.forgeaxViewGeneration !== String(displayTarget.generation)
-      ) {
-        throw new Error('Engine display surface identity does not match its target');
-      }
-      // Placement and lease cleanup stay with BrowserPagePlatform.
-      return undefined;
-    },
-  });
 }
 
 /**
@@ -547,7 +556,7 @@ export class ViewWorkspaceInputController {
     this.inputQueue = [];
     this.held.clear();
     const generation = this.generation;
-    let interaction;
+    let interaction: typeof this.interaction = null;
     this.finishPromise = (async () => {
       try {
         if (begin) await begin;
@@ -786,14 +795,31 @@ export class ViewWorkspaceInputController {
       // every navigation key is released instead of leaking an open draft.
       if (!gesture && held.size === 0) void this.finish().catch((error) => this.report(error));
     };
+    let queuedWheelDeltaY = 0;
+    const dispatchWheel = (deltaY: number) => {
+      void this.begin().catch((error) => this.report(error));
+      this.queueInput({ type: 'wheel', mode: gesture?.mode === 'look' ? 'speed' : 'dolly', deltaY });
+      if (!gesture) {
+        const committing = this.finish();
+        void committing.catch((error) => this.report(error)).finally(() => {
+          if (queuedWheelDeltaY !== 0 && !gesture && !this.finishPromise) {
+            const nextDelta = queuedWheelDeltaY;
+            queuedWheelDeltaY = 0;
+            dispatchWheel(nextDelta);
+          }
+        });
+      }
+    };
     const wheel = (event: WheelEvent) => {
-      if (!this.shouldCapture(event) || this.finishPromise) return;
+      if (!this.shouldCapture(event)) return;
       selectionRequest?.abort();
       event.preventDefault?.();
-      void this.begin().catch((error) => this.report(error));
-      this.queueInput({ type: 'wheel', mode: gesture?.mode === 'look' ? 'speed' : 'dolly',
-        deltaY: Number(event.deltaY ?? 0) * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 800 : 1) });
-      if (!gesture) void this.finish().catch((error) => this.report(error));
+      const deltaY = Number(event.deltaY ?? 0) * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 800 : 1);
+      if (this.finishPromise) {
+        queuedWheelDeltaY += deltaY;
+        return;
+      }
+      dispatchWheel(deltaY);
     };
     const abort = (reason = 'input-focus-lost') => {
       if (reason !== 'pointerlock-exit') traceInputCaptureAbort(reason);
@@ -1075,6 +1101,14 @@ export class ViewWorkspaceShell {
   }
 
   fail(error: unknown) {
+    if (isDeviceLostError(error)) {
+      reportRendererHealth({
+        kind: 'device-lost',
+        code: 'device-lost',
+        reason: formatDeviceLostReason(error),
+        ...(this.surfaceTargetId ? { targetId: this.surfaceTargetId } : {}),
+      });
+    }
     this.state = {
       ...this.state,
       error: safeError(error),
@@ -1563,7 +1597,7 @@ export class ViewWorkspaceShell {
   async releasePresentationEntry(tabId: string, entry: PresentationEntry) {
     if (this.presentationByTab.get(tabId) === entry) this.presentationByTab.delete(tabId);
     entry.restore?.();
-    let failure;
+    let failure: unknown;
     if (entry.remove) {
       try {
         await this.runPresentationCleanup(entry.remove);
@@ -1921,8 +1955,14 @@ export class ViewWorkspaceShell {
         onError: (error) => this.fail(error),
         onFocusSelection: () => {
           const selected = this.state.sceneSelection;
-          if (selected?.primary?.entityId) return this.api?.call('entity.focus', {
-            entityId: selected.primary.entityId, targetId: nextTargetId, targetGeneration: workspaceTarget?.generation,
+          if (!selected?.primary?.entityId) return;
+          return focusSceneEntityIfTransformable({
+            api: this.api,
+            entityId: selected.primary.entityId,
+            projectId: this.state.project?.id,
+            targetId: nextTargetId,
+            targetGeneration: workspaceTarget?.generation,
+            tabId: VIEW_WORKSPACE_TAB_ID,
           });
         },
         shouldCapture: (event) => isViewportWorkspaceInputEvent(event, { surface: workspaceSurface, host: this.element }),

@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -14,6 +15,7 @@ it.each(['webgpu', 'wgpu-webgl2'] as const)('qualifies PCSS blocker-distance pen
   const recording = recordKernelDevice(canvas, backend);
   const created = await createKernelCompatRenderer(canvas, {
     ...recording.options,
+    renderPlugins: [standard3dBrowserPlugin()],
   });
   if (!created.ok) {
     canvas.remove();

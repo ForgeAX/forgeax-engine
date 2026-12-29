@@ -21,8 +21,10 @@ import {
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
+  mountRenderPluginsSync,
   type VirtualShadowMapOptions,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   attachGpuDeviceRecorder,
   buildFrameModel,
@@ -545,6 +547,7 @@ describe.skipIf(SKIP_DAWN)(
           : undefined,
       );
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 1024,
@@ -778,6 +781,7 @@ describe.skipIf(SKIP_DAWN)(
       const runStopSequence = async (injectTurnWindowCapOverflow: boolean) => {
         const { kernel, native } = await createOwnedHeadlessKernelWithDevice();
         const host = KernelRenderHost.create(kernel, {
+          renderPlugins: [standard3dBrowserPlugin()],
           headless: true,
           outputFormat: 'rgba8unorm',
           shadowMapSize: 1024,
@@ -939,6 +943,7 @@ describe.skipIf(SKIP_DAWN)(
           : undefined,
       );
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 1024,
@@ -1241,7 +1246,13 @@ describe.skipIf(SKIP_DAWN)(
         expect(clDisabled.diag).toBeUndefined();
         expect(clDisabled.attr).toBeUndefined();
         expect(clDisabled.passes.some((p) => p.startsWith('vsm-'))).toBe(false);
-        expect(host.renderer.virtualShadowMap.hasRetainedState()).toBe(false);
+        expect(
+          (
+            host.renderer as unknown as {
+              readonly slotSubs: { readonly vsm?: { hasRetainedState(): boolean } };
+            }
+          ).slotSubs.vsm?.hasRetainedState() ?? false,
+        ).toBe(false);
 
         saveEvidence('p2-regular-turn-converged.png', encodePng(width, height, regTurnConv.px));
         saveEvidence('p2-cluster-turn-converged.png', encodePng(width, height, clTurnConv.px));
@@ -1273,7 +1284,12 @@ describe.skipIf(SKIP_DAWN)(
               disabledZeroCost: {
                 hasDiagnostics: clDisabled.diag !== undefined,
                 hasAttribution: clDisabled.attr !== undefined,
-                hasRetainedState: host.renderer.virtualShadowMap.hasRetainedState(),
+                hasRetainedState:
+                  (
+                    host.renderer as unknown as {
+                      readonly slotSubs: { readonly vsm?: { hasRetainedState(): boolean } };
+                    }
+                  ).slotSubs.vsm?.hasRetainedState() ?? false,
                 vsmPasses: clDisabled.passes.filter((p) => p.startsWith('vsm-')),
               },
             },
@@ -1349,6 +1365,7 @@ describe.skipIf(SKIP_DAWN)(
           outputFormat: 'rgba8unorm',
           shadowMapSize: 1024,
         }).unwrap();
+        mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
         try {
           const floorBox = createBoxGeometry(16, 0.4, 16).unwrap();
           const bridgeMesh = createCurvedIrregularBridgeMesh({

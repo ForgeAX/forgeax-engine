@@ -17,6 +17,7 @@ import {
   extractRawUnpatchedRoutingHitCounts,
   verifyRawRoutingHitsAgainstReferenceMask,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Name, propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -291,6 +292,7 @@ describe.skipIf(SKIP_DAWN)(
     it('proves exact raw unpatched 1-hit inside and 0-hit outside independent reference mask across all 7 streaming commits and fails on the exact first bad frame for missing-patch and duplicate-patch negative controls', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 256,

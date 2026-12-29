@@ -5,16 +5,13 @@ export {
   type AddKernelDepthPyramidOptions,
   type AddKernelSsrHistoryCaptureOptions,
   type AnalyzedSurfaceV1Module,
+  AUTO_EXPOSURE_DEFAULT_BIAS_EV,
+  AUTO_EXPOSURE_MIDDLE_GREY,
   addForwardDirectionalShadowRouteAPass,
-  addKernelDeferredSsrPasses,
-  addKernelDepthPyramidPasses,
-  addKernelSsrSceneColorHistoryCapturePass,
   admitStaticShadowAtlas,
   analyzeSurfaceV1Module,
   BLOOM_LEVEL_COUNT,
   BLOOM_MIP_SCALES,
-  BLOOM_PREFILTER_UBO_FLOATS,
-  BLOOM_PREFILTER_WGSL,
   BLOOM_QUALITY_HIGH,
   BLOOM_QUALITY_LOW,
   BLOOM_QUALITY_MEDIUM,
@@ -24,16 +21,13 @@ export {
   type BloomPrefilterPackOptions,
   type BloomQualityLevel,
   type BuiltStandardMaterial4BglProgram,
-  bloomDownsamplePassName,
-  bloomUpsamplePassName,
-  buildBloomDownsampleComputeShader,
+  buildBridgeVelocityEntityExtra,
   buildCompactVsOutStructWgsl,
   buildCompressedSkinningVertexWgsl,
   buildForwardDepthPrepassCustomWgsl,
   buildForwardDirectionalShadowRouteALayouts,
   buildForwardDirectionalShadowRouteAWgsl,
   buildForwardScreenShadowReceiverWgsl,
-  buildKernelDepthPyramidPlan,
   buildStandardMaterial4BglWgsl,
   buildStandardMaterialCompanionPrograms,
   buildTangentFrame32VertexDecodeWgsl,
@@ -47,14 +41,11 @@ export {
   classifyMaterialEarlyPassRouting,
   collectExtendedMapSlotsFromMaterialInput,
   computeBloomStageWeights,
-  computeClipmapVsmProjection,
   computeCompactVsOutVaryingCount,
-  computeEnvPmremMipCount,
   computeFallbackTargetCascades,
   computeForwardShadowFarDepth,
   computeInterleavedBounds,
   computeMaterialRenderStateBits,
-  computeNearLayerVsmProjection,
   computePointShadowBounds,
   computePointShadowFaceMatricesReverseZ,
   computePreViewTranslationF64,
@@ -63,47 +54,26 @@ export {
   computeSpotShadowBounds,
   computeSpotShadowMatrixReverseZ,
   computeTexelSnappedCascades,
-  computeVsmFineLevelCount,
-  computeVsmOuterPageRow,
-  computeVsmPageTableBytes,
-  computeVsmTableEntries,
   createBloomBlurUboBank,
   createCsmRetainedState,
   createDefaultMaterialSamplerDesc,
   createForwardDirectionalShadowRouteAShaders,
-  createKernelDeferredSsrShaders,
-  createKernelDepthPyramidShaders,
-  createKernelViewHzb,
-  createKernelViewHzbRegistry,
-  createSsrKernelFeature,
   createTexelSnappedCsmScratch,
   DEFAULT_MATERIAL_SAMPLER_MAX_ANISOTROPY,
   DEFAULT_STATIC_SHADOW_BUDGET_BYTES,
   DEFAULT_STATIC_SHADOW_SETTLE_FRAMES,
-  DEPTH_PYRAMID_EMPTY_DEPTH,
-  DEPTH_PYRAMID_FORMAT,
-  DEPTH_PYRAMID_SEED_MSAA_BINDING,
   type DeduplicatedSlotSamplersPlan,
   decodeTangentFrame32Word,
-  decodeVirtualShadowMapAttribution,
-  decodeVirtualShadowMapCounters,
-  decodeVirtualShadowMapOwnership,
-  decodeVirtualShadowMapProjectedPixel,
   deduplicateMaterialSlotSamplers,
-  deriveBloomLevelDimensions,
   deriveStandardMaterialProgramKey,
-  destroyKernelDepthPyramidShaders,
   directionalCascadeDue,
   type ExtendedCustomMaterialLayoutEntry,
   type ExtendedSlotUvRecordInput,
   type ExtendedTextureSlotName,
   encodeKernelShadingModelCode,
   encodeTangentFrame32Word,
-  encodeVirtualShadowMapProjectedAlphaByte,
   extractFrustumPlanes,
-  extractProjectionNearFar,
   extractReverseZShadowFrustumPlanes,
-  FORWARD_AO_ONLY_HZB_MIPS,
   FORWARD_DIRECTIONAL_SHADOW_PASS,
   FORWARD_INLINE_SSR_HZB_MIPS,
   FORWARD_SCREEN_SHADOW_CASCADE_COUNT,
@@ -143,14 +113,11 @@ export {
   getCachedBufferU32View,
   halfToFloat32,
   hasOtherForwardScreenInput,
-  importKernelForwardInlineSsrHistory,
   inspectForwardShadow,
   invertKernelProjectionMat4,
   isCameraReflected,
   isForwardShadowColorEntry,
-  isOddMipScratchLevel,
   isVirtualShadowMapOptionEnabled,
-  KERNEL_INFINITE_REVERSE_Z_FAR,
   KERNEL_SHADING_MODELS,
   KERNEL_VIEW_FLAG_IS_ORTHO,
   type KernelDeferredSsrGraphOutput,
@@ -217,6 +184,7 @@ export {
   type KernelStandardTextureInput,
   type KernelStandardWitnessFrameResult,
   type KernelSurfaceMaterialInput,
+  type KernelTextureRegionUpdateInput,
   type KernelTonemapMode,
   KernelTypedShadowArrayCache,
   type KernelUniformFallbackDraw,
@@ -233,8 +201,8 @@ export {
   kernelMat4OrthoReverseZ,
   kernelMat4Perspective,
   kernelMat4PerspectiveStandard,
-  linearizeReverseZDepth,
   MAX_CSM_ARRAY_LAYERS,
+  MAX_FROXEL_VOLUMETRIC_OWNERS,
   MAX_GBUFFER_OCCLUSION_DRAWS,
   MAX_POINT_SHADOW_CUBES,
   MAX_POINT_SHADOW_FACES,
@@ -247,16 +215,12 @@ export {
   type MaterialSlotSamplerEntry,
   MIN_SHADOW_ARRAY_LAYERS,
   mapClipToShadowUv,
-  nextPowerOfTwo,
-  normalizeVsmLightDirection,
   type OrmReuseCandidate,
   type PackedSplitMeshResult,
   POINT_SHADOW_CUBE_FACES,
   POINT_SHADOW_FACES_PER_CUBE,
   POST_SCENE_COLOR_HALF_EXTRA_KEY,
-  type PrefilteredEnvCubemapResult,
   type PreparedVirtualShadowMapPlan,
-  packBloomPrefilterUniform,
   packDepthPositionStream12B,
   packExtendedSlotUvRecord,
   packFiveStreamSkinned36B,
@@ -268,31 +232,20 @@ export {
   packMaskedDepthStream20B,
   packScreenToShadowUbo,
   packSkinnedDepthStream24B,
-  packSsrViewUbo,
   packTier1UvTransformSlot,
   packViewUnprojectParams,
   packWaveETier1MaterialParams,
   planForwardPunctualShadows,
-  prefilterEnvironmentCubemapRgb32f,
-  prefilterEnvironmentCubemapRgba16f,
-  projectReverseZViewDepth,
-  publishKernelDepthPyramidPlan,
   type ReadKernelViewHzb,
   type ResolvedMaterialGroup1Plan,
-  readKernelDepthPyramidPlan,
-  resolveBloomPrefilterInput,
   resolveBloomQualityLevel,
-  resolveEffectiveVsmActiveLevelMasks,
-  resolveEffectiveVsmShadowLayerMask,
   resolveForwardShadowAdmission,
-  resolveKernelViewHzbMipLimit,
   resolveMaterialGroup1Plan,
+  resolveRenderScaledExtent,
   resolveSceneGroup2FragmentSampledTextureCount,
   resolveStandardMaterialSlotIndex,
   resolveStandardMaterialTextureTier,
   resolveTypedShadowArrayShapes,
-  resolveVirtualShadowMapLevelSelection,
-  resolveVsmSingleLevelFootprint,
   resolveWaveETier1CustomBindings,
   SCENE_GROUP2_FRAGMENT_TEXTURE_BUDGET,
   SCREEN_TO_SHADOW_UBO_BYTES,
@@ -302,34 +255,14 @@ export {
   ScreenToShadowPacker,
   type ScreenToShadowPackInput,
   type ScreenToShadowSpotInput,
-  SHARED_VIEW_HZB_CLOSEST_EXTRA_KEY,
-  SHARED_VIEW_HZB_CLOSEST_PLAN_EXTRA_KEY,
   SHARED_VIEW_HZB_EXTRA_KEY,
-  SHARED_VIEW_HZB_PLAN_EXTRA_KEY,
   type ShadowCacheEvaluateInput,
   type ShadowCacheEvaluation,
   type ShadowCacheInspection,
   type ShadowSlotStatistics,
   type ShadowViewInvalidationReason,
-  SSR_COMPACT_COMPOSE_MATERIAL_BINDING,
-  SSR_COMPACT_TRACE_MATERIAL_BINDING,
-  SSR_COMPOSE_COMPACT_WGSL,
-  SSR_COMPOSE_FRAGMENT_COMPACT_WGSL,
-  SSR_COMPOSE_FRAGMENT_WGSL,
-  SSR_FRAGMENT_COMPOSE_MIP_COUNT_BINDING,
-  SSR_REFLECTION_MIP_FRAGMENT_WGSL,
-  SSR_SECONDARY_REACTIVITY_ALIAS_KEY,
-  SSR_SECONDARY_REACTIVITY_EXTRA_KEY,
-  SSR_TEMPORAL_COMPACT_COMPUTE_WGSL,
-  SSR_TEMPORAL_FRAGMENT_COMPACT_WGSL,
-  SSR_TEMPORAL_FRAGMENT_WGSL,
-  SSR_TRACE_COMPACT_COMPUTE_WGSL,
-  SSR_TRACE_FRAGMENT_COMPACT_WGSL,
-  SSR_TRACE_FRAGMENT_WGSL,
   type SsrKernelFeatureHandle,
   type SsrKernelFeatureOptions,
-  STANDARD_GBUFFER_COMPACT_PIPELINE_CONSTANTS,
-  STANDARD_GBUFFER_V2_PIPELINE_CONSTANTS,
   STANDARD_MATERIAL_CORE_TIER0_MASK,
   STANDARD_MATERIAL_TEXTURE_SLOTS,
   STANDARD_UV_TRANSFORM_STRIDE_BYTES,
@@ -348,9 +281,7 @@ export {
   selectPunctualDepthCompare,
   selectPunctualWriteMask,
   shadowViewFade,
-  standardAoHzbLevels,
   standardReusesOcclusionFromMR,
-  summarizeVirtualShadowMapProjectedRoi,
   type TexelSnappedCsmScratch,
   type TypedShadowArrayShapeRequest,
   type TypedShadowArrayShapes,
@@ -375,7 +306,6 @@ export {
   type VirtualShadowMapCacheMode,
   type VirtualShadowMapClipmapLevelCount,
   type VirtualShadowMapClusterLevelAttribution,
-  VirtualShadowMapController,
   type VirtualShadowMapCostAccounting,
   type VirtualShadowMapCoverageAssessment,
   type VirtualShadowMapCoverageFailureReason,
@@ -408,9 +338,6 @@ export {
   type VirtualShadowMapTelemetryState,
   type VirtualShadowMapWebGpuSubmitTradeoff,
   type VirtualShadowMapWindowAttribution,
-  VSM_DEFAULT_NORMALIZED_LIGHT_DIR,
-  VsmDeferredBufferRetirementQueue,
-  VsmDynamicBudgetFeedbackController,
   validateKernelVertexInputLayout,
   validateVirtualShadowMapProfile,
   WAVE_E_TIER1_SCALAR_FLOATS,
@@ -423,7 +350,6 @@ export {
   WGSL_GBUFFER_HZB_DOWNSAMPLE,
   WGSL_GBUFFER_HZB_MIP0,
   WGSL_GBUFFER_OCCLUSION_CULL,
-  WGSL_KERNEL_BLOOM_PREFILTER,
   WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE,
   WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_NO_PRIM_ID,
   WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_SKINNED,
@@ -431,6 +357,89 @@ export {
   WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED_NO_PRIM_ID,
   WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED_SKINNED,
 } from '@forgeax/engine-shader/kernel-srp';
+export {
+  BLOOM_PREFILTER_UBO_FLOATS,
+  BLOOM_PREFILTER_WGSL,
+  bloomDownsamplePassName,
+  bloomUpsamplePassName,
+  buildBloomDownsampleComputeShader,
+  deriveBloomLevelDimensions,
+  packBloomPrefilterUniform,
+  resolveBloomPrefilterInput,
+  WGSL_KERNEL_BLOOM_PREFILTER,
+} from '@forgeax/engine-shader/srp-bloom';
+export {
+  buildKernelDepthPyramidPlan,
+  createKernelViewHzb,
+  createKernelViewHzbRegistry,
+  DEPTH_PYRAMID_EMPTY_DEPTH,
+  DEPTH_PYRAMID_FORMAT,
+  DEPTH_PYRAMID_SEED_MSAA_BINDING,
+  extractProjectionNearFar,
+  FORWARD_AO_ONLY_HZB_MIPS,
+  isOddMipScratchLevel,
+  KERNEL_INFINITE_REVERSE_Z_FAR,
+  linearizeReverseZDepth,
+  nextPowerOfTwo,
+  projectReverseZViewDepth,
+  publishKernelDepthPyramidPlan,
+  readKernelDepthPyramidPlan,
+  resolveKernelViewHzbMipLimit,
+  SHARED_VIEW_HZB_CLOSEST_EXTRA_KEY,
+  SHARED_VIEW_HZB_CLOSEST_PLAN_EXTRA_KEY,
+  SHARED_VIEW_HZB_PLAN_EXTRA_KEY,
+  standardAoHzbLevels,
+} from '@forgeax/engine-shader/srp-hzb';
+export {
+  computeEnvPmremMipCount,
+  type PrefilteredEnvCubemapResult,
+  prefilterEnvironmentCubemapRgb32f,
+  prefilterEnvironmentCubemapRgba16f,
+} from '@forgeax/engine-shader/srp-ibl-pmrem';
+export {
+  type FullDepthPrepassInput,
+  INSTALL_AFTER_BASE_PASS_VELOCITY_META_KEY,
+  resolveVelocityPassPlan,
+  shouldForceFullDepthPrepass,
+  VELOCITY_PREPASS_POLICY_META_KEY,
+  VelocityOutputPass,
+  type VelocityPassPlan,
+  type VelocityPassPolicyInput,
+} from '@forgeax/engine-shader/srp-scene-velocity';
+export {
+  importKernelForwardInlineSsrHistory,
+  packSsrViewUbo,
+  SSR_COMPACT_COMPOSE_MATERIAL_BINDING,
+  SSR_COMPACT_TRACE_MATERIAL_BINDING,
+  SSR_FRAGMENT_COMPOSE_MIP_COUNT_BINDING,
+  SSR_SECONDARY_REACTIVITY_ALIAS_KEY,
+  SSR_SECONDARY_REACTIVITY_EXTRA_KEY,
+  STANDARD_GBUFFER_COMPACT_PIPELINE_CONSTANTS,
+  STANDARD_GBUFFER_V2_PIPELINE_CONSTANTS,
+} from '@forgeax/engine-shader/srp-ssr';
+export {
+  computeClipmapVsmProjection,
+  computeNearLayerVsmProjection,
+  computeVsmFineLevelCount,
+  computeVsmOuterPageRow,
+  computeVsmPageTableBytes,
+  computeVsmTableEntries,
+  decodeVirtualShadowMapAttribution,
+  decodeVirtualShadowMapCounters,
+  decodeVirtualShadowMapOwnership,
+  decodeVirtualShadowMapProjectedPixel,
+  encodeVirtualShadowMapProjectedAlphaByte,
+  normalizeVsmLightDirection,
+  resolveEffectiveVsmActiveLevelMasks,
+  resolveEffectiveVsmShadowLayerMask,
+  resolveVirtualShadowMapLevelSelection,
+  resolveVsmSingleLevelFootprint,
+  summarizeVirtualShadowMapProjectedRoi,
+  VirtualShadowMapController,
+  VSM_DEFAULT_NORMALIZED_LIGHT_DIR,
+  VsmDeferredBufferRetirementQueue,
+  VsmDynamicBudgetFeedbackController,
+} from '@forgeax/engine-shader/srp-vsm';
 export * from './asset-primitives.js';
 export * from './command-stream.js';
 export * from './contract.js';
@@ -446,6 +455,24 @@ export {
   SURFACE_SWAPCHAIN_TARGET,
 } from './graph/compiled.js';
 export {
+  DEFAULT_BROWSER_TARGET_CAPABILITIES,
+  DEFAULT_DESKTOP_TARGET_CAPABILITIES,
+  DEFAULT_WECHAT_TARGET_CAPABILITIES,
+  type FallbackTextureKind,
+  type HzbSlotFactory,
+  type LightShaftsSlotFactory,
+  type LumenHwrtSlotFactory,
+  type MarkerSlotFactory,
+  mountRenderPluginsSync,
+  type RenderPluginSlotMap,
+  type RenderPluginSlotName,
+  RenderPluginSlotRegistry,
+  renderKernelPlugin,
+  type SsaoSlotFactory,
+  type SsrSlotFactory,
+  type SurfaceCacheDebugWgsl,
+} from './graph/render-plugin-host.js';
+export {
   type TemporalHistoryDesc,
   TemporalHistoryPool,
   type TemporalHistorySlot,
@@ -460,39 +487,39 @@ export {
 export * from './native-slab.js';
 export * from './pipeline/cluster-lighting.js';
 export * from './pipeline/cluster-lod/index.js';
-export * from './pipeline/features/atmosphere-sky-feature.js';
-export * from './pipeline/features/auto-exposure-feature.js';
-export * from './pipeline/features/baked-field-feature.js';
-export * from './pipeline/features/camera-post-effects-feature.js';
-export * from './pipeline/features/capsule-shadow-feature.js';
+export type * from './pipeline/features/atmosphere-sky-feature.js';
+export type * from './pipeline/features/auto-exposure-feature.js';
+export type * from './pipeline/features/baked-field-feature.js';
+export type * from './pipeline/features/camera-post-effects-feature.js';
+export type * from './pipeline/features/capsule-shadow-feature.js';
 export type {
   DebugDrawBatchSource,
   DebugDrawKernelFeatureHandle,
   DebugDrawKernelFeatureOptions,
   DebugDrawPackedBatch,
 } from './pipeline/features/debug-draw-feature.js';
-export * from './pipeline/features/depth-of-field-feature.js';
-export * from './pipeline/features/depth-pyramid-feature.js';
-export * from './pipeline/features/froxel-volumetric-fog-feature.js';
-export * from './pipeline/features/gtao-feature.js';
-export * from './pipeline/features/light-shafts-feature.js';
-export * from './pipeline/features/lumen-hwrt-feature.js';
-export * from './pipeline/features/morph-geometry-feature.js';
-export * from './pipeline/features/occlusion-cull-feature.js';
-export * from './pipeline/features/oit-composite-feature.js';
-export * from './pipeline/features/outline-feature.js';
-export * from './pipeline/features/planar-reflection-feature.js';
-export * from './pipeline/features/points-lines-feature.js';
-export * from './pipeline/features/projected-decal-feature.js';
-export * from './pipeline/features/scene-velocity-feature.js';
-export * from './pipeline/features/smaa-feature.js';
-export * from './pipeline/features/smaa-lut.js';
-export * from './pipeline/features/ssgi-feature.js';
-export * from './pipeline/features/stereo-composite-feature.js';
-export * from './pipeline/features/subsurface-scatter-feature.js';
-export * from './pipeline/features/taa-feature.js';
-export * from './pipeline/features/tsr-feature.js';
-export * from './pipeline/features/vfx-feature.js';
+export type * from './pipeline/features/depth-of-field-feature.js';
+export type * from './pipeline/features/depth-pyramid-feature.js';
+export type * from './pipeline/features/froxel-volumetric-fog-feature.js';
+export type * from './pipeline/features/gtao-feature.js';
+export type * from './pipeline/features/light-shafts-feature.js';
+export type * from './pipeline/features/lumen-hwrt-feature.js';
+export type * from './pipeline/features/morph-geometry-feature.js';
+export type * from './pipeline/features/occlusion-cull-feature.js';
+export type * from './pipeline/features/oit-composite-feature.js';
+export type * from './pipeline/features/outline-feature.js';
+export type * from './pipeline/features/planar-reflection-feature.js';
+export type * from './pipeline/features/points-lines-feature.js';
+export type * from './pipeline/features/projected-decal-feature.js';
+export type * from './pipeline/features/scene-velocity-feature.js';
+export type * from './pipeline/features/smaa-feature.js';
+export type * from './pipeline/features/smaa-lut.js';
+export type * from './pipeline/features/ssgi-feature.js';
+export type * from './pipeline/features/stereo-composite-feature.js';
+export type * from './pipeline/features/subsurface-scatter-feature.js';
+export type * from './pipeline/features/taa-feature.js';
+export type * from './pipeline/features/tsr-feature.js';
+export type * from './pipeline/features/vfx-feature.js';
 export {
   buildKernel4BglCustomCardCaptureWgsl,
   buildKernel4BglCustomDeferredGbufferWgsl,

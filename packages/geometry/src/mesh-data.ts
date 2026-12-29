@@ -1,4 +1,12 @@
-import { AssetGuid } from '@forgeax/engine-pack/guid';
+import {
+  type AssetGuid,
+  err,
+  type MeshAsset,
+  ok,
+  type Result,
+  type VertexAttributeMap,
+} from '@forgeax/engine-types';
+import { formatAssetGuid } from '@forgeax/engine-types/internal/asset-guid-codec';
 import {
   MESH_BIN_HEADER_BYTES,
   MESH_BIN_MORPH_CHANNELS,
@@ -6,14 +14,7 @@ import {
   type MeshBinContractError,
   type MeshBinHeader,
   writeMeshBinHeader,
-} from '@forgeax/engine-pack/mesh-bin-contract';
-import {
-  err,
-  type MeshAsset,
-  ok,
-  type Result,
-  type VertexAttributeMap,
-} from '@forgeax/engine-types';
+} from '@forgeax/engine-types/internal/mesh-bin-contract';
 import { admitsMeshCardLayout, validateMeshCardLayout } from './mesh-card-artifact';
 import { validateMeshCollisionAttachment } from './mesh-collision';
 import { isStandaloneStaticMesh } from './mesh-draw-description';
@@ -128,7 +129,7 @@ function validateMeshLods(payload: MeshPayloadIn): void {
     )
       throw new TypeError('MeshAsset LOD references require a runtime handle or a source GUID');
     const identity =
-      typeof lod.mesh === 'number' ? lod.mesh : AssetGuid.format(lod.mesh).toLowerCase();
+      typeof lod.mesh === 'number' ? lod.mesh : formatAssetGuid(lod.mesh).toLowerCase();
     if (seen.has(identity)) throw new TypeError('MeshAsset LOD references must be unique');
     seen.add(identity);
     if ('screenCoverage' in lod)
@@ -151,7 +152,7 @@ function resolvePackGuidRef(
 ): number {
   if (typeof refValue === 'number')
     throw new TypeError(`Pack Mesh ${kindLabel} references require source GUIDs`);
-  const guid = AssetGuid.format(refValue).toLowerCase();
+  const guid = formatAssetGuid(refValue).toLowerCase();
   const refIndex = refs.findIndex((candidate) => candidate.toLowerCase() === guid);
   if (refIndex < 0) throw new Error(`${missingLabel} ${guid} is absent from refs`);
   return refIndex;

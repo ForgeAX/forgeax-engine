@@ -27,8 +27,33 @@ function collectDiagnosticSources(value: unknown, sources: Record<string, unknow
   collectDiagnosticSources(record.payload, sources, depth + 1);
   collectDiagnosticSources(record.failure, sources, depth + 1);
   collectDiagnosticSources(record.cause, sources, depth + 1);
+  collectDiagnosticSources(record.rootCause, sources, depth + 1);
   collectDiagnosticSources(record.error, sources, depth + 1);
   return sources;
+}
+
+function serializeErrorObject(
+  record: Record<string, unknown>,
+  seen: Set<object>,
+  depth: number,
+): JsonValue {
+  return {
+    ...(typeof record.name === 'string' ? { name: record.name } : {}),
+    message: record.message as string,
+    ...(typeof record.code === 'string' ? { code: record.code } : {}),
+    ...(typeof record.expected === 'string' ? { expected: record.expected } : {}),
+    ...(typeof record.hint === 'string' ? { hint: record.hint } : {}),
+    ...(record.detail === undefined
+      ? {}
+      : { detail: serializeErrorValue(record.detail, seen, depth + 1) }),
+    ...(record.cause === undefined
+      ? {}
+      : { cause: serializeErrorValue(record.cause, seen, depth + 1) }),
+    ...(record.rootCause === undefined
+      ? {}
+      : { rootCause: serializeErrorValue(record.rootCause, seen, depth + 1) }),
+    ...(typeof record.stack === 'string' ? { stack: record.stack } : {}),
+  };
 }
 
 function serializeErrorValue(value: unknown, seen = new Set<object>(), depth = 0): JsonValue {
@@ -40,18 +65,7 @@ function serializeErrorValue(value: unknown, seen = new Set<object>(), depth = 0
   seen.add(value);
   const record = workspaceDiagnosticRecord(value);
   if (typeof record.message === 'string' && (value instanceof Error || typeof record.name === 'string')) {
-    const serialized = {
-      ...(typeof record.name === 'string' ? { name: record.name } : {}),
-      message: record.message,
-      ...(typeof record.code === 'string' ? { code: record.code } : {}),
-      ...(typeof record.expected === 'string' ? { expected: record.expected } : {}),
-      ...(typeof record.hint === 'string' ? { hint: record.hint } : {}),
-      ...(record.detail === undefined
-        ? {}
-        : { detail: serializeErrorValue(record.detail, seen, depth + 1) }),
-      ...(typeof record.stack === 'string' ? { stack: record.stack } : {}),
-    };
-    return serialized;
+    return serializeErrorObject(record, seen, depth);
   }
   if (Array.isArray(value)) {
     return value.map((entry) => serializeErrorValue(entry, seen, depth + 1));
@@ -70,15 +84,24 @@ export function isIgnorableWorkspaceCommandError(error: unknown, { signal, opera
   if (record.name === 'AbortError') return true;
   if (record.code === 'view-workspace-selection-superseded') return true;
   const code = record.code;
-  // Snapshot readers recover once and render any remaining stale source as an
-  // explicit partial result. The request still rejects for exact-generation callers.
-  if (operation === 'plugins.inspect' && code === 'view-inspector-stale-generation') return true;
   return code === 'ABORT_ERR' || code === 'ERR_CANCELED';
 }
 
+const GENERIC_COMMAND_ERROR_CODES = new Set([
+  'tool-domain-failed',
+  'view-workspace-provider-failed',
+  'engine-workspace-browser-failure',
+  'produce-failed',
+  'native-cook-failed',
+]);
+
 export function formatWorkspaceCommandError(error: unknown) {
   const sources = collectDiagnosticSources(error);
-  const code = pickDiagnostic(sources.map((source) => source?.code));
+  const codes = sources.map((source) => source?.code);
+  const specificCode = pickDiagnostic(
+    codes.filter((value) => typeof value !== 'string' || !GENERIC_COMMAND_ERROR_CODES.has(value)),
+  );
+  const code = specificCode ?? pickDiagnostic(codes);
   const expected = pickDiagnostic(sources.map((source) => source?.expected));
   const hint = pickDiagnostic([
     ...sources.map((source) => source?.hint),

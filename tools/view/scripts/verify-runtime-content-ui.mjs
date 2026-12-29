@@ -17,7 +17,7 @@ let browser;
 let server;
 try {
   await mkdir(output, { recursive: true });
-  await build({ absWorkingDir: root, entryPoints: ['test/fixtures/runtime-content-ui.ts'], outfile: resolve(temporary, 'ui.js'), bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
+  await build({ absWorkingDir: root, entryPoints: ['__tests__/fixtures/runtime-content-ui.ts'], outfile: resolve(temporary, 'ui.js'), bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
   const html = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel="icon" href="data:,"><link rel="stylesheet" href="/ui.css"><style>body{margin:0}#app{height:100vh}</style><div id="app"></div><script type="module" src="/ui.js"></script></html>';
   server = createServer(async (request, response) => {
     if (request.url === '/' || request.url === '/?defer-inspection=1' || request.url === '/?thumbnail-revision=1') { response.setHeader('content-type', 'text/html'); response.end(html); return; }

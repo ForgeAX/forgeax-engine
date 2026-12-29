@@ -27,6 +27,10 @@ interface Stream {
   // Which half of each pair holds the last submitted transform.
   historyOffset: 0 | 16 | undefined;
   prepared: boolean;
+  /** True when CPU pairs advanced while GPU upload was deferred (e.g. stationary movingOnly spawn). */
+  gpuDirty: boolean;
+  /** True when the most recent prepare observed per-instance motion (`curr !== prev`). */
+  lastMoved: boolean;
 }
 
 // Never compact the history itself. A hidden member can re-enter at a different draw index.
@@ -68,6 +72,21 @@ class VisiblePairs {
   }
 }
 
+function shouldSkipStaticInstanceUpload(
+  item: SceneVelocityDrawItem,
+  skipStaticUpload: boolean,
+  isSettleFrame: boolean,
+): boolean {
+  return (
+    skipStaticUpload &&
+    !isSettleFrame &&
+    !item.writeVelocity &&
+    item.motionValid &&
+    item.reactive <= 0 &&
+    item.hasPixelAnimation !== true
+  );
+}
+
 /** Slot 1 consumes pairs of current and previous matrices in source ordinal order.
  * Spatial buckets may change with motion and are not temporal identities. */
 export class InstanceVelocity {
@@ -85,16 +104,21 @@ export class InstanceVelocity {
     for (const entity of this.streams.keys()) this.remove(entity);
   }
 
-  finish(submitted: boolean): void {
+  didLastPrepareMove(entity: number): boolean {
+    return this.streams.get(entity)?.lastMoved === true;
+  }
+
+  finish(submitted: boolean, isRetained?: (entity: number) => boolean): void {
     for (const [entity, state] of this.streams) {
       if (!state.prepared) {
-        // Only a submitted collection can retire missing members. A failed
-        // view may be discarded again when its outer batch is cancelled.
-        if (submitted) this.remove(entity);
+        // Only a submitted collection can retire missing members. Retained stationary
+        // instanced entities keep their history without per-frame re-preparation.
+        if (submitted && !isRetained?.(entity)) this.remove(entity);
         continue;
       }
       if (submitted) state.historyOffset = 0;
       state.prepared = false;
+      state.lastMoved = false;
     }
   }
 
@@ -121,6 +145,8 @@ export class InstanceVelocity {
         owner: assets,
         historyOffset: undefined,
         prepared: false,
+        gpuDirty: false,
+        lastMoved: false,
       };
       this.streams.set(entity, state);
     }
@@ -143,6 +169,7 @@ export class InstanceVelocity {
       moved: false,
     }));
     const poses = state.poses;
+    let anyMoved = false;
     for (let i = 0; i < count; i++) {
       const row = readWorld(i);
       const pose = poses[i];
@@ -156,9 +183,11 @@ export class InstanceVelocity {
         pose.currModel[j] = curr;
         pose.prevModel[j] = prev;
       }
+      anyMoved ||= pose.moved;
     }
     if (historyOffset !== undefined) state.historyOffset = 16;
     state.prepared = true;
+    state.lastMoved = anyMoved;
     return poses;
   }
 
@@ -171,11 +200,11 @@ export class InstanceVelocity {
     if (bounds && planes) {
       state.visible ??= new VisiblePairs(state.pairs.length);
       state.visible.update(state.pairs, bounds, planes);
-      const dirty = state.visible.changed;
+      const dirty = state.visible.changed || state.gpuDirty;
       if (state.visible.count > 0) state.visible.changed = false;
       return dirty;
     }
-    if (!state.visible) return changed;
+    if (!state.visible) return changed || state.gpuDirty;
     delete state.visible;
     return true;
   }
@@ -193,6 +222,7 @@ export class InstanceVelocity {
         if (state.buffer !== undefined) assets.destroyBuffer(state.buffer);
         state.buffer = next.value;
         state.storage = true;
+        state.gpuDirty = false;
         return;
       }
     }
@@ -201,33 +231,35 @@ export class InstanceVelocity {
         { label: 'velocity.instances', usage: VERTEX_COPY_DST, size: bytes.byteLength },
         bytes,
       );
-      if (created.ok) state.buffer = created.value;
-    } else if (dirty && !assets.writeBuffer(state.buffer, 0, bytes).ok) {
-      assets.destroyBuffer(state.buffer);
-      delete state.buffer;
-      delete state.storage;
+      if (created.ok) {
+        state.buffer = created.value;
+        state.gpuDirty = false;
+      }
+    } else if (dirty) {
+      if (assets.writeBuffer(state.buffer, 0, bytes).ok) {
+        state.gpuDirty = false;
+      } else {
+        assets.destroyBuffer(state.buffer);
+        delete state.buffer;
+        delete state.storage;
+        state.gpuDirty = true;
+      }
     }
   }
 
-  prepare(
-    entity: number,
-    base: SceneVelocityDrawItem,
+  private stepInstancePairs(
+    state: Stream,
+    baseCurrModel: Float32Array,
     transforms: ArrayLike<number>,
-    assets: SkinVelBufferApi | undefined,
-    bounds?: Float32Array,
-    planes?: Float32Array,
-    occludeStaticDepth = false,
-  ): readonly SceneVelocityDrawItem[] {
-    const count = Math.floor(transforms.length / 16);
-    if (!count) return [];
-    const state = this.acquireStream(entity, base.meshId, count, assets);
+    count: number,
+  ): { readonly changed: boolean; readonly moved: boolean } {
     const { pairs, historyOffset } = state;
     let changed = false;
     let moved = false;
     for (let i = 0; i < count; i++) {
       const offset = i * 32;
       for (let j = 0; j < 16; j++) this.local[j] = transforms[i * 16 + j] as number;
-      kernelMat4Multiply(base.currModel, this.local, this.world);
+      kernelMat4Multiply(baseCurrModel, this.local, this.world);
       for (let j = 0; j < 16; j++) {
         const curr = this.world[j] as number;
         const prev =
@@ -240,9 +272,30 @@ export class InstanceVelocity {
     }
     if (historyOffset !== undefined) state.historyOffset = 16;
     state.prepared = true;
-    const item = { ...base, writeVelocity: base.writeVelocity || moved };
+    state.lastMoved = moved;
+    if (changed) state.gpuDirty = true;
+    return { changed, moved };
+  }
+
+  prepare(
+    entity: number,
+    base: SceneVelocityDrawItem,
+    transforms: ArrayLike<number>,
+    assets: SkinVelBufferApi | undefined,
+    bounds?: Float32Array,
+    planes?: Float32Array,
+    occludeStaticDepth = false,
+    skipStaticUpload = false,
+    isSettleFrame = false,
+  ): readonly SceneVelocityDrawItem[] {
+    const count = Math.floor(transforms.length / 16);
+    if (!count) return [];
+    const state = this.acquireStream(entity, base.meshId, count, assets);
+    const { changed, moved } = this.stepInstancePairs(state, base.currModel, transforms, count);
+    const item = { ...base, writeVelocity: base.writeVelocity || moved || isSettleFrame };
+    if (shouldSkipStaticInstanceUpload(item, skipStaticUpload, isSettleFrame)) return [];
     if (assets) {
-      const dirty = this.prepareUpload(state, changed, bounds, planes);
+      const dirty = this.prepareUpload(state, changed || state.gpuDirty, bounds, planes);
       if (state.visible?.count === 0) return [];
       this.uploadStream(
         state,
@@ -263,6 +316,7 @@ export class InstanceVelocity {
         ];
       }
     }
+    const { pairs } = state;
     // A backend without the instance stream must still draw every member.
     return Array.from({ length: count }, (_, i) => ({
       ...item,

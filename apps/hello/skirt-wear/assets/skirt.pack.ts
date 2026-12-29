@@ -4,7 +4,7 @@ import {
   createSphereGeometry,
 } from '@forgeax/engine/geometry';
 import { quat } from '@forgeax/engine/math';
-import { model, sel } from '@forgeax/engine/modeling';
+import { model, sel } from '@forgeax/engine/modeling/edit';
 import { definePack, gpuTextureOutputs } from '@forgeax/engine/pack/source';
 import {
   Collider,

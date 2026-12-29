@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { srgbChannelToLinear } from '@forgeax/engine/types';
 import { halfFloat } from '@forgeax/engine/math';
 import { World } from '@forgeax/engine-ecs';
@@ -399,7 +400,7 @@ export async function captureAutoExposureForgeax(options: AutoExposureForgeaxCap
     ...DEFAULT_STANDARD_PROFILE,
     renderPath: referenceLane === 'clustered' ? ('deferred' as const) : ('forward' as const),
   };
-  const constructed = await createKernelCompatRenderer(surface.canvas, {
+  const constructed = await createKernelCompatRenderer(surface.canvas, { renderPlugins: [standard3dBrowserPlugin()],
     surfaceAlphaMode: 'premultiplied',
     standardProfile,
     bundler: options.forgeaxBundler as never,

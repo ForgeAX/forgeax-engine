@@ -21,6 +21,7 @@ import {
   renderGraphCompileCount,
   renderOrderedViewBindCount,
 } from '@forgeax/engine-render/internal';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildFrameModel, decodeTape, type Tape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
@@ -260,6 +261,7 @@ it.each([
     let host: Awaited<ReturnType<typeof createKernelCompatRenderer>> | undefined;
     try {
       host = await createKernelCompatRenderer(canvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         ...recording.options,
         surfaceAlphaMode: opaque ? 'opaque' : 'premultiplied',
         standardProfile: {

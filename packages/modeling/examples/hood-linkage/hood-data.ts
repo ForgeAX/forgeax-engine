@@ -1,4 +1,4 @@
-import type { Point2 } from '@forgeax/engine-modeling';
+import type { Point2 } from '@forgeax/engine-modeling/edit';
 
 // Side-view data of the hood-l two-position four-bar. Coordinates are
 // car form (z along the car, y up, meters), at the mechanism plane x = 0.5.

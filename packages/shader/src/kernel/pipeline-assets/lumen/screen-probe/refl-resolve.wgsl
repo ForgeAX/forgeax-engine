@@ -86,14 +86,14 @@ fn refl_resolve_pixel(p: vec2<i32>) {
     return;
   }
   let wn = select(
-    normalize(raw_n),
+    lumen_safe_normalize(raw_n, vec3<f32>(0.0, 1.0, 0.0)),
     lumen_decode_normal(raw_n, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view),
     has_mr,
   );
   let depth_uv = (vec2<f32>(dp) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
   let wp = lumen_reconstruct_world(depth_uv, depth, u_lumen.inv_view_proj);
   let cam_dist = max(length(wp - u_lumen.cam_pos_maxdist.xyz), 0.1);
-  let view_dir = normalize(u_lumen.cam_pos_maxdist.xyz - wp);
+  let view_dir = lumen_safe_normalize(u_lumen.cam_pos_maxdist.xyz - wp, wn);
 
   let trace_dims = vec2<i32>(textureDimensions(t_refl_raw, 0));
   let frame_u = u32(u_lumen.screen_frame.z);
@@ -109,18 +109,24 @@ fn refl_resolve_pixel(p: vec2<i32>) {
     // UE 5.9.0 LumenReflectionResolve.usf:132-155 (1x1 full-res): direct 1:1 sample.
     let c_ray = textureLoad(t_refl_ray, p, 0);
     let c_raw = textureLoad(t_refl_raw, p, 0);
-    if (c_ray.w <= 0.0 || c_raw.r < 0.0) {
+    let c_finite = all((c_raw >= vec4<f32>(-1e30)) & (c_raw <= vec4<f32>(1e30)));
+    if (c_ray.w <= 0.0 || !c_finite || c_raw.r < 0.0) {
       textureStore(out_refl_resolved, p, vec4<f32>(-1.0, -1.0, -1.0, 0.0));
       return;
     }
     best_tc = p;
-    best_hit_t = c_raw.a;
-    // UE 5.9.0: skip spatial reconstruction completely on 1x1 full-res mirrors (roughness <= 0.05).
-    if (roughness <= 0.05) {
-      textureStore(out_refl_resolved, p, vec4<f32>(max(c_raw.rgb, vec3<f32>(0.0)), best_hit_t));
+    best_hit_t = lumen_sanitize_f32(c_raw.a, 0.0, 65000.0, best_hit_t);
+    // UE 5.9.0: skip spatial reconstruction completely on 1x1 full-res mirrors (roughness <= 0.05)
+    // or when skip_denoise is set (1x1 SLW mirror rays with inv_pdf = 0.0001).
+    if (skip_denoise) {
+      textureStore(out_refl_resolved, p, vec4<f32>(lumen_sanitize_rgb(c_raw.rgb), best_hit_t));
       return;
     }
-    c_lit = refl_rgb_to_ds(c_raw.rgb);
+    if (roughness <= 0.05) {
+      textureStore(out_refl_resolved, p, vec4<f32>(lumen_sanitize_rgb(c_raw.rgb), best_hit_t));
+      return;
+    }
+    c_lit = refl_rgb_to_ds(lumen_sanitize_rgb(c_raw.rgb));
   } else {
     // Step 1: UE 5.9.0 2x2 tent bilinear reconstruction from 4-rooks jittered half-res samples.
     let tc00 = (max(p, vec2<i32>(1)) - vec2<i32>(1)) / 2;
@@ -143,7 +149,7 @@ fn refl_resolve_pixel(p: vec2<i32>) {
           continue;
         }
         let r_raw = textureLoad(t_refl_raw, tc, 0);
-        if (r_raw.r < 0.0) {
+        if (r_raw.r < 0.0 || !all((r_raw >= vec4<f32>(-1e30)) & (r_raw <= vec4<f32>(1e30)))) {
           continue;
         }
         let j_off = select(refl_tile_jitter(tc, frame_u), vec2<i32>(0, 0), skip_denoise);
@@ -193,15 +199,15 @@ fn refl_resolve_pixel(p: vec2<i32>) {
 
   var min_hit_t = best_hit_t;
 
-  // Step 2: UE 5.9.0 5-tap Spatial Reconstruction (D_GGX / RayPDF) for glossy surfaces (skips mirrors).
+  // Step 2: UE 5.9.0 5-tap Spatial Reconstruction (D_GGX / RayPDF) for glossy surfaces (skips mirrors & skip_denoise).
   let ds_f = select(2.0, 1.0, is_full_res);
-  let kernel_radius = select(0.0, ds_f * 4.0 * saturate(roughness * 8.0), roughness > 0.05);
+  let kernel_radius = select(0.0, ds_f * 4.0 * saturate(roughness * 8.0), !skip_denoise && roughness > 0.05);
   if (kernel_radius > ds_f) {
     let eff_r = clamp(roughness, 0.04, 1.0);
     let a = eff_r * eff_r;
     let a2 = a * a;
     let c_ray = textureLoad(t_refl_ray, best_tc, 0);
-    let h_c = normalize(view_dir + c_ray.xyz);
+    let h_c = lumen_safe_normalize(view_dir + c_ray.xyz, wn);
     let c_sw = max(refl_d_ggx(a2, max(dot(wn, h_c), 0.0)) * max(c_ray.w, 1e-5), 0.001);
     var accum_lit = c_lit * c_sw;
     var accum_w = c_sw;
@@ -224,7 +230,7 @@ fn refl_resolve_pixel(p: vec2<i32>) {
         continue;
       }
       let n_raw = textureLoad(t_refl_raw, n_tc, 0);
-      if (n_raw.r < 0.0) {
+      if (n_raw.r < 0.0 || !all((n_raw >= vec4<f32>(-1e30)) & (n_raw <= vec4<f32>(1e30)))) {
         continue;
       }
       let n_joff = select(refl_tile_jitter(n_tc, frame_u), vec2<i32>(0, 0), skip_denoise);
@@ -248,7 +254,7 @@ fn refl_resolve_pixel(p: vec2<i32>) {
       let to_hit = n_hit_pos - wp;
       let dist_hit = length(to_hit);
       let dir_to_hit = select(n_ray.xyz, to_hit / dist_hit, dist_hit > 1e-4);
-      let h_n = normalize(view_dir + dir_to_hit);
+      let h_n = lumen_safe_normalize(view_dir + dir_to_hit, wn);
       let sw = refl_d_ggx(a2, max(dot(wn, h_n), 0.0)) * n_ray.w;
       if (sw > 1e-6) {
         n_lit += refl_rgb_to_ds(n_raw.rgb) * sw;
@@ -266,8 +272,9 @@ fn refl_resolve_pixel(p: vec2<i32>) {
     c_lit = (accum_lit + n_lit) / max(accum_w + n_w, 1e-6);
   }
 
-  let out_rgb = refl_ds_to_rgb(c_lit);
-  textureStore(out_refl_resolved, p, vec4<f32>(max(out_rgb, vec3<f32>(0.0)), min_hit_t));
+  let out_rgb = lumen_sanitize_rgb(refl_ds_to_rgb(c_lit));
+  let safe_min_hit = lumen_sanitize_f32(min_hit_t, 0.0, 65000.0, best_hit_t);
+  textureStore(out_refl_resolved, p, vec4<f32>(out_rgb, safe_min_hit));
 }
 
 @compute @workgroup_size(8, 8, 1)

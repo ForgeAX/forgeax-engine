@@ -13,7 +13,7 @@ export type ViewFrontendConfig = FrontendConfig & {
   /** Borrow the native realm that already owns its optional platform plugin. */
   context?: Context;
   embedded?: boolean; embeddedShell?: Plugin;
-  displayCarrier?: boolean; viewportSurface?: HTMLElement;
+  viewportSurface?: HTMLElement;
   presentation?: EngineWorkspacePresentation; targetPresentation?: EngineWorkspacePresentation;
   viewSlotRegistry?: SlotRegistry; pageRegistry?: ReturnType<typeof createViewPageTypeRegistry>;
   window?: Window & typeof globalThis;

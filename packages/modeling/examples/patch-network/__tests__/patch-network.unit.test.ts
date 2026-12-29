@@ -1,4 +1,4 @@
-import type { Issue, ValidationCode } from '@forgeax/engine-modeling';
+import type { Issue, ValidationCode } from '@forgeax/engine-modeling/edit';
 import { measureEdge, type NurbsSurface } from '@forgeax/engine-modeling/surface';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';

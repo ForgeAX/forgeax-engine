@@ -31,6 +31,7 @@ import {
   type NativeCodecHost,
   registerNativeCodecHost,
 } from './native-host.js';
+import { attachCodecPluginDescriptor } from './plugin-descriptor.js';
 import { transcodeTargetSpecs } from './transcode.js';
 import type {
   BasisFile,
@@ -659,3 +660,26 @@ export const textureTranscodeTask: TaskModule<
     return result.ok ? { value: result, transfer: [result.value.data.buffer] } : { value: result };
   },
 };
+
+/**
+ * Cordis descriptor plugin owning the lazy Basis Universal KTX2 WASM transcoder
+ * (`basis_transcoder.wasm` ~1.06 MB + JS glue ~59 KB).
+ */
+export function ktx2BasisDecoderPlugin() {
+  return attachCodecPluginDescriptor(
+    {
+      id: 'forgeax.codec.ktx2-basis',
+      displayName: 'KTX2 Basis WASM Transcoder',
+      realm: 'shared',
+      dependsOn: ['forgeax.codec.ktx2-container'],
+      origin: 'engine',
+      summary: 'Lazy Basis Universal KTX2 transcoder owning basis_transcoder.wasm.',
+    },
+    {
+      name: 'codec-ktx2-basis',
+      apply() {
+        // Basis WASM instantiates lazily on first transcode call.
+      },
+    },
+  );
+}

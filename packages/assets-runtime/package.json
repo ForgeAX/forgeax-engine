@@ -15,10 +15,6 @@
       "types": "./dist/internal.d.ts",
       "import": "./dist/internal.mjs"
     },
-    "./terrain": {
-      "types": "./dist/terrain.d.ts",
-      "import": "./dist/terrain.mjs"
-    },
     "./package.json": "./package.json",
     "./video-importer": {
       "types": "./dist/video-importer.d.ts",
@@ -38,7 +34,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@forgeax/engine-terrain": "workspace:*",
     "@forgeax/engine-codec": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*",
@@ -55,6 +50,7 @@
     "@forgeax/engine-font": "workspace:*"
   },
   "devDependencies": {
+    "@forgeax/engine-terrain": "workspace:*",
     "@forgeax/engine-ui": "workspace:*",
     "@webgpu/types": "^0.1.74"
   },

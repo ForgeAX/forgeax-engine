@@ -1,28 +1,40 @@
 import { describe, expect, it } from 'vitest';
-import { STANDARD_TRANSMISSION_WGSL } from '../embedded-wgsl.js';
+import { STANDARD_TRANSMISSION_WGSL } from '../srp-physical-transmission.js';
 
 function smoothTransmissionUv(screenUv: number, exitUv: number): number {
   const s = Math.min(Math.max(screenUv, 0), 1);
   const d = exitUv - s;
+  const margin = 0.08;
   const room = d > 0 ? 1 - s : s;
-  const smoothDelta = (d * room) / Math.sqrt(Math.max(room * room + d * d, 1e-12));
+  const linearRoom = Math.max(room - margin, 0);
+  const softRoom = Math.min(room, margin);
+  const absDelta = Math.abs(d);
+  const excess = Math.max(absDelta - linearRoom, 0);
+  const softExcess =
+    (excess * softRoom) / Math.sqrt(Math.max(softRoom * softRoom + excess * excess, 1e-12));
+  const smoothMag = Math.min(absDelta, linearRoom) + softExcess;
+  const smoothDelta = d >= 0 ? smoothMag : -smoothMag;
   return Math.min(Math.max(s + smoothDelta, 0), 1);
 }
 
 describe('sampleStandardTransmissionBackdrop screen-edge continuity', () => {
-  it('replaces the discontinuous binary guardBand snap with smooth monotonic compression', () => {
+  it('uses interior-linear refraction with outer-margin smooth soft-clamping and single trilinear backdrop sampling', () => {
     expect(STANDARD_TRANSMISSION_WGSL).toContain('fn sampleStandardTransmissionBackdrop(');
     expect(STANDARD_TRANSMISSION_WGSL).not.toContain('guardBand');
+    expect(STANDARD_TRANSMISSION_WGSL).toContain('let margin = vec2<f32>(0.08);');
     expect(STANDARD_TRANSMISSION_WGSL).toContain(
-      'rawDelta * room * inverseSqrt(max(room * room + rawDelta * rawDelta, vec2<f32>(1e-12)))',
+      'let linearRoom = max(room - margin, vec2<f32>(0.0));',
     );
     expect(STANDARD_TRANSMISSION_WGSL).toContain(
       'let exitClip = mix(startClip, rawExitClip, wFrac);',
     );
+    expect(STANDARD_TRANSMISSION_WGSL).toContain(
+      'return textureSampleLevel(backdrop, backdropSampler, uv, lod).rgb;',
+    );
   });
 
-  it('stays strictly monotonic and bounded across viewport edges without seams or NaNs', () => {
-    const refractionDelta = 0.11; // reproduces close-up pool refraction crossing y = 0.98..1.10
+  it('preserves 100% linear interior refraction and stays strictly monotonic across viewport edges', () => {
+    const refractionDelta = 0.11; // reproduces close-up refraction crossing y = 0.98..1.10
     let prev = -1;
     let maxStep = 0;
     for (let i = 0; i <= 1000; i++) {
@@ -40,9 +52,10 @@ describe('sampleStandardTransmissionBackdrop screen-edge continuity', () => {
     // Smooth derivative: no single 0.001 screen step can jump discontinuously
     expect(maxStep).toBeLessThan(0.002);
 
-    // Interior refraction stays accurate when well away from the screen border
-    const interior = smoothTransmissionUv(0.5, 0.54);
-    expect(interior).toBeCloseTo(0.54, 2);
+    // Interior refraction stays 100% exact linear when staying inside [0.08, 0.92]
+    expect(smoothTransmissionUv(0.5, 0.75)).toBeCloseTo(0.75, 10);
+    expect(smoothTransmissionUv(0.5, 0.2)).toBeCloseTo(0.2, 10);
+    expect(smoothTransmissionUv(0.5, 0.54)).toBeCloseTo(0.54, 10);
 
     // Exact screen edges stay finite with zero offset
     expect(smoothTransmissionUv(0, -0.2)).toBe(0);

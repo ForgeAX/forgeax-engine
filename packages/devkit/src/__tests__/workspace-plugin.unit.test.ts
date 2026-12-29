@@ -513,3 +513,186 @@ it('persists only successful backend project selections and retains the chooser 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+describe('R3.5 preview.capture history/compact contract and diagnostics error normalization', () => {
+  it('exposes includeImage/output on engine.preview.capture, preserves frontend png, and compacts+persists explicit compact/output calls', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'forgeax-preview-capture-plugin-'));
+    const projectDir = join(dir, 'game');
+    await mkdir(projectDir, { recursive: true });
+    vi.stubEnv('FORGEAX_HISTORY_DIR', join(dir, 'history'));
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aMZkAAAAASUVORK5CYII=',
+      'base64',
+    );
+    const dataUrl = `data:image/png;base64,${png.toString('base64')}`;
+    const target = {
+      targetId: 'scene-target-1',
+      sessionId: 'scene-session-1',
+      worldId: 'world-1',
+      headed: true,
+      width: 640,
+      height: 360,
+      generation: 1,
+    };
+    const backend = await createBackendHost({});
+    const provider: EngineWorkspaceProvider = {
+      openProject: ({ root }) => opened(root, target),
+      closeProject() {},
+      listAssets: () => [
+        {
+          guid: 'scene-1',
+          kind: 'scene',
+          name: 'Scene',
+          path: 'scenes/scene.json',
+          source: 'project',
+        },
+      ],
+      openPreview: async ({ asset }) => ({
+        asset,
+        target,
+        async getCamera() {
+          return {
+            targetId: target.targetId,
+            worldId: target.worldId,
+            version: 1,
+            committed: true,
+            interaction: null,
+            camera: { position: [0, 0, 5], target: [0, 0, 0], fov: 60 },
+          };
+        },
+        async capture() {
+          return {
+            targetId: target.targetId,
+            worldId: target.worldId,
+            frameId: 42,
+            deviceGeneration: 1,
+            width: 640,
+            height: 360,
+            png: dataUrl,
+          };
+        },
+      }),
+    };
+    const fiber = await backend.context.plugin(devKitWorkspacePlugin, {
+      provider,
+      hostBinding: { backend },
+    });
+    await fiber.await();
+    const frontend = backend.transport.connect({ kind: 'frontend', sourceId: 'view-frontend' });
+    const cliClient = backend.transport.connect({ kind: 'cli', sourceId: 'direct-test-cli' });
+    try {
+      const capabilities = (await cliClient.request('engine.workspace.capabilities', {})) as {
+        operations: Array<{ id: string; inputSchema?: { properties?: Record<string, unknown> } }>;
+      };
+      const captureOp = capabilities.operations.find((op) => op.id === 'engine.preview.capture');
+      expect(captureOp?.inputSchema?.properties).toHaveProperty('includeImage');
+      expect(captureOp?.inputSchema?.properties).toHaveProperty('output');
+
+      await frontend.request('engine.workspace.call', {
+        operation: 'engine.project.open',
+        args: { root: projectDir },
+      });
+      await frontend.request('engine.workspace.call', {
+        operation: 'engine.asset.open',
+        args: { projectId: projectDir, guid: 'scene-1', kind: 'scene', name: 'Scene' },
+      });
+
+      // Frontend callers (e.g. run-observer.ts) keep inline png and do not spam history.
+      const frontendCap = (await frontend.request('engine.workspace.call', {
+        operation: 'engine.preview.capture',
+        args: { targetId: target.targetId, targetGeneration: 1 },
+      })) as { png?: string; frameId?: number };
+      expect(frontendCap.png).toBe(dataUrl);
+      const historyAfterFrontend = await (await createOperationHistoryStore(projectDir)).list();
+      expect(historyAfterFrontend.items).toHaveLength(0);
+
+      // Explicit compact capture persists PNG artifact to Operation History, writes --output, and omits inline base64.
+      const outputPath = join(dir, 'captured.png');
+      const compactCap = (await cliClient.request('engine.workspace.call', {
+        operation: 'engine.preview.capture',
+        args: {
+          targetId: target.targetId,
+          targetGeneration: 1,
+          includeImage: false,
+          output: outputPath,
+        },
+      })) as Record<string, unknown>;
+      expect('png' in compactCap).toBe(false);
+      expect(compactCap.pngOmitted).toBe(true);
+      expect(Buffer.byteLength(JSON.stringify(compactCap), 'utf8')).toBeLessThan(2048);
+      expect(compactCap.artifact).toMatchObject({
+        index: 0,
+        mediaType: 'image/png',
+        byteLength: png.byteLength,
+        width: 640,
+        height: 360,
+        outputPath,
+      });
+
+      const store = await createOperationHistoryStore(projectDir);
+      const listed = await store.list();
+      expect(listed.items).toHaveLength(1);
+      expect(listed.items[0]?.artifactCount).toBe(1);
+      expect(listed.items[0]?.imageCount).toBe(1);
+      const recordedId = listed.items[0]?.id;
+      assert.ok(recordedId);
+      const readBack = await store.readArtifact(recordedId, 0);
+      expect(Buffer.from(readBack.data, 'base64').equals(png)).toBe(true);
+    } finally {
+      frontend.close();
+      cliClient.close();
+      await backend.dispose();
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prefixes pnpm exec on diagnostics start commands and strips startCommand on busy live-eval-running failures', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'forgeax-diag-norm-'));
+    const projectDir = join(dir, 'game');
+    await mkdir(projectDir, { recursive: true });
+    const backend = await createBackendHost({});
+    const provider: EngineWorkspaceProvider = {
+      openProject: ({ root }) => opened(root),
+      closeProject() {},
+      listAssets: () => [],
+      openPreview() {
+        throw new Error('unused');
+      },
+    };
+    const fiber = await backend.context.plugin(devKitWorkspacePlugin, {
+      provider,
+      hostBinding: { backend },
+    });
+    await fiber.await();
+    const frontend = backend.transport.connect({ kind: 'frontend', sourceId: 'view-frontend' });
+    try {
+      await frontend.request('engine.workspace.call', {
+        operation: 'engine.project.open',
+        args: { root: projectDir },
+      });
+      const status = (await frontend.request('engine.workspace.call', {
+        operation: 'engine.diagnostics.status',
+        args: {},
+      })) as { startProfileCommand: string; startRhiCommand: string };
+      expect(status.startProfileCommand).toMatch(/^pnpm exec forgeax dev start /);
+      expect(status.startRhiCommand).toMatch(/^pnpm exec forgeax dev start /);
+
+      // When dev session is not running, profile capture returns startCommand with pnpm exec.
+      await expect(
+        frontend.request('engine.workspace.call', {
+          operation: 'engine.diagnostics.profile.capture',
+          args: { frameLimit: 60 },
+        }),
+      ).rejects.toMatchObject({
+        detail: {
+          startCommand: expect.stringMatching(/^pnpm exec forgeax dev start /),
+        },
+      });
+    } finally {
+      frontend.close();
+      await backend.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

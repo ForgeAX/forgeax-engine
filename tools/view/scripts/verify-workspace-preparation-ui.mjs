@@ -14,7 +14,7 @@ export async function verifyWorkspacePreparationUi({ output = '/tmp/view-workspa
   try {
     await mkdir(output, { recursive: true });
     await build({ absWorkingDir: resolve(import.meta.dirname, '..'),
-      entryPoints: ['test/fixtures/workspace-preparation-ui.tsx'], outfile: join(temporary, 'fixture.js'),
+      entryPoints: ['__tests__/fixtures/workspace-preparation-ui.tsx'], outfile: join(temporary, 'fixture.js'),
       bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
     server = createServer(async (request, response) => {
       if (new URL(request.url, 'http://localhost').pathname === '/') {

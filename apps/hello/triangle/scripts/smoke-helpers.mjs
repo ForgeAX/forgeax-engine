@@ -256,10 +256,17 @@ export async function bootRenderer({ createRenderer, mockCanvas, shaderManifestU
   let renderer;
   let assets;
   try {
+    const resolvedOpts = { ...extraOpts };
+    if (resolvedOpts.renderPlugins === undefined) {
+      const { standard3dBrowserPlugin } = await import(
+        new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+      );
+      resolvedOpts.renderPlugins = [standard3dBrowserPlugin()];
+    }
     // feat-20260608 / M2: shaderManifestUrl moved to BundlerOptions third arg.
     const created = await createRenderer(
       mockCanvas,
-      { ...extraOpts },
+      resolvedOpts,
       { shaderManifestUrl },
     );
     if (!created.ok) throw created.error;

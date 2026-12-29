@@ -11,7 +11,7 @@
 // Paradigm: each block-scoped describe('<source-filename>.test.ts', ...) preserves
 // source as ancestorTitles[0]. Top-level imports merged + deduped.
 //
-// Naga packages share a common vi.mock('@forgeax/engine-render-wasm') pattern.
+// Naga packages share a common vi.mock('@forgeax/engine-render-wasm/composer') pattern.
 // Merged into one unified mock that provides all needed functions.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -22,7 +22,7 @@ const _validate = vi.fn();
 const _emit_reflection = vi.fn();
 const _compose = vi.fn();
 
-vi.mock('@forgeax/engine-render-wasm', () => ({
+vi.mock('@forgeax/engine-render-wasm/composer', () => ({
   ensureReady: vi.fn(async () => ({
     parse: _parse,
     validate: _validate,

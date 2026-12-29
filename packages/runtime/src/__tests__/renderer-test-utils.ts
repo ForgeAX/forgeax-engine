@@ -6,7 +6,13 @@ import type {
   RenderResult,
   RenderWorldLease,
 } from '@forgeax/engine-render';
-import { createRenderer } from '../createRenderer';
+import { ok } from '@forgeax/engine-types';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
+
+async function createRenderer(...args: Parameters<typeof constructRuntimeRendererHost>) {
+  const r = await constructRuntimeRendererHost(...args);
+  return r.ok ? ok(r.value.renderer) : r;
+}
 
 export async function requireRenderer(
   ...args: Parameters<typeof createRenderer>

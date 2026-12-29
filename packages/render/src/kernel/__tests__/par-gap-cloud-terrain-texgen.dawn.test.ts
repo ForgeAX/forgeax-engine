@@ -1,5 +1,5 @@
 // End-to-end Dawn GPU verification for the three restored & render-kernel-adapted subsystems:
-//   A. Volumetric cloud ground shadow map (`castCloudShadows` + `shadowMode: 1`), 3D-texture
+//   A. Volumetric cloud ground shadow map (`DirectionalLight.castCloudShadows`), 3D-texture
 //      `CloudMaterialAsset` LUT binding, and quarter-res Mode-0 temporal reconstruction.
 //   B. GPU terrain layer baking with >4 layers (6 layers across multi-section terrain + weightDetail).
 //   C. `EcsGpuTextureSync` compute-volume pass + 3D mip generation (`mips: { kind: 'generate' }`).
@@ -11,22 +11,30 @@ import {
 } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
+import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
 import {
   EcsGpuTextureSync,
   type GpuTextureBakeHostAdapter,
   Materials,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import {
   type AssetHandle,
   type GpuTextureAsset,
   ok,
-  type TextureAsset,
   type TextureGeneratorAsset,
 } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
+import {
+  materialGuid,
+  overrideGuid,
+  programFixture,
+  textureGuid,
+} from '../../../../runtime/src/__tests__/helpers/volume-material';
+import { createTextureGeneratorPackCooker } from '../../../../shader-compiler/src/texture-generator-cooker';
 import { cloudMaterialKind } from '../../cloud/authoring/assets';
-import type { CloudMaterialAsset } from '../../cloud/contracts';
+import { cloudSyncPlugin } from '../../cloud/plugin';
 import {
   Camera,
   DirectionalLight,
@@ -69,73 +77,41 @@ function avgRgb(pixels: Uint8Array, width: number, x0: number, y0: number, x1: n
 describe('Restored Cloud Shadow/3D LUT/Reconstruction, >4-Layer Terrain Bake, & Compute/3D-Mip TexGen [dawn]', () => {
   it('casts real Beer shadow map ground shadows from a 3D-texture CloudMaterialAsset with quarter-res temporal reconstruction', async () => {
     const { kernel, uncapturedErrors } = await createDawnKernel();
-    const host = KernelRenderHost.create(kernel, { width: 96, height: 96 }).unwrap();
-    try {
-      const assets = new AssetRegistry();
-      assets.installDecoder(cloudMaterialKind, {
-        decode: async ({ envelope }) => ok(envelope.payload as CloudMaterialAsset),
-        prepare: (value) => ok(value),
-      });
-      const world = new World({ assets });
-      world.components.register(Transform).unwrap();
-      world.components.register(Camera).unwrap();
-      world.components.register(DirectionalLight).unwrap();
-      world.components.register(Skylight).unwrap();
-      world.components.register(MeshFilter).unwrap();
-      world.components.register(MeshRenderer).unwrap();
-      world.components.register(VolumetricCloudLayer).unwrap();
-
-      // 3D LUT texture filled with uniform high density (255) across all 4x4x4 voxels.
-      const lutBytes = new Uint8Array(4 * 4 * 4 * 4).fill(255);
-      const lutAsset: TextureAsset = {
-        kind: 'texture',
-        shape: { viewDimension: '3d', extent: { width: 4, height: 4, depth: 4 } },
-        format: 'rgba8unorm',
-        colorSpace: 'linear',
-        mips: { kind: 'none' },
-        data: lutBytes,
-      };
-      const lutHandle = assets.create(lutAsset).unwrap();
-
-      const customCloudSource = /* wgsl */ `
-@group(0) @binding(1) var cloudSampler: sampler;
-@group(0) @binding(2) var densityLut: texture_3d<f32>;
-fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> CloudMediumSample {
-  let uvw = fract(ctx.positionMeters * 0.0002);
-  let lut = textureSampleLevel(densityLut, cloudSampler, uvw, 0.0).r;
-  let ext = saturate(lut * params.densityScale) * 0.02;
-  return CloudMediumSample(ext, vec3f(0.95, 0.95, 0.98), vec3f(0.0), 1.0);
-}
-`;
-      const cloudMat: CloudMaterialAsset = {
-        kind: 'cloud-material',
-        version: 2,
-        model: 'program',
-        parameters: {
-          densityScale: { kind: 'scalar', default: 1.0 },
-          densityLut: {
+    const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin(), cloudSyncPlugin],
+      width: 96,
+      height: 96,
+    }).unwrap();
+    const { assets } = await programFixture(
+      {
+        densityScale: { kind: 'scalar', default: 1, unit: 'unitless' },
+        densityLut: { kind: 'texture', dimension: '3d', default: textureGuid },
+      },
+      {},
+      `fn evaluateVolume(ctx: VolumeContext, p: VolumeParameters, density: vec4f) -> VolumeSample {
+      let uvw = fract(ctx.positionMeters * 0.0002);
+      let lut = textureSampleLevel(densityLut, volumeSampler, uvw, 0.0).r;
+      let ext = saturate(lut * p.densityScale) * 0.02;
+      return VolumeSample(vec3f(ext), vec3f(0.95, 0.95, 0.98), vec3f(0.0), 1.0);
+    }`,
+      {
+        [textureGuid]: {
+          kind: 'texture',
+          refs: [],
+          payload: {
             kind: 'texture',
-            dimension: '3d',
-            default: lutHandle as unknown as string,
+            shape: { viewDimension: '3d', extent: { width: 4, height: 4, depth: 4 } },
+            format: 'rgba8unorm',
+            colorSpace: 'linear',
+            mips: { kind: 'none' },
+            data: Array(4 * 4 * 4 * 4).fill(255),
           },
         },
-        variants: [
-          {
-            staticValues: {},
-            programIdentity: 'default',
-            artifact: customCloudSource,
-            compilerIdentity: 'test',
-            programDigest: 'par-gap-cloud-3d-lut-shadow',
-            bindings: [],
-          },
-        ],
-        rendererPrograms: {
-          default: customCloudSource,
-        },
-        cookIdentity: 'par-gap-cloud-3d-lut-shadow',
-      };
-      const cloudMatHandle = assets.create(cloudMaterialKind, cloudMat).unwrap();
-
+      },
+    );
+    try {
+      const world = new World({ assets });
+      const cloudMatHandle = (await assets.load(materialGuid, cloudMaterialKind)).unwrap();
       const planeMesh = assets.create(createPlaneGeometry(40, 40).unwrap()).unwrap();
       const groundMat = assets
         .create(
@@ -148,13 +124,14 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
         )
         .unwrap();
 
-      world
+      const sun = world
         .spawn({
           component: DirectionalLight,
           data: {
             direction: new Float32Array([0, -1, 0]),
             color: new Float32Array([1, 1, 1]),
             intensity: 3.5,
+            cloudShadowExtentMeters: 8000,
           },
         })
         .unwrap();
@@ -198,21 +175,14 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
           },
         )
         .unwrap();
-      const cloudEnt = world
+      world
         .spawn({
           component: VolumetricCloudLayer,
           data: {
-            material: cloudMatHandle as AssetHandle<'cloud-material'>,
+            material: cloudMatHandle,
             enabled: true,
             bottomMeters: 500,
             thicknessMeters: 800,
-            shadowMode: 1,
-            castCloudShadows: false,
-            surfaceShadowStrength: 1.0,
-            shadowExtentMeters: 8000,
-            shadowResolution: 64,
-            shadowMapSamples: 16,
-            shadowMapUe5Reference: true,
           },
         })
         .unwrap();
@@ -223,7 +193,7 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
       const litAvg = avgRgb(unshadowed.pixels, 96, 32, 32, 64, 64);
 
       // Enable Beer shadow map + ground shadow casting and render 2 frames to verify temporal history.
-      world.set(cloudEnt, VolumetricCloudLayer, { castCloudShadows: true }).unwrap();
+      world.set(sun, DirectionalLight, { castCloudShadows: true }).unwrap();
       host.renderWorld(world, { width: 96, height: 96, readbackTicketId: 6102 }).unwrap();
       await host.readbackTicket(6102);
       host.renderWorld(world, { width: 96, height: 96, readbackTicketId: 6103 }).unwrap();
@@ -232,20 +202,26 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
 
       expect(uncapturedErrors).toEqual([]);
       const status = host.getSubsystemsStatus();
-      expect(status.cloudMode0?.acceptedFrame).toBeGreaterThanOrEqual(2);
-      expect(status.cloudMode0?.historyValid).toBe(true);
+      const view = Object.values(status.volumetricCloud.feature?.views ?? {})[0];
+      expect(view?.frame).toBeGreaterThanOrEqual(2);
+      expect(view?.historyUsed).toBe(true);
       // Ground plane must be lit when castCloudShadows=false and substantially darkened when true.
       expect(litAvg[0]).toBeGreaterThan(100);
       expect(darkAvg[0]).toBeLessThan(litAvg[0] * 0.65);
     } finally {
       host.dispose();
+      assets.dispose();
       kernel.dispose();
     }
   });
 
   it('executes compute-volume pass and 3D mip generation in EcsGpuTextureSync on real GPU', async () => {
     const { kernel, uncapturedErrors } = await createDawnKernel();
-    const host = KernelRenderHost.create(kernel, { width: 64, height: 64 }).unwrap();
+    const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin(), cloudSyncPlugin],
+      width: 64,
+      height: 64,
+    }).unwrap();
     try {
       const assets = new AssetRegistry();
       assets.installDecoder(textureGeneratorContribution.kind, {
@@ -408,154 +384,84 @@ fn cs_generator_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   it('bakes 3D rgba8unorm GpuTextureAsset and renders VolumetricCloudLayer with mixed GpuTextureAsset + TextureAsset on frame 1', async () => {
     const { kernel, uncapturedErrors } = await createDawnKernel();
-    const host = KernelRenderHost.create(kernel, { width: 96, height: 96 }).unwrap();
-    try {
-      const assets = new AssetRegistry();
-      assets.installDecoder(cloudMaterialKind, {
-        decode: async ({ envelope }) => ok(envelope.payload as CloudMaterialAsset),
-        prepare: (value) => ok(value),
-      });
-      assets.installDecoder(textureGeneratorContribution.kind, {
-        decode: async ({ envelope }) => ok(envelope.payload as TextureGeneratorAsset),
-        prepare: (value) => ok(value),
-      });
-      assets.installDecoder(gpuTextureContribution.kind, {
-        decode: async ({ envelope }) => ok(envelope.payload as GpuTextureAsset),
-        prepare: (value) => ok(value),
-      });
-      const world = new World({ assets });
-      world.components.register(Transform).unwrap();
-      world.components.register(Camera).unwrap();
-      world.components.register(DirectionalLight).unwrap();
-      world.components.register(Skylight).unwrap();
-      world.components.register(VolumetricCloudLayer).unwrap();
-
-      const genGuid = '44444444-4444-4444-8444-444444444444';
-      const generatorAsset: TextureGeneratorAsset = {
-        kind: 'texture-generator',
-        parameters: [],
-        values: {},
-        inputs: {},
-        transient: {},
-        outputs: {
-          bodyRgba: {
-            shape: { viewDimension: '3d', extent: { width: 4, height: 4, depth: 4 } },
-            format: 'rgba8unorm',
-            colorSpace: 'linear',
-            mips: { kind: 'none' },
-          },
-        },
-        passes: [
-          {
-            name: 'fill-body-rgba8',
-            kind: 'compute-volume',
-            program: { module: 'test::cloud_body_rgba8' },
-            reads: [],
-            writes: ['bodyRgba'],
-          },
-        ],
-        programs: {
-          schemaVersion: 1,
-          entries: [
-            {
-              identifier: 'test::cloud_body_rgba8',
-              hash: 'cloud-body-rgba8-v1',
-              wgsl: `
-@group(0) @binding(0) var<storage, read_write> generatorVolume: array<u32>;
-@group(0) @binding(1) var<uniform> generatorExtent: vec4<u32>;
-
+    const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin(), cloudSyncPlugin],
+      width: 96,
+      height: 96,
+    }).unwrap();
+    const genGuid = '44444444-4444-4444-8444-444444444444';
+    const moduleId = 'test::cloud_body_rgba8';
+    const source = `#define_import_path test::cloud_body_rgba8
 fn volumeValue(_coord: vec3<u32>, _extent: vec3<u32>) -> vec4<f32> {
   return vec4<f32>(1.0, 0.15, 0.85, 1.0);
-}
-
-@compute @workgroup_size(4, 4, 4)
-fn cs_generator_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let extent = generatorExtent.xyz;
-  let wordsPerRow = generatorExtent.w;
-  if (gid.x >= extent.x || gid.y >= extent.y || gid.z >= extent.z) { return; }
-  let v = saturate(volumeValue(gid, extent));
-  let q = vec4<u32>(round(v * 255.0));
-  generatorVolume[(gid.z * extent.y + gid.y) * wordsPerRow + gid.x] =
-    q.r | (q.g << 8u) | (q.b << 16u) | (q.a << 24u);
-}
-`,
+}`;
+    const registry = new NativeCookerRegistry();
+    registry.register(
+      createTextureGeneratorPackCooker([], {
+        sourceSnapshot: {
+          roots: [],
+          engine: [],
+          identity: 'mixed-cloud',
+          project: [{ moduleId, path: '/fixture/volume.wgsl', source }],
+        },
+      }),
+    );
+    const generatorAsset = (
+      await registry.runDraft<TextureGeneratorAsset>('texture-generator', {
+        guid: genGuid,
+        source: {
+          kind: 'texture-generator',
+          values: {},
+          inputs: {},
+          transient: {},
+          outputs: {
+            'body-rgba': {
+              shape: { viewDimension: '3d', extent: { width: 4, height: 4, depth: 4 } },
+              format: 'rgba8unorm',
+              colorSpace: 'linear',
+              mips: { kind: 'none' },
+            },
+          },
+          passes: [
+            {
+              kind: 'compute-volume',
+              program: { module: moduleId },
+              reads: {},
+              writes: ['body-rgba'],
             },
           ],
         },
-      };
-      const genHandle = assets.create(textureGeneratorContribution.kind, generatorAsset).unwrap();
-      // Associate generator GUID so EcsGpuTextureSync resolves `gpuTex.source.generator`.
-      (assets as unknown as { findByGuid?: (guid: string) => AssetHandle | undefined }).findByGuid =
-        (guid: string) => (guid === genGuid ? (genHandle as AssetHandle) : undefined);
-
-      const gpuVolumeHandle = assets
-        .create(gpuTextureContribution.kind, {
+      })
+    ).unwrap().payload;
+    const { assets } = await programFixture(
+      {
+        bodyRgba: { kind: 'texture', dimension: '3d', default: textureGuid },
+        maskTex: { kind: 'texture', dimension: '2d', default: overrideGuid },
+      },
+      {},
+      `fn evaluateVolume(ctx: VolumeContext, p: VolumeParameters, density: vec4f) -> VolumeSample {
+        let uvw = fract(ctx.positionMeters * 0.0002);
+        let body = textureSampleLevel(bodyRgba, volumeSampler, uvw, 0.0);
+        let mask = textureSampleLevel(maskTex, volumeSampler, uvw.xz, 0.0).r;
+        let ext = body.a * mask * 0.025;
+        return VolumeSample(vec3f(ext), body.rgb, body.rgb * 0.015, 1.0);
+      }`,
+      {
+        [genGuid]: { kind: 'texture-generator', payload: generatorAsset, refs: [] },
+        [textureGuid]: {
           kind: 'gpu-texture',
-          shape: { viewDimension: '3d', extent: { width: 4, height: 4, depth: 4 } },
-          format: 'rgba8unorm',
-          colorSpace: 'linear',
-          mips: { kind: 'none' },
-          source: { kind: 'generated', generator: genGuid, output: 'bodyRgba' },
-        })
-        .unwrap();
-
-      // Ordinary 2D TextureAsset mixed alongside the 3D GpuTextureAsset.
-      const maskHandle = assets
-        .create({
-          kind: 'texture',
-          shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
-          format: 'rgba8unorm',
-          colorSpace: 'linear',
-          mips: { kind: 'none' },
-          data: new Uint8Array(2 * 2 * 4).fill(255),
-        } satisfies TextureAsset)
-        .unwrap();
-
-      const customCloudSource = /* wgsl */ `
-@group(0) @binding(1) var cloudSampler: sampler;
-@group(0) @binding(2) var bodyRgba: texture_3d<f32>;
-@group(0) @binding(3) var maskTex: texture_2d<f32>;
-fn evaluateCloudMedium(ctx: CloudMediumContext, _params: CloudParameters) -> CloudMediumSample {
-  let uvw = fract(ctx.positionMeters * 0.0002);
-  let body = textureSampleLevel(bodyRgba, cloudSampler, uvw, 0.0);
-  let mask = textureSampleLevel(maskTex, cloudSampler, uvw.xz, 0.0).r;
-  let ext = body.a * mask * 0.025;
-  return CloudMediumSample(ext, body.rgb, body.rgb * 0.015, 1.0);
-}
-`;
-      const cloudMat: CloudMaterialAsset = {
-        kind: 'cloud-material',
-        version: 2,
-        model: 'program',
-        parameters: {
-          bodyRgba: {
-            kind: 'texture',
-            dimension: '3d',
-            default: gpuVolumeHandle as unknown as string,
-          },
-          maskTex: {
-            kind: 'texture',
-            dimension: '2d',
-            default: maskHandle as unknown as string,
+          refs: [genGuid],
+          payload: {
+            kind: 'gpu-texture',
+            ...generatorAsset.outputs['body-rgba'],
+            source: { kind: 'generated', generator: genGuid, output: 'body-rgba' },
           },
         },
-        variants: [
-          {
-            staticValues: {},
-            programIdentity: 'default',
-            artifact: customCloudSource,
-            compilerIdentity: 'test',
-            programDigest: 'par-gap-cloud-gpu-tex-mixed',
-            bindings: [],
-          },
-        ],
-        rendererPrograms: {
-          default: customCloudSource,
-        },
-        cookIdentity: 'par-gap-cloud-gpu-tex-mixed',
-      };
-      const cloudMatHandle = assets.create(cloudMaterialKind, cloudMat).unwrap();
-
+      },
+    );
+    try {
+      const world = new World({ assets });
+      const cloudMatHandle = (await assets.load(materialGuid, cloudMaterialKind)).unwrap();
       world
         .spawn({
           component: DirectionalLight,
@@ -597,11 +503,10 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, _params: CloudParameters) -> Clo
         .spawn({
           component: VolumetricCloudLayer,
           data: {
-            material: cloudMatHandle as AssetHandle<'cloud-material'>,
+            material: cloudMatHandle,
             enabled: true,
             bottomMeters: 500,
             thicknessMeters: 800,
-            shadowMode: 0,
           },
         })
         .unwrap();
@@ -620,6 +525,7 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, _params: CloudParameters) -> Clo
       expect(center[2], diag).toBeGreaterThan(center[1] * 1.5);
     } finally {
       host.dispose();
+      assets.dispose();
       kernel.dispose();
     }
   });

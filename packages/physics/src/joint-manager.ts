@@ -119,25 +119,29 @@ export class JointManager {
   }
 
   sync(world: World): void {
-    this.failures.clear();
-    this.pending.clear();
-    this.seen.clear();
+    if (this.failures.size > 0) this.failures.clear();
+    if (this.pending.size > 0) this.pending.clear();
+    if (this.seen.size > 0) this.seen.clear();
     if (world.components.resolve(Joint.name) !== undefined) {
-      // The query is a live view: build it once per World instead of once per step.
-      if (this.queryWorld !== world) {
-        const built = world.query({ with: [Joint] });
-        this.query = built.ok ? built.value : undefined;
-        this.queryWorld = built.ok ? world : undefined;
-      }
-      const query = this.query;
-      if (query !== undefined) {
-        const spans = query.spans();
-        if (spans.ok)
-          for (const span of spans.value)
-            for (let row = 0; row < span.length; row++)
-              this.reconcile(world, span.entities[row] as EntityHandle);
+      const reader = world[worldRead];
+      if (this.records.size > 0 || reader === undefined || reader.getComponentEpoch(Joint) > 0) {
+        // The query is a live view: build it once per World instead of once per step.
+        if (this.queryWorld !== world) {
+          const built = world.query({ with: [Joint] });
+          this.query = built.ok ? built.value : undefined;
+          this.queryWorld = built.ok ? world : undefined;
+        }
+        const query = this.query;
+        if (query !== undefined) {
+          const spans = query.spans();
+          if (spans.ok)
+            for (const span of spans.value)
+              for (let row = 0; row < span.length; row++)
+                this.reconcile(world, span.entities[row] as EntityHandle);
+        }
       }
     }
+    if (this.records.size === 0) return;
     for (const [entity, record] of this.records) {
       if (this.seen.has(entity)) continue;
       record.binding.dispose();

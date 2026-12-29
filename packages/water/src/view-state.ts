@@ -471,6 +471,14 @@ function closestPointOnLakeCollisionWorld(
   return freezeVec3(worldPt[0], worldPt[1], worldPt[2]);
 }
 
+function resolveRiverCollisionDepthM(body: WaterBodySnapshot, splineDepthM: number): number {
+  const authoredDepthM =
+    splineDepthM > 0.0
+      ? splineDepthM
+      : Math.max(body.asset.collision.channelDepthM ?? 0.0, body.asset.channelDepthM ?? 0.0);
+  return Math.max(UE_KINDA_SMALL_NUMBER, authoredDepthM);
+}
+
 function closestPointOnRiverCollisionWorld(
   body: WaterBodySnapshot,
   compiledSpline: CompiledWaterSpline | undefined,
@@ -482,12 +490,7 @@ function closestPointOnRiverCollisionWorld(
   }
   const proj = projectWorldPointToWaterSpline(compiledSpline, worldPointM, worldMatrixM);
   const halfWidthM = Math.max(UE_KINDA_SMALL_NUMBER * 0.5, proj.widthM * 0.5);
-  const depthM = Math.max(
-    UE_KINDA_SMALL_NUMBER,
-    proj.depthM,
-    body.asset.collision.channelDepthM ?? 0.0,
-    body.asset.channelDepthM ?? 0.0,
-  );
+  const depthM = resolveRiverCollisionDepthM(body, proj.depthM);
   const heightOffsetM = body.asset.collision.collisionHeightOffsetM ?? 0.0;
   const maxNormM = Math.max(0.0, heightOffsetM);
   const minNormM = -depthM + Math.min(0.0, heightOffsetM);

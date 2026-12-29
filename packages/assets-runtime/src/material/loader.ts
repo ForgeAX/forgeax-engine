@@ -1,10 +1,9 @@
-import { copyRetainedZstdBytes } from '@forgeax/engine-codec';
-import {
-  type CookedMaterialRecord,
-  type MaterialCookProgramContext,
-  type MaterialRasterSourcePublication,
-  type SourceCookedMaterialRecord,
-  validateCookedMaterialRecord,
+import { copyRetainedZstdBytes } from '@forgeax/engine-codec/zstd';
+import type {
+  CookedMaterialRecord,
+  MaterialCookProgramContext,
+  MaterialRasterSourcePublication,
+  SourceCookedMaterialRecord,
 } from '@forgeax/engine-pack/material-cook';
 import type { MaterialProgramAddress } from '@forgeax/engine-types';
 
@@ -226,6 +225,7 @@ export function createMaterialLoader(options: MaterialLoaderOptions) {
           },
           true,
         );
+      const { validateCookedMaterialRecord } = await import('@forgeax/engine-pack/material-cook');
       const parsed = validateCookedMaterialRecord(publication.record);
       if (!parsed.ok) return recordError(request, parsed.error.detail.field);
       const invalidTupleField = completeTupleField(parsed.value);

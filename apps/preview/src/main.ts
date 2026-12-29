@@ -21,6 +21,8 @@ import {
   createBrowserPackProgramHost,
   prepareBrowserPackProgramScope,
 } from '@forgeax/engine/pack/runtime-browser';
+import { animationClipsPlugin, animationPlugin } from '@forgeax/engine-animation';
+import { animationVisibilityPlugin } from '@forgeax/engine-animation/visibility';
 import {
   type App,
   activateExecutionRoot,
@@ -36,14 +38,25 @@ import {
   createCatalogSource,
 } from '@forgeax/engine-assets-runtime';
 import { audioPlugin } from '@forgeax/engine-audio';
-import { webAudioPlugin } from '@forgeax/engine-audio/webaudio';
+import { audioDecoderPlugin } from '@forgeax/engine-audio/decoder';
+import { installAudioHostHooks, webAudioPlugin } from '@forgeax/engine-audio/webaudio';
 import { skinningPlugin } from '@forgeax/engine-geometry/skinning';
+import { gamepadPlugin } from '@forgeax/engine-input/gamepad';
 import { decodeCatalogWire } from '@forgeax/engine-pack';
+import { physicsComponentsPlugin } from '@forgeax/engine-physics';
 import type { PluginPrograms } from '@forgeax/engine-plugin';
 import { buildProfileModel, createProfiler } from '@forgeax/engine-profiler';
+import { installRhiDebugHostHooks } from '@forgeax/engine-rhi-debug';
 import { EngineEnvironmentError } from '@forgeax/engine-runtime';
+import { terrainCorePlugin } from '@forgeax/engine-terrain';
+import { terrainAssetPlugin } from '@forgeax/engine-terrain/assets';
+import {
+  installTerrainRenderHostBridge,
+  terrainRenderPlugin,
+} from '@forgeax/engine-terrain/render';
 import { type CatalogEntry, ImportError } from '@forgeax/engine-types';
 import { uiAssetContribution } from '@forgeax/engine-ui';
+import { vfxCorePlugin } from '@forgeax/engine-vfx';
 import { createPreviewInspection } from './preview-inspection';
 import { capturePreviewStartupRhi } from './startup-rhi-capture';
 import { captureSurfaceStandardEvidence } from './surface-standard-evidence';
@@ -77,7 +90,26 @@ const previewCanvas = canvas;
 const runtimeDevBinding = import.meta.env.DEV ? runtimeBinding : undefined;
 const previewRun = createPreviewUiRun(previewCanvas.parentElement ?? document.body);
 const previewProfiler = previewQuery.get('profile') === '1' ? createProfiler() : undefined;
-const previewPlugins = [webAudioPlugin(), audioPlugin(), skinningPlugin()];
+installRhiDebugHostHooks();
+installAudioHostHooks();
+installTerrainRenderHostBridge();
+const previewAnimationPlugins = [
+  animationPlugin(),
+  animationClipsPlugin(),
+  animationVisibilityPlugin(),
+];
+const previewPlugins = [
+  webAudioPlugin(),
+  audioPlugin(),
+  audioDecoderPlugin(),
+  skinningPlugin(),
+  vfxCorePlugin(),
+  gamepadPlugin(),
+  physicsComponentsPlugin(),
+  terrainCorePlugin(),
+  terrainAssetPlugin(),
+  terrainRenderPlugin(),
+];
 
 const slug = new URLSearchParams(window.location.search).get('game') ?? 'game-default';
 // The Surface evidence lane owns its four-cell World and deliberately
@@ -164,6 +196,7 @@ const app = await createApp(
       ? { runtimePacks: { scopeId: runtimeBinding.scopeId, authored: authoredPacks } }
       : {}),
     plugins: previewPlugins,
+    animationPlugins: previewAnimationPlugins,
     ...(enginePrograms === undefined ? {} : { pluginPrograms: enginePrograms }),
     ...(runtimeDevBinding === undefined ? {} : { assetRuntimeBinding: runtimeDevBinding }),
     ...(previewProfiler === undefined ? {} : { profiler: previewProfiler }),

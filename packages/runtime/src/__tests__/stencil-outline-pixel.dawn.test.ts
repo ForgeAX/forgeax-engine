@@ -1,4 +1,5 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { testAssets } from './helpers/runtime-assets';
 // stencil-outline-pixel.dawn.test.ts -- bug-20260611-stencil-testing-outline-regression.
@@ -167,6 +168,7 @@ describe('bug-20260611 stencil-outline pixel-presence (dawn)', () => {
     let rendererRes: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
       rendererRes = await createKernelCompatRenderer(mockCanvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         outputFormat: 'rgba8unorm',
       });
     } finally {

@@ -30,13 +30,12 @@ struct LightShaftParams {
 #endif
 #ifdef LIGHT_SHAFTS_STAGE_BLOOM_DOWNSAMPLE
 @group(0) @binding(1) var sceneColor : texture_2d<f32>;
-@group(0) @binding(2) var linearSampler : sampler;
 #ifdef LIGHT_SHAFTS_MSAA_DEPTH
-@group(0) @binding(3) var sceneDepth : texture_depth_multisampled_2d;
+@group(0) @binding(2) var sceneDepth : texture_depth_multisampled_2d;
 #else
-@group(0) @binding(3) var sceneDepth : texture_depth_2d;
+@group(0) @binding(2) var sceneDepth : texture_depth_2d;
 #endif
-@group(0) @binding(4) var<uniform> autoExposure : vec4<f32>;
+@group(0) @binding(3) var<uniform> autoExposure : vec4<f32>;
 #endif
 #else
 @group(0) @binding(1) var sourceTex : texture_2d<f32>;
@@ -89,6 +88,7 @@ fn pixelMask(p : vec2<i32>) -> f32 {
 }
 #endif
 
+#ifdef LIGHT_SHAFTS_STAGE_OCCLUSION_DOWNSAMPLE
 fn filteredMask(uv : vec2<f32>) -> f32 {
   let size = vec2<i32>(textureDimensions(sceneDepth));
   let invFirstCenter = 0.5 / max(params.invAspectAndUvMin.zw, vec2<f32>(1e-6));
@@ -109,6 +109,7 @@ fn filteredMask(uv : vec2<f32>) -> f32 {
   let p = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1));
   return pixelMask(p);
 }
+#endif
 
 @fragment
 fn fs_main(input : LightShaftsOutput) -> @location(0) vec4<f32> {
@@ -124,11 +125,16 @@ fn fs_main(input : LightShaftsOutput) -> @location(0) vec4<f32> {
   let n = clamp((input.uv - uvMin) / max(uvMax - uvMin, vec2<f32>(1e-6)), vec2<f32>(0.0), vec2<f32>(1.0));
   let e = 1.0 - 8.0 * n.x * (1.0 - n.x) * n.y * (1.0 - n.y);
   let edgeMask = e * e * e * e;
-  let mask = filteredMask(input.uv);
 #ifdef LIGHT_SHAFTS_STAGE_OCCLUSION_DOWNSAMPLE
+  let mask = filteredMask(input.uv);
   return vec4<f32>(max(mask, edgeMask), 1.0, 1.0, 1.0);
 #else
-  let scene = textureSampleLevel(sceneColor, linearSampler, input.uv, 0.0).rgb;
+  // LightShaftShader.usf samples both deferred scene textures with PointClamp.
+  // Keep the depth test tied to the exact radiance sample at occluder edges.
+  let size = vec2<i32>(textureDimensions(sceneColor));
+  let pixel = clamp(vec2<i32>(input.uv * vec2<f32>(size)), vec2<i32>(0), size - 1);
+  let mask = pixelMask(pixel);
+  let scene = textureLoad(sceneColor, pixel, 0).rgb;
   let color = max(scene, vec3<f32>(0.0)) * effectiveExposure();
   let luminance = max(dot(color, vec3<f32>(0.3, 0.59, 0.11)), 6.10352e-5);
   let adjusted = clamp(luminance - params.bloomTintAndThreshold.w, 0.0, params.lightShaftParams.z);

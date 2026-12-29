@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -17,6 +18,7 @@ it('retains browser channel facts across mutations, World replacement and host r
   const host = renderValue(
     await createKernelCompatRenderer(canvas, {
       ...recording.options,
+      renderPlugins: [standard3dBrowserPlugin()],
       deviceFaults: loss.deviceFaults,
       outputFormat: 'rgba8unorm',
     }),

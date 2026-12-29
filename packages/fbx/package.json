@@ -37,13 +37,14 @@
   },
   "dependencies": {
     "@forgeax/engine-animation": "workspace:*",
+    "@forgeax/engine-geometry": "workspace:*",
     "@forgeax/engine-import": "workspace:*",
-    "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
-    "@forgeax/engine-types": "workspace:*",
-    "@forgeax/engine-scene": "workspace:*",
+    "@forgeax/engine-pack": "workspace:*",
+    "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
-    "@forgeax/engine-geometry": "workspace:*"
+    "@forgeax/engine-scene": "workspace:*",
+    "@forgeax/engine-types": "workspace:*"
   },
   "devDependencies": {
     "@forgeax/engine-assets-runtime": "workspace:*",

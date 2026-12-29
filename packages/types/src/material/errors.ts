@@ -200,6 +200,7 @@ export interface MaterialTransmissionContractInvalidDetail {
     | 'transmission'
     | 'ior'
     | 'thickness'
+    | 'dispersion'
     | 'attenuationColor'
     | 'attenuationDistance'
     | 'transmissionTexture'

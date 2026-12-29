@@ -1,0 +1,236 @@
+{
+  "engine": "5.10.0-0+UE5",
+  "materialSHA256": "1ae433c2fe79bac11828debb169a31be6e792961bc6ffaba1915b5107601831c",
+  "assets": {
+    "/Engine/EngineSky/VolumetricClouds/m_SimpleVolumetricCloud.m_SimpleVolumetricCloud": "221f421770b7f5d99905bb2a1af5de4c9edd7b5fb741abf5a65923239d28b725",
+    "/Engine/Functions/Engine_MaterialFunctions01/Units/Km-to-Cm.Km-to-Cm": "311e69ca37ebb4576d4fcf4be44408aaf9e12fa1cd10f91b90324a4f3c0bb14e",
+    "/Engine/Functions/Engine_MaterialFunctions02/Utility/MakeFloat3.MakeFloat3": "2a6545af56b7c8372148b6676cf6143354ff61a2d53f6633ff8ff30b4bd6b23f",
+    "/Engine/Functions/Engine_MaterialFunctions02/Utility/BreakOutFloat3Components.BreakOutFloat3Components": "ac57e83ad42c05d5388f4aacdac275b895d3f2fa75d7b0567e2c9172e6dc8228",
+    "/Engine/Functions/Engine_MaterialFunctions02/Utility/MakeFloat4.MakeFloat4": "b1c4f28bbfcd6da6f6ffbebb740fc363e8b019122ef6cfb88fc4bfbee73487f8",
+    "/Engine/Functions/Engine_MaterialFunctions02/Utility/BreakOutFloat4Components.BreakOutFloat4Components": "60266027a39025c3e02940fcdcf3d5ae37648559150453e07210a8e8cae0df1a",
+    "/Engine/EngineSky/VolumetricClouds/m_SimpleVolumetricCloud_Inst.m_SimpleVolumetricCloud_Inst": "9094a7ab8742bf44c8afb9cf8ca17bb1e992fc3d0e335a4917ec3b0fb76adc18",
+    "/Game/Clouds/MI_Cloud_5ms.MI_Cloud_5ms": "1b53d03d8eb34fedb976dd589270161a8955f4fd0fdb31c5bc70119b5287000f",
+    "/Engine/EngineSky/VolumetricClouds/T_CloudPattern.T_CloudPattern": "0a8225097ad44c42ea9f5d5d7cba61ff0576ec43fbb328458dd357c1b3d70225",
+    "/Engine/EngineSky/VolumetricClouds/T_CloudMask.T_CloudMask": "12a258cd0f3bdb22f7370352580389ba266a213fa45408cad7d7f3494d75e51c",
+    "/Engine/EngineSky/VolumetricClouds/T_Profile_08.T_Profile_08": "25334827f0073977519a189bbb3dc784baf1aaa99f97b4cafc20f321b837ef15",
+    "/Engine/EngineSky/VolumetricClouds/VT_PerlinWorley_Balanced.VT_PerlinWorley_Balanced": "89542fbe266d8f0d6d01ed3861cf72311c756d3a30d19c7c555041d44893c007",
+    "/Engine/EngineSky/VolumetricClouds/VT_Lightning.VT_Lightning": "edc8453190b0e8c7a177e97ca32103070fbca14970f9c008fe9c500dd6c7da18",
+    "/Game/Clouds/VT_PerlinWorley_Comp.VT_PerlinWorley_Comp": "66f991bcfaf6cf226134b44c4bab3367fde12cc26cd86643603fdba6a6295dda",
+    "/Engine/EngineResources/DefaultVolumeTexture.DefaultVolumeTexture": "aa12fc3920f9301109549c15a2466d9af8be66e045d8e3e00dd6a8b043d348ee",
+    "/Engine/Functions/Engine_MaterialFunctions02/PivotPainter2/Black_1x1_EXR_Texture.Black_1x1_EXR_Texture": "d1be8e68444c8ef2a14e40600d92ba08cc5ac0f283509005b1df2d5ddc433461",
+    "/Engine/EngineMaterials/FastBlueNoise_scalar_128x128x64.FastBlueNoise_scalar_128x128x64": "b7942616faf1b08633b3d3d8c7544f7aa789853351cf0b555f121dcaeeaec643",
+    "/Engine/EngineMaterials/FastBlueNoise_scalar_128x128x8.FastBlueNoise_scalar_128x128x8": "689c15c1b1d6272ac7f0a4221767d20117b6fa3ec3ae511a8b15000ed0711f0b"
+  },
+  "textures": {
+    "T_CloudPattern": {
+      "sourceFormat": "TSF_RGBA32F",
+      "sourceSize": [
+        1024,
+        1024,
+        1
+      ],
+      "sourceSHA256": "5a019bdd4f232da9cb417f16cc231604d33528f8e7e3e2d53c46af83faba5700",
+      "platformFormat": "PF_FloatRGBA",
+      "platformSHA256": "6ded44b7202d2c79c09a50c65f72436d40920a70b6569528072246b8c3005677",
+      "mipGeneration": "TMGS_Blur1",
+      "colorSpace": "linear",
+      "platformSize": [
+        256,
+        256,
+        1
+      ],
+      "levels": 9,
+      "packedSHA256": "6ded44b7202d2c79c09a50c65f72436d40920a70b6569528072246b8c3005677",
+      "bytes": 699048
+    },
+    "T_CloudMask": {
+      "sourceFormat": "TSF_RGBA32F",
+      "sourceSize": [
+        1024,
+        1024,
+        1
+      ],
+      "sourceSHA256": "1e744172a1616a5930d75aa4db7ba1c311e7b6b48fd684a7e5cb46b58d2bf9db",
+      "platformFormat": "PF_B8G8R8A8",
+      "platformSHA256": "42109cb87daa25a5c1dc76564c8dc8a78766cfe609d01e31de73ea8de900a0b1",
+      "mipGeneration": "TMGS_FromTextureGroup",
+      "colorSpace": "linear",
+      "platformSize": [
+        1024,
+        1024,
+        1
+      ],
+      "levels": 11,
+      "packedSHA256": "fbd31ed59a17021b8a2f0cb975ea5807b8419bb651c17fe23523648797710e70",
+      "bytes": 5592404
+    },
+    "T_Profile_08": {
+      "sourceFormat": "TSF_RGBA16F",
+      "sourceSize": [
+        256,
+        256,
+        1
+      ],
+      "sourceSHA256": "f9b1085bb9c309f422a6642d5e28c098e3b37aa1a4bd8397b9a407864e475e5f",
+      "platformFormat": "PF_FloatRGBA",
+      "platformSHA256": "9a7e7c7bbdb776061556b2e91922251177349762cc906d9d2c1d1e4368cd8c42",
+      "mipGeneration": "TMGS_FromTextureGroup",
+      "colorSpace": "linear",
+      "platformSize": [
+        256,
+        256,
+        1
+      ],
+      "levels": 9,
+      "packedSHA256": "9a7e7c7bbdb776061556b2e91922251177349762cc906d9d2c1d1e4368cd8c42",
+      "bytes": 699048
+    },
+    "VT_PerlinWorley_Balanced": {
+      "sourceFormat": "TSF_RGBA16F",
+      "sourceSize": [
+        128,
+        128,
+        128
+      ],
+      "sourceSHA256": "ab0cb1097f624b34f98f2ebbe7de7cc06cb3f7c7ed05918156600415632d7260",
+      "platformFormat": "PF_B8G8R8A8",
+      "platformSHA256": "31b1884c70c5eb6d6f94494543bb49a2b44c992a5f0bf87a16bafadb46efe567",
+      "mipGeneration": "TMGS_NoMipmaps",
+      "colorSpace": "srgb",
+      "platformSize": [
+        128,
+        128,
+        128
+      ],
+      "levels": 1,
+      "packedSHA256": "f390df7192eed9e39235f5850f3eb5e9f3b20cf7ed16d40a91a11478b5db9c9a",
+      "bytes": 8388608
+    },
+    "VT_Lightning": {
+      "sourceFormat": "TSF_RGBA16F",
+      "sourceSize": [
+        64,
+        64,
+        64
+      ],
+      "sourceSHA256": "4f9a92fb51926763fd1361303fa6b706eab1f52df0590ed73da5b345d3daf331",
+      "platformFormat": "PF_G8",
+      "platformSHA256": "fb74f3fb0c66e5ab9d6c5284e1512a9d6d0069ab8f4dab1ba4554954cf554a37",
+      "mipGeneration": "TMGS_FromTextureGroup",
+      "colorSpace": "srgb",
+      "platformSize": [
+        64,
+        64,
+        64
+      ],
+      "levels": 7,
+      "packedSHA256": "3deca36f983ced6d62d52197060cc6efa44cfeb1632b07bb4ac0e90ee09b3ecc",
+      "bytes": 1198372
+    },
+    "VT_PerlinWorley_Comp": {
+      "sourceFormat": "TSF_RGBA16F",
+      "sourceSize": [
+        128,
+        128,
+        128
+      ],
+      "sourceSHA256": "ab0cb1097f624b34f98f2ebbe7de7cc06cb3f7c7ed05918156600415632d7260",
+      "platformFormat": "PF_DXT5",
+      "platformSHA256": "8e5763e71d13933ee780209c7bd2db948c58c87cb28845c56108021493491972",
+      "mipGeneration": "TMGS_NoMipmaps",
+      "colorSpace": "linear",
+      "platformSize": [
+        128,
+        128,
+        128
+      ],
+      "levels": 1,
+      "packedSHA256": "8e5763e71d13933ee780209c7bd2db948c58c87cb28845c56108021493491972",
+      "bytes": 2097152
+    },
+    "DefaultVolumeTexture": {
+      "sourceFormat": "TSF_BGRA8",
+      "sourceSize": [
+        4,
+        4,
+        4
+      ],
+      "sourceSHA256": "808151042a1447b48553eb0f54b23a62f08fcc312dd65fc7ce5a88f519d174f9",
+      "platformFormat": "PF_B8G8R8A8",
+      "platformSHA256": "808151042a1447b48553eb0f54b23a62f08fcc312dd65fc7ce5a88f519d174f9",
+      "mipGeneration": "TMGS_NoMipmaps",
+      "colorSpace": "srgb",
+      "platformSize": [
+        4,
+        4,
+        4
+      ],
+      "levels": 1,
+      "packedSHA256": "5ef8020c6b5c00c9c210ba1d9a48d6e1fb2816f1fb1addc49350837ee9d588ec",
+      "bytes": 256
+    },
+    "Black_1x1_EXR_Texture": {
+      "sourceFormat": "TSF_RGBA16F",
+      "sourceSize": [
+        1,
+        1,
+        1
+      ],
+      "sourceSHA256": "8005f02d43fa06e7d0585fb64c961d57e318b27a145c857bcd3a6bdb413ff7fc",
+      "platformFormat": "PF_FloatRGBA",
+      "platformSHA256": "8005f02d43fa06e7d0585fb64c961d57e318b27a145c857bcd3a6bdb413ff7fc",
+      "mipGeneration": "TMGS_FromTextureGroup",
+      "colorSpace": "linear",
+      "platformSize": [
+        1,
+        1,
+        1
+      ],
+      "levels": 1,
+      "packedSHA256": "8005f02d43fa06e7d0585fb64c961d57e318b27a145c857bcd3a6bdb413ff7fc",
+      "bytes": 8
+    },
+    "FastBlueNoise_scalar_128x128x64": {
+      "sourceFormat": "TSF_G8",
+      "sourceSize": [
+        128,
+        8192,
+        1
+      ],
+      "sourceSHA256": "b135dd62c73cdee1920885d28baf2b71643a0577934a77cda6d584c35162de0b",
+      "platformFormat": "PF_G8",
+      "platformSHA256": "b135dd62c73cdee1920885d28baf2b71643a0577934a77cda6d584c35162de0b",
+      "mipGeneration": "TMGS_NoMipmaps",
+      "colorSpace": "linear",
+      "platformSize": [
+        128,
+        8192,
+        1
+      ],
+      "levels": 1,
+      "packedSHA256": "b135dd62c73cdee1920885d28baf2b71643a0577934a77cda6d584c35162de0b",
+      "bytes": 1048576
+    },
+    "FastBlueNoise_scalar_128x128x8": {
+      "sourceFormat": "TSF_BGRA8",
+      "sourceSize": [
+        128,
+        1025,
+        1
+      ],
+      "sourceSHA256": "b31000251006f8827a261cef5d755b14b212db2e9073b3c381a71f54161761a5",
+      "platformFormat": "PF_G8",
+      "platformSHA256": "47a95957a953a5ca6bdb2cae42dfce58ec61dab785ad86d501fcd71c2e132595",
+      "mipGeneration": "TMGS_NoMipmaps",
+      "colorSpace": "linear",
+      "platformSize": [
+        128,
+        1025,
+        1
+      ],
+      "levels": 1,
+      "packedSHA256": "47a95957a953a5ca6bdb2cae42dfce58ec61dab785ad86d501fcd71c2e132595",
+      "bytes": 131200
+    }
+  }
+}

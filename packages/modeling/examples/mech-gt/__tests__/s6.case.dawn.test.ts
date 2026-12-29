@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bakeMaps, type StandardMaterialOptions, studioEnvironment, type TextureSink } from '@forgeax/engine-modeling/bake';
 import { EditMesh, encodeSnapshot } from '@forgeax/engine-modeling/recipes';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';

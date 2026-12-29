@@ -1922,9 +1922,18 @@ mod tests {
 
         // Frame 1: initial full Build centered at x = 0.
         let obs1 = harness
-            .query_observations("refit frame1", &tlas, &[ray_at(0.0), ray_at(5.0)], None, |enc| {
-                enc.build_acceleration_structures(std::iter::once(&entry), std::iter::once(&tlas));
-            })
+            .query_observations(
+                "refit frame1",
+                &tlas,
+                &[ray_at(0.0), ray_at(5.0)],
+                None,
+                |enc| {
+                    enc.build_acceleration_structures(
+                        std::iter::once(&entry),
+                        std::iter::once(&tlas),
+                    );
+                },
+            )
             .expect("frame 1 build + trace must succeed");
         assert_eq!(obs1[0].kind, 1, "frame 1 ray at x=0 must hit");
         assert!((obs1[0].t - 2.0).abs() < 1e-3);
@@ -1936,12 +1945,27 @@ mod tests {
             .queue
             .write_buffer(&vb, 0, bytemuck::cast_slice(&shifted5));
         let obs2 = harness
-            .query_observations("refit frame2", &tlas, &[ray_at(0.0), ray_at(5.0)], None, |enc| {
-                enc.build_acceleration_structures(std::iter::once(&entry), std::iter::once(&tlas));
-            })
+            .query_observations(
+                "refit frame2",
+                &tlas,
+                &[ray_at(0.0), ray_at(5.0)],
+                None,
+                |enc| {
+                    enc.build_acceleration_structures(
+                        std::iter::once(&entry),
+                        std::iter::once(&tlas),
+                    );
+                },
+            )
             .expect("frame 2 refit + trace must succeed");
-        assert_eq!(obs2[0].kind, 0, "frame 2 ray at old x=0 must miss after refit");
-        assert_eq!(obs2[1].kind, 1, "frame 2 ray at shifted x=5 must hit after refit");
+        assert_eq!(
+            obs2[0].kind, 0,
+            "frame 2 ray at old x=0 must miss after refit"
+        );
+        assert_eq!(
+            obs2[1].kind, 1,
+            "frame 2 ray at shifted x=5 must hit after refit"
+        );
         assert!((obs2[1].t - 2.0).abs() < 1e-3);
 
         // Frame 3: BLAS-only refit pass (exercises Metal update_scratch_size == 0 path), then TLAS build.
@@ -1955,9 +1979,15 @@ mod tests {
             })
             .expect("BLAS-only refit must succeed");
         let obs3 = harness
-            .query_observations("refit frame3 tlas", &tlas, &[ray_at(5.0), ray_at(10.0)], None, |enc| {
-                enc.build_acceleration_structures(std::iter::empty(), std::iter::once(&tlas));
-            })
+            .query_observations(
+                "refit frame3 tlas",
+                &tlas,
+                &[ray_at(5.0), ray_at(10.0)],
+                None,
+                |enc| {
+                    enc.build_acceleration_structures(std::iter::empty(), std::iter::once(&tlas));
+                },
+            )
             .expect("frame 3 trace after BLAS-only refit must succeed");
         assert_eq!(obs3[0].kind, 0, "frame 3 ray at old x=5 must miss");
         assert_eq!(obs3[1].kind, 1, "frame 3 ray at shifted x=10 must hit");

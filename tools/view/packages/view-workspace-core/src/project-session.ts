@@ -100,6 +100,8 @@ export function createProjectSession(client: ViewWorkspaceClient, { role, window
   let reloadWatch = Boolean(pageTarget && navigation?.type === 'reload');
   let reloadSawStarting = false;
   let reloadFloor = -1;
+  let errorAtRevision: number | null = null;
+  let sawPreparationFailed = false;
   const releaseReload = (snapshot: WorkspaceState) => {
     if (!reloadWatch) return;
     if (snapshot?.workspaceTargetLost === true) {
@@ -137,7 +139,24 @@ export function createProjectSession(client: ViewWorkspaceClient, { role, window
   };
   const accept = (snapshot: WorkspaceState) => {
     if (disposed || (snapshot.revision ?? 0) < (state.snapshot.revision ?? -1)) return;
-    changed({ snapshot });
+    const prepStage = snapshot.projectStatus?.preparation?.stage;
+    if (prepStage === 'failed') sawPreparationFailed = true;
+    const targetAligned = !pageTarget || snapshot.projectTarget?.targetId === pageTarget;
+    const projectHealthy =
+      Boolean(snapshot.project?.root)
+      && snapshot.workspaceTargetLost !== true
+      && (snapshot.projectStatus?.phase ?? snapshot.projectPhase) === 'running'
+      && prepStage !== 'failed'
+      && targetAligned;
+    const recoveredFromPrep = sawPreparationFailed && prepStage === 'ready' && projectHealthy;
+    const advancedWhileHealthy =
+      projectHealthy
+      && errorAtRevision !== null
+      && (snapshot.revision ?? 0) > errorAtRevision;
+    const shouldClearError = Boolean(state.error) && (recoveredFromPrep || advancedWhileHealthy);
+    if (prepStage === 'ready') sawPreparationFailed = false;
+    if (shouldClearError) errorAtRevision = null;
+    changed({ snapshot, ...(shouldClearError ? { error: null } : {}) });
     if (snapshot.projectDocumentPresentation !== 'presenter') return;
     releaseReload(snapshot);
     // The backend is the project authority. Empty retained shells attach to
@@ -162,6 +181,7 @@ export function createProjectSession(client: ViewWorkspaceClient, { role, window
     // A terminal failure ends restoration. Keep the error visible and allow an
     // explicit retry instead of leaving project pages behind a loading screen.
     reloadWatch = false;
+    errorAtRevision = state.snapshot.revision ?? 0;
     changed({ busy: false, restoring: false, error: error instanceof Error ? error.message : String(error) });
   };
   const run = async (action: () => Promise<unknown>) => {
@@ -190,14 +210,26 @@ export function createProjectSession(client: ViewWorkspaceClient, { role, window
     const snapshot = await client.getState({ signal: controller.signal });
     accept(snapshot);
     const status = snapshot.projectStatus;
-    if (!status || status.phase !== 'failed' || status.failure.code !== 'engine-workspace-page-lost')
+    if (!status) {
       throw new Error('The project changed in another page. Open the current View entry and choose a project explicitly.');
+    }
     if (pageTarget && snapshot.projectTarget?.targetId !== pageTarget)
       throw new Error('The project changed in another page. Open the current View entry and choose a project explicitly.');
-    admitDocument(await client.reopenProject({
-      ...options,
-      expectedProject: { kind: 'session', sessionId: status.sessionId, generation: status.generation, recovery: 'lost' },
-    }));
+    if (status.phase === 'failed' && status.failure.code === 'engine-workspace-page-lost') {
+      admitDocument(await client.reopenProject({
+        ...options,
+        expectedProject: { kind: 'session', sessionId: status.sessionId, generation: status.generation, recovery: 'lost' },
+      }));
+      return;
+    }
+    if (status.phase === 'failed' || status.preparation?.stage === 'failed') {
+      admitDocument(await client.reopenProject({
+        ...options,
+        expectedProject: { kind: 'session', sessionId: status.sessionId, generation: status.generation },
+      }));
+      return;
+    }
+    throw new Error('The project changed in another page. Open the current View entry and choose a project explicitly.');
   };
   const open = (root: string) => run(async () => {
     const snapshot = await client.getState({ signal: controller.signal });

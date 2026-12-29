@@ -8,7 +8,7 @@ converts the result to the destination color space.
 
 ## Minimal Usage
 
-A camera with no curve override uses `TONEMAP_FILMIC` (`8`). Its fixed film parameters are
+A camera with no curve override uses `TONEMAP_FILMIC` (`1`). Its fixed film parameters are
 slope 0.88, toe 0.55, shoulder 0.26, black clip 0 and white clip 0.04. Bright colors use
 gamut expansion 1 and blue correction 0.6. `TONEMAP_NONE` (`0`) bypasses the curve and
 manual exposure. The output transfer function still applies.
@@ -30,22 +30,53 @@ world.spawn(
 );
 ```
 
+## Local exposure
+
+New `game-3d` main cameras use the effective `shading` group for both contrast scales.
+To opt in from another scene pack, import `LOCAL_EXPOSURE_INHERIT` from `@forgeax/engine/render`
+and add this component alongside `Camera`:
+
+```ts
+LocalExposure: {
+  highlightContrastScale: LOCAL_EXPOSURE_INHERIT,
+  shadowContrastScale: LOCAL_EXPOSURE_INHERIT,
+},
+```
+
+On desktop High, Epic and Cinematic each inherited scale resolves to `0.8`. Low, Medium,
+Android, iOS, WeChat, unidentified hosts and views without a quality default resolve it to
+`1`. A change to the group takes effect on the next view without rewriting the component
+or changing global exposure.
+
+Each scale accepts an explicit value from `0` to `1`. For example, setting just
+`highlightContrastScale: 1` on the starter leaves the shadows at `0.8` on desktop High.
+Changing `detailStrength` preserves both scales. A missing component or `LocalExposure: {}`
+stays neutral. Remove the component or set both scales and detail strength to `1` to bypass
+the effect. The bilateral pass needs camera post-processing, an HDR target, compute and
+compatible floating-point textures. Inspect `host.stats().localExposure` and the
+`local-exposure-scene` pass. A zero `blurredLuminanceBlend` skips six passes and changes
+the [fallback for sparse highlights](standard-pipeline.md#bilateral-local-exposure).
+
 ## Parameters & Defaults
 
 | Field | Default | Meaning & Calibration |
 | --- | --- | --- |
-| `Camera.tonemap` | `TONEMAP_FILMIC` (`8`) | Curve ID. Quality settings and output encoding are independent. |
+| `Camera.tonemap` | `TONEMAP_FILMIC` (`1`) | Curve ID (`0 = none`, `1 = filmic`, `2..15` reserved for native curves, `16..22` compatibility curves). Quality settings and output encoding are independent. |
+| `Camera.outputGamma` | `0` | Standard sRGB encoding by default. An explicit positive gamma uses a power law (minimum 1). With 2.2, Filmic can fold the SDR transfer into a 32³ logarithmic RGB10A2 LUT. A user LUT takes priority. |
+| `Camera.infiniteFarPlane` | `false` | Perspective cameras can use infinite reverse Z. Keep `far` finite for scene culling and shadow fitting. |
+| `Camera.tsrQuality` | `-1` | Inherits host settings. Values 0 through 3 select low, medium, high and epic. Low skips spatial AA and resurrection. Low and medium omit flicker history and disable the reprojection field. |
+| `Camera.bloomGaussianTier` | `-1` | Keeps the regular bloom pyramid. Values 0–3 use paired Gaussian taps on six downsampled levels. Tiers 0/1 combine five levels, tiers 2/3 combine six. `bloomIntensity` scales the individual tints. |
 | `Camera.exposure` | `1.0` | Linear exposure multiplier in manual mode, or fallback gain when auto-exposure has no valid history |
-| `Camera.exposureMode` / `compensationEv` | `CAMERA_EXPOSURE_MODE_MANUAL` (`0`) / `0` | Raw `Camera` columns currently default to `CAMERA_EXPOSURE_MODE_MANUAL` (`0`), `compensationEv: 0`, and `rangeEv: [-8, 8]` (distinct from reference new-project Histogram / `+1.0 EV` / `[-10, 20]` defaults; any scene omitting `exposureMode` or `perspective({ exposure: { kind: 'auto', ... } })` therefore runs manual `exposure = 1.0`). Selecting `CAMERA_EXPOSURE_MODE_AUTO` (`1`) enables 64-bin Histogram Eye Adaptation anchored to `AUTO_EXPOSURE_MIDDLE_GREY` (`0.18`). Omitting `compensationEv` in `perspective({ exposure: { kind: 'auto', ... } })` or `enableAutoExposure({ mode: 'auto' })` defaults to `AUTO_EXPOSURE_DEFAULT_BIAS_EV` (`+1.0 EV`); explicit user values are always preserved. |
-| `Camera.bloom` / `bloomQuality` | `BLOOM_DISABLED` / `HIGH` (5 mips) | `BLOOM_ENABLED` with 3 (`LOW`), 4 (`MEDIUM`), or 5 (`HIGH`, down to 1/32 res) pyramid levels |
+| `Camera.exposureMode` / `compensationEv` | `CAMERA_EXPOSURE_MODE_MANUAL` (`0`) / `+1.0 EV` | Raw `Camera` columns default to `CAMERA_EXPOSURE_MODE_MANUAL` (`0`) (which ignores `compensationEv` and runs manual `exposure = 1.0`), `compensationEv: +1.0 EV`, and `rangeEv: [-8, 8]`. Selecting `CAMERA_EXPOSURE_MODE_AUTO` (`1`) directly or via `perspective({ exposure: { kind: 'auto', ... } })` enables 64-bin Histogram Eye Adaptation anchored to `AUTO_EXPOSURE_MIDDLE_GREY` (`0.18`) with the unified `AUTO_EXPOSURE_DEFAULT_BIAS_EV` (`+1.0 EV`) default; explicit user values (including `0`) are always preserved. |
+| `Camera.bloom` / `bloomQuality` | `BLOOM_DISABLED` (`0`) / `HIGH` (5 mips) | Boolean switch (`BLOOM_DISABLED` = `0` or `BLOOM_ENABLED` = `1`, not a float intensity; non-`0/1` values warn once and leave bloom disabled) with 3 (`LOW`), 4 (`MEDIUM`), or 5 (`HIGH`, down to 1/32 res) pyramid levels |
 | `Camera.bloomThreshold` | `-1` (physically-based, no hard cut) | Negative values (`-1`) disable hard thresholding so all linear HDR radiance contributes proportionally (avoiding Rec.709 green-weighted luma cutoff on saturated red/blue emitters). Values `>= 0` gate bloom above an exposure-scaled luminance threshold. |
-| `Camera.bloomIntensity` | `0.5` | Composite strength multiplier applied when blending the bloom pyramid into scene color |
+| `Camera.bloomIntensity` | `0.09` | Composite strength multiplier applied when blending the normalized bloom pyramid into scene color (`0.09` calibrates unthresholded `-1` bloom to physical energy without veiling haze; raise gently when using a positive `bloomThreshold`). |
 | `Camera.bloomRadius` | `0` | Pyramid level weight balance in `[0, 1]`: lower values (`0.0–0.45`) keep higher weight on tight fine mips alongside coarse mips; values `> 0.7` invert level weights toward coarse mips and attenuate the fine-mip core. |
 | `Camera.bloomSmoothWidth` | `0.01` | Soft-knee transition width when `bloomThreshold >= 0` |
 | `Camera.temperature` / `tint` | `6504` / `0` | White-balance color temperature in Kelvin (`6504` = D65 neutral) and green/magenta tint in `[-1, 1]` |
 | `Camera.colorLut` / `colorLutStrength` | unset / `1` | Optional 3D LUT texture handle and blend weight in `[0, 1]` |
 | `Camera.antialias` | `ANTIALIAS_INHERIT` (`-1`) | Uses the active quality tier. A bare kernel without a quality profile uses `ANTIALIAS_NONE`. |
-| `LensEffects` | optional component on `Camera` | `vignetteIntensity`, `vignetteRadius`, `vignetteSoftness`, `vignetteColor`, `chromaticAberration`, `grainIntensity` |
+| `LensEffects` | optional component on `Camera` | `vignetteIntensity`, `vignetteCosineFourth`, `vignetteRadius`, `vignetteSoftness`, `vignetteColor`, `chromaticAberration`, `grainIntensity` |
 
 ## Antialiasing modes
 
@@ -66,7 +97,9 @@ Explicit methods override the tier. Values 0–5 select individual methods. Valu
 
 - The bloom threshold operates on the exposed scene color. Pixels below the soft knee contribute no bloom.
 - `forgeax dev look` advances settle frames for temporal methods, including inherited TAA and TSR.
-- TAA, TSR and bloom operate on linear HDR color before tone mapping. Vignette, grain, FXAA and SMAA operate at output resolution after tone mapping.
+- TAA, TSR and bloom operate on linear HDR color before tone mapping. The radial vignette uses radius and softness after the curve. `LensEffects.vignetteCosineFourth` selects the optical model, attenuating scene and bloom together in HDR using the image aspect ratio.
+- RHI inspection shows the effective Grade entry, LUT binding and attachment dimensions. On a compatible explicit-gamma view, `fs_grade_filmic_lut_bloom` samples `standard.filmic-gamma22-lut`. If the upload is rejected the analytic curve and explicit transfer remain active. `Camera.outputGamma` applies to standard post-processing output, not direct inline material output.
+- Authored fixed resolution percentages cover the whole image by rounding each axis up. Adaptive DRS retains its own 8-pixel alignment. Camera jitter, velocity, main depth and TSR history use the same active extent.
 - [Directional light-shaft bloom](cascaded-shadows.md) runs before TAA. Its per-light controls are independent of the camera bloom pyramid.
 - Observation cameras (`setActiveCamera(world, observer, gameCam)`) inherit companion post effects from `gameCam`.
 
@@ -119,6 +152,9 @@ skip the reduced pass programs and the intermediate texture.
 
 ## Explicit curve IDs and compatibility
 
-Existing camera data keeps its numeric curve IDs. The additional selectors are extended Reinhard (1),
-linear with exposure (2), Cineon (3), the ACES filmic approximation (4), AgX (5), Neutral (6)
-and Reinhard (7). The Three.js adapter translates renderer constants separately.
+Native engine curves occupy the low block (`0..15`): `TONEMAP_NONE` (`0`) and the calibrated default
+`TONEMAP_FILMIC` (`1`), with `2..15` reserved for future native curves. Keep `TONEMAP_FILMIC` for
+native scenes. Compatibility curves mapped by `@forgeax/engine/three` start at `16`: linear with
+exposure (`16`), Reinhard (`17`), extended Reinhard (`18`), Cineon (`19`), ACES filmic approximation
+(`20`), base AgX (`21`, un-graded low-contrast curve without a punchy look), and Neutral (`22`).
+The Three.js adapter translates renderer constants by name onto those compatibility IDs.

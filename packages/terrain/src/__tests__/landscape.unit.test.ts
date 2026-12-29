@@ -1,5 +1,5 @@
 import { decodeMeshBinary, normalizeMeshPayload, packMeshBin } from '@forgeax/engine-geometry';
-import type { TerrainSource } from '@forgeax/engine-types';
+import type { TerrainAsset, TerrainSource } from '@forgeax/engine-types';
 import { type Asset, type MaterialAsset, standardSurfaceParameters } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -16,7 +16,7 @@ import {
   terrainSurfaceHeight,
   terrainSurfaceVertex,
 } from '../submitted-surface.js';
-import { validateTerrain } from '../validation.js';
+import { terrainDerivedLayoutValid, validateTerrain } from '../validation.js';
 
 const source = (columns: number, rows: number, heights: number[]): TerrainSource => ({
   columns,
@@ -493,7 +493,107 @@ it('retains authored controls and admits the shared Terrain detail through its c
       bias: { ...bias, colorSpace: 'srgb', format: 'rgba8unorm-srgb' },
     }).ok,
   ).toBe(false);
-  expect(cookTerrain(detailed, { kind: 'ids', maxWeightError: 0.001 }).ok).toBe(false);
+  // ID-encoded terrains now also support weightDetail (using authorLayer & 3 across RGBA channels).
+  const builtDetailedIds = buildTerrainAssets(detailed, (key) => key, assets, {
+    kind: 'ids',
+    maxWeightError: 0.001,
+  }).unwrap();
+  const detailedIdsRoot = builtDetailedIds.terrain;
+  if (detailedIdsRoot?.kind !== 'terrain') throw new Error('expected detailed IDs terrain output');
+  expect(
+    terrainDerivedClosureValid(
+      detailedIdsRoot,
+      new Map<string, Asset>(Object.entries({ ...assets, ...builtDetailedIds })),
+    ),
+  ).toBe(true);
+
+  // Height-blended layers are part of the normalized weight group and combine cleanly with weightDetail.
+  const heightTex = {
+    kind: 'texture',
+    format: 'rgba8unorm',
+    colorSpace: 'linear',
+    shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+    mips: { kind: 'none' },
+    data: new Uint8Array(16).fill(128),
+  } as const;
+  const detailedHeight = {
+    ...detailed,
+    layers: [
+      { material: 'material', blend: 'weight' as const },
+      {
+        material: 'material',
+        blend: 'height' as const,
+        height: 'heightTex',
+        heightRange: [0, 1] as const,
+      },
+    ],
+    weights: new Float32Array(terrain.heights.length * 2).map((_, idx) =>
+      idx % 2 === 0 ? 0.5 : 0.5,
+    ),
+  };
+  const builtHeight = buildTerrainAssets(detailedHeight, (key) => key, {
+    material,
+    bias,
+    heightTex,
+  }).unwrap();
+  const heightRoot = builtHeight.terrain;
+  if (heightRoot?.kind !== 'terrain') throw new Error('expected height-blended terrain output');
+  expect(
+    terrainDerivedClosureValid(
+      heightRoot,
+      new Map<string, Asset>(Object.entries({ material, bias, heightTex, ...builtHeight })),
+    ),
+  ).toBe(true);
+
+  // Alpha-blended layers remain excluded from weightDetail.
+  const detailedAlpha = {
+    ...detailed,
+    layers: [
+      { material: 'material', blend: 'weight' as const },
+      { material: 'material', blend: 'alpha' as const },
+    ],
+    weights: new Float32Array(terrain.heights.length * 2).map((_, idx) =>
+      idx % 2 === 0 ? 1 : 0.5,
+    ),
+  };
+  expect(cookTerrain(detailedAlpha).ok).toBe(false);
+
+  // ID encoding allows selective per-layer triplanar/macro opt-in while rejecting conflicting shared scalars
+  const idsSelective = {
+    ...terrain,
+    layers: [
+      { material: 'material', blend: 'weight' as const, period: 12 },
+      {
+        material: 'material',
+        blend: 'weight' as const,
+        period: 12,
+        projection: 'triplanar' as const,
+        triplanarSharpness: 6,
+        macroPeriod: 48,
+        macroVariation: 0.3,
+      },
+    ],
+    weights: new Float32Array(terrain.heights.length * 2).map((_, idx) =>
+      idx % 2 === 0 ? 0.6 : 0.4,
+    ),
+  };
+  expect(cookTerrain(idsSelective, { kind: 'ids', maxWeightError: 0.05 }).ok).toBe(true);
+  const secondLayer = idsSelective.layers[1];
+  if (secondLayer === undefined) throw new Error('expected second layer');
+  const idsConflict = {
+    ...idsSelective,
+    layers: [
+      {
+        material: 'material',
+        blend: 'weight' as const,
+        period: 12,
+        projection: 'triplanar' as const,
+        triplanarSharpness: 4,
+      },
+      secondLayer,
+    ],
+  };
+  expect(cookTerrain(idsConflict, { kind: 'ids', maxWeightError: 0.05 }).ok).toBe(false);
 });
 
 it('qualifies submitted terrain surfaces by generation, view, branch and step and compares authored error in metres', () => {
@@ -556,4 +656,57 @@ it('qualifies submitted terrain surfaces by generation, view, branch and step an
     (comparison?.submittedHeightM ?? 0) - (comparison?.authoredHeightM ?? 0),
     6,
   );
+});
+
+it('validates optional terrain surfaceWgsl and surfaceParams in both weights and ids encodings', () => {
+  const material: MaterialAsset = {
+    kind: 'material',
+    colorSpace: 'linear',
+    parameters: standardSurfaceParameters([]),
+    values: { baseColor: [0.4, 0.5, 0.3, 1], roughness: 0.8 },
+    passes: [{ name: 'forward', program: { module: 'forgeax_material::standard' } }],
+  };
+  const validWgsl = `
+fn evaluate_terrain_surface(in: TerrainSurfaceInput, base: TerrainSurface) -> TerrainSurface {
+  var out = base;
+  out.emissive = out.emissive + vec3<f32>(0.2, 0.4, 0.9) * in.slope * in.params.x;
+  return out;
+}`;
+  const validSource = {
+    ...source(2, 2, [0, 0, 0, 0]),
+    layers: [{ material: 'material', blend: 'weight' as const, period: 8 }],
+    surfaceWgsl: validWgsl,
+    surfaceParams: [1, 0.5, 0.25, 0] as const,
+  };
+  expect(cookTerrain(validSource, { kind: 'weights' }).ok).toBe(true);
+  expect(cookTerrain(validSource, { kind: 'ids', maxWeightError: 0.01 }).ok).toBe(true);
+  const built = buildTerrainAssets(
+    validSource,
+    (k) => `guid:${k}`,
+    { material },
+    { kind: 'ids', maxWeightError: 0.01 },
+  ).unwrap();
+  const root = built.terrain as TerrainAsset;
+  expect(root.surfaceWgsl).toBe(validWgsl);
+  expect(root.surfaceParams).toEqual([1, 0.5, 0.25, 0]);
+  expect(terrainDerivedLayoutValid(root)).toBe(true);
+
+  expect(cookTerrain({ ...validSource, surfaceWgsl: '' }).ok).toBe(false);
+  expect(cookTerrain({ ...validSource, surfaceWgsl: 'fn wrong_name() {}' }).ok).toBe(false);
+  expect(cookTerrain({ ...validSource, surfaceWgsl: `${validWgsl}${' '.repeat(17_000)}` }).ok).toBe(
+    false,
+  );
+  expect(
+    cookTerrain({
+      ...validSource,
+      surfaceParams: [1, Number.NaN, 0, 0] as unknown as readonly [number, number, number, number],
+    }).ok,
+  ).toBe(false);
+  expect(
+    cookTerrain({
+      ...validSource,
+      surfaceParams: [1, 2, 3] as unknown as readonly [number, number, number, number],
+    }).ok,
+  ).toBe(false);
+  expect(terrainDerivedLayoutValid({ ...root, surfaceWgsl: 'fn bad() {}' })).toBe(false);
 });

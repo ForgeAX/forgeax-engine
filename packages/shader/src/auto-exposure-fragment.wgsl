@@ -30,8 +30,6 @@
   let origin = vec2<u32>(tileIndex % tileColumns, tileIndex / tileColumns) * vec2<u32>(16u);
   let quartet = u32(position.x);
   let firstBin = quartet * 4u;
-  // 64-bin physical histogram populates only bins 0..63; publish upper bins as zeros.
-  if (firstBin >= HISTOGRAM_SIZE) { return vec4<u32>(0u); }
   let scale = exposureSampleScale(grid);
   var counts = vec4<u32>(0u);
   for (var y = 0u; y < 16u; y++) {
@@ -74,13 +72,13 @@ fn reduceExposureRows(position: vec4<f32>) -> vec4<u32> {
 }
 
 @fragment fn auto_exposure_adapt_fragment() -> @location(0) vec4<f32> {
-  var counts: array<u32, 256>;
-  var total = 0u;
-  for (var quartet = 0u; quartet < 64u; quartet++) {
+  var counts: array<f32, 64>;
+  var total = 0.0;
+  for (var quartet = 0u; quartet < HISTOGRAM_SIZE / 4u; quartet++) {
     let value = textureLoad(histogram, vec2<i32>(i32(quartet), 0), 0);
     for (var lane = 0u; lane < 4u; lane++) {
-      counts[quartet * 4u + lane] = value[lane];
-      total += value[lane];
+      counts[quartet * 4u + lane] = f32(value[lane]);
+      total += f32(value[lane]);
     }
   }
   return adaptExposureHistogram(counts, total, previous, parameters);

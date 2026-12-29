@@ -1,4 +1,4 @@
-import { type Model, type Point2, region2d, sel, sketch } from '@forgeax/engine-modeling';
+import { type Model, type Point2, region2d, sel, sketch } from '@forgeax/engine-modeling/edit';
 import { definePackageId, executePackBuild } from '@forgeax/engine-pack/source';
 import { describe, expect, it } from 'vitest';
 import {

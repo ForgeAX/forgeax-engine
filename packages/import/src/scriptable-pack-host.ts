@@ -190,6 +190,8 @@ export interface ScriptablePackProductionOptions {
   /** Project root that Pack-product cache keys spell source paths relative to. */
   readonly cacheIdentityRoot?: string;
   readonly buildCacheSeedRoot?: string;
+  /** Optional shared user-level content-addressed DDC root for cross-workspace reuse. */
+  readonly buildCacheSharedRoot?: string;
   readonly declaredExternalOutputs?: readonly ScriptablePackStagedOutput[];
   readonly assetSource?: ScriptablePackAssetSnapshotSource;
   /** Build-time producers used for custom or otherwise uncooked asset rows. */
@@ -797,7 +799,10 @@ async function createProductionCaches(
   const product = await createScriptablePackProductCache({
     root: options.buildCacheRoot,
     ...identity,
-    ...defined({ seedRoot: options.buildCacheSeedRoot }),
+    ...defined({
+      seedRoot: options.buildCacheSeedRoot,
+      sharedWriteRoot: options.buildCacheSharedRoot,
+    }),
     outputVersions,
     cookers: options.cookers ?? [],
   });

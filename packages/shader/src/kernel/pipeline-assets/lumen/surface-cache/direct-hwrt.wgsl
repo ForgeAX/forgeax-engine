@@ -2,9 +2,9 @@
 // 1D indirect dispatch (`dispatchIndirect` at byte offset 48, workgroup_size 64) over compacted
 // 4-byte packed `s_shadow_traces`. Traces inline HWRT shadow rays
 // (RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_CULL_FRONT_FACING + alpha-masked cutouts via
-// `t_rt_textures`) using UE's light-direction bias `GetCardWorldPositionForShadowing`, writes
-// 7-bit shadow factor + complete bit into `s_shadow_mask_tiles`, and broadcasts to the 2x2 quad
-// when `DownSampleLevel == 1`.
+// `t_rt_textures`) using UE's light-direction bias `GetCardWorldPositionForShadowing`, atomically
+// updates 16-bit RGB555+1b shadow factors (preserving pre-shadow LF/IES/Cookie/Cloud RGB) in
+// `s_shadow_mask_tiles`, and broadcasts to the 2x2 quad when `DownSampleLevel == 1`.
 
 enable wgpu_ray_query;
 enable wgpu_binding_array;
@@ -55,7 +55,7 @@ struct ScRtTriangle {
 @group(0) @binding(11) var<storage, read> ctx_raw: array<u32>; // ScUpdateContext[22] = shadow_trace_count (plain read avoids DXC ByteAddressBuffer.InterlockedOr)
 @group(0) @binding(12) var t_sc_depth: texture_2d<f32>;
 @group(0) @binding(13) var t_sc_normal: texture_2d<f32>;
-@group(0) @binding(14) var<storage, read_write> s_shadow_mask_tiles: array<u32>;
+@group(0) @binding(14) var<storage, read_write> s_shadow_mask_tiles: array<atomic<u32>>;
 @group(0) @binding(15) var s_rt_rep: sampler;
 @group(0) @binding(16) var far_field_tlas: acceleration_structure;
 @group(0) @binding(17) var<storage, read> s_light_tiles: array<ScLightTile>;
@@ -148,7 +148,11 @@ fn sc_trace_shadow(origin: vec3<f32>, dir: vec3<f32>, tmin: f32, tmax: f32) -> f
     steps += 1u;
     if (steps > 12u) {
       rayQueryConfirmIntersection(&rq);
-      break;
+      rayQueryTerminate(&rq);
+      if (steps > 13u) {
+        break;
+      }
+      continue;
     }
     let cand = rayQueryGetCandidateIntersection(&rq);
     if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
@@ -173,6 +177,30 @@ fn sc_trace_far_field_shadow(origin: vec3<f32>, dir: vec3<f32>, tmin: f32, tmax:
   rayQueryProceed(&rq);
   let hit = rayQueryGetCommittedIntersection(&rq);
   return select(0.0, 1.0, hit.kind == RAY_QUERY_INTERSECTION_NONE);
+}
+
+fn sc_update_shadow_mask16_vis(lt_idx: u32, texel_idx: u32, vis: f32) {
+  let slot = lt_idx * SC_SHADOW_MASK_TILE_DWORDS + (texel_idx >> 1u);
+  if (slot >= arrayLength(&s_shadow_mask_tiles)) {
+    return;
+  }
+  let shift = (texel_idx & 1u) * 16u;
+  let clear_mask = ~(0xffffu << shift);
+  var cur = atomicLoad(&s_shadow_mask_tiles[slot]);
+  loop {
+    let m16 = (cur >> shift) & 0xffffu;
+    if (sc_unpack_shadow_mask16_complete(m16)) {
+      break;
+    }
+    let rgb = sc_unpack_shadow_mask16_rgb(m16) * vis;
+    let next_m16 = sc_pack_shadow_mask16(rgb, true);
+    let next_word = (cur & clear_mask) | (next_m16 << shift);
+    let res = atomicCompareExchangeWeak(&s_shadow_mask_tiles[slot], cur, next_word);
+    if (res.exchanged) {
+      break;
+    }
+    cur = res.old_value;
+  }
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -252,28 +280,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     vis = select(1.0, 0.0, occluded);
   }
 
-  let encoded = 0x80u | u32(clamp(round(vis * 127.0), 0.0, 127.0));
-  let base_slot = tr.light_tile_idx * 64u;
-  let mask_len = arrayLength(&s_shadow_mask_tiles);
-
   if (ds_level == 0u) {
-    let slot = base_slot + ly * 8u + lx;
-    if (slot < mask_len) {
-      s_shadow_mask_tiles[slot] = encoded;
-    }
+    sc_update_shadow_mask16_vis(tr.light_tile_idx, ly * 8u + lx, vis);
   } else {
-    // Broadcast 2x2 quad shadow result to all 4 sub-texels owned exclusively by this trace.
+    // Broadcast 2x2 quad shadow result to all 4 sub-texels while preserving each sub-texel's
+    // pre-computed LightFunction / IES / Cookie / Cloud RGB555 modulation via CAS.
     let qx = lx & ~1u;
     let qy = ly & ~1u;
     for (var dy = 0u; dy < 2u; dy = dy + 1u) {
       for (var dx = 0u; dx < 2u; dx = dx + 1u) {
-        let slot = base_slot + (qy + dy) * 8u + (qx + dx);
-        if (slot < mask_len) {
-          let prev = s_shadow_mask_tiles[slot];
-          if ((prev & 0x80u) == 0u) {
-            s_shadow_mask_tiles[slot] = encoded;
-          }
-        }
+        sc_update_shadow_mask16_vis(tr.light_tile_idx, (qy + dy) * 8u + (qx + dx), vis);
       }
     }
   }

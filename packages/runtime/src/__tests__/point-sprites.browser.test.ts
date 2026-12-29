@@ -17,6 +17,7 @@ import {
   perspective,
   TONEMAP_NONE,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, MaterialAsset, TextureAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
@@ -82,7 +83,11 @@ it('draws world-sized, per-point coloured, soft additive point sprites updated f
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = SIZE;
   document.body.append(canvas);
-  const host = await createKernelCompatRenderer(canvas, { width: SIZE, height: SIZE });
+  const host = await createKernelCompatRenderer(canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
+    width: SIZE,
+    height: SIZE,
+  });
   if (!host.ok) throw host.error;
   const { renderer } = host.value;
   const errors: unknown[] = [];

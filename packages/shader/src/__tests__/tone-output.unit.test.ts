@@ -7,23 +7,23 @@ import {
 } from '../kernel-srp/output-effects.js';
 import { TONEMAP_SHADER_MODE } from '../tonemap.js';
 
-it('resolves omitted curves to Filmic and keeps explicit output modes stable', () => {
+it('resolves omitted curves to Filmic (native ID 1) and keeps compatibility IDs after the native block (16..22)', () => {
   for (const [mode, id] of [
-    [undefined, 8],
-    ['filmic', 8],
+    [undefined, 1],
     ['none', 0],
-    ['reinhard-extended', 1],
-    ['linear', 2],
-    ['cineon', 3],
-    ['aces', 4],
-    ['agx', 5],
-    ['neutral', 6],
-    ['reinhard', 7],
+    ['filmic', 1],
+    ['linear', 16],
+    ['reinhard', 17],
+    ['reinhard-extended', 18],
+    ['cineon', 19],
+    ['aces', 20],
+    ['agx', 21],
+    ['neutral', 22],
   ] as const) {
     expect(tonemapModeToCode(mode), String(mode)).toBe(id);
     expect(directOutputViewControl({ tonemap: mode }, 'srgb').tonemapMode, String(mode)).toBe(id);
   }
-  expect(tonemapModeToCode('aces-filmic')).toBe(4);
+  expect(tonemapModeToCode('aces-filmic')).toBe(20);
 });
 
 it('keeps Filmic clear colors distinct from the ACES approximation', () => {

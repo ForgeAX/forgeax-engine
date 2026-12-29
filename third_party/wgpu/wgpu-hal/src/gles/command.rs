@@ -31,6 +31,8 @@ pub(super) struct State {
     resolve_attachments: ArrayVec<(u32, super::TextureView), { crate::MAX_COLOR_ATTACHMENTS }>,
     invalidate_attachments: ArrayVec<u32, { crate::MAX_COLOR_ATTACHMENTS + 2 }>,
     has_pass_label: bool,
+    #[cfg(target_os = "android")]
+    window_pass: bool,
     instance_vbuf_mask: usize,
     dirty_vbuf_mask: usize,
     active_first_instance: u32,
@@ -61,6 +63,8 @@ impl Default for State {
             resolve_attachments: Default::default(),
             invalidate_attachments: Default::default(),
             has_pass_label: Default::default(),
+            #[cfg(target_os = "android")]
+            window_pass: false,
             instance_vbuf_mask: Default::default(),
             dirty_vbuf_mask: Default::default(),
             active_first_instance: Default::default(),
@@ -79,6 +83,10 @@ impl super::CommandBuffer {
         self.commands.clear();
         self.data_bytes.clear();
         self.queries.clear();
+        #[cfg(target_os = "android")]
+        {
+            self.window_use = super::presentation::Use::Unused;
+        }
     }
 
     fn add_marker(&mut self, marker: &str) -> Range<u32> {
@@ -512,6 +520,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 .map(|index| t.query_set.queries[index as usize]);
         }
 
+        #[cfg(target_os = "android")]
+        {
+            use super::presentation::Use;
+            let usage = super::presentation::classify(desc);
+            self.state.window_pass = matches!(usage, Use::Load | Use::Clear);
+            self.cmd_buffer.window_use = self.cmd_buffer.window_use.then(usage);
+        }
         self.state.render_size = desc.extent;
         self.state.resolve_attachments.clear();
         self.state.invalidate_attachments.clear();
@@ -548,15 +563,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
         {
             // default framebuffer (provided externally)
             Some(&super::TextureInner::DefaultRenderbuffer) => {
-                self.cmd_buffer
-                    .commands
-                    .push(C::ResetFramebuffer { is_default: true });
+                self.cmd_buffer.commands.push(C::ResetFramebuffer {
+                    is_default: true,
+                    #[cfg(target_os = "android")]
+                    window_pass: false,
+                });
             }
             _ => {
                 // set the framebuffer
-                self.cmd_buffer
-                    .commands
-                    .push(C::ResetFramebuffer { is_default: false });
+                self.cmd_buffer.commands.push(C::ResetFramebuffer {
+                    is_default: false,
+                    #[cfg(target_os = "android")]
+                    window_pass: self.state.window_pass,
+                });
 
                 for (i, cat) in desc.color_attachments.iter().enumerate() {
                     if let Some(cat) = cat.as_ref() {
@@ -700,6 +719,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
         Ok(())
     }
     unsafe fn end_render_pass(&mut self) {
+        #[cfg(target_os = "android")]
+        if self.state.window_pass {
+            self.cmd_buffer.commands.push(C::EndWindowPass);
+            self.state.window_pass = false;
+        }
         for (attachment, dst) in self.state.resolve_attachments.drain(..) {
             self.cmd_buffer.commands.push(C::ResolveAttachment {
                 attachment,
@@ -878,6 +902,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
+        #[cfg(target_os = "android")]
+        if self.state.window_pass
+            && (!pipeline.inner.can_mirror
+                || pipeline.primitive.topology != wgt::PrimitiveTopology::TriangleList)
+        {
+            self.cmd_buffer.window_use = super::presentation::Use::Offscreen;
+        }
         self.state.topology = conv::map_primitive_topology(pipeline.primitive.topology);
 
         if self

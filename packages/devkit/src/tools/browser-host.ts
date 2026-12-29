@@ -21,8 +21,8 @@ import {
 } from '@forgeax/engine-tool-runtime';
 import { type Browser, chromium, type Frame, type Page, type Response } from 'playwright';
 import {
-  acquireRequiredBrowserCarrier,
   type BrowserCaptureOpenOptions,
+  type BrowserExecutionTarget,
   captureBrowserExecutionSurface,
   executionTargetFor,
   observeBrowserErrors,
@@ -36,11 +36,6 @@ import { createViteConfig } from '../host.js';
 import { readProjectFacts } from '../project.js';
 import type { CaptureBackend, CaptureBackendObserved } from '../types.js';
 import { completeCommand, failCommand, rejectCommand } from '../types.js';
-import type {
-  BrowserCarrierAttachment,
-  BrowserCarrierTarget,
-  BrowserExecutionTarget,
-} from './display-carrier.js';
 import {
   artifactDigest,
   decodeArtifactDataUri,
@@ -52,15 +47,11 @@ import {
 
 /** The browser run result plus the host-observed carrier and backend lane. */
 export interface PreviewHostResult extends ToolPreviewRunResult {
-  readonly actualCarrier: 'headless-private' | 'headed-private' | 'visible-consumer';
+  readonly actualCarrier: 'headless-private' | 'headed-private';
   /** Requested and observed browser adapter lane for host-owned captures. */
   readonly backendRequested?: CaptureBackend;
   readonly backendObserved?: CaptureBackendObserved;
   readonly backendFallbackReason?: string;
-  /** Exact target identity when the headed page was borrowed from a display host. */
-  readonly carrierTarget?: BrowserCarrierTarget;
-  /** Explicit reason when the display host declined and private headed fallback ran. */
-  readonly carrierFallbackReason?: string;
   /** A completed capture can still carry a truthful capability limitation. */
   readonly capabilityFailure?: ToolDomainFailure;
 }
@@ -136,10 +127,7 @@ export interface ResourcePreviewReportInput {
 }
 
 export interface BrowserHostOptions
-  extends Pick<
-    BrowserCaptureOpenOptions,
-    'backend' | 'headless' | 'carrier' | 'carrierRun' | 'carrierGeneration'
-  > {
+  extends Pick<BrowserCaptureOpenOptions, 'backend' | 'headless'> {
   readonly publish?: boolean;
 }
 
@@ -367,8 +355,6 @@ function finalizePreviewHostResult(
   hostStartedAtMs: number,
   meta: {
     readonly headless: boolean;
-    readonly carrierAttachment: BrowserCarrierAttachment | undefined;
-    readonly carrierFallbackReason: string | undefined;
     readonly requestedBackend: CaptureBackend;
     readonly observedBackend: CaptureBackendObserved;
     readonly captureCapabilityFailure: ToolDomainFailure | undefined;
@@ -405,17 +391,7 @@ function finalizePreviewHostResult(
             unattributedMs: 0,
           }),
     },
-    actualCarrier: meta.headless
-      ? 'headless-private'
-      : meta.carrierAttachment === undefined
-        ? 'headed-private'
-        : 'visible-consumer',
-    ...(meta.carrierAttachment === undefined
-      ? {}
-      : { carrierTarget: meta.carrierAttachment.target }),
-    ...(meta.carrierFallbackReason === undefined
-      ? {}
-      : { carrierFallbackReason: meta.carrierFallbackReason }),
+    actualCarrier: meta.headless ? 'headless-private' : 'headed-private',
     backendRequested: meta.requestedBackend,
     backendObserved: meta.observedBackend,
     ...(meta.captureCapabilityFailure === undefined
@@ -476,38 +452,6 @@ async function ensureCapturePng(
       uri: PNG_DATA_URI + Buffer.from(surface).toString('base64'),
     },
   };
-}
-
-async function acquireVisiblePreviewCarrier(
-  headless: boolean,
-  recipe: ToolPreviewRecipe,
-  options: BrowserHostOptions,
-  captureUrl: string,
-  signal: AbortSignal,
-): Promise<{
-  readonly attachment?: BrowserCarrierAttachment | undefined;
-  readonly fallbackReason?: string | undefined;
-}> {
-  if (headless || recipe.presentation === 'hidden' || options.carrier === undefined) return {};
-  return await acquireRequiredBrowserCarrier(
-    options,
-    {
-      headless: false,
-      gpu: 'auto',
-      width: recipe.viewport.width,
-      height: recipe.viewport.height,
-      url: captureUrl,
-    },
-    {
-      signal,
-      releaseReason: 'tool-preview-attach-failed',
-      onMissingIdentity: () => {
-        throw new Error(
-          'browser host carrier requires carrierRun and carrierGeneration for a visible page',
-        );
-      },
-    },
-  );
 }
 
 function buildPreviewCaptureUrl(
@@ -593,8 +537,6 @@ export async function runBrowserResourcePreviewHost(
   const hostStartedAtMs = performance.now();
   let phase = 'server-listen';
   let retirePrivateBrowser: (() => Promise<unknown>) | undefined;
-  let carrierAttachment: BrowserCarrierAttachment | undefined;
-  let carrierFallbackReason: string | undefined;
   let pageErrors: string[] = [];
   let completedCapture: ToolPreviewCaptureResult | undefined;
   let removePageListeners: () => void = () => {};
@@ -632,7 +574,6 @@ export async function runBrowserResourcePreviewHost(
   const observePage = (execution: BrowserExecutionTarget): void => {
     removePageListeners();
     const { ownerPage } = execution;
-    const targetFrame = execution.kind === 'frame' ? execution.realm : undefined;
     const detachErrors = observeBrowserErrors(
       execution,
       (message) => pageErrors.push(`${message.type()}: ${message.text()}`),
@@ -640,7 +581,6 @@ export async function runBrowserResourcePreviewHost(
       true,
     );
     const onResponse = (response: Response) => {
-      if (targetFrame !== undefined && response.frame() !== targetFrame) return;
       if (response.status() >= 400) pageErrors.push(`HTTP ${response.status()}: ${response.url()}`);
     };
     ownerPage.on('response', onResponse);
@@ -654,18 +594,14 @@ export async function runBrowserResourcePreviewHost(
     mode: 'capture' | 'replay',
     url: URL,
     backend: CaptureBackend,
-    borrowed?: BrowserCarrierAttachment,
   ): Promise<BrowserExecutionTarget> => {
     if (signal.aborted) throw new Error(`Browser Host aborted before ${mode} launch`);
-    let execution = borrowed?.execution;
-    if (execution === undefined) {
-      phase = `${mode}-browser-launch`;
-      const browser = await launchBrowser(mode === 'replay' || headless, backend);
-      phase = `${mode}-page-bootstrap`;
-      execution = executionTargetFor(
-        await browser.newPage({ viewport: recipe.viewport, deviceScaleFactor: 1 }),
-      );
-    }
+    phase = `${mode}-browser-launch`;
+    const browser = await launchBrowser(mode === 'replay' || headless, backend);
+    phase = `${mode}-page-bootstrap`;
+    const execution = executionTargetFor(
+      await browser.newPage({ viewport: recipe.viewport, deviceScaleFactor: 1 }),
+    );
     observePage(execution);
     await execution.realm.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     await waitForBrowserToolHost(
@@ -675,21 +611,15 @@ export async function runBrowserResourcePreviewHost(
     return execution;
   };
   let browserRetirement: Promise<unknown> = Promise.resolve();
-  const closeBrowserProcess = (releaseCarrier = false): Promise<unknown> => {
+  const closeBrowserProcess = (): Promise<unknown> => {
     const retire = retirePrivateBrowser;
-    const carrier = releaseCarrier ? carrierAttachment : undefined;
     retirePrivateBrowser = undefined;
-    if (releaseCarrier) carrierAttachment = undefined;
     removePageListeners();
-    browserRetirement = Promise.allSettled([
-      browserRetirement,
-      Promise.resolve().then(retire),
-      Promise.resolve().then(() => carrier?.close('tool-preview-close')),
-    ]);
+    browserRetirement = Promise.allSettled([browserRetirement, Promise.resolve().then(retire)]);
     return browserRetirement;
   };
   const abort = (): void => {
-    void closeBrowserProcess(true);
+    void closeBrowserProcess();
     void server.close();
   };
   signal.addEventListener('abort', abort, { once: true });
@@ -705,22 +635,7 @@ export async function runBrowserResourcePreviewHost(
       throw new Error('Vite Browser Host entry transform returned no module');
 
     const captureUrl = buildPreviewCaptureUrl(address.port, recipe, snapshot, runId, resource);
-    phase = 'capture-carrier-select';
-    const acquired = await acquireVisiblePreviewCarrier(
-      headless,
-      recipe,
-      options,
-      captureUrl.href,
-      signal,
-    );
-    carrierAttachment = acquired.attachment;
-    carrierFallbackReason = acquired.fallbackReason;
-    const captureExecution = await openToolPage(
-      'capture',
-      captureUrl,
-      launchBackend,
-      carrierAttachment,
-    );
+    const captureExecution = await openToolPage('capture', captureUrl, launchBackend);
     const captureRealm = captureExecution.realm;
     phase = 'capture-run';
     const captured = (await captureRealm.evaluate(evaluatePreviewPhase, null)) as
@@ -769,8 +684,6 @@ export async function runBrowserResourcePreviewHost(
 
     const value = finalizePreviewHostResult(result.result, hostStartedAtMs, {
       headless,
-      carrierAttachment,
-      carrierFallbackReason,
       requestedBackend,
       observedBackend: observedCapture.observed,
       captureCapabilityFailure,
@@ -790,7 +703,7 @@ export async function runBrowserResourcePreviewHost(
     );
   } finally {
     signal.removeEventListener('abort', abort);
-    await closeBrowserProcess(true);
+    await closeBrowserProcess();
     await viteHandle.close();
   }
 }

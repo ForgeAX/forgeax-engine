@@ -7,6 +7,7 @@
 // - Unit 5 deterministic 5-workload scene builders smoke parity
 
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   type BufferId,
   type KernelAssetApi,
@@ -26,6 +27,7 @@ import {
   type VisibilityRequiredStageLimits,
   type WasmWgpuRenderKernel,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 import {
   buildVisibilityBenchmarkWorkloads,
@@ -401,6 +403,7 @@ describe.skipIf(SKIP_DAWN)(
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap() as VisibilitySceneRenderer;
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
       try {
         registerMultiMaterialParityAssets(renderer);
@@ -507,6 +510,7 @@ describe.skipIf(SKIP_DAWN)(
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap() as VisibilitySceneRenderer;
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
       try {
         registerMultiMaterialParityAssets(renderer);
@@ -643,6 +647,7 @@ describe.skipIf(SKIP_DAWN)(
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap() as VisibilitySceneRenderer;
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
       try {
         registerMultiMaterialParityAssets(renderer);
@@ -754,6 +759,7 @@ describe.skipIf(SKIP_DAWN)(
         outputFormat: 'rgba8unorm',
         retainForRecovery: true,
       }).unwrap() as VisibilitySceneRenderer;
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
       try {
         registerMultiMaterialParityAssets(renderer);
@@ -860,6 +866,7 @@ describe.skipIf(SKIP_DAWN)(
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap() as VisibilitySceneRenderer;
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
       try {
         const workloads = buildVisibilityBenchmarkWorkloads({

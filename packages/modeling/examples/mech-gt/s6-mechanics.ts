@@ -1,4 +1,4 @@
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { proceduralMaterials, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling/bake';
 import type { SessionFactory } from '../case/record.ts';
 import { buildS3Mech } from './s3-rough.ts';

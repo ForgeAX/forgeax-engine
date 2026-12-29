@@ -2,6 +2,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { halfFloat, quat } from '@forgeax/engine-math';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   attachGpuDeviceRecorder,
   buildFrameModel,
@@ -13,13 +14,15 @@ import {
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import {
   buildBridgeVelocityEntityExtra,
-  createTsrKernelFeature,
   TEXTURE_FORMAT_RGBA16_FLOAT,
   type TextureId,
   TSR_MATERIAL_CLASS_EXTRA_KEY,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  createTsrKernelFeature,
   TSR_SEPARATE_OPAQUE_COLOR_EXTRA_KEY,
   TSR_SEPARATE_TRANSLUCENCY_EXTRA_KEY,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-tsr';
 import { ok } from '@forgeax/engine-types';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
@@ -111,6 +114,7 @@ describe('Stage 23.5: Thin-geometry coverage evidence, detection, translucency r
     // 3. Dynamic toggle true -> false allocates and then releases persistent coverage history cleanly:
     const { kernel, native } = await createOwnedHeadlessKernelWithDevice();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -172,6 +176,7 @@ describe('Stage 23.5: Thin-geometry coverage evidence, detection, translucency r
       },
     });
     const hostRaster = KernelRenderHost.create(k2, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -292,6 +297,7 @@ describe('Stage 23.5: Thin-geometry coverage evidence, detection, translucency r
 
     // (b) Zero CPU finish-hook classification work on cold start & material edit when thinGeometryDetection is false, vs > 0 when true, plus in-place translucency status & real missing-material-input GPU execution:
     const hostMiss = KernelRenderHost.create(k2, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();
@@ -578,6 +584,7 @@ describe('Stage 23.5: Thin-geometry coverage evidence, detection, translucency r
       shadingRange: 'foliage' | 'varying' = 'foliage',
     ) => {
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -1001,6 +1008,7 @@ describe('Stage 23.5: Thin-geometry coverage evidence, detection, translucency r
 
     const runLightChangeTimeline = async () => {
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -1064,6 +1072,7 @@ describe('Stage 23.5: Thin-geometry coverage evidence, detection, translucency r
         installTestOnlyThinFaultShaderPatch(native, fault);
       }
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba16float',
       }).unwrap();
@@ -1215,6 +1224,7 @@ describe('Stage 23.5: Thin-geometry coverage evidence, detection, translucency r
       },
     });
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba16float',
     }).unwrap();

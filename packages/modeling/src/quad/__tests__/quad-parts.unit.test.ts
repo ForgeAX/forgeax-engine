@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { quadRemesh } from '@forgeax/engine-modeling/quad';
 import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';

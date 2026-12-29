@@ -1,6 +1,7 @@
 import { ChevronDown } from 'lucide-react';
 import { Spinner } from '@forgeax/view-components';
 import {
+  Fragment,
   useCallback,
   useLayoutEffect,
   useRef,
@@ -11,7 +12,7 @@ import {
 } from 'react';
 import { useTranslation } from '../i18n/useTranslation';
 import { CONTENT_BROWSER_ACTIONS } from '../schema.ts';
-import { viewItemKey } from './format';
+import { splitReadableCardName, viewItemKey } from './format';
 import { itemIcon } from './icons';
 import { assetKindLabel } from './derived-view';
 import type { CBFile, CBViewItem, CBViewMode } from './types';
@@ -167,6 +168,7 @@ export function CBGrid({
         data-cb-guid={item.type === 'asset' ? item.guid : undefined}
         data-cb-group={groupKey}
         data-cb-asset-guid={item.type === 'asset' ? item.guid : undefined}
+        title={item.name}
         aria-selected={selected}
         aria-busy={opening || undefined}
         onClick={(event) => onSelect(item, event)}
@@ -206,7 +208,14 @@ export function CBGrid({
           ) : null}
         </span>
         <span className={`cb-grid-label cb-fe-label${meta ? ' has-kind' : ''}`}>
-          <span className="cb-fe-name">{item.name}</span>
+          <span className="cb-fe-name" title={item.name}>
+            {splitReadableCardName(item.name).map((segment, index) => (
+              <Fragment key={`${index}:${segment}`}>
+                {index > 0 ? <wbr /> : null}
+                {segment}
+              </Fragment>
+            ))}
+          </span>
           {meta ? <span className="cb-card-meta">{meta}</span> : null}
         </span>
         {opening ? (

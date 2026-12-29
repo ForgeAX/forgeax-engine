@@ -1,6 +1,1 @@
-export {
-  type CameraPostEffectPassInput,
-  type CameraPostEffectsKernelFeatureHandle,
-  type CameraPostEffectsKernelFeatureOptions,
-  createCameraPostEffectsKernelFeature,
-} from '@forgeax/engine-shader/kernel-srp';
+export * from '@forgeax/engine-shader/srp-camera-post-effects';

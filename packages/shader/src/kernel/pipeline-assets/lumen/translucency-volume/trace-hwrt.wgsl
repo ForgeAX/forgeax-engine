@@ -46,6 +46,7 @@ __FX_TPL_0__
 @group(0) @binding(32) var<storage, read> s_light_modifiers: array<SceneLightModifier>;
 @group(0) @binding(33) var s_light_modifier: sampler;
 @group(0) @binding(34) var t_sc_indirect: texture_2d<f32>;
+@group(0) @binding(35) var t_cloud_shadow: texture_2d<f32>;
 
 __FX_TPL_1__
 __FX_TPL_2__
@@ -81,7 +82,7 @@ fn tv_shade_hit(
   if (surf.invalid_backface > 0.5) {
     return vec3<f32>(0.0);
   }
-  return lumen_eval_hit_lighting(hit_pos, -rd, surf, hit_t, max_dist, stoch, ray_seed, false, true);
+  return lumen_eval_hit_lighting_cloud(hit_pos, -rd, surf, hit_t, max_dist, stoch, ray_seed, false, true, t_cloud_shadow);
 }
 
 fn tv_trace_miss_fallback(
@@ -91,11 +92,12 @@ fn tv_trace_miss_fallback(
   max_dist: f32,
   rc_covered: bool,
   clipmap_bias: u32,
+  cone_half_angle: f32,
   stoch: vec3<f32>,
   ray_seed: u32,
 ) -> vec4<f32> {
   if (rc_covered) {
-    let rc_s = sample_rc_radiance_parallax_volume(wp, rd, stoch, clipmap_bias);
+    let rc_s = sample_rc_radiance_parallax_volume_cone(wp, rd, stoch, clipmap_bias, cone_half_angle);
     if (rc_s.a > 0.001) {
       return vec4<f32>(rc_s.rgb, rc_s.a);
     }
@@ -108,12 +110,7 @@ fn tv_trace_miss_fallback(
       }
     }
   }
-  if (u_lumen.far_field0.x > 0.5) {
-    let ff = rt_trace_far_field_continuation(wp, rd, max_dist, RT_MASK_OPAQUE_GI, 0.25, ray_seed, false, stoch);
-    if (ff.w >= 0.0) {
-      return vec4<f32>(ff.rgb, ff.w);
-    }
-  }
+  // UE 5.9.0 BUG-05 parity: Translucency Volume never runs Far-Field continuation.
   return vec4<f32>(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen), max_dist);
 }
 
@@ -157,12 +154,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = lumen_pcg3d(vec3<u32>(gid.x, gid.y, gid.z * 16u + (u_tv.rc_params.y & 15u)));
     let stoch = vec3<f32>(h & vec3<u32>(0xffffu)) * (1.0 / 65536.0);
 
+    let cone_half_angle = acos(max(1.0 - 1.0 / f32(oct_res * oct_res), -1.0));
     let hit = rt_trace_primary_masked(wp, rd, 0.005, trace_dist, RT_MASK_OPAQUE_GI);
     if (hit.kind != RAY_QUERY_INTERSECTION_NONE) {
       out_dist = clamp(hit.t, 0.005, trace_dist);
       out_rad = tv_shade_hit(wp, rd, out_dist, hit.instance_custom_data, hit.primitive_index, hit.barycentrics, max_dist, stoch, ray_seed);
     } else {
-      let miss = tv_trace_miss_fallback(wp, rd, trace_dist, max_dist, rc_covered, clipmap_bias, stoch, ray_seed);
+      let miss = tv_trace_miss_fallback(wp, rd, trace_dist, max_dist, rc_covered, clipmap_bias, cone_half_angle, stoch, ray_seed);
       out_rad = miss.rgb;
       out_dist = miss.a;
     }

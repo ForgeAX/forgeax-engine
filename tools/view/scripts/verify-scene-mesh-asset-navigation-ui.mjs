@@ -15,7 +15,7 @@ let browser;
 let server;
 try {
   await mkdir(output, { recursive: true });
-  await build({ absWorkingDir: root, entryPoints: ['test/fixtures/scene-mesh-asset-navigation-ui.tsx'],
+  await build({ absWorkingDir: root, entryPoints: ['__tests__/fixtures/scene-mesh-asset-navigation-ui.tsx'],
     outfile: resolve(temporary, 'ui.js'), bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic' });
   const html = '<!doctype html><html lang="zh" data-theme="light"><meta charset="utf-8"><link rel="icon" href="data:,"><link rel="stylesheet" href="/ui.css"><style>body{margin:0}#layout{display:grid;grid-template-columns:320px minmax(0,1fr);gap:12px;height:760px}#scene,#browser-mount{min-height:0}#browser[hidden]{display:none}</style><div id="layout"><div id="scene"></div><div id="browser" hidden><div id="browser-mount" style="height:760px"></div></div></div><script type="module" src="/ui.js"></script></html>';
   server = createServer(async (request, response) => {

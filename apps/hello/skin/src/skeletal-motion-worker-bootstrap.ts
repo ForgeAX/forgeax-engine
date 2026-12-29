@@ -8,6 +8,7 @@ import type { ExecutionBootstrapEntry } from '@forgeax/engine/app';
 import { FixedUpdate, Update } from '@forgeax/engine/ecs';
 import physics3d from '@forgeax/engine/physics-rapier3d';
 import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { loadSkeletalMotionScene } from './skeletal-motion-scene';
 export const ProofPortResource = defineResource<MessagePort>('SkeletalMotionProofPort');
 export const ProofCaptureResource = defineResource<Promise<unknown>>('SkeletalMotionProofCapture');
@@ -25,6 +26,7 @@ const entry: ExecutionBootstrapEntry = (data) => {
   const channelName = data.channel;
   return {
     pluginPrograms: createPrograms(crypto.randomUUID(), 'skeletal-motion-worker', 1),
+    renderPlugins: [standard3dBrowserPlugin()],
     configureRenderer(renderer) {
       const channel = new BroadcastChannel(channelName);
       let completedFrames = 0;

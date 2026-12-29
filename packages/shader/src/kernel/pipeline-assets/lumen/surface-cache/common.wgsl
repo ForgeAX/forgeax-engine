@@ -234,7 +234,8 @@ fn sample_lumen_card_surface(
   }
   let query_depth = saturate(raw_query_depth);
   let card_depth_range = 2.0 * local_ext.z;
-  let depth_bias = max(0.10, card.mc_extent_texel.w * 2.0) + select(0.0, 0.50, mostly_two_sided);
+  let base_depth_bias = select(0.10, 10.0, ((packed_meta >> 25u) & 1u) != 0u);
+  let depth_bias = max(base_depth_bias, card.mc_extent_texel.w * 2.0) + select(0.0, 0.50, mostly_two_sided);
 
   let min_i = vec2<i32>(bias_px);
   let max_i = min_i + vec2<i32>(scale_px) - vec2<i32>(1, 1);
@@ -276,7 +277,7 @@ fn sample_lumen_card_surface(
       let raw_fin = textureLoad(t_sc_final, c, 0).rgb;
       alb_acc += (raw_alb * raw_alb) * w;
       nrm_acc += sc_decode_card_normal_world(card, raw_nrm) * w;
-      emi_acc += raw_emi * inv_pre_exposure * w;
+      emi_acc += max(raw_emi, vec3<f32>(0.0)) * inv_pre_exposure * w;
       dir_acc += max(raw_dir, vec3<f32>(0.0)) * inv_pre_exposure * w;
       ind_acc += max(raw_ind, vec3<f32>(0.0)) * inv_pre_exposure * w;
       fin_acc += max(raw_fin, vec3<f32>(0.0)) * inv_pre_exposure * w;
@@ -348,7 +349,7 @@ fn sample_lumen_mesh_cards(
   let axis_w = mc_n * mc_n;
   let card_offset = mc.meta_lookup01.x;
   let mostly_two_sided = ((mc.meta_lookup01.y >> 17u) & 1u) != 0u;
-  let inv_pre_exp = u_sc.atlas_pre_exp.w;
+  let inv_pre_exp = select(1.0, u_sc.atlas_pre_exp.w, u_sc.atlas_pre_exp.w > 0.0);
 
   var alb_sum = vec3<f32>(0.0);
   var nrm_sum = vec3<f32>(0.0);

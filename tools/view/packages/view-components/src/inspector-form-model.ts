@@ -231,7 +231,18 @@ function arrayToGroup(items: Record<string, unknown>[], path: string, name: stri
   });
 }
 
-function identityFactFields(inspection: Record<string, unknown>): InspectorFormField[] {
+const IDENTITY_LABELS_ZH: Readonly<Record<string, string>> = {
+  guid: 'GUID',
+  kind: '类型',
+  name: '名称',
+  path: '路径',
+  source: '来源',
+  revision: '修订',
+  package: '包',
+  ddc: 'DDC',
+};
+
+function identityFactFields(inspection: Record<string, unknown>, locale: 'en' | 'zh' = 'en'): InspectorFormField[] {
   const asset = inspection.asset && typeof inspection.asset === 'object' ? inspection.asset as Record<string, unknown> : {};
   const source = inspection.source && typeof inspection.source === 'object' ? inspection.source as Record<string, unknown> : {};
   const ddc = inspection.ddc && typeof inspection.ddc === 'object' ? inspection.ddc as Record<string, unknown> : {};
@@ -249,21 +260,26 @@ function identityFactFields(inspection: Record<string, unknown>): InspectorFormF
   for (const [key, label, value] of facts) {
     if (value === undefined || value === null) continue;
     if (typeof value === 'string' && value.trim() === '') continue;
-    fields.push(freezeField(key, label, resolveInspectorFieldKind(undefined, value), value));
+    const displayLabel = locale === 'zh' ? IDENTITY_LABELS_ZH[key] ?? label : label;
+    fields.push(freezeField(key, displayLabel, resolveInspectorFieldKind(undefined, value), value));
   }
   return fields;
 }
 
 /**
  * @param {unknown} inspection
- * @param {{ identityTitle?: string }} [options]
+ * @param {{ identityTitle?: string; locale?: 'en' | 'zh' }} [options]
  */
-export function inspectorFormGroupsFromInspection(inspection: unknown, options: { identityTitle?: string } = {}): readonly InspectorFormGroup[] {
+export function inspectorFormGroupsFromInspection(
+  inspection: unknown,
+  options: { identityTitle?: string; locale?: 'en' | 'zh' } = {},
+): readonly InspectorFormGroup[] {
   if (!inspection || typeof inspection !== 'object' || Array.isArray(inspection)) {
     return Object.freeze([]);
   }
+  const locale = options.locale ?? 'en';
   const identityTitle = options.identityTitle ?? 'Asset';
-  const identityFields = identityFactFields(inspection as Record<string, unknown>);
+  const identityFields = identityFactFields(inspection as Record<string, unknown>, locale);
   const meta = (inspection as Record<string, unknown>).meta;
   let metaFields: InspectorFormField[] = [];
   let nested: InspectorFormGroup[] = [];

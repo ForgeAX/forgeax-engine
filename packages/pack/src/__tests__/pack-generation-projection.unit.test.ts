@@ -64,6 +64,7 @@ describe('live generation isolation imports', () => {
       'BLOOM_QUALITY_LOW',
       'BLOOM_QUALITY_MEDIUM',
       'BLOOM_QUALITY_HIGH',
+      'LOCAL_EXPOSURE_INHERIT',
       'ANTIALIAS_NONE',
       'ANTIALIAS_SMAA',
       'ANTIALIAS_TSR',
@@ -100,7 +101,12 @@ describe('live generation isolation imports', () => {
   });
 
   it('admits the modeling kernel through the umbrella subpath and the physical package', () => {
-    for (const specifier of ['@forgeax/engine/modeling', '@forgeax/engine-modeling'])
+    for (const specifier of [
+      '@forgeax/engine/modeling',
+      '@forgeax/engine/modeling/edit',
+      '@forgeax/engine-modeling',
+      '@forgeax/engine-modeling/edit',
+    ])
       expect(project(source(specifier))['crate.pack.ts']).toContain(specifier);
   });
 

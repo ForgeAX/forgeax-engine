@@ -1,5 +1,7 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { mat4, type Vec3, vec3 } from '@forgeax/engine-math';
+import { readRenderArrayView } from '@forgeax/engine-ecs/projection';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
+import { mat4, vec3 } from '@forgeax/engine-math';
 import {
   type BodyMotion,
   ManagedPhysicsError,
@@ -12,7 +14,6 @@ import type { RigidBody } from '../pkg/rapier.mjs';
 import {
   type RapierRigidBody,
   type RapierWorld,
-  rotateVecByQuat,
   toRapierQuat,
   toRapierVec3,
 } from './physics-entity-records.js';
@@ -74,20 +75,150 @@ export function writeNativeBodyMotion(
   writeBodyVelocities(body, motion, translationAxes, lockRotation ? 0 : rotationAxes);
 }
 
-/** Convert a physics world position to the entity's authored local Transform. */
+interface Fxp1ColliderPoseMutable {
+  readonly parentBody: { readonly slot: number; readonly handle: number } | null;
+  readonly desc: {
+    readonly translation: { readonly x: number; readonly y: number; readonly z: number };
+    readonly rotation: {
+      readonly x: number;
+      readonly y: number;
+      readonly z: number;
+      readonly w: number;
+    };
+  };
+  readonly worldPos: { x: number; y: number; z: number };
+  readonly worldRot: { x: number; y: number; z: number; w: number };
+  isWorldPoseCurrent?(): boolean;
+  ensureWorldPose(): void;
+}
+
+function isFxp1ColliderMutable(collider: unknown): collider is Fxp1ColliderPoseMutable {
+  return (
+    collider !== null &&
+    typeof collider === 'object' &&
+    'worldPos' in collider &&
+    'worldRot' in collider &&
+    'ensureWorldPose' in collider &&
+    typeof (collider as { ensureWorldPose?: unknown }).ensureWorldPose === 'function'
+  );
+}
+
+function isIdentityLinearMatrixAt(
+  reader: NonNullable<World[typeof worldRead]>,
+  entity: EntityHandle,
+): boolean {
+  return (
+    reader.getArrayElement(entity, GlobalTransform, 'world', 0) === 1 &&
+    reader.getArrayElement(entity, GlobalTransform, 'world', 1) === 0 &&
+    reader.getArrayElement(entity, GlobalTransform, 'world', 2) === 0 &&
+    reader.getArrayElement(entity, GlobalTransform, 'world', 3) === 0 &&
+    reader.getArrayElement(entity, GlobalTransform, 'world', 4) === 0 &&
+    reader.getArrayElement(entity, GlobalTransform, 'world', 5) === 1 &&
+    reader.getArrayElement(entity, GlobalTransform, 'world', 6) === 0 &&
+    reader.getArrayElement(entity, GlobalTransform, 'world', 7) === 0 &&
+    reader.getArrayElement(entity, GlobalTransform, 'world', 8) === 0 &&
+    reader.getArrayElement(entity, GlobalTransform, 'world', 9) === 0 &&
+    reader.getArrayElement(entity, GlobalTransform, 'world', 10) === 1 &&
+    reader.getArrayElement(entity, GlobalTransform, 'world', 11) === 0 &&
+    reader.getArrayElement(entity, GlobalTransform, 'world', 15) === 1
+  );
+}
+
+/** Convert a physics world position into an owned local Transform value. */
 export function localPositionForWorld3D(
   world: World,
   entity: EntityHandle,
-  target: { readonly x: number; readonly y: number; readonly z: number },
-): Vec3 {
-  const local = vec3.create(target.x, target.y, target.z);
-  if (!world.hasComponent(entity, ChildOf)) return local;
-  const child = world.get(entity, ChildOf).unwrap();
-  const parent = world.get(child.parent as EntityHandle, GlobalTransform).unwrap().world;
+  tx: number,
+  ty: number,
+  tz: number,
+): [number, number, number] {
+  // Preserve both Float32 boundaries of vec3.create followed by transformPoint.
+  if (!world.hasComponent(entity, ChildOf))
+    return [Math.fround(tx), Math.fround(ty), Math.fround(tz)];
+  const reader = world[worldRead];
+  let parent: ArrayLike<number> | undefined;
+  if (reader !== undefined) {
+    const parentEntity = reader.getFieldValue(entity, ChildOf, 'parent') as
+      | EntityHandle
+      | undefined;
+    if (parentEntity !== undefined) {
+      if (isIdentityLinearMatrixAt(reader, parentEntity)) {
+        return [
+          Math.fround(
+            Math.fround(tx) -
+              (reader.getArrayElement(parentEntity, GlobalTransform, 'world', 12) as number),
+          ),
+          Math.fround(
+            Math.fround(ty) -
+              (reader.getArrayElement(parentEntity, GlobalTransform, 'world', 13) as number),
+          ),
+          Math.fround(
+            Math.fround(tz) -
+              (reader.getArrayElement(parentEntity, GlobalTransform, 'world', 14) as number),
+          ),
+        ];
+      }
+      parent = readRenderArrayView(world, parentEntity, GlobalTransform, 'world');
+    }
+  }
+  if (parent === undefined || parent.length < 16) {
+    const child = world.get(entity, ChildOf).unwrap();
+    parent = world.get(child.parent as EntityHandle, GlobalTransform).unwrap().world;
+  }
+  if (
+    parent[0] === 1 &&
+    parent[1] === 0 &&
+    parent[2] === 0 &&
+    parent[3] === 0 &&
+    parent[4] === 0 &&
+    parent[5] === 1 &&
+    parent[6] === 0 &&
+    parent[7] === 0 &&
+    parent[8] === 0 &&
+    parent[9] === 0 &&
+    parent[10] === 1 &&
+    parent[11] === 0 &&
+    parent[15] === 1
+  ) {
+    // Pure translation parent: subtract translation without allocating a matrix or duplicating invert math.
+    return [
+      Math.fround(Math.fround(tx) - (parent[12] as number)),
+      Math.fround(Math.fround(ty) - (parent[13] as number)),
+      Math.fround(Math.fround(tz) - (parent[14] as number)),
+    ];
+  }
   const inverse = mat4.create();
   mat4.invert(inverse, parent);
+  const local = vec3.create(tx, ty, tz);
   mat4.transformPoint(local, inverse, local);
-  return local;
+  return [local[0] as number, local[1] as number, local[2] as number];
+}
+
+/** Keep attached collider query poses aligned with an immediate body translation. */
+export function translateAttachedColliders3DScalars(
+  body: RigidBody,
+  dx: number,
+  dy: number,
+  dz: number,
+): void {
+  const count = body.numColliders();
+  for (let index = 0; index < count; index++) {
+    const attached = body.collider(index);
+    if (isFxp1ColliderMutable(attached) && attached.parentBody !== null) {
+      if (attached.isWorldPoseCurrent !== undefined && !attached.isWorldPoseCurrent()) continue;
+      attached.ensureWorldPose();
+      attached.worldPos.x += dx;
+      attached.worldPos.y += dy;
+      attached.worldPos.z += dz;
+      continue;
+    }
+    const position = attached.translation();
+    attached.setTranslation({
+      x: position.x + dx,
+      y: position.y + dy,
+      z: position.z + dz,
+    });
+  }
 }
 
 /** Keep attached collider query poses aligned with an immediate body translation. */
@@ -95,14 +226,137 @@ export function translateAttachedColliders3D(
   body: RigidBody,
   delta: { readonly x: number; readonly y: number; readonly z: number },
 ): void {
-  for (let index = 0; index < body.numColliders(); index++) {
+  translateAttachedColliders3DScalars(body, delta.x, delta.y, delta.z);
+}
+
+function hasNonZeroOffset(
+  p: { readonly x: number; readonly y: number; readonly z: number } | null | undefined,
+): p is { readonly x: number; readonly y: number; readonly z: number } {
+  return p != null && (p.x !== 0 || p.y !== 0 || p.z !== 0);
+}
+
+function hasNonIdentityRotation(
+  r:
+    | { readonly x: number; readonly y: number; readonly z: number; readonly w: number }
+    | null
+    | undefined,
+): r is { readonly x: number; readonly y: number; readonly z: number; readonly w: number } {
+  return r != null && (r.x !== 0 || r.y !== 0 || r.z !== 0 || r.w !== 1);
+}
+
+function writeRotatedPosition(
+  out: { x: number; y: number; z: number },
+  lp: { readonly x: number; readonly y: number; readonly z: number },
+  bpx: number,
+  bpy: number,
+  bpz: number,
+  qx: number,
+  qy: number,
+  qz: number,
+  qw: number,
+): void {
+  const tx = 2 * (qy * lp.z - qz * lp.y);
+  const ty = 2 * (qz * lp.x - qx * lp.z);
+  const tz = 2 * (qx * lp.y - qy * lp.x);
+  out.x = bpx + lp.x + qw * tx + qy * tz - qz * ty;
+  out.y = bpy + lp.y + qw * ty + qz * tx - qx * tz;
+  out.z = bpz + lp.z + qw * tz + qx * ty - qy * tx;
+}
+
+function writeComposedQuaternion(
+  out: { x: number; y: number; z: number; w: number },
+  lr: { readonly x: number; readonly y: number; readonly z: number; readonly w: number },
+  qx: number,
+  qy: number,
+  qz: number,
+  qw: number,
+): void {
+  out.x = qw * lr.x + qx * lr.w + qy * lr.z - qz * lr.y;
+  out.y = qw * lr.y - qx * lr.z + qy * lr.w + qz * lr.x;
+  out.z = qw * lr.z + qx * lr.y - qy * lr.x + qz * lr.w;
+  out.w = qw * lr.w - qx * lr.x - qy * lr.y - qz * lr.z;
+}
+
+function updateFxp1ColliderRotation(
+  attached: Fxp1ColliderPoseMutable,
+  bpx: number,
+  bpy: number,
+  bpz: number,
+  qx: number,
+  qy: number,
+  qz: number,
+  qw: number,
+): void {
+  attached.ensureWorldPose();
+  const lp = attached.desc.translation;
+  if (hasNonZeroOffset(lp))
+    writeRotatedPosition(attached.worldPos, lp, bpx, bpy, bpz, qx, qy, qz, qw);
+  const lr = attached.desc.rotation;
+  if (hasNonIdentityRotation(lr)) {
+    writeComposedQuaternion(attached.worldRot, lr, qx, qy, qz, qw);
+  } else {
+    attached.worldRot.x = qx;
+    attached.worldRot.y = qy;
+    attached.worldRot.z = qz;
+    attached.worldRot.w = qw;
+  }
+}
+
+function updateRapierColliderRotation(
+  attached: ReturnType<RigidBody['collider']>,
+  lp: { readonly x: number; readonly y: number; readonly z: number } | null | undefined,
+  bpx: number,
+  bpy: number,
+  bpz: number,
+  qx: number,
+  qy: number,
+  qz: number,
+  qw: number,
+): void {
+  if (hasNonZeroOffset(lp)) {
+    const pos = { x: 0, y: 0, z: 0 };
+    writeRotatedPosition(pos, lp, bpx, bpy, bpz, qx, qy, qz, qw);
+    attached.setTranslation(pos);
+  }
+  const lr = attached.rotationWrtParent();
+  if (hasNonIdentityRotation(lr)) {
+    const rot = { x: 0, y: 0, z: 0, w: 1 };
+    writeComposedQuaternion(rot, lr, qx, qy, qz, qw);
+    attached.setRotation(rot);
+  } else {
+    attached.setRotation({ x: qx, y: qy, z: qz, w: qw });
+  }
+}
+
+/** Keep attached collider query poses aligned with an immediate body rotation. */
+export function rotateAttachedColliders3DScalars(
+  body: RigidBody,
+  qx: number,
+  qy: number,
+  qz: number,
+  qw: number,
+): void {
+  const count = body.numColliders();
+  if (count === 0) return;
+  let bpx = 0;
+  let bpy = 0;
+  let bpz = 0;
+  let readBodyPos = false;
+  for (let index = 0; index < count; index++) {
     const attached = body.collider(index);
-    const position = attached.translation();
-    attached.setTranslation({
-      x: position.x + delta.x,
-      y: position.y + delta.y,
-      z: position.z + delta.z,
-    });
+    const isFxp1 = isFxp1ColliderMutable(attached) && attached.parentBody !== null;
+    if (isFxp1 && attached.isWorldPoseCurrent !== undefined && !attached.isWorldPoseCurrent())
+      continue;
+    const lp = isFxp1 ? attached.desc.translation : attached.translationWrtParent();
+    if (hasNonZeroOffset(lp) && !readBodyPos) {
+      const bodyPos = body.translation();
+      bpx = bodyPos.x;
+      bpy = bodyPos.y;
+      bpz = bodyPos.z;
+      readBodyPos = true;
+    }
+    if (isFxp1) updateFxp1ColliderRotation(attached, bpx, bpy, bpz, qx, qy, qz, qw);
+    else updateRapierColliderRotation(attached, lp, bpx, bpy, bpz, qx, qy, qz, qw);
   }
 }
 
@@ -111,59 +365,7 @@ export function rotateAttachedColliders3D(
   body: RigidBody,
   rotation: { readonly x: number; readonly y: number; readonly z: number; readonly w: number },
 ): void {
-  const bodyPos = body.translation();
-  const offset: [number, number, number] = [0, 0, 0];
-  for (let index = 0; index < body.numColliders(); index++) {
-    const attached = body.collider(index);
-    const localPos = attached.translationWrtParent();
-    const localRot = attached.rotationWrtParent();
-    if (localPos && (localPos.x !== 0 || localPos.y !== 0 || localPos.z !== 0)) {
-      rotateVecByQuat(
-        offset,
-        rotation.x,
-        rotation.y,
-        rotation.z,
-        rotation.w,
-        localPos.x,
-        localPos.y,
-        localPos.z,
-      );
-      attached.setTranslation({
-        x: bodyPos.x + offset[0],
-        y: bodyPos.y + offset[1],
-        z: bodyPos.z + offset[2],
-      });
-    }
-    if (
-      localRot &&
-      (localRot.x !== 0 || localRot.y !== 0 || localRot.z !== 0 || localRot.w !== 1)
-    ) {
-      attached.setRotation({
-        x:
-          rotation.w * localRot.x +
-          rotation.x * localRot.w +
-          rotation.y * localRot.z -
-          rotation.z * localRot.y,
-        y:
-          rotation.w * localRot.y -
-          rotation.x * localRot.z +
-          rotation.y * localRot.w +
-          rotation.z * localRot.x,
-        z:
-          rotation.w * localRot.z +
-          rotation.x * localRot.y -
-          rotation.y * localRot.x +
-          rotation.z * localRot.w,
-        w:
-          rotation.w * localRot.w -
-          rotation.x * localRot.x -
-          rotation.y * localRot.y -
-          rotation.z * localRot.z,
-      });
-    } else {
-      attached.setRotation(rotation);
-    }
-  }
+  rotateAttachedColliders3DScalars(body, rotation.x, rotation.y, rotation.z, rotation.w);
 }
 
 export interface BodyMotionWriteback {

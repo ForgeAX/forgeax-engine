@@ -6,6 +6,12 @@
 // for missing coverage and Yellow (1,1,0) for uncached pages.
 
 enable wgpu_ray_query;
+enable wgpu_binding_array;
+
+const SC_VIS_RT_TEX_TABLE_SIZE: u32 = 4096u;
+const SC_VIS_RT_MAT_FLAG_ALPHA_MASKED: u32 = 1u << 1u;
+const SC_VIS_RT_MAT_FLAG_FLIP_Y_BASE: u32 = 1u << 4u;
+const SC_VIS_RT_MAT_FLAG_HAS_ALPHA_TEX: u32 = 1u << 6u;
 
 struct ScVisUniforms {
   inv_vp: mat4x4<f32>,
@@ -57,6 +63,10 @@ __FX_RTPL_SC_COMMON__
 @group(0) @binding(12) var t_sc_direct: texture_2d<f32>;
 @group(0) @binding(13) var t_sc_final: texture_2d<f32>;
 @group(0) @binding(14) var t_sc_indirect: texture_2d<f32>;
+@group(0) @binding(15) var t_rt_textures: binding_array<texture_2d<f32>, 4096>;
+@group(0) @binding(16) var s_rt_rep: sampler;
+@group(0) @binding(17) var far_field_tlas: acceleration_structure;
+@group(0) @binding(18) var<storage, read> s_far_field_instances: array<SceneRtInstance>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -90,36 +100,84 @@ fn sc_vis_card_id_color(card_idx: u32) -> vec3<f32> {
   return mix(vec3<f32>(1.0), rgb, 0.72) * 0.88;
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let ndc_near = vec4<f32>(in.uv.x * 2.0 - 1.0, (1.0 - in.uv.y) * 2.0 - 1.0, 1.0, 1.0);
+fn sc_vis_apply_uv_xform(uv: vec2<f32>, inst: SceneRtInstance, flip_y: bool) -> vec2<f32> {
+  let m = vec2<f32>(
+    inst.uv_xform0.x * uv.x + inst.uv_xform0.z * uv.y + inst.uv_xform1.x,
+    inst.uv_xform0.y * uv.x + inst.uv_xform0.w * uv.y + inst.uv_xform1.y,
+  );
+  return select(m, vec2<f32>(m.x, 1.0 - m.y), flip_y);
+}
+
+fn sc_vis_eval_alpha_candidate(
+  inst_idx: u32,
+  prim_idx: u32,
+  bary: vec2<f32>,
+  tri_len: u32,
+) -> bool {
+  if (inst_idx >= arrayLength(&s_rt_instances)) {
+    return true;
+  }
+  let inst = s_rt_instances[inst_idx];
+  let mat_flags = inst.tri_meta.z;
+  if ((mat_flags & SC_VIS_RT_MAT_FLAG_ALPHA_MASKED) == 0u) {
+    return true;
+  }
+  let tri_off = inst.tri_meta.x;
+  let tri_cnt = inst.tri_meta.y;
+  var uv = vec2<f32>(0.5, 0.5);
+  if (prim_idx < tri_cnt && (tri_off + prim_idx) < tri_len) {
+    let tri = s_rt_triangles[tri_off + prim_idx];
+    let w0 = 1.0 - bary.x - bary.y;
+    uv = tri.uv01.xy * w0 + tri.uv01.zw * bary.x + tri.uv2_pad * bary.y;
+  }
+  var alpha = 1.0;
+  let base_slot = inst.tex_slots.x & 0xffffu;
+  if (base_slot < SC_VIS_RT_TEX_TABLE_SIZE) {
+    let flip_base = (mat_flags & SC_VIS_RT_MAT_FLAG_FLIP_Y_BASE) != 0u;
+    let uv_base = sc_vis_apply_uv_xform(uv, inst, flip_base);
+    alpha *= textureSampleLevel(t_rt_textures[base_slot], s_rt_rep, uv_base, 0.0).a;
+  }
+  if ((mat_flags & SC_VIS_RT_MAT_FLAG_HAS_ALPHA_TEX) != 0u) {
+    let alpha_slot = inst.tex_slots.z & 0xffffu;
+    if (alpha_slot < SC_VIS_RT_TEX_TABLE_SIZE) {
+      let uv_a = sc_vis_apply_uv_xform(uv, inst, ((mat_flags >> 12u) & 1u) != 0u);
+      let raw_a = textureSampleLevel(t_rt_textures[alpha_slot], s_rt_rep, uv_a, 0.0);
+      let ch = inst.tri_meta.w & 3u;
+      let ind_a = select(
+        select(raw_a.r, raw_a.g, ch == 1u),
+        select(raw_a.b, raw_a.a, ch == 3u),
+        ch >= 2u,
+      );
+      alpha *= ind_a;
+    }
+  }
+  return alpha > inst.uv_xform1.w;
+}
+
+fn sc_vis_primary_ray_dir(uv: vec2<f32>) -> vec3<f32> {
+  let ndc_near = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, 1.0, 1.0);
   let ndc_far = vec4<f32>(ndc_near.xy, 0.001, 1.0);
   let p_near4 = u_vis.inv_vp * ndc_near;
   let p_far4 = u_vis.inv_vp * ndc_far;
   let p_near = p_near4.xyz / max(abs(p_near4.w), 1e-6);
   let p_far = p_far4.xyz / max(abs(p_far4.w), 1e-6);
-  let ray_dir = normalize(p_far - p_near);
-  let ray_origin = u_vis.cam_mode.xyz;
+  return normalize(p_far - p_near);
+}
 
-  var rq: ray_query;
-  // RAY_FLAG_FORCE_OPAQUE (0x01u) auto-commits both opaque (mask 0x1) and masked/custom-surface (mask 0x2)
-  // BLASes while skipping transparent geometry (mask 0x4), matching Surface Cache coverage.
-  rayQueryInitialize(
-    &rq,
-    tlas,
-    RayDesc(0x01u, 0x03u, 0.01, 500.0, ray_origin, ray_dir),
-  );
-  rayQueryProceed(&rq);
-  let hit = rayQueryGetCommittedIntersection(&rq);
-  if (hit.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
-    // Sky backdrop
-    let t = saturate(ray_dir.y * 0.5 + 0.5);
-    return vec4<f32>(mix(vec3<f32>(0.04, 0.05, 0.07), vec3<f32>(0.08, 0.14, 0.24), t), 1.0);
-  }
+fn sc_vis_sky_color(ray_dir: vec3<f32>) -> vec4<f32> {
+  let t = saturate(ray_dir.y * 0.5 + 0.5);
+  return vec4<f32>(mix(vec3<f32>(0.04, 0.05, 0.07), vec3<f32>(0.08, 0.14, 0.24), t), 1.0);
+}
 
-  let inst = s_rt_instances[hit.instance_custom_data];
-  let hit_pos = ray_origin + ray_dir * hit.t;
-  let tri_idx = inst.tri_meta.x + hit.primitive_index;
+fn sc_vis_shade_hit(
+  inst: SceneRtInstance,
+  prim_idx: u32,
+  ray_origin: vec3<f32>,
+  ray_dir: vec3<f32>,
+  hit_t: f32,
+) -> vec4<f32> {
+  let hit_pos = ray_origin + ray_dir * hit_t;
+  let tri_idx = inst.tri_meta.x + prim_idx;
   let tri = s_rt_triangles[tri_idx];
   let local_n = sc_vis_decode_oct(tri.face_n_oct);
   let m0 = inst.world[0].xyz;
@@ -150,6 +208,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
   let mode = u32(u_vis.cam_mode.w + 0.5);
   let exp_scale = max(u_vis.params.x, 1e-4);
+  // Note: `sample_lumen_mesh_cards` in `lumen/surface-cache/common.wgsl` already undoes
+  // `CachedLightingPreExposure` (`* inv_pre_exp`) across emissive, direct_lighting,
+  // indirect_lighting, and final_lighting, so modes 0/3/4/5 operate directly on linear luminance.
   if (mode == 1u) {
     return vec4<f32>(sample.albedo, 1.0);
   }
@@ -157,15 +218,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(sample.world_normal * 0.5 + vec3<f32>(0.5), 1.0);
   }
   if (mode == 3u) {
-    let em = sample.emissive * exp_scale;
+    let em = max(sample.emissive, vec3<f32>(0.0)) * exp_scale;
     return vec4<f32>(em / (vec3<f32>(1.0) + em), 1.0);
   }
   if (mode == 4u) {
-    let dir = sample.direct_lighting * exp_scale;
+    let dir = max(sample.direct_lighting, vec3<f32>(0.0)) * exp_scale;
     return vec4<f32>(dir / (vec3<f32>(1.0) + dir), 1.0);
   }
   if (mode == 5u) {
-    let ind = sample.indirect_lighting * exp_scale;
+    let ind = max(sample.indirect_lighting, vec3<f32>(0.0)) * exp_scale;
     return vec4<f32>(ind / (vec3<f32>(1.0) + ind), 1.0);
   }
   if (mode == 6u) {
@@ -198,6 +259,102 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(col, 1.0);
   }
   // Mode 0 (`surface-cache`): FinalLightingAtlas radiance (Direct + Indirect + Emissive).
-  let fin = sample.final_lighting * exp_scale;
+  let fin = max(sample.final_lighting, vec3<f32>(0.0)) * exp_scale;
   return vec4<f32>(fin / (vec3<f32>(1.0) + fin), 1.0);
+}
+
+// Legacy 15-binding (0..14) entry point retained for standalone tests that omit bindless RT textures
+// and Far-Field TLAS; avoids RAY_FLAG_FORCE_OPAQUE by confirming candidate triangles explicitly.
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  let ray_dir = sc_vis_primary_ray_dir(in.uv);
+  let ray_origin = u_vis.cam_mode.xyz;
+
+  var rq: ray_query;
+  rayQueryInitialize(
+    &rq,
+    tlas,
+    RayDesc(0x00u, 0x03u, 0.01, 500.0, ray_origin, ray_dir),
+  );
+  var steps = 0u;
+  while (rayQueryProceed(&rq)) {
+    steps += 1u;
+    let cand = rayQueryGetCandidateIntersection(&rq);
+    if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
+      rayQueryConfirmIntersection(&rq);
+    }
+    if (steps >= 16u) {
+      rayQueryTerminate(&rq);
+      break;
+    }
+  }
+  let hit = rayQueryGetCommittedIntersection(&rq);
+  if (hit.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
+    return sc_vis_sky_color(ray_dir);
+  }
+  let inst = s_rt_instances[hit.instance_custom_data];
+  return sc_vis_shade_hit(inst, hit.primitive_index, ray_origin, ray_dir, hit.t);
+}
+
+// BUG-09 production entry point (bindings 0..18): uses RAY_FLAG_NONE (0x00u) with inline alpha-mask
+// AnyHit testing against `t_rt_textures` plus Far-Field TLAS fallback on near-field miss so masked
+// foliage renders with true cutouts and distant Far-Field cards remain visible.
+@fragment
+fn fs_main_masked(in: VsOut) -> @location(0) vec4<f32> {
+  let ray_dir = sc_vis_primary_ray_dir(in.uv);
+  let ray_origin = u_vis.cam_mode.xyz;
+  let tri_len = arrayLength(&s_rt_triangles);
+
+  var rq: ray_query;
+  rayQueryInitialize(
+    &rq,
+    tlas,
+    RayDesc(0x00u, 0x03u, 0.01, 500.0, ray_origin, ray_dir),
+  );
+  var steps = 0u;
+  while (rayQueryProceed(&rq)) {
+    steps += 1u;
+    if (steps > 16u) {
+      rayQueryConfirmIntersection(&rq);
+      rayQueryTerminate(&rq);
+      break;
+    }
+    let cand = rayQueryGetCandidateIntersection(&rq);
+    if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
+      if (sc_vis_eval_alpha_candidate(cand.instance_custom_data, cand.primitive_index, cand.barycentrics, tri_len)) {
+        rayQueryConfirmIntersection(&rq);
+      }
+    }
+  }
+  let hit = rayQueryGetCommittedIntersection(&rq);
+  if (hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE && hit.instance_custom_data < arrayLength(&s_rt_instances)) {
+    let inst = s_rt_instances[hit.instance_custom_data];
+    return sc_vis_shade_hit(inst, hit.primitive_index, ray_origin, ray_dir, hit.t);
+  }
+
+  // Far-Field fallback when near-field TLAS misses.
+  var ff_rq: ray_query;
+  rayQueryInitialize(
+    &ff_rq,
+    far_field_tlas,
+    RayDesc(0x00u, 0x03u, 0.01, 5000.0, ray_origin, ray_dir),
+  );
+  var ff_steps = 0u;
+  while (rayQueryProceed(&ff_rq)) {
+    ff_steps += 1u;
+    let cand = rayQueryGetCandidateIntersection(&ff_rq);
+    if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
+      rayQueryConfirmIntersection(&ff_rq);
+    }
+    if (ff_steps >= 8u) {
+      rayQueryTerminate(&ff_rq);
+      break;
+    }
+  }
+  let ff_hit = rayQueryGetCommittedIntersection(&ff_rq);
+  if (ff_hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE && ff_hit.instance_custom_data < arrayLength(&s_far_field_instances)) {
+    let ff_inst = s_far_field_instances[ff_hit.instance_custom_data];
+    return sc_vis_shade_hit(ff_inst, ff_hit.primitive_index, ray_origin, ray_dir, ff_hit.t);
+  }
+  return sc_vis_sky_color(ray_dir);
 }

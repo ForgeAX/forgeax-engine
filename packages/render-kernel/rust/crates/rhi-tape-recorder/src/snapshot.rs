@@ -348,11 +348,9 @@ fn classify_texture_candidate(
     }
     if !is_snapshottable_texture(
         meta.format,
-        meta.dimension,
         meta.width,
         meta.height,
         meta.depth_or_array_layers,
-        meta.mip_level_count,
         meta.sample_count,
     ) {
         out.insert(entry_id, SnapshotSeed::Omitted);
@@ -364,6 +362,7 @@ fn classify_texture_candidate(
         meta.height,
         meta.depth_or_array_layers,
         meta.mip_level_count,
+        meta.dimension,
     ) else {
         out.insert(entry_id, SnapshotSeed::Omitted);
         return;

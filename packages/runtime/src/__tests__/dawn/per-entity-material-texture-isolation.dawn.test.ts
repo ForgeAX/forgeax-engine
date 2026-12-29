@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import testQuality from '../../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { publishRuntimeAssets } from '../../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import { testAssets } from '../helpers/runtime-assets';
@@ -238,6 +239,7 @@ describe('bug-20260522 AC-01 per-entity material texture isolation (dawn)', () =
     let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
       host = await createKernelCompatRenderer(mockCanvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         outputFormat: 'rgba8unorm',
         bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
@@ -473,6 +475,7 @@ describe('bug-20260522 AC-01 per-entity material texture isolation (dawn)', () =
     let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
       host = await createKernelCompatRenderer(mockCanvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         outputFormat: 'rgba8unorm',
         bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,

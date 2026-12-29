@@ -15,7 +15,16 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const PKG = join(SCRIPT_DIR, '..', 'pkg');
-const presenceMarkers = [join(PKG, 'render_wasm.js'), join(PKG, 'provenance.json')];
+const presenceMarkers = [
+  join(PKG, 'render_wasm.js'),
+  join(PKG, 'provenance.json'),
+  join(PKG, 'webgpu', 'render_wasm.js'),
+  join(PKG, 'webgpu', 'provenance.json'),
+  join(PKG, 'webgl2', 'render_wasm.js'),
+  join(PKG, 'webgl2', 'provenance.json'),
+  join(PKG, 'composer', 'render_wasm.js'),
+  join(PKG, 'composer', 'provenance.json'),
+];
 const { verifyArtifactProvenance, verifyProvenance } = await import('./provenance.mjs');
 let ready = false;
 if (presenceMarkers.every(existsSync)) {
@@ -23,10 +32,16 @@ if (presenceMarkers.every(existsSync)) {
     if (existsSync(join(SCRIPT_DIR, '..', 'Cargo.toml'))) {
       const { resolveAsset } = await import('./content-key.mjs');
       const source = await resolveAsset();
-      await verifyProvenance({ expectedSourceContentKey: `sha256-${source.sha256}` });
+      await verifyProvenance({
+        expectedSourceContentKey: `sha256-${source.sha256}`,
+        requireVariants: true,
+      });
     } else {
       const manifest = await verifyArtifactProvenance();
-      await verifyProvenance({ expectedSourceContentKey: manifest.sourceContentKey });
+      await verifyProvenance({
+        expectedSourceContentKey: manifest.sourceContentKey,
+        requireVariants: true,
+      });
     }
     ready = true;
     process.stdout.write('[render-wasm] pkg/ WASM and provenance already present -- skipping fetch.\n');

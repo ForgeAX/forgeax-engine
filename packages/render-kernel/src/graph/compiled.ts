@@ -3,12 +3,15 @@
 // Dawn, Browser WebGL2 (WasmWgpuRenderKernel), and Desktop Native (NativeRenderKernel).
 
 import {
+  BINDING_TEX_ASPECT_ALL,
+  BINDING_TEX_ASPECT_DEPTH_ONLY,
+  BINDING_TEX_ASPECT_STENCIL_ONLY,
+  BINDING_TEX_SUBRESOURCE_FLAG,
   type BindingSetBuilder,
   type FrameRecorder,
   type KernelColorAttachmentDesc,
   type KernelDepthAttachmentDesc,
   type KernelDrawRenderersDesc,
-  packTextureBindingSubresource,
 } from '../command-stream.js';
 import type { FrameSubmitReceipt, RenderKernelExecutionTarget } from '../contract.js';
 import { gpuTextureFormatToCode } from '../dynamic-texture.js';
@@ -293,16 +296,25 @@ class ReusableFrameResources implements KernelGraphFrameResources {
     const handle = unwrapTextureHandle(ref);
     const texId = this.resolveTex(handle.id);
     if (ref.kind === 'graph-texture-view') {
-      builder.bindTexture(
-        slot,
-        texId,
-        packTextureBindingSubresource({
-          baseMipLevel: ref.baseMipLevel,
-          ...(ref.mipLevelCount === undefined ? {} : { mipLevelCount: ref.mipLevelCount }),
-          baseArrayLayer: ref.baseArrayLayer,
-          aspect: ref.aspect,
-        }),
-      );
+      const baseMip = ref.baseMipLevel & 0xff;
+      const mipCount = (ref.mipLevelCount ?? 0) & 0xff;
+      const baseLayer = ref.baseArrayLayer & 0xfff;
+      const aspectCode =
+        ref.aspect === 'depth-only'
+          ? BINDING_TEX_ASPECT_DEPTH_ONLY
+          : ref.aspect === 'stencil-only'
+            ? BINDING_TEX_ASPECT_STENCIL_ONLY
+            : BINDING_TEX_ASPECT_ALL;
+      const packed =
+        baseMip === 0 && mipCount === 0 && baseLayer === 0 && aspectCode === 0
+          ? 0
+          : (BINDING_TEX_SUBRESOURCE_FLAG |
+              ((aspectCode & 0x3) << 28) |
+              (baseLayer << 16) |
+              (mipCount << 8) |
+              baseMip) >>>
+            0;
+      builder.bindTexture(slot, texId, packed);
     } else {
       builder.bindTexture(slot, texId, 0);
     }

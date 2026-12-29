@@ -46,6 +46,7 @@ import {
   projectAssetEvidence,
   type Result,
   type RuntimeAssetBinding,
+  type SampledTextureAsset,
   type SceneAsset,
   type SubsurfaceProfileAsset,
   subsurfaceProfileShape,
@@ -54,6 +55,8 @@ import {
   validateMaterialValues,
   validateTextureGenerator,
 } from '@forgeax/engine-types';
+import { getAssetDomainHandler } from '@forgeax/engine-types/internal/domain-hooks';
+import { createRandomUuid } from '@forgeax/engine-types/internal/random-uuid';
 import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { defineAssetKind } from './asset-kind';
 // Sibling helpers are re-exported where runtime-local consumers still import from ./asset-registry.
@@ -130,19 +133,36 @@ import {
   prepareRuntimeMeshRange,
   prepareRuntimeMeshRanges,
 } from './runtime-mesh';
-import {
-  captureTerrainEdit,
-  getTerrainRuntimeBuilder,
-  prepareTerrainHeightRange,
-  prepareTerrainOutputs,
-  type TerrainHeightRange,
-  type TerrainInput,
-  type TerrainOutputsBuilder,
-} from './runtime-terrain';
+export interface TerrainHeightRange {
+  readonly origin: { readonly x: number; readonly z: number };
+  readonly size: { readonly columns: number; readonly rows: number };
+  readonly heights: Float32Array;
+}
+
+export type TerrainInput = import('@forgeax/engine-types').TerrainSource & {
+  readonly kind: 'terrain';
+  readonly materialEncoding?: import('@forgeax/engine-types').TerrainMaterialEncoding;
+};
+
+export type TerrainOutputsBuilder = (
+  source: import('@forgeax/engine-types').TerrainSource,
+  guid: (key: string) => string,
+  assets: Readonly<Record<string, Asset>>,
+  materialEncoding?: import('@forgeax/engine-types').TerrainMaterialEncoding,
+) => Result<Readonly<Record<string, Asset>>, { readonly expected: string }>;
+
+function terrainHandlerMissingError(): AssetError {
+  return new AssetError({
+    code: 'asset-invalid-value',
+    expected:
+      'an installed terrain runtime producer (terrainAssetPlugin() from @forgeax/engine-terrain/assets)',
+    hint: 'install terrainAssetPlugin() or terrainContribution from @forgeax/engine-terrain/assets before creating or editing runtime Terrain assets',
+  });
+}
+
 import { prepareRuntimeTextureRange, type TextureRegion } from './runtime-texture';
 import { extractSceneEntityHandleGuids } from './scene-handle-fields';
 import { prepareRuntimeScene } from './scene-payload';
-import { prepareRuntimeTerrain } from './terrain-closure.js';
 import {
   type PublicationPreparationServices,
   preparePublicationPayloads,
@@ -424,7 +444,20 @@ export class AssetRegistry implements AssetReferenceOwner {
   }
 
   release(handle: number): Result<void, AssetError> {
-    return this.#runtime.release(handle);
+    const released = this.#runtime.release(handle);
+    if (released.ok) {
+      const origin = this.#runtimeGuids.get(handle);
+      if (
+        origin !== undefined &&
+        origin.source === undefined &&
+        !this.#runtime.validate(handle).ok
+      ) {
+        if (this.#runtimeByGuid.get(origin.guid) === handle)
+          this.#runtimeByGuid.delete(origin.guid);
+        this.#runtimeGuids.delete(handle);
+      }
+    }
+    return released;
   }
 
   /** Retire a loaded GUID when the Registry cache has its only remaining grant. */
@@ -560,6 +593,20 @@ export class AssetRegistry implements AssetReferenceOwner {
         if (resolved.ok) dependencies.add(resolved.value);
         return resolved;
       },
+      textureDescriptor: (handle) => {
+        const current = checkSource();
+        if (!current.ok) return current;
+        const texture = reader.borrow<SampledTextureAsset>(handle);
+        if (!texture.ok) return texture;
+        const { kind, shape, format, colorSpace, mips } = texture.value;
+        if (kind !== 'texture' && kind !== 'gpu-texture')
+          return assetErr(
+            'asset-reference-invalid',
+            'a sampled texture',
+            'check the texture reference',
+          );
+        return ok(structuredClone({ shape, format, colorSpace, mips }));
+      },
       read: (handle) => {
         const current = checkSource();
         return current.ok ? reader.read(handle) : current;
@@ -574,14 +621,16 @@ export class AssetRegistry implements AssetReferenceOwner {
     input: TerrainInput,
     replacing?: AssetHandle<'terrain'>,
   ): Result<AssetHandle<'terrain'>, AssetError | MaterialError> {
+    const handler = getAssetDomainHandler('terrain');
+    if (handler?.prepareOutputs === undefined) return err(terrainHandlerMissingError());
     const builder =
-      getTerrainRuntimeBuilder(this.#decoders.decoder('terrain')) ?? this.terrainBuilder;
-    const outputs = prepareTerrainOutputs(
+      handler.getRuntimeBuilder?.(this.#decoders.decoder('terrain')) ?? this.terrainBuilder;
+    const outputs = handler.prepareOutputs(
       input,
       this.#runtime,
       (guid) => this.#runtimeByGuid.get(guid),
       builder,
-    );
+    ) as Result<Readonly<Record<string, Asset>>, AssetError>;
     if (!outputs.ok) return outputs;
     const sources = new Map<string, AssetHandle>();
     const created: AssetHandle[] = [];
@@ -644,7 +693,13 @@ export class AssetRegistry implements AssetReferenceOwner {
     }
     const reader = adoption?.reader ?? this.#runtime;
     const prepare = (owned: T) => {
-      if (requiresOwnerPreparation(owned.kind))
+      const runtimeProceduralGpu =
+        adoption === undefined &&
+        ((owned.kind === 'texture-generator' &&
+          (owned as { readonly programs?: unknown }).programs === undefined &&
+          this.#decoders.identity('texture-generator') === undefined) ||
+          (owned.kind === 'gpu-texture' && this.#decoders.identity('gpu-texture') === undefined));
+      if (!runtimeProceduralGpu && requiresOwnerPreparation(owned.kind))
         return this.prepareWithDecoder(owned.kind, owned, sources, reader, checkSource);
       return this.prepareLinkedAsset(owned, {
         input,
@@ -670,8 +725,9 @@ export class AssetRegistry implements AssetReferenceOwner {
       replacing,
       storage,
     );
-    if (created.ok && kind.value === 'texture-generator' && adoption === undefined)
-      this.hasTextureGenerators = true;
+    if (created.ok && kind.value === 'texture-generator' && adoption === undefined) {
+      this.registerRuntimeTextureGeneratorGuid(created.value, input);
+    }
     if (created.ok && kind.value === 'material')
       this.commitMaterialMetadata(
         reader.borrow<MaterialAsset>(created.value).unwrap(),
@@ -708,12 +764,15 @@ export class AssetRegistry implements AssetReferenceOwner {
     const prepared = this.prepareRuntimePayload(owned, options.sourceContent);
     if (!prepared.ok) return prepared;
     const asset = prepared.value;
-    if (asset.kind === 'terrain')
-      return prepareRuntimeTerrain(
+    if (asset.kind === 'terrain') {
+      const handler = getAssetDomainHandler('terrain');
+      if (handler?.prepareRuntime === undefined) return err(terrainHandlerMissingError());
+      return handler.prepareRuntime(
         asset,
         options.reader,
         (guid) => options.sources.get(guid) ?? this.#runtimeByGuid.get(guid),
-      );
+      ) as Result<{ readonly value: Asset; readonly dependencies?: readonly number[] }, AssetError>;
+    }
     if (asset.kind !== 'material') {
       const linked = this.linkReferencedContent(
         asset,
@@ -827,9 +886,95 @@ export class AssetRegistry implements AssetReferenceOwner {
           reader ?? this,
           (guid) => sources?.get(guid) ?? this.#runtimeByGuid.get(guid),
         );
+      case 'gpu-texture':
+        return this.linkGpuTexture(asset, sources, reader);
+      case 'texture-generator':
+        return this.linkTextureGenerator(asset, sources, reader);
       default:
         return undefined;
     }
+  }
+
+  private registerRuntimeTextureGeneratorGuid(handle: AssetHandle, input: unknown): void {
+    this.hasTextureGenerators = true;
+    if (this.#runtimeGuids.has(handle)) return;
+    const inputGuid = (input as { readonly guid?: unknown }).guid;
+    const guid =
+      typeof inputGuid === 'string' && inputGuid.length > 0
+        ? inputGuid
+        : createRandomUuid().toLowerCase();
+    this.#runtimeByGuid.set(guid, handle);
+    this.#runtimeGuids.set(handle, {
+      guid,
+      kind: 'texture-generator',
+      revision: 1,
+      source: undefined,
+      publication: undefined,
+      contentKey: undefined,
+    });
+  }
+
+  private linkGpuTexture(
+    gpuTexture: import('@forgeax/engine-types').GpuTextureAsset,
+    sources: ReadonlyMap<string, AssetHandle> = this.#runtimeByGuid,
+    reader: AssetAdoptionReader = this.#runtime,
+  ): Result<
+    { value: import('@forgeax/engine-types').GpuTextureAsset; dependencies: readonly number[] },
+    AssetError
+  > {
+    const resolved = this.resolveReferenceHandle(
+      gpuTexture.source.generator,
+      'texture-generator',
+      sources,
+      reader,
+      'asset-reference-invalid',
+      'a loaded texture-generator dependency',
+      'create or load the owning texture-generator before creating its gpu-texture outputs',
+    );
+    return resolved.ok ? ok({ value: gpuTexture, dependencies: [resolved.value] }) : resolved;
+  }
+
+  private linkTextureGenerator(
+    generator: import('@forgeax/engine-types').TextureGeneratorAsset,
+    sources: ReadonlyMap<string, AssetHandle> = this.#runtimeByGuid,
+    reader: AssetAdoptionReader = this.#runtime,
+  ): Result<
+    {
+      value: import('@forgeax/engine-types').TextureGeneratorAsset;
+      dependencies: readonly number[];
+    },
+    AssetError
+  > {
+    const inputGuids = Object.values(generator.inputs);
+    if (inputGuids.length === 0) return ok({ value: generator, dependencies: [] });
+    const dependencies: number[] = [];
+    for (const guid of inputGuids) {
+      const gpu = this.resolveReferenceHandle(
+        guid,
+        'gpu-texture',
+        sources,
+        reader,
+        'asset-reference-invalid',
+        'a loaded gpu-texture or texture generator input',
+        'load declared generator input textures before creating the generator',
+      );
+      if (gpu.ok) {
+        dependencies.push(gpu.value);
+        continue;
+      }
+      const tex = this.resolveReferenceHandle(
+        guid,
+        'texture',
+        sources,
+        reader,
+        'asset-reference-invalid',
+        'a loaded gpu-texture or texture generator input',
+        'load declared generator input textures before creating the generator',
+      );
+      if (!tex.ok) return tex;
+      dependencies.push(tex.value);
+    }
+    return ok({ value: generator, dependencies });
   }
 
   private linkMesh(
@@ -970,13 +1115,30 @@ export class AssetRegistry implements AssetReferenceOwner {
         {
           replace: true,
           prepare: (_previous, owned) => {
-            const prepared = this.prepareWithDecoder('texture-generator', owned);
-            return prepared.ok
-              ? ok({
-                  value: prepared.value.value as Record<string, unknown>,
-                  dependencies: prepared.value.dependencies,
-                })
-              : prepared;
+            if (
+              current.value.programs !== undefined ||
+              (owned as { programs?: unknown }).programs !== undefined
+            ) {
+              const prepared = this.prepareWithDecoder('texture-generator', owned);
+              return prepared.ok
+                ? ok({
+                    value: prepared.value.value as Record<string, unknown>,
+                    dependencies: prepared.value.dependencies,
+                  })
+                : prepared;
+            }
+            const valid = validateTextureGenerator(owned, false);
+            if (!valid.ok) return valid;
+            const linked = this.linkReferencedContent(
+              valid.value,
+              this.#runtimeByGuid,
+              this.#runtime,
+            );
+            if (linked !== undefined && !linked.ok) return linked;
+            return ok({
+              value: valid.value as unknown as Record<string, unknown>,
+              dependencies: linked?.value.dependencies ?? [],
+            });
           },
         },
       );
@@ -1289,7 +1451,9 @@ export class AssetRegistry implements AssetReferenceOwner {
           >,
       });
     if (current.kind === 'terrain') {
-      const source = captureTerrainEdit(current, patch);
+      const handler = getAssetDomainHandler('terrain');
+      if (handler?.captureEdit === undefined) return err(terrainHandlerMissingError());
+      const source = handler.captureEdit(current, patch) as Result<TerrainInput, AssetError>;
       if (!source.ok) return source;
       const adopted = this.createTerrainContent(source.value, handle as AssetHandle<'terrain'>);
       return adopted.ok ? ok(undefined) : adopted;
@@ -1308,9 +1472,11 @@ export class AssetRegistry implements AssetReferenceOwner {
         update = admitted.value.patch;
         const prepared = admitted.value.asset;
         if (prepared.kind === 'terrain') {
-          const checked = prepareRuntimeTerrain(prepared, this.#runtime, (guid) =>
+          const handler = getAssetDomainHandler('terrain');
+          if (handler?.prepareRuntime === undefined) return err(terrainHandlerMissingError());
+          const checked = handler.prepareRuntime(prepared, this.#runtime, (guid) =>
             this.#runtimeByGuid.get(guid),
-          );
+          ) as Result<{ value: Asset; dependencies: readonly number[] }, AssetError>;
           return checked.ok
             ? ok({ value: update, dependencies: checked.value.dependencies })
             : checked;
@@ -1337,6 +1503,12 @@ export class AssetRegistry implements AssetReferenceOwner {
               update.aabb = value.aabb;
               update.materialSlots = value.materialSlots;
               if (value.lods !== undefined) update.lods = value.lods;
+              break;
+            case 'gpu-texture':
+              update.source = value.source;
+              break;
+            case 'texture-generator':
+              update.inputs = value.inputs;
               break;
             default:
               value satisfies never;
@@ -1386,13 +1558,19 @@ export class AssetRegistry implements AssetReferenceOwner {
     const edit = this.borrowEditTarget(handle, 'stored');
     if (!edit.ok) return edit;
     const current = edit.value.value as Asset;
-    if (current.kind === 'terrain')
+    if (current.kind === 'terrain') {
+      const prepareHeightRange = getAssetDomainHandler('terrain')?.prepareHeightRange;
+      if (prepareHeightRange === undefined) return err(terrainHandlerMissingError());
       return this.#runtime.writeRanges(
         handle,
         range as TerrainHeightRange,
         (value, captured, limits) =>
-          prepareTerrainHeightRange(value, captured, this.#runtime, handle, limits),
+          prepareHeightRange(value, captured, this.#runtime, handle, limits) as Result<
+            readonly import('./internal/asset-records').AssetRangeUpdate[],
+            AssetError
+          >,
       );
+    }
     if (current.kind === 'texture') {
       const committed = this.#runtime.writeRange(
         handle,
@@ -1472,7 +1650,10 @@ export class AssetRegistry implements AssetReferenceOwner {
           'an unchanged generator kind',
           'replace using a complete texture-generator payload',
         );
-      const valid = validateTextureGenerator(raw, true);
+      const requirePrograms =
+        (current as { readonly programs?: unknown }).programs !== undefined ||
+        (raw as { readonly programs?: unknown }).programs !== undefined;
+      const valid = validateTextureGenerator(raw, requirePrograms);
       if (!valid.ok) return valid;
       const { kind: _kind, ...fields } = valid.value;
       return this.updateTextureGeneratorGroup(handle, fields);
@@ -2754,11 +2935,16 @@ export class AssetRegistry implements AssetReferenceOwner {
       const valid = records.reader.validate(existing as AssetHandle, content.kind);
       if (!valid.ok) return valid;
       if (content.kind === 'terrain') {
-        const checked = prepareRuntimeTerrain(
+        const handler = getAssetDomainHandler('terrain');
+        if (handler?.prepareRuntime === undefined) return err(terrainHandlerMissingError());
+        const checked = handler.prepareRuntime(
           content,
           records.reader,
           (guid) => staged.get(guid) ?? inputs.selections.get(guid),
-        );
+        ) as Result<
+          { value: import('@forgeax/engine-types').TerrainAsset; dependencies: readonly number[] },
+          AssetError
+        >;
         if (!checked.ok) return checked;
         this.ownTerrainDerived(checked.value.value, records.reader);
       }

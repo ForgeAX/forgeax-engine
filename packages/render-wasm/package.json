@@ -11,9 +11,33 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./webgpu": {
+      "types": "./dist/webgpu.d.ts",
+      "import": "./dist/webgpu.mjs"
+    },
+    "./webgl2": {
+      "types": "./dist/webgl2.d.ts",
+      "import": "./dist/webgl2.mjs"
+    },
+    "./composer": {
+      "types": "./dist/composer.d.ts",
+      "import": "./dist/composer.mjs"
+    },
     "./pkg": {
       "types": "./pkg/render_wasm.d.ts",
       "import": "./pkg/render_wasm.js"
+    },
+    "./pkg/webgpu": {
+      "types": "./pkg/webgpu/render_wasm.d.ts",
+      "import": "./pkg/webgpu/render_wasm.js"
+    },
+    "./pkg/webgl2": {
+      "types": "./pkg/webgl2/render_wasm.d.ts",
+      "import": "./pkg/webgl2/render_wasm.js"
+    },
+    "./pkg/composer": {
+      "types": "./pkg/composer/render_wasm.d.ts",
+      "import": "./pkg/composer/render_wasm.js"
     },
     "./package.json": "./package.json",
     "./native-build": "./scripts/native-build.mjs",
@@ -33,6 +57,24 @@
     "pkg/wechat/render_wasm.d.ts",
     "pkg/wechat/render_wasm_bg.wasm",
     "pkg/wechat/render_wasm_bg.wasm.d.ts",
+    "pkg/webgpu/package.json",
+    "pkg/webgpu/provenance.json",
+    "pkg/webgpu/render_wasm.js",
+    "pkg/webgpu/render_wasm.d.ts",
+    "pkg/webgpu/render_wasm_bg.wasm",
+    "pkg/webgpu/render_wasm_bg.wasm.d.ts",
+    "pkg/webgl2/package.json",
+    "pkg/webgl2/provenance.json",
+    "pkg/webgl2/render_wasm.js",
+    "pkg/webgl2/render_wasm.d.ts",
+    "pkg/webgl2/render_wasm_bg.wasm",
+    "pkg/webgl2/render_wasm_bg.wasm.d.ts",
+    "pkg/composer/package.json",
+    "pkg/composer/provenance.json",
+    "pkg/composer/render_wasm.js",
+    "pkg/composer/render_wasm.d.ts",
+    "pkg/composer/render_wasm_bg.wasm",
+    "pkg/composer/render_wasm_bg.wasm.d.ts",
     "pkg/README.md",
     "pkg/README.zh-CN.md",
     "pkg/provenance.json",

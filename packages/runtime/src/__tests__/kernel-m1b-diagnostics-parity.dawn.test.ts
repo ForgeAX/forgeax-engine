@@ -13,6 +13,7 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -64,6 +65,7 @@ describe('Module 1 Wave M1-B: real Dawn GPU diagnostics parity on KernelCompatRe
     if (!dawnAvailable) return;
 
     const created = await createKernelCompatRenderer(null, {
+      renderPlugins: [standard3dBrowserPlugin()],
       width: 128,
       height: 96,
       staticShadowBudgetBytes: 32 * 1024 * 1024,

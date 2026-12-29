@@ -1,45 +1,45 @@
 /// <reference types="@webgpu/types" />
 import { createHash } from 'node:crypto';
+import { ensureReady } from '@forgeax/engine-render-wasm';
 import { expect, it } from 'vitest';
-import { compileShader } from '../../../../../shader-compiler/src/compile';
-import { loadEngineShaderEntries } from '../../../../../vite-plugin-shader/src/engine-inputs/load-engine-shader-entries';
+import { volumeLayer } from '../../__tests__/volume.fixture';
+import { cloudVolumeWgsl } from '../../kernel-wgsl';
 
-const PHASE_SOURCE = `
-#import forgeax_cloud::lighting::{cloud_henyey_greenstein, cloud_double_henyey_greenstein}
-@group(0) @binding(0) var<storage, read> inputs: array<vec4f>;
-@group(0) @binding(1) var<storage, read_write> outputs: array<vec4f>;
+const moduleSource = cloudVolumeWgsl(volumeLayer({ advanced: true, octaves: 2 }).material, 'main');
+const probe = `
+@group(0) @binding(28) var<storage,read> inputs:array<vec4f>;
+@group(0) @binding(29) var<storage,read_write> outputs:array<vec4f>;`;
+
+const PHASE_SOURCE = `${moduleSource}
+${probe}
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
   if id.x >= arrayLength(&inputs) { return; }
   let p = inputs[id.x];
-  outputs[id.x] = vec4f(cloud_henyey_greenstein(p.x, p.w),
-    cloud_double_henyey_greenstein(p.x, p.y, p.z, p.w), p.w, p.x);
+  outputs[id.x] = vec4f(cloud_hg(p.x,p.w),cloud_phase(p.xyz,p.w),p.w,p.x);
 }`;
 
-const OCTAVE_SOURCE = `
-#import forgeax_cloud::lighting::{cloud_optical_octaves}
-@group(0) @binding(0) var<storage, read> inputs: array<vec4f>;
-@group(0) @binding(1) var<storage, read_write> outputs: array<vec4f>;
+const OCTAVE_SOURCE = `${moduleSource}
+${probe}
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
   if id.x >= arrayLength(&inputs) / 3u { return; }
-  let medium = inputs[id.x * 3u];
-  let coefficients = inputs[id.x * 3u + 1u];
-  let flags = inputs[id.x * 3u + 2u];
-  let octaves = cloud_optical_octaves(medium.w, medium.xyz, coefficients.w,
-    coefficients.x, coefficients.y, coefficients.z, u32(flags.x), flags.y > 0.5, flags.z > 0.5);
-  for (var n = 0u; n < 3u; n += 1u) {
-    outputs[id.x * 6u + n * 2u] = vec4f(octaves[n].scatteringPerMeter, octaves[n].extinctionPerMeter);
-    outputs[id.x * 6u + n * 2u + 1u] = vec4f(octaves[n].phase, 0.0, 0.0, 0.0);
+  let medium = inputs[id.x*3u];
+  let coefficients = inputs[id.x*3u+1u];
+  let flags = inputs[id.x*3u+2u];
+  let albedo = select(medium.xyz,medium.xxx,flags.y>0.5);
+  let contribution = select(max(0.0,coefficients.x),saturate(coefficients.x),flags.z>0.5);
+  let factors = vec3f(contribution,saturate(coefficients.yz));
+  for (var n=0u; n<=u32(flags.x); n++) {
+    let scale = cloud_octave(factors,n);
+    outputs[id.x*6u+n*2u] = vec4f(medium.w*albedo*scale.x,medium.w*scale.y);
+    outputs[id.x*6u+n*2u+1u] = vec4f(mix(CLOUD_ISOTROPIC,coefficients.w,scale.z),0,0,0);
   }
 }`;
 
-async function compile(source: string, id: string) {
-  const engine = await loadEngineShaderEntries();
-  const result = await compileShader(source, { id, imports: engine.imports });
-  if (!result.ok) throw result.error;
-  return {
-    wgsl: result.value.wgsl,
-    sourceDigest: createHash('sha256').update(result.value.wgsl).digest('hex'),
-  };
+async function compile(source: string) {
+  const wasm = await ensureReady();
+  const validated = wasm.validate(wasm.parse(source));
+  validated.free();
+  return { wgsl: source, sourceDigest: createHash('sha256').update(source).digest('hex') };
 }
 
 it('compiles production optics imports without a GPU', async () => {
@@ -47,7 +47,7 @@ it('compiles production optics imports without a GPU', async () => {
     ['phase', PHASE_SOURCE],
     ['octaves', OCTAVE_SOURCE],
   ] as const) {
-    const compiled = await compile(source, `cloud-optics-${id}.wgsl`);
+    const compiled = await compile(source);
     expect(compiled.wgsl).toContain('@compute');
     process.stdout.write(
       `cloud-optics-compile ${JSON.stringify({ id, sourceDigest: compiled.sourceDigest, compiledBytes: compiled.wgsl.length })}\n`,
@@ -62,7 +62,7 @@ async function readHardware(
   rows: number,
   outputFloats: number,
 ) {
-  const compiled = await compile(source, id);
+  const compiled = await compile(source);
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter || adapter.info.isFallbackAdapter) throw new Error('Hardware GPU required');
   const timestamp = adapter.features.has('timestamp-query');
@@ -114,8 +114,8 @@ async function readHardware(
       device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: inputBuffer } },
-          { binding: 1, resource: { buffer: output } },
+          { binding: 28, resource: { buffer: inputBuffer } },
+          { binding: 29, resource: { buffer: output } },
         ],
       }),
     );

@@ -1,4 +1,5 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { testAssets } from './helpers/runtime-assets';
 // point-light-shadow.dawn.test.ts
@@ -634,6 +635,7 @@ describe('Round-2 F-3 / Issue 3: createRenderer e2e dawn (T-M5-1)', () => {
       let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
       try {
         host = await createKernelCompatRenderer(mockCanvas, {
+          renderPlugins: [standard3dBrowserPlugin()],
           outputFormat: 'rgba8unorm',
         });
       } finally {

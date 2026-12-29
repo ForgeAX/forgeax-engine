@@ -223,3 +223,25 @@ export {
 export * from './remote-fetch.js';
 export * from './storage.js';
 export { createWechatWasmHost, createWechatWgpuHost, type WechatWasmSource } from './wasm.js';
+
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+
+/** Descriptor plugin for the WeChat Mini Game platform adapter. */
+export function wechatPlatformPlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.platform.wechat',
+      displayName: 'WeChat Mini Game Platform',
+      realm: 'host',
+      capabilities: ['wechat-minigame'],
+      origin: 'engine',
+      summary: 'WeChat Mini Game lifecycle, canvas, input, audio, storage, and WASM host adapters.',
+    },
+    {
+      name: 'platform-wechat',
+      apply() {
+        // WeChat platform instances are constructed explicitly from the generated entry.
+      },
+    },
+  );
+}

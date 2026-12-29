@@ -1,7 +1,6 @@
 import {
   type BuiltCompactShadeProgram,
   buildStandardMaterial4BglWgsl,
-  buildVisibilityCompactShadeProgram,
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
@@ -9,13 +8,18 @@ import {
   packKernelMeshChannels,
   packKernelMeshVertices,
   packStandardViewTailUniforms,
-  packVisibilityDrawRows,
-  packVisibilityMeshSlices,
-  packVisibilityShadeUniform,
   packWaveETier1MaterialParams,
   resolveMaterialGroup1Plan,
   type StandardMaterialShaderBuildInput,
   StandardMaterialTextureSlot,
+  type VisibilityDrawRow,
+  type VisibilityMeshSlice,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  buildVisibilityCompactShadeProgram,
+  packVisibilityDrawRows,
+  packVisibilityMeshSlices,
+  packVisibilityShadeUniform,
   VISIBILITY_DRAW_ROW_BYTES,
   VISIBILITY_INDEX_KIND_NONE,
   VISIBILITY_INDEX_KIND_UINT16,
@@ -37,9 +41,7 @@ import {
   VISIBILITY_SHADE_BINDING_VERTEX_WORDS,
   VISIBILITY_SHADE_BINDING_VIEW_UNIFORM,
   VISIBILITY_SHADE_BINDING_WORK_ITEMS,
-  type VisibilityDrawRow,
-  type VisibilityMeshSlice,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-vis-buffer';
 import { describe, expect, it } from 'vitest';
 import { KernelViewUniform } from '../pipeline/shared-shaders.js';
 import {

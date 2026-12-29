@@ -18,6 +18,7 @@ import {
   LensFlare,
   LightFunction,
   Lines,
+  LocalExposure,
   MeshDrawParameters,
   MeshFilter,
   MeshRenderer,
@@ -39,6 +40,7 @@ import {
   SpotLight,
   Visibility,
   VolumetricCloudLayer,
+  VolumetricCloudRendering,
   VolumetricFog,
 } from '@forgeax/engine-render';
 import { GlyphText } from '@forgeax/engine-render/authoring';
@@ -47,7 +49,6 @@ import {
   getRegisteredRenderWorldExtensionRevision,
 } from '@forgeax/engine-render/internal';
 import * as pkg0 from '@forgeax/engine-scene';
-import { Terrain } from '@forgeax/engine-terrain';
 export const RENDER_WORLD_COMPONENTS: readonly Component[] = Object.freeze([
   Disabled,
   pkg0.Transform,
@@ -58,7 +59,6 @@ export const RENDER_WORLD_COMPONENTS: readonly Component[] = Object.freeze([
   pkg0.Mobility,
   pkg0.MorphWeights,
   Skin,
-  Terrain,
   AmbientOcclusion,
   Atmosphere,
   Camera,
@@ -98,7 +98,9 @@ export const RENDER_WORLD_COMPONENTS: readonly Component[] = Object.freeze([
   SpotLight,
   Visibility,
   VolumetricCloudLayer,
+  VolumetricCloudRendering,
   VolumetricFog,
+  LocalExposure,
 ] as Component[]);
 
 let cachedExtensionRev = -1;

@@ -1,5 +1,14 @@
 import { stepRetainedBytes, trimRetainedBytes } from '@forgeax/engine-assets-runtime/internal';
 import { createTaskClient, type TaskClient } from '@forgeax/engine-platform';
+import type {
+  createProfiler as createProfilerFn,
+  ProfileCapture,
+  ProfileFrameToken,
+  Profiler,
+} from '@forgeax/engine-profiler';
+
+type ProfilerOptions = Parameters<typeof createProfilerFn>[0];
+
 import {
   type FeatureTextureObservation,
   type FrameDomainObservation,
@@ -7,6 +16,7 @@ import {
   type GpuPassTimingObservation,
   type PublishedRenderFrameInput,
   querySubmittedTerrainHeight,
+  RENDER_PHASE_CATALOG,
   type RenderError,
   type Renderer,
   type RendererOperationError,
@@ -26,7 +36,7 @@ import type {
   BundlerOptions,
   RendererHostAssembly,
 } from '@forgeax/engine-render/internal/host-contract';
-import { createRhiDebugError, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
+import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import {
   type RenderPublication,
   renderPublicationBytes,
@@ -49,11 +59,12 @@ import type { EngineStartupPlan } from '../configuration-core';
 import { freezeConfiguration } from '../configuration-core';
 import {
   createRhiCapture,
+  makeRhiDebugError,
   type RhiCapture,
   type RhiRemoteCaptureCompletion,
 } from '../internal/rhi-capture';
 import { attachWorkerRendererRecorder } from '../internal/worker-renderer-recorder';
-import { DEFAULT_LEVEL_WORK_SLICE_MS } from '../levels/app-level-owner';
+import { APP_PHASE_CATALOG } from '../types';
 import { type PreparedExecutionBootstrap, prepareBootstrapEntry } from './bootstrap-entry';
 import type {
   ClosedLevelFrameSelectionReceipt,
@@ -62,6 +73,7 @@ import type {
 import { emitExecutionDiagnostic, executionDiagnosticSink } from './diagnostic-events';
 import { installCarriedGpuStub } from './gpu-stub';
 import { armLinearHdr, observeLinearHdr } from './hdr-frame-observation';
+import { DEFAULT_LEVEL_WORK_SLICE_MS } from './level-work-constants';
 import {
   createWorkerBundlerOptions,
   DEFAULT_RENDER_PIPELINE_CAPACITY,
@@ -371,6 +383,10 @@ const scope = globalThis as unknown as {
   close(): void;
 };
 let renderer: Renderer | undefined;
+let rendererShaderRegistry:
+  | Awaited<ReturnType<typeof constructWorkerRendererHost>>['assets']['shaderRegistry']
+  | undefined;
+let templateCompilerReady = false;
 let meshResidency: RenderMeshResidency | undefined;
 let closedLevelRows: RenderClosedLevelRows | undefined;
 let levelDeviceWork: RenderLevelDeviceWork | undefined;
@@ -1025,6 +1041,16 @@ async function disposeRenderResources(): Promise<unknown> {
   }
   taskClient?.dispose();
   taskClient = undefined;
+  try {
+    renderProfiler?.activeSession()?.finish();
+  } catch {}
+  renderProfilerCatalog?.();
+  renderProfilerCatalog = undefined;
+  renderProfilerRenderCatalog?.();
+  renderProfilerRenderCatalog = undefined;
+  renderProfiler = undefined;
+  renderProfileCaptureId = undefined;
+  renderProfileFrameIds = [];
   return cleanupFailure;
 }
 
@@ -1173,6 +1199,11 @@ async function receiveActiveOperation(message: RenderWorkerInput): Promise<void>
         return;
       case 'capture':
         return await receiveCapture(message);
+      case 'profile-start':
+        receiveProfileStart(message);
+        return;
+      case 'profile-finish':
+        return await receiveProfileFinish(message);
       case 'init':
         return await receiveInit(message);
     }
@@ -1267,7 +1298,7 @@ async function receiveCapture(message: CaptureMessage): Promise<void> {
       requestId: message.requestId,
       result: {
         ok: false,
-        error: createRhiDebugError('capture-unavailable', {
+        error: makeRhiDebugError('capture-unavailable', {
           stage: 'capture',
           cause: 'Render Worker recorder is disabled',
         }),
@@ -1337,6 +1368,63 @@ function recorderFrameBoundary(): void {
   captureBoundary = current.frameBoundary();
 }
 
+let renderProfiler: Profiler | undefined;
+let renderProfilerCatalog: (() => void) | undefined;
+let renderProfilerRenderCatalog: (() => void) | undefined;
+let renderProfileOriginEpochMs = 0;
+let renderProfileLastMicros = 0;
+let renderProfileCaptureId: string | undefined;
+let renderProfileFrameIds: number[] = [];
+
+function receiveProfileStart(message: Extract<RenderWorkerInput, { kind: 'profile-start' }>): void {
+  if (renderProfiler === undefined) return;
+  try {
+    renderProfiler.activeSession()?.finish();
+  } catch {}
+  renderProfileOriginEpochMs = message.originEpochMs;
+  renderProfileLastMicros = 0;
+  renderProfileCaptureId = message.captureId;
+  renderProfileFrameIds = [];
+  renderProfiler.startCapture({
+    frameLimit: message.limits.frameLimit,
+    eventLimit: Math.max(message.limits.eventLimit, message.limits.frameLimit * 64, 16_384),
+    detail: message.limits.detail ?? 'nested',
+  });
+}
+
+async function receiveProfileFinish(
+  message: Extract<RenderWorkerInput, { kind: 'profile-finish' }>,
+): Promise<void> {
+  // Drain any in-flight or queued draws so all frames issued before finish are captured.
+  try {
+    await drawing;
+  } catch {}
+  let capture: ProfileCapture | undefined;
+  if (renderProfiler !== undefined) {
+    const active = renderProfiler.activeSession();
+    const finished = active?.finish();
+    const raw = finished?.ok ? finished.value : renderProfiler.latestCapture();
+    if (raw !== undefined) {
+      const frameMap = renderProfileFrameIds;
+      const records = raw.records.map((record) => ({
+        ...record,
+        frameId: frameMap[record.frameId - 1] ?? record.frameId,
+      }));
+      capture = {
+        ...raw,
+        records,
+      };
+    }
+  }
+  renderProfileCaptureId = undefined;
+  renderProfileFrameIds = [];
+  scope.postMessage({
+    kind: 'profile-result',
+    requestId: message.requestId,
+    capture,
+  } satisfies RenderWorkerOutput);
+}
+
 function initRendererOptions(
   message: InitMessage,
   prepared: PreparedExecutionBootstrap,
@@ -1344,6 +1432,7 @@ function initRendererOptions(
   return {
     publicationSource: message.identity,
     ...(taskClient === undefined ? {} : { tasks: taskClient }),
+    ...(renderProfiler === undefined ? {} : { profiler: renderProfiler }),
     maxRenderShortSide: message.startup?.settings.rendering?.view?.maxRenderShortSide ?? 0,
     ...rendererStartupFields(message, RENDER_HOST_FIELDS),
     ...rendererStartupFields(message, [
@@ -1518,6 +1607,110 @@ function notifyKernelDeviceAdmitted(message: InitMessage, activeRenderer: Render
   });
 }
 
+function extractPreparedRenderPluginOptions(prepared: PreparedExecutionBootstrap): {
+  readonly renderPlugins?: PreparedExecutionBootstrap['renderPlugins'];
+  readonly targetCapabilities?: PreparedExecutionBootstrap['targetCapabilities'];
+} {
+  return {
+    ...(prepared.renderPlugins === undefined ? {} : { renderPlugins: prepared.renderPlugins }),
+    ...(prepared.targetCapabilities === undefined
+      ? {}
+      : { targetCapabilities: prepared.targetCapabilities }),
+  };
+}
+
+function initWorkerRenderProfiler(profilerFactory?: (options?: ProfilerOptions) => Profiler): void {
+  if (profilerFactory === undefined) {
+    renderProfiler = undefined;
+    renderProfilerCatalog = undefined;
+    renderProfilerRenderCatalog = undefined;
+    return;
+  }
+  renderProfiler = profilerFactory({
+    clock: {
+      nowMicros() {
+        const current = Math.max(
+          0,
+          Math.floor(
+            (performance.timeOrigin + performance.now() - renderProfileOriginEpochMs) * 1000,
+          ),
+        );
+        renderProfileLastMicros = Math.max(renderProfileLastMicros, current);
+        return renderProfileLastMicros;
+      },
+    },
+  });
+  const registered = renderProfiler.registerPhaseCatalog('app', APP_PHASE_CATALOG);
+  renderProfilerCatalog = registered.ok ? registered.value : undefined;
+  const registeredRender = renderProfiler.registerPhaseCatalog('render', RENDER_PHASE_CATALOG);
+  renderProfilerRenderCatalog = registeredRender.ok ? registeredRender.value : undefined;
+}
+
+function makeWorkerDeviceAdmittedHandler(
+  identity: InitMessage['identity'],
+): NonNullable<WorkerRendererHostBundlerOptions>['onDeviceAdmitted'] {
+  return ({ caps, limits }) => {
+    if (caps.backendKind !== 'webgpu' || failed || shuttingDown) return;
+    const maxSampledTexturesPerShaderStage = limits.maxSampledTexturesPerShaderStage;
+    scope.postMessage({
+      kind: 'device-admitted',
+      identity,
+      capabilities: caps,
+      ...(maxSampledTexturesPerShaderStage === undefined
+        ? {}
+        : { maxSampledTexturesPerShaderStage }),
+    });
+  };
+}
+
+async function resolveWorkerBundlerOptions(
+  message: InitMessage,
+): Promise<WorkerRendererHostBundlerOptions> {
+  const staged = stagedShaderCatalog;
+  stagedShaderCatalog = undefined;
+  const admittedShaderCatalog =
+    staged !== undefined && staged.url === message.shaderManifestUrl
+      ? await staged.ready
+      : undefined;
+  const onDeviceAdmitted =
+    message.startup?.rendering.profile.renderPath === 'forward'
+      ? makeWorkerDeviceAdmittedHandler(message.identity)
+      : undefined;
+  return {
+    ...initBundlerOptions(message),
+    ...(admittedShaderCatalog === undefined ? {} : { admittedShaderCatalog }),
+    ...(onDeviceAdmitted === undefined ? {} : { onDeviceAdmitted }),
+  };
+}
+
+function adaptConstructedWorkerRenderer(
+  message: InitMessage,
+  preparedValue: { readonly features?: unknown; readonly water?: unknown },
+  constructed: Awaited<ReturnType<typeof constructWorkerRendererHost>>,
+): { readonly activeRenderer: Renderer; readonly levelHost: PublishedLevelHost | undefined } {
+  syncRendererStartupProfileForBackend(constructed.renderer, message.startup);
+  let activeRenderer = constructed.renderer;
+  let levelHost: PublishedLevelHost | undefined;
+  if (constructed.architecture === 'kernel' && constructed.kernelHost !== undefined) {
+    const adapted = createKernelPublishedRendererAdapter({
+      baseRenderer: constructed.renderer,
+      assets: constructed.assets,
+      identity: message.identity,
+      dynamicGeometryMeshBudgetBytes: message.dynamicGeometryMeshBudgetBytes,
+      gpuDevice: constructed.gpuDevice,
+      features: preparedValue.features as never,
+      water: preparedValue.water as never,
+      ...(renderProfiler === undefined ? {} : { profiler: renderProfiler }),
+    });
+    activeRenderer = adapted.renderer;
+    levelHost = adapted.levelHost;
+  }
+  if (constructed.architecture === 'kernel') {
+    notifyKernelDeviceAdmitted(message, activeRenderer);
+  }
+  return { activeRenderer, levelHost };
+}
+
 async function receiveInit(message: InitMessage): Promise<void> {
   if (renderer !== undefined || busy) throw new Error('Duplicate Render Worker initialization');
   busy = true;
@@ -1532,6 +1725,8 @@ async function receiveInit(message: InitMessage): Promise<void> {
     message.startup,
   );
   if (!prepared.ok) throw prepared.error;
+  prepared.value.installRhiDebug?.();
+  prepared.value.installTerrainRender?.();
   recorderDeviceObserver = undefined;
   rendererBackendSelection = undefined;
   if (message.rhiCapture === true) {
@@ -1540,33 +1735,9 @@ async function receiveInit(message: InitMessage): Promise<void> {
     recorderDeviceObserver = recorder.observer;
     capture = createRhiCapture(attachment);
   }
-  const staged = stagedShaderCatalog;
-  stagedShaderCatalog = undefined;
-  const admittedShaderCatalog =
-    staged !== undefined && staged.url === message.shaderManifestUrl
-      ? await staged.ready
-      : undefined;
+  if (message.profiler === true) initWorkerRenderProfiler(prepared.value.createProfiler);
   const rendererOptions = initRendererOptions(message, prepared.value);
-  const onDeviceAdmitted: NonNullable<WorkerRendererHostBundlerOptions>['onDeviceAdmitted'] = ({
-    caps,
-    limits,
-  }) => {
-    if (caps.backendKind !== 'webgpu' || failed || shuttingDown) return;
-    const maxSampledTexturesPerShaderStage = limits.maxSampledTexturesPerShaderStage;
-    scope.postMessage({
-      kind: 'device-admitted',
-      identity: message.identity,
-      capabilities: caps,
-      ...(maxSampledTexturesPerShaderStage === undefined
-        ? {}
-        : { maxSampledTexturesPerShaderStage }),
-    });
-  };
-  const bundler: WorkerRendererHostBundlerOptions = {
-    ...initBundlerOptions(message),
-    ...(admittedShaderCatalog === undefined ? {} : { admittedShaderCatalog }),
-    ...(message.startup?.rendering.profile.renderPath !== 'forward' ? {} : { onDeviceAdmitted }),
-  };
+  const bundler = await resolveWorkerBundlerOptions(message);
   const explicitDecoderSubset =
     prepared.value.assetDecoderMode === 'explicit'
       ? (prepared.value.assetDecoders ?? [])
@@ -1581,28 +1752,17 @@ async function receiveInit(message: InitMessage): Promise<void> {
     ...(explicitDecoderSubset === undefined
       ? {}
       : { assetDecoderContributions: explicitDecoderSubset }),
+    ...extractPreparedRenderPluginOptions(prepared.value),
     water: prepared.value.water,
   });
-  let activeRenderer = constructed.renderer;
-  syncRendererStartupProfileForBackend(activeRenderer, message.startup);
-  let levelHost: PublishedLevelHost | undefined;
-  if (constructed.architecture === 'kernel' && constructed.kernelHost !== undefined) {
-    const adapted = createKernelPublishedRendererAdapter({
-      baseRenderer: constructed.renderer,
-      assets: constructed.assets,
-      identity: message.identity,
-      dynamicGeometryMeshBudgetBytes: message.dynamicGeometryMeshBudgetBytes,
-      gpuDevice: constructed.gpuDevice,
-      features: prepared.value.features,
-      water: prepared.value.water,
-    });
-    activeRenderer = adapted.renderer;
-    levelHost = adapted.levelHost;
-  }
-  if (constructed.architecture === 'kernel') {
-    notifyKernelDeviceAdmitted(message, activeRenderer);
-  }
+  const { activeRenderer, levelHost } = adaptConstructedWorkerRenderer(
+    message,
+    prepared.value,
+    constructed,
+  );
   renderer = activeRenderer;
+  rendererShaderRegistry = constructed.assets.shaderRegistry;
+  templateCompilerReady = false;
   publicationIdentity = message.identity;
   meshResidency = new RenderMeshResidency(activeRenderer, message.identity, (message) =>
     scope.postMessage(message),
@@ -1655,6 +1815,21 @@ async function receiveInit(message: InitMessage): Promise<void> {
   readyAnnounced = true;
 }
 
+// Matches IDENTITY in packages/vfx/src/render/feature/gpu-particle-publication.ts
+// without adding a runtime dependency from app execution to the VFX package.
+const VFX_GPU_PARTICLES_FEATURE_IDENTITY = 'forgeax.vfx-render.gpu-particles';
+
+function publicationNeedsTemplateCompiler(publication: DrawMessage['publication']): boolean {
+  return (
+    publication.side?.assets?.some(
+      (row) => row.materialProjection?.sourceTemplate !== undefined,
+    ) === true ||
+    publication.side?.features?.some(
+      (feature) => feature.identity === VFX_GPU_PARTICLES_FEATURE_IDENTITY,
+    ) === true
+  );
+}
+
 /** Resizes the canvas, synchronizes published features and yields; false when the turn lost admission. */
 async function prepareDrawTurn(message: DrawMessage, target: OffscreenCanvas): Promise<boolean> {
   if (message.width > 0 && message.height > 0) {
@@ -1663,6 +1838,16 @@ async function prepareDrawTurn(message: DrawMessage, target: OffscreenCanvas): P
   }
   await synchronizeFeatures(message.publication.side?.features ?? []);
   if (failed || shuttingDown) return false;
+  if (
+    !templateCompilerReady &&
+    rendererShaderRegistry !== undefined &&
+    publicationNeedsTemplateCompiler(message.publication)
+  ) {
+    const initialized = await rendererShaderRegistry.initializeMaterialTemplateCompiler();
+    if (!initialized.ok) throw initialized.error;
+    templateCompilerReady = true;
+    if (failed || shuttingDown) return false;
+  }
   // Keep this draw in the same serial drain and retain its publication
   // credit. A real older receipt may complete during this single task turn,
   // letting its existing completion/ACK wake the Engine Worker before the
@@ -1739,11 +1924,13 @@ function publishedFrameInput(
   observeGeometry: boolean,
   onFeatureSourceCompleted: NonNullable<PublishedRenderFrameInput['onFeatureSourceCompleted']>,
   onPublicationAccepted: PublishedRenderFrameInput['onPublicationAccepted'],
+  profileFrame: ProfileFrameToken | undefined,
 ): PublishedRenderFrameInput {
   let sceneIndexDemandSent = false;
   return {
     publication: adoptWorkerPublicationMaterials(message.publication),
     displayFrameId: message.frameId,
+    ...(profileFrame === undefined ? {} : { profileFrame }),
     ...(observeGeometry
       ? {
           geometryObservation: true as const,
@@ -1900,6 +2087,45 @@ async function deliverGeometryObservation(
   if (geometryRequest === geometry) geometryRequest = undefined;
 }
 
+interface DrawProfileTurn {
+  readonly frame: ProfileFrameToken | undefined;
+  end(): void;
+}
+
+function beginDrawProfileTurn(message: DrawMessage): DrawProfileTurn {
+  const activeRenderProfile =
+    renderProfiler !== undefined &&
+    message.profileFrameId !== undefined &&
+    message.profileCaptureId === renderProfileCaptureId
+      ? renderProfiler.activeSession()
+      : undefined;
+  let frame: ProfileFrameToken | undefined;
+  let drawPhaseOpen = false;
+  if (activeRenderProfile !== undefined && message.profileFrameId !== undefined) {
+    const begun = activeRenderProfile.beginFrame();
+    if (begun.ok) {
+      frame = begun.value;
+      renderProfileFrameIds.push(message.profileFrameId);
+      drawPhaseOpen = activeRenderProfile.beginPhase('app', 'renderer-draw').ok;
+    }
+  }
+  return {
+    frame,
+    end() {
+      if (drawPhaseOpen) {
+        try {
+          activeRenderProfile?.endPhase();
+        } catch {}
+      }
+      if (frame !== undefined) {
+        try {
+          activeRenderProfile?.endFrame();
+        } catch {}
+      }
+    },
+  };
+}
+
 function failDrawRecording(captureDraw: CaptureDrawTransaction | undefined, cause: unknown): void {
   if (failed || shuttingDown) return;
   failCaptureDraw(captureDraw);
@@ -1937,6 +2163,7 @@ async function receiveDraw(message: DrawMessage): Promise<void> {
     const geometrySourceMatches = matchesGeometrySource(message, geometry);
     const hdr = claimHdrRequest();
     const hdrArmFailure = armHdrObservation(frameRenderer, message, hdr);
+    const profileTurn = beginDrawProfileTurn(message);
     const input = publishedFrameInput(
       message,
       features,
@@ -1945,6 +2172,7 @@ async function receiveDraw(message: DrawMessage): Promise<void> {
         featureSourceCompletion = { completion, observations, settleReadbackFlight };
       },
       levelSelection?.apply,
+      profileTurn.frame,
     );
     const captureDraw = attachment === undefined ? undefined : { recordingGenerations: [] };
     let draw: ReturnType<Renderer['draw']> | undefined;
@@ -1957,6 +2185,7 @@ async function receiveDraw(message: DrawMessage): Promise<void> {
           : frameRenderer.draw(input);
     } finally {
       if (activeCaptureDraw === captureDraw) activeCaptureDraw = previousCaptureDraw;
+      profileTurn.end();
     }
     if (draw === undefined) return;
     if (!draw.ok) {

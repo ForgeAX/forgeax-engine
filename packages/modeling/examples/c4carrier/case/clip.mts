@@ -4,7 +4,7 @@
 import { execSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 import { CLIP_FRAMES, ELEVATE, FIRE_CYCLE, TRAIN } from '../clip.ts';
 import { check } from '../kit.ts';
 import { ELEVATION, RECOIL, TRAVERSE } from '../proportions.ts';

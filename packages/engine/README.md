@@ -41,6 +41,10 @@ guide and local skills and reports their paths in `value.onboarding.read`.
 
 Compiled TypeScript examples for consumer skills live under `examples/` (shipped inside `@forgeax/engine`). `pnpm skills:check` typechecks every example strictly against the public `@forgeax/engine/<package-directory>` facades and verifies that consumer `SKILL.md` files contain no unverified or drifted TypeScript/JavaScript code blocks.
 
+The [cloud example](examples/volumetric-clouds-builtin.ts) loads the built-in
+`EngineContent.clouds.stratocumulus` instance, attaches a cloud layer and its
+render settings, and releases both asset handles when the plugin stops.
+
 ## Import model
 
 | Import | Meaning |

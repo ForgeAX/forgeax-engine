@@ -9,6 +9,7 @@ const READBACK_COLOR_FORMATS = new Set<string>([
   'rgba8unorm-srgb',
   'bgra8unorm',
   'bgra8unorm-srgb',
+  'r16unorm',
   'r16float',
   'rg16float',
   'rgba16float',
@@ -20,7 +21,7 @@ const READBACK_COLOR_FORMATS = new Set<string>([
   'rgba32uint',
   'rgb10a2unorm',
   'rg11b10ufloat',
-] satisfies GPUTextureFormat[]);
+] satisfies readonly (GPUTextureFormat | 'r16unorm')[]);
 
 const DEPTH_FORMATS = new Set([
   'depth16unorm',

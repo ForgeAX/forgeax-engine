@@ -2,7 +2,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-ForgeaX View 的主题、设计 token 和公共 React 组件。设计来源是
+ForgeAX View 的主题、设计 token 和公共 React 组件。设计来源是
 `forgeax-codex-design-system.html` 内嵌 guide 页的
 `forgeax-tokens.json` v1.1.0，而不是文档站自身的排版 CSS。
 

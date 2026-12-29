@@ -216,3 +216,28 @@ it('frees the twin and destroys its stand-in target even when primary.free throw
   expect(twin.calls).toContain('free');
   expect(targetDestroyed).toBe(1);
 });
+
+it('copies staged buffers across separate primary and twin WASM memories without corrupting primary', () => {
+  const primaryMemory = new ArrayBuffer(1024);
+  const twinMemory = new ArrayBuffer(1024);
+  const sentinel = new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd]);
+  new Uint8Array(primaryMemory).set(sentinel, 512);
+  const primary = fakeKernel(primaryMemory, 0);
+  const twin = fakeKernel(twinMemory, 512);
+  const mirrored = mirrorWasmWgpuKernel(
+    primary as unknown as RawWasmWgpuKernel,
+    twin as unknown as RawWasmWgpuKernel,
+    () => primaryMemory,
+    { width: 4, height: 4 },
+    undefined,
+    () => twinMemory,
+  );
+  new Uint8Array(primaryMemory).set([1, 2, 3, 4], 0);
+  mirrored.raw.commit_scene_delta_len(4);
+  new Uint32Array(primaryMemory, 64, 2).set([0x11223344, 0x55667788]);
+  mirrored.raw.submit_frame_words(2, new Uint8Array([9, 8]));
+  // Primary bytes at twin's offset (512) must remain untouched.
+  expect([...new Uint8Array(primaryMemory, 512, 4)]).toEqual([...sentinel]);
+  expect(twin.committed).toEqual([[1, 2, 3, 4]]);
+  expect(twin.submitted).toEqual([{ words: [0x11223344, 0x55667788], uniforms: [9, 8] }]);
+});

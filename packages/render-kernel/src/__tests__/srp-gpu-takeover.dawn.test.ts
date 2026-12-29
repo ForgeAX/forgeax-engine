@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   createCustomFullscreenKernelFeature,
   getKernelRenderGraphCompileCount,
@@ -9,6 +10,7 @@ import {
   kernelMat4Perspective,
   packKernelMeshVertices,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 function makeQuadGeometry(halfSize: number) {
@@ -57,6 +59,7 @@ describe('Cutover #2B: Real SRP Main Pipelines Dawn GPU Execution', () => {
       hdrFormat: 'rgba8unorm',
       shadowMapSize: 256,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const quad = makeQuadGeometry(1.4);
       const smallQuad = makeQuadGeometry(0.45);
@@ -192,6 +195,7 @@ describe('Cutover #2B: Real SRP Main Pipelines Dawn GPU Execution', () => {
       headless: true,
       shadowMapSize: 256,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const quad = makeQuadGeometry(1.2);
       renderer.ensureMesh({ key: 'quad', vertices: quad.vertices, indices: quad.indices }).unwrap();

@@ -1,5 +1,5 @@
 {
-  "$description": "ForgeaX GUI design tokens v1.1.0. DTCG-style typed values and aliases extracted from the guide, plus component dimensions explicitly stated by its prose and rendered specimens. semantic.light/dark are alternative theme groups.",
+  "$description": "ForgeAX GUI design tokens v1.1.0. DTCG-style typed values and aliases extracted from the guide, plus component dimensions explicitly stated by its prose and rendered specimens. semantic.light/dark are alternative theme groups.",
   "foundation": {
     "color": {
       "neutral": {

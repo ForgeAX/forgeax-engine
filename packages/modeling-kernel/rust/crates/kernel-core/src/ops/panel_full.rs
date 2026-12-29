@@ -746,16 +746,20 @@ pub fn panel_line_full(
     let mut neighbours: BTreeSet<i32> = BTreeSet::new();
     let mut off_depth_faces = 0usize;
 
+    let clamped_offset = |nrms: &[Vec3], d: f64| -> Vec3 {
+        let limit = d.abs() * MITER_LIMIT;
+        let mut mv = plane_offset(nrms, d);
+        let reach = length(mv);
+        if reach > limit && reach > 0.0 {
+            mv = scale(mv, limit / reach);
+        }
+        mv
+    };
+
     if profile == PanelProfile::Square {
-        let limit = opts.depth * MITER_LIMIT;
         let mut targets: HashMap<i32, Vec3> = HashMap::new();
         for (&v, nrms) in &incident {
-            let mut mv = plane_offset(nrms, -opts.depth);
-            let reach = length(mv);
-            if reach > limit {
-                mv = scale(mv, limit / reach);
-            }
-            targets.insert(v, add(mesh.position(v), mv));
+            targets.insert(v, add(mesh.position(v), clamped_offset(nrms, -opts.depth)));
         }
         let planes: Vec<(Vec3, Vec3)> = strip
             .iter()
@@ -801,7 +805,7 @@ pub fn panel_line_full(
             role_of.insert(f, "lip");
         }
     } else {
-        let mut moves: Vec<(i32, Vec3)> = Vec::new();
+        let mut moves: Vec<(i32, Vec3, Vec3)> = Vec::new();
         for (&v, nrms) in &incident {
             let p = mesh.position(v);
             let u = 1.0 - across.dist(p) / half;
@@ -809,10 +813,10 @@ pub fn panel_line_full(
                 continue;
             }
             let d = -opts.depth * profile.depth_at(u);
-            moves.push((v, add(p, plane_offset(nrms, d))));
+            moves.push((v, p, clamped_offset(nrms, d)));
         }
         let in_strip: HashSet<i32> = strip.iter().copied().collect();
-        let moved_set: HashSet<i32> = moves.iter().map(|&(v, _)| v).collect();
+        let moved_set: HashSet<i32> = moves.iter().map(|&(v, _, _)| v).collect();
         for f in mesh.faces() {
             if !in_strip.contains(&f)
                 && mesh
@@ -822,9 +826,6 @@ pub fn panel_line_full(
             {
                 neighbours.insert(f);
             }
-        }
-        for &(v, q) in &moves {
-            mesh.set_position(v, q[0], q[1], q[2]);
         }
         for &f in &strip {
             role_of.insert(f, "groove");
@@ -839,6 +840,55 @@ pub fn panel_line_full(
                     role_of.insert(f, "lip");
                 }
             }
+        }
+        let apply_and_valid = |mesh: &mut EditMesh, s: f64| -> (usize, usize) {
+            for &(v, p, mv) in &moves {
+                let q = add(p, scale(mv, s));
+                mesh.set_position(v, q[0], q[1], q[2]);
+            }
+            let c = role_of
+                .keys()
+                .filter(|&&f| face_area(mesh, f) <= tolerance * tolerance)
+                .count();
+            let t = strip
+                .iter()
+                .enumerate()
+                .filter(|&(i, &f)| dot(face_normal(mesh, f), before[i]) <= 0.0)
+                .count();
+            (c, t)
+        };
+        let (c0, t0) = apply_and_valid(mesh, 1.0);
+        if c0 > 0 || t0 > 0 {
+            // Clamp V/U groove depth smoothly to the largest non-inverting scale on curved/narrow strips.
+            let mut lo = 0.0f64;
+            let mut hi = 1.0f64;
+            for _ in 0..14 {
+                let mid = 0.5 * (lo + hi);
+                let (cm, tm) = apply_and_valid(mesh, mid);
+                if cm == 0 && tm == 0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let safe_depth = opts.depth * lo;
+            if safe_depth <= tolerance * 2.0 {
+                for &(v, p, _) in &moves {
+                    mesh.set_position(v, p[0], p[1], p[2]);
+                }
+                return Err(BevelError {
+                    code: "model-degenerate",
+                    message: "every groove face keeps a non-zero area and its facing".to_string(),
+                    detail_json: format!(
+                        "{{\"collapsed\":{c0},\"turned\":{t0},\"width\":{},\"depth\":{},\"safeDepth\":{}}}",
+                        fmt_f64(opts.width),
+                        fmt_f64(opts.depth),
+                        fmt_f64(safe_depth)
+                    ),
+                    hint: Some("reduce depth or widen the panel line".to_string()),
+                });
+            }
+            let _ = apply_and_valid(mesh, lo);
         }
     }
 

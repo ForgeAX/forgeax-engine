@@ -1,5 +1,5 @@
 import { captureModels } from '@forgeax/engine-modeling/recipes';
-import { type JournalEntry, type Model, model, type SourceSite, sel } from '@forgeax/engine-modeling';
+import { type JournalEntry, type Model, model, type SourceSite, sel } from '@forgeax/engine-modeling/edit';
 import type { MeshAsset } from '@forgeax/engine/types';
 
 /** One state of the build history: the session right after one operation. */

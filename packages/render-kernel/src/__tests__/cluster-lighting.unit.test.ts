@@ -1,6 +1,7 @@
 import type {
   KernelStandardCameraInput,
   KernelStandardLightInput,
+  KernelViewUniform,
 } from '@forgeax/engine-shader/kernel-srp';
 import {
   FALLBACK_SCENE_UBO_FLOATS,
@@ -8,12 +9,16 @@ import {
   packFallbackSceneUniform,
 } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
+import { err, KernelError, ok } from '../errors.js';
+import type { DynamicTextureId } from '../handles.js';
 import {
   KERNEL_CLUSTER_HEADER_WORDS,
   KERNEL_CLUSTER_TEXTURE_WIDTH,
   KernelClusterLightingBuilder,
   resolveClusterCameraNearFar,
 } from '../pipeline/cluster-lighting.js';
+import { StandardClusterLightingController } from '../pipeline/standard-renderer-cluster.js';
+import type { StandardRendererPassHost } from '../pipeline/standard-renderer-pass-host.js';
 import { OP_SET_CLUSTER_DATA, SceneDeltaWriter } from '../scene-delta.js';
 
 function makePerspectiveReverseZ(
@@ -394,5 +399,80 @@ describe('KernelClusterLightingBuilder', () => {
       1024,
     );
     expect(unboundedStats.occupied).toBe(16 * 9 * 24);
+  });
+});
+
+describe('sampled grid for private volume pipelines', () => {
+  it.each([
+    true,
+    false,
+  ])('publishes one table per view and retries rejected uploads with scene groups=%s', (supportsScene4Bgl) => {
+    let rejected = true;
+    let uploads = 0;
+    let created = 0;
+    let released = 0;
+    const stale = new KernelError({
+      code: 'kernel-handle-invalid',
+      owner: 'test-grid',
+      expected: 'a current texture',
+      hint: 'rebuild the sampled table',
+    });
+    const host = {
+      supportsScene4Bgl,
+      assets: {
+        createDynamicTexture: () => {
+          created++;
+          return ok(11 as DynamicTextureId);
+        },
+        uploadDynamicTexture: () => {
+          uploads++;
+          return rejected ? err(stale) : ok(undefined);
+        },
+        destroyDynamicTexture: () => {
+          released++;
+          return ok(undefined);
+        },
+      },
+    } as unknown as StandardRendererPassHost;
+    const controller = new StandardClusterLightingController(host);
+    const projection = makePerspectiveReverseZ(1, 1, 0.1, 1000);
+    const camera: KernelStandardCameraInput = {
+      position: [0, 0, 0],
+      view: makeIdentityView(),
+      viewProj: projection,
+      proj: projection,
+    };
+    const point: KernelStandardLightInput = {
+      id: 1,
+      kind: 'point',
+      color: [1, 1, 1],
+      intensity: 3,
+      range: 1,
+      position: [0, 0, -10],
+    };
+    const step = (requested: boolean, light = point) => {
+      const lights = [light];
+      controller.updateForFrame({ camera, lights, width: 32, height: 32 }, 32, 32);
+      return controller.prepareVolumeGrid(requested, lights, undefined, {} as KernelViewUniform);
+    };
+    step(false).unwrap();
+    expect(created).toBe(0);
+    const fail = step(true);
+    expect(!fail.ok && fail.error).toBe(stale);
+    expect(controller.volumeLightGrid).toBeUndefined();
+    rejected = false;
+    step(true).unwrap();
+    expect(controller.volumeLightGrid?.active).toBe(true);
+    expect(controller.volumeLightGrid?.volumeWordOffset).toBeGreaterThan(0);
+    step(true).unwrap();
+    expect(uploads).toBe(2);
+    step(true, { ...point, volumetricScatteringIntensity: 0.5 }).unwrap();
+    expect(uploads).toBe(3);
+    expect(created).toBe(1);
+    step(false).unwrap();
+    expect(controller.volumeLightGrid).toBeUndefined();
+    expect(released).toBe(supportsScene4Bgl ? 1 : 0);
+    controller.dispose();
+    expect(released).toBe(1);
   });
 });

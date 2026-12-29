@@ -22,4 +22,4 @@ export {
   VOLUME_SET_BYTES,
   VOLUME_SET_FLOATS,
   VOLUME_VIEW_UBO_FLOATS,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-volumetric-fog';

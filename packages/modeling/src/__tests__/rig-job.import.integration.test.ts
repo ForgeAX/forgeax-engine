@@ -5,7 +5,7 @@ import {
   buildScriptablePack,
   createStandardAssetOutputProducerRegistry,
 } from '@forgeax/engine-import';
-import { model, rig, sel } from '@forgeax/engine-modeling';
+import { model, rig, sel } from '@forgeax/engine-modeling/edit';
 import { createMeshJobCooker, type RigJob } from '@forgeax/engine-modeling/tools';
 import { projectScriptablePackSceneComponents } from '@forgeax/engine-pack';
 import { AssetGuid } from '@forgeax/engine-pack/source';

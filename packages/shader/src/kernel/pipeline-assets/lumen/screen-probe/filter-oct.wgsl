@@ -3,8 +3,9 @@
 // - Supports both 8x8 and 16x16 octahedral probe radiance atlases (dispatched as gridW*(oct/8) x atlasH*(oct/8))
 // - 4 cardinal taps x 3 passes (expand to 12 taps ONLY when ScreenProbeMoving > 0.01 or lighting jump)
 // - Clarberg Equal-Area octahedral ray direction, MaxRadianceHitAngle = 10 deg
-// - Allows valid coplanar neighbors to fill invalid/uncovered center oct texels
-// - Supports Adaptive Screen Probes (up to 4 slots per tile)
+// - Allows valid coplanar neighbors to fill invalid/uncovered center oct texels without mutating
+//   the separate read-only sqrt-encoded ScreenProbeHitDistance (r8unorm) across all 3 passes
+// - Supports Adaptive Screen Probes (up to 16 slots per tile)
 // - Pass 2 writes directly to spOctHistWrite so post-spatial history feeds next-frame IS PDF.
 
 __FX_TPL_0__
@@ -18,8 +19,23 @@ __FX_TPL_0__
 @group(0) @binding(6) var out_sp_oct: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(7) var<storage, read> sp_adaptive_header: array<u32>;
 @group(0) @binding(8) var<storage, read> sp_adaptive_indices: array<u32>;
+@group(0) @binding(9) var t_sp_hit_dist: texture_2d<f32>;
 
-const SP_MAX_ADAPTIVE_SLOTS_PER_TILE: u32 = 4u;
+const SP_MAX_ADAPTIVE_SLOTS_PER_TILE: u32 = 16u;
+
+fn sp_tile_jitter(frame_u: u32, tile_size: i32) -> vec2<i32> {
+  let s = lumen_sobol8(frame_u);
+  return clamp(vec2<i32>(floor(s * f32(tile_size))), vec2<i32>(0), vec2<i32>(tile_size - 1));
+}
+
+// UE 5.9.0 LumenScreenProbeTracingCommon.ush:55 DecodeProbeHitDistanceForFiltering:
+// 0.0 in read-only r8unorm denotes invalid/uncovered ray (-1.0); valid values decode via sqr(encoded) * max_dist.
+fn sp_decode_hit_dist(encoded: f32, max_dist: f32) -> f32 {
+  if (encoded <= 0.0) {
+    return -1.0;
+  }
+  return encoded * encoded * max_dist;
+}
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(
@@ -67,10 +83,10 @@ fn cs_main(
   var tile_c = pc;
   if (probe_idx >= uniform_count) {
     let packed_px = sp_adaptive_tile[probe_idx - uniform_count];
-    tile_c = vec2<i32>(
-      i32((packed_px & 0xffffu) / tile_size_u),
-      i32(((packed_px >> 16u) & 0xffffu) / tile_size_u),
-    );
+    let apx = vec2<i32>(i32(packed_px & 0xffffu), i32((packed_px >> 16u) & 0xffffu));
+    let tile_size = i32(tile_size_u);
+    let tile_jit = sp_tile_jitter(frame_u, tile_size);
+    tile_c = clamp((apx - tile_jit) / tile_size, vec2<i32>(0), vec2<i32>(grid_w - 1, grid_h - 1));
   }
 
   let jit = lumen_probe_jitter(tile_c, oct_cell, frame_u);
@@ -90,10 +106,11 @@ fn cs_main(
   let expand_12 = probe_moving > 0.01 || global_fast > 0.1 || in_local_jump;
   let relax_angle = b_disocc || expand_12;
 
-  let center_valid = cs.a > 0.0005;
+  let center_hit_d = sp_decode_hit_dist(textureLoad(t_sp_hit_dist, oct_px, 0).x, max_dist);
+  let center_has_hit_dist = center_hit_d >= 0.0;
+  let center_valid = cs.a > 0.5;
   var rad_sum = select(vec3<f32>(0.0), cs.rgb, center_valid);
   var w_sum = select(0.0, 1.0, center_valid);
-  let out_hit_a = cs.a;
   var offsets = array<vec2<i32>, 12>(
     vec2<i32>(-1, 0),
     vec2<i32>(1, 0),
@@ -151,15 +168,20 @@ fn cs_main(
     if (best_pos_w <= 1e-4) {
       continue;
     }
-    let ns = textureLoad(t_sp_oct_in, best_nc * oct_i + vec2<i32>(oct_cell), 0);
-    if (ns.a <= 0.0005) {
+    let n_oct_px = best_nc * oct_i + vec2<i32>(oct_cell);
+    let ns = textureLoad(t_sp_oct_in, n_oct_px, 0);
+    if (ns.a <= 0.5) {
+      continue;
+    }
+    let n_hit_d_raw = sp_decode_hit_dist(textureLoad(t_sp_hit_dist, n_oct_px, 0).x, max_dist);
+    if (n_hit_d_raw < 0.0 && center_valid) {
       continue;
     }
     let n0 = sp_probe_hdr0[best_nidx];
     let pos_w = best_pos_w;
     var angle_w = 1.0;
-    if (!relax_angle && center_valid) {
-      let n_hit_d = min(ns.a, cs.a) * max_dist;
+    if (!relax_angle && n_hit_d_raw >= 0.0) {
+      let n_hit_d = select(n_hit_d_raw, min(n_hit_d_raw, center_hit_d), center_has_hit_dist);
       let n_hit_pos = n0.xyz + cone_dir * n_hit_d;
       let to_hit = n_hit_pos - cp;
       let to_hit_len = length(to_hit);
@@ -176,7 +198,7 @@ fn cs_main(
   }
   let filt_rad = select(vec3<f32>(0.0), rad_sum / w_sum, w_sum > 1e-4);
   let quant_rad = lumen_quantize_fp16(filt_rad, lumen_ign(vec2<f32>(oct_px), u_lumen.screen_frame.z + 17.0));
-  let final_a = select(out_hit_a, 0.002, !center_valid && w_sum > 1e-4);
-  let out_val = select(vec4<f32>(0.0), vec4<f32>(quant_rad, final_a), w_sum > 1e-4);
+  // Keep spOct.a strictly as valid flag (0.0 / 1.0); read-only t_sp_hit_dist is never mutated.
+  let out_val = select(vec4<f32>(0.0), vec4<f32>(quant_rad, 1.0), w_sum > 1e-4);
   textureStore(out_sp_oct, oct_px, out_val);
 }

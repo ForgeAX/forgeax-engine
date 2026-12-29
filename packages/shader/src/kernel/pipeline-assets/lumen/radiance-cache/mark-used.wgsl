@@ -1,6 +1,6 @@
 
-// Pass RC-1: Mark used 8-corner trilinear probe cells in rc_indir_curr around visible GBuffer surfaces
-// (UE 5.8.1 MarkRadianceProbesUsedByGBuffer / ScreenProbes).
+// Pass RC-1: Mark used 8-corner trilinear probe cells in rc_indir around visible GBuffer surfaces
+// (UE 5.9.0 MarkRadianceProbesUsedByGBuffer / MarkRadianceProbesUsedByScreenProbesCS).
 
 __FX_TPL_0__
 
@@ -64,6 +64,37 @@ fn mark_world_surface(wp: vec3<f32>, wn: vec3<f32>) {
   }
 }
 
+fn mark_camera_l0_neighborhood() {
+  let res = i32(u_rc.params0.x);
+  let o0 = vec3<i32>(round(u_rc.clipmap_origin[0].xyz));
+  let s0 = u_rc.clipmap_origin[0].w;
+  let cam_lc = vec3<i32>(floor(u_lumen.cam_pos_maxdist.xyz / s0)) - o0;
+  for (var dz = -1; dz <= 1; dz = dz + 1) {
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+      for (var dx = -1; dx <= 1; dx = dx + 1) {
+        let lc = cam_lc + vec3<i32>(dx, dy, dz);
+        if (all(lc >= vec3<i32>(0)) && all(lc < vec3<i32>(res))) {
+          rc_indir_curr[rc_indir_index(lc, 0u, u_rc.params0.x)] = RC_USED_PROBE_INDEX;
+        }
+      }
+    }
+  }
+}
+
+fn mark_placed_screen_probe(probe_idx: u32, grid_w: u32, grid_h: u32) {
+  let uniform_count = grid_w * grid_h;
+  let max_adaptive = u32(u_lumen.rc_origin0.y + 0.5);
+  let total_probes = uniform_count + min(sp_ctrl[1], max_adaptive);
+  if (probe_idx < total_probes && probe_idx < arrayLength(&sp_probe_hdr0)) {
+    let h1 = sp_probe_hdr1[probe_idx];
+    if (h1.w >= 0.5) {
+      let wp = sp_probe_hdr0[probe_idx].xyz;
+      let wn = lumen_safe_normalize(h1.xyz, vec3<f32>(0.0, 1.0, 0.0));
+      mark_world_surface(wp, wn);
+    }
+  }
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (u_rc.params2.y == 0u) {
@@ -80,37 +111,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Thread (0, 0) also marks a 3x3x3 neighborhood around camera in L0 so open-sky / close-up
   // views always retain valid near-camera probes.
   if (gid.x == 0u && gid.y == 0u) {
-    let res = i32(u_rc.params0.x);
-    let o0 = vec3<i32>(round(u_rc.clipmap_origin[0].xyz));
-    let s0 = u_rc.clipmap_origin[0].w;
-    let cam_lc = vec3<i32>(floor(u_lumen.cam_pos_maxdist.xyz / s0)) - o0;
-    for (var dz = -1; dz <= 1; dz = dz + 1) {
-      for (var dy = -1; dy <= 1; dy = dy + 1) {
-        for (var dx = -1; dx <= 1; dx = dx + 1) {
-          let lc = cam_lc + vec3<i32>(dx, dy, dz);
-          if (all(lc >= vec3<i32>(0)) && all(lc < vec3<i32>(res))) {
-            rc_indir_curr[rc_indir_index(lc, 0u, u_rc.params0.x)] = RC_USED_PROBE_INDEX;
-          }
-        }
-      }
-    }
+    mark_camera_l0_neighborhood();
   }
 
   // UE 5.9.0 MarkRadianceProbesUsedByScreenProbesCS: when Screen Probe placement has run
   // (Uniform + Adaptive), mark Radiance Cache cells directly from placed probe positions.
   if (sp_mode) {
-    let uniform_count = grid_w * grid_h;
-    let max_adaptive = u32(u_lumen.rc_origin0.y + 0.5);
-    let total_probes = uniform_count + min(sp_ctrl[1], max_adaptive);
-    let probe_idx = gid.y * grid_w + gid.x;
-    if (probe_idx < total_probes && probe_idx < arrayLength(&sp_probe_hdr0)) {
-      let h1 = sp_probe_hdr1[probe_idx];
-      if (h1.w >= 0.5) {
-        let wp = sp_probe_hdr0[probe_idx].xyz;
-        let wn = normalize(h1.xyz);
-        mark_world_surface(wp, wn);
-      }
-    }
+    mark_placed_screen_probe(gid.y * grid_w + gid.x, grid_w, grid_h);
     return;
   }
 
@@ -145,4 +152,18 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let wp = lumen_reconstruct_world(uv, depth, u_lumen.inv_view_proj);
     mark_world_surface(wp, wn);
   }
+}
+
+// Tight 1D indirect entry point for Screen Probe mode: dispatched with (ceil(totalProbes/64), 1, 1).
+@compute @workgroup_size(64, 1, 1)
+fn cs_main_sp_indirect(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (u_rc.params2.y == 0u) {
+    return;
+  }
+  let grid_w = u32(max(u_lumen.probe_grid.x, 1.0));
+  let grid_h = u32(max(u_lumen.probe_grid.y, 1.0));
+  if (gid.x == 0u) {
+    mark_camera_l0_neighborhood();
+  }
+  mark_placed_screen_probe(gid.x, grid_w, grid_h);
 }

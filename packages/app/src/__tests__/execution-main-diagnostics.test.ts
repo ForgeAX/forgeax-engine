@@ -398,8 +398,9 @@ it.each([
     frame = undefined;
   });
   const bootstrap = `data:text/javascript,${encodeURIComponent(`import { defineResource } from '${import.meta.resolve('@forgeax/engine-ecs')}';
+  import { createProfiler } from '${import.meta.resolve('@forgeax/engine-profiler')}';
   export const ObservedProfiler = defineResource('observedProfiler');
-  export default () => ({ plugins: [{
+  export default () => ({ createProfiler, plugins: [{
     name: 'observe-profiler', inject: ['world'], apply(ctx) {
       ctx.world.insertResource(ObservedProfiler, ctx.get('profiler') ?? null);
     }

@@ -4,17 +4,7 @@
   "private": false,
   "type": "module",
   "license": "Apache-2.0",
-  "sideEffects": [
-    "./src/index.ts",
-    "./src/render.ts",
-    "./src/scene.ts",
-    "./src/app.ts",
-    "./src/render/world-publication.ts",
-    "./dist/index.mjs",
-    "./dist/render.mjs",
-    "./dist/scene.mjs",
-    "./dist/app.mjs"
-  ],
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

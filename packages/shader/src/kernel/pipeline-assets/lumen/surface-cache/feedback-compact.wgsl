@@ -16,7 +16,7 @@ const FB_MAX_PROBE_STEPS: u32 = 32u;
 @group(0) @binding(0) var<uniform> u_sc_dir: ScDirectUniforms;
 @group(0) @binding(1) var<storage, read> s_cards: array<GpuCardData>;
 @group(0) @binding(2) var<storage, read> s_card_pages: array<GpuCardPageData>;
-@group(0) @binding(3) var<storage, read_write> s_page_state: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read_write> s_page_state: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> s_fb_raw: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> s_fb_hash: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> s_fb_compacted: array<atomic<u32>>;
@@ -162,10 +162,21 @@ fn cs_compact_feedback_hash(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (res_lvl_x >= 3u && card_page_idx < arrayLength(&s_card_pages)) {
         let page = s_card_pages[card_page_idx];
         let state_slot = page.temporal.x;
-        if (state_slot < arrayLength(&s_page_state)) {
+        if (state_slot < (arrayLength(&s_page_state) >> 3u)) {
+          let z_word_idx = (state_slot * 2u) * 4u + 2u;
           let frame_u16 = max(u_sc_dir.params0.x & 0xffffu, 1u);
-          let old_z = s_page_state[state_slot].z;
-          s_page_state[state_slot].z = (old_z & 0xffffu) | (frame_u16 << 16u);
+          var old_z = atomicLoad(&s_page_state[z_word_idx]);
+          loop {
+            let next_z = (old_z & 0xffffu) | (frame_u16 << 16u);
+            if (next_z == old_z) {
+              break;
+            }
+            let res = atomicCompareExchangeWeak(&s_page_state[z_word_idx], old_z, next_z);
+            if (res.exchanged) {
+              break;
+            }
+            old_z = res.old_value;
+          }
         }
       }
     }

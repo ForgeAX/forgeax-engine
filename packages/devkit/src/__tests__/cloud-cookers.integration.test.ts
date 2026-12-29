@@ -12,9 +12,9 @@ const roots: string[] = [];
 const packageId = '019a50a5-0000-7000-8000-000000000001';
 const guid = AssetGuid.format(AssetGuid.derive(definePackageId(packageId), 'cloud'));
 const parameters = { density: { kind: 'scalar', unit: 'm^-1', default: 0.00012 } };
-const source = { version: 1, model: { kind: 'program', source: 'cloud.wgsl' }, parameters };
-const program = `fn evaluateCloudMedium(context: CloudMediumContext, parameters: CloudParameters) -> CloudMediumSample {
-  return CloudMediumSample(parameters.density, vec3f(0.8), vec3f(0.0), 1.0);
+const source = { version: 2, source: 'cloud.wgsl', parameters };
+const program = `fn evaluateVolume(context: VolumeContext, parameters: VolumeParameters, d: vec4f) -> VolumeSample {
+  return VolumeSample(vec3f(parameters.density), vec3f(0.8), vec3f(0.0), 1.0);
 }`;
 
 async function fixture() {
@@ -83,8 +83,8 @@ it('cooks the shipped Render example in the ordinary dev host without a project 
     const assets = content.source.assets;
     expect(assets.cloud?.payload).toMatchObject({
       variants: [
-        { staticValues: { detail: false }, renderer: expect.any(Object) },
-        { staticValues: { detail: true }, renderer: expect.any(Object) },
+        { staticValues: { detail: false }, programDigest: expect.any(String) },
+        { staticValues: { detail: true }, programDigest: expect.any(String) },
       ],
     });
     const materialGuid = AssetGuid.format(AssetGuid.derive(definition.packageId, 'cloud'));
@@ -108,7 +108,7 @@ it('publishes cloud material and instance artifacts through the ordinary Pack pr
         kind: 'cloud-material-instance',
         execution: 'cooked',
         source: {
-          version: 1,
+          version: 2,
           material: guid,
           parameters,
           overrides: { density: 0.0002 },
@@ -120,8 +120,8 @@ it('publishes cloud material and instance artifacts through the ordinary Pack pr
   });
   if (!('assets' in content.source)) throw new Error('Expected direct Pack');
   const material = content.source.assets.cloud;
-  expect(material?.payload).toMatchObject({ variants: [{ renderer: expect.any(Object) }] });
-  expect(Object.keys(material?.artifacts ?? {})).toEqual(['renderer-0.wgsl', 'program-0.wgsl']);
+  expect(material?.payload).toMatchObject({ variants: [{ programDigest: expect.any(String) }] });
+  expect(Object.keys(material?.artifacts ?? {})).toEqual(['volume-0.wgsl']);
   expect(content.source.assets.instance?.refs).toContain(guid);
   expect(content.source.assets.instance?.payload).toMatchObject({ overrides: { density: 0.0002 } });
 });
@@ -149,8 +149,8 @@ it('cooks the built-in EngineContent volumetric clouds pack with both detail var
   const materialGuid = AssetGuid.format(AssetGuid.derive(definition.packageId, 'cloud/simple'));
   expect(assets['cloud/simple']?.payload).toMatchObject({
     variants: [
-      { staticValues: { detail: false }, renderer: expect.any(Object) },
-      { staticValues: { detail: true }, renderer: expect.any(Object) },
+      { staticValues: { detail: false }, programDigest: expect.any(String) },
+      { staticValues: { detail: true }, programDigest: expect.any(String) },
     ],
   });
   for (const preset of ['cumulus', 'stratocumulus', 'overcast', 'wispy']) {
@@ -176,16 +176,14 @@ it('recooks WGSL-only edits and reads a supplied source snapshot for every shade
   const first = await captured.cook(input);
   const wgsl = resolve(root, 'cloud.wgsl');
   expect(first.sourceDependencies).toContain(wgsl);
-  expect(
-    [...inputs.keys()].some((path) => path.replaceAll('\\', '/').endsWith('cloud/medium.wgsl')),
-  ).toBe(true);
+  expect([...inputs.keys()]).toEqual([wgsl]);
   await writeFile(wgsl, program.replace('vec3f(0.8)', 'vec3f(0.4)'));
   expect((await captured.cook(input)).inputFingerprint).toBe(first.inputFingerprint);
   const [current] = createDefaultCloudCookers();
   const changed = await current.cook(input);
   expect(changed.inputFingerprint).not.toBe(first.inputFingerprint);
-  expect(changed.artifacts['renderer-0.wgsl']?.bytes).not.toEqual(
-    first.artifacts['renderer-0.wgsl']?.bytes,
+  expect(changed.artifacts['volume-0.wgsl']?.bytes).not.toEqual(
+    first.artifacts['volume-0.wgsl']?.bytes,
   );
 });
 
@@ -195,7 +193,7 @@ it('rejects missing, invalid and symlink-escaped sources without hiding the orig
   const input = { guid, sourcePath, source };
   await rm(resolve(root, 'cloud.wgsl'));
   await expect(cooker.cook(input)).rejects.toThrow('ENOENT');
-  await writeFile(resolve(root, 'cloud.wgsl'), 'fn evaluateCloudMedium(');
+  await writeFile(resolve(root, 'cloud.wgsl'), 'fn evaluateVolume(');
   await expect(cooker.cook(input)).rejects.toThrow('cloud-program-invalid');
   const outside = await fixture();
   await rm(resolve(root, 'cloud.wgsl'));

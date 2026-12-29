@@ -218,13 +218,13 @@ struct View {
   // Renderer-owned texel-snapped cloud shadow projection. The map itself is
   // group(0) bindings 16/17; these lanes carry its world-space basis and
   // bounded range/validity so every receiver can sample by world position.
-  cloudShadowOrigin : vec4<f32>, // xyz projection origin, w cloud base height or UE reference far depth
-  cloudShadowRight : vec4<f32>, // xyz projection right, w legacy thickness or Beer-map atmosphere strength
+  cloudShadowOrigin : vec4<f32>, // xyz projection origin, w projection far depth
+  cloudShadowRight : vec4<f32>, // xyz projection right, w atmosphere strength
   cloudShadowUp : vec3<f32>,
   // Sun disc sin(half angle) = sin(0.5 * radians(DirectionalLight.sourceAngle)); 0 = point light.
   // Reuses the former cloudShadowUp.w padding lane (float 251), layout unchanged.
   sunSourceRadius : f32,
-  cloudShadowProjection : vec4<f32>, // w: legacy 0, bounded Beer 1, UE clamp Beer 2
+  cloudShadowProjection : vec4<f32>, // width, strength, disabled, reserved
   clippingPlanes : array<vec4<f32>, 6>,
   clippingControl : vec4<f32>,
   // Analytic height fog shared by the opaque fog pass and translucent writers.
@@ -490,10 +490,6 @@ fn view_atmosphere_affects_height_fog(v: View) -> bool {
 
 fn view_atmosphere_aerial_enabled(v: View) -> bool {
   return (u32(v.atmosphereControl.w) & 1u) != 0u;
-}
-
-fn view_atmosphere_ue5(control: vec4<f32>) -> bool {
-  return (u32(control.w) & 4u) != 0u;
 }
 
 fn view_atmosphere_light_enabled(v: View) -> bool {
@@ -967,7 +963,6 @@ fn applyLodCoverage(position : vec2<f32>, fade : f32) {
 @group(0) @binding(20) var atmosphereAerialLuminance: texture_3d<f32>;
 @group(0) @binding(21) var atmosphereAerialTransmittance: texture_3d<f32>;
 @group(0) @binding(23) var atmosphereDistantSkyLight: texture_2d<f32>;
-@group(0) @binding(25) var<storage, read> atmosphereDistantSkyBuffer: vec4f;
 #endif
 
 // Surface direct-light matching is independent of camera visibility and casting.

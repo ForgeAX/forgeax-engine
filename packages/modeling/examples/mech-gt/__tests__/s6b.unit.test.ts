@@ -1,4 +1,4 @@
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import parts from '../parts.json' with { type: 'json' };
 import { buildS3Mech, mechSegments } from '../s3-rough';

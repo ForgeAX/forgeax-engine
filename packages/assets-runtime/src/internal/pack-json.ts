@@ -1,4 +1,4 @@
-import { decodeDocumentText } from '@forgeax/engine-codec';
+import { decodeDocumentText } from '@forgeax/engine-codec/zstd';
 
 // Capture optional platform methods without consulting function.call.
 // The fast path assumes standard platform Body semantics, not arbitrary polyfills.

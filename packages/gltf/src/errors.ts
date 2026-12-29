@@ -67,7 +67,11 @@ export interface GltfLodInvalidDetail {
 }
 
 export interface GltfMaterialTransmissionInvalidDetail {
-  readonly extension: 'KHR_materials_transmission' | 'KHR_materials_ior' | 'KHR_materials_volume';
+  readonly extension:
+    | 'KHR_materials_transmission'
+    | 'KHR_materials_ior'
+    | 'KHR_materials_volume'
+    | 'KHR_materials_dispersion';
   readonly field: string;
   readonly reason: 'type' | 'range' | 'non-finite' | 'blend';
   readonly actual?: unknown;

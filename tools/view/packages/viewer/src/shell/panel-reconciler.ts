@@ -5,7 +5,10 @@ import { shellBottomPosition } from './panel-transfer.ts';
 type ReconcileOptions = {
   titleFor?: (claim: PanelClaim) => string;
   attach?: (id: string, anchor?: HTMLElement) => void;
+  onClosePanel?: (id: string) => void;
   preservePanelIds?: Pick<ReadonlySet<string>, 'has'>;
+  closedPanelIds?: Pick<ReadonlySet<string>, 'has'>;
+  forceReset?: boolean;
   shellBottom?: boolean;
   availableWidth?: number;
   availableHeight?: number;
@@ -47,11 +50,16 @@ export function isPanelClosable(claim: PanelClaim | null | undefined) {
   return claim?.closable !== false;
 }
 
-function dockPanelParams(claim: PanelClaim, attach: (id: string, anchor?: HTMLElement) => void) {
+function dockPanelParams(
+  claim: PanelClaim,
+  attach: (id: string, anchor?: HTMLElement) => void,
+  onClosePanel?: (id: string) => void,
+) {
   const id = panelId(claim);
   return {
     id,
     attach,
+    ...(onClosePanel === undefined ? {} : { onClosePanel }),
     layoutDock: layoutDock(claim),
     ...(claim.titleKey === undefined ? {} : { titleKey: claim.titleKey }),
     ...(isPanelClosable(claim) ? {} : { closable: false }),
@@ -171,20 +179,24 @@ export function reconcileDockPanels(
   {
     titleFor = (claim) => claim.titleKey ?? panelId(claim),
     attach = () => {},
+    onClosePanel,
     preservePanelIds = NO_PRESERVED_PANELS,
+    closedPanelIds = NO_PRESERVED_PANELS,
+    forceReset = false,
     shellBottom = false,
     availableWidth,
     availableHeight,
   }: ReconcileOptions = {},
 ) {
-  const activeIds = new Set(claims.map(panelId));
+  const visibleClaims = claims.filter((claim) => !closedPanelIds.has(panelId(claim)));
+  const activeIds = new Set(visibleClaims.map(panelId));
   for (const panel of [...api.panels]) {
-    if (!activeIds.has(panel.id) && !preservePanelIds.has(panel.id)) panel.api.close();
+    if ((forceReset || !activeIds.has(panel.id)) && !preservePanelIds.has(panel.id)) panel.api.close();
   }
   // Retirement is immediate, but initial fractions need a visible extent.
   if ((availableWidth !== undefined && availableWidth <= 0) || (availableHeight !== undefined && availableHeight <= 0)) return;
   const signature = panelLayoutSignature(claims);
-  if (layoutSignatures.get(api) !== signature && api.panels.length > 0) {
+  if (!forceReset && layoutSignatures.get(api) !== signature && api.panels.length > 0) {
     const pagePanelIds = new Set(claims.filter(claim => claim.home.kind === 'page').map(panelId));
     for (const panel of [...api.panels]) {
       if (pagePanelIds.has(panel.id) && !preservePanelIds.has(panel.id)) panel.api.close();
@@ -194,11 +206,19 @@ export function reconcileDockPanels(
 
   const anchors = new Map<PanelLayout['dock'], string>();
   const emptyGroup = emptyGridGroup(api);
-  let centerAnchor = claims
+  let centerAnchor = visibleClaims
     .filter((claim): claim is PagePanelClaim => isPagePanelClaim(claim) && claim.layout.dock === 'fill')
     .map(panelId)
     .find((id) => isGridPanel(api, id));
-  for (const claim of orderedClaims(claims)) {
+  const sortedVisibleClaims = orderedClaims(visibleClaims);
+  for (const claim of sortedVisibleClaims) {
+    const id = panelId(claim);
+    if (isPagePanelClaim(claim) && isGridPanel(api, id)) {
+      if (!centerAnchor && claim.layout.dock === 'fill') centerAnchor = id;
+      if (!anchors.has(claim.layout.dock)) anchors.set(claim.layout.dock, id);
+    }
+  }
+  for (const claim of sortedVisibleClaims) {
     const id = panelId(claim);
     const existing = api.getPanel(id);
     if (existing) {
@@ -215,10 +235,12 @@ export function reconcileDockPanels(
         const nextClosable = isPanelClosable(claim) ? undefined : false;
         const closableChanged = (current.closable === false) !== (nextClosable === false);
         const titleKeyChanged = claim.titleKey !== current.titleKey;
-        if (closableChanged || titleKeyChanged) {
+        const closeHandlerChanged = current.onClosePanel !== onClosePanel;
+        if (closableChanged || titleKeyChanged || closeHandlerChanged) {
           existing.api.updateParameters({
             ...current,
             ...(claim.titleKey === undefined ? {} : { titleKey: claim.titleKey }),
+            ...(onClosePanel === undefined ? {} : { onClosePanel }),
             closable: nextClosable,
           });
         }
@@ -242,7 +264,7 @@ export function reconcileDockPanels(
       id,
       component: 'slot',
       title: titleFor(claim),
-      params: dockPanelParams(claim, attach),
+      params: dockPanelParams(claim, attach, onClosePanel),
       position,
       ...(position && position.direction === 'within' && 'referencePanel' in position ? { inactive: true } : {}),
       ...(horizontalSize === undefined || !['left', 'right', 'right-bottom'].includes(dock ?? '') || position?.direction === 'below'

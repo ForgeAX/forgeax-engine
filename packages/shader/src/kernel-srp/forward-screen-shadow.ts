@@ -15,7 +15,7 @@ import {
   WGSL_FORWARD_DIRECTIONAL_SHADOW_ROUTE_A,
   WGSL_FORWARD_SCREEN_SHADOW_RECEIVER,
   WGSL_FORWARD_SHADOW_PROJECTION,
-} from '../kernel/index.js';
+} from '../kernel/forward-screen-shadow-wgsl.js';
 
 export {
   buildForwardDepthPrepassCustomWgsl,
@@ -1936,6 +1936,7 @@ export function addForwardScreenShadowProjectionPass(
         frame.width,
         frame.height,
         frame.renderScale,
+        frame.fixedSceneScale,
       );
       const drawDirectional = cfg.directional || cfg.contact || cfg.ambientOcclusion;
       if (drawDirectional) {

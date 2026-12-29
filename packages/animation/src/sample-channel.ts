@@ -45,7 +45,7 @@ export function sampleChannelAt(
     const key = time <= (input[0] as number) ? 0 : lastIdx;
     return copyKey(output, (cubic ? key * 3 + 1 : key) * elementCount, elementCount, result);
   }
-  const prev = bracketStart(input, time);
+  const prev = bracketStart(input, clock);
   const next = prev + 1;
   const prevBase = (cubic ? prev * 3 + 1 : prev) * elementCount;
   if (interpolation === 'STEP') return copyKey(output, prevBase, elementCount, result);
@@ -70,8 +70,9 @@ function copyKey(
   return result;
 }
 
-/** Largest key index whose time is <= `time`, for a time strictly inside the keys. */
-function bracketStart(input: ArrayLike<number>, time: number): number {
+/** Largest key index whose time is <= `clock[0]`, for a time strictly inside the keys. */
+function bracketStart(input: ArrayLike<number>, clock: Float64Array): number {
+  const time = clock[0] as number;
   let lo = 0;
   let hi = input.length - 1;
   while (hi - lo > 1) {
@@ -122,19 +123,26 @@ function slerpKeys(
   nextBase: number,
   result: number[],
 ): number[] {
+  let source = output;
+  let pBase = prevBase;
+  let nBase = nextBase;
+  if (result.length !== 4 || prevBase + 4 > output.length || nextBase + 4 > output.length) {
+    loadKeyQuat(output, prevBase, result.length, 0);
+    loadKeyQuat(output, nextBase, result.length, 4);
+    source = keys;
+    pBase = 0;
+    nBase = 4;
+    result.length = 4;
+  }
   const alpha = bracket[0] as number;
-  const width = result.length;
-  loadKeyQuat(output, prevBase, width, 0);
-  loadKeyQuat(output, nextBase, width, 4);
-  const px = keys[0] as number,
-    py = keys[1] as number,
-    pz = keys[2] as number,
-    pw = keys[3] as number;
-  let nx = keys[4] as number,
-    ny = keys[5] as number,
-    nz = keys[6] as number,
-    nw = keys[7] as number;
-  result.length = 4;
+  const px = source[pBase] as number;
+  const py = source[pBase + 1] as number;
+  const pz = source[pBase + 2] as number;
+  const pw = source[pBase + 3] as number;
+  let nx = source[nBase] as number;
+  let ny = source[nBase + 1] as number;
+  let nz = source[nBase + 2] as number;
+  let nw = source[nBase + 3] as number;
   let dot = px * nx + py * ny + pz * nz + pw * nw;
   if (dot < 0) {
     nx = -nx;

@@ -1,6 +1,6 @@
 **语言**：[English](SKILL.md) · **简体中文**
 
-# 打开 ForgeaX View
+# 打开 ForgeAX View
 
 使用已安装的 Engine CLI。在游戏根目录运行，或传入游戏的绝对路径。
 

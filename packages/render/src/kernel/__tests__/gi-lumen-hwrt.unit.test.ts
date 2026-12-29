@@ -20,6 +20,7 @@ import {
   type TextureId,
   validateRenderProfile,
 } from '@forgeax/engine-render-kernel';
+import { standard3dPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it, vi } from 'vitest';
 import { EcsAutowireSync, resolveKernelHwrtCapability } from '../../bridge/feature-syncers';
@@ -273,7 +274,9 @@ describe('StandardProfile.gi validation, freezing, and quality scaling', () => {
       maxReflectionRoughness: 0.25,
       maxReflectionBounces: 1,
       lightingMode: 'surface-cache',
-      secondaryReflectionsAllowed: false,
+      // UE 5.9.0 High (@2) allows Single-Layer Water reflections (while keeping Front-Layer disabled).
+      secondaryReflectionsAllowed: true,
+      reflFrontLayerEnable: false,
       rtSkinningEnabled: true,
       maxDynamicBlasUpdatesPerFrame: 0,
     });
@@ -361,6 +364,8 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
   it('exposes one constant sky color and honors physical sky intensity edits', () => {
     const { kernel } = createMockKernel({ backendKind: 'rust-wgpu-wasm' });
     const host = createKernelRenderHost(kernel, {
+      renderPlugins: [standard3dPlugin()],
+      targetCapabilities: ['webgpu', 'ray-query'],
       headless: true,
       autoSyncEcsFeatures: false,
     }).unwrap();
@@ -387,7 +392,11 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
 
   it('reads the selected Skylight once for extraction, feature sync and resource binding', () => {
     const { kernel } = createMockKernel({ backendKind: 'rust-wgpu-wasm' });
-    const host = createKernelRenderHost(kernel, { headless: true }).unwrap();
+    const host = createKernelRenderHost(kernel, {
+      renderPlugins: [standard3dPlugin()],
+      targetCapabilities: ['webgpu', 'ray-query'],
+      headless: true,
+    }).unwrap();
     const world = createBasicWorld();
     const queries = vi.spyOn(world, 'query');
     try {
@@ -406,6 +415,8 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
       supportsSceneAccel: false,
     });
     const host = createKernelRenderHost(kernel, {
+      renderPlugins: [standard3dPlugin()],
+      targetCapabilities: ['webgpu', 'ray-query'],
       headless: true,
       gi: { mode: 'lumen-hwrt', gather: 'screen-probe' },
     }).unwrap();
@@ -456,6 +467,8 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
       supportsSceneAccel: true,
     });
     const host = createKernelRenderHost(kernel, {
+      renderPlugins: [standard3dPlugin()],
+      targetCapabilities: ['webgpu', 'ray-query'],
       headless: true,
       gi: { mode: 'lumen-hwrt', gather: 'screen-probe' },
     }).unwrap();
@@ -525,7 +538,11 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
       supportsSceneAccel: true,
     });
     tracker.failLumenShader = true;
-    const host = createKernelRenderHost(kernel, { headless: true }).unwrap();
+    const host = createKernelRenderHost(kernel, {
+      renderPlugins: [standard3dPlugin()],
+      targetCapabilities: ['webgpu', 'ray-query'],
+      headless: true,
+    }).unwrap();
 
     try {
       const res = host.setGiConfig({ mode: 'lumen-hwrt', gather: 'screen-probe' });
@@ -633,7 +650,7 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
     expect(diag.error).toContain('native-tlas-unavailable');
   });
 
-  it('validates maxReflectionBounces as 1 | 2 in StandardLumenHwrtGi profiles', () => {
+  it('validates maxReflectionBounces as integer 1..64 in StandardLumenHwrtGi profiles', () => {
     expect(
       validateRenderProfile({
         ...DEFAULT_STANDARD_PROFILE,
@@ -649,16 +666,42 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
     expect(
       validateRenderProfile({
         ...DEFAULT_STANDARD_PROFILE,
-        gi: { mode: 'lumen-hwrt', maxReflectionBounces: 3 as unknown as 2 },
+        gi: { mode: 'lumen-hwrt', maxReflectionBounces: 8 },
+      }),
+    ).toBeUndefined();
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        gi: { mode: 'lumen-hwrt', maxReflectionBounces: 64 },
+      }),
+    ).toBeUndefined();
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        gi: { mode: 'lumen-hwrt', maxReflectionBounces: 0 },
+      }),
+    ).toContain('maxReflectionBounces');
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        gi: { mode: 'lumen-hwrt', maxReflectionBounces: 65 },
       }),
     ).toContain('maxReflectionBounces');
   });
 
-  it('exposes surface-cache-card-placement and surface-cache-cards-3d viewport output modes', () => {
+  it('exposes surface-cache and lumen overview viewport output modes', () => {
     expect(isViewportOutputMode('surface-cache-card-placement')).toBe(true);
     expect(isViewportOutputMode('surface-cache-cards-3d')).toBe(true);
+    expect(isViewportOutputMode('lumen-overview')).toBe(true);
+    expect(isViewportOutputMode('lumen-performance-overview')).toBe(true);
     const ext = createViewportOutputExtension('surface-cache-card-placement');
     expect(ext.getMode()).toBe('surface-cache-card-placement');
+    ext.setMode('surface-cache-cards-3d');
+    expect(ext.getMode()).toBe('surface-cache-cards-3d');
+    ext.setMode('lumen-overview');
+    expect(ext.getMode()).toBe('lumen-overview');
+    ext.setMode('lumen-performance-overview');
+    expect(ext.getMode()).toBe('lumen-performance-overview');
     ext.setMode('surface-cache-cards-3d');
     expect(ext.getMode()).toBe('surface-cache-cards-3d');
     const resolved = ext.resolveView({
@@ -679,6 +722,8 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
       supportsSceneAccel: true,
     });
     const host = createKernelRenderHost(kernel, {
+      renderPlugins: [standard3dPlugin()],
+      targetCapabilities: ['webgpu', 'ray-query'],
       headless: true,
       gi: { mode: 'lumen-hwrt', gather: 'screen-probe' },
     }).unwrap();
@@ -769,6 +814,8 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
       },
     };
     const host = createKernelRenderHost(kernelWithCull, {
+      renderPlugins: [standard3dPlugin()],
+      targetCapabilities: ['webgpu', 'ray-query'],
       headless: true,
       autoSyncEcsFeatures: false,
     }).unwrap();

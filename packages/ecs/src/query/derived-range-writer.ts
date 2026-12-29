@@ -350,7 +350,9 @@ export function createDerivedRangeWriter<R extends Component, C extends Componen
         } catch (cause) {
           return failPublication(cause, previousEpoch, reservedEpoch, ':publish');
         } finally {
-          for (const bindingIndex of touchedBindings) changedCounts[bindingIndex] = 0;
+          for (let index = 0; index < touchedBindings.length; index++) {
+            changedCounts[touchedBindings[index] as number] = 0;
+          }
           touchedBindings.length = 0;
         }
       } finally {

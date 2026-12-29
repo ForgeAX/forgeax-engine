@@ -10,6 +10,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
@@ -57,6 +58,28 @@ const DEFAULT_LABELS: PageTabStripLabels = {
   contextCloseOthers: '关闭其他',
   contextCloseToRight: '关闭右侧',
 };
+
+/** Ensure the active tab — including its trailing close button — sits completely within the scroll viewport. */
+export function ensureActiveTabVisible(list: HTMLElement | null, activePageId: string | null) {
+  if (!list || !activePageId) return;
+  const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(activePageId)
+    : activePageId.replaceAll('"', '\\"');
+  const tab = list.querySelector<HTMLElement>(`[data-page-id="${escaped}"]`);
+  if (!tab) return;
+  const margin = 4;
+  const tabLeft = tab.offsetLeft;
+  const tabRight = tabLeft + tab.offsetWidth;
+  if (list.clientWidth > 0 && tab.offsetWidth > 0) {
+    if (tabRight > list.scrollLeft + list.clientWidth) {
+      list.scrollLeft = Math.max(0, tabRight - list.clientWidth + margin);
+    } else if (tabLeft < list.scrollLeft) {
+      list.scrollLeft = Math.max(0, tabLeft - margin);
+    }
+    return;
+  }
+  tab.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+}
 
 function classes(...names: Array<string | false | null | undefined>) {
   return names.filter(Boolean).join(' ');
@@ -128,22 +151,22 @@ export function PageTabStrip({
   const overflowMenu = useAnchoredMenu(overflowButtonRef);
   const menuId = useId();
 
-  useEffect(() => {
-    if (!activePageId) return;
-    listRef.current
-      ?.querySelector(`[data-page-id="${CSS.escape(activePageId)}"]`)
-      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [activePageId]);
+  useLayoutEffect(() => {
+    ensureActiveTabVisible(listRef.current, activePageId);
+  }, [activePageId, pages, overflowing]);
 
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
-    const measure = () => setOverflowing(el.scrollWidth - el.clientWidth > 1);
+    const measure = () => {
+      setOverflowing(el.scrollWidth - el.clientWidth > 1);
+      ensureActiveTabVisible(el, activePageId);
+    };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [pages.length]);
+  }, [activePageId, pages]);
 
   useEffect(() => {
     const end = () => {
@@ -238,16 +261,10 @@ export function PageTabStrip({
 
   const overflowMenuItems: MenuItem[] = pages.map((page) => {
     const Icon = page.icon ?? iconForPage({ typeId: page.typeId, ...(page.resourcePath === undefined ? {} : { resourcePath: page.resourcePath }) });
-    const mark = activePageId === page.id ? '●' : '○';
     const label = page.dirty ? `${page.title} *` : page.title;
     return {
       id: page.id,
-      label: (
-        <>
-          <span className="fx-page-tab-menu__mark">{mark}</span>
-          <span className="fx-page-tab-menu__label">{label}</span>
-        </>
-      ),
+      label: <span className="fx-page-tab-menu__label">{label}</span>,
       icon: <Icon className="fx-icon" aria-hidden />,
       selected: activePageId === page.id,
       onSelect: () => onSelect(page.id),

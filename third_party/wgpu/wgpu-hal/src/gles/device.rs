@@ -24,6 +24,8 @@ type ShaderStage<'a> = (
 type NameBindingMap = FastHashMap<String, (super::BindingRegister, u8)>;
 
 struct CompilationContext<'a> {
+    #[cfg(target_os = "android")]
+    can_mirror: &'a mut bool,
     layout: &'a super::PipelineLayout,
     sampler_map: &'a mut super::SamplerBindMap,
     name_binding_map: &'a mut NameBindingMap,
@@ -445,6 +447,14 @@ impl super::Device {
 
             log::debug!("Naga generated shader:\n{output}");
 
+            #[cfg(target_os = "android")]
+            if naga_stage == naga::ShaderStage::Fragment {
+                *context.can_mirror = super::presentation::can_mirror(
+                    &module,
+                    entry_point_index,
+                    info.get_entry_point(entry_point_index),
+                );
+            }
             context.consume_reflection(
                 gl,
                 &module,
@@ -551,6 +561,8 @@ impl super::Device {
         let mut has_stages = wgt::ShaderStages::empty();
         let mut shaders_to_delete = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
         let mut clip_distance_count = 0;
+        #[cfg(target_os = "android")]
+        let mut can_mirror = false;
 
         for &(naga_stage, stage) in &shaders {
             has_stages |= map_naga_stage(naga_stage);
@@ -565,6 +577,8 @@ impl super::Device {
                 immediates_items: pc_item,
                 multiview_mask,
                 clip_distance_count: &mut clip_distance_count,
+                #[cfg(target_os = "android")]
+                can_mirror: &mut can_mirror,
             };
 
             let shader = Self::create_shader(gl, naga_stage, stage, context, program)?;
@@ -665,6 +679,8 @@ impl super::Device {
         };
 
         Ok(Arc::new(super::PipelineInner {
+            #[cfg(target_os = "android")]
+            can_mirror,
             program,
             sampler_map,
             first_instance_location,
@@ -1174,6 +1190,8 @@ impl crate::Device for super::Device {
                 super::TextureInner::Renderbuffer { raw, .. } => {
                     unsafe { gl.delete_renderbuffer(raw) };
                 }
+                #[cfg(target_os = "android")]
+                super::TextureInner::AndroidWindow(_) => {}
                 super::TextureInner::DefaultRenderbuffer => {}
                 super::TextureInner::Texture { raw, .. } => {
                     unsafe { gl.delete_texture(raw) };

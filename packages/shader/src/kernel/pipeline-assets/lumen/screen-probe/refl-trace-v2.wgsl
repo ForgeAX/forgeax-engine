@@ -27,6 +27,8 @@ __FX_TPL_1__
 // Bound only by cs_main_tiled (pruned from cs_main auto-BGL for full backward compatibility).
 @group(0) @binding(21) var t_prev_scene_color: texture_2d<f32>;
 @group(0) @binding(22) var<storage, read> s_refl_tiles: array<u32>;
+// UE 5.9.0 GBufferVelocityTexture for moving-object SS hit reprojection.
+@group(0) @binding(23) var t_scene_velocity: texture_2d<u32>;
 
 __FX_TPL_2__
 
@@ -34,13 +36,24 @@ var<workgroup> wg_refl_local_cnt: atomic<u32>;
 var<workgroup> wg_refl_global_base: u32;
 var<workgroup> wg_pending_ray: array<SpHwrtRay, 64>;
 
+// UE 5.9.0 LumenReflectionCommon.ush:202-207 (ZOrder2D for 8x8 reflection tile):
+// Maps flat local thread index [0..63] to 8x8 Morton Z-order coordinates so compacted
+// HWRT rays preserve 2D spatial coherence across Stage 1, Far-Field, and Stage 2.
+fn refl_morton_2d_8x8(flat: u32) -> vec2<u32> {
+  let x = (flat & 1u) | ((flat & 4u) >> 1u) | ((flat & 16u) >> 2u);
+  let y = ((flat & 2u) >> 1u) | ((flat & 8u) >> 2u) | ((flat & 32u) >> 3u);
+  return vec2<u32>(x, y);
+}
+
 fn refl_trace_core(
-  tp: vec2<i32>,
+  tile_origin: vec2<i32>,
   lid: vec2<u32>,
   t_prev_sc: texture_2d<f32>,
   allow_prev_sc: bool,
 ) {
   let flat = lid.y * 8u + lid.x;
+  let morton_xy = refl_morton_2d_8x8(flat);
+  let tp = tile_origin + vec2<i32>(morton_xy);
   if (flat == 0u) {
     atomicStore(&wg_refl_local_cnt, 0u);
     wg_refl_global_base = 0u;
@@ -109,7 +122,7 @@ fn refl_trace_core(
         textureStore(out_refl_raw, tp, vec4<f32>(-1.0, -1.0, -1.0, 0.0));
       } else {
         let wn = select(
-          normalize(raw_n),
+          lumen_safe_normalize(raw_n, vec3<f32>(0.0, 1.0, 0.0)),
           lumen_decode_normal(raw_n, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view),
           has_mr,
         );
@@ -119,21 +132,22 @@ fn refl_trace_core(
         let view_dir = cam_vec / cam_dist;
         let u_rnd = lumen_refl_sample_3d(tp, frame_u);
 
-        let skip_denoise = (u32(u_lumen.refl_extra.w + 0.5) & 4u) != 0u;
+        let refl_flags_u = u32(max(u_lumen.refl_extra.w, 0.0) + 0.5);
+        let skip_denoise = (refl_flags_u & LUMEN_REFL_FLAG_SKIP_DENOISE) != 0u;
         var rd = reflect(-view_dir, wn);
         var inv_pdf = 0.0001;
         if (!skip_denoise && roughness > 0.045) {
           let onb = lumen_onb(wn);
           let v_local = vec3<f32>(dot(view_dir, onb[0]), dot(view_dir, onb[1]), max(dot(view_dir, wn), 0.01));
           let ggx = refl_sample_ggx_vndf_pdf(v_local, roughness * roughness, vec2<f32>(u_rnd.x * 0.9, u_rnd.y));
-          let h_world = normalize(onb * ggx.xyz);
+          let h_world = lumen_safe_normalize(onb * ggx.xyz, wn);
           rd = reflect(-view_dir, h_world);
           if (dot(rd, wn) <= 0.01) {
             rd = reflect(-view_dir, wn);
           }
           inv_pdf = clamp(1.0 / max(ggx.w, 1e-4), 1e-5, 65000.0);
         }
-        rd = normalize(rd);
+        rd = lumen_safe_normalize(rd, wn);
         textureStore(out_refl_ray, tp, vec4<f32>(rd, inv_pdf));
 
         let pre_exp = lumen_pre_exposure(u_lumen);
@@ -142,7 +156,16 @@ fn refl_trace_core(
         let px_footprint = cam_dist / max(min(u_lumen.screen_frame.x, u_lumen.screen_frame.y), 1.0);
         let ray_bias = clamp(max(0.012, px_footprint * 1.5), 0.012, 0.25);
         let origin = wp + wn * ray_bias;
-        let max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
+        let base_max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
+        // UE 5.9.0 LumenReflections.cpp:56-108 (Reflections.RadianceCache):
+        // Smoothly shorten rough glossy reflection rays (0.2 -> 50m down to 0.35 -> 10m)
+        // ONLY when Radiance Cache has valid probe coverage at `wp` (never shortening smooth < 0.2).
+        var rc_cutoff = vec2<f32>(base_max_dist, 0.0);
+        if (!skip_denoise && roughness >= 0.2) {
+          rc_cutoff = rc_compute_reflection_cutoff(wp, wn, roughness, u_lumen);
+        }
+        let use_rc_cutoff = rc_cutoff.y > 0.5;
+        let max_dist = rc_cutoff.x;
         let ss_dist = min(max_dist, 64.0);
         var used_ss = false;
         var traced_rad = vec3<f32>(0.0);
@@ -155,7 +178,16 @@ fn refl_trace_core(
         let do_ss = has_mr || allow_prev_sc;
         let run_ss = do_ss && (has_mr || has_prev_sc);
         if (run_ss) {
-          let ss = trace_screen_space_hzb_ex(origin, rd, ss_dist, u_rnd.z, 40, 0.0, u_lumen, t_depth, t_hzb);
+          // UE 5.9.0 HZBTracing.ush:76 (HZB_TRACE_INCLUDE_FULL_RES_DEPTH = 1):
+          // Opaque reflections refine down to full-res depth (mip -1) for crisp contact reflections;
+          // SLW / Front-Layer secondary passes stay on opaque Closest-HZB mip 0 to avoid water self-hits.
+          let use_full_res_hzb = has_mr && ((refl_flags_u & LUMEN_REFL_FLAG_USE_FULL_RES_HZB) != 0u);
+          var ss: SsTraceResult;
+          if (use_full_res_hzb) {
+            ss = trace_screen_space_hzb_fullres(origin, rd, ss_dist, u_rnd.z, 40, 0.0, u_lumen, t_depth, t_hzb);
+          } else {
+            ss = trace_screen_space_hzb_ex(origin, rd, ss_dist, u_rnd.z, 40, 0.0, u_lumen, t_depth, t_hzb);
+          }
           cleared_dist = ss.cleared_dist;
           if (ss.hit) {
             var ss_hit_n = vec3<f32>(0.0, 1.0, 0.0);
@@ -168,15 +200,13 @@ fn refl_trace_core(
             }
             if (ss_hit_n_valid) {
               let hit_ndc_xy = vec2<f32>(ss.uv.x * 2.0 - 1.0, (1.0 - ss.uv.y) * 2.0 - 1.0);
-              let prev_hclip = u_lumen.clip_to_prev_clip * vec4<f32>(hit_ndc_xy, ss.hit_device_z, 1.0);
-              var prev_hndc_xy = hit_ndc_xy;
-              var prev_huv = ss.uv;
-              var prev_reproj_ok = false;
-              if (prev_hclip.w > 1e-4) {
-                prev_hndc_xy = prev_hclip.xy / prev_hclip.w;
-                prev_huv = vec2<f32>(prev_hndc_xy.x * 0.5 + 0.5, 0.5 - prev_hndc_xy.y * 0.5);
-                prev_reproj_ok = true;
-              }
+              // UE 5.9.0 LumenReflectionTracing.usf:172: reproject SS hit with GBufferVelocityTexture
+              // or true unjittered 3D prev_view_proj (matching TemporalAAHistory) so static grazing hits
+              // have zero TAA jitter error and moving reflected objects do not smear.
+              let hit_reproj = lumen_reproject_world_hit(ss.hit_pos, ss.uv, ss.hit_device_z, t_scene_velocity, u_lumen);
+              let prev_huv = hit_reproj.prev_uv;
+              let prev_hndc_xy = vec2<f32>(prev_huv.x * 2.0 - 1.0, (1.0 - prev_huv.y) * 2.0 - 1.0);
+              let prev_reproj_ok = hit_reproj.valid;
               // UE 5.9.0 LumenReflectionTracing.usf:174-182: screen-edge vignette dithered into HWRT.
               let vignette = select(
                 0.0,
@@ -203,7 +233,12 @@ fn refl_trace_core(
                   let g_dims_ss = vec2<i32>(textureDimensions(t_gi_geom_hist, 0));
                   let ghp_ss = clamp(vec2<i32>(prev_huv * vec2<f32>(g_dims_ss)), vec2<i32>(0), g_dims_ss - vec2<i32>(1));
                   let pg_ss = textureLoad(t_gi_geom_hist, ghp_ss, 0);
-                  let exp_d_ss = max(length(ss_hit_pos - u_lumen.prev_cam_pos.xyz), 0.1);
+                  let prev_hit_pos = select(
+                    ss_hit_pos,
+                    lumen_reconstruct_prev_world_3d(ss.uv, prev_huv, ss_hit_pos, t_scene_velocity, t_gi_geom_hist, u_lumen),
+                    hit_reproj.has_obj_vel,
+                  );
+                  let exp_d_ss = max(length(prev_hit_pos - u_lumen.prev_cam_pos.xyz), 0.1);
                   let hist_depth_tol = exp_d_ss * 0.04 * mix(0.5, 2.0, v_noise);
                   let hist_n = oct_decode(pg_ss.xy);
                   let normal_ok = select(dot(hist_n, -rd) > -0.10, dot(ss_hit_n, hist_n) >= 0.5, has_mr);
@@ -254,11 +289,14 @@ fn refl_trace_core(
         }
 
         if (used_ss) {
-          let fogged_ss = lumen_get_fog_on_luminance(traced_rad, origin, rd, hit_dist, true, pre_exp, u_lumen);
-          textureStore(out_refl_raw, tp, vec4<f32>(lumen_clamp_ray_intensity(fogged_ss, 40.0), hit_dist));
+          // UE 5.9.0 LumenReflectionTracing.usf:214-230: SceneColor / PrevSceneColor already
+          // contains camera-to-hit height fog and aerial perspective; fog is applied only on HWRT hits.
+          textureStore(out_refl_raw, tp, vec4<f32>(lumen_clamp_ray_intensity(traced_rad, 40.0), lumen_sanitize_f32(hit_dist, 0.0, 65000.0, max_dist)));
         } else {
           let tmin = select(0.015, clamp(cleared_dist - 0.12, 0.010, max(max_dist - 0.05, 0.010)), run_ss);
           let local_idx = atomicAdd(&wg_refl_local_cnt, 1u);
+          // Sign bit of probe_info.w encodes bUseRadianceCache (UE RayTraceDistance bit 15).
+          let packed_rough = bitcast<u32>(select(roughness, -roughness, use_rc_cutoff));
           wg_pending_ray[local_idx] = SpHwrtRay(
             vec4<f32>(origin, tmin),
             vec4<f32>(rd, max_dist),
@@ -266,7 +304,7 @@ fn refl_trace_core(
               u32(tp.x),
               u32(tp.y),
               pack2x16unorm(saturate(u_rnd.xy)),
-              bitcast<u32>(roughness),
+              packed_rough,
             ),
           );
         }
@@ -287,24 +325,29 @@ fn refl_trace_core(
     let dst = wg_refl_global_base + flat;
     if (dst < max_rays) {
       refl_hwrt_rays[dst] = wg_pending_ray[flat];
+    } else {
+      let ov_ray = wg_pending_ray[flat];
+      let ov_tp = vec2<i32>(i32(ov_ray.probe_info.x), i32(ov_ray.probe_info.y));
+      textureStore(out_refl_raw, ov_tp, vec4<f32>(-1.0, -1.0, -1.0, 0.0));
+      textureStore(out_refl_ray, ov_tp, vec4<f32>(0.0, 0.0, 0.0, -1.0));
     }
   }
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(
-  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-  refl_trace_core(vec2<i32>(gid.xy), lid.xy, t_scene_color, false);
+  refl_trace_core(vec2<i32>(wid.xy) * 8, lid.xy, t_scene_color, false);
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_main_secondary(
-  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-  refl_trace_core(vec2<i32>(gid.xy), lid.xy, t_prev_scene_color, true);
+  refl_trace_core(vec2<i32>(wid.xy) * 8, lid.xy, t_prev_scene_color, true);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -317,6 +360,5 @@ fn cs_main_tiled(
   }
   let packed = s_refl_tiles[wid.x];
   let tile_xy = vec2<i32>(i32(packed & 0xffffu), i32(packed >> 16u));
-  let tp = tile_xy * 8 + vec2<i32>(lid.xy);
-  refl_trace_core(tp, lid.xy, t_prev_scene_color, true);
+  refl_trace_core(tile_xy * 8, lid.xy, t_prev_scene_color, true);
 }

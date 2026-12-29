@@ -1,4 +1,4 @@
-import { sel } from '@forgeax/engine-modeling';
+import { sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { buildHairOnFigure } from '../g4-hair.pack.ts';
 import { ahoge, backEdge, bangCoverage, bangEnds, bangStandoff, bangsFront, bangTips, crownRidges, locks, sideMass, tipCount } from '../hair-metrics.ts';

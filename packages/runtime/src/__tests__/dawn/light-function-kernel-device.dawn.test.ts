@@ -10,6 +10,7 @@ import {
   readLightFunctionAtlasStats,
   setLightFunctionAtlasSettings,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
@@ -47,6 +48,7 @@ async function renderWall(
     options?.atlasCompatible === false ? { atlasCompatible: false } : undefined,
   );
   const created = await createKernelCompatRenderer(null, {
+    renderPlugins: [standard3dBrowserPlugin()],
     width: SIZE,
     height: SIZE,
     bundler: { shaderManifestUrl: manifestUrl },

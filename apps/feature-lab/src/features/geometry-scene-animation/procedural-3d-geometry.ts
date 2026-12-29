@@ -4,11 +4,11 @@ import {
   createCapsuleGeometry,
   createConeGeometry,
   createPrimitiveMesh,
-  createRevolutionGeometry,
-  createSweepGeometry,
   createTorusGeometry,
 } from '@forgeax/engine/geometry';
+import { loadModeling, type ModelingError, modelingScope } from '@forgeax/engine/modeling';
 import { MeshFilter } from '@forgeax/engine/render';
+import type { AssetError, MeshAsset, Result } from '@forgeax/engine/types';
 import { defineFeature } from '../../lab/feature';
 import { spawnMesh, spawnStage, standard } from '../../lab/stage';
 
@@ -17,10 +17,10 @@ export default defineFeature({
   catalog: '3D Procedural Geometry',
   kind: 'visual',
   summary:
-    'Pure geometry factories (torus, cone, capsule, sweep, revolution) return Result<MeshAsset> with tangents and AABB; AssetRegistry.create makes them drawable.',
+    'Pure geometry factories (torus, cone, capsule) and composable Rust-resident Solid ops (sweep, revolve) return Result<MeshAsset> with tangents and AABB; AssetRegistry.create makes them drawable.',
   expect:
     'ON: a row of five distinct shapes - torus, cone, capsule, swept tube and revolved vase. OFF: every shape is replaced by the same unit cube.',
-  setup({ world }) {
+  async setup({ world }) {
     const primitiveAssets = world.assets;
     if (!(primitiveAssets instanceof AssetRegistry))
       throw new Error('Scene requires its runtime asset owner');
@@ -31,34 +31,44 @@ export default defineFeature({
     if (!(sceneAssets instanceof AssetRegistry))
       throw new Error('Scene requires its runtime asset owner');
 
+    await loadModeling();
     spawnStage(world, { eye: [0, 2.2, 7], target: [0, 0.7, 0] });
-    const built: [string, ReturnType<typeof createTorusGeometry>][] = [
+    const built: [string, Result<MeshAsset, AssetError | ModelingError>][] = [
       ['torus', createTorusGeometry(0.4, 0.15, 24, 12)],
       ['cone', createConeGeometry(0.45, 1, 24)],
       ['capsule', createCapsuleGeometry(0.3, 0.6, 6)],
       [
         'sweep',
-        createSweepGeometry(
-          [
-            [0, 0, 0],
-            [0.3, 0.5, 0],
-            [0, 1, 0.2],
-            [-0.3, 1.3, 0],
-          ],
-          0.12,
-          12,
+        modelingScope((m) =>
+          m
+            .sweep(
+              m.circle(0.12, { segments: 12 }),
+              m.path([
+                [0, 0, 0],
+                [0.3, 0.5, 0],
+                [0, 1, 0.2],
+                [-0.3, 1.3, 0],
+              ]),
+            )
+            .unwrapUvs()
+            .toMeshAsset({ key: 'feature-lab-sweep' }),
         ),
       ],
       [
         'revolution',
-        createRevolutionGeometry(
-          [
-            { x: 0.1, y: 0 },
-            { x: 0.45, y: 0.2 },
-            { x: 0.25, y: 0.7 },
-            { x: 0.35, y: 1.1 },
-          ],
-          24,
+        modelingScope((m) =>
+          m
+            .revolve(
+              m.poly([
+                [0.1, 0],
+                [0.45, 0.2],
+                [0.25, 0.7],
+                [0.35, 1.1],
+              ]),
+              { segments: 24 },
+            )
+            .unwrapUvs()
+            .toMeshAsset({ key: 'feature-lab-revolution' }),
         ),
       ],
     ];

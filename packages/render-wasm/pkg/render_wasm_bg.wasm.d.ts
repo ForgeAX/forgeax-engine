@@ -53,6 +53,7 @@ export const wasmwgpurenderkernel_enable_pass_timing: (a: number, b: number, c: 
 export const wasmwgpurenderkernel_end_frame_batch: (a: number) => void;
 export const wasmwgpurenderkernel_ensure_cmd_buffer: (a: number, b: number) => number;
 export const wasmwgpurenderkernel_ensure_delta_buffer: (a: number, b: number) => number;
+export const wasmwgpurenderkernel_float16_storage_load_mask: (a: number) => number;
 export const wasmwgpurenderkernel_gpu_memory_bytes: (a: number) => number;
 export const wasmwgpurenderkernel_hdr_color_targets: (a: number) => number;
 export const wasmwgpurenderkernel_hzb_is_history_valid: (a: number) => number;
@@ -141,12 +142,12 @@ export const wasmwgpurenderkernel_write_buffer: (a: number, b: number, c: number
 export const wasmwgpurenderkernel_write_texture_layer: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
 export const wasmwgpurenderkernel_write_texture_region: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number];
 export const wasm_bindgen__convert__closures_____invoke__h1312d179d1d9248b: (a: number, b: number, c: any, d: any) => void;
-export const wasm_bindgen__convert__closures_____invoke__h5a45bccabca1d988: (a: number, b: number, c: any) => [number, number];
-export const wasm_bindgen__convert__closures_____invoke__h5a45bccabca1d988_141: (a: number, b: number, c: any) => [number, number];
-export const wasm_bindgen__convert__closures_____invoke__h5a45bccabca1d988_142: (a: number, b: number, c: any) => [number, number];
+export const wasm_bindgen__convert__closures_____invoke__h1abf77613bc9fdcf: (a: number, b: number, c: any) => [number, number];
+export const wasm_bindgen__convert__closures_____invoke__h1abf77613bc9fdcf_142: (a: number, b: number, c: any) => [number, number];
+export const wasm_bindgen__convert__closures_____invoke__h1abf77613bc9fdcf_143: (a: number, b: number, c: any) => [number, number];
 export const wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b: (a: number, b: number, c: any) => [number, number];
-export const wasm_bindgen__convert__closures_____invoke__h04b6311d4504e2db: (a: number, b: number, c: any) => void;
-export const wasm_bindgen__convert__closures_____invoke__h04b6311d4504e2db_140: (a: number, b: number, c: any) => void;
+export const wasm_bindgen__convert__closures_____invoke__h48e9457f8833ff3d: (a: number, b: number, c: any) => void;
+export const wasm_bindgen__convert__closures_____invoke__h48e9457f8833ff3d_141: (a: number, b: number, c: any) => void;
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
 export const __wbindgen_exn_store: (a: number) => void;

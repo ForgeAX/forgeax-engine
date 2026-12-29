@@ -1,12 +1,12 @@
 import { cookMeshDistanceFieldProduct } from '@forgeax/engine-import';
-import { AssetGuid } from '@forgeax/engine-pack/guid';
-import { MESH_BIN_HEADER_BYTES } from '@forgeax/engine-pack/mesh-bin-contract';
 import {
   type ArtifactDescriptor,
   type AssetRuntimeArtifactDescriptor,
   type MeshAsset,
   ok,
 } from '@forgeax/engine-types';
+import { parseAssetGuid } from '@forgeax/engine-types/internal/asset-guid-codec';
+import { MESH_BIN_HEADER_BYTES } from '@forgeax/engine-types/internal/mesh-bin-contract';
 import { describe, expect, it } from 'vitest';
 import { decodeMeshBinary } from '../assets/mesh-binary';
 import { meshAssetDecoder } from '../assets/mesh-decoder';
@@ -245,7 +245,7 @@ describe('Geometry runtime decoder', () => {
   it('retains collision, lower-detail references, authored attributes and hysteresis through binary and JSON transport', async () => {
     const lodGuid = '019d0000-0000-7000-8000-000000000008';
     const source = createBoxGeometry(1, 2, 3).unwrap();
-    const lod = AssetGuid.parse(lodGuid);
+    const lod = parseAssetGuid(lodGuid);
     if (!lod.ok) throw new Error('fixture GUID');
     const mesh: MeshAsset = {
       ...source,

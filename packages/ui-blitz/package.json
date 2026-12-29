@@ -35,6 +35,7 @@
     "test:provenance": "node --test scripts/__tests__/*.test.mjs"
   },
   "dependencies": {
+    "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/engine-ui": "workspace:*",
     "@noble/hashes": "^2.2.0"

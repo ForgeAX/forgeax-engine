@@ -1,4 +1,4 @@
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { recordingSessions } from '../../case/record';
 import { FIT_TOLERANCE } from '../../mech-gt/s2-body';

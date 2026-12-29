@@ -1,10 +1,31 @@
 import { Button, Tooltip } from '@forgeax/view-components';
 import { RefreshCw } from 'lucide-react';
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 
 import { useTranslation } from '../i18n';
 import { sanitizeHostConnectionDetail } from './host-connection-detail';
+import { createHostReconnectProber, probeHostBootstrapReachable } from './host-reconnect-prober';
 import { HeaderPersistentStatusTooltip } from './header-persistent-status-tooltip';
+
+function readBrowserOnline(): boolean {
+  return typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+}
+
+function subscribeBrowserOnline(listener: () => void): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => {};
+  }
+  window.addEventListener('online', listener);
+  window.addEventListener('offline', listener);
+  return () => {
+    window.removeEventListener('online', listener);
+    window.removeEventListener('offline', listener);
+  };
+}
+
+export function useBrowserOnlineStatus(): boolean {
+  return useSyncExternalStore(subscribeBrowserOnline, readBrowserOnline, () => true);
+}
 
 export type HostConnectionPhase = 'connecting' | 'connected' | 'unconfigured' | 'disconnected';
 
@@ -40,6 +61,23 @@ export function HostConnectionAnchoredStatus({ connection }: { connection: HostC
   const { t } = useTranslation();
   const detail = sanitizeHostConnectionDetail(connection.detail);
   const unconfigured = connection.phase === 'unconfigured';
+  const onReconnectRef = useRef(connection.onReconnect);
+  onReconnectRef.current = connection.onReconnect;
+  const authOrCompatFailure = /unauthorized|forbidden|incompatible/i.test(connection.detail ?? '');
+  const shouldAutoProbe =
+    connection.phase === 'disconnected' && !connection.reconnectBusy && !authOrCompatFailure;
+
+  useEffect(() => {
+    if (!shouldAutoProbe) return undefined;
+    const prober = createHostReconnectProber({
+      probe: () => probeHostBootstrapReachable(),
+      onReachable: () => {
+        onReconnectRef.current?.();
+      },
+    });
+    return () => prober.dispose();
+  }, [shouldAutoProbe]);
+
   const tooltipBody = detail ?? (unconfigured
     ? t('view.connection.unconfigured')
     : t('view.hostConnection.failedHint'));

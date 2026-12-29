@@ -14,6 +14,7 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { createAsyncDynamicGeometryHost } from '@forgeax/engine-runtime';
 import { propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { expect, it, vi } from 'vitest';
@@ -67,7 +68,7 @@ it.each([
   const renderer = (
     await createRenderer(
       canvas,
-      {},
+      { renderPlugins: [standard3dBrowserPlugin()] },
       {
         shaderManifestUrl: '/shaders/manifest.json',
       },

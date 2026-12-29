@@ -1,4 +1,4 @@
-import { type Model, sel } from '@forgeax/engine-modeling';
+import { type Model, sel } from '@forgeax/engine-modeling/edit';
 
 /**
  * Dimension checks on the finished (subdivided) body, read from its vertices:

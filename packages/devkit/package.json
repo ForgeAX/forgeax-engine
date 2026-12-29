@@ -16,6 +16,10 @@
     },
     "./cli": "./dist/cli.mjs",
     "./package.json": "./package.json",
+    "./analyze/types": {
+      "types": "./dist/analyze/types.d.ts",
+      "import": "./dist/analyze/types.mjs"
+    },
     "./plugin-build": {
       "types": "./dist/plugin-build.d.ts",
       "import": "./dist/plugin-build.mjs"

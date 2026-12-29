@@ -80,14 +80,29 @@ export class Canvas2DBatchEncoder {
   }
 
   private putStr(text: string): void {
-    // Fast-path UTF-8 encode directly into buffer when ASCII-sized scratch fits.
-    const maxBytes = text.length * 3;
-    this.ensure(4 + maxBytes);
+    const len = text.length;
+    if (len === 0) {
+      this.putU32(0);
+      return;
+    }
+    this.ensure(4 + len);
     const lenPos = this.pos;
-    this.pos += 4;
-    const res = encoder.encodeInto(text, this.u8.subarray(this.pos));
-    this.view.setUint32(lenPos, res.written >>> 0, true);
-    this.pos += res.written;
+    let outPos = lenPos + 4;
+    for (let i = 0; i < len; i++) {
+      const code = text.charCodeAt(i);
+      if (code >= 0x80) {
+        this.pos = outPos;
+        this.ensure((len - i) * 3);
+        const res = encoder.encodeInto(i === 0 ? text : text.slice(i), this.u8.subarray(outPos));
+        const written = outPos - (lenPos + 4) + res.written;
+        this.view.setUint32(lenPos, written >>> 0, true);
+        this.pos = outPos + res.written;
+        return;
+      }
+      this.u8[outPos++] = code;
+    }
+    this.view.setUint32(lenPos, len >>> 0, true);
+    this.pos = outPos;
   }
 
   private putF64Array(values: readonly number[]): void {

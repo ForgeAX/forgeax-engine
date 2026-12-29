@@ -1,4 +1,3 @@
-import { IBL_PREFILTER_PMREM_WGSL } from '@forgeax/engine-shader';
 import type { TextureFormat } from '@forgeax/engine-types';
 import {
   type BindingSetId,
@@ -122,6 +121,7 @@ export class ReflectionProbeRecordOwner {
     private readonly assets: KernelAssetApi & KernelOwnedAssetApi,
     private readonly sceneLighting: Pick<KernelSceneLighting, 'setReflectionProbes'>,
     hdrFormat: GPUTextureFormat = 'rgba16float',
+    prefilterWgsl?: string,
   ) {
     this.outputFormat = hdrFormat === 'rgba16float' ? 'rgba16float' : 'rgba8unorm';
     this.formatCode =
@@ -129,41 +129,44 @@ export class ReflectionProbeRecordOwner {
         ? TEXTURE_FORMAT_RGBA16_FLOAT
         : TEXTURE_FORMAT_RGBA8_UNORM;
 
-    const progRes = this.assets.registerShaderProgram({
-      label: 'reflection-probe.pmrem-prefilter',
-      code: IBL_PREFILTER_PMREM_WGSL,
-      vertexEntryPoint: 'cubemap_vs',
-      fragmentEntryPoint: 'prefilterEnv_fs',
-      layoutFamilyId: 0,
-      colorFormats: [this.outputFormat],
-      bindGroupLayouts: [
-        [
-          {
-            binding: 1,
-            visibility: GPU_STAGE_FRAGMENT,
-            buffer: { type: 'uniform', minBindingSize: 16 },
-          },
-        ],
-        [
-          {
-            binding: 0,
-            visibility: GPU_STAGE_FRAGMENT,
-            texture: { sampleType: 'float', viewDimension: 'cube' },
-          },
-          {
-            binding: 1,
-            visibility: GPU_STAGE_FRAGMENT,
-            sampler: { type: 'filtering' },
-          },
-          {
-            binding: 2,
-            visibility: GPU_STAGE_FRAGMENT,
-            texture: { sampleType: 'float', viewDimension: '2d' },
-          },
-        ],
-      ],
-    });
-    if (progRes.ok) {
+    const progRes =
+      prefilterWgsl === undefined || prefilterWgsl.length === 0
+        ? undefined
+        : this.assets.registerShaderProgram({
+            label: 'reflection-probe.pmrem-prefilter',
+            code: prefilterWgsl,
+            vertexEntryPoint: 'cubemap_vs',
+            fragmentEntryPoint: 'prefilterEnv_fs',
+            layoutFamilyId: 0,
+            colorFormats: [this.outputFormat],
+            bindGroupLayouts: [
+              [
+                {
+                  binding: 1,
+                  visibility: GPU_STAGE_FRAGMENT,
+                  buffer: { type: 'uniform', minBindingSize: 16 },
+                },
+              ],
+              [
+                {
+                  binding: 0,
+                  visibility: GPU_STAGE_FRAGMENT,
+                  texture: { sampleType: 'float', viewDimension: 'cube' },
+                },
+                {
+                  binding: 1,
+                  visibility: GPU_STAGE_FRAGMENT,
+                  sampler: { type: 'filtering' },
+                },
+                {
+                  binding: 2,
+                  visibility: GPU_STAGE_FRAGMENT,
+                  texture: { sampleType: 'float', viewDimension: '2d' },
+                },
+              ],
+            ],
+          });
+    if (progRes?.ok) {
       this.shaderProgramId = progRes.value;
     }
 

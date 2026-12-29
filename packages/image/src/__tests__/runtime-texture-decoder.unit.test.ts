@@ -60,3 +60,45 @@ it.each<TextureShape>([
     ).toMatchObject({ ok: false, error: { code: 'asset-package-invalid' } });
   }
 });
+
+it('preserves valid alphaCoverageThreshold on generate mips and rejects invalid thresholds', async () => {
+  const shape: TextureShape = { viewDimension: '2d', extent: { width: 8, height: 8 } };
+  const pixels = new Uint8Array(8 * 8 * 4);
+  const basePayload: TextureAsset = {
+    kind: 'texture',
+    shape,
+    format: 'rgba8unorm-srgb',
+    colorSpace: 'srgb',
+    mips: { kind: 'generate', alphaCoverageThreshold: 0.42 },
+    data: pixels,
+  };
+  const makeInput = (payload: TextureAsset): AssetDecoderInput<TextureAsset> => ({
+    envelope: {
+      guid: '22222222-2222-4222-8222-222222222222',
+      kind: 'texture',
+      payload,
+      refs: [],
+      artifacts: {},
+    },
+    artifacts: {
+      read: async () => {
+        throw new Error('inline pixels do not need artifact I/O');
+      },
+    },
+    signal: new AbortController().signal,
+  });
+
+  const accepted = (await textureContribution.decoder.decode(makeInput(basePayload))).unwrap();
+  expect(accepted.mips).toEqual({ kind: 'generate', alphaCoverageThreshold: 0.42 });
+
+  for (const badThreshold of [0, 1, -0.1, Number.NaN, '0.5' as unknown as number]) {
+    expect(
+      await textureContribution.decoder.decode(
+        makeInput({
+          ...basePayload,
+          mips: { kind: 'generate', alphaCoverageThreshold: badThreshold },
+        }),
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'asset-package-invalid' } });
+  }
+});

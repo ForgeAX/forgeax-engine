@@ -30,6 +30,56 @@ fn combine_hzb4(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, d: vec2<f32>) -> vec2<
   return vec2<f32>(min(min(a.x, b.x), min(c.x, d.x)), max(max(a.y, b.y), max(c.y, d.y)));
 }
 
+fn hzb_merge_depth_rect(v_in: vec2<f32>, x0: i32, y0: i32, x1: i32, y1: i32) -> vec2<f32> {
+  var v = v_in;
+  for (var y = y0; y < y1; y = y + 1) {
+    for (var x = x0; x < x1; x = x + 1) {
+      let d = textureLoad(t_depth, vec2<i32>(x, y), 0);
+      v = vec2<f32>(min(v.x, d), max(v.y, d));
+    }
+  }
+  return v;
+}
+
+fn hzb_merge_m3_rect(v_in: vec2<f32>, x0: i32, y0: i32, x1: i32, y1: i32) -> vec2<f32> {
+  var v = v_in;
+  for (var y = y0; y < y1; y = y + 1) {
+    for (var x = x0; x < x1; x = x + 1) {
+      v = combine_hzb2(v, textureLoad(t_hzb_m3, vec2<i32>(x, y), 0).xy);
+    }
+  }
+  return v;
+}
+
+// Conservatively merge any odd-dimension tail rows/columns from full-res `t_depth` into the
+// boundary texel of mip level with full-res stride `stride` (2, 4, 8, or 16) so standard
+// non-pow2 resolutions (e.g. 1920x1080 where m2 = 240x135) never drop bottom/right screen strips.
+fn hzb_merge_odd_tail(
+  v_in: vec2<f32>,
+  px: vec2<i32>,
+  dst_dims: vec2<i32>,
+  prev_dims: vec2<i32>,
+  d_dims: vec2<i32>,
+  stride: i32,
+) -> vec2<f32> {
+  var v = v_in;
+  let x_start = px.x * stride;
+  let x_mid = min(x_start + stride, d_dims.x);
+  let x_end = select(x_mid, d_dims.x, px.x == dst_dims.x - 1);
+  let y_start = px.y * stride;
+  let y_mid = min(y_start + stride, d_dims.y);
+  let y_end = select(y_mid, d_dims.y, px.y == dst_dims.y - 1);
+  let odd_x = (px.x == dst_dims.x - 1) && ((prev_dims.x & 1) != 0) && (x_end > x_mid);
+  let odd_y = (px.y == dst_dims.y - 1) && ((prev_dims.y & 1) != 0) && (y_end > y_mid);
+  if (odd_x) {
+    v = hzb_merge_depth_rect(v, x_mid, y_start, x_end, y_end);
+  }
+  if (odd_y) {
+    v = hzb_merge_depth_rect(v, x_start, y_mid, select(x_end, x_mid, odd_x), y_end);
+  }
+  return v;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(
   @builtin(workgroup_id) wid: vec3<u32>,
@@ -45,6 +95,10 @@ fn cs_main(
   let _keep_u = u_lumen.screen_frame.x;
   let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
   let m0_dims = vec2<i32>(textureDimensions(out_hzb_m0));
+  let m1_dims = vec2<i32>(textureDimensions(out_hzb_m1));
+  let m2_dims = vec2<i32>(textureDimensions(out_hzb_m2));
+  let m3_dims = vec2<i32>(textureDimensions(out_hzb_m3));
+
   let px0 = vec2<i32>(gid.xy);
   let clamped0 = clamp(px0, vec2<i32>(0), m0_dims - vec2<i32>(1));
   let base = clamped0 * 2;
@@ -52,7 +106,8 @@ fn cs_main(
   let d10 = textureLoad(t_depth, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), d_dims - vec2<i32>(1)), 0);
   let d01 = textureLoad(t_depth, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), d_dims - vec2<i32>(1)), 0);
   let d11 = textureLoad(t_depth, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), d_dims - vec2<i32>(1)), 0);
-  let v0 = vec2<f32>(min(min(d00, d10), min(d01, d11)), max(max(d00, d10), max(d01, d11)));
+  var v0 = vec2<f32>(min(min(d00, d10), min(d01, d11)), max(max(d00, d10), max(d01, d11)));
+  v0 = hzb_merge_odd_tail(v0, clamped0, m0_dims, d_dims, d_dims, 2);
   wg_m0[lid.y * 8u + lid.x] = v0;
   if (px0.x < m0_dims.x && px0.y < m0_dims.y) {
     textureStore(out_hzb_m0, px0, vec4<f32>(v0.x, v0.y, 0.0, 1.0));
@@ -62,44 +117,44 @@ fn cs_main(
   if (lid.x < 4u && lid.y < 4u) {
     let bx = lid.x * 2u;
     let by = lid.y * 2u;
-    let v1 = combine_hzb4(
+    var v1 = combine_hzb4(
       wg_m0[by * 8u + bx],
       wg_m0[by * 8u + bx + 1u],
       wg_m0[(by + 1u) * 8u + bx],
       wg_m0[(by + 1u) * 8u + bx + 1u],
     );
-    wg_m1[lid.y * 4u + lid.x] = v1;
-    let m1_dims = vec2<i32>(textureDimensions(out_hzb_m1));
     let px1 = vec2<i32>(wid.xy * 4u + lid.xy);
     if (px1.x < m1_dims.x && px1.y < m1_dims.y) {
+      v1 = hzb_merge_odd_tail(v1, px1, m1_dims, m0_dims, d_dims, 4);
       textureStore(out_hzb_m1, px1, vec4<f32>(v1.x, v1.y, 0.0, 1.0));
     }
+    wg_m1[lid.y * 4u + lid.x] = v1;
   }
   workgroupBarrier();
 
   if (lid.x < 2u && lid.y < 2u) {
     let bx = lid.x * 2u;
     let by = lid.y * 2u;
-    let v2 = combine_hzb4(
+    var v2 = combine_hzb4(
       wg_m1[by * 4u + bx],
       wg_m1[by * 4u + bx + 1u],
       wg_m1[(by + 1u) * 4u + bx],
       wg_m1[(by + 1u) * 4u + bx + 1u],
     );
-    wg_m2[lid.y * 2u + lid.x] = v2;
-    let m2_dims = vec2<i32>(textureDimensions(out_hzb_m2));
     let px2 = vec2<i32>(wid.xy * 2u + lid.xy);
     if (px2.x < m2_dims.x && px2.y < m2_dims.y) {
+      v2 = hzb_merge_odd_tail(v2, px2, m2_dims, m1_dims, d_dims, 8);
       textureStore(out_hzb_m2, px2, vec4<f32>(v2.x, v2.y, 0.0, 1.0));
     }
+    wg_m2[lid.y * 2u + lid.x] = v2;
   }
   workgroupBarrier();
 
   if (lid.x == 0u && lid.y == 0u) {
-    let v3 = combine_hzb4(wg_m2[0], wg_m2[1], wg_m2[2], wg_m2[3]);
-    let m3_dims = vec2<i32>(textureDimensions(out_hzb_m3));
+    var v3 = combine_hzb4(wg_m2[0], wg_m2[1], wg_m2[2], wg_m2[3]);
     let px3 = vec2<i32>(wid.xy);
     if (px3.x < m3_dims.x && px3.y < m3_dims.y) {
+      v3 = hzb_merge_odd_tail(v3, px3, m3_dims, m2_dims, d_dims, 16);
       textureStore(out_hzb_m3, px3, vec4<f32>(v3.x, v3.y, 0.0, 1.0));
     }
   }
@@ -157,28 +212,24 @@ fn cs_reduce_upper(
     let m5_dims = vec2<i32>(textureDimensions(out_hzb_m5));
     let px5 = vec2<i32>(wid.xy * 2u + lid.xy);
     if (px5.x < m5_dims.x && px5.y < m5_dims.y) {
+      // Conservatively fold ALL remaining m3 tail texels [base5_m3 + 4 .. m3_dims - 1]
+      // on the last mip-5 column/row (including the full corner rectangle when both X and Y
+      // have tails). E.g. at 1080p (m3=120x67, m4=60x33, m5=30x16), px5.y == 15 folds all
+      // remaining m3 rows [64, 65, 66] (bottom 24 full-res pixels).
       let base5_m3 = px5 * 4;
-      let odd5_x = (px5.x == m5_dims.x - 1) && ((m4_dims.x & 1) != 0);
-      let odd5_y = (px5.y == m5_dims.y - 1) && ((m4_dims.y & 1) != 0);
-      if (odd5_x) {
-        for (var oy = 0; oy < 4; oy = oy + 1) {
-          let c = clamp(base5_m3 + vec2<i32>(4, oy), vec2<i32>(0), m3_dims - vec2<i32>(1));
-          v5 = combine_hzb2(v5, textureLoad(t_hzb_m3, c, 0).xy);
-          let c2 = clamp(base5_m3 + vec2<i32>(5, oy), vec2<i32>(0), m3_dims - vec2<i32>(1));
-          v5 = combine_hzb2(v5, textureLoad(t_hzb_m3, c2, 0).xy);
-        }
+      let x_start = base5_m3.x;
+      let x_mid = min(x_start + 4, m3_dims.x);
+      let x_end = select(x_mid, m3_dims.x, px5.x == m5_dims.x - 1);
+      let y_start = base5_m3.y;
+      let y_mid = min(y_start + 4, m3_dims.y);
+      let y_end = select(y_mid, m3_dims.y, px5.y == m5_dims.y - 1);
+      let tail5_x = (px5.x == m5_dims.x - 1) && (x_end > x_mid);
+      let tail5_y = (px5.y == m5_dims.y - 1) && (y_end > y_mid);
+      if (tail5_x) {
+        v5 = hzb_merge_m3_rect(v5, x_mid, y_start, x_end, y_end);
       }
-      if (odd5_y) {
-        for (var ox = 0; ox < 4; ox = ox + 1) {
-          let c = clamp(base5_m3 + vec2<i32>(ox, 4), vec2<i32>(0), m3_dims - vec2<i32>(1));
-          v5 = combine_hzb2(v5, textureLoad(t_hzb_m3, c, 0).xy);
-          let c2 = clamp(base5_m3 + vec2<i32>(ox, 5), vec2<i32>(0), m3_dims - vec2<i32>(1));
-          v5 = combine_hzb2(v5, textureLoad(t_hzb_m3, c2, 0).xy);
-        }
-      }
-      if (odd5_x && odd5_y) {
-        let c = clamp(m3_dims - vec2<i32>(1), vec2<i32>(0), m3_dims - vec2<i32>(1));
-        v5 = combine_hzb2(v5, textureLoad(t_hzb_m3, c, 0).xy);
+      if (tail5_y) {
+        v5 = hzb_merge_m3_rect(v5, x_start, y_mid, select(x_end, x_mid, tail5_x), y_end);
       }
       textureStore(out_hzb_m5, px5, vec4<f32>(v5.x, v5.y, 0.0, 1.0));
     }

@@ -3,6 +3,7 @@
 
 import type { KernelAssetApi } from './kernel-interfaces.js';
 import type { ShaderProgramId } from './kernel-primitives.js';
+import { getCompiledCustomShaderId, isValidShaderProgramId } from './pass-shader-resolution.js';
 import {
   OIT_SKINNED_PREMUL_QUEUE,
   OIT_SKINNED_STRAIGHT_QUEUE,
@@ -21,11 +22,14 @@ import {
 } from './standard-renderer-wave-e.js';
 import type {
   KernelCustomDeferredGbufferQueue,
+  KernelCustomDeferredGbufferShaders,
   KernelResourceKey,
   KernelStandardCustomShaderOptions,
   KernelStandardMaterialInput,
   KernelStandardPipelineFrame,
 } from './types.js';
+
+export * from './pass-shader-resolution.js';
 
 export type CustomShadowQueueEntry = KernelStandardPipelineFrame['customShadowQueues'][number];
 export type CustomScreenShadowQueueEntry = NonNullable<
@@ -100,31 +104,105 @@ export function buildCustomShaderAttachments(
   };
 }
 
+function unpackShaderIdOrKey(
+  shaders: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord>,
+  input: ShaderProgramId | { readonly key: KernelResourceKey } | undefined,
+): { readonly key?: KernelResourceKey | undefined; readonly id?: ShaderProgramId | undefined } {
+  if (input === undefined) return {};
+  if (typeof input === 'number') {
+    return isValidShaderProgramId(input) ? { id: input } : {};
+  }
+  const compiled = getCompiledCustomShaderId(shaders.get(input.key));
+  return compiled === undefined ? { key: input.key } : { key: input.key, id: compiled };
+}
+
 export function buildCustomShadowQueueEntry(
   shaders: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord>,
   queue: number,
-  shaderId: ShaderProgramId,
-  depthPrepassShaderId: ShaderProgramId | undefined,
+  shaderIdOrKey: ShaderProgramId | { readonly key: KernelResourceKey },
+  depthPrepassIdOrKey: ShaderProgramId | { readonly key: KernelResourceKey } | undefined,
   screenShadowKey: KernelResourceKey | undefined,
   masked = false,
   skinned = false,
   forwardOnlyInDeferred = false,
 ): CustomShadowQueueEntry {
+  const main = unpackShaderIdOrKey(shaders, shaderIdOrKey);
+  const prepass = unpackShaderIdOrKey(shaders, depthPrepassIdOrKey);
+  const screenId =
+    screenShadowKey === undefined
+      ? undefined
+      : getCompiledCustomShaderId(shaders.get(screenShadowKey));
   return {
     queue,
-    shaderId,
+    ...(main.key === undefined ? {} : { shaderKey: main.key }),
+    ...(main.id === undefined ? {} : { shaderId: main.id }),
     ...(masked ? { masked: true } : {}),
     ...(skinned ? { skinned: true } : {}),
     ...(forwardOnlyInDeferred ? { forwardOnlyInDeferred: true } : {}),
-    ...(depthPrepassShaderId === undefined ? {} : { depthPrepassShaderId }),
-    ...(screenShadowKey === undefined
-      ? {}
-      : {
-          __screenShadowKey: screenShadowKey,
-          get screenShadowShaderId(): ShaderProgramId | undefined {
-            return shaders.get(screenShadowKey)?.shaderId;
-          },
-        }),
+    ...(prepass.key === undefined ? {} : { depthPrepassShaderKey: prepass.key }),
+    ...(prepass.id === undefined ? {} : { depthPrepassShaderId: prepass.id }),
+    ...(screenShadowKey === undefined ? {} : { screenShadowShaderKey: screenShadowKey }),
+    ...(screenId === undefined ? {} : { screenShadowShaderId: screenId }),
+  };
+}
+
+export function updateCustomShadowQueueListEntry(
+  shaders: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord>,
+  list: readonly CustomShadowQueueEntry[],
+  existingQueue: number,
+  depthPrepassKey: KernelResourceKey | undefined,
+  screenShadowKey: KernelResourceKey | undefined,
+): CustomShadowQueueEntry[] {
+  return list.map((e) => {
+    if (e.queue !== existingQueue) return e;
+    const shaderArg =
+      e.shaderKey !== undefined ? { key: e.shaderKey } : (e.shaderId ?? (0 as ShaderProgramId));
+    const prepassArg =
+      depthPrepassKey !== undefined
+        ? { key: depthPrepassKey }
+        : e.depthPrepassShaderKey !== undefined
+          ? { key: e.depthPrepassShaderKey }
+          : e.depthPrepassShaderId;
+    return buildCustomShadowQueueEntry(
+      shaders,
+      e.queue,
+      shaderArg,
+      prepassArg,
+      screenShadowKey ?? e.screenShadowShaderKey,
+      e.masked === true,
+      e.skinned === true,
+      e.forwardOnlyInDeferred === true,
+    );
+  });
+}
+
+export function buildCustomGBufferQueueEntry(
+  shaders: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord>,
+  queue: number,
+  shaderKey: KernelResourceKey,
+  skinned: boolean,
+): CustomCardCaptureQueueEntry & { readonly skinned?: boolean } {
+  const compiled = getCompiledCustomShaderId(shaders.get(shaderKey));
+  return {
+    queue,
+    shaderKey,
+    ...(compiled === undefined ? {} : { shaderId: compiled }),
+    ...(skinned ? { skinned: true } : {}),
+  };
+}
+
+export function buildCustomScreenShadowQueueEntry(
+  shaders: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord>,
+  queue: number,
+  screenShadowKey: KernelResourceKey,
+  skinned: boolean,
+): CustomScreenShadowQueueEntry {
+  const compiled = getCompiledCustomShaderId(shaders.get(screenShadowKey));
+  return {
+    queue,
+    screenShadowShaderKey: screenShadowKey,
+    ...(compiled === undefined ? {} : { screenShadowShaderId: compiled }),
+    ...(skinned ? { skinned: true } : {}),
   };
 }
 
@@ -137,29 +215,25 @@ function withFullSssColorFormats(
   return next;
 }
 
-export function buildLazyDeferredGbufferQueueEntry(
+function registerDerivedLazyFullSss(
   shaders: Map<KernelResourceKey, CachedCustomShaderRecord>,
-  registerLazy: (
-    key: KernelResourceKey,
-    code: string,
-    options: KernelStandardCustomShaderOptions,
-  ) => void,
-  queue: number,
   shaderKey: KernelResourceKey,
-  compactShaderKey: KernelResourceKey | undefined,
-  fullSssShaderKey: KernelResourceKey | undefined,
-  screenShadowKey: KernelResourceKey | undefined,
-  skinned: boolean,
-): KernelCustomDeferredGbufferQueue {
-  const resolveFullSssKey = (): KernelResourceKey | undefined => {
-    if (fullSssShaderKey !== undefined) return fullSssShaderKey;
-    const base = shaders.get(shaderKey);
-    const sssFormats = withFullSssColorFormats(base?.options.colorFormats);
-    if (base === undefined || sssFormats === undefined) return undefined;
-    const lazyKey = `${String(shaderKey)}:full-sss`;
-    if (!shaders.has(lazyKey)) {
-      const baseTemp = base.options.temporalVariant;
-      registerLazy(lazyKey, base.code, {
+): KernelResourceKey | undefined {
+  const base = shaders.get(shaderKey);
+  const sssFormats = withFullSssColorFormats(base?.options.colorFormats);
+  if (base === undefined || sssFormats === undefined) return undefined;
+  const lazyKey = `${String(shaderKey)}:full-sss`;
+  if (!shaders.has(lazyKey)) {
+    const baseTemp = base.options.temporalVariant;
+    shaders.set(lazyKey, {
+      ...(base.source === undefined ? {} : { source: base.source }),
+      code: base.code,
+      passVariant: base.passVariant,
+      skinned: base.skinned,
+      compiledShaderId: undefined,
+      resolutionState: 'pending',
+      derivedLazy: true,
+      options: {
         ...base.options,
         colorFormats: sssFormats,
         lazy: true,
@@ -177,60 +251,103 @@ export function buildLazyDeferredGbufferQueueEntry(
                 },
               },
             }),
-      });
-    }
-    return lazyKey;
+      },
+    });
+  }
+  return lazyKey;
+}
+
+function registerDerivedLazyTemporal(
+  shaders: Map<KernelResourceKey, CachedCustomShaderRecord>,
+  baseKey: KernelResourceKey | undefined,
+): KernelResourceKey | undefined {
+  const rec = baseKey === undefined ? undefined : shaders.get(baseKey);
+  const variant = rec?.options.temporalVariant;
+  if (rec === undefined || variant === undefined) return undefined;
+  if (!shaders.has(variant.key)) {
+    shaders.set(variant.key, {
+      code: '',
+      skinned: rec.skinned,
+      compiledShaderId: undefined,
+      resolutionState: 'pending',
+      derivedLazy: true,
+      lazyFactory: variant.build,
+      options: { ...rec.options, lazy: true },
+    });
+  }
+  return variant.key;
+}
+
+function buildDeferredTemporalDescriptor(
+  shaders: Map<KernelResourceKey, CachedCustomShaderRecord>,
+  shaderKey: KernelResourceKey,
+  compactShaderKey: KernelResourceKey | undefined,
+  resolvedFullSssKey: KernelResourceKey | undefined,
+): KernelCustomDeferredGbufferShaders | undefined {
+  const tempBase = registerDerivedLazyTemporal(shaders, shaderKey);
+  const tempFullSss = registerDerivedLazyTemporal(shaders, resolvedFullSssKey);
+  const tempCompact = registerDerivedLazyTemporal(shaders, compactShaderKey);
+  if (tempBase === undefined && tempFullSss === undefined && tempCompact === undefined) {
+    return undefined;
+  }
+  const baseId =
+    tempBase === undefined ? undefined : getCompiledCustomShaderId(shaders.get(tempBase));
+  const fullId =
+    tempFullSss === undefined ? undefined : getCompiledCustomShaderId(shaders.get(tempFullSss));
+  const compactId =
+    tempCompact === undefined ? undefined : getCompiledCustomShaderId(shaders.get(tempCompact));
+  return {
+    ...(tempBase === undefined ? {} : { shaderKey: tempBase }),
+    ...(baseId === undefined ? {} : { shaderId: baseId }),
+    ...(tempFullSss === undefined ? {} : { fullSssShaderKey: tempFullSss }),
+    ...(fullId === undefined ? {} : { fullSssShaderId: fullId }),
+    ...(tempCompact === undefined ? {} : { compactShaderKey: tempCompact }),
+    ...(compactId === undefined ? {} : { compactShaderId: compactId }),
   };
-  const temporalId = (key: KernelResourceKey | undefined): ShaderProgramId | undefined => {
-    const rec = key === undefined ? undefined : shaders.get(key);
-    const variant = rec?.options.temporalVariant;
-    if (variant === undefined) return rec?.shaderId;
-    if (!shaders.has(variant.key)) {
-      const built = variant.build();
-      registerLazy(variant.key, built.code, { ...built.options, lazy: true });
-    }
-    return shaders.get(variant.key)?.shaderId;
-  };
+}
+
+export function buildLazyDeferredGbufferQueueEntry(
+  shaders: Map<KernelResourceKey, CachedCustomShaderRecord>,
+  queue: number,
+  shaderKey: KernelResourceKey,
+  compactShaderKey: KernelResourceKey | undefined,
+  fullSssShaderKey: KernelResourceKey | undefined,
+  screenShadowKey: KernelResourceKey | undefined,
+  skinned: boolean,
+): KernelCustomDeferredGbufferQueue {
+  const resolvedFullSssKey = fullSssShaderKey ?? registerDerivedLazyFullSss(shaders, shaderKey);
+  const temporal = buildDeferredTemporalDescriptor(
+    shaders,
+    shaderKey,
+    compactShaderKey,
+    resolvedFullSssKey,
+  );
+  const shaderId = getCompiledCustomShaderId(shaders.get(shaderKey));
+  const fullSssShaderId =
+    resolvedFullSssKey === undefined
+      ? undefined
+      : getCompiledCustomShaderId(shaders.get(resolvedFullSssKey));
+  const compactShaderId =
+    compactShaderKey === undefined
+      ? undefined
+      : getCompiledCustomShaderId(shaders.get(compactShaderKey));
+  const screenShadowShaderId =
+    screenShadowKey === undefined
+      ? undefined
+      : getCompiledCustomShaderId(shaders.get(screenShadowKey));
   return {
     queue,
-    __gbufKey: shaderKey,
-    __compactKey: compactShaderKey,
-    __fullSssKey: fullSssShaderKey,
-    __screenShadowKey: screenShadowKey,
-    get shaderId(): ShaderProgramId {
-      return shaders.get(shaderKey)?.shaderId ?? (0 as ShaderProgramId);
-    },
-    get fullSssShaderId(): ShaderProgramId | undefined {
-      const key = resolveFullSssKey();
-      return key === undefined ? undefined : shaders.get(key)?.shaderId;
-    },
-    ...(compactShaderKey === undefined
-      ? {}
-      : {
-          get compactShaderId(): ShaderProgramId | undefined {
-            return shaders.get(compactShaderKey)?.shaderId;
-          },
-        }),
-    ...(screenShadowKey === undefined
-      ? {}
-      : {
-          get screenShadowShaderId(): ShaderProgramId | undefined {
-            return shaders.get(screenShadowKey)?.shaderId;
-          },
-        }),
-    temporal: {
-      get shaderId(): ShaderProgramId {
-        return temporalId(shaderKey) ?? (0 as ShaderProgramId);
-      },
-      get fullSssShaderId(): ShaderProgramId | undefined {
-        return temporalId(resolveFullSssKey());
-      },
-      get compactShaderId(): ShaderProgramId | undefined {
-        return temporalId(compactShaderKey);
-      },
-    },
+    shaderKey,
+    ...(shaderId === undefined ? {} : { shaderId }),
+    ...(resolvedFullSssKey === undefined ? {} : { fullSssShaderKey: resolvedFullSssKey }),
+    ...(fullSssShaderId === undefined ? {} : { fullSssShaderId }),
+    ...(compactShaderKey === undefined ? {} : { compactShaderKey }),
+    ...(compactShaderId === undefined ? {} : { compactShaderId }),
+    ...(screenShadowKey === undefined ? {} : { screenShadowShaderKey: screenShadowKey }),
+    ...(screenShadowShaderId === undefined ? {} : { screenShadowShaderId }),
+    ...(temporal === undefined ? {} : { temporal }),
     ...(skinned ? { skinned: true } : {}),
-  } as KernelCustomDeferredGbufferQueue;
+  };
 }
 
 export function collectUsedCustomQueues(state: CustomQueueTableState): Set<number> {
@@ -295,6 +412,21 @@ export function findFreeForwardOnlyCustomQueue(
   return findFreeCustomShadowQueue(used, false, false);
 }
 
+function matchesDeferredQueueKey(
+  entry: KernelCustomDeferredGbufferQueue,
+  key: KernelResourceKey,
+): boolean {
+  return (
+    entry.shaderKey === key ||
+    entry.compactShaderKey === key ||
+    entry.fullSssShaderKey === key ||
+    entry.screenShadowShaderKey === key ||
+    entry.temporal?.shaderKey === key ||
+    entry.temporal?.compactShaderKey === key ||
+    entry.temporal?.fullSssShaderKey === key
+  );
+}
+
 export function retireCustomPassQueuesFromState(
   state: CustomQueueTableState,
   key: KernelResourceKey,
@@ -302,37 +434,27 @@ export function retireCustomPassQueuesFromState(
 ): void {
   const retired = new Set<number>();
   for (const entry of state.customShadowQueueList) {
-    const tagged = entry as { readonly __screenShadowKey?: KernelResourceKey };
     if (
-      tagged.__screenShadowKey === key ||
+      entry.shaderKey === key ||
+      entry.depthPrepassShaderKey === key ||
+      entry.screenShadowShaderKey === key ||
       (compiledId !== undefined &&
-        (entry.shaderId === compiledId || entry.depthPrepassShaderId === compiledId))
+        ((entry.shaderKey === undefined && entry.shaderId === compiledId) ||
+          (entry.depthPrepassShaderKey === undefined && entry.depthPrepassShaderId === compiledId)))
     ) {
       retired.add(entry.queue);
     }
   }
   for (const entry of state.customDeferredGbufferQueueList) {
-    const tagged = entry as {
-      readonly __gbufKey?: KernelResourceKey;
-      readonly __compactKey?: KernelResourceKey;
-      readonly __fullSssKey?: KernelResourceKey;
-      readonly __screenShadowKey?: KernelResourceKey;
-    };
-    if (
-      tagged.__gbufKey === key ||
-      tagged.__compactKey === key ||
-      tagged.__fullSssKey === key ||
-      tagged.__screenShadowKey === key
-    ) {
+    if (matchesDeferredQueueKey(entry, key)) {
       retired.add(entry.queue);
     }
   }
   for (const entry of state.customScreenShadowQueueList) {
-    const tagged = entry as { readonly __screenShadowKey?: KernelResourceKey };
-    if (tagged.__screenShadowKey === key) retired.add(entry.queue);
+    if (entry.screenShadowShaderKey === key) retired.add(entry.queue);
   }
-  collectRetiredShaderQueues(retired, state.customGBufferQueueList, compiledId);
-  collectRetiredShaderQueues(retired, state.customCardCaptureQueueList, compiledId);
+  collectRetiredShaderQueues(retired, state.customGBufferQueueList, compiledId, key);
+  collectRetiredShaderQueues(retired, state.customCardCaptureQueueList, compiledId, key);
   if (retired.size === 0) return;
   const isLive = (entry: { readonly queue: number }): boolean => !retired.has(entry.queue);
   state.customShadowQueueList = state.customShadowQueueList.filter(isLive);

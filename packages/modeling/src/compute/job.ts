@@ -947,6 +947,7 @@ export type ComputeLocationReason =
   | 'non-manifold-edge'
   | 'unmapped-face'
   | 'volume'
+  | 'degenerate-face'
   | 'merge'
   | 'unreached';
 

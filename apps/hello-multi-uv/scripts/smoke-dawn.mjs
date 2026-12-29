@@ -203,6 +203,9 @@ for (let i = 0; i < vertexCount; i++) {
 const { World } = await import('@forgeax/engine-ecs');
 const enginePkg = await import('@forgeax/engine-runtime');
 const { createRenderer } = enginePkg;
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 const { Transform } = await import('@forgeax/engine-scene');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 
@@ -339,7 +342,11 @@ console.log('[smoke] texture binding: PASS schema=baseColorTexture+detailTexture
 
 let renderer;
 try {
-  const created = await createRenderer(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const created = await createRenderer(
+    mockCanvas,
+    { renderPlugins: [standard3dBrowserPlugin()] },
+    { shaderManifestUrl: MANIFEST_URL },
+  );
   if (!created.ok) throw created.error;
   renderer = created.value;
 } catch (err) {

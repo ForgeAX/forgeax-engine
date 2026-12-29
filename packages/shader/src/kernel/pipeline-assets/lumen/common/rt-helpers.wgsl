@@ -108,6 +108,17 @@ fn rt_eval_light_modulation(
   return mod_color * ies * cookie * (range_factor * range_factor);
 }
 
+const RT_MAT_FLAG_LIGHTING_CHANNEL_SHIFT: u32 = 24u;
+const RT_MAT_FLAG_HAS_LIGHTING_CHANNEL_MASK: u32 = 1u << 27u;
+
+// Extracts 3-bit UE LightingChannelMask ([0..2]) packed into unused SceneRtInstance.geom.z bits [24..26].
+// Legacy/default instances with bits [24..27] == 0 default to channel 0 (1u) so existing scenes stay lit.
+fn rt_extract_lighting_channel_mask(mat_flags: u32) -> u32 {
+  let raw_mask = (mat_flags >> RT_MAT_FLAG_LIGHTING_CHANNEL_SHIFT) & 0x7u;
+  let explicit_mask = (mat_flags & RT_MAT_FLAG_HAS_LIGHTING_CHANNEL_MASK) != 0u;
+  return select(select(1u, raw_mask, raw_mask != 0u), raw_mask, explicit_mask);
+}
+
 struct RtHitSurface {
   albedo: vec3<f32>,
   roughness: f32,
@@ -121,7 +132,93 @@ struct RtHitSurface {
   mc_idx: u32,
   geometry_normal: vec3<f32>,
   anisotropy: f32,
+  world_tangent: vec4<f32>,
+  lighting_channel_mask: u32,
 };
+
+// Beer-Lambert transmittance of the cloud layer toward a directional light at translated-world pos.
+// Reads the 4 cloud-shadow vec4s packed directly in `LumenUniforms` (`lumen-hwrt-uniforms.ts`),
+// matching `pbr/shared/cloud-shadow.wgsl` and returning 1.0 with zero texture fetch when disabled.
+fn lumen_cloud_shadow(
+  to_light: vec3<f32>,
+  world_pos: vec3<f32>,
+  t_cloud_shadow: texture_2d<f32>,
+  u: LumenUniforms,
+) -> f32 {
+  let strength = u.cloud_shadow_right.w;
+  let extent_m = u.cloud_shadow_origin.w;
+  let map_dir = u.cloud_shadow_dir.xyz;
+  if (strength <= 0.0 || extent_m <= 0.0 || dot(to_light, map_dir) < 0.999) {
+    return 1.0;
+  }
+  let offset = world_pos - u.cloud_shadow_origin.xyz;
+  let uv = vec2<f32>(dot(offset, u.cloud_shadow_right.xyz), dot(offset, u.cloud_shadow_up.xyz))
+    / extent_m + vec2<f32>(0.5);
+  if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+    return 1.0;
+  }
+  let dims = vec2<i32>(textureDimensions(t_cloud_shadow));
+  if (dims.x <= 1 && dims.y <= 1) {
+    return 1.0;
+  }
+  let texel = uv * vec2<f32>(dims) - vec2<f32>(0.5);
+  let base = vec2<i32>(floor(texel));
+  let frac = fract(texel);
+  let last = dims - vec2<i32>(1);
+  let a = textureLoad(t_cloud_shadow, clamp(base, vec2<i32>(0), last), 0).xyz;
+  let b = textureLoad(t_cloud_shadow, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last), 0).xyz;
+  let c = textureLoad(t_cloud_shadow, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last), 0).xyz;
+  let d = textureLoad(t_cloud_shadow, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last), 0).xyz;
+  // 65024 in the first lane marks a column the map could not encode: no occlusion known.
+  if (max(max(a.x, b.x), max(c.x, d.x)) >= 65024.0) {
+    return 1.0;
+  }
+  let column = mix(mix(a, b, frac.x), mix(c, d, frac.x), frac.y);
+  let depth_m = clamp(dot(offset, -map_dir), 0.0, max(u.cloud_shadow_dir.w, 0.0));
+  let path_m = max(0.0, depth_m - column.x * 1000.0);
+  let tau = min(column.z, column.y * path_m);
+  return mix(1.0, exp(-tau), saturate(strength));
+}
+
+// Decodes vertex tangent from SceneRtTriangle.w2.z + handedness sign bit (w2.w >> 16),
+// transforms into world space orthonormal to `wn`, and rotates around `wn` by `aniso_rot`.
+fn rt_decode_world_tangent(
+  inst: SceneRtInstance,
+  prim_idx: u32,
+  wn: vec3<f32>,
+  aniso_rot: f32,
+  rt_triangles_len: u32,
+) -> vec4<f32> {
+  let tri_off = inst.geom.x;
+  let tri_cnt = inst.geom.y;
+  if (prim_idx >= tri_cnt || (tri_off + prim_idx) >= rt_triangles_len) {
+    return vec4<f32>(0.0);
+  }
+  let tri = rt_triangles[tri_off + prim_idx];
+  let face_ln = oct_unpack_snorm2x16(tri.w2.y);
+  let face_wn4 = rt_transform_normal(inst.world, face_ln);
+  let is_backface = dot(face_wn4.xyz, wn) < 0.0;
+  let face_t = oct_unpack_snorm2x16(tri.w2.z);
+  let wt_raw = (inst.world * vec4<f32>(face_t, 0.0)).xyz;
+  let t_proj = wt_raw - wn * dot(wt_raw, wn);
+  let t_len2 = dot(t_proj, t_proj);
+  if (t_len2 <= 1e-8) {
+    return vec4<f32>(0.0);
+  }
+  let det_sign = face_wn4.w;
+  let t_sign = select(1.0, -1.0, ((tri.w2.w >> 16u) & 1u) != 0u);
+  let handedness = t_sign * det_sign;
+  let t_base = t_proj * inverseSqrt(t_len2);
+  let t0 = select(t_base, -t_base, is_backface);
+  let b0 = cross(wn, t0) * handedness;
+  if (abs(aniso_rot) <= 1e-5) {
+    return vec4<f32>(t0, handedness);
+  }
+  let ca = cos(aniso_rot);
+  let sa = sin(aniso_rot);
+  let rot_t = lumen_safe_normalize(t0 * ca + b0 * sa, t0);
+  return vec4<f32>(rot_t, handedness);
+}
 
 fn rt_effective_albedo(raw_albedo: vec3<f32>) -> vec3<f32> {
   return clamp(raw_albedo, vec3<f32>(0.0), vec3<f32>(0.96));
@@ -316,7 +413,11 @@ fn rt_trace_primary_masked_once(
     steps += 1u;
     if (steps > 16u) {
       rayQueryConfirmIntersection(&rq);
-      break;
+      rayQueryTerminate(&rq);
+      if (steps > 17u) {
+        break;
+      }
+      continue;
     }
     let cand = rayQueryGetCandidateIntersection(&rq);
     if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
@@ -381,7 +482,8 @@ fn rt_eval_hit_surface(
   let tri_off = inst.geom.x;
   let tri_cnt = inst.geom.y;
   let mat_flags = inst.geom.z;
-  let is_double_sided = (mat_flags & RT_MAT_FLAG_DOUBLE_SIDED) != 0u;
+  let is_double_sided = (mat_flags & (RT_MAT_FLAG_DOUBLE_SIDED | RT_MAT_FLAG_TWO_SIDED_FOLIAGE)) != 0u;
+  let lighting_channel_mask = rt_extract_lighting_channel_mask(mat_flags);
 
   var uv = vec2<f32>(0.5, 0.5);
   var wn = -ray_dir;
@@ -410,6 +512,7 @@ fn rt_eval_hit_surface(
   }
 
   let is_backface = has_tri && dot(face_wn, ray_dir) > 0.0;
+  let _unused_need_spec = need_spec_surface;
   if (is_backface && !is_double_sided) {
     return RtHitSurface(
       vec3<f32>(0.0),
@@ -424,6 +527,8 @@ fn rt_eval_hit_surface(
       SC_INVALID_MESH_CARDS,
       -face_wn,
       0.0,
+      vec4<f32>(0.0),
+      lighting_channel_mask,
     );
   }
   let eff_front = !is_backface;
@@ -433,7 +538,7 @@ fn rt_eval_hit_surface(
   }
   // Prevent grazing smooth normals from dipping below the geometric plane.
   if (dot(wn, ray_dir) > 0.0) {
-    wn = normalize(wn - ray_dir * (dot(wn, ray_dir) + 0.05));
+    wn = lumen_safe_normalize(wn - ray_dir * (dot(wn, ray_dir) + 0.05), face_wn);
   }
 
   let ndotv = clamp(abs(dot(face_wn, -ray_dir)), 0.05, 1.0);
@@ -470,7 +575,7 @@ fn rt_eval_hit_surface(
   var roughness = inst.albedo_roughness.w;
   var metallic = inst.emissive_metallic.w;
   let mr_slot = inst.tex_slots.y >> 16u;
-  if (mr_slot < SCENE_RT_TEX_TABLE_SIZE && (need_spec_surface || metallic > 1e-4)) {
+  if (mr_slot < SCENE_RT_TEX_TABLE_SIZE) {
     let uv_mr = rt_apply_uv_xform(uv, inst, ((mat_flags >> 10u) & 1u) != 0u);
     let dims = textureDimensions(t_rt_textures[mr_slot], 0);
     let lod = rt_mip_lod_for_dims(base_lod, dims);
@@ -479,29 +584,39 @@ fn rt_eval_hit_surface(
     metallic = saturate(metallic * mr.b);
   }
 
-  let normal_slot = inst.tex_slots.y & 0xffffu;
-  if (need_spec_surface && has_tri && (mat_flags & RT_MAT_FLAG_HAS_NORMAL_MAP) != 0u && normal_slot < SCENE_RT_TEX_TABLE_SIZE) {
-    let uv_n = rt_apply_uv_xform(uv, inst, ((mat_flags >> 9u) & 1u) != 0u);
-    let dims = textureDimensions(t_rt_textures[normal_slot], 0);
-    let lod = rt_mip_lod_for_dims(base_lod, dims);
-    let raw_n = rt_sample_tex(normal_slot, uv_n, lod, mat_flags).xy * 2.0 - vec2<f32>(1.0);
-    let n_scale_y_dec = unpack2x16float(inst.geom.w).y;
-    let n_scale_y = select(inst.uv_xform1.z, n_scale_y_dec, (inst.geom.w >> 16u) != 0u);
-    let n_xy = raw_n * vec2<f32>(inst.uv_xform1.z, n_scale_y);
-    let n_z = sqrt(max(1.0 - dot(raw_n, raw_n), 1e-4));
-    let n_ts = normalize(vec3<f32>(n_xy, n_z));
+  var world_tangent = vec4<f32>(0.0);
+  if (has_tri) {
     let face_t = oct_unpack_snorm2x16(tri.w2.z);
     let wt_raw = (inst.world * vec4<f32>(face_t, 0.0)).xyz;
     let t_proj = wt_raw - wn * dot(wt_raw, wn);
     let t_len2 = dot(t_proj, t_proj);
+    let t_sign = select(1.0, -1.0, ((tri.w2.w >> 16u) & 1u) != 0u);
+    let handedness = t_sign * det_sign;
     if (t_len2 > 1e-8) {
       let t0 = t_proj * inverseSqrt(t_len2);
-      let t_sign = select(1.0, -1.0, ((tri.w2.w >> 16u) & 1u) != 0u);
       let t_vec = select(-t0, t0, eff_front);
-      let b_vec = cross(wn, t0) * (t_sign * det_sign);
-      let pert = normalize(t_vec * n_ts.x + b_vec * n_ts.y + wn * n_ts.z);
-      if (dot(pert, face_wn) > 0.05) {
-        wn = pert;
+      world_tangent = vec4<f32>(t_vec, handedness);
+      let normal_slot = inst.tex_slots.y & 0xffffu;
+      if ((mat_flags & RT_MAT_FLAG_HAS_NORMAL_MAP) != 0u && normal_slot < SCENE_RT_TEX_TABLE_SIZE) {
+        let uv_n = rt_apply_uv_xform(uv, inst, ((mat_flags >> 9u) & 1u) != 0u);
+        let dims = textureDimensions(t_rt_textures[normal_slot], 0);
+        let lod = rt_mip_lod_for_dims(base_lod, dims);
+        let raw_n = rt_sample_tex(normal_slot, uv_n, lod, mat_flags).xy * 2.0 - vec2<f32>(1.0);
+        let n_scale_y_dec = unpack2x16float(inst.geom.w).y;
+        let n_scale_y = select(inst.uv_xform1.z, n_scale_y_dec, (inst.geom.w >> 16u) != 0u);
+        let n_xy = raw_n * vec2<f32>(inst.uv_xform1.z, n_scale_y);
+        let n_z = sqrt(max(1.0 - dot(raw_n, raw_n), 1e-4));
+        let n_ts = lumen_safe_normalize(vec3<f32>(n_xy, n_z), vec3<f32>(0.0, 0.0, 1.0));
+        let b_vec = cross(wn, t_vec) * handedness;
+        let pert = lumen_safe_normalize(t_vec * n_ts.x + b_vec * n_ts.y + wn * n_ts.z, wn);
+        if (dot(pert, face_wn) > 0.05) {
+          wn = pert;
+          let tp2 = t_vec - wn * dot(t_vec, wn);
+          let tp2_len2 = dot(tp2, tp2);
+          if (tp2_len2 > 1e-8) {
+            world_tangent = vec4<f32>(tp2 * inverseSqrt(tp2_len2), handedness);
+          }
+        }
       }
     }
   }
@@ -529,6 +644,8 @@ fn rt_eval_hit_surface(
     inst.tex_slots.w,
     face_wn,
     0.0,
+    world_tangent,
+    lighting_channel_mask,
   );
 }
 
@@ -546,14 +663,16 @@ fn trace_hwrt_shadow(origin: vec3<f32>, sun_dir: vec3<f32>, max_dist: f32) -> f3
     if (steps > 16u) {
       rayQueryConfirmIntersection(&rq);
       rayQueryTerminate(&rq);
-      break;
+      if (steps > 17u) {
+        break;
+      }
+      continue;
     }
     let cand = rayQueryGetCandidateIntersection(&rq);
     if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
       if (rt_eval_alpha_candidate(cand.instance_custom_data, cand.primitive_index, cand.barycentrics, tri_len)) {
         rayQueryConfirmIntersection(&rq);
         rayQueryTerminate(&rq);
-        break;
       }
     }
   }
@@ -616,7 +735,7 @@ fn rt_clip_and_dither_near_field(
 // Traces miss-continuation segment `[max(near_end_t - 0.08, farFieldBias), farFieldMaxTraceDistance]`
 // against the dedicated `ERayTracingSceneLayer::FarField` TLAS. Returns `vec4(radiance, hit_t)`
 // with `hit_t < 0.0` on miss.
-fn rt_trace_far_field_continuation(
+fn rt_trace_far_field_continuation_impl(
   origin: vec3<f32>,
   rd: vec3<f32>,
   near_end_t: f32,
@@ -625,6 +744,8 @@ fn rt_trace_far_field_continuation(
   base_seed: u32,
   allow_hit_lighting: bool,
   stoch: vec3<f32>,
+  t_cloud_shadow: texture_2d<f32>,
+  use_cloud_shadow: bool,
 ) -> vec4<f32> {
   if (u_lumen.far_field0.x <= 0.5) {
     return vec4<f32>(0.0, 0.0, 0.0, -1.0);
@@ -656,17 +777,81 @@ fn rt_trace_far_field_continuation(
   let hit_pos = origin + rd * hit.t;
   let tri_len = arrayLength(&rt_triangles);
   let sc_fast = lumen_eval_surface_cache_fast_ex(inst, hit.primitive_index, rd, hit_pos, tri_len);
+  if (sc_fast.status < -0.5) {
+    return vec4<f32>(0.0, 0.0, 0.0, hit.t);
+  }
   if (sc_fast.status > 0.5) {
     return vec4<f32>(sc_fast.radiance, hit.t);
   }
   if (allow_hit_lighting) {
     let surf = rt_eval_hit_surface(inst, hit.primitive_index, hit.barycentrics, rd, hit.t, cone_spread, tri_len, false);
     if (surf.invalid_backface <= 0.5) {
-      let rad = lumen_eval_hit_lighting(hit_pos, -rd, surf, hit.t, ff_max, stoch, base_seed ^ 0x517cc1b7u, false, false);
+      let rad = lumen_eval_hit_lighting_impl(
+        hit_pos,
+        -rd,
+        surf,
+        hit.t,
+        ff_max,
+        stoch,
+        base_seed ^ 0x517cc1b7u,
+        false,
+        false,
+        t_cloud_shadow,
+        use_cloud_shadow,
+      );
       return vec4<f32>(rad, hit.t);
     }
   }
   return vec4<f32>(max(inst.emissive_metallic.rgb, vec3<f32>(0.0)), hit.t);
+}
+
+fn rt_trace_far_field_continuation_cloud(
+  origin: vec3<f32>,
+  rd: vec3<f32>,
+  near_end_t: f32,
+  mask: u32,
+  cone_spread: f32,
+  base_seed: u32,
+  allow_hit_lighting: bool,
+  stoch: vec3<f32>,
+  t_cloud_shadow: texture_2d<f32>,
+) -> vec4<f32> {
+  return rt_trace_far_field_continuation_impl(
+    origin,
+    rd,
+    near_end_t,
+    mask,
+    cone_spread,
+    base_seed,
+    allow_hit_lighting,
+    stoch,
+    t_cloud_shadow,
+    true,
+  );
+}
+
+fn rt_trace_far_field_continuation(
+  origin: vec3<f32>,
+  rd: vec3<f32>,
+  near_end_t: f32,
+  mask: u32,
+  cone_spread: f32,
+  base_seed: u32,
+  allow_hit_lighting: bool,
+  stoch: vec3<f32>,
+) -> vec4<f32> {
+  return rt_trace_far_field_continuation_impl(
+    origin,
+    rd,
+    near_end_t,
+    mask,
+    cone_spread,
+    base_seed,
+    allow_hit_lighting,
+    stoch,
+    t_sc_depth,
+    false,
+  );
 }
 
 fn rt_eval_distance_atten(d_sq: f32, inv_range_sq: f32, decay: f32) -> f32 {
@@ -732,6 +917,7 @@ fn rt_eval_ggx_spec_aniso(
   f0: vec3<f32>,
   roughness: f32,
   anisotropy: f32,
+  world_tangent: vec4<f32>,
   ndl: f32,
 ) -> vec3<f32> {
   if (abs(anisotropy) <= 0.001) {
@@ -746,9 +932,13 @@ fn rt_eval_ggx_spec_aniso(
   let ndv = max(dot(n, v), 1e-3);
   let ndh = max(dot(n, h), 0.0);
   let vdh = max(dot(v, h), 0.0);
+  let t_raw = world_tangent.xyz - n * dot(world_tangent.xyz, n);
+  let t_len2 = dot(t_raw, t_raw);
+  let has_wt = t_len2 > 1e-6;
   let onb = lumen_onb(n);
-  let t = onb[0];
-  let b = onb[1];
+  let t = select(onb[0], t_raw * inverseSqrt(t_len2), has_wt);
+  let b_sign = select(1.0, world_tangent.w, abs(world_tangent.w) > 0.5);
+  let b = select(onb[1], cross(n, t) * b_sign, has_wt);
   let a = max(roughness * roughness, 0.0016);
   let aniso = clamp(anisotropy, -0.98, 0.98);
   let ax = max(a * (1.0 + aniso), 0.0016);
@@ -812,13 +1002,13 @@ fn rt_eval_rect_diffuse_ff(
   let r1 = select(r1_raw, r3_raw, flip_winding);
   let r3 = select(r3_raw, r1_raw, flip_winding);
   let fallback = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.x) < 0.9);
-  let tangent = normalize(cross(fallback, n));
+  let tangent = lumen_safe_normalize(cross(fallback, n), vec3<f32>(1.0, 0.0, 0.0));
   let bitangent = -cross(n, tangent);
   let to_local = transpose(mat3x3<f32>(tangent, bitangent, n));
-  let c0 = normalize(to_local * r0);
-  let c1 = normalize(to_local * r1);
-  let c2 = normalize(to_local * r2);
-  let c3 = normalize(to_local * r3);
+  let c0 = lumen_safe_normalize(to_local * r0, vec3<f32>(0.0, 0.0, 1.0));
+  let c1 = lumen_safe_normalize(to_local * r1, vec3<f32>(0.0, 0.0, 1.0));
+  let c2 = lumen_safe_normalize(to_local * r2, vec3<f32>(0.0, 0.0, 1.0));
+  let c3 = lumen_safe_normalize(to_local * r3, vec3<f32>(0.0, 0.0, 1.0));
   let vf =
     rt_edge_form_factor(c0, c1) +
     rt_edge_form_factor(c1, c2) +
@@ -881,7 +1071,7 @@ fn rt_jitter_cone_dir(dir: vec3<f32>, sin_half_angle: f32, u: vec2<f32>) -> vec3
   let r = sqrt(saturate(u.x)) * sin_half_angle;
   let phi = 2.0 * PI * u.y;
   let offset = onb[0] * (r * cos(phi)) + onb[1] * (r * sin(phi));
-  return normalize(dir + offset);
+  return lumen_safe_normalize(dir + offset, dir);
 }
 
 // Unified UE 5.8.1 Hit Lighting shared across Screen Probe HWRT (018), Reflections HWRT (020),
@@ -973,10 +1163,75 @@ fn rt_eval_clearcoat_layer(
   return base_brdf * (1.0 - cc.x * cc_f) + vec3<f32>(cc.x * cc_f * d_term * vis * ndl);
 }
 
+fn rt_eval_rect_clearcoat(
+  n: vec3<f32>,
+  v: vec3<f32>,
+  tw_pos: vec3<f32>,
+  center: vec3<f32>,
+  half_w: vec3<f32>,
+  half_h: vec3<f32>,
+  light_n: vec3<f32>,
+  cc: vec2<f32>,
+  base_brdf: vec3<f32>,
+) -> vec3<f32> {
+  if (cc.x <= 0.001) {
+    return base_brdf;
+  }
+  let r_dir = reflect(-v, n);
+  let denom = dot(r_dir, light_n);
+  var closest = center;
+  if (abs(denom) > 1e-4) {
+    let t = dot(center - tw_pos, light_n) / denom;
+    let plane_pt = select(center, tw_pos + r_dir * t, t > 0.0);
+    let rel = plane_pt - center;
+    let hw_len2 = max(dot(half_w, half_w), 1e-6);
+    let hh_len2 = max(dot(half_h, half_h), 1e-6);
+    let u = clamp(dot(rel, half_w) / hw_len2, -1.0, 1.0);
+    let w = clamp(dot(rel, half_h) / hh_len2, -1.0, 1.0);
+    closest = center + half_w * u + half_h * w;
+  }
+  let to_rep = closest - tw_pos;
+  let dist_sq = max(dot(to_rep, to_rep), 1e-4);
+  let dist = sqrt(dist_sq);
+  let l_rep = to_rep / dist;
+  let ndl = max(dot(n, l_rep), 0.0);
+  if (ndl <= 0.001) {
+    return base_brdf;
+  }
+  let hw_len = sqrt(max(dot(half_w, half_w), 1e-6));
+  let hh_len = sqrt(max(dot(half_h, half_h), 1e-6));
+  let area = 4.0 * hw_len * hh_len;
+  let cos_l = max(abs(dot(light_n, -l_rep)), 0.05);
+  let solid_angle = min((area * cos_l) / dist_sq, 2.0 * PI);
+  let eff_radius = sqrt(area / PI);
+  let a = max(cc.y * cc.y, 0.0016);
+  let a_prime = clamp(a + eff_radius / (2.0 * dist), 0.0016, 1.0);
+  let norm_e = (a * a) / max(a_prime * a_prime, 1e-5);
+  let h_raw = v + l_rep;
+  let h_len2 = dot(h_raw, h_raw);
+  if (h_len2 < 1e-8) {
+    return base_brdf;
+  }
+  let h = h_raw * inverseSqrt(h_len2);
+  let om = 1.0 - max(dot(v, h), 0.0);
+  let f5 = om * om * om * om * om;
+  let cc_f = 0.04 + 0.96 * f5;
+  let cc_lobe = rt_eval_clearcoat_layer(
+    n,
+    v,
+    l_rep,
+    vec2<f32>(cc.x, sqrt(a_prime)),
+    ndl,
+    vec3<f32>(0.0),
+  ) * (norm_e * (solid_angle / PI));
+  return base_brdf * (1.0 - cc.x * cc_f) + cc_lobe;
+}
+
 // UE 5.9.0 `RayTracingLightingCommon.ush:156-396` `ComputeDirectLighting`:
 // evaluates a single light deterministically (zero RIS multi-light variance), applying UE
-// `PassesLightGridEnergyCull` + `SmoothFalloffMask` on WorldLightGrid local lights.
-fn rt_eval_single_hit_light(
+// `PassesLightGridEnergyCull` + `SmoothFalloffMask` on WorldLightGrid local lights and
+// volumetric cloud shadows on directional lights (skipping HWRT shadow rays when occluded).
+fn rt_eval_single_hit_light_cloud(
   li: u32,
   tw_pos: vec3<f32>,
   hit_n: vec3<f32>,
@@ -989,6 +1244,7 @@ fn rt_eval_single_hit_light(
   roughness: f32,
   clearcoat: vec2<f32>,
   anisotropy: f32,
+  world_tangent: vec4<f32>,
   is_foliage: bool,
   trans_a: f32,
   max_dist: f32,
@@ -996,8 +1252,15 @@ fn rt_eval_single_hit_light(
   frame_u: u32,
   eval_specular: bool,
   apply_energy_cull: bool,
+  lighting_channel_mask: u32,
+  t_cloud_shadow: texture_2d<f32>,
+  use_cloud_shadow: bool,
 ) -> vec3<f32> {
   let light = s_lights[li];
+  let light_channel_mask = light.flags_meta.w & 0x7u;
+  if ((lighting_channel_mask & light_channel_mask) == 0u) {
+    return vec3<f32>(0.0);
+  }
   let indirect_scale = rt_light_indirect_scale(light);
   let intensity = light.direction_intensity.w * indirect_scale;
   if (intensity <= 1e-5) {
@@ -1013,7 +1276,7 @@ fn rt_eval_single_hit_light(
   ) {
     lcol *= u_lumen.solar_transmittance.rgb;
   }
-  let cam_pos_tw = u_lumen.cam_pos_maxdist.xyz + u_lumen.rc_origin1.xyz;
+  let cam_pos_tw = u_lumen.cam_pos_maxdist.xyz;
   lcol *= rt_eval_light_modulation(li, light, tw_pos, cam_pos_tw);
   if (max(lcol.r, max(lcol.g, lcol.b)) <= 1e-6) {
     return vec3<f32>(0.0);
@@ -1024,6 +1287,13 @@ fn rt_eval_single_hit_light(
   if (kind == 0u) {
     let d_len = length(light.direction_intensity.xyz);
     let l = select(vec3<f32>(0.0, 1.0, 0.0), -light.direction_intensity.xyz / d_len, d_len > 1e-6);
+    if (use_cloud_shadow) {
+      let cloud_t = lumen_cloud_shadow(l, tw_pos, t_cloud_shadow, u_lumen);
+      if (cloud_t <= 0.001) {
+        return vec3<f32>(0.0);
+      }
+      lcol *= cloud_t;
+    }
     let signed_ndl = dot(hit_n, l);
     let sin_r = clamp(light.source_ext.w, 0.00465, 0.12);
     var c_dir = vec3<f32>(0.0);
@@ -1036,7 +1306,7 @@ fn rt_eval_single_hit_light(
       }
       var brdf = (diffuse_albedo / PI) * signed_ndl;
       if (eval_specular) {
-        brdf += rt_eval_ggx_spec_aniso(hit_n, view_dir, l, f0, roughness, anisotropy, signed_ndl);
+        brdf += rt_eval_ggx_spec_aniso(hit_n, view_dir, l, f0, roughness, anisotropy, world_tangent, signed_ndl);
         brdf = rt_eval_clearcoat_layer(hit_n, view_dir, l, clearcoat, signed_ndl, brdf);
       }
       c_dir = brdf * lcol;
@@ -1103,11 +1373,13 @@ fn rt_eval_single_hit_light(
     let sh_max = max(sh_len - 0.02, 0.006);
     var acc = vec3<f32>(0.0);
     if (ff_front > 1e-4) {
-      var c_f = diffuse_albedo * lcol * (ff_front * smooth_mask);
+      var brdf_rect = diffuse_albedo * ff_front;
       if (eval_specular) {
         let light_n = ln_raw * inverseSqrt(ln_len2) * select(1.0, -1.0, flip_w);
-        c_f += rt_eval_rect_spec(hit_n, view_dir, tw_pos, center, half_w, half_h, light_n, f0, roughness) * (lcol * smooth_mask);
+        brdf_rect += rt_eval_rect_spec(hit_n, view_dir, tw_pos, center, half_w, half_h, light_n, f0, roughness);
+        brdf_rect = rt_eval_rect_clearcoat(hit_n, view_dir, tw_pos, center, half_w, half_h, light_n, clearcoat, brdf_rect);
       }
+      let c_f = brdf_rect * (lcol * smooth_mask);
       if (lumen_luma(c_f) > 1e-6) {
         let vis = select(1.0, trace_hwrt_shadow(sh_origin_front, sh_dir, sh_max), casts_shadow);
         acc += c_f * vis;
@@ -1165,7 +1437,7 @@ fn rt_eval_single_hit_light(
   if (front_lit) {
     var brdf = (diffuse_albedo / PI) * signed_ndl;
     if (eval_specular) {
-      brdf += rt_eval_ggx_spec_aniso(hit_n, view_dir, l, f0, roughness, anisotropy, signed_ndl);
+      brdf += rt_eval_ggx_spec_aniso(hit_n, view_dir, l, f0, roughness, anisotropy, world_tangent, signed_ndl);
       brdf = rt_eval_clearcoat_layer(hit_n, view_dir, l, clearcoat, signed_ndl, brdf);
     }
     c_loc = brdf * radiance;
@@ -1284,7 +1556,10 @@ fn sample_lumen_card_indirect_ex(
     }
   }
   if (w_acc > 1e-5) {
-    return vec4<f32>(irr_acc / w_acc, w_acc);
+    // UE 5.9.0 LumenHardwareRayTracingCommon.ush:865-950: t_sc_indirect is stored pre-exposed
+    // by CachedLightingPreExposure; undo it with oneOverCachedLightingPreExposure (far_field1.w).
+    let inv_pre_exp = select(1.0, u_lumen.far_field1.w, u_lumen.far_field1.w > 0.0);
+    return vec4<f32>((irr_acc / w_acc) * inv_pre_exp, w_acc);
   }
   return vec4<f32>(0.0);
 }
@@ -1356,7 +1631,7 @@ fn sample_lumen_mesh_cards_indirect(
 //   - Full Diffuse + GGX Direct Specular (when eval_specular is true)
 //   - UE TwoSidedBxDF back-lit foliage transmission with -N shadow bias
 //   - Multi-bounce RC term: (DiffuseAndSubsurface + 0.45 * F0 * include_rc_spec) * RC
-fn lumen_eval_hit_lighting(
+fn lumen_eval_hit_lighting_impl(
   hit_pos: vec3<f32>,
   view_dir: vec3<f32>,
   surf: RtHitSurface,
@@ -1366,6 +1641,8 @@ fn lumen_eval_hit_lighting(
   ray_seed: u32,
   eval_specular: bool,
   include_rc_spec: bool,
+  t_cloud_shadow: texture_2d<f32>,
+  use_cloud_shadow: bool,
 ) -> vec3<f32> {
   if ((surf.mat_flags & RT_MAT_FLAG_UNLIT) != 0u) {
     return surf.albedo + surf.emissive;
@@ -1378,10 +1655,10 @@ fn lumen_eval_hit_lighting(
   let diffuse_albedo = surf.albedo * (1.0 - surf.metallic);
   let f0 = mix(vec3<f32>(0.04), surf.albedo, surf.metallic);
 
-  // Align world-space RT hit position with translated-world s_lights / WorldLightGrid.
+  // hit_pos, cam_pos, s_lights, and WorldLightGrid are all in translated-world space.
   // UE 5.9.0 ApplyPositionBias: bias shadow rays along geometric normal (prevents normal-map self-shadowing).
-  let tw_pos = hit_pos + u_lumen.rc_origin1.xyz;
-  let wlg_origin = u_lumen.cam_pos_maxdist.xyz + u_lumen.rc_origin1.xyz;
+  let tw_pos = hit_pos;
+  let wlg_origin = u_lumen.cam_pos_maxdist.xyz;
   let sh_bias = 0.012 + hit_t * 0.0008;
   let geom_n = select(hit_n, surf.geometry_normal, dot(surf.geometry_normal, surf.geometry_normal) > 0.5);
   let sh_origin_front = hit_pos + geom_n * sh_bias;
@@ -1398,10 +1675,10 @@ fn lumen_eval_hit_lighting(
     for (var ui = 0u; ui < ub_count; ui = ui + 1u) {
       let li = s_wlg[WLG_UNBOUNDED_LIST_BASE + ui];
       if (li < light_len) {
-        direct += rt_eval_single_hit_light(
+        direct += rt_eval_single_hit_light_cloud(
           li, tw_pos, hit_n, view_dir, sh_origin_front, sh_origin_back,
-          diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, surf.anisotropy, is_foliage, trans_a,
-          max_dist, ray_seed, frame_u, eval_specular, false,
+          diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, surf.anisotropy, surf.world_tangent,
+          is_foliage, trans_a, max_dist, ray_seed, frame_u, eval_specular, false, surf.lighting_channel_mask, t_cloud_shadow, use_cloud_shadow,
         );
       }
     }
@@ -1415,10 +1692,10 @@ fn lumen_eval_hit_lighting(
       for (var k = 0u; k < cell_count; k = k + 1u) {
         let li = s_wlg[data_off + k];
         if (li < light_len) {
-          direct += rt_eval_single_hit_light(
+          direct += rt_eval_single_hit_light_cloud(
             li, tw_pos, hit_n, view_dir, sh_origin_front, sh_origin_back,
-            diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, surf.anisotropy, is_foliage, trans_a,
-            max_dist, ray_seed, frame_u, eval_specular, true,
+            diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, surf.anisotropy, surf.world_tangent,
+            is_foliage, trans_a, max_dist, ray_seed, frame_u, eval_specular, true, surf.lighting_channel_mask, t_cloud_shadow, use_cloud_shadow,
           );
         }
       }
@@ -1443,10 +1720,10 @@ fn lumen_eval_hit_lighting(
       }
       let li = node.light;
       if (li < light_len) {
-        direct += rt_eval_single_hit_light(
+        direct += rt_eval_single_hit_light_cloud(
           li, tw_pos, hit_n, view_dir, sh_origin_front, sh_origin_back,
-          diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, surf.anisotropy, is_foliage, trans_a,
-          max_dist, ray_seed, frame_u, eval_specular, false,
+          diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, surf.anisotropy, surf.world_tangent,
+          is_foliage, trans_a, max_dist, ray_seed, frame_u, eval_specular, false, surf.lighting_channel_mask, t_cloud_shadow, use_cloud_shadow,
         );
       }
     }
@@ -1461,10 +1738,11 @@ fn lumen_eval_hit_lighting(
   let rc_mb = sample_rc_sh_stoch_fast(hit_pos, hit_n, view_dir, min(hit_t * 0.45, 0.75), stoch);
   var mb_irr = rc_mb.rgb;
   if (rc_mb.a < 0.5) {
-    // UE 5.9.0 LumenHardwareRayTracingCommon.ush:651-656: zero Surface Cache lighting on hits
-    // closer than MinTraceDistanceToSampleSurfaceCache (0.10m) to prevent self-feedback loops.
+    // UE 5.9.0 LumenHardwareRayTracingCommon.ush:651-656: zero Surface Cache lighting on
+    // diffuse Screen Probe GI hits (`!eval_specular`) closer than MinTraceDistanceToSampleSurfaceCache
+    // (0.10m) to prevent self-feedback loops. Specular reflection rays (`eval_specular`) pass 0.0.
     var sc_ind = vec4<f32>(0.0);
-    if (hit_t < RT_MIN_TRACE_DIST_SURFACE_CACHE && surf.mc_idx != SC_INVALID_MESH_CARDS) {
+    if (!eval_specular && hit_t < RT_MIN_TRACE_DIST_SURFACE_CACHE && surf.mc_idx != SC_INVALID_MESH_CARDS) {
       sc_ind = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     } else {
       sc_ind = sample_lumen_mesh_cards_indirect(surf.mc_idx, hit_pos, hit_n);
@@ -1482,6 +1760,61 @@ fn lumen_eval_hit_lighting(
   return surf.emissive + direct + (diffuse_and_sss * (1.0 - cc_f_mb) + spec_mb) * mb_irr;
 }
 
+fn lumen_eval_hit_lighting_cloud(
+  hit_pos: vec3<f32>,
+  view_dir: vec3<f32>,
+  surf: RtHitSurface,
+  hit_t: f32,
+  max_dist: f32,
+  stoch: vec3<f32>,
+  ray_seed: u32,
+  eval_specular: bool,
+  include_rc_spec: bool,
+  t_cloud_shadow: texture_2d<f32>,
+) -> vec3<f32> {
+  return lumen_eval_hit_lighting_impl(
+    hit_pos,
+    view_dir,
+    surf,
+    hit_t,
+    max_dist,
+    stoch,
+    ray_seed,
+    eval_specular,
+    include_rc_spec,
+    t_cloud_shadow,
+    true,
+  );
+}
+
+// Backward-compatible 9-arg wrapper (cloud shadows disabled so non-cloud-bound callers never
+// sample an unrelated texture even when `u_lumen.cloud_shadow_right.w > 0`).
+fn lumen_eval_hit_lighting(
+  hit_pos: vec3<f32>,
+  view_dir: vec3<f32>,
+  surf: RtHitSurface,
+  hit_t: f32,
+  max_dist: f32,
+  stoch: vec3<f32>,
+  ray_seed: u32,
+  eval_specular: bool,
+  include_rc_spec: bool,
+) -> vec3<f32> {
+  return lumen_eval_hit_lighting_impl(
+    hit_pos,
+    view_dir,
+    surf,
+    hit_t,
+    max_dist,
+    stoch,
+    ray_seed,
+    eval_specular,
+    include_rc_spec,
+    t_sc_depth,
+    false,
+  );
+}
+
 // Fast UE 5.8.1 Surface Cache hit evaluation: reads only geometric face normal (1 triangle fetch,
 // zero bindless texture reads, zero shadow rays, zero light-tree walk) and samples FinalLightingAtlas.
 // Returns vec4(radiance, status):
@@ -1497,12 +1830,13 @@ struct ScFastResult {
   card_uv: vec2<f32>,
 };
 
-fn lumen_eval_surface_cache_fast_ex(
+fn lumen_eval_surface_cache_fast_core(
   inst: SceneRtInstance,
   prim_idx: u32,
   ray_dir: vec3<f32>,
   hit_pos: vec3<f32>,
   rt_triangles_len: u32,
+  allow_foliage_sc: bool,
 ) -> ScFastResult {
   var out = ScFastResult(vec3<f32>(0.0), 0.0, SC_INVALID_MESH_CARDS, vec2<u32>(0u), 0.0, vec2<f32>(0.0));
   let mc_idx = inst.tex_slots.w;
@@ -1512,11 +1846,12 @@ fn lumen_eval_surface_cache_fast_ex(
   let tri_off = inst.geom.x;
   let tri_cnt = inst.geom.y;
   let mat_flags = inst.geom.z;
-  // Thin backlit Two-Sided Foliage requires view-dependent subsurface transmission via Hit Lighting.
-  if ((mat_flags & RT_MAT_FLAG_TWO_SIDED_FOLIAGE) != 0u) {
+  // Thin backlit Two-Sided Foliage requires view-dependent subsurface transmission via Hit Lighting,
+  // except in pure Surface-Cache mode (`allow_foliage_sc == true`) where Hit Lighting is absent.
+  if (!allow_foliage_sc && (mat_flags & RT_MAT_FLAG_TWO_SIDED_FOLIAGE) != 0u) {
     return out;
   }
-  let is_double_sided = (mat_flags & RT_MAT_FLAG_DOUBLE_SIDED) != 0u;
+  let is_double_sided = (mat_flags & (RT_MAT_FLAG_DOUBLE_SIDED | RT_MAT_FLAG_TWO_SIDED_FOLIAGE)) != 0u;
 
   var face_wn = -ray_dir;
   var has_tri = false;
@@ -1547,9 +1882,35 @@ fn lumen_eval_surface_cache_fast_ex(
   return out;
 }
 
+fn lumen_eval_surface_cache_fast_ex(
+  inst: SceneRtInstance,
+  prim_idx: u32,
+  ray_dir: vec3<f32>,
+  hit_pos: vec3<f32>,
+  rt_triangles_len: u32,
+) -> ScFastResult {
+  return lumen_eval_surface_cache_fast_core(inst, prim_idx, ray_dir, hit_pos, rt_triangles_len, false);
+}
+
 // UE 5.9.0 LumenHardwareRayTracingCommon.cpp:163, .ush:651-656:
 // Enforce MinTraceDistanceToSampleSurfaceCache (0.10m) to zero Surface Cache radiance on
 // near-origin hits and prevent self-feedback loops.
+fn lumen_eval_surface_cache_fast_dist_ex(
+  inst: SceneRtInstance,
+  prim_idx: u32,
+  ray_dir: vec3<f32>,
+  hit_pos: vec3<f32>,
+  hit_t: f32,
+  rt_triangles_len: u32,
+  allow_foliage_sc: bool,
+) -> ScFastResult {
+  let r = lumen_eval_surface_cache_fast_core(inst, prim_idx, ray_dir, hit_pos, rt_triangles_len, allow_foliage_sc);
+  if (r.status > 0.5 && hit_t < RT_MIN_TRACE_DIST_SURFACE_CACHE) {
+    return ScFastResult(vec3<f32>(0.0), r.status, r.card_idx, r.page_xy, r.card_max_ext, r.card_uv);
+  }
+  return r;
+}
+
 fn lumen_eval_surface_cache_fast_dist(
   inst: SceneRtInstance,
   prim_idx: u32,
@@ -1558,11 +1919,7 @@ fn lumen_eval_surface_cache_fast_dist(
   hit_t: f32,
   rt_triangles_len: u32,
 ) -> ScFastResult {
-  let r = lumen_eval_surface_cache_fast_ex(inst, prim_idx, ray_dir, hit_pos, rt_triangles_len);
-  if (r.status > 0.5 && hit_t < RT_MIN_TRACE_DIST_SURFACE_CACHE) {
-    return ScFastResult(vec3<f32>(0.0), r.status, r.card_idx, r.page_xy, r.card_max_ext, r.card_uv);
-  }
-  return r;
+  return lumen_eval_surface_cache_fast_dist_ex(inst, prim_idx, ray_dir, hit_pos, hit_t, rt_triangles_len, false);
 }
 
 fn lumen_eval_surface_cache_fast(
@@ -1572,6 +1929,6 @@ fn lumen_eval_surface_cache_fast(
   hit_pos: vec3<f32>,
   rt_triangles_len: u32,
 ) -> vec4<f32> {
-  let r = lumen_eval_surface_cache_fast_ex(inst, prim_idx, ray_dir, hit_pos, rt_triangles_len);
+  let r = lumen_eval_surface_cache_fast_core(inst, prim_idx, ray_dir, hit_pos, rt_triangles_len, false);
   return vec4<f32>(r.radiance, r.status);
 }

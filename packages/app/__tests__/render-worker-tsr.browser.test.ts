@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { workerSelection } from '../src/__tests__/execution-fixtures';
@@ -43,6 +44,7 @@ it('matches local TSR through a dedicated Render Worker on every submitted frame
       outputFormat: 'rgba8unorm',
       bundler: { shaderManifestUrl },
       standardProfile: startup.rendering.profile,
+      renderPlugins: [standard3dBrowserPlugin()],
     })
   ).unwrap();
   syncRendererStartupProfileForBackend(renderer, startup);
@@ -78,10 +80,7 @@ it('matches local TSR through a dedicated Render Worker on every submitted frame
 
   const remote = buildGameTsrScene(options);
   const canvas = new OffscreenCanvas(size, size);
-  const bootstrapUrl = URL.createObjectURL(
-    new Blob(['export default () => ({});'], { type: 'text/javascript' }),
-  );
-  onTestFinished(() => URL.revokeObjectURL(bootstrapUrl));
+  const bootstrapUrl = new URL('./render-worker-tsr-bootstrap.ts', import.meta.url).href;
   const source = new SourceRenderWorker(
     remote.world,
     remote.assets,

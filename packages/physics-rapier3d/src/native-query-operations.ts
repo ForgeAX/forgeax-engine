@@ -23,7 +23,7 @@ import {
   type SphereSweepHit,
   unitPhysicsQuaternion,
 } from '@forgeax/engine-physics';
-import { rapierQueryFilter } from '@forgeax/engine-physics/rapier';
+import { isFxp1World, rapierQueryFilter } from '@forgeax/engine-physics/rapier';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type {
   Ball,
@@ -41,6 +41,7 @@ import type {
 import { isRigidDynamic } from './body-type.js';
 import type { DerivedCandidateRecord } from './derived-candidate-records.js';
 import {
+  castFxp1RayHit,
   castNativeRay,
   fromRapierQuat,
   fromRapierVec3,
@@ -409,7 +410,48 @@ export abstract class RapierNativeQueries {
   ): RaycastHit | undefined {
     this.assertCommittedReadable('raycast');
     if (this.recoveryBlocked()) throw DerivedPhysicsError.from('derived-recovery-invalid');
-    const excluded = options?.excludeEntities ? new Set(options.excludeEntities) : undefined;
+    const excludeEntities = options?.excludeEntities;
+    if (isFxp1World(this.raw) && excludeEntities !== undefined && excludeEntities.length === 1) {
+      return castFxp1RayHit(
+        this.raw,
+        origin[0] ?? 0,
+        origin[1] ?? 0,
+        origin[2] ?? 0,
+        direction[0] ?? 0,
+        direction[1] ?? 0,
+        direction[2] ?? 0,
+        maxDist,
+        filterMask,
+        excludeEntities[0] as number,
+      );
+    }
+    let predicate: ((collider: RapierCollider) => boolean) | undefined;
+    if (excludeEntities !== undefined && excludeEntities.length > 0) {
+      if (excludeEntities.length === 1) {
+        const only = excludeEntities[0];
+        predicate = (collider) => {
+          const parent = collider.parent();
+          return parent === null || parent.userData !== only;
+        };
+      } else if (excludeEntities.length <= 8) {
+        const list = excludeEntities;
+        predicate = (collider) => {
+          const parent = collider.parent();
+          if (parent === null) return true;
+          const owner = parent.userData as number;
+          for (let i = 0; i < list.length; i++) {
+            if (list[i] === owner) return false;
+          }
+          return true;
+        };
+      } else {
+        const excluded = new Set(excludeEntities);
+        predicate = (collider) => {
+          const parent = collider.parent();
+          return parent === null || !excluded.has(parent.userData as number);
+        };
+      }
+    }
     return castNativeRay(
       this.rapierModule,
       this.raw,
@@ -417,12 +459,7 @@ export abstract class RapierNativeQueries {
       direction,
       maxDist,
       filterMask,
-      excluded
-        ? (collider) => {
-            const parent = collider.parent();
-            return parent === null || !excluded.has(parent.userData as number);
-          }
-        : undefined,
+      predicate,
     );
   }
 

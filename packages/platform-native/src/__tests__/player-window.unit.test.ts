@@ -220,3 +220,133 @@ test('continuous redraws share a single poll timer and resume through hidden pol
     vi.useRealTimers();
   }
 });
+
+function clockedWindow() {
+  let visible = true;
+  let nextId = 0;
+  const ticks = new Map<number, () => void>();
+  const displayClock = {
+    requestAnimationFrame(callback: () => void) {
+      const id = nextId++;
+      ticks.set(id, callback);
+      return id;
+    },
+    cancelAnimationFrame(id: number) {
+      ticks.delete(id);
+    },
+  };
+  const poll = vi.fn(() => [{ kind: 'redraw' as const }]);
+  const fail = vi.fn();
+  const pump = createNativeFramePump({ poll, displayClock, now: () => 0, fail });
+  const stop = pump.start({
+    visible: () => visible,
+    route: (events) => ({ closed: false, redraw: events[0]?.kind === 'redraw' }),
+  });
+  return {
+    pump,
+    ticks,
+    poll,
+    fail,
+    stop,
+    setVisible(value: boolean) {
+      visible = value;
+    },
+    tick() {
+      const callbacks = [...ticks.values()];
+      ticks.clear();
+      for (const callback of callbacks) callback();
+    },
+  };
+}
+
+test('a visible frame follows the display tick and an in-frame request waits for the next tick', () => {
+  vi.useFakeTimers();
+  try {
+    const host = clockedWindow();
+    const next = vi.fn();
+    host.pump.requestHostFrame(() => host.pump.requestHostFrame(next));
+    vi.advanceTimersByTime(12);
+    expect(host.poll).not.toHaveBeenCalled();
+    expect(host.ticks.size).toBe(1);
+    host.tick();
+    expect(host.poll).toHaveBeenCalledTimes(1);
+    expect(next).not.toHaveBeenCalled();
+    expect(host.ticks.size).toBe(1);
+    vi.advanceTimersByTime(12);
+    host.tick();
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(host.poll).toHaveBeenCalledTimes(2);
+    host.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('silent display callbacks stay bounded and hidden windows resume through event polling', () => {
+  vi.useFakeTimers();
+  try {
+    const host = clockedWindow();
+    const next = vi.fn();
+    host.pump.requestHostFrame(() => host.pump.requestHostFrame(next));
+    vi.advanceTimersToNextTimer();
+    expect(host.poll).toHaveBeenCalledTimes(1);
+    expect(host.ticks.size).toBe(1);
+    host.setVisible(false);
+    vi.advanceTimersToNextTimer();
+    expect(next).not.toHaveBeenCalled();
+    host.tick();
+    expect(host.poll).toHaveBeenCalledTimes(2);
+    host.setVisible(true);
+    vi.advanceTimersByTime(4);
+    expect(next).toHaveBeenCalledTimes(1);
+    host.pump.requestHostFrame(next)();
+    host.tick();
+    expect(next).toHaveBeenCalledTimes(1);
+    host.pump.requestHostFrame(next);
+    expect(host.ticks.size).toBe(1);
+    host.stop();
+    expect(host.ticks.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a display tick without a redraw keeps the frame pending until a window redraw', () => {
+  vi.useFakeTimers();
+  try {
+    const host = clockedWindow();
+    host.poll.mockReturnValueOnce([]);
+    const frame = vi.fn();
+    host.pump.requestHostFrame(frame);
+    host.tick();
+    expect(frame).not.toHaveBeenCalled();
+    expect(host.ticks.size).toBe(0);
+    vi.advanceTimersByTime(4);
+    expect(frame).toHaveBeenCalledTimes(1);
+    host.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('failure during display-driven polling releases outstanding work', () => {
+  vi.useFakeTimers();
+  try {
+    const host = clockedWindow();
+    const error = new Error('poll failed');
+    host.poll.mockImplementationOnce(() => {
+      throw error;
+    });
+    host.pump.requestHostFrame(vi.fn());
+    vi.advanceTimersToNextTimer();
+    expect(host.fail).toHaveBeenCalledWith(error);
+    expect(host.ticks.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    host.stop();
+  } finally {
+    vi.useRealTimers();
+  }
+});

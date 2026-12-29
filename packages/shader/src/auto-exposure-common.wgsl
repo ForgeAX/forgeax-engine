@@ -7,7 +7,7 @@ struct AutoExposureParameters {
   deltaTime: f32,
   fallback: f32,
   generation: f32,
-  // Mode lane (.x = 1.0 active histogram metering), OneOverPreExposure lane (.y).
+  // Mode lane (.x = 1.0 active histogram metering), OneOverPreExposure (.y), force target (.z).
   adaptation: vec4<f32>,
 };
 
@@ -20,18 +20,20 @@ fn autoExposureOneOverPreExposure(parameters: AutoExposureParameters) -> f32 {
   return select(1.0, parameters.adaptation.y, finite(parameters.adaptation.y) && parameters.adaptation.y > 0.0);
 }
 
-// 64-bin log-luminance eye-adaptation histogram constants (aligned with UE 5.9.0
+// 64-bin log-luminance eye-adaptation histogram constants (aligned with UE 5.10.0
 // PostProcessEyeAdaptation.cpp: const float kMiddleGrey = 0.18f, default [-10, 20] EV).
 const HISTOGRAM_SIZE = 64u;
 const HISTOGRAM_MIN_LOG = -10.0;
 const HISTOGRAM_MAX_LOG = 20.0;
 const MIDDLE_GREY = 0.18;
-const SAMPLE_BIT = 0x80000000u;
+// Histogram.usf uses 13.19 fixed-point weights, independently truncated for both bins.
+const HISTOGRAM_WEIGHT = 1u << 19u;
+const SPLIT_TRUNCATED = 1u << 31u;
 
 fn exposureSampleScale(grid: vec2<u32>) -> u32 {
   // Portable u32 histogram accumulation: cap per-sample fixed-point scale so up to
   // four half-resolution samples per block never overflow any bin or sampleTotal.
-  return min(524288u, 0xffffffffu / 4u / max(grid.x, 1u) / max(grid.y, 1u));
+  return min(HISTOGRAM_WEIGHT, 0xffffffffu / 4u / max(grid.x, 1u) / max(grid.y, 1u));
 }
 
 fn histogramLogBounds(parameters: AutoExposureParameters) -> vec2<f32> {
@@ -57,11 +59,12 @@ fn classifyExposureQuad(
   oneOverPreExposure: f32,
 ) -> u32 {
   let pixel = vec2<i32>(origin);
+  let last = vec2<i32>(textureDimensions(source, 0)) - 1;
   let filtered = (
     textureLoad(source, pixel, 0).rgb +
-    textureLoad(source, pixel + vec2<i32>(1, 0), 0).rgb +
-    textureLoad(source, pixel + vec2<i32>(0, 1), 0).rgb +
-    textureLoad(source, pixel + vec2<i32>(1, 1), 0).rgb
+    textureLoad(source, min(pixel + vec2<i32>(1, 0), last), 0).rgb +
+    textureLoad(source, min(pixel + vec2<i32>(0, 1), last), 0).rgb +
+    textureLoad(source, min(pixel + vec2<i32>(1, 1), last), 0).rgb
   ) * 0.25;
   return classifyExposureColor(filtered, bounds, scale, oneOverPreExposure);
 }
@@ -73,14 +76,13 @@ fn classifyExposureColor(
   oneOverPreExposure: f32,
 ) -> u32 {
   let luminance = dot(color, vec3<f32>(1.0 / 3.0)) * oneOverPreExposure;
-  // Exclude only non-finite and exact-zero void/letterbox pixels; keep every positive
-  // scene luminance so dimly lit interiors still drive eye adaptation.
   if (!finite(luminance) || luminance <= 0.0) { return 0u; }
-  let range = max(bounds.y - bounds.x, 1e-4);
-  let position = saturate((log2(luminance) - bounds.x) / range) * f32(HISTOGRAM_SIZE - 1u);
+  let invRange = 1.0 / (bounds.y - bounds.x);
+  let position = saturate(log2(luminance) * invRange - bounds.x * invRange) * f32(HISTOGRAM_SIZE - 1u);
   let low = u32(position);
   let highWeight = u32(fract(position) * f32(scale));
-  return SAMPLE_BIT | (highWeight << 8u) | low;
+  let lowWeight = u32((1.0 - fract(position)) * f32(scale));
+  return select(0u, SPLIT_TRUNCATED, lowWeight + highWeight < scale) | (highWeight << 8u) | low;
 }
 
 fn classifyExposureBlock(
@@ -93,34 +95,27 @@ fn classifyExposureBlock(
 ) -> vec4<u32> {
   let oneOverPreExposure = autoExposureOneOverPreExposure(parameters);
   let bounds = histogramLogBounds(parameters);
-  if (halfResolution) {
-    if (any(block >= dimensions / vec2<u32>(2u))) { return vec4<u32>(0u); }
-    let p = vec2<i32>(block * 2u);
-    return vec4<u32>(
-      classifyExposureColor(textureLoad(source, p, 0).rgb, bounds, scale, oneOverPreExposure),
-      classifyExposureColor(textureLoad(source, p + vec2<i32>(1, 0), 0).rgb, bounds, scale, oneOverPreExposure),
-      classifyExposureColor(textureLoad(source, p + vec2<i32>(0, 1), 0).rgb, bounds, scale, oneOverPreExposure),
-      classifyExposureColor(textureLoad(source, p + 1, 0).rgb, bounds, scale, oneOverPreExposure),
-    );
+  let stride = select(2u, 1u, halfResolution);
+  let origin = block * (stride * 2u);
+  var records = vec4<u32>(0u);
+  for (var i = 0u; i < 4u; i++) {
+    let p = origin + vec2<u32>(i & 1u, i >> 1u) * stride;
+    if (any(p >= dimensions)) { continue; }
+    if (halfResolution) {
+      records[i] = classifyExposureColor(textureLoad(source, vec2<i32>(p), 0).rgb, bounds, scale, oneOverPreExposure);
+    } else {
+      records[i] = classifyExposureQuad(source, p, bounds, scale, oneOverPreExposure);
+    }
   }
-  // Full-resolution fallback reads complete 2x2 quads of each 4x4 block.
-  if (any(block >= dimensions / vec2<u32>(4u))) { return vec4<u32>(0u); }
-  let origin = block * 4u;
-  return vec4<u32>(
-    classifyExposureQuad(source, origin, bounds, scale, oneOverPreExposure),
-    classifyExposureQuad(source, origin + vec2<u32>(2u, 0u), bounds, scale, oneOverPreExposure),
-    classifyExposureQuad(source, origin + vec2<u32>(0u, 2u), bounds, scale, oneOverPreExposure),
-    classifyExposureQuad(source, origin + vec2<u32>(2u, 2u), bounds, scale, oneOverPreExposure),
-  );
+  return records;
 }
 
-// A record stores a low bin index and split high-bin weight. Pure-black void pixels
-// return 0u above, so bin 0 holds genuine positive dim scene pixels with full weight.
+// Ignore bucket zero, including only the low component of a split across bins 0 and 1.
 fn exposureBinWeights(record: u32, scale: u32) -> vec3<u32> {
-  if ((record & SAMPLE_BIT) == 0u) { return vec3<u32>(0u, 0u, 0u); }
   let bin = record & 255u;
-  let weight = (record & ~SAMPLE_BIT) >> 8u;
-  return vec3<u32>(bin, scale - weight, weight);
+  let high = (record & ~SPLIT_TRUNCATED) >> 8u;
+  let low = scale - high - (record >> 31u);
+  return vec3<u32>(bin, select(low, 0u, bin == 0u), high);
 }
 
 // Eye adaptation operates on scene luminance EV (the inverse of camera gain).
@@ -146,7 +141,7 @@ fn adaptExposureRate(current: f32, targetGain: f32, parameters: AutoExposurePara
   return exp2(-mix(currentEv, targetEv, blend));
 }
 
-fn adaptExposureHistogram(counts: array<u32, 256>, sampleTotal: u32, previous: vec4<f32>, parameters: AutoExposureParameters) -> vec4<f32> {
+fn adaptExposureHistogram(counts: array<f32, 64>, sampleTotal: f32, previous: vec4<f32>, parameters: AutoExposureParameters) -> vec4<f32> {
   let validParameters =
     finite(parameters.compensationEv) &&
     finite(parameters.rangeMinEv) &&
@@ -165,10 +160,10 @@ fn adaptExposureHistogram(counts: array<u32, 256>, sampleTotal: u32, previous: v
     finite(parameters.fallback) && parameters.fallback > 0.0,
   );
   let safeGeneration = select(0.0, parameters.generation, finite(parameters.generation));
-  let total = f32(sampleTotal);
+  let total = sampleTotal;
   let lowRank = total * 0.10;
   let highRank = total * 0.90;
-  var cumulative = 0u;
+  var cumulative = 0.0;
   var clippedWeightedLog = 0.0;
   var clippedTotal = 0.0;
   let bounds = histogramLogBounds(parameters);
@@ -176,8 +171,8 @@ fn adaptExposureHistogram(counts: array<u32, 256>, sampleTotal: u32, previous: v
     let count = counts[index];
     let begin = cumulative;
     cumulative += count;
-    let keptBegin = max(f32(begin), lowRank);
-    let keptEnd = min(f32(cumulative), highRank);
+    let keptBegin = max(begin, lowRank);
+    let keptEnd = min(cumulative, highRank);
     if (keptEnd > keptBegin) {
       let kept = keptEnd - keptBegin;
       clippedTotal += kept;
@@ -185,11 +180,10 @@ fn adaptExposureHistogram(counts: array<u32, 256>, sampleTotal: u32, previous: v
       clippedWeightedLog += kept * binLog;
     }
   }
-  let averageLog = select(0.0, clippedWeightedLog / clippedTotal, clippedTotal > 0.0);
+  // ComputeAverageLuminanceWithoutOutlier returns MinAverageLuminance / 0.18 for an empty histogram.
+  let averageLog = select(-parameters.rangeMaxEv, clippedWeightedLog / max(clippedTotal, 1e-20), clippedTotal > 0.0);
   let measuredExposure = exp2(-averageLog) * MIDDLE_GREY;
-  // Adapt uncompensated scene exposure temporally and store it in `.w`; apply
-  // `compensationEv` immediately to published output `.x` so manual EV bias
-  // changes take effect without lagging through SpeedUp / SpeedDown.
+  // EyeAdaptationCommon reconstructs the previous camera gain with the current compensation.
   let gainEv = clamp(log2(MIDDLE_GREY) - averageLog, parameters.rangeMinEv, parameters.rangeMaxEv);
   let uncompTarget = min(10000.0, exp2(gainEv));
   let compScale = select(1.0, exp2(parameters.compensationEv), validParameters);
@@ -201,7 +195,6 @@ fn adaptExposureHistogram(counts: array<u32, 256>, sampleTotal: u32, previous: v
     previous.w > 0.0;
   let hasTarget =
     validParameters &&
-    clippedTotal > 0.0 &&
     finite(measuredExposure) &&
     finite(uncompTarget) &&
     uncompTarget > 0.0;
@@ -214,10 +207,11 @@ fn adaptExposureHistogram(counts: array<u32, 256>, sampleTotal: u32, previous: v
     return vec4<f32>(exposure, 1.0, safeGeneration, previous.w);
   }
   var uncompensated = uncompTarget;
-  if (hasPrevious) {
-    let adapted = adaptExposureRate(previous.w, uncompTarget, parameters);
+  if (hasPrevious && parameters.adaptation.z == 0.0 && parameters.rangeMinEv < parameters.rangeMaxEv) {
+    let adapted = adaptExposureRate(previous.x / compScale, uncompTarget, parameters);
     uncompensated = select(previous.w, adapted, finite(adapted) && adapted > 0.0);
   }
+  uncompensated = clamp(uncompensated, min(10000.0, exp2(parameters.rangeMinEv)), min(10000.0, exp2(parameters.rangeMaxEv)));
   let compensated = uncompensated * compScale;
   let exposure = select(safeFallback, compensated, finite(compensated) && compensated > 0.0);
   return vec4<f32>(exposure, 1.0, safeGeneration, uncompensated);

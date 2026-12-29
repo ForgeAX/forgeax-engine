@@ -5,14 +5,16 @@ import type {
 import {
   addGBufferPass,
   buildStandardTopologyKey,
-  createAtmosphereSkyKernelFeature,
   createForwardDirectionalShadowRouteAShaders,
   createForwardScreenDataShaders,
-  createKernelDepthPyramidShaders,
-  createKernelHdrpAoShaders,
-  createOpaqueFogShaderCache,
   type KernelStandardGraphTopology,
 } from '@forgeax/engine-shader/kernel-srp';
+import {
+  createAtmosphereSkyKernelFeature,
+  createOpaqueFogShaderCache,
+} from '@forgeax/engine-shader/srp-atmosphere-sky';
+import { createKernelHdrpAoShaders } from '@forgeax/engine-shader/srp-gtao';
+import { createKernelDepthPyramidShaders } from '@forgeax/engine-shader/srp-hzb';
 import { describe, expect, it } from 'vitest';
 import { CMD_DRAW_FULLSCREEN, DRAW_FLAG_SEEDED_DEPTH, FrameRecorder } from '../command-stream.js';
 import type { KernelOwnedAssetApi } from '../contract.js';
@@ -25,9 +27,14 @@ import type {
   KernelRenderFeature,
 } from '../graph/types.js';
 import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
+import {
+  KernelStandardSceneRenderer,
+  mountRenderPluginsSync,
+  RenderPluginSlotRegistry,
+} from '../index.js';
 import { createSceneVelocityKernelFeature } from '../pipeline/features/scene-velocity-feature.js';
 import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
-import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
+import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
 
 const GPU_TEX_COPY_SRC = 0x01;
 const IDENT_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -805,6 +812,8 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
   });
 
   it('enforces 24 B/px Compact Deferred standard-gbuffer/4 (even with SSS/foliage) and 28 B/px with compactGbufferChannels', () => {
+    const defSlots = new RenderPluginSlotRegistry();
+    mountRenderPluginsSync(defSlots, [deferredPipelinePlugin]);
     // 1. Default Compact Deferred: 5 MRTs = rgba16float (8) + 4x r32uint (16) = 24 B/px.
     const compactDefault = compileKernelRenderPipeline(
       createKernelStandardPipeline(
@@ -812,6 +821,7 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
           deferredPath: true,
           compactGbuffer: true,
         }),
+        { slots: defSlots },
       ),
       [],
       { surfaceSize: { width: 256, height: 144 } },
@@ -841,6 +851,7 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
           compactGbuffer: true,
           deferredSubsurface: true,
         }),
+        { slots: defSlots },
       ),
       [],
       { surfaceSize: { width: 256, height: 144 } },
@@ -870,6 +881,7 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
           compactGbuffer: true,
           compactGbufferChannels: true,
         }),
+        { slots: defSlots },
       ),
       [],
       { surfaceSize: { width: 256, height: 144 } },
@@ -897,6 +909,7 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
           deferredPath: true,
           compactGbuffer: false,
         }),
+        { slots: defSlots },
       ),
       [],
       { surfaceSize: { width: 256, height: 144 } },
@@ -934,6 +947,7 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       outputFormat: 'bgra8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [deferredPipelinePlugin]);
     try {
       const shadowId = renderer.registerCustomShader('cull-front-shadow', '/* shadow */').unwrap();
       const gbufA = renderer.registerCustomShader('tsl-gbuf-a', '/* gbuf a */').unwrap();

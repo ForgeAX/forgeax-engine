@@ -9,6 +9,32 @@ import type {
 } from './types.js';
 
 export {
+  KERNEL_LTC_CORE_WGSL,
+  KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL,
+  KERNEL_LUMEN_TRANSLUCENCY_GI_ONLY_WGSL,
+  KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL,
+  KERNEL_PLANAR_REFLECTION_FUNCS_WGSL,
+  KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
+  KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL,
+  KERNEL_SAMPLE_MATERIAL_BIASED_WGSL,
+  KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL,
+  KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
+  KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
+  KERNEL_VIEW_LUMEN_OPAQUE_GI_BIT,
+  KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT,
+  KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
+  KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
+  KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
+  KERNEL_VIEW_TRANSMISSION_BACKDROP_BIT,
+  KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT,
+  type KernelLtcRectAreaOptions,
+  type KernelReverseZTypedShadowOptions,
+  kernelLtcRectAreaWgsl,
+  kernelReverseZTypedShadowWgsl,
+  kernelSolarTransmittanceWgsl,
+  kernelUniformFallbackReverseZShadowWgsl,
+} from '../kernel/ltc-planar-wgsl.js';
+export {
   buildCompactVsOutStructWgsl,
   buildCompressedSkinningVertexWgsl,
   buildKernel4BglCustomShadowCasterWgsl,
@@ -22,33 +48,16 @@ export {
   KERNEL_FULLSCREEN_TRIANGLE,
   KERNEL_FULLSCREEN_VERTEX,
   KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL,
-  KERNEL_LTC_CORE_WGSL,
-  KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL,
-  KERNEL_LUMEN_TRANSLUCENCY_GI_ONLY_WGSL,
-  KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL,
   KERNEL_MATERIAL_CLIP_HELPER,
-  KERNEL_PLANAR_REFLECTION_FUNCS_WGSL,
-  KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
   KERNEL_REFLECTION_PROBE_ARRAY_DISABLED_WGSL,
   KERNEL_REFLECTION_PROBE_ARRAY_WGSL,
-  KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL,
-  KERNEL_SAMPLE_MATERIAL_BIASED_WGSL,
   KERNEL_SCENE_OBJECT,
-  KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL,
   KERNEL_SKIN_INPUTS,
   KERNEL_SKIN_MATRIX,
   KERNEL_STANDARD_MATERIAL_UNIFORM,
   KERNEL_STANDARD_TRANSMISSION_WGSL,
   KERNEL_STANDARD_VIEW_UNIFORM,
-  KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
   KERNEL_VIEW_FLAG_IS_ORTHO,
-  KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
-  KERNEL_VIEW_LUMEN_OPAQUE_GI_BIT,
-  KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT,
-  KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
-  KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
-  KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
-  KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT,
   KERNEL_WGSL_DIRECT_OUTPUT_ENCODE,
   KERNEL_WGSL_EVAL_VIEW_LIGHT_PROBES,
   KERNEL_WGSL_HDR_GUARD,
@@ -59,22 +68,16 @@ export {
   KERNEL_WGSL_PERTURB_NORMAL_ARB,
   type Kernel4BglCustomShadowCasterOptions,
   type KernelForwardScreenMode,
-  type KernelLtcRectAreaOptions,
   type KernelPbrDirectLightingOptions,
   type KernelPbrLightingOptions,
-  type KernelReverseZTypedShadowOptions,
   kernelDebugLinesShader,
   kernelFxaaShader,
   kernelLightWalkOpen,
-  kernelLtcRectAreaWgsl,
   kernelPbrBindings,
   kernelPbrDirectLighting,
   kernelPbrLighting,
   kernelPbrVertex,
-  kernelReverseZTypedShadowWgsl,
   kernelSceneLightModulationWgsl,
-  kernelSolarTransmittanceWgsl,
-  kernelUniformFallbackReverseZShadowWgsl,
   kernelWgslApplyFog,
   kernelWgslApplyTransparentAerial,
   kernelWgslInlineSsrHelper,
@@ -101,7 +104,7 @@ export {
   WGSL_KERNEL_SHADOW_SKINNED,
   WGSL_KERNEL_SHADOW_TILE_CLEAR,
   WGSL_KERNEL_SKYBOX,
-} from '../kernel/index.js';
+} from '../kernel/shared-pbr-wgsl.js';
 
 export function fogModeToCode(mode: KernelStandardFogInput['mode'] | undefined): number {
   if (mode === 'exp') return 1;
@@ -165,7 +168,12 @@ export function writeFogUniform(
   out[offset + 6] = near;
   // A fixed epsilon rounds back to the same f32 at long view distances.
   const step = Math.max(Math.fround(0.001), Math.abs(near) * 2 ** -23);
-  out[offset + 7] = Math.max(fog?.far ?? 100, near + step);
+  // Only linear fog uses a far plane. Exponential height fog instead
+  // carries its independent cutoff in this lane for forward and OIT.
+  out[offset + 7] =
+    fog?.mode === 'exp'
+      ? Math.max(0, fog.cutoffDistance ?? 0)
+      : Math.max(fog?.far ?? 100, near + step);
   out[offset + 8] = unitWeight(fog?.maxOpacity ?? 1);
 }
 
@@ -313,8 +321,9 @@ export class KernelViewUniform {
 }
 
 function packIridescence24Bit(input: KernelSurfaceMaterialInput): number {
+  // Encode iridescenceIor across [1.0, 3.0] (covering soap/oil 1.3-1.5 and metal oxides 2.2-2.6).
   const iorByte =
-    Math.round(Math.min(1, Math.max(0, (input.iridescenceIor ?? 1.3) - 1.0)) * 255) & 0xff;
+    Math.round(Math.min(1, Math.max(0, ((input.iridescenceIor ?? 1.3) - 1.0) * 0.5)) * 255) & 0xff;
   const maxByte =
     Math.round(Math.min(2040, Math.max(0, input.iridescenceThicknessMax ?? 400)) / 8) & 0xff;
   const minByte =
@@ -358,7 +367,7 @@ function writeKernelPhysicalUniform(out: Float32Array, input: KernelSurfaceMater
   if (out.length < 32) return;
   writeKernelPhysicalLobesUniform(out, input);
   if (out.length < 36) return;
-  out[32] = input.anisotropy ?? input.anisotropyStrength ?? 0;
+  out[32] = input.anisotropyStrength ?? input.anisotropy ?? 0;
   out[33] = input.anisotropyRotation ?? 0;
   out[34] = Math.max(0, input.specularIntensity ?? 1);
   out[35] = input.bumpScale ?? 0;
@@ -375,7 +384,10 @@ function writeKernelTransmissionUniform(
   const attenDist = input.attenuationDistance;
   out[69] = attenDist !== undefined && Number.isFinite(attenDist) && attenDist > 0 ? attenDist : 0;
   out[70] = input.transmissionTextureScale ?? 1;
-  out[71] = input.thicknessTextureScale ?? 1;
+  out[71] =
+    input.dispersion !== undefined && Number.isFinite(input.dispersion)
+      ? Math.max(0, input.dispersion)
+      : 0;
   out[72] = input.attenuationColor?.[0] ?? 1;
   out[73] = input.attenuationColor?.[1] ?? 1;
   out[74] = input.attenuationColor?.[2] ?? 1;

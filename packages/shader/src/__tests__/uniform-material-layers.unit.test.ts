@@ -7,15 +7,19 @@ import {
 } from '../../../shader-compiler/src/naga/index';
 import { buildKernelUniformPbrWgsl } from '../kernel/core-pipeline-wgsl.js';
 import type { UniformCoatMap } from '../kernel/standard-material-slots.js';
-import type { TextureId } from '../kernel-srp/kernel-primitives.js';
 import { UNIFORM_PBR_FLAGS_ALL } from '../kernel-srp/shared-shaders.js';
 import { getCachedUniformPbrBgl } from '../kernel-srp/standard-renderer-resources.js';
-import type { KernelStandardMaterialInput } from '../kernel-srp/types.js';
+import type { KernelStandardMaterialInput, TextureId } from '../kernel-srp/types.js';
 import {
   admittedCoatMap,
   resolveUniformMaterialLayers,
   uniformMaterialLayersChanged,
 } from '../kernel-srp/uniform-material-layers.js';
+import {
+  registerPhysicalMaterialWgsl,
+  resetPhysicalMaterialWgsl,
+} from '../physical-material-registry.js';
+import { PHYSICAL_IRIDESCENCE_WGSL } from '../srp-physical-iridescence.js';
 
 const textures = new Map([
   ['one', 1 as TextureId],
@@ -116,20 +120,29 @@ describe('Uniform Forward physical material', () => {
   });
 
   it('compiles each combination including mixed layers and an unspecified shared program', async () => {
-    for (const group of [0, 1, 2, 3, 8, 9, 10, 11]) {
-      for (const irid of [0, 16]) {
-        const bits = group | irid;
-        const code = buildKernelUniformPbrWgsl({ layerBits: bits, textureMask: 31, skinned: true });
-        expect(code.includes('fn d_ggx_aniso')).toBe(!!(bits & 8));
-        expect(code.includes('fn d_charlie')).toBe(!!(bits & 2));
-        expect(code.includes('fn evaluateIridescenceFresnel')).toBe(!!irid);
-        expect(code.includes('let cc_spec =')).toBe(!!(bits & 1));
-        (await validate((await parse(code)).unwrap())).unwrap().free();
+    registerPhysicalMaterialWgsl({ iridescence: PHYSICAL_IRIDESCENCE_WGSL });
+    try {
+      for (const group of [0, 1, 2, 3, 8, 9, 10, 11]) {
+        for (const irid of [0, 16]) {
+          const bits = group | irid;
+          const code = buildKernelUniformPbrWgsl({
+            layerBits: bits,
+            textureMask: 31,
+            skinned: true,
+          });
+          expect(code.includes('fn d_ggx_aniso')).toBe(!!(bits & 8));
+          expect(code.includes('fn d_charlie')).toBe(!!(bits & 2));
+          expect(code.includes('fn evaluateIridescenceFresnel')).toBe(!!irid);
+          expect(code.includes('let cc_spec =')).toBe(!!(bits & 1));
+          (await validate((await parse(code)).unwrap())).unwrap().free();
+        }
       }
+      const generic = buildKernelUniformPbrWgsl({});
+      expect(generic).toContain('fn d_ggx_aniso');
+      expect(generic).toContain('fn d_charlie');
+      (await validate((await parse(generic)).unwrap())).unwrap().free();
+    } finally {
+      resetPhysicalMaterialWgsl();
     }
-    const generic = buildKernelUniformPbrWgsl({});
-    expect(generic).toContain('fn d_ggx_aniso');
-    expect(generic).toContain('fn d_charlie');
-    (await validate((await parse(generic)).unwrap())).unwrap().free();
   });
 });

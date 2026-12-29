@@ -1,4 +1,5 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -40,6 +41,7 @@ it.each([
 }, async (options) => {
   const surface = dawnCanvas();
   const constructed = await createKernelCompatRenderer(surface.canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     bundler: { shaderManifestUrl: manifestUrl },
   });
   if (!constructed.ok) throw new Error(JSON.stringify(constructed.error));
@@ -65,6 +67,7 @@ it.each([
 }, async (options) => {
   const surface = dawnCanvas();
   const constructed = await createKernelCompatRenderer(surface.canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     bundler: { shaderManifestUrl: manifestUrl },
   });
   if (!constructed.ok) throw new Error(JSON.stringify(constructed.error));

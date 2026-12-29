@@ -3,9 +3,9 @@
 > [!NOTE]
 > 本文供人阅读；工具入口为英文 `SKILL.md`。
 
-# 打开 ForgeaX View
+# 打开 ForgeAX View
 
-本技能适用于从已安装的 SDK 启动可选 ForgeaX View、交互浏览游戏资产或场景，以及诊断 View 启动。
+本技能适用于从已安装的 SDK 启动可选 ForgeAX View、交互浏览游戏资产或场景，以及诊断 View 启动。
 
 View 只随 SDK 分发，不进入 Engine npm 包或游戏的 npm 依赖。普通 Engine 命令无需 View。
 本文件和 [View 操作](../forgeax-view-cli/SKILL.zh-CN.md)由 View 维护。
@@ -46,7 +46,7 @@ Ctrl+C 关闭当前呈现并取消其启动调用方。Backend 维持自己的�
 
 初始 JSON 标识 `enginePackage`、`viewRoot`、`hostPack`、所请求的 `project`、URL 和 H（`root`）。其中 `phase: preparing` 是启动通知，不是实时状态报告；应在页面中查看已接受的工程和就绪状态。
 
-就绪后，用 [View 操作](../forgeax-view-cli/SKILL.zh-CN.md)发现所选 Host 的能力。低层 `view start` 要求兼容 Backend 已运行，是独立的高级操作。冷启动 `forgeax help` 中缺少 View 命令，不代表启动文件不可用。
+就绪后，用 [View 操作](../forgeax-view-cli/SKILL.zh-CN.md)发现所选 Host 的能力。低层 `view start` 要求兼容 Backend 已运行，是独立的高级操作。冷启动 `pnpm exec forgeax help` 中缺少 View 命令，不代表启动文件不可用。
 
 ## 失败与交付
 

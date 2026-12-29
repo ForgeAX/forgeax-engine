@@ -242,7 +242,7 @@ function querySingleWgsl(
     return failCommand(
       'api-wgsl-not-found',
       `WGSL struct, function, or module matching "${trimmed}"`,
-      'Try `forgeax api --wgsl list` or query `SurfaceInput`, `SurfaceData`, `SingleLayerWaterSurfaceInput`, `LightFunctionInput`.',
+      'Try `forgeax api --wgsl list` or query `SurfaceInput`, `SurfaceData`, `TerrainSurfaceInput`, `SingleLayerWaterSurfaceInput`, `LightFunctionInput`.',
       { query: trimmed },
     );
   }

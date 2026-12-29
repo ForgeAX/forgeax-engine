@@ -3,7 +3,8 @@ import { arrayGeometry, cutPanelLine, rotateMatrix } from '@forgeax/engine/model
 import { addConvoyPart, type ConvoyBinding } from './convoy-parts.ts';
 import { convoyFrame } from './convoy-frame.ts';
 import { CONVOY_LAYOUT, mirrorPoint, type ConvoyLayout } from '../shared/convoy-layout.ts';
-import { model, rig, sel, type Tuple3, type Pose, type PosePath } from '@forgeax/engine/modeling';
+import { model, rig, sel, type Pose, type PosePath } from '@forgeax/engine/modeling/edit';
+import type { Tuple3 } from '@forgeax/engine/modeling';
 import { textStrokes } from '@forgeax/engine/modeling/recipes';
 import { deriveAnimationTargetId } from '@forgeax/engine/animation';
 import { Materials } from '@forgeax/engine/render';

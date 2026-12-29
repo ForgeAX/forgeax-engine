@@ -1,4 +1,4 @@
-import { World } from '@forgeax/engine-ecs';
+import { Disabled, World } from '@forgeax/engine-ecs';
 import { getWorldNativeSlabs } from '@forgeax/engine-ecs/externalization';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { Skin } from '@forgeax/engine-geometry/skinning';
@@ -7,17 +7,32 @@ import type {
   BufferId,
   KernelSceneSource,
   KernelStandardRenderObjectInput,
+  MeshId,
   SceneDeltaWriter,
   SceneInstancedBatchInput,
   SkinVelBufferApi,
   UpsertObjectInput,
 } from '@forgeax/engine-render-kernel';
-import { kernelErr, OBJ_FLAG_FRUSTUM_CULLED, ok } from '@forgeax/engine-render-kernel';
-import { ChildOf, propagateTransforms, Transform } from '@forgeax/engine-scene';
+import {
+  buildCompositeFrameInputFromHost,
+  KernelBridgeRowState,
+  kernelErr,
+  OBJ_FLAG_FRUSTUM_CULLED,
+  ok,
+  resolveVelocityPassPlan,
+} from '@forgeax/engine-render-kernel';
+import { ChildOf, GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
+import {
+  KernelSceneObjects,
+  OBJ_FLAG_STATIC,
+  OP_UPSERT_OBJECTS,
+  SceneDeltaWriter as RealSceneDeltaWriter,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it, vi } from 'vitest';
 import { EcsAssetBridge, MaterialRevisionCache } from '../bridge/asset-bridge.js';
 import { EcsSceneBridge } from '../bridge/ecs-scene-bridge.js';
-import { createBuiltinCloudFeatureSyncer } from '../cloud/syncer/cloud-sync.js';
+import { VolumetricCloudLayer } from '../cloud/component.js';
+import { EcsCloudSync } from '../cloud/syncer/cloud-sync.js';
 import {
   Instances,
   Layer,
@@ -134,50 +149,43 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
     expect(seenBuffers.size).toBe(1);
   });
 
-  it('skips built-in opt-in Water and Cloud FeatureSyncers with 0 calls when world lacks components', () => {
-    const bridge = new EcsSceneBridge<{ waterCount: number; cloudCount: number }>();
-    let waterCalls = 0;
-    let cloudCalls = 0;
+  it('keeps cloud resources idle in empty and water-only worlds', () => {
+    const world = new World();
+    const bridge = new EcsSceneBridge<{ waterCount: number }>();
+    const waterSync = vi.fn();
+    bridge.registerFeature(createBuiltinWaterFeatureSyncer((w) => w.waterCount > 0, waterSync));
+    const clouds = new EcsCloudSync();
+    const host = {
+      enableLayer: vi.fn(() => {
+        throw new Error('No volume material was supplied');
+      }),
+      setFeatureEnabled: vi.fn(() => true),
+      resolveTexture: vi.fn(() => undefined),
+    };
 
-    bridge
-      .registerFeature(
-        createBuiltinWaterFeatureSyncer(
-          (w) => w.waterCount > 0,
-          () => {
-            waterCalls += 1;
-          },
-        ),
-      )
-      .registerFeature(
-        createBuiltinCloudFeatureSyncer(
-          (w) => w.cloudCount > 0,
-          () => {
-            cloudCalls += 1;
-          },
-        ),
+    for (const waterCount of [0, 2]) {
+      const frame = bridge.syncFrame(
+        { waterCount },
+        { setTransforms() {} },
+        waterCount ? 0.032 : 0.016,
+        0.016,
       );
+      clouds.sync(world, host, [], undefined);
+      const active = waterCount ? 1 : 0;
+      expect(frame.activeFeatureSyncers).toBe(active);
+      expect(waterSync).toHaveBeenCalledTimes(active);
+      expect(clouds.status()).toEqual({ active: false, feature: undefined, issue: undefined });
+    }
 
-    // Indoor / city world with neither water nor cloud -> 0 sync calls!
-    const s1 = bridge.syncFrame(
-      { waterCount: 0, cloudCount: 0 },
-      { setTransforms() {} },
-      0.016,
-      0.016,
-    );
-    expect(s1.activeFeatureSyncers).toBe(0);
-    expect(waterCalls).toBe(0);
-    expect(cloudCalls).toBe(0);
-
-    // Coastal world with water enabled -> only water runs!
-    const s2 = bridge.syncFrame(
-      { waterCount: 2, cloudCount: 0 },
-      { setTransforms() {} },
-      0.032,
-      0.016,
-    );
-    expect(s2.activeFeatureSyncers).toBe(1);
-    expect(waterCalls).toBe(1);
-    expect(cloudCalls).toBe(0);
+    world.spawn({ component: VolumetricCloudLayer, data: { thicknessMeters: 1200 } }).unwrap();
+    clouds.sync(world, host, [], undefined);
+    expect(clouds.status().issue).toMatchObject({
+      kind: 'invalid-layer',
+      error: { detail: { field: 'material' } },
+    });
+    expect(host.enableLayer).not.toHaveBeenCalled();
+    expect(host.setFeatureEnabled).not.toHaveBeenCalled();
+    expect(host.resolveTexture).not.toHaveBeenCalled();
   });
 
   it('eliminates steady-frame AssetRegistry.snapshot().read() deep clones via MaterialRevisionCache', () => {
@@ -1589,5 +1597,1094 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
     const updatedWorld = worldByObjectId.get(recycledObjId as number);
     expect(updatedWorld).toBeDefined();
     expect([updatedWorld?.[12], updatedWorld?.[13], updatedWorld?.[14]]).toEqual([42, -17, 99]);
+  });
+
+  it('propagates visibility toggles incrementally through Disabled intermediate ancestors without full-world mesh scans', () => {
+    const world = new World();
+    const assets = testAssets(world);
+    const meshHandle = assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
+    const matHandle = assets.create(Materials.standard({})).unwrap();
+
+    const grandparent = world
+      .spawn(
+        { component: Transform, data: { pos: [0, 0, 0] } },
+        { component: Visibility, data: { state: V.visible } },
+      )
+      .unwrap();
+    const disabledMid = world
+      .spawn(
+        { component: ChildOf, data: { parent: grandparent } },
+        { component: Transform, data: { pos: [0, 0, 0] } },
+        { component: Disabled, data: {} },
+      )
+      .unwrap();
+    const grandchild = world
+      .spawn(
+        { component: ChildOf, data: { parent: disabledMid } },
+        { component: Transform, data: { pos: [1, 0, 0] } },
+        { component: MeshFilter, data: { assetHandle: meshHandle } },
+        { component: MeshRenderer, data: { materials: [matHandle] } },
+      )
+      .unwrap();
+    const unrelated = world
+      .spawn(
+        { component: Transform, data: { pos: [10, 0, 0] } },
+        { component: MeshFilter, data: { assetHandle: meshHandle } },
+        { component: MeshRenderer, data: { materials: [matHandle] } },
+      )
+      .unwrap();
+
+    let nextObjId = 1;
+    const objIdByRow = new Map<number, number>();
+    const noopWriter = {
+      setTransforms() {
+        return noopWriter;
+      },
+      setDrawParams() {
+        return noopWriter;
+      },
+      setInstances() {
+        return noopWriter;
+      },
+      setInstancePayloads() {
+        return noopWriter;
+      },
+      slabUpsertNodes() {
+        return noopWriter;
+      },
+      slabFreeSlots() {
+        return noopWriter;
+      },
+      slabSetLocalTrs() {
+        return noopWriter;
+      },
+      slabComputeSkinJoints() {
+        return noopWriter;
+      },
+    };
+    const source = {
+      namespace: 'vis-disabled-ancestor',
+      scopeKey: (k: unknown) => `vis:${String(k)}`,
+      supportsScene4Bgl: true,
+      hasTransparent: false,
+      skinnedObjectCount: 0,
+      ensureMesh: () => ok(1),
+      ensureMaterial: () => ok(1),
+      removeMesh() {},
+      removeMaterial() {},
+      ensureSampler: () => ok(1),
+      ensureTexture: () => ok(1),
+      removeTexture() {},
+      registerCustomShader: () => ok(1),
+      updateMaterialExtraParams: () => true,
+      getObjectId: (rid: number) => objIdByRow.get(rid),
+      getEntityIdForObjectId: () => undefined,
+      syncIncremental: (input: {
+        upserts?: Array<{ entityId: number }>;
+        removedEntityIds?: number[];
+      }) => {
+        for (const rid of input.removedEntityIds ?? []) objIdByRow.delete(rid);
+        for (const u of input.upserts ?? []) {
+          if (!objIdByRow.has(u.entityId)) objIdByRow.set(u.entityId, nextObjId++);
+        }
+        return ok({ hasTransparent: false, skinnedObjectCount: 0 });
+      },
+      commitSceneDelta: (fn: (w: typeof noopWriter) => void) => {
+        fn(noopWriter);
+        return ok(undefined);
+      },
+      updateSyncMeta() {},
+      dispose() {},
+    };
+
+    const bridge = new EcsSceneBridge(source as unknown as KernelSceneSource, {
+      autoSyncAssets: false,
+    });
+    try {
+      bridge.sync(world).unwrap();
+      expect(bridge.lastSyncStats.upserts).toBe(2);
+      expect(bridge.getTrackedSubmeshCount(grandchild)).toBe(1);
+      expect(bridge.getTrackedSubmeshCount(unrelated)).toBe(1);
+
+      const querySpy = vi.spyOn(world, 'query');
+      try {
+        world.set(grandparent, Visibility, { state: V.hidden }).unwrap();
+        bridge.sync(world).unwrap();
+        expect(bridge.lastSyncStats.removed).toBe(1);
+        expect(bridge.lastSyncStats.upserts).toBe(0);
+        expect(bridge.getTrackedSubmeshCount(grandchild)).toBe(0);
+        expect(bridge.getTrackedSubmeshCount(unrelated)).toBe(1);
+
+        const fullMeshScans = querySpy.mock.calls.filter(
+          ([desc]) =>
+            !('with' in (desc as object)) &&
+            Array.isArray((desc as { read?: unknown[] })?.read) &&
+            (desc as { read: unknown[] }).read.includes(MeshFilter),
+        );
+        expect(fullMeshScans).toHaveLength(0);
+
+        world.set(grandparent, Visibility, { state: V.visible }).unwrap();
+        bridge.sync(world).unwrap();
+        expect(bridge.lastSyncStats.upserts).toBe(1);
+        expect(bridge.lastSyncStats.removed).toBe(0);
+        expect(bridge.getTrackedSubmeshCount(grandchild)).toBe(1);
+      } finally {
+        querySpy.mockRestore();
+      }
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('separates CPU-expanded TransformDelta/ColorDelta/CustomDataDelta, deep-copies customData, validates all rowIds, and demotes moved static rows', () => {
+    const world = new World();
+    const assets = testAssets(world);
+    const meshHandle = assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
+    const matHandle = assets.create(Materials.standard({})).unwrap();
+
+    const baseTransforms = new Float32Array(2 * 16);
+    baseTransforms.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2, 0, 0, 1], 0);
+    baseTransforms.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 4, 0, 0, 1], 16);
+    const baseColors = new Float32Array([1, 0, 0, 0, 1, 0]);
+    const customBuf = new Float32Array([1.5, 2.5, 3.5, 4.5]);
+    const cars = world
+      .spawn(
+        { component: Transform, data: { pos: [0, 0, 0] } },
+        { component: MeshFilter, data: { assetHandle: meshHandle } },
+        { component: MeshRenderer, data: { materials: [matHandle] } },
+        {
+          component: Instances,
+          data: {
+            transforms: baseTransforms,
+            colors: baseColors,
+            numCustomDataFloats: 2,
+            customData: customBuf,
+          },
+        },
+      )
+      .unwrap();
+
+    let nextObjId = 1;
+    let syncIncrementalCalls = 0;
+    const objIdByRow = new Map<number, number>();
+    const mirroredWorlds = new Map<number, Float32Array>();
+    const tintUpdates: Array<{ oid: number; rgba: readonly [number, number, number, number] }> = [];
+    const transformDeltas: Array<{ count: number; ids: number[] }> = [];
+    const payloadDeltas: Array<readonly { objectId: number; customData?: ArrayLike<number> }[]> =
+      [];
+    const deferFlags: boolean[] = [];
+    const mockWriter = {
+      setTransforms(ids: ArrayLike<number>, _mats: Float32Array, count = ids.length) {
+        transformDeltas.push({ count, ids: Array.from({ length: count }, (_, i) => ids[i] ?? 0) });
+        return mockWriter;
+      },
+      setDrawParams() {
+        return mockWriter;
+      },
+      setInstances() {
+        return mockWriter;
+      },
+      setInstancePayloads(
+        entries: readonly { objectId: number; customData?: ArrayLike<number> }[],
+      ) {
+        payloadDeltas.push(
+          entries.map((e) => ({
+            objectId: e.objectId,
+            customData: e.customData ? Float32Array.from(e.customData) : undefined,
+          })),
+        );
+        return mockWriter;
+      },
+      slabUpsertNodes() {
+        return mockWriter;
+      },
+      slabFreeSlots() {
+        return mockWriter;
+      },
+      slabSetLocalTrs() {
+        return mockWriter;
+      },
+      slabComputeSkinJoints() {
+        return mockWriter;
+      },
+    };
+    const source = {
+      namespace: 'cpu-inst-changeset',
+      scopeKey: (k: unknown) => `ci:${String(k)}`,
+      supportsScene4Bgl: true,
+      hasTransparent: false,
+      skinnedObjectCount: 0,
+      ensureMesh: () => ok(1),
+      ensureMaterial: () => ok(1),
+      removeMesh() {},
+      removeMaterial() {},
+      ensureSampler: () => ok(1),
+      ensureTexture: () => ok(1),
+      removeTexture() {},
+      registerCustomShader: () => ok(1),
+      updateMaterialExtraParams: () => true,
+      getObjectId: (rid: number) => objIdByRow.get(rid),
+      getEntityIdForObjectId: () => undefined,
+      mirrorObjectWorld: (oid: number, mat: ArrayLike<number>) => {
+        mirroredWorlds.set(oid, Float32Array.from(mat));
+      },
+      updateRowTint: (oid: number, r: number, g: number, b: number, a: number) => {
+        tintUpdates.push({ oid, rgba: [r, g, b, a] });
+        return true;
+      },
+      syncIncremental: (input: {
+        upserts?: Array<{ entityId: number }>;
+        removedEntityIds?: number[];
+      }) => {
+        syncIncrementalCalls += 1;
+        for (const rid of input.removedEntityIds ?? []) objIdByRow.delete(rid);
+        for (const u of input.upserts ?? []) {
+          if (!objIdByRow.has(u.entityId)) objIdByRow.set(u.entityId, nextObjId++);
+        }
+        return ok({ hasTransparent: false, skinnedObjectCount: 0 });
+      },
+      commitSceneDelta: (
+        fn: (w: typeof mockWriter) => void,
+        opts?: { readonly deferCommit?: boolean },
+      ) => {
+        deferFlags.push(opts?.deferCommit === true);
+        fn(mockWriter);
+        return ok(undefined);
+      },
+      updateSyncMeta() {},
+      dispose() {},
+    };
+
+    const bridge = new EcsSceneBridge(source as unknown as KernelSceneSource, {
+      autoSyncAssets: false,
+    });
+    try {
+      bridge.sync(world, { preViewTranslation: [100, 0, -50], deferCommitDelta: true }).unwrap();
+      expect(bridge.lastSyncStats.upserts).toBe(2);
+
+      // 1. Color-only update MUST NOT emit setTransforms, mirrorObjectWorld, or upserts.
+      syncIncrementalCalls = 0;
+      tintUpdates.length = 0;
+      transformDeltas.length = 0;
+      mirroredWorlds.clear();
+      deferFlags.length = 0;
+      const colorOnly = new Float32Array([0, 0, 1, 0, 1, 0]); // only instance 0 changed color
+      world
+        .set(cars, Instances, {
+          transforms: baseTransforms,
+          colors: colorOnly,
+          numCustomDataFloats: 2,
+          customData: customBuf,
+        })
+        .unwrap();
+      bridge.sync(world, { preViewTranslation: [100, 0, -50], deferCommitDelta: true }).unwrap();
+      expect(syncIncrementalCalls).toBe(0);
+      expect(bridge.lastSyncStats.upserts).toBe(0);
+      expect(bridge.lastSyncStats.dirtyTransforms).toBe(0);
+      expect(transformDeltas).toHaveLength(0);
+      expect(mirroredWorlds.size).toBe(0);
+      expect(tintUpdates).toHaveLength(1);
+      expect(tintUpdates[0]?.rgba).toEqual([0, 0, 1, 1]);
+      expect(deferFlags).toEqual([false]);
+
+      // 2. Transform-only update on instance 0 flushes ONLY instance 0 with PVT shift and no tint delta.
+      tintUpdates.length = 0;
+      transformDeltas.length = 0;
+      deferFlags.length = 0;
+      const moved0 = baseTransforms.slice();
+      moved0[12] = 6;
+      world
+        .set(cars, Instances, {
+          transforms: moved0,
+          colors: colorOnly,
+          numCustomDataFloats: 2,
+          customData: customBuf,
+        })
+        .unwrap();
+      bridge.sync(world, { preViewTranslation: [100, 0, -50], deferCommitDelta: true }).unwrap();
+      expect(syncIncrementalCalls).toBe(0);
+      expect(bridge.lastSyncStats.upserts).toBe(0);
+      expect(tintUpdates).toHaveLength(0);
+      expect(transformDeltas).toHaveLength(1);
+      expect(transformDeltas[0]?.count).toBe(1);
+      expect(deferFlags).toEqual([false]);
+      const car0Oid = transformDeltas[0]?.ids[0] ?? 0;
+      expect(mirroredWorlds.get(car0Oid)?.[12]).toBe(106);
+      expect(mirroredWorlds.get(car0Oid)?.[14]).toBe(-50);
+
+      // 3. Handedness flip falls back to full upsert rebuild.
+      const mirrored = moved0.slice();
+      mirrored[0] = -1;
+      world
+        .set(cars, Instances, {
+          transforms: mirrored,
+          colors: colorOnly,
+          numCustomDataFloats: 2,
+          customData: customBuf,
+        })
+        .unwrap();
+      bridge.sync(world, { preViewTranslation: [100, 0, -50] }).unwrap();
+      expect(syncIncrementalCalls).toBe(1);
+      expect(bridge.lastSyncStats.upserts).toBe(2);
+    } finally {
+      bridge.dispose();
+    }
+
+    // 4. Direct KernelBridgeRowState + KernelSceneObjects checks:
+    //    - customData deep-copy isolation against caller mutation,
+    //    - pendingCpuTransforms triggers hasPendingInstances,
+    //    - missing non-first (s,c) rowId triggers fallback rebuild,
+    //    - moving a static expanded instance clears OBJ_FLAG_STATIC and invalidates static shadow bounds.
+    const rows = new KernelBridgeRowState();
+    const objects = new KernelSceneObjects();
+    const idMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const initialInst = new Float32Array(2 * 16);
+    initialInst.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1], 0);
+    initialInst.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1], 16);
+    const callerCustom = new Float32Array([10, 20, 30, 40]);
+    const upserts: KernelStandardRenderObjectInput[] = [];
+    rows.emitEntity({
+      eNum: 7,
+      meshKey: 1,
+      matKeys: [1],
+      worldMatrix: idMat,
+      instanceTransforms: initialInst,
+      instanceNumCustomDataFloats: 2,
+      instanceCustomData: callerCustom,
+      hasInstancesComponent: true,
+      supportsScene4Bgl: true,
+      hasLodChain: false,
+      skin: { skinSlot: 0, useEntityWorld: false },
+      castShadow: true,
+      receiveShadow: true,
+      frustumCulled: true,
+      renderLayers: 1,
+      lightingChannels: undefined,
+      tint: undefined,
+      layerValue: 0,
+      upserts,
+      removed: [],
+      onReleaseRow() {},
+    });
+    // Mutate caller's customData immediately after emitEntity BEFORE flushInstances.
+    callerCustom[0] = 999;
+
+    const bounds = { boundsMin: [-1, -1, -1] as const, boundsMax: [1, 1, 1] as const };
+    objects.begin();
+    for (const u of upserts) {
+      objects.update(
+        {
+          entityId: u.entityId,
+          meshKey: u.meshKey,
+          materialKey: u.materialKey,
+          worldMatrix: u.worldMatrix,
+          castShadow: true,
+          mobility: 'static',
+        },
+        1 as never,
+        1 as never,
+        bounds,
+        0x0f,
+        2000,
+        0,
+        false,
+      );
+    }
+    expect(objects.staticShadowCasters).toBe(2);
+    expect(objects.dynamicShadowCasters).toBe(0);
+
+    const row0Id = rows.rowIds.get(7, 0, 0) as number;
+    const row1Id = rows.rowIds.get(7, 0, 1) as number;
+    const obj0Id = objects.getObjectId(row0Id) as number;
+    const obj1Id = objects.getObjectId(row1Id) as number;
+
+    const flushedPayloads: Array<{ objectId: number; customData?: ArrayLike<number> }> = [];
+    const flushWriter = new RealSceneDeltaWriter();
+    flushWriter.reset(1, 1, 0, 0);
+    const spyPayloads = vi.spyOn(flushWriter, 'setInstancePayloads').mockImplementation((e) => {
+      for (const item of e) {
+        flushedPayloads.push({
+          objectId: item.objectId,
+          customData: item.customData ? Float32Array.from(item.customData) : undefined,
+        });
+      }
+      return flushWriter;
+    });
+    const rowSource = {
+      supportsScene4Bgl: true,
+      getObjectId: (rid: number) => objects.getObjectId(rid),
+      mirrorObjectWorld: (oid: number, mat: ArrayLike<number>, w?: SceneDeltaWriter) =>
+        objects.mirrorWorldByObjectId(oid, mat, w),
+      updateRowTint: (
+        oid: number,
+        r: number,
+        g: number,
+        b: number,
+        a: number,
+        w: SceneDeltaWriter,
+      ) => objects.updateRowTintByObjectId(oid, r, g, b, a, w),
+    };
+    rows.flushInstances(rowSource, flushWriter);
+    spyPayloads.mockRestore();
+    // Retained customData must equal the pre-mutation value [10, 20], NOT 999.
+    expect(Array.from(flushedPayloads[0]?.customData ?? [])).toEqual([10, 20]);
+    expect(rows.hasPendingInstances).toBe(false);
+
+    // Move ONLY instance 0: pendingCpuTransforms MUST make hasPendingInstances true.
+    objects.staticShadowChanges.reset();
+    objects.dynamicShadowChanges.reset();
+    const movedInst0 = initialInst.slice();
+    movedInst0[12] = 9;
+    const updatedCustom = new Float32Array([77, 88, 30, 40]);
+    const needsRebuild = rows.handleInstanceUpdate(
+      7,
+      1,
+      movedInst0,
+      () => undefined,
+      { numCustomDataFloats: 2, customData: updatedCustom },
+      rowSource,
+    );
+    expect(needsRebuild).toBe(false);
+    expect(rows.hasPendingInstances).toBe(true);
+    // Mutate caller's updatedCustom before flush to verify deep copy on update path too.
+    updatedCustom[0] = -123;
+
+    const moveWriter = new RealSceneDeltaWriter();
+    moveWriter.reset(1, 2, 1, 0);
+    const upsertedObjIds: number[] = [];
+    const origUpsert = moveWriter.upsertObjects.bind(moveWriter);
+    vi.spyOn(moveWriter, 'upsertObjects').mockImplementation((objs) => {
+      for (const o of objs) upsertedObjIds.push(o.objectId);
+      return origUpsert(objs);
+    });
+    const flushedCustomAfterMove: number[][] = [];
+    vi.spyOn(moveWriter, 'setInstancePayloads').mockImplementation((e) => {
+      for (const item of e) {
+        if (item.customData) flushedCustomAfterMove.push(Array.from(item.customData));
+      }
+      return moveWriter;
+    });
+    const movedCount = rows.flushInstances(rowSource, moveWriter);
+    expect(movedCount).toBe(1);
+    expect(rows.hasPendingInstances).toBe(false);
+    expect(flushedCustomAfterMove[0]).toEqual([77, 88]);
+
+    // Static expanded instance 0 moved -> OBJ_FLAG_STATIC cleared, static shadow invalidated, upsert emitted.
+    const row0Rec = objects.getByObjectId(obj0Id);
+    const row1Rec = objects.getByObjectId(obj1Id);
+    expect((row0Rec?.objFlags ?? 0) & OBJ_FLAG_STATIC).toBe(0);
+    expect((row1Rec?.objFlags ?? 0) & OBJ_FLAG_STATIC).toBe(OBJ_FLAG_STATIC);
+    expect(objects.staticShadowCasters).toBe(1);
+    expect(objects.dynamicShadowCasters).toBe(1);
+    expect(objects.staticShadowChanges.hasChanges).toBe(true);
+    expect(objects.dynamicShadowChanges.hasChanges).toBe(true);
+    expect(upsertedObjIds).toEqual([obj0Id]);
+    expect(OP_UPSERT_OBJECTS).toBe(0x01);
+
+    // Missing non-first rowId (instance 1 unregistered while (0,0) is still valid) MUST fall back to full rebuild.
+    const missingSecondRowSource = {
+      ...rowSource,
+      getObjectId: (rid: number) => (rid === row1Id ? undefined : objects.getObjectId(rid)),
+    };
+    const fallbackRebuild = rows.handleInstanceUpdate(
+      7,
+      1,
+      movedInst0,
+      () => undefined,
+      undefined,
+      missingSecondRowSource,
+    );
+    expect(fallbackRebuild).toBe(true);
+  });
+
+  it('tracks O(M) active-motion velocity with 1-frame settle tail, skipped-entity history clear, teleport reset, and instanced gpuDirty flush (P2-11b)', () => {
+    const world = new World();
+    const assets = testAssets(world);
+    const mesh = assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
+    const staticMat = assets.create(Materials.standard({ baseColor: [0.6, 0.6, 0.6, 1] })).unwrap();
+    const transparentMat = assets
+      .create(
+        Materials.unlit([0.6, 0.6, 0.6, 0.4], {
+          queue: 3000,
+          renderState: { depthWriteEnabled: false },
+        }),
+      )
+      .unwrap();
+    const reactiveBase = Materials.standard({ baseColor: [0.2, 0.8, 1, 1] });
+    const reactiveMat = assets
+      .create({
+        ...reactiveBase,
+        parameters: [
+          ...(reactiveBase.parameters ?? []),
+          { name: 'reactive', type: 'f32' as const, defaultValue: 0 },
+        ],
+        values: { ...reactiveBase.values, reactive: 0.75 },
+      })
+      .unwrap();
+
+    let nextObjId = 1;
+    const objByRow = new Map<number, number>();
+    const rowByObj = new Map<number, number>();
+    const worldByObj = new Map<number, Float32Array>();
+    const source = {
+      namespace: 'ecs-vel-data',
+      supportsScene4Bgl: true,
+      hasTransparent: false,
+      skinnedObjectCount: 0,
+      scopeKey: (k: unknown) => k,
+      ensureMesh: () => ok(1 as MeshId),
+      ensureTexture: () => ok(1),
+      ensureMaterial: () => ok(1),
+      allocateSkinRange: () => 0,
+      releaseSkinRange: () => {},
+      setSkinPalette: () => 0,
+      getObjectId: (rowId: number) => objByRow.get(rowId),
+      getEntityIdForObjectId: (objId: number) => rowByObj.get(objId),
+      getObjectCullMode: () => 'back' as const,
+      getObjectByObjectId: (objId: number) => {
+        const w = worldByObj.get(objId);
+        return w ? { world: w, offset: 0 } : undefined;
+      },
+      mirrorObjectWorld: (objId: number, mat: Float32Array) => {
+        worldByObj.set(objId, new Float32Array(mat));
+      },
+      syncIncremental: (delta: {
+        upserts?: readonly { entityId: number; worldMatrix: Float32Array }[];
+        removedEntityIds?: readonly number[];
+      }) => {
+        for (const r of delta.removedEntityIds ?? []) {
+          const oid = objByRow.get(r);
+          if (oid !== undefined) {
+            objByRow.delete(r);
+            rowByObj.delete(oid);
+            worldByObj.delete(oid);
+          }
+        }
+        for (const u of delta.upserts ?? []) {
+          let oid = objByRow.get(u.entityId);
+          if (oid === undefined) {
+            oid = nextObjId++;
+            objByRow.set(u.entityId, oid);
+            rowByObj.set(oid, u.entityId);
+          }
+          worldByObj.set(oid, new Float32Array(u.worldMatrix));
+        }
+        return ok({ hasTransparent: false, skinnedObjectCount: 0 });
+      },
+      commitSceneDelta: (build: (writer: SceneDeltaWriter) => void) => {
+        build({
+          slabUpsertNodes() {},
+          slabFreeSlots() {},
+          slabSetLocalTrs() {},
+          slabComputeSkinJoints() {},
+          slabSetViewOrigin() {},
+          setInstances() {},
+          setInstancePayloads() {},
+          upsertObjects() {},
+        } as unknown as SceneDeltaWriter);
+        return ok(undefined);
+      },
+      dispose: () => {},
+    } as unknown as KernelSceneSource;
+
+    const bridge = new EcsSceneBridge(source, { autoPropagateTransforms: false });
+    try {
+      const staticEnt = world
+        .spawn(
+          { component: Transform, data: { pos: [10, 0, -5] } },
+          { component: MeshFilter, data: { assetHandle: mesh } },
+          { component: MeshRenderer, data: { materials: [staticMat] } },
+        )
+        .unwrap();
+      const parent = world.spawn({ component: Transform, data: { pos: [0, 0, -5] } }).unwrap();
+      const child = world
+        .spawn(
+          { component: Transform, data: { pos: [1, 0, 0] } },
+          { component: ChildOf, data: { parent } },
+          { component: MeshFilter, data: { assetHandle: mesh } },
+          { component: MeshRenderer, data: { materials: [staticMat] } },
+        )
+        .unwrap();
+      world
+        .spawn(
+          { component: Transform, data: { pos: [-5, 0, -5] } },
+          { component: MeshFilter, data: { assetHandle: mesh } },
+          { component: MeshRenderer, data: { materials: [reactiveMat] } },
+        )
+        .unwrap();
+      const instTransforms = new Float32Array(34 * 16);
+      for (let i = 0; i < 34; i++) {
+        instTransforms[i * 16] = 1;
+        instTransforms[i * 16 + 5] = 1;
+        instTransforms[i * 16 + 10] = 1;
+        instTransforms[i * 16 + 15] = 1;
+        instTransforms[i * 16 + 12] = i * 2;
+      }
+      const instEnt = world
+        .spawn(
+          { component: Transform, data: { pos: [0, 0, -12] } },
+          { component: MeshFilter, data: { assetHandle: mesh } },
+          { component: MeshRenderer, data: { materials: [staticMat] } },
+          { component: Instances, data: { transforms: instTransforms } },
+        )
+        .unwrap();
+
+      let meshRecCalls = 0;
+      const getMeshRec = () => {
+        meshRecCalls++;
+        return { meshId: 1, vertexCount: 24, indexCount: 36, isUint32Index: false };
+      };
+      let nextBuf = 1;
+      let createdBufs = 0;
+      let writtenBufs = 0;
+      let lastInstPairs = new Float32Array(0);
+      const velApi: SkinVelBufferApi = {
+        createBuffer: (_desc, bytes) => {
+          createdBufs++;
+          if (bytes) lastInstPairs = new Float32Array(bytes.slice().buffer);
+          return ok(nextBuf++ as BufferId);
+        },
+        writeBuffer: (_buf, _off, bytes) => {
+          writtenBufs++;
+          lastInstPairs = new Float32Array(bytes.slice().buffer);
+          return ok(undefined);
+        },
+        destroyBuffer: () => ok(undefined),
+      };
+      const collect = (movingOnly: boolean, receipt: 'ready' | 'failed' = 'ready') => {
+        bridge.sync(world).unwrap();
+        const draws = bridge.collectVelocityDraws(
+          getMeshRec,
+          velApi,
+          true,
+          false,
+          false,
+          false,
+          undefined,
+          false,
+          undefined,
+          movingOnly,
+        );
+        bridge.notifyFrameReceipt(receipt);
+        return draws;
+      };
+
+      // Frame 1 (spawn): seeds history; movingOnly emits only reactive draw and creates 0 instance buffers.
+      const f1 = collect(true);
+      expect(f1).toHaveLength(1);
+      expect(f1[0]?.reactive).toBeCloseTo(0.75, 5);
+      expect(createdBufs).toBe(0);
+
+      // Frame 2 (steady): O(M) only visits the alwaysActive reactive entity (1 meshRecCall).
+      meshRecCalls = 0;
+      expect(collect(true)).toHaveLength(1);
+      expect(meshRecCalls).toBe(1);
+
+      // Frame 3: move parent (child inherits move via slab), fail submit, retry -> exact [1 -> 6].
+      world.set(parent, Transform, { pos: [5, 0, -5] }).unwrap();
+      const f3Rejected = collect(true, 'failed');
+      const childRejected = f3Rejected.find((d) => d.writeVelocity);
+      expect(childRejected?.prevModel[12]).toBe(1);
+      expect(childRejected?.currModel[12]).toBe(6);
+
+      const f3Retry = collect(true, 'ready');
+      const childRetry = f3Retry.find((d) => d.writeVelocity);
+      expect(childRetry?.prevModel[12]).toBe(1);
+      expect(childRetry?.currModel[12]).toBe(6);
+
+      // Frame 4 (stop-frame t+1): child emits exact 1 settle frame of zero motion [6 -> 6, writeVelocity=true].
+      const f4Settle = collect(true);
+      const childSettle = f4Settle.find((d) => d.writeVelocity);
+      expect(childSettle?.prevModel[12]).toBe(6);
+      expect(childSettle?.currModel[12]).toBe(6);
+
+      // Frame 5 (steady t+2): child exited active set -> only reactive entity visited (1 meshRecCall).
+      meshRecCalls = 0;
+      const f5Steady = collect(true);
+      expect(f5Steady.filter((d) => d.writeVelocity)).toEqual([]);
+      expect(f5Steady).toHaveLength(1);
+      expect(meshRecCalls).toBe(1);
+
+      // Frame 6 -> 8: move staticEnt while transparent (shouldSkipEntity), then restore opaque -> NO spike!
+      world.set(staticEnt, Transform, { pos: [14, 0, -5] }).unwrap();
+      const f6Move = collect(true);
+      expect(f6Move.find((d) => d.writeVelocity)?.prevModel[12]).toBe(10);
+      expect(f6Move.find((d) => d.writeVelocity)?.currModel[12]).toBe(14);
+
+      world.set(staticEnt, MeshRenderer, { materials: [transparentMat] }).unwrap();
+      world.set(staticEnt, Transform, { pos: [40, 0, -5] }).unwrap();
+      expect(collect(true).filter((d) => d.writeVelocity)).toEqual([]);
+
+      world.set(staticEnt, MeshRenderer, { materials: [staticMat] }).unwrap();
+      world.set(staticEnt, Transform, { pos: [50, 0, -5] }).unwrap();
+      const f8Reenter = collect(true);
+      expect(f8Reenter.filter((d) => d.writeVelocity)).toEqual([]);
+
+      // Also verify Visibility hidden -> move -> visible does NOT emit a stale velocity spike.
+      world.set(staticEnt, Transform, { pos: [55, 0, -5] }).unwrap();
+      expect(collect(true).find((d) => d.writeVelocity)?.prevModel[12]).toBe(50);
+      world.addComponent(staticEnt, { component: Visibility, data: { state: V.hidden } }).unwrap();
+      world.set(staticEnt, Transform, { pos: [90, 0, -5] }).unwrap();
+      expect(collect(true).filter((d) => d.writeVelocity)).toEqual([]);
+      world.set(staticEnt, Visibility, { state: V.visible }).unwrap();
+      expect(collect(true).filter((d) => d.writeVelocity)).toEqual([]);
+
+      // Teleport staticEnt 90 -> 200 -> NO false velocity spike.
+      bridge.markEntityTeleported(staticEnt);
+      world.set(staticEnt, Transform, { pos: [200, 0, -5] }).unwrap();
+      expect(collect(true).filter((d) => d.writeVelocity)).toEqual([]);
+
+      // Move instanced entity -> creates GPU buffer (curr=9, prev=0); stop frame flushes (9, 9) settle draw;
+      // following frame exits active set cleanly with 0 writes.
+      const movedInst = instTransforms.slice();
+      movedInst[12] = 9;
+      world.set(instEnt, Instances, { transforms: movedInst }).unwrap();
+      const fInstMove = collect(true);
+      expect(fInstMove.find((d) => d.instanceBuf !== undefined)?.writeVelocity).toBe(true);
+      expect(createdBufs).toBe(1);
+      expect([lastInstPairs[12], lastInstPairs[28]]).toEqual([9, 0]);
+
+      writtenBufs = 0;
+      const fInstSettle = collect(true);
+      expect(fInstSettle.find((d) => d.instanceBuf !== undefined)?.writeVelocity).toBe(true);
+      expect(writtenBufs).toBe(1);
+      expect([lastInstPairs[12], lastInstPairs[28]]).toEqual([9, 9]);
+
+      writtenBufs = 0;
+      meshRecCalls = 0;
+      expect(collect(true).filter((d) => d.writeVelocity)).toEqual([]);
+      expect(writtenBufs).toBe(0);
+      expect(meshRecCalls).toBe(1);
+
+      expect(Number(child)).toBeGreaterThan(0);
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('checks actual transform authority in readJointWorld: pure GlobalTransform joints ignore stale identity slab slots while Transform slab joints stay zero-copy', () => {
+    const createMockSkinScene = () => {
+      const objIdByRow = new Map<number, number>();
+      let nextObjId = 1;
+      let nextSkinOff = 0;
+      const noopWriter = {
+        setTransforms() {
+          return noopWriter;
+        },
+        setTransformSlab() {
+          return noopWriter;
+        },
+        setDrawParams() {
+          return noopWriter;
+        },
+        setInstances() {
+          return noopWriter;
+        },
+        setInstancePayloads() {
+          return noopWriter;
+        },
+        slabUpsertNodes() {
+          return noopWriter;
+        },
+        slabFreeSlots() {
+          return noopWriter;
+        },
+        slabSetLocalTrs() {
+          return noopWriter;
+        },
+        slabComputeSkinJoints() {
+          return noopWriter;
+        },
+        slabSetViewOrigin() {
+          return noopWriter;
+        },
+      };
+      const uploadedPalettes = new Map<number, Float32Array>();
+      let nextBuf = 1;
+      const velApi: SkinVelBufferApi = {
+        createBuffer: () => ok(nextBuf++ as BufferId),
+        writeBuffer: (buf, _off, bytes) => {
+          uploadedPalettes.set(
+            Number(buf),
+            new Float32Array(
+              bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+            ),
+          );
+          return ok(undefined);
+        },
+        destroyBuffer: () => ok(undefined),
+      };
+      const source = {
+        namespace: 'joint-auth',
+        scopeKey: (k: unknown) => `joint-auth:${String(k)}`,
+        supportsScene4Bgl: true,
+        hasTransparent: false,
+        skinnedObjectCount: 1,
+        allocateSkinRange: (jc: number) => {
+          const off = nextSkinOff;
+          nextSkinOff += jc;
+          return off;
+        },
+        releaseSkinRange() {},
+        ensureMesh: () => ok(1),
+        ensureMaterial: () => ok(1),
+        removeMesh() {},
+        removeMaterial() {},
+        ensureSampler: () => ok(1),
+        ensureTexture: () => ok(1),
+        removeTexture() {},
+        registerCustomShader: () => ok(1),
+        updateMaterialExtraParams: () => true,
+        getObjectCullMode: () => 'none',
+        getObjectId: (rid: number) => objIdByRow.get(rid),
+        getEntityIdForObjectId: (oid: number) => {
+          for (const [rid, id] of objIdByRow) if (id === oid) return rid;
+          return undefined;
+        },
+        getObjectByObjectId: () => ({
+          world: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+          offset: 0,
+        }),
+        mirrorObjectWorld() {},
+        updateRowTint: () => false,
+        setSkinPalette: () => 1,
+        syncIncremental: (input: { upserts?: Array<{ entityId: number }> }) => {
+          for (const u of input.upserts ?? []) {
+            if (!objIdByRow.has(u.entityId)) objIdByRow.set(u.entityId, nextObjId++);
+          }
+          return ok({ hasTransparent: false, skinnedObjectCount: 1 });
+        },
+        commitSceneDelta: (fn: (w: typeof noopWriter) => void) => {
+          fn(noopWriter);
+          return ok(undefined);
+        },
+        updateSyncMeta() {},
+        dispose() {},
+      } as unknown as KernelSceneSource;
+      return { source, velApi, uploadedPalettes };
+    };
+
+    const rec = () => ({ meshId: 1, vertexCount: 24, indexCount: 36, isUint32Index: false });
+    const ibms = new Float32Array([
+      1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+      1,
+    ]);
+
+    // Case A: Pure GlobalTransform root joint j0 (NO Transform) + Transform child j1,
+    // with a slab slot explicitly allocated for j0 (which holds identity in slabs.globalTransforms).
+    {
+      const world = new World();
+      const assets = testAssets(world);
+      const meshHandle = assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
+      const matHandle = assets.create(Materials.standard({})).unwrap();
+      const skelHandle = assets
+        .create({
+          kind: 'skeleton',
+          id: 'gt-joint-skel',
+          jointCount: 2,
+          inverseBindMatrices: ibms,
+        } as never)
+        .unwrap();
+      const j0Mat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 7, 2, 3, 1]);
+      const j0 = world.spawn({ component: GlobalTransform, data: { world: j0Mat } }).unwrap();
+      const j1 = world
+        .spawn(
+          { component: ChildOf, data: { parent: j0 } },
+          { component: Transform, data: { pos: [4, 0, 0] } },
+        )
+        .unwrap();
+      // Another child with MeshFilter forces ensureSlabChain to allocate an identity slab slot for j0.
+      world
+        .spawn(
+          { component: ChildOf, data: { parent: j0 } },
+          { component: Transform, data: { pos: [0, 0, 0] } },
+          { component: MeshFilter, data: { assetHandle: meshHandle } },
+          { component: MeshRenderer, data: { materials: [matHandle] } },
+        )
+        .unwrap();
+      const actor = world
+        .spawn(
+          { component: Transform, data: { pos: [0, 0, 0] } },
+          { component: MeshFilter, data: { assetHandle: meshHandle } },
+          { component: MeshRenderer, data: { materials: [matHandle] } },
+          { component: Skin, data: { skeleton: skelHandle, joints: [j0, j1] } },
+        )
+        .unwrap();
+
+      const { source, velApi, uploadedPalettes } = createMockSkinScene();
+      const bridge = new EcsSceneBridge(source, {
+        autoSyncAssets: false,
+        autoPropagateTransforms: false,
+      });
+      try {
+        bridge.sync(world).unwrap();
+        const slabs = getWorldNativeSlabs(world);
+        // Confirm j0 actually has an identity slab slot allocated in EcsNativeSlabSet!
+        const j0Slot = slabs?.slotOfEntity(Number(j0));
+        expect(j0Slot).toBeDefined();
+        expect(slabs?.globalTransforms.view(j0Slot as number)[12]).toBe(0);
+
+        const draws = bridge.collectVelocityDraws(
+          rec,
+          velApi,
+          true,
+          false,
+          false,
+          false,
+          undefined,
+          false,
+          undefined,
+          false,
+        );
+        bridge.notifyFrameReceipt('ready');
+        const skinDraw = draws.find((d) => d.currJointsBuf !== undefined);
+        expect(skinDraw).toBeDefined();
+        const pal = uploadedPalettes.get(Number(skinDraw?.currJointsBuf));
+        // Must read true GlobalTransform [7, 2, 3] for j0 and [11, 2, 3] for j1, NOT identity 0!
+        expect(pal?.[12]).toBe(7);
+        expect(pal?.[13]).toBe(2);
+        expect(pal?.[14]).toBe(3);
+        expect(pal?.[28]).toBe(11);
+        expect(actor).not.toBe(j0);
+      } finally {
+        bridge.dispose();
+      }
+    }
+
+    // Case B: Pure Transform-driven slab skeleton reads zero-copy from EcsNativeSlabSet
+    // without calling world.get(j*, GlobalTransform).
+    {
+      const world = new World();
+      const assets = testAssets(world);
+      const meshHandle = assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
+      const matHandle = assets.create(Materials.standard({})).unwrap();
+      const skelHandle = assets
+        .create({
+          kind: 'skeleton',
+          id: 'slab-joint-skel',
+          jointCount: 2,
+          inverseBindMatrices: ibms,
+        } as never)
+        .unwrap();
+      const j0 = world.spawn({ component: Transform, data: { pos: [1, 2, 3] } }).unwrap();
+      const j1 = world
+        .spawn(
+          { component: ChildOf, data: { parent: j0 } },
+          { component: Transform, data: { pos: [4, 0, 0] } },
+        )
+        .unwrap();
+      const actor = world
+        .spawn(
+          { component: Transform, data: { pos: [0, 0, 0] } },
+          { component: MeshFilter, data: { assetHandle: meshHandle } },
+          { component: MeshRenderer, data: { materials: [matHandle] } },
+          { component: Skin, data: { skeleton: skelHandle, joints: [j0, j1] } },
+        )
+        .unwrap();
+
+      const { source, velApi, uploadedPalettes } = createMockSkinScene();
+      const bridge = new EcsSceneBridge(source, { autoSyncAssets: false });
+      try {
+        propagateTransforms(world).unwrap();
+        bridge.sync(world).unwrap();
+        bridge.collectVelocityDraws(
+          rec,
+          velApi,
+          true,
+          false,
+          false,
+          false,
+          undefined,
+          false,
+          undefined,
+          true,
+        );
+        bridge.notifyFrameReceipt('ready');
+
+        world.set(j0, Transform, { pos: [7, 2, 3] }).unwrap();
+        propagateTransforms(world).unwrap();
+        bridge.sync(world).unwrap();
+        const getSpy = vi.spyOn(world, 'get');
+        try {
+          const draws = bridge.collectVelocityDraws(
+            rec,
+            velApi,
+            true,
+            false,
+            false,
+            false,
+            undefined,
+            false,
+            undefined,
+            true,
+          );
+          bridge.notifyFrameReceipt('ready');
+          expect(draws).toHaveLength(1);
+          const currPal = uploadedPalettes.get(Number(draws[0]?.currJointsBuf));
+          expect(currPal?.[12]).toBe(7);
+          expect(currPal?.[28]).toBe(11);
+          const gtCalls = getSpy.mock.calls.filter(
+            ([e, c]) => (e === j0 || e === j1) && c === GlobalTransform,
+          );
+          expect(gtCalls).toHaveLength(0);
+        } finally {
+          getSpy.mockRestore();
+        }
+        expect(actor).not.toBe(j0);
+      } finally {
+        bridge.dispose();
+      }
+    }
+  });
+
+  it('forwards outputDepthTextureId and aligns host/graph velocity pass policy', () => {
+    expect(
+      resolveVelocityPassPlan({
+        deferredGbufferEnabled: true,
+        forwardPath: false,
+        hasExternalDepthTarget: true,
+      }).useAfterBasePassReadOnly,
+    ).toBe(false);
+
+    const frame = buildCompositeFrameInputFromHost({
+      options: {
+        width: 128,
+        height: 128,
+        renderPath: 'deferred',
+        outputDepthTextureId: 77 as never,
+      },
+      view: {
+        camera: { viewProj: new Float32Array(16), position: [0, 0, 0] },
+        lights: [],
+      } as never,
+      cam: { viewProj: new Float32Array(16), position: [0, 0, 0] } as never,
+      lights: [],
+      skylight: undefined,
+      envBinding: {},
+      outPolicy: {},
+      isComp: false,
+      isDirect: false,
+      visActive: false,
+      mrtGBuffer: false,
+      gbufNorm: 'world',
+      renderScale: 1,
+      frameNumber: 1,
+      forceShadow: false,
+      aerial: false,
+      wantsVisibleSurface: false,
+      visibleSurface: undefined,
+      occlusionCandidates: [],
+      occlusionIndirect: undefined,
+      stencilRef: undefined,
+      forwardSsaoScale: undefined,
+      extraCompositeFields: undefined,
+      preOpaqueAoConfig: undefined,
+      water: {
+        hasWaterSlw: false,
+        waterUnderwater: false,
+        hasSingleLayerMedium: false,
+      } as never,
+    });
+    expect(frame.outputDepthTextureId).toBe(77);
   });
 });

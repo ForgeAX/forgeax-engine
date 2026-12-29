@@ -6,6 +6,7 @@ import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine-input';
 import { Camera, DirectionalLight, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import { createExecutionKernel, ExecutionParticle } from './shared-kernel';
 
@@ -20,6 +21,7 @@ function telemetryRequested(data: ExecutionBootstrapValue | undefined): boolean 
 }
 
 const bootstrap: ExecutionBootstrapEntry = (data) => ({
+  renderPlugins: [standard3dBrowserPlugin()],
   plugins: [
     {
       name: 'multithreaded-execution',

@@ -1,4 +1,4 @@
-import { type DesignedContact, type JointSpec, type Model, model, sel } from '@forgeax/engine-modeling';
+import { type DesignedContact, type JointSpec, type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { localBallBearing, localCoilSpring, localHinge, localSlideRail } from '../local-hardware.ts';
 import parts from './parts.json' with { type: 'json' };

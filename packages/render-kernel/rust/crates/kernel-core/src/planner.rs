@@ -88,6 +88,29 @@ pub const PHYS_PREPARE_SURFACE_CACHE: u16 = 0x9d;
 /// Handle bit flag distinguishing transient pool textures from persistent TextureIds in resolved stream.
 pub use crate::handles::TEMP_TEXTURE_TAG_BIT;
 
+/// Bit 24 of `CMD_ACQUIRE_TEMP_TEX` `format_samples_domain` marks a 3D volume transient texture.
+pub const TEMP_TEX_FLAG_3D: u32 = 1 << 24;
+/// Bit 25 of `CMD_ACQUIRE_TEMP_TEX` `format_samples_domain` marks a cubemap transient texture
+/// whose layer count defaults to 6 when omitted (`0`) or defaulted (`1`).
+pub const TEMP_TEX_FLAG_CUBE: u32 = 1 << 25;
+/// Bit 31 of `CMD_DEF_BINDING_SET` texture subresource word marks a cube view binding.
+const BINDING_TEX_CUBE_VIEW_FLAG: u32 = 1 << 31;
+
+#[inline]
+fn normalize_temp_tex_layers_mips(
+    format_samples_domain: u32,
+    layers_mips: u32,
+    bound_as_cube: bool,
+) -> u32 {
+    let is_3d = (format_samples_domain & TEMP_TEX_FLAG_3D) != 0;
+    let is_cube = !is_3d && ((format_samples_domain & TEMP_TEX_FLAG_CUBE) != 0 || bound_as_cube);
+    if is_cube && (layers_mips & 0xFFFF) <= 1 {
+        (layers_mips & 0xFFFF_0000) | 6
+    } else {
+        layers_mips
+    }
+}
+
 #[inline]
 pub const fn cmd_header(opcode: u16, word_len: u16) -> u32 {
     ((word_len as u32) << 16) | (opcode as u32)
@@ -428,7 +451,11 @@ pub(crate) fn plan_and_lower_frame(
                 let format_samples_domain = input_cmds[cursor + 2];
                 let w = input_cmds[cursor + 3];
                 let h = input_cmds[cursor + 4];
-                let layers_mips = input_cmds[cursor + 5];
+                let layers_mips = normalize_temp_tex_layers_mips(
+                    format_samples_domain,
+                    input_cmds[cursor + 5],
+                    false,
+                );
                 let usage_flags = input_cmds[cursor + 6];
                 temps.push(TempTexEntry {
                     temp_id,
@@ -522,9 +549,17 @@ pub(crate) fn plan_and_lower_frame(
                         continue;
                     }
                     let handle = input_cmds[cursor + 3 + e * 3 + 1];
+                    let subresource = input_cmds[cursor + 3 + e * 3 + 2];
                     if let Some(idx) = find_temp_idx(&temps, handle) {
                         if in_render_pass && pass_written_temps.contains(&handle) {
                             return Err(PlanError::PassResourceConflict);
+                        }
+                        if (subresource & BINDING_TEX_CUBE_VIEW_FLAG) != 0 {
+                            temps[idx].desc.layers_mips = normalize_temp_tex_layers_mips(
+                                temps[idx].desc.format_samples_domain,
+                                temps[idx].desc.layers_mips,
+                                true,
+                            );
                         }
                         temps[idx].first_pass = temps[idx].first_pass.min(pass_index);
                         temps[idx].last_pass = temps[idx].last_pass.max(pass_index);
@@ -566,7 +601,18 @@ pub(crate) fn plan_and_lower_frame(
                 }
                 pass_index += 1;
             }
-            CMD_GENERATE_MIPS | CMD_REQUEST_READBACK | CMD_RASTER_NATIVE_UI => {
+            CMD_GENERATE_MIPS => {
+                if word_len != 2 && word_len != 4 {
+                    return Err(PlanError::MalformedStream);
+                }
+                let tex = input_cmds[cursor + 1];
+                if let Some(idx) = find_temp_idx(&temps, tex) {
+                    temps[idx].first_pass = temps[idx].first_pass.min(pass_index);
+                    temps[idx].last_pass = temps[idx].last_pass.max(pass_index);
+                }
+                pass_index += 1;
+            }
+            CMD_REQUEST_READBACK | CMD_RASTER_NATIVE_UI => {
                 if word_len >= 2 {
                     let tex = input_cmds[cursor + 1];
                     if let Some(idx) = find_temp_idx(&temps, tex) {
@@ -979,8 +1025,19 @@ pub(crate) fn plan_and_lower_frame(
             }
             CMD_GENERATE_MIPS => {
                 last_pass_sig = None;
-                out_phys_cmds.push(cmd_header(PHYS_GENERATE_MIPS, 2));
-                out_phys_cmds.push(resolve_tex_handle(&temps, input_cmds[cursor + 1])?);
+                match word_len {
+                    2 => {
+                        out_phys_cmds.push(cmd_header(PHYS_GENERATE_MIPS, 2));
+                        out_phys_cmds.push(resolve_tex_handle(&temps, input_cmds[cursor + 1])?);
+                    }
+                    4 => {
+                        out_phys_cmds.push(cmd_header(PHYS_GENERATE_MIPS, 4));
+                        out_phys_cmds.push(resolve_tex_handle(&temps, input_cmds[cursor + 1])?);
+                        out_phys_cmds.push(input_cmds[cursor + 2]);
+                        out_phys_cmds.push(input_cmds[cursor + 3]);
+                    }
+                    _ => return Err(PlanError::MalformedStream),
+                }
             }
             CMD_RASTER_NATIVE_UI => {
                 last_pass_sig = None;
@@ -1092,4 +1149,165 @@ pub(crate) fn plan_and_lower_frame(
     stats.first_missing_submesh = draw_stats.first_missing_submesh;
     stats.pool_texture_count = pool.active_count() as u32;
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::draw_list::OcclusionDraws;
+
+    fn run_plan(cmds: &[u32]) -> Result<Vec<u32>, PlanError> {
+        let scene = RetainedRenderScene::new();
+        let mut pso_table = PsoTable::new();
+        let mut pool = TransientTexturePool::new();
+        let mut arena = FrameBumpArena::with_capacity(64, 64, 64, 4096);
+        let mut draw_items = Vec::new();
+        let mut phys_cmds = Vec::new();
+        let mut submitted_bitmap = Vec::new();
+        let mut instance_rows = Vec::new();
+        let mut occlusion = OcclusionDraws::default();
+        plan_and_lower_frame(
+            1,
+            256,
+            256,
+            cmds,
+            &scene,
+            &[],
+            &mut pso_table,
+            &mut pool,
+            &mut arena,
+            &mut draw_items,
+            &mut phys_cmds,
+            &mut submitted_bitmap,
+            &mut instance_rows,
+            &mut occlusion,
+        )?;
+        Ok(phys_cmds)
+    }
+
+    #[test]
+    fn generate_mips_accepts_2_and_4_words_and_rejects_malformed_lengths() {
+        let valid_full = [cmd_header(CMD_GENERATE_MIPS, 2), 42];
+        let phys_full = run_plan(&valid_full).expect("2-word CMD_GENERATE_MIPS must plan");
+        assert_eq!(phys_full, vec![cmd_header(PHYS_GENERATE_MIPS, 2), 42]);
+
+        let valid_slice = [cmd_header(CMD_GENERATE_MIPS, 4), 42, 3, 2];
+        let phys_slice = run_plan(&valid_slice).expect("4-word CMD_GENERATE_MIPS must plan");
+        assert_eq!(
+            phys_slice,
+            vec![cmd_header(PHYS_GENERATE_MIPS, 4), 42, 3, 2]
+        );
+
+        // Temp texture handles are resolved in both 2-word and 4-word forms.
+        let temp_id = TEMP_TEXTURE_TAG_BIT | 1;
+        let with_temp = [
+            cmd_header(CMD_ACQUIRE_TEMP_TEX, 7),
+            temp_id,
+            1 | (1 << 8),
+            64,
+            64,
+            4 | (4 << 16),
+            0x14,
+            cmd_header(CMD_GENERATE_MIPS, 4),
+            temp_id,
+            1,
+            2,
+        ];
+        let phys_temp = run_plan(&with_temp).expect("temp 4-word CMD_GENERATE_MIPS must plan");
+        let mip_pos = phys_temp
+            .iter()
+            .position(|&w| (w & 0xFFFF) as u16 == PHYS_GENERATE_MIPS)
+            .expect("PHYS_GENERATE_MIPS emitted");
+        assert_eq!(phys_temp[mip_pos], cmd_header(PHYS_GENERATE_MIPS, 4));
+        assert_eq!(phys_temp[mip_pos + 1], TEMP_TEXTURE_TAG_BIT | 1);
+        assert_eq!(phys_temp[mip_pos + 2], 1);
+        assert_eq!(phys_temp[mip_pos + 3], 2);
+
+        // Malformed word lengths (1, 3, 5) must be rejected with PlanError::MalformedStream.
+        assert_eq!(
+            run_plan(&[cmd_header(CMD_GENERATE_MIPS, 1)]),
+            Err(PlanError::MalformedStream)
+        );
+        assert_eq!(
+            run_plan(&[cmd_header(CMD_GENERATE_MIPS, 3), 42, 1]),
+            Err(PlanError::MalformedStream)
+        );
+        assert_eq!(
+            run_plan(&[cmd_header(CMD_GENERATE_MIPS, 5), 42, 1, 2, 99]),
+            Err(PlanError::MalformedStream)
+        );
+    }
+
+    #[test]
+    fn cube_temp_textures_default_layer_count_to_six() {
+        let temp_flag = TEMP_TEXTURE_TAG_BIT | 1;
+        let cmds_flag = [
+            cmd_header(CMD_ACQUIRE_TEMP_TEX, 7),
+            temp_flag,
+            1 | (1 << 8) | TEMP_TEX_FLAG_CUBE,
+            128,
+            128,
+            1 | (4 << 16), // default 1 layer, 4 mips -> promoted to 6 layers, 4 mips
+            0x14,
+            cmd_header(CMD_GENERATE_MIPS, 2),
+            temp_flag,
+        ];
+        let phys_flag = run_plan(&cmds_flag).expect("flagged cube temp texture");
+        assert_eq!(phys_flag[0], cmd_header(PHYS_ENSURE_POOL_TEX, 7));
+        assert_eq!(
+            phys_flag[5] & 0xFFFF,
+            6,
+            "cube texture must default to 6 layers"
+        );
+        assert_eq!(phys_flag[5] >> 16, 4, "mip count must be preserved");
+
+        // Zero-layer cube declaration also defaults to 6.
+        let cmds_zero = [
+            cmd_header(CMD_ACQUIRE_TEMP_TEX, 7),
+            temp_flag,
+            1 | (1 << 8) | TEMP_TEX_FLAG_CUBE,
+            128,
+            128,
+            3 << 16, // 0 layers, 3 mips -> 6 layers, 3 mips
+            0x14,
+        ];
+        let phys_zero = run_plan(&cmds_zero).expect("zero-layer cube temp texture");
+        assert_eq!(phys_zero[5] & 0xFFFF, 6);
+        assert_eq!(phys_zero[5] >> 16, 3);
+
+        // Cube view binding promotes a default-layer temp texture to 6 layers.
+        let temp_bound = TEMP_TEXTURE_TAG_BIT | 2;
+        let cmds_bound = [
+            cmd_header(CMD_ACQUIRE_TEMP_TEX, 7),
+            temp_bound,
+            1 | (1 << 8),
+            64,
+            64,
+            1 | (2 << 16),
+            0x14,
+            cmd_header(CMD_DEF_BINDING_SET, 6),
+            1,
+            1,
+            0, // slot 0, kind=0 (texture)
+            temp_bound,
+            BINDING_TEX_CUBE_VIEW_FLAG,
+        ];
+        let phys_bound = run_plan(&cmds_bound).expect("cube-bound temp texture");
+        assert_eq!(phys_bound[0], cmd_header(PHYS_ENSURE_POOL_TEX, 7));
+        assert_eq!(phys_bound[5] & 0xFFFF, 6);
+        assert_eq!(phys_bound[5] >> 16, 2);
+
+        // Explicit cube-array layer counts (e.g. 12 = 2 cubes) are preserved verbatim.
+        let cmds_cube_array = [
+            cmd_header(CMD_ACQUIRE_TEMP_TEX, 7),
+            temp_bound,
+            1 | (1 << 8) | TEMP_TEX_FLAG_CUBE,
+            64,
+            64,
+            12 | (2 << 16),
+            0x14,
+        ];
+        let phys_array = run_plan(&cmds_cube_array).expect("cube-array temp texture");
+        assert_eq!(phys_array[5] & 0xFFFF, 12);
+    }
 }

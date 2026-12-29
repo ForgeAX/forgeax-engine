@@ -20,6 +20,7 @@ import type { AssetHandle, GpuTextureAsset, TextureGeneratorAsset } from '@forge
 import { describe, expect, it, vi } from 'vitest';
 import { EcsAssetSync } from '../../bridge/asset-bridge';
 import { EcsSceneBridge as EcsSceneSource } from '../../bridge/ecs-scene-bridge';
+import { cloudCaps, volumeLayer } from '../../cloud/__tests__/volume.fixture';
 import { createCloudKernelFeature } from '../../cloud/kernel-feature';
 import { MeshFilter, MeshRenderer } from '../../components/index';
 
@@ -493,30 +494,17 @@ describe('MAT-P0-8: EcsAssetSync alphaMode (0=preserve, 1=opaque, 2=premultiplie
   });
 });
 
-describe('CAP-P0-8: createCloudKernelFeature lazy MSAA depth shader registration', () => {
-  it('registers zero texture_depth_multisampled_2d shaders eagerly when supportsMsaaDepth is false', () => {
+describe('Volume shader registration', () => {
+  it('defers all view-dependent programs until a real graph has supplied its sample count', () => {
     const mockAssets = createMockKernelAssets();
     const historyPool = new TemporalHistoryPool(mockAssets.assets);
     const created = createCloudKernelFeature(mockAssets.assets, {
       historyPool,
-      hdrFormat: 'rgba8unorm',
-      supportsMsaaDepth: false,
+      capabilities: { ...cloudCaps, depthTextureLoad: false },
     }).unwrap();
-
-    created.setLayer({
-      kind: 'cloud',
-      altitude: 1000,
-      thickness: 400,
-      coverage: 0.5,
-      density: 0.05,
-      medium: 'procedural',
-    } as never);
-
-    expect(mockAssets.registeredShaders.length).toBeGreaterThan(0);
-    expect(
-      mockAssets.registeredShaders.some((s) => s.code.includes('texture_depth_multisampled_2d')),
-    ).toBe(false);
-
+    created.setLayer(volumeLayer()).unwrap();
+    expect(mockAssets.registeredShaders).toHaveLength(0);
+    expect(mockAssets.createTexture).not.toHaveBeenCalled();
     created.dispose();
     historyPool.dispose();
   });

@@ -109,6 +109,8 @@ describe('Single-Layer Water single directional shadow loop and single-exit caus
       expect(fsMain).not.toContain('eval_physical_brdf(');
       expect(countOccurrences(fsMain, 'samplePlanarReflection(')).toBe(1);
       expect(countOccurrences(fsMain, 'kernel_sample_lumen_translucency_gi(')).toBe(1);
+      // Single flat discard before lighting prevents Apple Metal SIMD-group normal/specular corruption.
+      expect(countOccurrences(fsMain, 'discard;')).toBe(1);
 
       const applyCaustics = extractWgslFn(wgsl, 'slwApplySeabedCaustics');
       const evalCaustics = extractWgslFn(wgsl, 'slwEvalSeabedCaustics');

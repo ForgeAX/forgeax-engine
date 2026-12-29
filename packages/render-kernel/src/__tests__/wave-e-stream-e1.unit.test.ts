@@ -1,6 +1,7 @@
 import { packStandardViewTailUniforms } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { reinterleaveStandardMeshStreams } from '../desktop/core.js';
+import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
 import {
   applyKernelPreViewTranslation,
   buildCompactVsOutStructWgsl,
@@ -47,6 +48,7 @@ import {
   StandardRendererPasses,
   type StandardRendererPassHost,
 } from '../pipeline/standard-renderer-passes.js';
+import { csmShadowPlugin } from '../plugins/csm-shadow.js';
 
 describe('Wave E Step 0 & Stream E1 contracts', () => {
   it('verifies Contract A 26+4 texture slots, standardReusesOcclusionFromMR, Tier-0/Tier-1 resolution, and 48B UV tail', () => {
@@ -155,11 +157,62 @@ describe('Wave E Step 0 & Stream E1 contracts', () => {
     expect(vu.f32[VIEW_UNIFORM_CLIP_PLANES_EXT_FLOAT_OFFSET + 3]).toBe(-3);
     expect(vu.f32[VIEW_UNIFORM_CLIP_PLANES_EXT_FLOAT_OFFSET + 15]).toBe(-6);
     expect(vu.f32[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET]).toBeCloseTo(-0.5, 6);
-    expect(vu.f32[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 2]).toBe(1);
+    expect(vu.f32[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 1]).toBe(0);
+    expect(vu.f32[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 2]).toBe(0);
+    expect(vu.f32[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 3]).toBe(0);
     expect(vu.f32[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 3]).toBeCloseTo(0.0093, 6);
     expect(u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 1]).toBe(1);
     expect(u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 2]).toBe(1);
     expect(KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL).toContain('fn kernel_reverse_z_linear_depth(');
+
+    // Specified-equirect tint encodes (tint - 1) into surface_mip_bias.yzw; physical-atmosphere writes 0.
+    const tintVu = new KernelViewUniform(VIEW_UNIFORM_BYTES);
+    packStandardViewTailUniforms(
+      tintVu.f32,
+      {
+        width: 1280,
+        height: 720,
+        lights: [],
+        envCubeSource: 'specified-equirect',
+        envCubeTint: [1.25, 0.8, 0.5],
+        camera: {
+          viewProj: new Float32Array(16),
+          position: [0, 0, 0],
+        },
+      },
+      undefined,
+      0.02,
+      undefined,
+      false,
+      false,
+    );
+    expect(tintVu.f32[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 1]).toBeCloseTo(0.25, 6);
+    expect(tintVu.f32[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 2]).toBeCloseTo(-0.2, 6);
+    expect(tintVu.f32[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 3]).toBeCloseTo(-0.5, 6);
+
+    const atmoVu = new KernelViewUniform(VIEW_UNIFORM_BYTES);
+    packStandardViewTailUniforms(
+      atmoVu.f32,
+      {
+        width: 1280,
+        height: 720,
+        lights: [],
+        envCubeSource: 'physical-atmosphere',
+        envCubeTint: [1.25, 0.8, 0.5],
+        camera: {
+          viewProj: new Float32Array(16),
+          position: [0, 0, 0],
+        },
+      },
+      undefined,
+      0.02,
+      undefined,
+      false,
+      false,
+    );
+    expect(atmoVu.f32[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 1]).toBe(0);
+    expect(atmoVu.f32[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 2]).toBe(0);
+    expect(atmoVu.f32[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 3]).toBe(0);
   });
 
   it('bounds the residual on grid and radius crossings without dropping rotated view motion', () => {
@@ -209,11 +262,14 @@ describe('Wave E Step 0 & Stream E1 contracts', () => {
     true,
   ])('keeps absolute surface and reused CSM origins aligned (stable=%s)', (stable) => {
     const originState = stable ? new KernelStableViewOrigin() : undefined;
+    const mockSlots = new RenderPluginSlotRegistry();
+    mountRenderPluginsSync(mockSlots, [csmShadowPlugin]);
     const passes = new StandardRendererPasses({
       assets: { createTexture: () => ok(1), createDynamicTexture: () => ok(1) },
       supportsScene4Bgl: true,
       shadowMapSize: 512,
       hdrFormat: 'rgba16float',
+      slots: mockSlots,
     } as unknown as StandardRendererPassHost);
     const sun = {
       id: 1,
@@ -282,9 +338,14 @@ describe('Wave E Step 0 & Stream E1 contracts', () => {
 
   it('verifies Contract C/D VertexLayoutProjectionTable 1..255, tangentFrame32 precision, compact VsOut <= 14, and desktop/core.ts 24B/36B 5-Stream parity', () => {
     const table = new VertexLayoutProjectionTable();
-    expect(table.size).toBe(9);
+    expect(table.size).toBe(10);
+    expect(
+      table.projectOrRegister(
+        'uniform-single-weight-52:52:0@0:float32x3,1@12:float32x3,2@24:float32x2,3@32:float32x4,4@48:uint8x4',
+      ),
+    ).toBe(10);
     const keyOut = new Uint32Array(4);
-    for (let id = 10; id <= 255; id++) {
+    for (let id = 11; id <= 255; id++) {
       const assigned = table.projectOrRegister(`dyn-layout-${id}`);
       expect(assigned).toBe(id);
       packPsoKeyInto(keyOut, 0, 123, Number(assigned), 1, 0, 2, 0, 0);

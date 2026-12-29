@@ -196,6 +196,9 @@ export class BrowserPluginProgramArchive {
       }
     this.hostGroups.clear();
     for (const [id, roots] of memberships) {
+      // A facade can import the same library as a Worker without importing its startup code.
+      // Leave script entries to Rolldown so a shared chunk cannot install a Worker handler.
+      if (hostEntries.has(id) && !id.endsWith('.html')) continue;
       // Vite may inline the HTML facade into this group. Keep its page name
       // so platform hosts can identify the entry without renaming shared code.
       const page = roots.length === 1 && hostEntries.has(roots[0] ?? '') ? roots[0] : undefined;

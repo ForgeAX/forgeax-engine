@@ -61,6 +61,7 @@ export {
   summarizePasses,
   summarizeResources,
 } from './pass-summary';
+export { installRhiDebugHostHooks, rhiDebugPlugin } from './plugin';
 export type { TapeBlobEntry, TapeContainerIndex } from './protocol/codec';
 export {
   decodeTape,

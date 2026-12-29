@@ -1,0 +1,105 @@
+<div class="hud-overlay" data-ui-part="overlay" hidden>
+  <!-- Top-center AutoDemo / verification banner -->
+  <div class="auto-banner" data-ui-part="auto-banner" hidden>
+    <span data-ui-part="auto-banner-text"></span>
+  </div>
+
+  <!-- Left CloudDemo controls and live renderer diagnostics -->
+  <aside class="hud-panel" data-ui-part="hud-panel">
+    <div class="hud-title" data-ui-part="title">ForgeAX 体积云 · UE 5.10.0 对照（X0–X5）</div>
+
+    <!-- Live FPS + Frame/GPU ms + Camera Mode badge -->
+    <div class="metric-box">
+      <div class="metric-left">
+        <span class="fps-text" data-ui-part="fps-text">-- FPS</span>
+        <span class="frame-ms-text" data-ui-part="frame-ms-text">帧 --ms | GPU --ms</span>
+      </div>
+      <span class="camera-mode-text" data-ui-part="camera-mode-text">—</span>
+    </div>
+
+    <!-- Time-of-Day & Characteristic Cloud Control Block -->
+    <div class="tod-box">
+      <div class="tod-header">
+        <span class="tod-title" data-ui-part="time-header-text">昼夜时间 —</span>
+        <button class="action-btn lock-btn" type="button" data-ui-part="cloud-lock-btn" data-ui-action="toggle-cloud-lock">[L] 云形联动</button>
+      </div>
+
+      <div class="tod-slider-row">
+        <span class="small-dim">00:00</span>
+        <input class="tod-slider" type="range" min="0" max="24" step="0.02" value="12" aria-label="昼夜时间" data-ui-part="time-slider" />
+        <span class="small-dim">24:00</span>
+      </div>
+
+      <div class="tod-preset-row">
+        <button class="tod-btn" type="button" data-ui-part="tod-btn-0" data-ui-action="tod-0">清晨</button>
+        <button class="tod-btn" type="button" data-ui-part="tod-btn-1" data-ui-action="tod-1">正午</button>
+        <button class="tod-btn" type="button" data-ui-part="tod-btn-2" data-ui-action="tod-2">下午</button>
+        <button class="tod-btn" type="button" data-ui-part="tod-btn-3" data-ui-action="tod-3">黄昏</button>
+        <button class="tod-btn" type="button" data-ui-part="tod-btn-4" data-ui-action="tod-4">深夜</button>
+      </div>
+    </div>
+
+    <!-- Performance Presets Section -->
+    <div class="section-label">体积云性能档位（按键 0 - 5 或点击切换）</div>
+    <div class="preset-list" data-ui-part="preset-list"></div>
+
+    <!-- Camera & Tools row 1 -->
+    <div class="btn-row">
+      <button class="action-btn flex-1" type="button" data-ui-part="camera-toggle-btn" data-ui-action="toggle-camera">[F] 当前：自由飞行 → 切8字绕墙</button>
+      <button class="action-btn" type="button" data-ui-action="reset-camera">[R] 重置视角</button>
+    </div>
+
+    <!-- Camera & Tools row 2 -->
+    <div class="btn-row">
+      <button class="action-btn flex-1" type="button" data-ui-part="stat-gpu-btn" data-ui-action="toggle-stat-gpu">[G] GPU统计</button>
+      <button class="action-btn flex-1" type="button" data-ui-part="stat-unit-btn" data-ui-action="toggle-stat-unit">[U] 帧率统计</button>
+      <button class="action-btn flex-1" type="button" data-ui-part="mouse-lock-btn" data-ui-action="toggle-mouse-lock">[Tab] 锁鼠标</button>
+      <button class="action-btn" type="button" data-ui-action="toggle-hud">[H] 隐藏</button>
+    </div>
+
+    <!-- Live Active Pipeline & Cloud Shape Telemetry -->
+    <div class="telemetry-box">
+      <div class="btn-row telemetry-title">
+        <div class="section-label">当前视图 · 云层与采样</div>
+        <button type="button" class="action-btn detail-toggle" data-ui-part="detail-toggle">展开参数  ›</button>
+      </div>
+      <div class="tele-line" data-ui-part="detail-line-1">等待读取云层</div>
+      <div class="tele-line" data-ui-part="detail-line-2"></div>
+      <div class="tele-line tele-cyan" data-ui-part="detail-line-3"></div>
+      <div class="tele-line tele-gold" data-ui-part="detail-line-shape"></div>
+      <div class="tele-line" data-ui-part="detail-line-status"></div>
+    </div>
+
+    <div data-ui-part="scene-controls" class="btn-row" hidden></div>
+    <div class="keybind-hint">点击画面环视 · Esc 释放 · 右键拖动 · WASD 移动 · QE 升降 · Shift 加速 · H 隐藏</div>
+  </aside>
+
+  <aside class="details-panel" data-ui-part="details" aria-label="体积云参数" hidden>
+    <div class="details-header">
+      <strong>体积云参数 · Details</strong>
+      <button type="button" data-ui-part="detail-reset" disabled>重置全部</button>
+      <button type="button" data-ui-part="detail-close">收起  ×</button>
+    </div>
+    <div class="detail-tabs" role="tablist" aria-label="参数类型" data-ui-part="detail-tabs"></div>
+    <div class="detail-filter">
+      <input type="search" data-ui-part="detail-search" aria-label="搜索本页参数" placeholder="搜索本页名称、分组或通道" />
+      <label><input type="checkbox" data-ui-part="show-inactive" checked />显示未激活项</label>
+    </div>
+    <div class="detail-status" data-ui-part="detail-status">等待读取参数</div>
+    <div class="detail-error" aria-live="polite" data-ui-part="detail-error" hidden></div>
+    <div class="detail-scroll" role="tabpanel" data-ui-part="detail-scroll"></div>
+    <div class="detail-footer">下方显示最近的渲染提交值。重置后跟随档位、时段和材质设置。</div>
+  </aside>
+
+  <!-- Right-side live GPU Pass Timing & Unit Stat readout (mirrors UE5 stat gpu / stat unit) -->
+  <div class="stat-overlay" data-ui-part="stat-overlay">
+    <div class="stat-card" data-ui-part="stat-gpu-card">
+      <div class="stat-title">GPU Pass Timing · ForgeAX</div>
+      <div class="stat-body" data-ui-part="stat-gpu-body">等待 GPU 计时采样...</div>
+    </div>
+    <div class="stat-card" data-ui-part="stat-unit-card" hidden>
+      <div class="stat-title">Frame Unit Timing</div>
+      <div class="stat-body" data-ui-part="stat-unit-body">Frame: -- ms | GPU: -- ms | Cloud: -- ms</div>
+    </div>
+  </div>
+</div>

@@ -64,6 +64,72 @@ describe('authored runtime Surface dependencies', () => {
     expect(second?.compiledWgsl).toContain('return v * 0.75;');
     expect(second?.customShaderKey).not.toBe(first?.customShaderKey);
   });
+
+  it('preprocesses #if / #elif / #else / #endif expressions like WATER_FLUID_SIMULATION == true without leaking raw directives', () => {
+    const project: Record<string, string> = {
+      'sample::water_macro': `#define_import_path sample::water_macro
+#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData}
+#if WATER_FLUID_SIMULATION == true
+fn fluid_boost() -> f32 { return 0.9; }
+#elif WATER_OCEAN_PATCH == true
+fn fluid_boost() -> f32 { return 0.5; }
+#else
+fn fluid_boost() -> f32 { return 0.1; }
+#endif
+fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
+  var s = default_surface_data(input);
+#if WATER_FLUID_SIMULATION == true
+  s.roughness = 0.05;
+#endif
+  s.baseColor = vec3<f32>(fluid_boost(), 0.2, 0.4);
+  return s;
+}`,
+    };
+    const sync = new KernelCustomSurfaceSync();
+    const source = { registerCustomShader: () => ({ ok: true }) } as unknown as KernelSceneSource;
+
+    const defaultAsset = {
+      surface: { module: 'sample::water_macro' },
+      passes: [{ name: 'forward', program: { module: 'sample::water_macro', defines: {} } }],
+    } as unknown as MaterialAsset;
+    const defaultCode = sync.resolvePass(
+      source,
+      defaultAsset,
+      0,
+      undefined,
+      undefined,
+      undefined,
+      0,
+      {
+        engine: {},
+        project,
+      },
+    )?.compiledWgsl;
+    expect(defaultCode).toBeDefined();
+    expect(defaultCode).not.toMatch(/^\s*#(?:if|elif|else|endif|ifdef|ifndef)\b/m);
+    expect(defaultCode).toContain('return 0.1;');
+    expect(defaultCode).not.toContain('return 0.9;');
+    expect(defaultCode).not.toContain('s.roughness = 0.05;');
+
+    const fluidAsset = {
+      surface: { module: 'sample::water_macro' },
+      passes: [
+        {
+          name: 'forward',
+          program: { module: 'sample::water_macro', defines: { WATER_FLUID_SIMULATION: true } },
+        },
+      ],
+    } as unknown as MaterialAsset;
+    const fluidCode = sync.resolvePass(source, fluidAsset, 0, undefined, undefined, undefined, 0, {
+      engine: {},
+      project,
+    })?.compiledWgsl;
+    expect(fluidCode).toBeDefined();
+    expect(fluidCode).not.toMatch(/^\s*#(?:if|elif|else|endif|ifdef|ifndef)\b/m);
+    expect(fluidCode).toContain('return 0.9;');
+    expect(fluidCode).toContain('s.roughness = 0.05;');
+    expect(fluidCode).not.toContain('return 0.1;');
+  });
 });
 
 it('rechecks velocity hooks after surface module edits and ignores comments', () => {

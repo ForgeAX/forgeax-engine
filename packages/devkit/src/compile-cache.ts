@@ -25,6 +25,30 @@ export function compileCacheDirectory(
 }
 
 /**
+ * Shared user-level content-addressed DDC build cache reused across workspaces
+ * and run snapshots. Entries are strictly keyed by engine producer version,
+ * cooker identities, and SHA-256 digests of every input file in the closure.
+ * Disabled when `FORGEAX_DISABLE_SHARED_BUILD_CACHE=1` or when the caller
+ * explicitly selected a cache directory via `FORGEAX_BUILD_CACHE_DIR`.
+ */
+export function sharedBuildCacheDirectory(
+  env: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform,
+  home: string,
+): string | undefined {
+  const disabled = env.FORGEAX_DISABLE_SHARED_BUILD_CACHE?.trim().toLowerCase();
+  if (disabled === '1' || disabled === 'true') return undefined;
+  if (env.FORGEAX_BUILD_CACHE_DIR?.trim()) return undefined;
+  const base =
+    platform === 'win32'
+      ? env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local')
+      : platform === 'darwin'
+        ? join(home, 'Library', 'Caches')
+        : env.XDG_CACHE_HOME?.trim() || join(home, '.cache');
+  return join(base, 'ForgeaX', 'build-cache');
+}
+
+/**
  * A live owner replaces its project process on every edit, and each replacement and each
  * pack worker compiles the same large modules again. The cache covers this process now and,
  * through the environment, the processes and worker threads it starts.

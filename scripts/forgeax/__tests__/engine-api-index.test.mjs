@@ -9,6 +9,7 @@ import {
   API_INDEX_FILE,
   apiDomain,
   checkApiIndex,
+  checkApiIndexClosure,
   renderApiIndex,
   writeApiReference,
 } from '../engine-api-index.mjs';
@@ -48,6 +49,8 @@ test('renders source signatures, component fields and gotcha references', () => 
 test('the render reference reports the native Filmic default', () => {
   const render = files['api/render.md'];
   assert.ok(render.includes('`Camera.tonemap` defaults to `TONEMAP_FILMIC`'));
+  assert.match(render, /`TONEMAP_FILMIC = 1`/);
+  assert.match(render, /`TONEMAP_NONE = 0`/);
   assert.doesNotMatch(render, /tonemap: TONEMAP_(?:AGX|ACES_FILMIC)\b/);
 });
 
@@ -55,8 +58,9 @@ test('lists Camera exposure and every Atmosphere field', () => {
   const index = Object.values(files).join('\n');
   assert.match(
     index,
-    /`Camera \{[^`]*exposureMode: f32; compensationEv: f32 = 0; rangeEv: array<f32, 2> = \[-8, 8\]; rates: array<f32, 2> = \[3, 1\];/,
+    /`Camera \{[^`]*tonemap: f32 = 1; exposure: f32 = 1\.0; exposureMode: f32 = 0; compensationEv: f32 = 1; rangeEv: array<f32, 2> = \[-8, 8\]; rates: array<f32, 2> = \[3, 1\];/,
   );
+  assert.match(index, /`Camera \{[^`]*bloomIntensity: f32 = 0\.09;/);
   assert.match(index, /`CAMERA_EXPOSURE_MODE_AUTO = 1`, `CAMERA_EXPOSURE_MODE_MANUAL = 0`/);
   assert.match(index, /`exposure` is then the fallback multiplier/);
   const atmosphere = /`Atmosphere \{ ([^`]*) \}` component/.exec(index)?.[1] ?? '';
@@ -135,16 +139,37 @@ test('splits the reference into a directory and small domain files it links', ()
     '`ReflectionProbe {',
     '`ScreenSpaceReflection {',
     '`VolumetricCloudLayer {',
-    'viewDistanceToMaxSamplesMeters: f32 = 0;',
-    'viewMinSamples: u32 = 2;',
-    'viewTraceDownsample: u32 = 4;',
+    'entryLimitMeters: f32 = 350000;',
+    'traceLimitMeters: f32 = 50000;',
+    '`VolumetricCloudRendering {',
+    'distanceToMaxSamplesMeters: f32 = -1;',
+    'sampleMinCount: u32 = 2;',
+    'mode: u32 = 0;',
+    'upsamplingMode: u32 = 4;',
+    'castCloudShadows: bool = false;',
+    'cloudAmbientOcclusion: bool = false;',
     'shadowDistanceMeters: f32 = 15000;',
     '`Materials.volume {',
+    'surface(',
+    'twoSidedNormalFlip?:',
+    '`GpuTextures {',
+    'bakePbr(',
+    'pbrBindings(',
+    'bakeStudioEnvironment(',
+    '`ProjectedDecal`',
+    '`DepthOfField`',
+    '`MotionBlur`',
     'cloudMaterialKind',
-    'evaluateCloudMedium',
+    'evaluateVolume(ctx: VolumeContext, p: VolumeParameters, density: vec4f) -> VolumeSample',
     '`Instances { transforms:',
   ])
     assert.ok(files['api/render.md'].includes(snippet), `api/render.md missing ${snippet}`);
+  for (const retired of [
+    'viewTraceDownsample',
+    'extinctionOverridePerMeter',
+    'evaluateCloudMedium',
+  ])
+    assert.ok(!files['api/render.md'].includes(retired), `api/render.md still lists ${retired}`);
   for (const snippet of [
     '`TextureAsset {',
     '`SamplerAsset {',
@@ -171,22 +196,50 @@ test('splits the reference into a directory and small domain files it links', ()
     'meshAttributeWindow(',
     'withVertexColors(',
     'createMeshBuilder(',
-    'createRoundedBoxGeometry(',
-    'createShape2D(',
-    'createShapeGeometry(',
-    'createParametricGridGeometry(',
+    'readMeshTriangles(',
     'orientGeometryBetween(',
     '`GeometryTransformTRS {',
     '`GeometryBatcher {',
+    '`InstanceBatcher {',
+    'mergeGeometries(',
+  ])
+    assert.ok(files['api/geometry.md'].includes(snippet), `api/geometry.md missing ${snippet}`);
+  for (const snippet of [
+    'loadModeling(',
+    'modelingScope(',
+    'createRibbonGeometry(',
+    'createParametricGridGeometry(',
+    'generateBranchSkeleton(',
+    'buildBranchSkeletonGeometry(',
+    'generatePhyllotaxisFrames(',
+    'generatePolylineFrames(',
+    'samplePoissonDisk2D(',
+    'scatterOnMesh(',
+    'scatterOnLobeField(',
+    'transferRadialNormals(',
+    'transferLobeFieldNormals(',
+    'transferNormalsFromMesh(',
+    'bakeColorRamp(',
     'displaceGeometry(',
     'recomputeNormals(',
     'remapBoxFaceUvs(',
-    'mergeGeometries(',
-    'radiusScaleFn',
+    'model(',
+    'loadModelingKernelPoly(',
   ])
-    assert.ok(files['api/geometry.md'].includes(snippet), `api/geometry.md missing ${snippet}`);
-  for (const snippet of ['model(', 'loadModelingKernelPoly('])
     assert.ok(files['api/modeling.md'].includes(snippet), `api/modeling.md missing ${snippet}`);
+  for (const snippet of [
+    '`Terrain {',
+    'terrainWeightsFromSlopeHeight(',
+    'terrainNormal(',
+    'terrainSlope(',
+    'terrainLayerWeights(',
+    'terrainSampleWorld(',
+    'scatterOnTerrain(',
+    '`TerrainScatterOptions {',
+    '`TerrainScatterPlacement {',
+    "projection?: 'planar' | 'triplanar'",
+  ])
+    assert.ok(files['api/terrain.md'].includes(snippet), `api/terrain.md missing ${snippet}`);
 });
 
 test('explicitly selected documents must exist and match source generation', () => {
@@ -202,4 +255,59 @@ test('explicitly selected documents must exist and match source generation', () 
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test('reverse-coverage closure gate rejects unaccounted exports, dotted members, overlaps and stale omissions', () => {
+  // 1. Unaccounted top-level value export on a curated facade fails closure
+  const mathDomain = [
+    apiDomain([['math', ['vec3: create', '+quat mat4 ray rng vec2 vec4 mat3 euler color box3']]]),
+  ];
+  const unaccounted = checkApiIndexClosure({ domains: mathDomain, omissions: {} });
+  assert.ok(
+    unaccounted.some((msg) =>
+      /@forgeax\/engine\/math has unaccounted value export\(s\):.*curve3/.test(msg),
+    ),
+    `expected unaccounted curve3 failure, got: ${JSON.stringify(unaccounted)}`,
+  );
+
+  // 2. Classifying all remaining value exports passes closure cleanly
+  const clean = checkApiIndexClosure({
+    domains: mathDomain,
+    omissions: { math: ['curve3', 'frustum', 'halfFloat', 'sphere'] },
+  });
+  assert.deepEqual(clean, []);
+
+  // 3. Overlap (listed in both DOMAINS and omissions) and stale omission both fail
+  const badOmissions = checkApiIndexClosure({
+    domains: mathDomain,
+    omissions: { math: ['curve3', 'frustum', 'halfFloat', 'nonExistentFn', 'sphere', 'vec3'] },
+  });
+  assert.ok(badOmissions.some((msg) => /stale omission\(s\).*nonExistentFn/.test(msg)));
+  assert.ok(badOmissions.some((msg) => /both DOMAINS and omissions.*vec3/.test(msg)));
+
+  // 4. Dotted namespace object (e.g. render#Materials) catches unaccounted members like Materials.surface
+  const partialMaterials = [
+    apiDomain([
+      ['render', ['Materials.standard(options): baseColor', 'Materials.unlit(opts): alphaMode']],
+    ]),
+  ];
+  const memberGap = checkApiIndexClosure({
+    domains: partialMaterials,
+    omissions: { 'render#Materials': ['lightFunctionPreview'] },
+  });
+  assert.ok(
+    memberGap.some((msg) =>
+      /@forgeax\/engine\/render Materials\.\* has unaccounted value export\(s\):.*surface/.test(
+        msg,
+      ),
+    ),
+    `expected unaccounted Materials.surface failure, got: ${JSON.stringify(memberGap)}`,
+  );
+
+  // 5. Unsorted omission keys or arrays fail closed
+  const unsorted = checkApiIndexClosure({
+    domains: mathDomain,
+    omissions: { math: ['sphere', 'curve3', 'frustum', 'halfFloat'] },
+  });
+  assert.ok(unsorted.some((msg) => /must be sorted with unique entries/.test(msg)));
 });

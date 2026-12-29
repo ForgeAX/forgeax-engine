@@ -16,10 +16,6 @@ export const TSR_ANALYSIS_TARGETS = [
   ['historyGcs', 'tsr-reprojected-gcs', 'rgba16float'],
   ['resurrected', 'tsr-resurrected', 'rgba16float'],
   ['reprojectedMoire', 'tsr-reprojected-moire', 'rgba16float'],
-  ['moireField', 'tsr-flicker-field', 'rgba16float'],
-  ['moireRaw', 'tsr-flicker-raw', 'rgba16float'],
-  ['moireUpdate', 'tsr-flicker-update', 'rgba16float'],
-  ['moireError', 'tsr-flicker-error', 'rgba16float', true],
   ['clampedInput', 'tsr-clamped-input', 'rgba16float'],
   ['clampedHistory', 'tsr-clamped-history', 'rgba16float'],
   ['clampEnergy', 'tsr-clamp-energy', 'rgba16float'],
@@ -31,18 +27,28 @@ export const TSR_ANALYSIS_TARGETS = [
   ['decision', 'tsr-rejection', 'rgba8unorm', true],
 ] as const;
 
-export type TsrAnalysisTarget = (typeof TSR_ANALYSIS_TARGETS)[number][0];
+export const TSR_MOIRE_TARGETS = [
+  ['moireField', 'tsr-flicker-field', 'rgba16float'],
+  ['moireRaw', 'tsr-flicker-raw', 'rgba16float'],
+  ['moireUpdate', 'tsr-flicker-update', 'rgba16float'],
+  ['moireError', 'tsr-flicker-error', 'rgba16float', true],
+] as const;
 
-function analysisBytesPerPixel(rasterHistoryPeer: boolean): number {
+function analysisBytesPerPixel(
+  targets: typeof TSR_ANALYSIS_TARGETS | typeof TSR_MOIRE_TARGETS,
+  rasterHistoryPeer: boolean,
+): number {
   let bytes = 0;
-  for (const [, , format, peer] of TSR_ANALYSIS_TARGETS) {
+  for (const [, , format, peer] of targets) {
     if (Boolean(peer) === rasterHistoryPeer) bytes += format === 'rgba16float' ? 8 : 4;
   }
   return bytes;
 }
 
-export const TSR_INPUT_BYTES_PER_PIXEL = analysisBytesPerPixel(false);
-export const TSR_HISTORY_PEER_BYTES_PER_PIXEL = analysisBytesPerPixel(true);
+export const TSR_INPUT_BYTES_PER_PIXEL = analysisBytesPerPixel(TSR_ANALYSIS_TARGETS, false);
+export const TSR_HISTORY_PEER_BYTES_PER_PIXEL = analysisBytesPerPixel(TSR_ANALYSIS_TARGETS, true);
+export const TSR_MOIRE_INPUT_BYTES_PER_PIXEL = analysisBytesPerPixel(TSR_MOIRE_TARGETS, false);
+export const TSR_MOIRE_PEER_BYTES_PER_PIXEL = analysisBytesPerPixel(TSR_MOIRE_TARGETS, true);
 
 export function tsrHistoryDescriptors(
   targets: KernelPipelineTargets,

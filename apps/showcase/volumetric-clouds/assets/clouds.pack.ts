@@ -1,66 +1,40 @@
 import { definePack, gpuTextureOutputs } from '@forgeax/engine/pack/source';
-import type { CloudMaterialSource, CloudParameter } from '@forgeax/engine/render/authoring';
+import { referenceParameters } from '@forgeax-assets/volumetric-clouds/references';
+import { Materials } from '@forgeax/engine/render';
+import type { CloudParameterValue } from '@forgeax/engine/render/authoring';
 import { ok } from '@forgeax/engine/types';
-import { CLOUD_GUIDS, PACKAGE_IDS } from './shared/presets.ts';
+import { CLOUD_GUIDS, PACKAGE_IDS, getSkyPreset, cloudPresetInputs, type SkyPresetId } from './shared/presets.ts';
 
-const cloudParameters: Record<string, CloudParameter> = {
-  layoutScaleMeters: { kind: 'scalar', default: 160_000, unit: 'm', range: [1, 1_000_000] },
-  coverageBias: { kind: 'scalar', default: -0.14, unit: 'unitless', range: [-1, 1] },
-  extinctionPerMeter: { kind: 'scalar', default: 0.011, unit: 'm^-1', range: [0, 1] },
-  albedo: { kind: 'vector', default: [0.99, 0.985, 0.975, 0.56] },
-  layoutWeight: { kind: 'scalar', default: 1, unit: 'unitless', range: [0, 1] },
-  maskWeight: { kind: 'scalar', default: 0.75, unit: 'unitless', range: [0, 1] },
-  profileWeight: { kind: 'scalar', default: 1, unit: 'unitless', range: [0, 1] },
-  bodyWeight: { kind: 'scalar', default: 1, unit: 'unitless', range: [0, 1] },
-  erosionWeight: { kind: 'scalar', default: 0.95, unit: 'unitless', range: [0, 1] },
-  useDetail: { kind: 'static', default: true },
-  layoutPattern: {
-    kind: 'texture',
-    default: CLOUD_GUIDS.layoutPattern,
-    dimension: '2d',
-    colorSpace: 'linear',
-    mipLevels: 1,
-  },
-  layoutMask: {
-    kind: 'texture',
-    default: CLOUD_GUIDS.layoutMask,
-    dimension: '2d',
-    colorSpace: 'linear',
-    mipLevels: 1,
-  },
-  heightProfile: {
-    kind: 'texture',
-    default: CLOUD_GUIDS.heightProfile,
-    dimension: '2d',
-    colorSpace: 'linear',
-    mipLevels: 1,
-  },
-  bodyNoise: {
-    kind: 'texture',
-    default: CLOUD_GUIDS.bodyNoise,
-    dimension: '3d',
-    colorSpace: 'linear',
-    mipLevels: 1,
-  },
-};
+const cloudParameters = {
+  phase: referenceParameters.phase, scattering: referenceParameters.scattering,
+  wind: referenceParameters.wind,
+  bodyFrequency: { kind: 'vector', default: [4.167, 4.444, 9.091] },
+  layoutScaleMeters: referenceParameters.layoutScaleMeters,
+  coverageBias: referenceParameters.coverageBias,
+  extinctionPerMeter: referenceParameters.extinctionPerMeter,
+  albedo: referenceParameters.albedo,
+  maskWeight: referenceParameters.maskWeight,
+  bodyWeight: referenceParameters.bodyWeight,
+  erosionWeight: referenceParameters.erosionWeight,
+  useDetail: referenceParameters.useDetail,
+  layoutPattern: { ...referenceParameters.layoutPattern, default: CLOUD_GUIDS.layoutPattern },
+  layoutMask: { ...referenceParameters.layoutMask, default: CLOUD_GUIDS.layoutMask },
+  heightProfile: { ...referenceParameters.heightProfile, default: CLOUD_GUIDS.heightProfile },
+  bodyNoise: { ...referenceParameters.bodyNoise, default: CLOUD_GUIDS.bodyNoise },
+} as const;
 
-const heroCloudMaterial: CloudMaterialSource = {
-  version: 1,
-  model: { kind: 'program', source: 'reference-layout.wgsl' },
-  parameters: cloudParameters,
-};
+function heroCloudMaterial(raymarchShadow: boolean) {
+  return Materials.volume.cloud({
+    source: 'reference-layout.wgsl', parameters: cloudParameters,
+    settings: { advanced: true, conservative: true, overrideAO: true, octaves: 2, raymarchShadow },
+  });
+}
 
-function cloudInstance(overrides: Record<string, unknown>) {
-  return {
-    kind: 'cloud-material-instance',
-    execution: 'cooked',
-    source: {
-      version: 1,
-      material: CLOUD_GUIDS.material,
-      parameters: cloudParameters,
-      overrides,
-    },
-  } as const;
+function cloudInstance(id: SkyPresetId, overrides: Record<string, CloudParameterValue>) {
+  return Materials.volume.cloudInstance({
+    material: CLOUD_GUIDS.material, parameters: cloudParameters,
+    overrides: { ...cloudPresetInputs(getSkyPreset(id)).parameters, ...overrides },
+  });
 }
 
 export default definePack({
@@ -165,14 +139,10 @@ export default definePack({
           },
         ],
       }),
-      'material/hero-clouds': {
-        kind: 'cloud-material',
-        execution: 'cooked',
-        source: heroCloudMaterial,
-      },
-      'instance/golden-cumulus': cloudInstance({
+      'material/hero-clouds': heroCloudMaterial(true),
+      'material/hero-clouds-beer': heroCloudMaterial(false),
+      'instance/golden-cumulus': cloudInstance('golden-cumulus', {
         layoutScaleMeters: 78_000,
-        coverageBias: -0.1,
         extinctionPerMeter: 0.026,
         albedo: [0.99, 0.975, 0.955, 0.44],
         maskWeight: 0.65,
@@ -180,9 +150,8 @@ export default definePack({
         erosionWeight: 0.52,
         useDetail: true,
       }),
-      'instance/golden-cumulus-base': cloudInstance({
+      'instance/golden-cumulus-base': cloudInstance('golden-cumulus', {
         layoutScaleMeters: 78_000,
-        coverageBias: -0.1,
         extinctionPerMeter: 0.026,
         albedo: [0.99, 0.975, 0.955, 0.44],
         maskWeight: 0.65,
@@ -190,9 +159,8 @@ export default definePack({
         erosionWeight: 0.85,
         useDetail: false,
       }),
-      'instance/alpine-midday': cloudInstance({
+      'instance/alpine-midday': cloudInstance('alpine-midday', {
         layoutScaleMeters: 72_000,
-        coverageBias: -0.16,
         extinctionPerMeter: 0.032,
         albedo: [0.995, 0.995, 1.0, 0.46],
         maskWeight: 0.45,
@@ -201,11 +169,10 @@ export default definePack({
         useDetail: true,
       }),
       // Dedicated GPU-generated cirrus texture override via cloud-material-instance.
-      'instance/sunrise-cirrus': cloudInstance({
+      'instance/sunrise-cirrus': cloudInstance('sunrise-cirrus', {
         layoutPattern: CLOUD_GUIDS.layoutCirrus,
         heightProfile: CLOUD_GUIDS.profileCirrus,
         layoutScaleMeters: 145_000,
-        coverageBias: -0.02,
         extinctionPerMeter: 0.0095,
         albedo: [1.0, 0.96, 0.92, 0.72],
         maskWeight: 0.0,
@@ -213,9 +180,8 @@ export default definePack({
         erosionWeight: 0.82,
         useDetail: false,
       }),
-      'instance/storm-break': cloudInstance({
+      'instance/storm-break': cloudInstance('storm-break', {
         layoutScaleMeters: 84_000,
-        coverageBias: 0.02,
         extinctionPerMeter: 0.038,
         albedo: [0.9, 0.91, 0.95, 0.34],
         maskWeight: 0.95,

@@ -4,7 +4,9 @@ import {
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
+  mountRenderPluginsSync,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { describe, expect, it } from 'vitest';
 import { createOwnedHeadlessKernelWithDevice } from './owned-kernel.fixture';
 
@@ -54,6 +56,7 @@ describe('VSM Phase 6A: Skinned casters, Custom Shadow casters & UE 5.9 SMRT Sof
       outputFormat: 'rgba8unorm',
       shadowMapSize: 1024,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const box = createBoxGeometry(1, 1, 1).unwrap();
       const skinnedVerts = makeSkinnedBoxVertices(box);
@@ -272,6 +275,7 @@ describe('VSM Phase 6A: Skinned casters, Custom Shadow casters & UE 5.9 SMRT Sof
       outputFormat: 'rgba8unorm',
       shadowMapSize: 1024,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const box = createBoxGeometry(1, 1, 1).unwrap();
       renderer
@@ -426,6 +430,7 @@ describe('VSM Phase 6A: Skinned casters, Custom Shadow casters & UE 5.9 SMRT Sof
       outputFormat: 'rgba8unorm',
       shadowMapSize: 1024,
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     try {
       const box = createBoxGeometry(1, 1, 1).unwrap();
       renderer

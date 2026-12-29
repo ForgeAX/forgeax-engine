@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -34,6 +35,7 @@ it.each([
   };
   const host = value(
     await createKernelCompatRenderer(canvas as unknown as HTMLCanvasElement, {
+      renderPlugins: [standard3dBrowserPlugin()],
       bundler: { shaderManifestUrl: manifestUrl },
     }),
   );

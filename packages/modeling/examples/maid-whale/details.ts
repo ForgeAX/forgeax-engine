@@ -1,4 +1,5 @@
-import { type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { intersectThreeView, rotateMatrix, scaleMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { buildHairG3, lens } from './forms.ts';
 import { LANDMARK, part, REF, silhouette, viewDrawing } from './reference.ts';

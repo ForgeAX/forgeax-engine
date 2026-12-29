@@ -1,4 +1,4 @@
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
+import { RENDER_CORE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-core';
 import type { KernelStandardCustomShaderOptions } from '@forgeax/engine-shader/kernel-srp';
 import { buildKernel4BglCustomSurfaceWgsl } from '../pipeline/shaders.js';
 import type {

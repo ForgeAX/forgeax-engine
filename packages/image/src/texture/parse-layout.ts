@@ -29,7 +29,14 @@ export function parseTextureShape(value: unknown): TextureShape | undefined {
 
 export function parseTextureMipPolicy(value: unknown): TextureMipPolicy | undefined {
   if (!isRecord(value)) return undefined;
-  if (value.kind === 'none' || value.kind === 'generate') return { kind: value.kind };
+  if (value.kind === 'none') return { kind: 'none' };
+  if (value.kind === 'generate') {
+    if (value.alphaCoverageThreshold === undefined) return { kind: 'generate' };
+    if (typeof value.alphaCoverageThreshold === 'number') {
+      return { kind: 'generate', alphaCoverageThreshold: value.alphaCoverageThreshold };
+    }
+    return undefined;
+  }
   if (value.kind === 'packed' && positiveInteger(value.levelCount)) {
     return { kind: 'packed', levelCount: value.levelCount };
   }

@@ -128,7 +128,7 @@ it.each([
 }) => {
   const server = await commands.startOrdinaryLitDepth();
   const errors: unknown[] = [];
-  const module = (await ensureKernelModuleReady()) as WasmWgpuKernelModule;
+  const module = (await ensureKernelModuleReady({ backend: 'webgpu' })) as WasmWgpuKernelModule;
   const kernel = await WasmWgpuRenderKernel.createForCanvas(module, null, 'webgpu', {
     gpuDeviceObserver: {
       deviceCreated(device) {

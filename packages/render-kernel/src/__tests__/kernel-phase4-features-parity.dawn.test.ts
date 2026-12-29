@@ -1,4 +1,6 @@
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import { createDebugDrawKernelFeature } from '../pipeline/features/debug-draw-feature.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 // Dual-backend GPU parity suite for Phase 3/4 consolidated and new KernelRenderFeatures:
 //   - BoundedVolumetricMediaFeature (unified world-space AABB scattering media)
 //   - DebugDrawKernelFeature (`DebugDrawBatchSource` 16-byte packed batch bridge)
@@ -8,15 +10,10 @@ import { createDebugDrawKernelFeature } from '../pipeline/features/debug-draw-fe
 //   - TaaKernelFeature (Halton jitter + YCoCg variance-clipped temporal resolve)
 // Runs identically on BOTH Dawn WebGPU (the WASM kernel on its own device) and Native Rust wgpu (`kernel-wgpu`).
 
+import { createSsrKernelFeature } from '@forgeax/engine-shader/srp-ssr';
 import { describe, expect, it } from 'vitest';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import {
-  createAtmosphereSkyKernelFeature,
-  createFroxelVolumetricFogFeature,
-  createSsrKernelFeature,
-  createTaaKernelFeature,
-  createVfxKernelFeature,
-  haltonJitterNdc,
   type KernelAssetApi,
   type KernelOwnedAssetApi,
   KernelStandardSceneRenderer,
@@ -26,6 +23,10 @@ import {
   packKernelMeshVertices,
   type RenderKernelExecutionTarget,
 } from '../index.js';
+import { createAtmosphereSkyKernelFeature } from '../pipeline/features/atmosphere-sky-feature.js';
+import { createFroxelVolumetricFogFeature } from '../pipeline/features/froxel-volumetric-fog-feature.js';
+import { createTaaKernelFeature, haltonJitterNdc } from '../pipeline/features/taa-feature.js';
+import { createVfxKernelFeature } from '../pipeline/features/vfx-feature.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 interface FeatureHarness {
@@ -139,6 +140,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       const vol = createFroxelVolumetricFogFeature(h.assets, { enabled: true }).unwrap();
       try {
         vol.setMedia([
@@ -198,6 +200,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       const dbg = createDebugDrawKernelFeature(h.assets, { depthMode: 'always' }).unwrap();
       try {
         const buf = new ArrayBuffer(2 * 16);
@@ -268,6 +271,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       const vfx = createVfxKernelFeature(h.assets, {
         maxParticles: 64,
         gravity: [0, 0, 0],
@@ -347,6 +351,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       const atmo = createAtmosphereSkyKernelFeature(h.assets, {
         sunDirection: [0.0, 0.35, -0.93],
         sunIntensity: 2.0,
@@ -411,6 +416,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       const ssr = createSsrKernelFeature(h.assets, {
         maxDistance: 15,
         maxRoughness: 0.4,
@@ -517,6 +523,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       const taa = createTaaKernelFeature(h.assets, {
         blendFactor: 0.85,
         varianceClipGamma: 1.25,

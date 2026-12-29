@@ -1,9 +1,11 @@
+export type {
+  DepthOfFieldBlurSide,
+  DepthOfFieldKernelFeatureHandle,
+  DepthOfFieldKernelFeatureOptions,
+  DepthOfFieldKernelInspection,
+} from '@forgeax/engine-shader/kernel-srp';
 export {
   createDepthOfFieldKernelFeature,
-  type DepthOfFieldBlurSide,
-  type DepthOfFieldKernelFeatureHandle,
-  type DepthOfFieldKernelFeatureOptions,
-  type DepthOfFieldKernelInspection,
   resolveDofSceneExtent,
   sanitizeDofDepthRange,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-dof';

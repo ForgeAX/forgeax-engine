@@ -1,13 +1,11 @@
 // Main-thread App assembly is loaded after the browser selects its execution realm.
 import { type AssetRegistry, createCatalogSource } from '@forgeax/engine-assets-runtime';
-import { type AudioBackend, createAudioIntentBackend } from '@forgeax/engine-audio';
+import type { AudioBackend } from '@forgeax/engine-audio';
 import { createWorldContext, World, worldPlugin } from '@forgeax/engine-ecs';
 import type { InputBackend } from '@forgeax/engine-input';
-import { PHYSICS_STARTUP_OPTIONS } from '@forgeax/engine-physics';
 import type { Platform } from '@forgeax/engine-platform';
 import { createBrowserPlatform } from '@forgeax/engine-platform/browser';
 import type { Context, Fiber, Plugin } from '@forgeax/engine-plugin';
-import { createProfiler } from '@forgeax/engine-profiler';
 import type { Renderer } from '@forgeax/engine-render';
 import type { DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
@@ -15,6 +13,10 @@ import type { CaptureFrameOptions, RecorderAttachment } from '@forgeax/engine-rh
 import * as engineRuntimeModule from '@forgeax/engine-runtime';
 import { createDevImportTransport, EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import {
+  getAudioHostHooks,
+  setPendingPhysicsStartupOptions,
+} from '@forgeax/engine-types/internal/domain-hooks';
 import {
   type BuildAppArgs,
   buildApp,
@@ -46,7 +48,6 @@ import {
   type PreparedExecutionBootstrap,
   prepareBootstrapEntry,
 } from './execution';
-import { createBrowserTaskPool } from './execution/browser-task-worker';
 import type { LocalExecutionControl } from './execution/control';
 import { RENDER_HOST_FIELDS, rendererStartupFields } from './execution/protocol';
 import { createAppHostAudio } from './host-audio';
@@ -60,8 +61,8 @@ import {
   subscribeRhiCaptureSubmitted,
 } from './internal/rhi-capture';
 import { constructKernelBrowserRendererHost } from './kernel-compat-browser-host';
-import { levelServicePlugin } from './levels/level-service';
-import { stageLocalAppLevels } from './levels/local-app-levels';
+import type { AppLevelService } from './levels/level-service';
+import type { stageLocalAppLevels } from './levels/local-app-levels';
 import type { RenderFeatureHost } from './renderer-plugin';
 import type {
   App,
@@ -107,11 +108,96 @@ function rhiDebugHostPlugin(dispose: () => void): Plugin {
 }
 
 /** Programmer configuration: reject before any realm creates an AssetRegistry or Renderer. */
-function browserRuntimePacks(options: ConfiguredAppOptions['runtimePacks']) {
+async function browserRuntimePacks(options: ConfiguredAppOptions['runtimePacks']) {
   if (!options?.authored?.length || options.tasks !== undefined || typeof Worker !== 'function')
     return { options, dispose: () => {} };
+  const { createBrowserTaskPool } = await import('./execution/browser-task-worker');
   const tasks = createBrowserTaskPool();
   return { options: { ...options, tasks }, dispose: () => tasks.dispose() };
+}
+
+function buildLocalBrowserProfile(input: {
+  readonly canvas: HTMLCanvasElement;
+  readonly opts: ConfiguredAppOptions | undefined;
+  readonly bundler: AppHostAdapter | undefined;
+  readonly preparedExecutionBootstrap: PreparedExecutionBootstrap | undefined;
+  readonly rendering: Extract<
+    Awaited<ReturnType<typeof constructBrowserRendering>>,
+    { readonly ok: true }
+  >['value'];
+  readonly localLevels: ReturnType<typeof stageLocalAppLevels>;
+  readonly levelServicePlugin: (service: AppLevelService) => Plugin;
+  readonly optionalPlugins: ConfiguredAppOptions['optionalPlugins'];
+  readonly inputBackend: ReturnType<typeof acquireAppInput>['backend'] | undefined;
+  readonly inputHandle: ReturnType<typeof acquireAppInput>['handle'] | undefined;
+  readonly runtimePacksOptions: ConfiguredAppOptions['runtimePacks'];
+  readonly cleanupRhiDebugHost: () => void;
+  readonly onDebugDrawReady: (value: DebugDrawSource) => void;
+}): Plugin[] {
+  const { opts, bundler, preparedExecutionBootstrap, rendering, optionalPlugins } = input;
+  const pluginPrograms = preparedExecutionBootstrap?.pluginPrograms ?? opts?.pluginPrograms;
+  const water = appWaterFor(opts, preparedExecutionBootstrap);
+  const selectedProfile = preparedExecutionBootstrap?.profile ?? opts?.profile ?? 'full';
+  const profileBase = {
+    renderer: rendering.renderer,
+    ...(water === undefined ? {} : { water }),
+    assetAssembly: rendering.assetAssembly,
+    pluginPrograms,
+    runtimePacks: input.runtimePacksOptions,
+    rendererDebugDrawHost: rendering.debugDrawHost,
+    rendererFeatureHost: rendering.featureHost,
+    assets: rendering.assets,
+    input: input.inputBackend,
+    inputDispose: input.inputHandle?.cleanup,
+    pointerSurfaceSize: () => input.canvas,
+    onDebugDrawReady: input.onDebugDrawReady,
+    extensions: [
+      input.levelServicePlugin(input.localLevels.owner.service),
+      ...browserHostServicePlugins(opts, bundler, optionalPlugins, preparedExecutionBootstrap),
+      rhiDebugHostPlugin(input.cleanupRhiDebugHost),
+      ...browserUserPlugins(
+        input.canvas,
+        rendering.renderer,
+        opts,
+        preparedExecutionBootstrap,
+        input.inputBackend,
+      ),
+      canvasDeviceLimitPlugin(input.canvas, rendering.renderer, opts?.canvasPixelRatio),
+      canvasAspectPlugin(() => {
+        syncCanvasDrawingBuffer(input.canvas, undefined, opts?.canvasPixelRatio);
+        return input.canvas;
+      }),
+    ],
+  };
+  return selectedProfile === 'core'
+    ? coreEngineProfile(profileBase)
+    : engineProfile({
+        ...profileBase,
+        animationEnabled: optionalPlugins?.animation !== false,
+        animation: opts?.animation,
+        ...((preparedExecutionBootstrap?.animationPlugins ?? opts?.animationPlugins) === undefined
+          ? {}
+          : {
+              animationPlugins:
+                preparedExecutionBootstrap?.animationPlugins ?? opts?.animationPlugins,
+            }),
+      });
+}
+
+function attachBrowserRemoteBridgeIfConfigured(
+  bundler: AppHostAdapter | undefined,
+  app: App,
+  pluginProjection: PluginProjectionBridge,
+  rhiCapture: RhiCapture | undefined,
+  opts: ConfiguredAppOptions | undefined,
+  installAppPlugin: (plugin: Plugin) => Promise<Fiber>,
+  onRelease: (release: () => void) => void,
+): Promise<Fiber> | undefined {
+  const browserBridge = bundler?.browserRemoteBridge;
+  if (browserBridge === undefined) return undefined;
+  return installAppPlugin(
+    browserRemoteBridgePlugin(browserBridge, app, pluginProjection, rhiCapture, opts, onRelease),
+  );
 }
 
 export async function createLocalBrowserApp(
@@ -145,25 +231,25 @@ export async function createLocalBrowserApp(
   };
   const rhiCapture = rhiDebug?.capture;
 
-  // Resolve whether the remote eval server should start. The actual
-  // startServer call is deferred until World creation because the server
-  // needs a live World reference.
-  const shouldStartRemote = bundler?.remoteServe === true;
-
   let debugDraw: DebugDrawSource | undefined;
 
   // The canvas form owns world lifetime, in contrast to the assemble form
   // where the host owns it.
   const world = new World(opts?.time !== undefined ? { time: opts.time } : {});
+  const { levelServicePlugin, stageLocalAppLevels } = await import('./levels-entry');
   const localLevels = stageLocalAppLevels(world, assets, renderer);
   const physics = opts?.startup?.settings.simulation?.physics;
-  if (physics !== undefined) world.insertResource(PHYSICS_STARTUP_OPTIONS, physics);
+  if (physics !== undefined) setPendingPhysicsStartupOptions(world, physics);
   const frameInspection = createFrameInspectionRef();
 
-  const { handle: inputHandle, backend: inputBackend } = acquireAppInput(canvas, opts);
+  const optionalPlugins = preparedExecutionBootstrap?.optionalPlugins ?? opts?.optionalPlugins;
+  const { handle: inputHandle, backend: inputBackend } =
+    optionalPlugins?.input === false
+      ? { handle: undefined, backend: undefined }
+      : acquireAppInput(canvas, opts);
   let pluginContext: Context;
   const ownedAppFibers: Fiber[] = [];
-  const runtimePacks = browserRuntimePacks(
+  const runtimePacks = await browserRuntimePacks(
     preparedExecutionBootstrap?.runtimePacks ?? opts?.runtimePacks,
   );
   const disposeAppContext = async (): Promise<void> => {
@@ -184,43 +270,23 @@ export async function createLocalBrowserApp(
     if (opts?.context !== undefined) ownedAppFibers.push(fiber);
     return fiber;
   };
-  const pluginPrograms = preparedExecutionBootstrap?.pluginPrograms ?? opts?.pluginPrograms;
-  const water = appWaterFor(opts, preparedExecutionBootstrap);
-  const selectedProfile = preparedExecutionBootstrap?.profile ?? opts?.profile ?? 'full';
-  const profileBase = {
-    renderer,
-    ...(water === undefined ? {} : { water }),
-    assetAssembly,
-    pluginPrograms,
-    runtimePacks: runtimePacks.options,
-    rendererDebugDrawHost: rendering.value.debugDrawHost,
-    rendererFeatureHost: rendering.value.featureHost,
-    assets,
-    input: inputBackend,
-    inputDispose: inputHandle?.cleanup,
-    pointerSurfaceSize: () => canvas,
+  const profile = buildLocalBrowserProfile({
+    canvas,
+    opts,
+    bundler,
+    preparedExecutionBootstrap,
+    rendering: rendering.value,
+    localLevels,
+    levelServicePlugin,
+    optionalPlugins,
+    inputBackend,
+    inputHandle,
+    runtimePacksOptions: runtimePacks.options,
+    cleanupRhiDebugHost,
     onDebugDrawReady: (value: DebugDrawSource) => {
       debugDraw = value;
     },
-    extensions: [
-      levelServicePlugin(localLevels.owner.service),
-      ...browserHostServicePlugins(opts, bundler),
-      rhiDebugHostPlugin(cleanupRhiDebugHost),
-      ...browserUserPlugins(canvas, renderer, opts, preparedExecutionBootstrap, inputBackend),
-      canvasDeviceLimitPlugin(canvas, renderer, opts?.canvasPixelRatio),
-      canvasAspectPlugin(() => {
-        syncCanvasDrawingBuffer(canvas, undefined, opts?.canvasPixelRatio);
-        return canvas;
-      }),
-    ],
-  };
-  const profile =
-    selectedProfile === 'core'
-      ? coreEngineProfile(profileBase)
-      : engineProfile({
-          ...profileBase,
-          animation: opts?.animation,
-        });
+  });
   try {
     pluginContext = await activateAppPluginContext(world, profile, opts?.context, ownedAppFibers);
   } catch (cause) {
@@ -240,9 +306,7 @@ export async function createLocalBrowserApp(
     disposeAppContext,
   );
   if (!rootActivation.ok) return err(rootActivation.error);
-  // A borrowed plugin scope need not inject this optional App capability.
   const audioBackend = pluginContext.get('audio');
-
   const executionControl = createBrowserExecutionControl(
     selected?.context,
     world,
@@ -250,31 +314,24 @@ export async function createLocalBrowserApp(
     audioBackend,
     renderer,
   );
-
-  // Remote eval server auto-start (deferred until World is available).
-  // Dynamic import keeps @forgeax/engine-app free of static dep on
-  // @forgeax/engine-remote. Component reflection crosses this boundary as
-  // JSON-safe host data; app does not own any component.
-  // The generated DevKit host mounts its project root after App creation.
-  // Keep one mutable projection reference so Remote can inspect the eventual
-  // live Fiber tree without introducing another lifecycle/state owner.
   const pluginProjection = createPluginProjectionBridge();
   let releaseBrowserBridge: (() => void) | undefined;
   (globalThis as { __forgeaxPluginProjection?: PluginProjectionBridge }).__forgeaxPluginProjection =
     pluginProjection;
-  const remoteHandle = shouldStartRemote
-    ? await startRemoteServer(
-        world,
-        renderer,
-        assets,
-        rhiCapture,
-        opts?.profiler,
-        executionControl,
-        pluginContext,
-        runtimePacks.options?.imports,
-        pluginProjection,
-      )
-    : undefined;
+  const remoteHandle =
+    bundler?.remoteServe === true
+      ? await startRemoteServer(
+          world,
+          renderer,
+          assets,
+          rhiCapture,
+          opts?.profiler,
+          executionControl,
+          pluginContext,
+          runtimePacks.options?.imports,
+          pluginProjection,
+        )
+      : undefined;
   if (remoteHandle !== undefined) await installAppPlugin(remoteServerPlugin(remoteHandle));
 
   const platform = await installBrowserPlatform(canvas, opts?.platform, installAppPlugin);
@@ -314,7 +371,6 @@ export async function createLocalBrowserApp(
           },
     audioBackend,
     silenceUnhandledErrors: opts?.silenceUnhandledErrors,
-    // M2 / D-3: canvas form forwards the host-supplied draw-source pull.
     sceneAdmission: opts?.sceneAdmission,
     profiler: opts?.profiler,
     rhiCapture,
@@ -322,8 +378,6 @@ export async function createLocalBrowserApp(
     remoteHandle,
   };
 
-  // The aspect-sync sidecar belongs to the canvas path because it owns the DOM
-  // canvas. It runs as an Update system so it shares World scheduling semantics.
   resetBrowserFrameProgress(canvas);
   await installAppPlugin(browserFrameSignalPlugin(canvas, renderer));
   const built = await buildApp(buildArgs);
@@ -331,35 +385,17 @@ export async function createLocalBrowserApp(
     await disposeAppContext();
     return built;
   }
-  // Optional browser execution bridge for the persistent DevKit owner. A browser cannot host the
-  // Node WS server that @forgeax/engine-remote/server needs, so the running
-  // engine would be unreachable from a CLI in a real dev browser. Instead the
-  // page dials OUT to a loopback relay and runs the ws-free eval core against
-  // the live world/renderer/assets/rhiCapture.
-  //
-  // The host adapter enables this only when its relay is available. A page that
-  // dials a relay which is not running makes the
-  // BROWSER itself log "WebSocket connection failed" to the console — noise a
-  // JS catch cannot suppress — which trips every zero-console-error browser
-  // smoke. The host owns relay startup and opts in only for pages that it owns.
-  // Additive: the Node startServer path above and app.remote are untouched.
-  const browserBridge = bundler?.browserRemoteBridge;
-  if (browserBridge !== undefined)
-    await installAppPlugin(
-      browserRemoteBridgePlugin(
-        browserBridge,
-        built.value,
-        pluginProjection,
-        rhiCapture,
-        opts,
-        (release) => {
-          releaseBrowserBridge = release;
-        },
-      ),
-    );
-  // The public capture entry must already belong to the App frame driver.
-  // Publishing during renderer initialization would allow a bare recorder
-  // snapshot to overlap the first frame's resource uploads.
+  await attachBrowserRemoteBridgeIfConfigured(
+    bundler,
+    built.value,
+    pluginProjection,
+    rhiCapture,
+    opts,
+    installAppPlugin,
+    (release) => {
+      releaseBrowserBridge = release;
+    },
+  );
   if (rhiDebug !== undefined) publishRhiDebugHost(rhiDebug);
   return built;
 }
@@ -368,12 +404,18 @@ export async function createLocalBrowserApp(
 function withLocalExecutionDiagnostics(
   opts: CreateAppOptions,
   execution: CreateAppExecution,
+  prepared: PreparedExecutionBootstrap,
 ): CreateAppOptions {
   const diagnostics = execution.diagnostics;
   let next: CreateAppOptions = opts;
   if (diagnostics?.shadowWorkload === true) next = { ...next, shadowWorkload: true };
-  if (diagnostics?.profiler === true && next.profiler === undefined)
-    next = { ...next, profiler: createProfiler() };
+  if (
+    diagnostics?.profiler === true &&
+    next.profiler === undefined &&
+    prepared.createProfiler !== undefined
+  ) {
+    next = { ...next, profiler: prepared.createProfiler() };
+  }
   if (diagnostics?.gpuPassTiming !== undefined)
     next = { ...next, gpuPassTiming: diagnostics.gpuPassTiming };
   return next;
@@ -404,7 +446,9 @@ async function prepareLocalExecution(
     opts.startup,
   );
   if (!prepared.ok) return err(prepared.error);
-  const options = withLocalExecutionDiagnostics(opts, execution);
+  prepared.value.installRhiDebug?.();
+  prepared.value.installTerrainRender?.();
+  const options = withLocalExecutionDiagnostics(opts, execution, prepared.value);
   const runtimeBinding = options.execution?.assetCatalog?.runtimeBinding;
   return ok({
     bootstrap: prepared.value,
@@ -512,6 +556,8 @@ async function constructKernelBrowserHostWithBootstrap(
   gpuDeviceObserver?: Parameters<typeof constructKernelBrowserRendererHost>[4],
   assetDecoderContributions?: Parameters<typeof constructKernelBrowserRendererHost>[6],
   startup?: EngineStartupPlan,
+  renderPlugins?: Parameters<typeof constructKernelBrowserRendererHost>[7],
+  targetCapabilities?: Parameters<typeof constructKernelBrowserRendererHost>[8],
 ): Promise<Result<BrowserRendererHost, EngineEnvironmentError>> {
   markRendererBootstrapStage('renderer-host-start');
   const host = await constructKernelBrowserRendererHost(
@@ -522,6 +568,8 @@ async function constructKernelBrowserHostWithBootstrap(
     gpuDeviceObserver,
     water?.kernel,
     assetDecoderContributions,
+    renderPlugins,
+    targetCapabilities,
   );
   if (!host.ok) {
     markRendererBootstrapStage('renderer-host-failed', {
@@ -626,6 +674,8 @@ async function constructBrowserRendering(
     observeBoth(deviceRecorder?.observer, rendererOpts.gpuDeviceObserver),
     explicitDecoderSubset,
     opts?.startup,
+    preparedExecutionBootstrap?.renderPlugins ?? opts?.renderPlugins,
+    preparedExecutionBootstrap?.targetCapabilities ?? opts?.targetCapabilities,
   );
   if (deviceRecorder?.attached() === true) rhiDebug = rhiDebugHostFor(deviceRecorder.attachment);
   if (!host.ok) {
@@ -707,12 +757,15 @@ function acquireAppInput(
 function browserHostServicePlugins(
   opts: ConfiguredAppOptions | undefined,
   adapter: AppHostAdapter | undefined,
+  optionalPlugins?: import('./types').AppOptionalPlugins,
+  preparedExecutionBootstrap?: PreparedExecutionBootstrap,
 ): Plugin[] {
   const plugins: Plugin[] = [];
   if (
-    adapter?.createHostAudio !== undefined ||
-    opts?.execution?.createHostAudio !== undefined ||
-    opts?.startup?.settings.audio !== undefined
+    optionalPlugins?.audio !== false &&
+    (adapter?.createHostAudio !== undefined ||
+      opts?.execution?.createHostAudio !== undefined ||
+      opts?.startup?.settings.audio !== undefined)
   )
     plugins.push({
       name: 'execution-host-audio',
@@ -720,11 +773,19 @@ function browserHostServicePlugins(
       apply(ctx: Context) {
         const consumer = createAppHostAudio(opts, adapter);
         ctx.effect(() => () => consumer.dispose(), 'execution/host-audio');
+        const factory =
+          (preparedExecutionBootstrap?.createAudioBackend as
+            | ((options: unknown) => AudioBackend)
+            | undefined) ??
+          (getAudioHostHooks()?.createAudioIntentBackend as
+            | ((options: unknown) => AudioBackend)
+            | undefined);
+        if (factory === undefined) return;
         ctx.provide(
           'audio',
-          createAudioIntentBackend({
+          factory({
             ...opts?.startup?.settings.audio?.publication,
-            emit: (intent) => consumer.consume(intent),
+            emit: (intent: Parameters<typeof consumer.consume>[0]) => consumer.consume(intent),
             state: () => consumer.state(),
           }),
         );

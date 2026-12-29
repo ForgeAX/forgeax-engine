@@ -20,6 +20,9 @@ import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { readShaderManifestText } from '../../../../scripts/lib/shader-manifest.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 const lightweight = process.env.FORGEAX_DAWN_LIGHTWEIGHT === '1';
 const SMOKE_MIN_FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? (lightweight ? '60' : '60'), 10);
@@ -152,7 +155,7 @@ const MANIFEST_URL = URL.createObjectURL(
 );
 process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
-const constructed = await createKernelCompatRenderer(mockCanvas, { standardProfile: {
+const constructed = await createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()], standardProfile: {
       ...DEFAULT_STANDARD_PROFILE,
       renderPath: FALSIFY === 'force-forward' ? 'forward' : 'deferred',
       lightCount: 256,

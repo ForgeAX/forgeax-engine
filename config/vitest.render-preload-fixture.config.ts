@@ -28,7 +28,6 @@ export default defineConfig({
             '@forgeax/engine-pack > @noble/hashes/sha2.js',
             '@forgeax/engine-pack > @noble/hashes/utils.js',
             '@forgeax/engine-pack > acorn',
-            '@forgeax/engine-geometry > earcut',
             '@forgeax/engine-app > @forgeax/engine-water > clipper2-ts',
             '@forgeax/engine-image > @forgeax/engine-codec > fzstd',
             '@forgeax/engine-image > @forgeax/engine-codec > @hpcc-js/wasm-zstd',

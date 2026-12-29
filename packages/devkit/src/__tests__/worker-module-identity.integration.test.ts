@@ -17,6 +17,7 @@ import { chromium } from 'playwright';
 import { build, createServer } from 'vite';
 import { expect, it } from 'vitest';
 import { executionWorkerEntries } from '../build/execution-workers.js';
+import { BrowserPluginProgramArchive } from '../build/plugin-programs-browser.js';
 import {
   assertSoftwareGraphicsGuard,
   runPreparedNativeUnit,
@@ -312,6 +313,50 @@ it('serves snapshotted App Worker entries without exposing sibling inputs', asyn
     await rm(snapshot, { recursive: true, force: true });
     record('complete');
     await saveStages('completed-stages');
+  }
+});
+
+it('keeps Worker entry effects out of a facade importing the same library', async () => {
+  const root = await realpath(await mkdtemp(resolve(tmpdir(), 'forgeax-worker-entry-')));
+  const facade = resolve(root, 'facade.mjs').replaceAll('\\', '/');
+  const archive = new BrowserPluginProgramArchive();
+  try {
+    await writeFile(resolve(root, 'library.mjs'), "export const state = { receiver: 'engine' };");
+    await writeFile(facade, "export { state } from './library.mjs';");
+    await writeFile(
+      resolve(root, 'worker.mjs'),
+      "import { state } from './library.mjs'; state.receiver = 'solver';",
+    );
+    await build({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      plugins: [
+        {
+          name: 'worker-entry-ownership',
+          buildEnd() {
+            archive.prepareGroups(this, new Set([facade]));
+          },
+          outputOptions(options) {
+            return archive.groupedOutput(options);
+          },
+        },
+      ],
+      build: {
+        rolldownOptions: {
+          input: { facade, worker: resolve(root, 'worker.mjs') },
+          preserveEntrySignatures: 'allow-extension',
+          output: { entryFileNames: '[name].mjs' },
+        },
+      },
+    });
+    const load = (name: string) => import(pathToFileURL(resolve(root, 'dist', name)).href);
+    const { state } = await load('facade.mjs');
+    expect(state.receiver).toBe('engine');
+    await load('worker.mjs');
+    expect(state.receiver).toBe('solver');
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

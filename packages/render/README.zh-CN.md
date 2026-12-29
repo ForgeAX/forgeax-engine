@@ -12,7 +12,7 @@ ForgeAX 线性 HDR WebGPU/WebGL2 渲染管线的 ECS 渲染组件、`Materials` 
 - [簇选级与几何流送](features/cluster-lod.md)（`rendering.cluster-lod`）
 - [Direct Lights & Cascaded Shadows](features/cascaded-shadows.md)（`rendering.lighting.shadows`）
 - [Physical Atmosphere & Skylight IBL](features/atmosphere-sky.md)（`rendering.lighting.atmosphere`）
-- [Volumetric Clouds](features/volumetric-clouds.md)（`rendering.lighting.volumetric-clouds`）
+- [Volumetric Clouds](features/volumetric-clouds.md)（`rendering.render.lighting.volumetric-clouds`）涵盖 Volume 材质、`VolumetricCloudLayer`、`VolumetricCloudRendering` 和逐视图诊断。
 - [Height Fog & Volumetric Fog](features/fog-and-volumetric-fog.md)（`rendering.lighting.fog`）
 - [Planar Reflections](features/planar-reflection.md)（`rendering.reflections.planar`）
 - [Screen-Space Reflections (SSR)](features/screen-space-reflection.md)（`rendering.reflections.ssr`）
@@ -29,6 +29,14 @@ ForgeAX 线性 HDR WebGPU/WebGL2 渲染管线的 ECS 渲染组件、`Materials` 
 ## 实例预深度
 
 单相机 Deferred 可在 `KernelRenderHost.renderWorld` 启用 `cullInstanceDepth: true`，按当前视锥压紧深度和速度矩阵。实验选项 `occludeStaticInstanceDepth: true` 默认关闭，还需当前视图正在运行 `clusterLod.twoPassOcclusion`。静态不透明流按历史深度分组，延后成员在速度通道前用本帧早深度复测。运动、历史不可用、材质不支持、单流视锥内超过 4096 行或超出 4 MiB 临时预算时保留普通路径。测量应包括两阶段深度和簇恢复开销。
+
+## 骨架上的刚性部件
+
+一个网格可以包含由不同关节驱动的多个刚性部件。使用线性蒙皮，将每个顶点的第一槽权重设为 1，其他三槽设为 0，Uniform 前向绘制就能按条件自动选择单矩阵顶点程序。多权重和双四元数绑定继续使用通用程序，包括临时回落到矩阵的双四元数姿态。游戏无需增加材质开关或设备配置。对满足条件的 Uniform 三角网格，渲染器只存四个单字节关节索引，使用固定权重，每顶点节省 28 字节。资产、表面属性和动画保持不变。
+
+## Uniform 绘制的变换更新
+
+刚体网格只有一条仍有效的绘制记录时，桥接层可以沿用场景已有的变换批次，只提交矩阵。提交前先合成父节点变换和相机原点偏移。绕序翻转、记录缺失或退役、多行、实例化、蒙皮、形变和 LOD 选择仍走完整的绘制记录准备流程。同一帧稍后发生材质覆盖时，以重建后的记录为准。使用场景绑定的管线仍通过原有数据块传播变换。桥接层持有批次，按移动行数峰值扩容，销毁时释放。
 
 ## 运动矢量历史
 

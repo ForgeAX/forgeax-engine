@@ -1,7 +1,7 @@
 import type { Context } from '@forgeax/engine-plugin';
 import type { Dispose, FrontendConfig } from '@forgeax/view-workspace-core/frontend-contract';
 import type { DisplayStatusInput } from './status.ts';
-export type DisplayFrontendConfig = FrontendConfig & { displayCarrier?: boolean };
+export type DisplayFrontendConfig = FrontendConfig;
 declare module '@forgeax/engine-plugin' { interface EngineContextServices { viewDisplayStatus: ViewDisplayStatus } }
 import {
   PAGE_TYPE,
@@ -36,7 +36,7 @@ const viewDisplayFrontendPlugin = {
       }
       unregisterPageType = pageHost.registerType({
         context: 'project',
-      typeId: PAGE_TYPE,
+        typeId: PAGE_TYPE,
         titleKey: PAGE_TITLE_I18N_KEY,
         order: 10,
         closable: false,
@@ -45,27 +45,21 @@ const viewDisplayFrontendPlugin = {
         openable: false,
         layout: 'surface',
         showPanelRail: false,
-        hideWhenInactive: config.displayCarrier !== true,
+        hideWhenInactive: true,
       });
-      const surface = document.createElement(config.displayCarrier === true ? 'iframe' : 'section');
+      const surface = document.createElement('section');
       surface.id = DISPLAY_SURFACE_ID;
-      if ('name' in surface) surface.name = DISPLAY_SURFACE_ID;
-      surface.title = 'ForgeaX runtime capture';
-      surface.className = 'fx-view-display-surface';
-      surface.dataset.forgeaxViewSurface = 'engine-target';
+      surface.title = 'ForgeAX runtime capture';
+      surface.className = 'fx-view-run-observer';
+      surface.dataset.forgeaxViewSurface = 'run-observer';
       surface.dataset.forgeaxViewDisplayOwner = 'frontend-fiber';
       surface.dataset.forgeaxViewTargetRole = DISPLAY_TARGET_ROLE;
-      if (config.displayCarrier === true) surface.setAttribute('aria-hidden', 'true');
       surface.style.border = '0';
       surface.style.display = 'block';
-      surface.style.pointerEvents = config.displayCarrier === true ? 'none' : 'auto';
-      if (config.displayCarrier !== true) {
-        surface.dataset.forgeaxViewSurface = 'run-observer';
-        surface.className = 'fx-view-run-observer';
-        disposeObservation = mountRunObserver({
-          document, surface, status, client: ctx.get('viewOperationClient')!,
-        });
-      }
+      surface.style.pointerEvents = 'auto';
+      disposeObservation = mountRunObserver({
+        document, surface, status, client: ctx.get('viewOperationClient')!,
+      });
       try {
         unmountPage = pageHost.mount(PAGE_TYPE, surface);
       } catch (error) {

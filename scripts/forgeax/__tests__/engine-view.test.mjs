@@ -5,7 +5,12 @@ import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { stageViewConsumerSkills, stageViewToolPackage, VIEW_TOOL_FILES } from '../engine-view.mjs';
+import {
+  resolveViewSourceCommit,
+  stageViewConsumerSkills,
+  stageViewToolPackage,
+  VIEW_TOOL_FILES,
+} from '../engine-view.mjs';
 
 const engineGuideRoot = resolve(import.meta.dirname, '../engine-view-guides');
 
@@ -183,5 +188,81 @@ test('the packed tool loads the real cold-import dependency outside its source c
     await access(resolve(installed, 'package/skills/forgeax-view-start/SKILL.md'));
   } finally {
     await rm(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('resolveViewSourceCommit accepts in-tree monorepo tools/view and rejects dirty or stale nested git checkouts', async () => {
+  const execute = promisify(execFile);
+  const directory = await mkdtemp(resolve(tmpdir(), 'sdk-view-commit-test-'));
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+  const git = (args, cwd) => execute('git', args, { cwd, env: gitEnv });
+  try {
+    const repo = resolve(directory, 'engine');
+    const viewRoot = resolve(repo, 'tools/view');
+    await mkdir(viewRoot, { recursive: true });
+    await git(['init', '-b', 'main'], repo);
+    await writeFile(resolve(viewRoot, 'LICENSE'), 'Apache-2.0\n');
+    await writeFile(resolve(repo, 'README.md'), 'engine\n');
+    await git(['add', '-A'], repo);
+    await git(['commit', '-m', 'init monorepo with in-tree view'], repo);
+    const head = (await git(['rev-parse', 'HEAD'], repo)).stdout.trim();
+
+    // Clean in-tree tools/view resolves to engine HEAD (not the tree hash).
+    assert.equal(await resolveViewSourceCommit({ root: repo, viewRoot }), head);
+
+    // Dirty non-view file still fails allowDirty=false only if tools/view is dirty;
+    // dirty file inside tools/view is rejected unless allowDirty=true.
+    await writeFile(resolve(viewRoot, 'dirty.txt'), 'untracked\n');
+    await assert.rejects(
+      resolveViewSourceCommit({ root: repo, viewRoot }),
+      /engine-view-source-mismatch/,
+    );
+    assert.equal(await resolveViewSourceCommit({ root: repo, viewRoot, allowDirty: true }), head);
+    await rm(resolve(viewRoot, 'dirty.txt'));
+
+    // Stale nested .git repo inside an in-tree tools/view is rejected.
+    await git(['init', '-b', 'main'], viewRoot);
+    await assert.rejects(
+      resolveViewSourceCommit({ root: repo, viewRoot, allowDirty: true }),
+      /engine-view-source-mismatch/,
+    );
+    await rm(resolve(viewRoot, '.git'), { recursive: true, force: true });
+
+    // Legacy gitlink (160000 commit) continues to validate exact pinned commit.
+    const legacyRepo = resolve(directory, 'legacy-engine');
+    const viewOrigin = resolve(directory, 'view-origin');
+    await mkdir(legacyRepo, { recursive: true });
+    await mkdir(viewOrigin, { recursive: true });
+    await git(['init', '-b', 'main'], viewOrigin);
+    await writeFile(resolve(viewOrigin, 'LICENSE'), 'Apache-2.0\n');
+    await git(['add', '-A'], viewOrigin);
+    await git(['commit', '-m', 'view commit 1'], viewOrigin);
+    const viewSha1 = (await git(['rev-parse', 'HEAD'], viewOrigin)).stdout.trim();
+    await git(['init', '-b', 'main'], legacyRepo);
+    await git(
+      ['-c', 'protocol.file.allow=always', 'submodule', 'add', viewOrigin, 'tools/view'],
+      legacyRepo,
+    );
+    await git(['commit', '-m', 'pin view submodule'], legacyRepo);
+    const legacyViewRoot = resolve(legacyRepo, 'tools/view');
+    assert.equal(
+      await resolveViewSourceCommit({ root: legacyRepo, viewRoot: legacyViewRoot }),
+      viewSha1,
+    );
+    await writeFile(resolve(legacyViewRoot, 'extra.txt'), 'drift\n');
+    await git(['add', '-A'], legacyViewRoot);
+    await git(['commit', '-m', 'unpinned view commit'], legacyViewRoot);
+    await assert.rejects(
+      resolveViewSourceCommit({ root: legacyRepo, viewRoot: legacyViewRoot }),
+      /engine-view-source-mismatch/,
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
 });

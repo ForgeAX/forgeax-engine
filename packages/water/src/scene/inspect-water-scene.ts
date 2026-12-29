@@ -420,14 +420,9 @@ function inspectUnderwaterState(
       : views[0];
 
   const kernelStatus = options?.kernelWater?.underwaterStatus;
-  //  WaterSubsystem.cpp:782-800, 982-1011: PossiblyIntersectingWater is strictly a near-plane
-  // frustum broadphase hint (dry air above wave crests has depthUnderwaterM === -1 && !visualPpActive).
-  const viewSubmerged =
-    preferredView !== undefined &&
-    (preferredView.depthUnderwaterM > 0 ||
-      preferredView.visualPpActive ||
-      preferredView.audioUnderwater ||
-      preferredView.intersection === 'underwater');
+  // PossiblyIntersectingWater and near-plane post-process tolerance hold in dry air;
+  // true camera submersion requires strictly positive underwater immersion depth.
+  const viewSubmerged = preferredView !== undefined && preferredView.depthUnderwaterM > 0;
   const cameraSubmerged = Boolean(viewSubmerged || kernelStatus?.cameraUnderwater);
   const audioUnderwater = water?.isUnderwaterForAudio ?? false;
   const cameraUnderwaterDepthM = water?.cameraUnderwaterDepthM ?? -1.0;

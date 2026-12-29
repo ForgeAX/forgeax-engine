@@ -72,64 +72,87 @@ export function validateAnimationTimeline(clip: AnimationClip): void {
   validated.add(clip);
 }
 
+const EMPTY_TIMELINE_EVENTS: readonly AnimationTimelineEvent[] = Object.freeze([]);
+
+function appendIntervalEvents(
+  player: number,
+  interval: PlaybackInterval,
+  events: AnimationTimelineEvent[] | undefined,
+): AnimationTimelineEvent[] | undefined {
+  validateAnimationTimeline(interval.clip);
+  const { from, to, looping, clip } = interval;
+  if (from === to) return events;
+  const entries = clip.events;
+  if (entries === undefined || entries.length === 0) return events;
+  const direction = to > from ? 1 : -1;
+  const duration = clip.duration;
+  for (let key = 0; key < entries.length; key++) {
+    const entry = entries[key];
+    if (entry === undefined) continue;
+    let first = 0;
+    let last = 0;
+    if (looping && duration > 0) {
+      first =
+        direction === 1
+          ? Math.floor((from - entry.time) / duration) + 1
+          : Math.ceil((to - entry.time) / duration);
+      last =
+        direction === 1
+          ? Math.floor((to - entry.time) / duration)
+          : Math.ceil((from - entry.time) / duration) - 1;
+    } else if (
+      !(direction === 1
+        ? entry.time > from && entry.time <= to
+        : entry.time >= to && entry.time < from)
+    ) {
+      continue;
+    }
+    const existing = events?.length ?? 0;
+    if (last - first + 1 > ANIMATION_TIMELINE_EVENT_LIMIT - existing) {
+      throw new AnimationPlaybackError('animation-timeline-overflow', {
+        player,
+        limit: ANIMATION_TIMELINE_EVENT_LIMIT,
+      });
+    }
+    for (let cycle = first; cycle <= last; cycle++) {
+      events ??= [];
+      const crossing = entry.time + cycle * duration;
+      events.push({
+        ...entry,
+        player,
+        clip: interval.clipHandle,
+        slot: interval.slot,
+        key,
+        cycle,
+        direction,
+        fraction: (crossing - from) / interval.advance,
+      });
+    }
+  }
+  return events;
+}
+
 /** Half-open traversal: forward (from,to], reverse [to,from). */
 export function collectTimelineEvents(
   player: number,
   intervals: readonly PlaybackInterval[],
-): AnimationTimelineEvent[] {
-  const events: AnimationTimelineEvent[] = [];
-  for (const interval of intervals) {
-    validateAnimationTimeline(interval.clip);
-    const { from, to, looping, clip } = interval;
-    if (from === to) continue;
-    const direction = to > from ? 1 : -1;
-    for (const [key, entry] of (clip.events ?? []).entries()) {
-      let first = 0,
-        last = 0;
-      if (looping && clip.duration > 0) {
-        first =
-          direction === 1
-            ? Math.floor((from - entry.time) / clip.duration) + 1
-            : Math.ceil((to - entry.time) / clip.duration);
-        last =
-          direction === 1
-            ? Math.floor((to - entry.time) / clip.duration)
-            : Math.ceil((from - entry.time) / clip.duration) - 1;
-      } else if (
-        !(direction === 1
-          ? entry.time > from && entry.time <= to
-          : entry.time >= to && entry.time < from)
-      )
-        continue;
-      if (last - first + 1 > ANIMATION_TIMELINE_EVENT_LIMIT - events.length) {
-        throw new AnimationPlaybackError('animation-timeline-overflow', {
-          player,
-          limit: ANIMATION_TIMELINE_EVENT_LIMIT,
-        });
-      }
-      for (let cycle = first; cycle <= last; cycle++) {
-        const crossing = entry.time + cycle * clip.duration;
-        events.push({
-          ...entry,
-          player,
-          clip: interval.clipHandle,
-          slot: interval.slot,
-          key,
-          cycle,
-          direction,
-          fraction: (crossing - from) / interval.advance,
-        });
-      }
-    }
+): readonly AnimationTimelineEvent[] {
+  let events: AnimationTimelineEvent[] | undefined;
+  for (let index = 0; index < intervals.length; index++) {
+    const interval = intervals[index];
+    if (interval !== undefined) events = appendIntervalEvents(player, interval, events);
   }
-  events.sort(
-    (a, b) =>
-      a.fraction - b.fraction ||
-      a.slot - b.slot ||
-      a.direction * (a.cycle - b.cycle) ||
-      a.direction * (a.time - b.time) ||
-      a.key - b.key,
-  );
+  if (events === undefined) return EMPTY_TIMELINE_EVENTS;
+  if (events.length > 1) {
+    events.sort(
+      (a, b) =>
+        a.fraction - b.fraction ||
+        a.slot - b.slot ||
+        a.direction * (a.cycle - b.cycle) ||
+        a.direction * (a.time - b.time) ||
+        a.key - b.key,
+    );
+  }
   return events;
 }
 

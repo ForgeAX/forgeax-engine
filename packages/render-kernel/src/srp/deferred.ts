@@ -6,32 +6,20 @@ import type {
 } from '@forgeax/engine-shader/kernel-srp';
 import {
   addContactShadowMaskPass,
-  addDeferredForwardOnlyGbufferPass,
-  addDeferredForwardOpaquePass,
-  addDeferredGBufferPass,
-  addDeferredLightingPass,
-  addDeferredSceneDataPass,
   addHwrtDirectionalShadowPasses,
-  addKernelDeferredSsrPasses,
   addOpaqueScenePass,
-  addVirtualShadowMapDebugViewportPass,
-  addVirtualShadowMapPasses,
-  addVisibilityBufferGBufferPasses,
   ensureSharedViewHzb,
   type KernelStandardGraphTopology,
   type StandardGraphTargets,
   shouldPreservePreOpaqueAtmosphereSky,
 } from '@forgeax/engine-shader/kernel-srp';
-import { type KernelError, ok, type Result } from '../errors.js';
+import { type KernelError, kernelErr, ok, type Result } from '../errors.js';
+import type { DeferredPipelineSlotFactory } from '../graph/render-plugin-host.js';
 import type {
   KernelRenderFeature,
   KernelRenderGraphBuilderLike,
   KernelRenderPipeline,
 } from '../graph/types.js';
-import {
-  addKernelDeferredGtaoPasses,
-  addKernelDeferredSsaoPasses,
-} from '../pipeline/features/gtao-feature.js';
 
 export const LIGHT_FUNCTION_SCREEN_FEATURE = 'kernel.light-function-screen';
 export const LIGHT_FUNCTION_SCREEN_CONTEXT_META_KEY = 'deferredLightFunctionContext';
@@ -49,7 +37,12 @@ export interface DeferredLightFunctionContext {
   readonly scaledH: number;
 }
 
-import { PREPASS_DEPTH_PRIMED_EXTRA_KEY } from '../pipeline/features/scene-velocity-feature.js';
+import {
+  INSTALL_AFTER_BASE_PASS_VELOCITY_META_KEY,
+  PREPASS_DEPTH_PRIMED_EXTRA_KEY,
+  VELOCITY_PREPASS_POLICY_META_KEY,
+  type VelocityPassPolicyInput,
+} from '@forgeax/engine-shader/kernel-srp';
 import {
   findSubsurfaceScatterFeature,
   installDeferredSubsurfaceScatterFeature,
@@ -187,7 +180,7 @@ function addDeferredScreenAoPass(
   }
   const aoRes =
     topology.deferredGtao === true && deps.historyPool !== undefined
-      ? addKernelDeferredGtaoPasses(builder, {
+      ? (deps.hdrpAoShaders.addScreenGtaoPasses?.(builder, {
           mainDepth: allocated.mainDepth,
           normalPacked: effectiveDgbuf.normalPacked,
           sceneTemporal: effectiveDgbuf.temporal,
@@ -205,8 +198,8 @@ function addDeferredScreenAoPass(
           historyPool: deps.historyPool,
           shaders: deps.hdrpAoShaders,
           onHistoryAdvance: deps.onGtaoHistoryAdvance,
-        })
-      : addKernelDeferredSsaoPasses(builder, {
+        }) ?? ok(undefined))
+      : (deps.hdrpAoShaders.addDeferredSsaoPasses?.(builder, {
           mainDepth: allocated.mainDepth,
           normalPacked: effectiveDgbuf.normalPacked,
           destination: effectiveDgbuf.screenAo,
@@ -216,7 +209,7 @@ function addDeferredScreenAoPass(
           levels: topology.deferredAoLevels,
           compactGbuffer: topology.compactGbuffer === true,
           shaders: deps.hdrpAoShaders,
-        });
+        }) ?? ok(undefined));
   if (!aoRes.ok) return aoRes;
   allocated.targets.setExtra?.('deferredAoWritten', effectiveDgbuf.screenAo);
   return ok(undefined);
@@ -283,9 +276,19 @@ function addDeferredForwardOnlySubphase(
   allocated: StandardGraphTargets,
   effectiveDgbuf: DeferredGBufferTargets,
   forwardOnlyOcclusionRetest: boolean,
+  deps?: KernelStandardPipelineRuntimeDeps,
 ): Result<void, KernelError> {
+  const deferredSlot = deps?.slots?.get('deferred');
+  if (deferredSlot === undefined) {
+    return kernelErr(
+      'kernel-capability-unsupported',
+      'srp-deferred',
+      'deferredPipelinePlugin installed on RenderPluginSlotRegistry',
+      'install deferredPipelinePlugin from @forgeax/engine/render-kernel/plugins/deferred-pipeline',
+    );
+  }
   const deferredSsao = allocated.targets.extras.deferredAoWritten;
-  const fwdRes = addDeferredForwardOpaquePass(
+  const fwdRes = deferredSlot.addForwardOpaquePass(
     builder,
     allocated.hdrColor,
     allocated.mainDepth,
@@ -304,7 +307,7 @@ function addDeferredForwardOnlySubphase(
       'after-opaque-visible',
     ]);
     if (!visible.ok) return visible;
-    const retestRes = addDeferredForwardOpaquePass(
+    const retestRes = deferredSlot.addForwardOpaquePass(
       builder,
       allocated.hdrColor,
       allocated.mainDepth,
@@ -320,7 +323,7 @@ function addDeferredForwardOnlySubphase(
     if (!retestRes.ok) return retestRes;
   }
   if (topology.hasDeferredSceneData === true) {
-    const sdRes = addDeferredSceneDataPass(
+    const sdRes = deferredSlot.addSceneDataPass(
       builder,
       allocated.mainDepth,
       topology.hdrFormat,
@@ -331,7 +334,7 @@ function addDeferredForwardOnlySubphase(
   }
   const hasLumenFeature = features.some((f) => f.enabled !== false && f.name.includes('lumen'));
   if (hasLumenFeature) {
-    const fwdGbufRes = addDeferredForwardOnlyGbufferPass(
+    const fwdGbufRes = deferredSlot.addForwardOnlyGbufferPass(
       builder,
       allocated.mainDepth,
       effectiveDgbuf,
@@ -353,6 +356,7 @@ function emitPrimaryDeferredGBufferProducer(
   gbufferOcclusionRetest: boolean,
   forwardOnlyOcclusionRetest: boolean,
   velocityPrimedMainDepth: boolean,
+  deps?: KernelStandardPipelineRuntimeDeps,
 ): Result<void, KernelError> {
   const canUseVisibility =
     topology.visibilityBuffer === true &&
@@ -361,7 +365,16 @@ function emitPrimaryDeferredGBufferProducer(
     !deferredTwoPhase &&
     !velocityPrimedMainDepth;
   if (canUseVisibility) {
-    return addVisibilityBufferGBufferPasses(
+    const visSlot = deps?.slots?.get('vis-buffer');
+    if (visSlot?.addGBufferPasses === undefined) {
+      return kernelErr(
+        'kernel-capability-unsupported',
+        'srp-deferred',
+        'visBufferPlugin installed on RenderPluginSlotRegistry',
+        'install visBufferPlugin from @forgeax/engine-render-kernel/plugins/vis-buffer',
+      );
+    }
+    return visSlot.addGBufferPasses(
       builder,
       topology,
       allocated.hdrColor,
@@ -371,7 +384,16 @@ function emitPrimaryDeferredGBufferProducer(
       allocated.targets,
     );
   }
-  return addDeferredGBufferPass(
+  const deferredSlot = deps?.slots?.get('deferred');
+  if (deferredSlot === undefined) {
+    return kernelErr(
+      'kernel-capability-unsupported',
+      'srp-deferred',
+      'deferredPipelinePlugin installed on RenderPluginSlotRegistry',
+      'install deferredPipelinePlugin from @forgeax/engine/render-kernel/plugins/deferred-pipeline',
+    );
+  }
+  return deferredSlot.addGBufferPass(
     builder,
     allocated.hdrColor,
     allocated.mainDepth,
@@ -398,6 +420,7 @@ function addDeferredGBufferSubphase(
   compositeOnly: boolean,
   velocityPrimedMainDepth: boolean,
   preservePreOpaqueSky: boolean,
+  deps?: KernelStandardPipelineRuntimeDeps,
 ): Result<
   {
     readonly forwardOnlyOcclusionRetest: boolean;
@@ -425,14 +448,24 @@ function addDeferredGBufferSubphase(
     gbufferOcclusionRetest,
     forwardOnlyOcclusionRetest,
     velocityPrimedMainDepth,
+    deps,
   );
   if (!dgRes.ok) return dgRes;
   if (gbufferOcclusionRetest) {
+    const deferredSlot = deps?.slots?.get('deferred');
+    if (deferredSlot === undefined) {
+      return kernelErr(
+        'kernel-capability-unsupported',
+        'srp-deferred',
+        'deferredPipelinePlugin installed on RenderPluginSlotRegistry',
+        'install deferredPipelinePlugin from @forgeax/engine/render-kernel/plugins/deferred-pipeline',
+      );
+    }
     const visible = runFeatureStages(builder, features, allocated.targets, [
       'after-opaque-visible',
     ]);
     if (!visible.ok) return visible;
-    const retestRes = addDeferredGBufferPass(
+    const retestRes = deferredSlot.addGBufferPass(
       builder,
       allocated.hdrColor,
       allocated.mainDepth,
@@ -508,7 +541,9 @@ function addDeferredSsrSubphase(
   ) {
     return ok(undefined);
   }
-  return addKernelDeferredSsrPasses(builder, {
+  const addSsrPasses = deps?.slots?.get('ssr')?.addDeferredSsrPasses;
+  if (addSsrPasses === undefined) return ok(undefined);
+  return addSsrPasses(builder, {
     hdrColor: allocated.hdrColor,
     mainDepth: allocated.mainDepth,
     normalPacked: effectiveDgbuf.normalPacked,
@@ -601,6 +636,65 @@ function installDeferredLightFunctionScreen(
   return ok(screenLfFeature);
 }
 
+function requireDeferredSlot(
+  deps: KernelStandardPipelineRuntimeDeps | undefined,
+): Result<DeferredPipelineSlotFactory, KernelError> {
+  const deferredSlot = deps?.slots?.get('deferred');
+  if (deferredSlot === undefined) {
+    return kernelErr(
+      'kernel-capability-unsupported',
+      'srp-deferred',
+      'deferredPipelinePlugin installed on RenderPluginSlotRegistry',
+      'install deferredPipelinePlugin from @forgeax/engine/render-kernel/plugins/deferred-pipeline',
+    );
+  }
+  return ok(deferredSlot);
+}
+
+function addDeferredLightingAndLfSubphase(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  allocated: StandardGraphTargets,
+  litDgbuf: DeferredGBufferTargets,
+  vsmShadow: KernelGraphTextureHandle | undefined,
+  scaledW: number,
+  scaledH: number,
+  deps?: KernelStandardPipelineRuntimeDeps,
+): Result<KernelRenderFeature<KernelStandardPipelineFrame> | undefined, KernelError> {
+  const deferredSlotRes = requireDeferredSlot(deps);
+  if (!deferredSlotRes.ok) return deferredSlotRes;
+  const litRes = deferredSlotRes.value.addLightingPass(
+    builder,
+    allocated.hdrColor,
+    allocated.mainDepth,
+    allocated.shadowDepth,
+    litDgbuf,
+    vsmShadow ?? allocated.contactMask,
+    allocated.targets.extras['light-function-atlas'],
+    allocated.spotShadowDepth,
+    allocated.pointShadowDepth,
+  );
+  if (!litRes.ok) return litRes;
+  return installDeferredLightFunctionScreen(
+    builder,
+    features,
+    allocated,
+    litDgbuf,
+    vsmShadow ?? allocated.contactMask,
+    scaledW,
+    scaledH,
+  );
+}
+
+function installDeferredAfterBasePassVelocity(
+  allocated: StandardGraphTargets,
+): Result<void, KernelError> {
+  const install = allocated.targets.extraMeta?.[INSTALL_AFTER_BASE_PASS_VELOCITY_META_KEY] as
+    | (() => Result<void, KernelError>)
+    | undefined;
+  return install === undefined ? ok(undefined) : install();
+}
+
 function addDeferredGeometryLane(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -633,6 +727,7 @@ function addDeferredGeometryLane(
     compositeOnly,
     velocityPrimedMainDepth,
     preservePreOpaqueSky,
+    deps,
   );
   if (!gbufRes.ok) return gbufRes;
   const { forwardOnlyOcclusionRetest, deferredDecalFeature, effectiveDgbuf } = gbufRes.value;
@@ -655,50 +750,41 @@ function addDeferredGeometryLane(
     allocated.targets.extras.deferredAoWritten !== undefined
       ? effectiveDgbuf
       : { ...effectiveDgbuf, screenAo: undefined };
-  const vsmRes = addVirtualShadowMapPasses(
-    builder,
-    topology.virtualShadowMap === true,
-    allocated.mainDepth,
-    litDgbuf,
-    allocated.contactMask,
-    resolveInternalSceneSizeDesc(topology),
-    allocated.targets,
-  );
+  const addVsmPasses = deps?.slots?.get('vsm')?.addPasses;
+  const vsmRes =
+    addVsmPasses !== undefined
+      ? addVsmPasses(
+          builder,
+          topology.virtualShadowMap === true,
+          allocated.mainDepth,
+          litDgbuf,
+          allocated.contactMask,
+          resolveInternalSceneSizeDesc(topology),
+          allocated.targets,
+        )
+      : ok(undefined);
   if (!vsmRes.ok) return vsmRes;
   if (vsmRes.value !== undefined) {
     allocated.targets.setExtra('vsmProjectedShadow', vsmRes.value);
   }
-  const litRes = addDeferredLightingPass(
-    builder,
-    allocated.hdrColor,
-    allocated.mainDepth,
-    allocated.shadowDepth,
-    litDgbuf,
-    vsmRes.value ?? allocated.contactMask,
-    allocated.targets.extras['light-function-atlas'],
-    allocated.spotShadowDepth,
-    allocated.pointShadowDepth,
-  );
-  if (!litRes.ok) return litRes;
-  const screenLfRes = installDeferredLightFunctionScreen(
+  const screenLfRes = addDeferredLightingAndLfSubphase(
     builder,
     features,
     allocated,
     litDgbuf,
-    vsmRes.value ?? allocated.contactMask,
+    vsmRes.value,
     scaledW,
     scaledH,
+    deps,
   );
   if (!screenLfRes.ok) return screenLfRes;
   const screenLfFeature = screenLfRes.value;
   if (topology.virtualShadowMapDebug === true && vsmRes.value !== undefined) {
-    const vsmDbgRes = addVirtualShadowMapDebugViewportPass(
-      builder,
-      allocated.hdrColor,
-      allocated.mainDepth,
-      litDgbuf,
-      vsmRes.value,
-    );
+    const addVsmDbg = deps?.slots?.get('vsm')?.addDebugViewportPass;
+    const vsmDbgRes =
+      addVsmDbg !== undefined
+        ? addVsmDbg(builder, allocated.hdrColor, allocated.mainDepth, litDgbuf, vsmRes.value)
+        : ok(undefined);
     if (!vsmDbgRes.ok) return vsmDbgRes;
   }
 
@@ -726,9 +812,13 @@ function addDeferredGeometryLane(
       allocated,
       effectiveDgbuf,
       forwardOnlyOcclusionRetest,
+      deps,
     );
     if (!fwdOnlyRes.ok) return fwdOnlyRes;
   }
+
+  const velRes = installDeferredAfterBasePassVelocity(allocated);
+  if (!velRes.ok) return velRes;
 
   allocated.targets.resolvedDepth ??= allocated.mainDepth;
   if (
@@ -778,12 +868,26 @@ export function createDeferredKernelPipeline(
         allocated.targets.setExtra?.('cluster-lod-occlusion-depth', allocated.mainDepth);
       }
       const compositeOnly = defTopo.compositeOnly === true;
-      const sceneScale =
-        defTopo.renderScale !== undefined && defTopo.renderScale < 0.999
-          ? Math.max(0.5, Math.min(1, defTopo.renderScale))
-          : 1;
-      const scaledW = Math.max(1, Math.round((defTopo.surfaceWidth ?? 1) * sceneScale));
-      const scaledH = Math.max(1, Math.round((defTopo.surfaceHeight ?? 1) * sceneScale));
+      const scene = allocated.targets.sceneExtent ?? allocated.targets.surfaceExtent;
+      const scaledW = scene?.width ?? 1;
+      const scaledH = scene?.height ?? 1;
+      const velocityPolicyInput: VelocityPassPolicyInput = {
+        deferredGbufferEnabled: allocated.deferredGbuffer !== undefined,
+        forwardPath: false,
+        basePassOutputsVelocity: allocated.targets.extras.deferredGbufVelocity !== undefined,
+        clusterLodTwoPass: defTopo.clusterLodTwoPass === true,
+        hasExternalDepthTarget: defTopo.hasExternalDepthTarget === true,
+        visibilityBuffer: defTopo.visibilityBuffer === true,
+        sampleCount: defTopo.sampleCount,
+        computeAoBeforeBasePass: defTopo.computeAoBeforeBasePass === true,
+        selectiveBasePassOutputs: defTopo.selectiveBasePassOutputs === true,
+        dbufferDecals: defTopo.dbufferDecals === true,
+        virtualTexturing: defTopo.virtualTexturing === true,
+        stencilLodDither: defTopo.stencilLodDither === true,
+        hasPreBasePassDepthConsumer: hasActiveStageFeature(features, ['after-depth']),
+        requestedVelocityOutputPass: defTopo.velocityOutputPass,
+      };
+      allocated.targets.setExtraMeta?.(VELOCITY_PREPASS_POLICY_META_KEY, velocityPolicyInput);
 
       let excludedFeatures: readonly (
         | KernelRenderFeature<KernelStandardPipelineFrame>
@@ -797,7 +901,7 @@ export function createDeferredKernelPipeline(
         order: SRP_ORDER.SHADOW,
         setup(ctx) {
           if (ctx.graph.firstError !== undefined) return;
-          const res = buildStandardShadowAndSkyPhase(builder, defTopo, features, allocated);
+          const res = buildStandardShadowAndSkyPhase(builder, defTopo, features, allocated, deps);
           if (!res.ok) ctx.graph.fail(res.error);
         },
       });
@@ -909,7 +1013,7 @@ export function createDeferredKernelPipeline(
         order: SRP_ORDER.POST,
         setup(ctx) {
           if (ctx.graph.firstError !== undefined) return;
-          const res = buildStandardPostAndPresentPhase(builder, defTopo, features, allocated);
+          const res = buildStandardPostAndPresentPhase(builder, defTopo, features, allocated, deps);
           if (!res.ok) ctx.graph.fail(res.error);
         },
       });

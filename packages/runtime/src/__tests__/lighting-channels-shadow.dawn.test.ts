@@ -1,4 +1,5 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -13,6 +14,7 @@ it('keeps direct matching independent of directional, spot and point shadow cast
   const recording = kernelDeviceRecorder();
   const host = renderValue(
     await createKernelCompatRenderer(null, {
+      renderPlugins: [standard3dBrowserPlugin()],
       width: CHANNEL_SIZE,
       height: CHANNEL_SIZE,
       gpuDeviceObserver: recording.observer,

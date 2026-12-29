@@ -55,8 +55,10 @@ const OFF_VOLUMETRIC_INSPECTION: CompatVolumetricFogInspection = Object.freeze({
   memoryBytes: 0,
 });
 
+const VOLUMETRIC_FOG_QUERY = Object.freeze({ read: Object.freeze([VolumetricFog] as const) });
+
 function hasWorldVolumetricOwners(world: World): boolean {
-  const q = world.query({ read: [VolumetricFog] });
+  const q = world.query(VOLUMETRIC_FOG_QUERY);
   if (!q.ok) return false;
   let found = false;
   q.value.forEach(() => {

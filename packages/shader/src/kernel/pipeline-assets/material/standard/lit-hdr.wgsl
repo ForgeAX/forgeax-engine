@@ -14,13 +14,14 @@ __FX_TPL_0__
 __FX_TPL_2__
   let _env_dfg = __FX_TPL_3__;
   let _ems = saturate(1.0 - _env_dfg.x - _env_dfg.y);
-  let _sd = f0_dielectric * _env_dfg.x + vec3<f32>(_env_dfg.y * spec_f90);
-  let _md = environmentMultiScattering(_sd, _ems, f0_dielectric);
-  let _sm = base * _env_dfg.x + vec3<f32>(_env_dfg.y);
-  let _mm = environmentMultiScattering(_sm, _ems, base);
+  let _sd = f0_dielectric_ibl * _env_dfg.x + vec3<f32>(_env_dfg.y * spec_f90);
+  let _md = environmentMultiScattering(_sd, _ems, f0_dielectric_ibl);
+  let _sm = f0_metallic_ibl * _env_dfg.x + vec3<f32>(_env_dfg.y);
+  let _mm = environmentMultiScattering(_sm, _ems, f0_metallic_ibl);
   let _single = mix(_sd, _sm, metallic);
   let _multi = mix(_md, _mm, metallic);
-  let _spec_ao = saturate(pow(max(ndotv + ao, 0.0), r2) - 1.0 + ao);
+  let _spec_ao = saturate(pow(max(ndotv + ao, 0.0), r2) - 1.0 + ao)
+    * standardHorizonSpecularOcclusion(r_dir, geom_n);
   let _kd_ibl = max(vec3<f32>(1.0) - _sd - _md, vec3<f32>(0.0)) * (1.0 - metallic);
   let _diff_ao = kernel_ao_multi_bounce(ao, base * (1.0 - metallic));
   var indirect_diffuse = (__FX_TPL_11__) * (_kd_ibl * env_irr + light_map_rgb * light_map_intensity) * _diff_ao;

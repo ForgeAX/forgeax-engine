@@ -9,16 +9,6 @@
 // (`#5615`) zero-GBuffer and infinite-Reverse-Z safe (`DTL-P0-6`).
 
 import {
-  KERNEL_SSR_VIEW_UBO_BYTES,
-  SSR_COMPOSE_WGSL,
-  SSR_FORWARD_HZB_MSAA_WGSL,
-  SSR_FORWARD_HZB_WGSL,
-  SSR_HIT_COLOR_DOWNSAMPLE_WGSL,
-  SSR_REFLECTION_MIP_COMPUTE_WGSL,
-  SSR_TEMPORAL_COMPUTE_WGSL,
-  SSR_TRACE_COMPUTE_WGSL,
-} from '../hzb-ssr-ssao-wgsl.js';
-import {
   SSR_COMPACT_COMPOSE_MATERIAL_BINDING,
   SSR_COMPACT_TRACE_MATERIAL_BINDING,
   SSR_COMPOSE_COMPACT_WGSL,
@@ -32,7 +22,17 @@ import {
   SSR_TRACE_COMPACT_COMPUTE_WGSL,
   SSR_TRACE_FRAGMENT_COMPACT_WGSL,
   SSR_TRACE_FRAGMENT_WGSL,
-} from '../kernel/index.js';
+} from '../kernel/features-wgsl/ssr.js';
+import {
+  KERNEL_SSR_VIEW_UBO_BYTES,
+  SSR_COMPOSE_WGSL,
+  SSR_FORWARD_HZB_MSAA_WGSL,
+  SSR_FORWARD_HZB_WGSL,
+  SSR_HIT_COLOR_DOWNSAMPLE_WGSL,
+  SSR_REFLECTION_MIP_COMPUTE_WGSL,
+  SSR_TEMPORAL_COMPUTE_WGSL,
+  SSR_TRACE_COMPUTE_WGSL,
+} from '../ssr-wgsl.js';
 import {
   addKernelDepthPyramidPasses,
   createKernelDepthPyramidShaders,
@@ -520,6 +520,7 @@ export interface AddKernelSsrHistoryCaptureOptions {
   readonly destination: KernelGraphTextureHandle;
   readonly downsampleShader: ShaderProgramId;
   readonly sampler?: SamplerId | undefined;
+  readonly when?: ((frame: KernelStandardPipelineFrame) => boolean) | undefined;
 }
 
 /**
@@ -533,7 +534,7 @@ export function addKernelSsrSceneColorHistoryCapturePass(
   const { source, destination, downsampleShader } = options;
   let bg: BindingSetId = 0 as BindingSetId;
   return builder.addRasterPass(options.label ?? 'ssr-scene-color-history', {
-    when: (frame) => !frame.compositeOnly,
+    when: (frame) => !frame.compositeOnly && (options.when === undefined || options.when(frame)),
     reads: [source],
     colorAttachments: [
       { target: destination, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },

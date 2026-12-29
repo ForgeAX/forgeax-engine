@@ -25,7 +25,12 @@ export interface RustBooleanFullOptions {
 }
 
 export interface RustBooleanFullLocation {
-  readonly reason: 'open-edge' | 'non-manifold-edge' | 'unmapped-face' | 'volume';
+  readonly reason:
+    | 'open-edge'
+    | 'non-manifold-edge'
+    | 'unmapped-face'
+    | 'volume'
+    | 'degenerate-face';
   readonly position: readonly [number, number, number];
   readonly detail?: Readonly<Record<string, unknown>>;
 }

@@ -24,7 +24,7 @@ describe('auto exposure shader graph', () => {
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('@compute');
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('@workgroup_size(256, 1, 1)');
     expect(AUTO_EXPOSURE_METER_WGSL).toContain(
-      'var<workgroup> localHistogram: array<atomic<u32>, 256>',
+      'var<workgroup> localHistogram: array<atomic<u32>, 64>',
     );
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('atomicStore(&localHistogram[localIndex], 0u)');
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('fn auto_exposure_clear');
@@ -37,7 +37,10 @@ describe('auto exposure shader graph', () => {
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('fn classifyExposureBlock');
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('value == value');
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('atomicAdd(&localHistogram[value.x], value.y)');
-    expect(AUTO_EXPOSURE_METER_WGSL).toContain('atomicAdd(&histogram[localIndex], localCount)');
+    expect(AUTO_EXPOSURE_METER_WGSL).toContain(
+      'atomicAdd(&histogram[2u * localIndex], localCount)',
+    );
+    expect(AUTO_EXPOSURE_METER_WGSL).toContain('atomicAdd(&histogram[2u * localIndex + 1u], 1u)');
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('parameters.compensationEv');
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('parameters.rangeMinEv');
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('parameters.upRate');

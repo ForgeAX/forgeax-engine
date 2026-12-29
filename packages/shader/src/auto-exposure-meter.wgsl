@@ -6,9 +6,7 @@
 @group(0) @binding(3) var<storage, read_write> candidate: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> parameters: AutoExposureParameters;
 
-var<workgroup> localHistogram: array<atomic<u32>, 256>;
-var<workgroup> totals: array<u32, 64>;
-var<workgroup> sampleTotal: u32;
+var<workgroup> localHistogram: array<atomic<u32>, 64>;
 
 fn accumulateSample(
   block: vec2<u32>,
@@ -24,7 +22,7 @@ fn accumulateSample(
   }
 }
 
-@compute @workgroup_size(256, 1, 1)
+@compute @workgroup_size(128, 1, 1)
 fn auto_exposure_clear(@builtin(local_invocation_index) localIndex: u32) {
   atomicStore(&histogram[localIndex], 0u);
 }
@@ -51,11 +49,10 @@ fn meterHistogram(localIndex: u32, workgroupId: vec3<u32>, numWorkgroups: vec3<u
   let dimensions = textureDimensions(source);
   let stride = select(4u, 2u, halfResolution);
   let sampleGrid = (dimensions.xy + vec2<u32>(stride - 1u)) / vec2<u32>(stride);
-  let scale = exposureSampleScale(sampleGrid);
+  let scale = HISTOGRAM_WEIGHT;
 
-  // Map the 256 lanes to a 16x16 logical tile. The fixed 4x8 dispatch grid
-  // then uses a two-dimensional tile stride to cover every 4x4 sample block.
-  atomicStore(&localHistogram[localIndex], 0u);
+  // Each 16x16 group covers at most 1024 samples, keeping 13.19 sums inside a u32.
+  if (localIndex < HISTOGRAM_SIZE) { atomicStore(&localHistogram[localIndex], 0u); }
   workgroupBarrier();
   let localGrid = vec2<u32>(localIndex % 16u, localIndex / 16u);
   let tileSize = vec2<u32>(16u);
@@ -73,33 +70,27 @@ fn meterHistogram(localIndex: u32, workgroupId: vec3<u32>, numWorkgroups: vec3<u
   }
   workgroupBarrier();
 
-  // Every lane owns one bin. All local accumulation is complete before the
-  // owners atomically publish their finite result to the one global 1KiB map.
-  let localCount = atomicLoad(&localHistogram[localIndex]);
-  if (localCount > 0u) {
-    atomicAdd(&histogram[localIndex], localCount);
+  // The device-wide sum needs more than 32 bits. Use the low/carry pair from
+  // Histogram.usf::InterlockedAddToTexture in a WebGPU storage buffer.
+  if (localIndex < HISTOGRAM_SIZE) {
+    let localCount = atomicLoad(&localHistogram[localIndex]);
+    if (localCount > 0u) {
+      let old = atomicAdd(&histogram[2u * localIndex], localCount);
+      if (old + localCount < old) { atomicAdd(&histogram[2u * localIndex + 1u], 1u); }
+    }
   }
 }
 
-@compute @workgroup_size(64, 1, 1)
-fn auto_exposure_adapt(@builtin(local_invocation_index) localIndex: u32) {
-  var total = 0u;
-  for (var index = localIndex; index < 256u; index += 64u) {
-    total += atomicLoad(&histogram[index]);
+@compute @workgroup_size(1, 1, 1)
+fn auto_exposure_adapt() {
+  var counts: array<f32, 64>;
+  var total = 0.0;
+  for (var index = 0u; index < HISTOGRAM_SIZE; index++) {
+    let low = atomicLoad(&histogram[2u * index]);
+    let carry = atomicLoad(&histogram[2u * index + 1u]);
+    let count = f32(low) / f32(HISTOGRAM_WEIGHT) + f32(carry) * 8192.0;
+    counts[index] = count;
+    total += count;
   }
-  totals[localIndex] = total;
-  workgroupBarrier();
-  if (localIndex == 0u) {
-    var reducedTotal = 0u;
-    for (var lane = 0u; lane < 64u; lane += 1u) {
-      reducedTotal += totals[lane];
-    }
-    sampleTotal = reducedTotal;
-  }
-  workgroupBarrier();
-  if (localIndex == 0u) {
-    var counts: array<u32, 256>;
-    for (var index = 0u; index < 256u; index++) { counts[index] = atomicLoad(&histogram[index]); }
-    candidate[0] = adaptExposureHistogram(counts, sampleTotal, state[0], parameters);
-  }
+  candidate[0] = adaptExposureHistogram(counts, total, state[0], parameters);
 }

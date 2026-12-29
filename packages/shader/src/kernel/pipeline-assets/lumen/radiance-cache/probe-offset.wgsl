@@ -68,7 +68,7 @@ fn cs_main(
           let raw_n = textureLoad(t_normal, npx, 0).xyz;
           if (dot(raw_n, raw_n) > 1e-4) {
             let wn = lumen_decode_normal(raw_n, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
-            let view_dir = normalize(u_lumen.cam_pos_maxdist.xyz - sample_wp);
+            let view_dir = lumen_safe_normalize(u_lumen.cam_pos_maxdist.xyz - sample_wp, wn);
             let ideal_offset = (wn * 0.2 + view_dir * 0.8) * (0.75 * spacing * 0.25);
             let ideal_pos = sample_wp + ideal_offset;
             let sample_world_off = ideal_pos - base_center;
@@ -105,6 +105,9 @@ fn cs_main(
       let clamped_off = clamp(avg_off, vec3<f32>(-0.25 * spacing), vec3<f32>(0.25 * spacing));
       let old_valid = rc_meta[probe_idx].world_offset_valid.w;
       rc_meta[probe_idx].world_offset_valid = vec4<f32>(clamped_off, old_valid);
+      if (length(clamped_off - existing_offset) > spacing * 0.15) {
+        rc_meta[probe_idx].reserved.x = 0u;
+      }
     }
   }
 }

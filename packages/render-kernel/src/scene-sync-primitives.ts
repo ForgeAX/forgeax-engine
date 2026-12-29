@@ -1474,8 +1474,9 @@ export function computeRetainedRowFlags(
   transparent: boolean,
   masked: boolean,
   keepCustomShadowQueue = false,
+  transmissive = false,
 ): number {
-  const effectiveCast = cast && (!transparent || masked || keepCustomShadowQueue);
+  const effectiveCast = cast && (!transparent || masked || keepCustomShadowQueue || transmissive);
   return (
     OBJ_FLAG_VISIBLE |
     (effectiveCast ? OBJ_FLAG_CAST_SHADOW : 0) |
@@ -2159,6 +2160,7 @@ export function reconcileRetainedObjectRows<
       matEntry.transparent,
       matEntry.masked,
       keepCustomShadowQueue,
+      matEntry.hasTransmission,
     );
     const queue = resolveRetainedRowQueue(
       row,

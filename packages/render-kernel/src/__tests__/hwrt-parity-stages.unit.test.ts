@@ -1,4 +1,15 @@
 import {
+  computePssmSplits,
+  computeTexelSnappedCascades,
+  createCsmRetainedState,
+  createTexelSnappedCsmScratch,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+  packKernelMeshChannels,
+} from '@forgeax/engine-shader/kernel-srp';
+import { describe, expect, it } from 'vitest';
+import {
   computeSnappedRcOrigin,
   LUMEN_RC_SAMPLING_WGSL,
   LUMEN_RT_HELPERS_WGSL,
@@ -18,18 +29,7 @@ import {
   WGSL_LUMEN_SP_PLACE_UNIFORM,
   WGSL_LUMEN_SP_PROJECT_SH,
   WGSL_LUMEN_SP_TRACE_HWRT,
-} from '@forgeax/engine-shader';
-import {
-  computePssmSplits,
-  computeTexelSnappedCascades,
-  createCsmRetainedState,
-  createTexelSnappedCsmScratch,
-  kernelMat4LookAt,
-  kernelMat4Multiply,
-  kernelMat4Perspective,
-  packKernelMeshChannels,
-} from '@forgeax/engine-shader/kernel-srp';
-import { describe, expect, it } from 'vitest';
+} from '../../../shader/src/kernel/features-wgsl/lumen-hwrt.js';
 import {
   createNativeStandardSceneRenderer,
   isNativeRenderKernelAvailable,

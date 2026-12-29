@@ -11,7 +11,8 @@ import { RigidBody } from '@forgeax/engine-physics';
 import { RapierPhysicsWorld3D } from '@forgeax/engine-physics-rapier3d';
 import { Camera, CameraView, DirectionalLight, perspective } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import { StreamingAnchor, type WorldStreamingStatus, worldStreamingPlugin } from '../src/index';
+import { StreamingAnchor, type WorldStreamingStatus } from '../src/index';
+import { worldStreamingPlugin } from '../src/streaming-entry';
 import { LEVEL_STREAMING_SOURCE_COMPONENTS } from '../src/levels/source-preflight';
 
 export interface WorldStreamingFixtureInput {

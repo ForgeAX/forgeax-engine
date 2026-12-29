@@ -1,4 +1,4 @@
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
+import { RENDER_SDF_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-sdf';
 import { kernelMat4Invert } from '@forgeax/engine-shader/kernel-srp';
 import { ok, type Result } from '@forgeax/engine-types';
 import { type RayReferenceError, rayReferenceFailure } from './scene.js';

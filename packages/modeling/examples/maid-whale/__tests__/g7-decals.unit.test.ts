@@ -1,5 +1,5 @@
 import { decalTexture } from '@forgeax/engine-modeling/bake';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {

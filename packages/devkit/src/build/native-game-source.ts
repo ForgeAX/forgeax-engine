@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import type { DevKitAppOptions } from '../plugin-build.js';
 import type { ProjectFacts } from '../types.js';
+import { selectDemandedRenderPlugins } from './render-plugin-selection.js';
 
 /** The bootstrap face and all Unicode subsets share the installed font stylesheet. */
 export async function emitNativeUiFonts(
@@ -101,7 +102,7 @@ import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { scenePlugin } from '@forgeax/engine/scene';
 import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
 import { renderComponentsPlugin } from '@forgeax/engine/render';
-import { animationPlugin } from '@forgeax/engine/animation';
+import { animationClipsPlugin, animationPlugin } from '@forgeax/engine/animation';
 import { root as engineRoot } from 'virtual:forgeax/plugin-programs/engine';
 import { createPrograms as frontendPrograms, root as frontendRoot } from 'virtual:forgeax/plugin-programs/frontend';
 import { runtimeBinding } from 'virtual:forgeax/pack-runtime';
@@ -124,7 +125,7 @@ export async function activate({ app, graphics, ui, canvas, gameProjection, gene
     if (failures.length) throw new AggregateError(failures, ${JSON.stringify(`${target} game cleanup failed`)});
   };
   try {
-    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'wechat' ? "{ read: () => 'touch', subscribe: () => () => {} }" : 'input.controlMode'}, ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}), ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: options => app.execution.inspectRenderer(options) } : {}), setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
+    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), animationClipsPlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'wechat' ? "{ read: () => 'touch', subscribe: () => () => {} }" : 'input.controlMode'}, ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}), ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: options => app.execution.inspectRenderer(options) } : {}), setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
     if (engineRoot !== null) fibers.push((await activateExecutionRoot(app.pluginContext, { guid: engineRoot }, { signal: lifetime.signal, timeoutMs: ${startupTimeout} })).fiber);
     if (frontendRoot !== null && active()) {
       const frontend = app.pluginContext.isolate('assets').isolate('gameHost').isolate('pluginPrograms');
@@ -206,6 +207,7 @@ export function nativeHostSource(
   platform:
     | { target: 'desktop' | 'player' }
     | { target: 'wechat'; rhiDebug: boolean; cpuProfile: boolean },
+  projectRoot?: string,
 ) {
   const {
     desktop,
@@ -218,6 +220,15 @@ export function nativeHostSource(
     wechatProfiler,
     programIdentity,
   } = resolveNativeTargetParts(platform);
+  const renderSelection =
+    projectRoot === undefined
+      ? undefined
+      : selectDemandedRenderPlugins(projectRoot, {
+          target: platform.target,
+          hasVfx: (options.vfxDependencies?.length ?? 0) > 0,
+          hasWater: options.water,
+        });
+  const waterEnabled = options.water ?? renderSelection?.usesWater ?? false;
   const readShaderManifest = native
     ? `async url => {
       const response = await fetcher(url);
@@ -226,7 +237,7 @@ export function nativeHostSource(
     }`
     : 'async url => (await fetcher(url)).text()';
   return {
-    imports: `import { createApp${desktop ? '' : ', createRecordGameSaves'}, inputPlugin, canvasAspectPlugin, createEngineConfigurationControl, createEngineConfigurationStore, EngineConfigurationError, prepareEngineStartup, projectEngineStartup } from '@forgeax/engine/app';
+    imports: `${renderSelection?.importBlock ?? ''}import { createApp${desktop ? '' : ', createRecordGameSaves'}, inputPlugin, canvasAspectPlugin, createEngineConfigurationControl, createEngineConfigurationStore, EngineConfigurationError, prepareEngineStartup, projectEngineStartup } from '@forgeax/engine/app';
 import { World } from '@forgeax/engine/ecs';
 import { PHYSICS_STARTUP_OPTIONS } from '@forgeax/engine/physics';
 import { animationPlugin } from '@forgeax/engine/animation';
@@ -235,7 +246,7 @@ import { inputBackendPlugin, makeCompositeBackend } from '@forgeax/engine/input'
 import { createCatalogSource } from '@forgeax/engine/assets-runtime';
 import { createBlitzUi${desktop ? ', gpuShaders' : ''} } from '@forgeax/engine/ui-blitz';
 import { createKernelCompatRenderer } from '@forgeax/engine/runtime';
-${options.water === true ? "import { kernelWater } from '@forgeax/engine/water/render';\n" : ''}import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
+${waterEnabled ? "import { kernelWater } from '@forgeax/engine/water/render';\n" : ''}import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createPrograms as enginePrograms } from 'virtual:forgeax/plugin-programs/engine';
 import { runtimeBinding } from 'virtual:forgeax/pack-runtime';
 import { authored, imports, programHost } from './${platform.target}-programs.ts';
@@ -254,7 +265,8 @@ const value = result => { if (!result.ok) throw result.error; return result.valu
     outputColorSpace: configured.outputColorSpace,
     featureTextureReadbackBudgetBytes: configured.featureTextureReadbackBudgetBytes,
     features: [gameVfx.feature, ...gameFeatures.features],
-    ${options.water === true ? 'water: kernelWater,' : ''}
+    ${renderSelection === undefined ? '' : `renderPlugins: ${renderSelection.listExpr}, targetCapabilities: ${JSON.stringify(renderSelection.targetCapabilities)},`}
+    ${waterEnabled ? 'water: kernelWater,' : ''}
     ${wechatProfiler}
     ui: ${
       player

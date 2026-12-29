@@ -66,6 +66,7 @@
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
+    "@forgeax/engine-vite-plugin-pack": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "playwright": "^1.56.1",

@@ -1,4 +1,5 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
@@ -10,7 +11,11 @@ for (const renderPath of ['forward', 'deferred'] as const) {
     timeout: 300_000,
   }, async () => {
     const target = offscreenCanvas(RESPONSE_SIZE);
-    const host = unwrap(await createKernelCompatRenderer(target.canvas));
+    const host = unwrap(
+      await createKernelCompatRenderer(target.canvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
+      }),
+    );
     try {
       const solid = responseSamples(await renderResponse(host.renderer, 'solid', renderPath));
       const panorama = responseSamples(await renderResponse(host.renderer, 'panorama', renderPath));

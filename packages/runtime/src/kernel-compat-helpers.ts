@@ -5,6 +5,13 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import {
+  Context,
+  mountPlugins,
+  type Plugin,
+  readPluginDescriptor,
+  type TargetCapability,
+} from '@forgeax/engine-plugin/core';
+import {
   AmbientOcclusion,
   Camera,
   DEFAULT_STANDARD_PROFILE,
@@ -30,15 +37,18 @@ import {
   TONEMAP_NONE,
   validateDynamicGeometryMeshBudget,
 } from '@forgeax/engine-render';
-import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
+import type { KernelRenderHost, KernelRenderWorldOptions } from '@forgeax/engine-render/kernel';
 import type {
   KernelGraphResourceOrigin,
   PendingFrameSubmission,
 } from '@forgeax/engine-render-kernel';
 import {
   clampAmbientOcclusionIntensity,
+  DEFAULT_BROWSER_TARGET_CAPABILITIES,
   decodeGeometryRoutingPixelReadback,
   qualityAllowsAmbientOcclusion,
+  type RenderPluginSlotRegistry,
+  renderKernelPlugin,
   resolveAmbientOcclusionEffectiveQuality,
   resolveAmbientOcclusionPassCount,
   resolveAmbientOcclusionShaderLevel,
@@ -517,9 +527,11 @@ export function makeKernelCompatError(
   return error as unknown as RenderError;
 }
 
+const CAMERA_WITH_QUERY = Object.freeze({ with: Object.freeze([Camera] as const) });
+
 export function worldHasCamera(world: World | undefined): boolean {
   if (world === undefined) return false;
-  const q = world.query({ with: [Camera] });
+  const q = world.query(CAMERA_WITH_QUERY);
   if (!q.ok) return false;
   let found = false;
   q.value.forEach(() => {
@@ -601,69 +613,60 @@ function stripCompatCameraPrefix(raw: string): string {
   return raw;
 }
 
-interface ExecutedCompatPassFlags {
-  readonly hasForwardOpaque: boolean;
-  readonly hasDeferredLighting: boolean;
-  readonly hasDeferredDraw: boolean;
-  readonly hasTransCopy2: boolean;
-  readonly hasTransMip2: boolean;
-  readonly hasExecutedTransmission: boolean;
-  readonly hasSingleLayerMedium: boolean;
-  readonly hasMediumMsaaResolve: boolean;
-}
+const PASS_FLAG_FORWARD_OPAQUE = 1;
+const PASS_FLAG_DEFERRED_LIGHTING = 2;
+const PASS_FLAG_GBUFFER = 4;
+const PASS_FLAG_TRANS_COPY_2 = 8;
+const PASS_FLAG_TRANS_MIP_2 = 16;
+const PASS_FLAG_TRANS_COPY_1_OR_BACK = 32;
+const PASS_FLAG_SINGLE_LAYER_MEDIUM = 64;
+const PASS_FLAG_MEDIUM_MSAA_RESOLVE = 128;
+const PASS_FLAG_HAS_SEGMENT = 256;
 
-function collectStrippedExecutedPasses(rawPasses: readonly string[]): readonly string[] {
-  const stripped: string[] = [];
-  for (let i = 0; i < rawPasses.length; i++) {
-    const entry = rawPasses[i];
-    if (entry === undefined || entry.startsWith('__compat-capture.')) continue;
-    const parts = entry.includes(' + ') ? entry.split(' + ') : [entry];
-    for (const part of parts) {
-      if (!part.startsWith('__compat-capture.')) {
-        stripped.push(stripCompatCameraPrefix(part));
-      }
-    }
+function passFlagBit(name: string): number {
+  switch (name) {
+    case 'standard-forward-opaque':
+      return PASS_FLAG_FORWARD_OPAQUE;
+    case 'standard-deferred-lighting':
+      return PASS_FLAG_DEFERRED_LIGHTING;
+    case 'standard-gbuffer':
+      return PASS_FLAG_GBUFFER;
+    case 'standard-transmission-copy-2':
+      return PASS_FLAG_TRANS_COPY_2;
+    case 'standard-transmission-mipgen-2':
+      return PASS_FLAG_TRANS_MIP_2;
+    case 'standard-transmission-copy-1':
+    case 'standard-transmission-back':
+      return PASS_FLAG_TRANS_COPY_1_OR_BACK;
+    case 'single-layer-medium-color':
+      return PASS_FLAG_SINGLE_LAYER_MEDIUM;
+    case 'single-layer-medium-opaque-resolve':
+      return PASS_FLAG_MEDIUM_MSAA_RESOLVE;
+    default:
+      return 0;
   }
-  return stripped;
 }
 
-function scanExecutedCompatFlags(stripped: readonly string[]): ExecutedCompatPassFlags {
-  const hasForwardOpaque = stripped.includes('standard-forward-opaque');
-  const hasDeferredLighting = stripped.includes('standard-deferred-lighting');
-  const hasGbuffer = stripped.includes('standard-gbuffer');
-  const hasTransCopy2 = stripped.includes('standard-transmission-copy-2');
-  const hasTransMip2 = stripped.includes('standard-transmission-mipgen-2');
-  const hasExecutedTransmission =
-    hasTransCopy2 ||
-    stripped.includes('standard-transmission-copy-1') ||
-    stripped.includes('standard-transmission-back');
-  return {
-    hasForwardOpaque,
-    hasDeferredLighting,
-    hasDeferredDraw: hasDeferredLighting || (hasGbuffer && !hasForwardOpaque),
-    hasTransCopy2,
-    hasTransMip2,
-    hasExecutedTransmission,
-    hasSingleLayerMedium: stripped.includes('single-layer-medium-color'),
-    hasMediumMsaaResolve: stripped.includes('single-layer-medium-opaque-resolve'),
-  };
-}
-
-function resolveContextCompatPassName(
-  name: string,
-  flags: ExecutedCompatPassFlags,
-): string | undefined {
+function resolveContextCompatPassName(name: string, flags: number): string | undefined {
   if (name === 'standard-gbuffer') {
-    return flags.hasDeferredLighting ? 'standard-gbuffer' : 'standard-scene-surface-data';
+    return (flags & PASS_FLAG_DEFERRED_LIGHTING) !== 0
+      ? 'standard-gbuffer'
+      : 'standard-scene-surface-data';
   }
   if (name === 'standard-transmission-copy-1') {
-    return flags.hasTransCopy2 ? 'transmission-backdrop-pre-copy' : 'transmission-backdrop-copy';
+    return (flags & PASS_FLAG_TRANS_COPY_2) !== 0
+      ? 'transmission-backdrop-pre-copy'
+      : 'transmission-backdrop-copy';
   }
   if (name === 'standard-transmission-mipgen-1') {
-    return flags.hasTransMip2 ? 'transmission-backdrop-pre-mip' : 'transmission-backdrop-mip';
+    return (flags & PASS_FLAG_TRANS_MIP_2) !== 0
+      ? 'transmission-backdrop-pre-mip'
+      : 'transmission-backdrop-mip';
   }
   if (name === 'standard-forward-transparent') {
-    return flags.hasExecutedTransmission ? 'transmission-forward' : 'standard-forward-transparent';
+    return (flags & (PASS_FLAG_TRANS_COPY_2 | PASS_FLAG_TRANS_COPY_1_OR_BACK)) !== 0
+      ? 'transmission-forward'
+      : 'standard-forward-transparent';
   }
   return undefined;
 }
@@ -689,11 +692,7 @@ function isSmaaEdgesGraphPass(name: string): boolean {
   return name === 'smaa-edges' || name === 'kernel.smaa.edges-pass';
 }
 
-function pushMultiAliasCompatPass(
-  out: string[],
-  name: string,
-  flags: ExecutedCompatPassFlags,
-): boolean {
+function pushMultiAliasCompatPass(out: string[], name: string, flags: number): boolean {
   if (name === 'standard-forward-opaque') {
     out.push('standard-forward-opaque', 'main');
     return true;
@@ -704,8 +703,8 @@ function pushMultiAliasCompatPass(
     return true;
   }
   if (
-    flags.hasSingleLayerMedium &&
-    !flags.hasMediumMsaaResolve &&
+    (flags & PASS_FLAG_SINGLE_LAYER_MEDIUM) !== 0 &&
+    (flags & PASS_FLAG_MEDIUM_MSAA_RESOLVE) === 0 &&
     name === 'single-layer-medium-color'
   ) {
     pushUniquePass(out, 'single-layer-medium-raw-depth-producer');
@@ -726,32 +725,83 @@ function pushMultiAliasCompatPass(
   return false;
 }
 
+function pushNormalizedCompatPass(out: string[], name: string, flags: number): void {
+  if (pushMultiAliasCompatPass(out, name, flags)) return;
+  const normalized =
+    resolveContextCompatPassName(name, flags) ?? COMPAT_PASS_NAME_ALIASES[name] ?? name;
+  if (normalized !== 'gpu-driven.view-selection') {
+    out.push(normalized);
+  }
+}
+
+function scanPassEntryFlags(entry: string, flags: number): number {
+  let start = 0;
+  let sep = entry.indexOf(' + ', start);
+  if (sep < 0) {
+    return flags | PASS_FLAG_HAS_SEGMENT | passFlagBit(stripCompatCameraPrefix(entry));
+  }
+  while (start <= entry.length) {
+    const end = sep < 0 ? entry.length : sep;
+    const part = entry.slice(start, end);
+    if (!part.startsWith('__compat-capture.')) {
+      flags |= PASS_FLAG_HAS_SEGMENT | passFlagBit(stripCompatCameraPrefix(part));
+    }
+    if (sep < 0) break;
+    start = sep + 3;
+    sep = entry.indexOf(' + ', start);
+  }
+  return flags;
+}
+
+function emitPassEntry(out: string[], entry: string, flags: number): void {
+  let start = 0;
+  let sep = entry.indexOf(' + ', start);
+  if (sep < 0) {
+    pushNormalizedCompatPass(out, stripCompatCameraPrefix(entry), flags);
+    return;
+  }
+  while (start <= entry.length) {
+    const end = sep < 0 ? entry.length : sep;
+    const part = entry.slice(start, end);
+    if (!part.startsWith('__compat-capture.')) {
+      pushNormalizedCompatPass(out, stripCompatCameraPrefix(part), flags);
+    }
+    if (sep < 0) break;
+    start = sep + 3;
+    sep = entry.indexOf(' + ', start);
+  }
+}
+
 export function collectExecutedCompatPassNames(
   rawPasses: readonly string[],
   options?: { readonly gpuDriven?: boolean | undefined },
 ): readonly string[] {
-  const stripped = collectStrippedExecutedPasses(rawPasses);
-  const flags = scanExecutedCompatFlags(stripped);
+  let flags = 0;
+  for (let i = 0; i < rawPasses.length; i++) {
+    const entry = rawPasses[i];
+    if (entry === undefined || entry.startsWith('__compat-capture.')) continue;
+    flags = scanPassEntryFlags(entry, flags);
+  }
+  const hasForwardOpaque = (flags & PASS_FLAG_FORWARD_OPAQUE) !== 0;
+  const hasDeferredDraw =
+    (flags & PASS_FLAG_DEFERRED_LIGHTING) !== 0 ||
+    ((flags & PASS_FLAG_GBUFFER) !== 0 && !hasForwardOpaque);
   const out: string[] = [];
-  if (options?.gpuDriven === true && stripped.length > 0) {
+  if (options?.gpuDriven === true && (flags & PASS_FLAG_HAS_SEGMENT) !== 0) {
     out.push('gpu-driven.view-selection');
   }
-  for (let i = 0; i < stripped.length; i++) {
-    const name = stripped[i] as string;
-    if (pushMultiAliasCompatPass(out, name, flags)) continue;
-    const normalized =
-      resolveContextCompatPassName(name, flags) ?? COMPAT_PASS_NAME_ALIASES[name] ?? name;
-    if (normalized !== 'gpu-driven.view-selection') {
-      out.push(normalized);
-    }
+  for (let i = 0; i < rawPasses.length; i++) {
+    const entry = rawPasses[i];
+    if (entry === undefined || entry.startsWith('__compat-capture.')) continue;
+    emitPassEntry(out, entry, flags);
   }
-  if (flags.hasForwardOpaque && !out.includes('forward-display-draws')) {
+  if (hasForwardOpaque && !out.includes('forward-display-draws')) {
     out.push('forward-display-draws');
   }
-  if (flags.hasDeferredDraw && !out.includes('deferred-display-draws')) {
+  if (hasDeferredDraw && !out.includes('deferred-display-draws')) {
     out.push('deferred-display-draws');
   }
-  if (!out.includes('main') && (flags.hasForwardOpaque || flags.hasDeferredDraw)) {
+  if (!out.includes('main') && (hasForwardOpaque || hasDeferredDraw)) {
     out.push('main');
   }
   return out;
@@ -1760,42 +1810,104 @@ export async function resolveObservedDomainBuffers(
   return ok(observations);
 }
 
-/** One native display frame may run concurrently with the next game update.
- * The next draw joins before touching shared frame state. The timer covers a
- * last frame with no successor (idle, paused, or a one-shot draw). */
-export function trackDisplaySubmission(
-  submission: PendingFrameSubmission,
-  onFailure?: (error: RenderError) => void,
-) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let result: Result<void, RenderError> | undefined;
-  let settle!: (r: Result<void, RenderError>) => void;
-  const completed = new Promise<Result<void, RenderError>>((resolve) => {
-    settle = resolve;
-  });
-  const finish = (wait: boolean): Result<void, RenderError> | undefined => {
-    if (result !== undefined) return result;
+function pollDisplaySubmissionTracker(tracker: DisplaySubmissionTracker): void {
+  tracker.poll();
+}
+
+class DisplaySubmissionTracker {
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private result: Result<void, RenderError> | undefined;
+  private submission: PendingFrameSubmission | undefined;
+  private onFailure: ((error: RenderError) => void) | undefined;
+  private settledListener: (() => void) | undefined;
+  private settle: ((r: Result<void, RenderError>) => void) | undefined;
+  readonly completed: Promise<Result<void, RenderError>>;
+
+  constructor(
+    submission: PendingFrameSubmission,
+    onFailure: ((error: RenderError) => void) | undefined,
+    onSettled: (() => void) | undefined,
+  ) {
+    this.submission = submission;
+    this.onFailure = onFailure;
+    this.settledListener = onSettled;
+    this.completed = new Promise<Result<void, RenderError>>((resolve) => {
+      this.settle = resolve;
+    });
+    this.timer = setTimeout(pollDisplaySubmissionTracker, 8, this);
+  }
+
+  private finalize(
+    next: Result<void, RenderError>,
+    notifyFailure: boolean,
+  ): Result<void, RenderError> {
+    this.result = next;
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    const listener = this.settledListener;
+    const onFailure = this.onFailure;
+    const settle = this.settle;
+    // Release external references before invoking callbacks so retaining the
+    // tracker or bound methods never prolongs submission or listener lifetimes.
+    this.submission = undefined;
+    this.onFailure = undefined;
+    this.settledListener = undefined;
+    this.settle = undefined;
+    listener?.();
+    settle?.(next);
+    if (notifyFailure && !next.ok) onFailure?.(next.error);
+    return next;
+  }
+
+  private finish(wait: boolean): Result<void, RenderError> | undefined {
+    if (this.result !== undefined) return this.result;
+    const submission = this.submission;
+    if (submission === undefined) return this.result;
+    let next: Result<void, RenderError>;
     try {
       const frame = submission.finish(wait);
       if (frame === undefined) {
         if (!wait) return undefined;
         throw new Error('The native render thread did not return a frame receipt');
       }
-      result = frame.ok ? ok(undefined) : err(makeKernelCompatError(frame.error.message));
+      next = frame.ok ? ok(undefined) : err(makeKernelCompatError(frame.error.message));
     } catch (cause) {
-      result = err(makeKernelCompatError(cause instanceof Error ? cause.message : String(cause)));
+      next = err(makeKernelCompatError(cause instanceof Error ? cause.message : String(cause)));
     }
-    if (timer !== undefined) clearTimeout(timer);
-    settle(result);
-    if (!result.ok) onFailure?.(result.error);
-    return result;
+    return this.finalize(next, true);
+  }
+
+  poll(): void {
+    this.timer = undefined;
+    if (!this.finish(false)) {
+      this.timer = setTimeout(pollDisplaySubmissionTracker, 4, this);
+    }
+  }
+
+  readonly drain = (): Result<void, RenderError> | undefined => this.finish(true);
+
+  readonly abort = (error: RenderError): void => {
+    if (this.result !== undefined) return;
+    this.finalize(err(error), false);
   };
-  const poll = () => {
-    timer = undefined;
-    if (!finish(false)) timer = setTimeout(poll, 4);
+
+  readonly onSettled = (listener: () => void): void => {
+    if (this.result !== undefined) listener();
+    else this.settledListener = listener;
   };
-  timer = setTimeout(poll, 8);
-  return { completed, drain: () => finish(true) };
+}
+
+/** One native display frame may run concurrently with the next game update.
+ * The next draw joins before touching shared frame state. The timer covers a
+ * last frame with no successor (idle, paused, or a one-shot draw). */
+export function trackDisplaySubmission(
+  submission: PendingFrameSubmission,
+  onFailure?: (error: RenderError) => void,
+  onSettled?: () => void,
+) {
+  return new DisplaySubmissionTracker(submission, onFailure, onSettled);
 }
 
 export function createSubmissionCompletion(
@@ -1809,7 +1921,9 @@ export function createSubmissionCompletion(
   );
 }
 
-export function resolveCompatBackendId(kernelRenderer: KernelRuntimeRenderer): string {
+export function resolveCompatBackendId(
+  kernelRenderer: KernelRuntimeRenderer,
+): 'wgpu-webgl2' | 'webgpu' {
   return kernelRenderer.backendKind === 'wgpu-webgl2' ? 'wgpu-webgl2' : 'webgpu';
 }
 
@@ -1861,23 +1975,86 @@ function isStandardProfileGtaoSuppressed(
   );
 }
 
+export function disableGtaoIfActive(host: KernelRenderHost, gtaoState: CompatGtaoState): void {
+  if (gtaoState.installed && gtaoState.active) {
+    host.setFeatureEnabled('kernel.gtao', false);
+    gtaoState.active = false;
+  }
+  gtaoState.historyFrames = 0;
+}
+
+function isGtaoPrepassOrQualitySuppressed(profile: RenderProfile): boolean {
+  const prepassDisabled =
+    profile.renderPath !== 'deferred' &&
+    (profile.forwardPrepass === false || profile.directOutput === true);
+  return prepassDisabled || !qualityAllowsAmbientOcclusion(profile.quality);
+}
+
+function isDisabledProfileAoSuppressed(
+  world: World | undefined,
+  profile: RenderProfile,
+  preResolvedAo: ReturnType<typeof readEffectiveAmbientOcclusion> | undefined,
+): boolean {
+  if (preResolvedAo !== undefined || profile.ambientOcclusion?.enabled !== false) return false;
+  const ecsAo = queryEcsAmbientOcclusion(world, true);
+  return ecsAo === undefined || ecsAo.enabled === false;
+}
+
+function recordGtaoFrameHistory(
+  world: World | undefined,
+  profile: RenderProfile,
+  resolved: ReturnType<typeof readEffectiveAmbientOcclusion>,
+  gtaoState: CompatGtaoState,
+  isFrameSubmission: boolean,
+  shouldEnable: boolean,
+): void {
+  if (!isFrameSubmission || !shouldEnable) {
+    if (!shouldEnable) gtaoState.historyFrames = 0;
+    return;
+  }
+  const paramsChanged =
+    gtaoState.lastWorld !== world ||
+    gtaoState.lastRenderPath !== profile.renderPath ||
+    gtaoState.lastIntensity !== resolved.intensity ||
+    gtaoState.lastQuality !== resolved.quality ||
+    gtaoState.lastRadius !== resolved.radius ||
+    gtaoState.lastSpatialFilter !== resolved.spatialFilter ||
+    gtaoState.lastExecution !== gtaoState.executionOverride ||
+    gtaoState.lastUseNormals !== resolved.useNormals ||
+    gtaoState.lastMethod !== resolved.method;
+  gtaoState.historyFrames = paramsChanged ? 1 : gtaoState.historyFrames + 1;
+  gtaoState.lastWorld = world;
+  gtaoState.lastRenderPath = profile.renderPath;
+  gtaoState.lastIntensity = resolved.intensity;
+  gtaoState.lastQuality = resolved.quality;
+  gtaoState.lastRadius = resolved.radius;
+  gtaoState.lastSpatialFilter = resolved.spatialFilter;
+  gtaoState.lastExecution = gtaoState.executionOverride;
+  gtaoState.lastUseNormals = resolved.useNormals;
+  gtaoState.lastMethod = resolved.method;
+}
+
 export function applyStandardProfileGtao(
   host: KernelRenderHost,
   profile: RenderProfile,
   gtaoState: CompatGtaoState,
   world?: World,
   isFrameSubmission = false,
+  preResolvedAo?: ReturnType<typeof readEffectiveAmbientOcclusion>,
 ): void {
+  if (
+    isGtaoPrepassOrQualitySuppressed(profile) ||
+    isDisabledProfileAoSuppressed(world, profile, preResolvedAo)
+  ) {
+    disableGtaoIfActive(host, gtaoState);
+    return;
+  }
   const ao = profile.ambientOcclusion;
-  const resolved = readEffectiveAmbientOcclusion(world, profile);
+  const resolved = preResolvedAo ?? readEffectiveAmbientOcclusion(world, profile);
   const ecsExplicit = resolved.ecsAo !== undefined;
-  const ecsEnabled = resolved.ecsAo !== undefined && resolved.ecsAo.enabled !== false;
+  const ecsEnabled = ecsExplicit && resolved.ecsAo?.enabled !== false;
   if (isStandardProfileGtaoSuppressed(profile, resolved, ecsEnabled, ecsExplicit)) {
-    if (gtaoState.installed && gtaoState.active) {
-      host.setFeatureEnabled('kernel.gtao', false);
-      gtaoState.active = false;
-    }
-    gtaoState.historyFrames = 0;
+    disableGtaoIfActive(host, gtaoState);
     return;
   }
   const hasExplicitTuning =
@@ -1931,30 +2108,273 @@ export function applyStandardProfileGtao(
     }
   }
 
-  if (isFrameSubmission && shouldEnable) {
-    const paramsChanged =
-      gtaoState.lastWorld !== world ||
-      gtaoState.lastRenderPath !== profile.renderPath ||
-      gtaoState.lastIntensity !== resolved.intensity ||
-      gtaoState.lastQuality !== resolved.quality ||
-      gtaoState.lastRadius !== resolved.radius ||
-      gtaoState.lastSpatialFilter !== resolved.spatialFilter ||
-      gtaoState.lastExecution !== gtaoState.executionOverride ||
-      gtaoState.lastUseNormals !== resolved.useNormals ||
-      gtaoState.lastMethod !== resolved.method;
-    gtaoState.historyFrames = paramsChanged ? 1 : gtaoState.historyFrames + 1;
-    gtaoState.lastWorld = world;
-    gtaoState.lastRenderPath = profile.renderPath;
-    gtaoState.lastIntensity = resolved.intensity;
-    gtaoState.lastQuality = resolved.quality;
-    gtaoState.lastRadius = resolved.radius;
-    gtaoState.lastSpatialFilter = resolved.spatialFilter;
-    gtaoState.lastExecution = gtaoState.executionOverride;
-    gtaoState.lastUseNormals = resolved.useNormals;
-    gtaoState.lastMethod = resolved.method;
-  } else if (!shouldEnable) {
-    gtaoState.historyFrames = 0;
+  recordGtaoFrameHistory(world, profile, resolved, gtaoState, isFrameSubmission, shouldEnable);
+}
+
+type MutableKernelRenderWorldOptions = {
+  -readonly [K in keyof KernelRenderWorldOptions]: KernelRenderWorldOptions[K];
+};
+
+function assignCompatProfileSubmitOptions(
+  submitOpts: MutableKernelRenderWorldOptions,
+  profile: RenderProfile,
+  isDeferred: boolean,
+  hasCompactChannels: boolean,
+): void {
+  if (profile.lightCount !== undefined) submitOpts.maxLocalLights = profile.lightCount;
+  if (profile.subsurfaceQuality !== undefined) {
+    submitOpts.subsurfaceQuality = profile.subsurfaceQuality;
   }
+  if (isDeferred && profile.visibleSurface === true) submitOpts.visibleSurface = true;
+  if (isDeferred && profile.gbufferFormat === 'default') {
+    submitOpts.compactGbuffer = true;
+    if (hasCompactChannels) submitOpts.compactGbufferChannels = true;
+  }
+  if (profile.visibilityBuffer === true) submitOpts.visibilityBuffer = true;
+  if (profile.clusterLod !== undefined) submitOpts.clusterLod = profile.clusterLod;
+  if (isDeferred && profile.deferredDirectionalShadowReceiver === 'projected') {
+    submitOpts.projectedDirectionalShadow = true;
+  }
+}
+
+function assignCompatPassSubmitOptions(
+  submitOpts: MutableKernelRenderWorldOptions,
+  params: {
+    readonly sceneHdrFormat: KernelRenderWorldOptions['sceneHdrFormat'];
+    readonly geometryLane: KernelRenderWorldOptions['geometryLane'];
+    readonly forwardInlineSsr: KernelRenderWorldOptions['forwardInlineSsr'];
+    readonly forwardFullDepthSsao: KernelRenderWorldOptions['forwardFullDepthSsao'];
+    readonly deferredAo: KernelRenderWorldOptions['deferredAo'];
+    readonly deferredSsr: KernelRenderWorldOptions['deferredSsr'];
+    readonly forwardScreenShadow: KernelRenderWorldOptions['forwardScreenShadow'];
+  },
+  premultipliedAlpha: boolean | undefined,
+): void {
+  if (params.sceneHdrFormat !== undefined) submitOpts.sceneHdrFormat = params.sceneHdrFormat;
+  if (params.forwardInlineSsr !== undefined) submitOpts.forwardInlineSsr = params.forwardInlineSsr;
+  if (params.forwardFullDepthSsao !== undefined) {
+    submitOpts.forwardFullDepthSsao = params.forwardFullDepthSsao;
+  }
+  if (params.geometryLane !== undefined) submitOpts.geometryLane = params.geometryLane;
+  if (params.deferredAo !== undefined) submitOpts.deferredAo = params.deferredAo;
+  if (params.deferredSsr !== undefined) submitOpts.deferredSsr = params.deferredSsr;
+  if (params.forwardScreenShadow !== undefined) {
+    submitOpts.forwardScreenShadow = params.forwardScreenShadow;
+  }
+  if (premultipliedAlpha !== undefined) {
+    submitOpts.premultipliedAlpha = premultipliedAlpha;
+  }
+}
+
+function assignCompatOptionalSubmitInputs(
+  submitOpts: MutableKernelRenderWorldOptions,
+  params: {
+    readonly onCameraExtracted: KernelRenderWorldOptions['onCameraExtracted'];
+    readonly cameraEntity: KernelRenderWorldOptions['cameraEntity'];
+    readonly displayCameraViews: KernelRenderWorldOptions['displayCameraViews'];
+    readonly lightFunctionCameraPositions: KernelRenderWorldOptions['lightFunctionCameraPositions'];
+    readonly ticketSet: ReceiptReadbackTicketSet | undefined;
+    readonly snapshotCopies: KernelRenderWorldOptions['snapshotCopies'];
+    readonly extraReadbacks: KernelRenderWorldOptions['extraReadbacks'];
+  },
+): void {
+  if (params.onCameraExtracted !== undefined) {
+    submitOpts.onCameraExtracted = params.onCameraExtracted;
+  }
+  if (params.cameraEntity !== undefined) submitOpts.cameraEntity = params.cameraEntity;
+  if (params.displayCameraViews !== undefined) {
+    submitOpts.displayCameraViews = params.displayCameraViews;
+  }
+  if (params.lightFunctionCameraPositions !== undefined) {
+    submitOpts.lightFunctionCameraPositions = params.lightFunctionCameraPositions;
+  }
+  if (params.ticketSet !== undefined) {
+    const t = params.ticketSet;
+    if (t.displayTicketId !== undefined) submitOpts.readbackTicketId = t.displayTicketId;
+    if (t.hdrTicketId !== undefined) submitOpts.hdrReadbackTicketId = t.hdrTicketId;
+    if (t.ldrTicketId !== undefined) submitOpts.ldrReadbackTicketId = t.ldrTicketId;
+    if (t.visibleSurfaceTicketId !== undefined) {
+      submitOpts.visibleSurfaceReadbackTicketId = t.visibleSurfaceTicketId;
+    }
+    if (t.geometryRoutingTicketId !== undefined) {
+      submitOpts.geometryRoutingReadbackTicketId = t.geometryRoutingTicketId;
+    }
+  }
+  if (params.snapshotCopies !== undefined) submitOpts.snapshotCopies = params.snapshotCopies;
+  if (params.extraReadbacks !== undefined) submitOpts.extraReadbacks = params.extraReadbacks;
+}
+
+export function buildCompatSubmitWorldOptions(params: {
+  readonly width: number;
+  readonly height: number;
+  readonly deviceGeneration: number;
+  readonly deltaSeconds: number;
+  readonly elapsedSeconds: number;
+  readonly frameId: number;
+  readonly onCameraExtracted: KernelRenderWorldOptions['onCameraExtracted'];
+  readonly cameraEntity: KernelRenderWorldOptions['cameraEntity'];
+  readonly displayCameraViews: KernelRenderWorldOptions['displayCameraViews'];
+  readonly lightFunctionCameraPositions: KernelRenderWorldOptions['lightFunctionCameraPositions'];
+  readonly profile: RenderProfile;
+  readonly maxRenderShortSide: number | undefined;
+  readonly activeDrsScale: number;
+  readonly isDeferred: boolean;
+  readonly hasCompactChannels: boolean;
+  readonly sceneHdrFormat: KernelRenderWorldOptions['sceneHdrFormat'];
+  readonly geometryLane: KernelRenderWorldOptions['geometryLane'];
+  readonly forwardInlineSsr: KernelRenderWorldOptions['forwardInlineSsr'];
+  readonly forwardFullDepthSsao: KernelRenderWorldOptions['forwardFullDepthSsao'];
+  readonly deferredAo: KernelRenderWorldOptions['deferredAo'];
+  readonly deferredSsr: KernelRenderWorldOptions['deferredSsr'];
+  readonly forwardScreenShadow: KernelRenderWorldOptions['forwardScreenShadow'];
+  readonly ticketSet: ReceiptReadbackTicketSet | undefined;
+  readonly outputPolicy: StandardCompatOutputPolicy;
+  readonly outputColorSpace: OutputColorSpace;
+  readonly snapshotCopies: KernelRenderWorldOptions['snapshotCopies'];
+  readonly extraReadbacks: KernelRenderWorldOptions['extraReadbacks'];
+}): KernelRenderWorldOptions {
+  const { profile, outputPolicy } = params;
+  const outputContract = resolveEffectiveOutputContract(outputPolicy, profile);
+  const scaleCap = profile.quality?.sceneShortSide ?? params.maxRenderShortSide ?? 0;
+  const capScale = scaleCap > 0 ? scaleCap / Math.min(params.width, params.height) : 1;
+  const effectiveScale = Math.min(
+    params.activeDrsScale,
+    profile.quality?.resolutionScale ?? 1,
+    capScale,
+  );
+  const submitOpts: MutableKernelRenderWorldOptions = {
+    width: params.width,
+    height: params.height,
+    deviceGeneration: params.deviceGeneration,
+    deltaSeconds: params.deltaSeconds,
+    elapsedSeconds: params.elapsedSeconds,
+    frameId: params.frameId,
+    renderPath: profile.renderPath,
+    forwardPrepass: profile.forwardPrepass,
+    directOutput: profile.directOutput,
+    ibl: profile.ibl,
+    virtualShadowMap: profile.virtualShadowMap,
+    renderScale: effectiveScale >= 0.999 ? 1 : effectiveScale,
+    outputColorSpace: params.outputColorSpace,
+    portableOutputContract: outputContract === 'standard-output-v1',
+    outputDither: outputPolicy.outputDither,
+    outputContract,
+    contactShadows: profile.contactShadows,
+  };
+  assignCompatOptionalSubmitInputs(submitOpts, params);
+  if (effectiveScale < 0.999 && scaleCap > 0 && effectiveScale === capScale) {
+    submitOpts.fixedSceneScale = true;
+  }
+  assignCompatProfileSubmitOptions(
+    submitOpts,
+    profile,
+    params.isDeferred,
+    params.hasCompactChannels,
+  );
+  assignCompatPassSubmitOptions(submitOpts, params, outputPolicy.premultipliedAlpha);
+  return submitOpts;
+}
+
+export function buildCompatSubmittedFrameReceipt<TMapping>(params: {
+  readonly frameId: number;
+  readonly deviceGeneration: number;
+  readonly backendId: 'wgpu-webgl2' | 'webgpu';
+  readonly graphGeneration: number;
+  readonly configurationRevision: number | undefined;
+  readonly presentation: FrameReceipt['presentation'];
+  readonly completed: FrameReceipt['completed'];
+  readonly coldVolumePending: boolean;
+  readonly domains: readonly CompatObservationDomain[] | undefined;
+  readonly mapping: TMapping | undefined;
+  readonly shadowWorkload: FrameReceipt['shadowWorkload'];
+  readonly editorAssistance: FrameReceipt['editorAssistance'];
+}): FrameReceipt {
+  const receipt: {
+    -readonly [K in keyof FrameReceipt]: FrameReceipt[K];
+  } & { displayMapping?: TMapping } = {
+    frameId: params.frameId,
+    deviceGeneration: params.deviceGeneration,
+    backendId: params.backendId,
+    graphGeneration: params.graphGeneration,
+    presentation: params.presentation,
+    completed: params.completed,
+  };
+  if (params.configurationRevision !== undefined) {
+    receipt.configurationRevision = params.configurationRevision;
+  }
+  if (params.coldVolumePending) {
+    // Runtime compat code predates the narrower render-kernel union; keep the existing wire value.
+    receipt.presentationPendingReason = Object.freeze({
+      code: 'feature-pipeline-preparation' as const,
+      pass: 'volumetric-fog' as const,
+    }) as unknown as NonNullable<FrameReceipt['presentationPendingReason']>;
+    receipt.preparationCompleted = Promise.resolve(ok(undefined));
+  }
+  if (params.domains !== undefined) receipt.observationDomains = params.domains;
+  if (params.mapping !== undefined) receipt.displayMapping = params.mapping;
+  if (params.shadowWorkload !== undefined) receipt.shadowWorkload = params.shadowWorkload;
+  if (params.editorAssistance !== undefined) receipt.editorAssistance = params.editorAssistance;
+  return receipt;
+}
+
+export function buildCompatScreenAoSubmitPayload(
+  resolved: ReturnType<typeof readEffectiveAmbientOcclusion>,
+  executionOverride: CompatGtaoState['executionOverride'],
+) {
+  return {
+    enabled: true as const,
+    method: resolved.method,
+    radius: resolved.radius,
+    intensity: resolved.intensity,
+    power: resolved.power,
+    bias: resolved.bias,
+    fadeDistance: resolved.fadeDistance,
+    fadeRadius: resolved.fadeRadius,
+    radiusInWorldSpace: resolved.radiusInWorldSpace,
+    mipBlend: resolved.mipBlend,
+    mipScale: resolved.mipScale,
+    mipThreshold: resolved.mipThreshold,
+    mipLevelFactor: resolved.mipLevelFactor,
+    levels: resolved.levels,
+    qualityPermutation: resolved.qualityPermutation,
+    spatialFilter: resolved.spatialFilter,
+    temporalFilter: resolved.temporalFilter,
+    downsample: resolved.downsample,
+    useNormals: resolved.useNormals,
+    execution: executionOverride,
+    falloffEnd: resolved.falloffEnd,
+    thicknessBlend: resolved.thicknessBlend,
+    numAngles: resolved.numAngles,
+    filterWidth: resolved.filterWidth,
+    temporalBlendWeight: resolved.temporalBlendWeight,
+  };
+}
+
+export function buildCompatForwardScreenShadowOption(
+  renderTargetWorld: World,
+  profile: RenderProfile,
+  eligible: boolean,
+  forwardAoActive: boolean,
+  forwardAoResolved: ReturnType<typeof readEffectiveAmbientOcclusion> | undefined,
+  pointShadowsPublished: boolean,
+) {
+  if (!eligible || profile.directOutput === true) {
+    return undefined;
+  }
+  return {
+    enabled: true,
+    ambientOcclusion: forwardAoActive,
+    aoRadius: forwardAoResolved?.radius ?? 2.0,
+    aoBias: forwardAoResolved?.bias ?? 3.0,
+    aoIntensity: forwardAoResolved?.intensity ?? 0.5,
+    aoStrength: worldHasIndirectAmbientSource(renderTargetWorld) ? 1.0 : 0.0,
+    gatherSpot:
+      (profile as { readonly forwardShadowSpotFilter?: string }).forwardShadowSpotFilter ===
+      'gather',
+    viewFade:
+      (profile as { readonly forwardShadowViewFade?: boolean }).forwardShadowViewFade === true,
+    pointShadowsPublished,
+  };
 }
 
 export function submitOffscreenTargetPasses(
@@ -2402,4 +2822,27 @@ export function buildClusterWorkObservationTrace(params: {
       : { graphTargetCopy: params.lastGraphTargetCopy }),
   });
   return { trace, nextLocalLightFingerprint, nextClusterTransportGen };
+}
+
+export async function applyInitialRenderPlugins(
+  slots: RenderPluginSlotRegistry,
+  options: {
+    readonly renderPlugins?: readonly Plugin[] | undefined;
+    readonly targetCapabilities?: readonly TargetCapability[] | undefined;
+  },
+): Promise<void> {
+  if (options.renderPlugins === undefined) return;
+  const pending = options.renderPlugins.filter((plugin) => {
+    const id = readPluginDescriptor(plugin)?.id;
+    return id === undefined || !slots.hasPlugin(id);
+  });
+  if (pending.length === 0) return;
+  const ctx = new Context();
+  slots.attachPluginContext(ctx);
+  await ctx.plugin(renderKernelPlugin(slots));
+  await mountPlugins(
+    ctx,
+    pending,
+    options.targetCapabilities ?? DEFAULT_BROWSER_TARGET_CAPABILITIES,
+  );
 }

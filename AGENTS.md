@@ -59,6 +59,6 @@ Use the [ForgeAX Engine principles](PRINCIPLES.md) for scope decisions. Compare 
 | Asset authoring / publication | [Asset authority schema](schemas/asset-authority.schema.json), Pack README and [Pack & AssetRegistry feature docs](packages/pack/features/pack-pipeline.md) |
 | Engine package / npm release | [Release contract](packages/engine/RELEASING.md). Promotion consumes sealed Candidate bytes and never rebuilds or pre-creates version tags |
 | Public Engine source | A checkout marked `.forgeax-public-distribution` builds with checked-in WASM and `pnpm build:engine` without private assets or submodules. See [source setup](README.md#get-started) |
-| View and tool integration | [View checkout](scripts/ci/prepare-view-checkout.mjs) uses a pinned gitlink. Runtime packages do not depend on View or React |
+| View and tool integration | `tools/view` lives directly in this monorepo. Runtime packages do not depend on View or React |
 | Game / CLI work | [DevKit CLI feature doc](packages/devkit/features/devkit-cli-workflow.md); `forgeax` is the public entry, required templates target a directory outside the Engine installation |
 | Build setup, commands and test naming | [Setup](README.md#get-started), [workspace scripts](package.json), [test layout](scripts/check-test-layout.mjs) and [CI operations](scripts/ci/README.md) |

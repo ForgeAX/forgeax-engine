@@ -30,9 +30,10 @@
     "@forgeax/engine-geometry": "workspace:*",
     "@forgeax/engine-import": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
+    "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
-    "three": "0.187.0",
-    "linkedom": "0.18.13"
+    "linkedom": "0.18.13",
+    "three": "0.187.0"
   },
   "devDependencies": {
     "@forgeax/engine-gltf": "workspace:*",

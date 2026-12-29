@@ -1,5 +1,6 @@
 import { World } from '@forgeax/engine-ecs';
 import type { FrameReceipt } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import {
@@ -15,6 +16,7 @@ const FRAMES = 60;
 async function renderMovingScene(options: CreateKernelCompatRendererOptions) {
   const created = await createKernelCompatRenderer(null, {
     ...options,
+    renderPlugins: [standard3dBrowserPlugin()],
     width: SIZE,
     height: SIZE,
   });

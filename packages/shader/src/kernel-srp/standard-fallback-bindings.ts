@@ -1,3 +1,5 @@
+import { UNIFORM_DFG_SAMPLER, UNIFORM_DFG_TEXTURE } from '../kernel/forward-dfg.js';
+import { uniformUsesFittedDfg } from '../kernel/forward-pass-variant.js';
 import {
   StandardMaterialTextureSlot as Slot,
   STANDARD_MATERIAL_CORE_TIER0_MASK,
@@ -54,6 +56,12 @@ export function bindFallbackMaterialSlots(
       variantFlags,
       whiteTex,
     );
+  if (uniformUsesFittedDfg(variantFlags)) {
+    const texture = frame.getForwardDfgLut?.();
+    if (!texture) throw new Error('Uniform Forward DFG was retired during preparation');
+    builder.bindTexture(UNIFORM_DFG_TEXTURE, texture);
+    builder.bindSampler(UNIFORM_DFG_SAMPLER, frame.postSampler);
+  }
 }
 
 function bindUniformCoat(

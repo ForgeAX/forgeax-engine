@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
@@ -45,6 +46,7 @@ it.each(
   const recording = kernelDeviceRecorder();
   const host = renderValue(
     await createKernelCompatRenderer(canvas as unknown as HTMLCanvasElement, {
+      renderPlugins: [standard3dBrowserPlugin()],
       gpuDeviceObserver: recording.observer,
       standardProfile: {
         ...DEFAULT_STANDARD_PROFILE,

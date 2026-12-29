@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { REFLECTION_PROBE_TABLE_UNIFORM_BYTES } from '../core-index.js';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import { Materials } from '../host-bridge/contracts/materials.js';
 import { KernelCustomSurfaceSync } from '../host-bridge/custom-surface-sync.js';
 import { packPlanarReflectionUniform } from '../host-bridge/reflection-sync.js';
@@ -14,6 +15,7 @@ import {
   TEXTURE_FORMAT_RGBA8_UNORM,
   TEXTURE_FORMAT_RGBA16_FLOAT,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const QUAD_VERTS = packKernelMeshVertices(
@@ -89,6 +91,7 @@ describe('Stream 3 Dawn GPU end-to-end verification (glass, transmission, rough 
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const size = 48;
@@ -214,6 +217,7 @@ describe('Stream 3 Dawn GPU end-to-end verification (glass, transmission, rough 
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const size = 48;
@@ -305,6 +309,7 @@ describe('Stream 3 Dawn GPU end-to-end verification (glass, transmission, rough 
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const w = 96;
@@ -503,6 +508,7 @@ describe('Stream 3 Dawn GPU end-to-end verification (glass, transmission, rough 
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const size = 48;
@@ -647,6 +653,7 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const w = 96;
@@ -901,6 +908,7 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const size = 48;

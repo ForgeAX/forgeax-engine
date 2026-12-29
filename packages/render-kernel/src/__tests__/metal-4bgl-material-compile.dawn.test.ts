@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
-  createFroxelVolumetricFogFeature,
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
   kernelMat4Multiply,
@@ -8,6 +8,8 @@ import {
   packKernelMeshVertices,
   TEXTURE_FORMAT_RGBA8_UNORM,
 } from '../index.js';
+import { createFroxelVolumetricFogFeature } from '../pipeline/features/froxel-volumetric-fog-feature.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const QUAD_VERTS = packKernelMeshVertices(
@@ -49,6 +51,7 @@ describe('4-BGL material PSO compilation with 3D volumetric fog (Dawn GPU)', () 
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
 
     try {
       const size = 64;
@@ -171,6 +174,7 @@ describe('4-BGL material PSO compilation with 3D volumetric fog (Dawn GPU)', () 
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const size = 64;
     const vol = createFroxelVolumetricFogFeature(kernel.assets, {
       hdrFormat: 'rgba16float',

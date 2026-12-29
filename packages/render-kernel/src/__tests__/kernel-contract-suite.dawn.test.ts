@@ -7,6 +7,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
   buildKernel4BglCustomSurfaceWgsl,
   type KernelAssetApi,
@@ -20,6 +21,7 @@ import {
   TEXTURE_FORMAT_RGBA8_UNORM,
   type TextureFormatCode,
 } from '../index.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 interface ContractBackendHarness {
@@ -398,6 +400,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       try {
         const shader = h.assets
           .registerShaderProgram({
@@ -516,6 +519,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       try {
         const size = 64;
         const storageData = new Float32Array([0.0, 1.0, 1.0, 1.0]); // Cyan

@@ -7,6 +7,7 @@ import {
   type RecorderSession,
   validateRecorderLimits,
 } from './recorder.js';
+import { createScheduleRunObserver, schedulePhaseCatalog } from './schedule.js';
 import type {
   ProfileAllocationReport,
   ProfileCapture,
@@ -43,6 +44,8 @@ export interface Profiler {
   ): () => void;
   /** Time only the synchronous callback body; never the receipt Promise wait. */
   observeReceiptCompletion<T>(receipt: ProfileReceiptCompletionIdentity, callback: () => T): T;
+  readonly schedulePhaseCatalog?: typeof schedulePhaseCatalog;
+  readonly createScheduleRunObserver?: typeof createScheduleRunObserver;
   readonly phaseCatalog: RecorderPhaseCatalog;
 }
 
@@ -74,6 +77,8 @@ export function createProfiler(options: ProfilerOptions = {}): Profiler {
   let catalogRevision = 0;
 
   return {
+    schedulePhaseCatalog,
+    createScheduleRunObserver,
     registerPhaseCatalog(source, phases, dynamicPhases) {
       if (registeredSources.has(source)) {
         return {

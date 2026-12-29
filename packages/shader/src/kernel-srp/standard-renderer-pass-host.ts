@@ -76,16 +76,13 @@ export interface StandardRendererPassHost<TGraphCache = unknown> {
   readonly customScreenShadowQueueList: NonNullable<
     KernelStandardPipelineFrame['customScreenShadowQueues']
   >;
-  readonly customGBufferQueueList: readonly {
-    readonly queue: number;
-    readonly shaderId: ShaderProgramId;
-    readonly skinned?: boolean | undefined;
-  }[];
-  readonly customCardCaptureQueueList: readonly {
-    readonly queue: number;
-    readonly shaderId: ShaderProgramId;
-  }[];
+  readonly customGBufferQueueList: NonNullable<KernelStandardPipelineFrame['customGBufferQueues']>;
+  readonly customCardCaptureQueueList: NonNullable<
+    KernelStandardPipelineFrame['customCardCaptureQueues']
+  >;
   readonly customHitEvalMaterials: readonly LumenCustomHitMaterialEntry[];
+  readonly resolveShaderForPass: NonNullable<KernelStandardPipelineFrame['resolveShaderForPass']>;
+  readonly waterSlwLumenPrepassShaderKey?: KernelResourceKey | undefined;
   readonly waterSlwLumenPrepassShaderId?: ShaderProgramId | undefined;
   readonly uiDynamicTexId: DynamicTextureId | undefined;
   readonly uiOverlayActive: boolean;
@@ -136,7 +133,7 @@ export interface StandardRendererPassHost<TGraphCache = unknown> {
   ): import('./visibility-buffer/vb-controller.js').PreparedVisibilityViewPlan | undefined;
   capturePendingVirtualShadowBounds(
     virtualShadowMap: KernelStandardFrameInput['virtualShadowMap'],
-  ): void;
+  ): { readonly staticCasterCount: number; readonly dynamicCasterCount: number } | undefined;
   prepareVirtualShadowMapForTopology(
     input: Omit<KernelStandardFrameInput, 'objects'>,
     topology: import('./standard-graph-passes.js').KernelStandardGraphTopology,
@@ -144,9 +141,11 @@ export interface StandardRendererPassHost<TGraphCache = unknown> {
     height: number,
     shadowLightIdx: number,
     hasContactShadow: boolean,
-  ): ReturnType<
-    import('./virtual-shadow-map/vsm-renderer-bridge.js').RendererVirtualShadowMapState['prepareFromPassHost']
-  >;
+  ):
+    | ReturnType<
+        import('./virtual-shadow-map/vsm-renderer-bridge.js').RendererVirtualShadowMapState['prepareFromPassHost']
+      >
+    | undefined;
   syncOcclusionCullingFrame(
     input: Omit<KernelStandardFrameInput, 'objects'>,
     active: boolean,

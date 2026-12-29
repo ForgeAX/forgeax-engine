@@ -1,7 +1,7 @@
 import type { UiGpuFrame } from '@forgeax/engine-types';
 import { parseHtmlAuthoring } from '@forgeax/engine-ui/authoring';
 import { bumpCanvasMeasureTextFontEpoch, type NativeCanvas2DConstructor } from './canvas2d.js';
-import { assertUiSupport, BlitzDocument, UiElement } from './dom.js';
+import { assertUiSupport, BlitzDocument, UiDomError, UiElement } from './dom.js';
 import { type BlitzDesktopInput, BlitzInput } from './input.js';
 import { ensureGlobalPath2D, NativePath2D } from './path2d.js';
 import { createResizeObservers } from './resize-observer.js';
@@ -42,6 +42,7 @@ export {
   NativePath2D,
   type Path2DTarget,
 } from './path2d.js';
+export { uiBlitzPlugin } from './plugin.js';
 export { UiResourceError, type UiResources } from './resources.js';
 export type { UiWasmHost } from './wasm-host.js';
 
@@ -397,6 +398,11 @@ function bindNativeZOrderCanvasTexture(
   }
 }
 
+function rectNumber(rect: Float64Array, index: number): number {
+  const value = rect[index];
+  return value === undefined ? 0 : value;
+}
+
 function syncSinglePromotedCanvas(
   dom: BlitzDocument,
   coreAny: PromotedCanvasCoreOps,
@@ -418,8 +424,13 @@ function syncSinglePromotedCanvas(
   if (existing === undefined && hiddenLayoutEpochs.get(el) === layoutEpoch) return undefined;
   const rect = resolvePromotedCanvasRect(coreAny, existing, batchedRects, layoutEpoch, el.coreId);
   if (!rect) return undefined;
-  const [x = 0, y = 0, width = 0, height = 0, borderRadius = 0, viewportWidth, viewportHeight] =
-    rect;
+  const x = rectNumber(rect, 0);
+  const y = rectNumber(rect, 1);
+  const width = rectNumber(rect, 2);
+  const height = rectNumber(rect, 3);
+  const borderRadius = rectNumber(rect, 4);
+  const viewportWidth = rect[5];
+  const viewportHeight = rect[6];
   if (width <= 0.5 || height <= 0.5) {
     if (borderRadius <= CANVAS_LAYER_INLINE_BORDER_RADIUS && dom.promotedCanvases.has(el)) {
       dom.promotedCanvases.delete(el);
@@ -661,7 +672,7 @@ function createFrameClockGate(
     Object.defineProperty(core, name, {
       configurable: true,
       writable: true,
-      value(this: unknown, ...args: unknown[]) {
+      value(this: unknown, a0?: unknown, a1?: unknown, a2?: unknown, a3?: unknown) {
         if (Number.isFinite(pendingClockMs) && pendingClockMs !== lastCoreTimeMs) {
           internalClockSync = true;
           try {
@@ -671,7 +682,24 @@ function createFrameClockGate(
           }
         }
         hostDirty = true;
-        return orig.apply(this, args);
+        // biome-ignore lint/complexity/noArguments: avoid rest-parameter array allocation on every native UI mutation.
+        switch (arguments.length) {
+          case 0:
+            return orig.call(this);
+          case 1:
+            return orig.call(this, a0);
+          case 2:
+            return orig.call(this, a0, a1);
+          case 3:
+            return orig.call(this, a0, a1, a2);
+          case 4:
+            return orig.call(this, a0, a1, a2, a3);
+          default: {
+            // biome-ignore lint/complexity/noArguments: fallback path for >4 native arguments.
+            const rest = Array.prototype.slice.call(arguments);
+            return orig.apply(this, rest);
+          }
+        }
       },
     });
   }
@@ -731,7 +759,12 @@ function createFrameClockGate(
       if (timeMs === lastCoreTimeMs) return;
       internalClockSync = true;
       try {
-        dom.read(operation, (kernel) => kernel.set_time(timeMs));
+        if (dom.isDisposed) throw new UiDomError(operation, 'UI document disposed');
+        try {
+          dom.core.set_time(timeMs);
+        } catch (cause) {
+          throw new UiDomError(operation, cause);
+        }
       } finally {
         internalClockSync = false;
       }
@@ -930,7 +963,10 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
         return false;
       }
       clockGate.syncCoreClock(dom, 'paintIntoKernel', timeMs);
-      const painted = dom.read('paintIntoKernel', (kernel) => {
+      if (dom.isDisposed) throw new UiDomError('paintIntoKernel', 'UI document disposed');
+      let painted = false;
+      try {
+        const kernel = dom.core;
         const k = kernel as unknown as {
           paint_into_kernel?: (
             target: unknown,
@@ -940,18 +976,18 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
           ) => boolean;
         };
         if (typeof k.paint_into_kernel === 'function') {
-          return k.paint_into_kernel(targetKernel, texId, revision, backdrop);
-        }
-        if (linked?.paintBlitzUi) {
+          painted = k.paint_into_kernel(targetKernel, texId, revision, backdrop);
+        } else if (linked?.paintBlitzUi) {
           const queued = linked.paintBlitzUi(kernel, texId, reset);
           if (queued) {
             lastPaintKernel = targetKernel;
             lastPaintTexture = texId;
           }
-          return queued;
+          painted = queued;
         }
-        return false;
-      });
+      } catch (cause) {
+        throw new UiDomError('paintIntoKernel', cause);
+      }
       clockGate.afterPaint();
       if (painted) {
         nativeZOrderCache.compositorDirty = true;

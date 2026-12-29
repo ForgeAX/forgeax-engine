@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { halfFloat } from '@forgeax/engine/math';
+import { compileShader, getShaderCompilerFingerprint } from '@forgeax/engine/shader-compiler';
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { encodePng } from '@forgeax/engine-image/png';
@@ -97,6 +98,51 @@ function intervals(frame) {
   );
 }
 
+// The lighting control uses constant extinction. Compile its Volume program once
+// per fixture, before warmup, and pass the cooker's actual bytes to the decoder.
+async function cookPostCloud() {
+  const material = Materials.volume.cloud({
+    source: 'environment-cloud.wgsl',
+    parameters: { extinction: { kind: 'scalar', unit: 'm^-1', default: 0.03 * 0.4 } },
+    settings: { overrideAO: true, raymarchShadow: true, octaves: 2 },
+  });
+  const registry = new NativeCookerRegistry();
+  for (const cooker of createCloudCookers({
+    loadSource: async (_, path) => ({
+      path,
+      source: `fn evaluateVolume(ctx: VolumeContext, p: VolumeParameters, d: vec4f) -> VolumeSample {
+        return VolumeSample(vec3f(p.extinction), vec3f(1.0), vec3f(0.0), 1.0);
+      }`,
+    }),
+    compilerIdentity: async () => value(await getShaderCompilerFingerprint()),
+    compile: (source, id, defines) => compileShader(source, { id, defines }),
+  }))
+    registry.register(cooker);
+  const draft = value(
+    await registry.runDraft(material.kind, {
+      guid: '019a50a5-0000-7000-8000-000000000004',
+      sourcePath: 'environment-cloud.pack.ts',
+      source: material.source,
+    }),
+  );
+  const artifacts = Object.fromEntries(
+    Object.entries(draft.artifacts).map(([path, { mediaType }]) => [path, { path, mediaType }]),
+  );
+  return value(
+    await cloudMaterialDecoder.decoder.decode({
+      envelope: {
+        guid: draft.guid,
+        kind: material.kind,
+        payload: draft.payload,
+        refs: draft.refs,
+        artifacts,
+      },
+      artifacts: { read: async ({ path }) => ok(draft.artifacts[path].bytes) },
+      signal: new AbortController().signal,
+    }),
+  );
+}
+
 async function fixture(width, height, capture = false) {
   console.log(`[post-processing] initializing ${width}x${height} capture=${capture}`);
   let surface, surfaceDevice, surfaceFormat;
@@ -133,51 +179,9 @@ async function fixture(width, height, capture = false) {
   );
   console.log(`[post-processing] renderer ready ${width}x${height}`);
   const { renderer, assets } = host;
-  const cloudCookers = new NativeCookerRegistry();
-  const unexpectedCloudCompile = async () => {
-    throw new Error('Uniform cloud preparation does not compile shaders');
-  };
-  for (const cooker of createCloudCookers({
-    loadSource: unexpectedCloudCompile,
-    compilerIdentity: unexpectedCloudCompile,
-    compile: unexpectedCloudCompile,
-  }))
-    cloudCookers.register(cooker);
-  const cloudDraft = (
-    await cloudCookers.runDraft('cloud-material', {
-      guid: '019a50a5-0000-7000-8000-000000000004',
-      sourcePath: 'environment-cloud.pack.ts',
-      source: {
-        version: 1,
-        model: {
-          kind: 'uniform',
-          sample: {
-            extinctionPerMeter: 0.00012,
-            albedo: [1, 1, 1],
-            emissivePerMeter: [0, 0, 0],
-            materialAO: 1,
-          },
-        },
-        parameters: {},
-      },
-    })
-  ).unwrap();
-  const uniformCloud = (
-    await cloudMaterialDecoder.decoder.decode({
-      envelope: {
-        guid: cloudDraft.guid,
-        kind: cloudDraft.payload.kind,
-        payload: cloudDraft.payload,
-        refs: cloudDraft.refs,
-        artifacts: {},
-      },
-      artifacts: { read: async () => ok(new Uint8Array()) },
-      signal: new AbortController().signal,
-    })
-  ).unwrap();
-
-  assets.installDecoder(cloudMaterialKind, cloudMaterialDecoder.decoder);
-  const cloudMaterial = assets.create(cloudMaterialKind, uniformCloud).unwrap();
+  const volume = await cookPostCloud();
+  const decoder = assets.installDecoder(cloudMaterialKind, cloudMaterialDecoder.decoder);
+  const cloudMaterial = value(assets.create(cloudMaterialKind, volume));
   const world = new World({ assets });
   const cube = assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
   const sphere = assets.create(createPrimitiveMesh('sphere').unwrap()).unwrap();
@@ -369,11 +373,8 @@ async function fixture(width, height, capture = false) {
           data: {
             material: cloudMaterial,
             bottomMeters: 2,
-            thicknessMeters: 3,
-            extinctionOverridePerMeter: 0.03 * 0.4,
+            thicknessMeters: 100, // Minimum supported shell thickness.
             viewSampleCountScale: { low: 0.5, medium: 1, high: 2 }[config.quality ?? 'medium'],
-            windOffsetMeters: config.wind ?? [0, 0, 0],
-            shadowExtentMeters: 100,
           },
         }),
       );
@@ -486,15 +487,33 @@ async function fixture(width, height, capture = false) {
     const tape = value(decodeTape(captured.bytes));
     const model = buildFrameModel(tape);
     const lifecycle = buildResourceLifecycle(tape);
+    const inspection = renderer.inspect();
+    const views = Object.values(inspection.cloudLayer ?? {});
+    assert.equal(views.length, 1, 'one submitted cloud view required');
+    const [cloudFacts] = views;
+    assert.ok(['compute', 'raster'].includes(cloudFacts.path));
+    assert.equal(cloudFacts.mode, 0);
+    assert.equal(cloudFacts.upsamplingMode, 4);
+    assert.ok(cloudFacts.historyUsed, 'captured Mode 0 must consume accepted history');
+    assert.equal(cloudFacts.cookIdentity, volume.cookIdentity);
+    const prefix = `history.kernel.volumetric-cloud:${cloudFacts.viewId}::cloud-`;
+    // Compute Mode 0 additionally reconstructs nearest-surface radiance.
+    const channels =
+      cloudFacts.path === 'compute' ? ['color', 'depth', 'closest'] : ['color', 'depth'];
+    const labels = channels.flatMap((channel) => [
+      `${prefix}${channel}.a`,
+      `${prefix}${channel}.b`,
+    ]);
     const cloudTextures = model.resources.filter(
       (resource) =>
         resource.kind === 'texture' &&
-        /^cloud-history-(radiance|transmittance|depth)-[ab]$/.test(
-          resource.descriptor?.desc?.label ?? '',
-        ) &&
+        resource.descriptor?.desc?.label?.startsWith('history.kernel.volumetric-cloud:') &&
         resource.lifecycle.state === 'live',
     );
-    assert.equal(cloudTextures.length, 6, 'one active cloud ping-pong MRT required');
+    assert.deepEqual(
+      cloudTextures.map((resource) => resource.descriptor.desc.label).sort(),
+      labels.sort(),
+    );
     const cloudHistoryBytes = cloudTextures.reduce((sum, resource) => {
       assert.equal(resource.lifecycle.byteEstimate.status, 'known');
       const descriptor = resource.descriptor.desc;
@@ -502,27 +521,22 @@ async function fixture(width, height, capture = false) {
       const historyHeight = Math.max(1, Math.ceil(canvas.height / 2));
       assert.equal(descriptor.size.width, historyWidth, 'Mode 0 history width');
       assert.equal(descriptor.size.height, historyHeight, 'Mode 0 history height');
-      assert.ok(['rgba16float', 'rgba32float'].includes(descriptor.format));
-      if (descriptor.label.includes('depth')) assert.equal(descriptor.format, 'rgba32float');
-      const bytesPerTexel = descriptor.format === 'rgba32float' ? 16 : 8;
-      assert.equal(
-        resource.lifecycle.byteEstimate.bytes,
-        historyWidth * historyHeight * bytesPerTexel,
-      );
+      assert.equal(descriptor.format, 'rgba16float');
+      assert.equal(resource.lifecycle.byteEstimate.bytes, historyWidth * historyHeight * 8);
       return sum + resource.lifecycle.byteEstimate.bytes;
     }, 0);
-    const cloudFacts = Object.values(renderer.inspect().cloudLayer).find(
-      (row) => row.status === 'available',
+    const feature = inspection.featureDiagnostics.find(
+      (row) => row.identity === 'kernel.cloud-layer',
     );
-    assert.ok(cloudFacts?.mode0?.historyValid, 'captured Mode 0 must consume accepted history');
-    assert.ok(cloudHistoryBytes > 0, 'the six recorded history textures must own known bytes');
+    assert.equal(feature?.inspection?.feature?.historyBytes, cloudHistoryBytes);
     const cloudWork = model.works.find((work) =>
       work.pipeline.shaders.some(
         (shader) =>
-          shader.source?.includes('fn cloud_bilateral_upsample') &&
-          shader.source?.includes('displayProbe'),
+          shader.source?.includes('fn cloud_compose') &&
+          shader.source.includes('fn cloud_bilateral'),
       ),
     );
+    assert.equal(cloudWork?.kind, 'draw', 'the captured frame must composite clouds');
     const replayDevice = value(await requestReplayBackend(tape, navigator.gpu));
     const replay = value(await openReplay(tape, replayDevice));
     const works = [];
@@ -610,6 +624,7 @@ async function fixture(width, height, capture = false) {
       digest: tapeDigest(captured.bytes),
       unseeded: model.unseededResources,
       lifecycle,
+      cloudFacts,
       cloudHistoryBytes,
       finalReplay,
       hdr: { ...hdr.metadata, maxRgb: hdrMax },
@@ -647,7 +662,13 @@ async function fixture(width, height, capture = false) {
       if (config.dof) assert.equal(state.depthOfField.status, 'active');
       if (config.bloom) assert.equal(state.bloom.state, 'active');
       if (config.cloud)
-        assert.ok(Object.values(state.cloudLayer).some((row) => row.status === 'available'));
+        assert.ok(
+          Object.values(state.cloudLayer ?? {}).some(
+            (row) =>
+              row.owner === cloud && row.frame > 0 && row.cookIdentity === volume.cookIdentity,
+          ),
+          'the submitted view must use the cooked fixture material',
+        );
       if (config.volume || config.owners) {
         assert.equal(state.volumetricFog.status, 'available');
         assert.equal(state.volumetricFog.ownerCount, config.owners ?? 1);
@@ -660,6 +681,9 @@ async function fixture(width, height, capture = false) {
       }
     },
     async dispose() {
+      if (cloud) value(world.despawn(cloud));
+      value(assets.release(cloudMaterial));
+      decoder.dispose();
       value(await renderer.dispose());
       surface?.destroy();
       if (recorder) await recorder.dispose();
@@ -784,7 +808,7 @@ if (process.argv.includes('--quality')) {
       tolerance: 0.005,
       toleranceSource: 'existing volumetric-fog-stability browser static-medium RGB oracle',
     });
-    f.configure({ ...all, wind: [500, 0, 0] });
+    f.configure(all);
     await warm();
     f.assertAdmission(all);
     await f.snapshot('combined-live');
@@ -795,7 +819,7 @@ if (process.argv.includes('--quality')) {
 } else if (captureOnly) {
   const f = await fixture(320, 180, true);
   try {
-    f.configure({ ...all, wind: [500, 0, 0] });
+    f.configure(all);
     for (let i = 0; i < 32; i++) await f.draw();
     f.assertAdmission(all);
     await f.snapshot('combined-live');

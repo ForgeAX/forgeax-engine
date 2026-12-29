@@ -3,7 +3,7 @@
 > [!NOTE]
 > 本文供人阅读。工具识别的入口仍为英文 `AGENTS.md`，工作约束与英文版一致。
 
-# ForgeaX View
+# ForgeAX View
 
 View 是可选的资产查看器、Pack 创作客户端，以及 Engine AI 运行的只读观察器。AI 是主要用户。Engine 在独立浏览器中拥有执行权，通常无头，并使用固定工程输入。View 拥有自身浏览器资源、工作区 API 客户端、前端插件和呈现。AI Display 从不承载游戏。
 
@@ -125,7 +125,7 @@ src/ 和 packages/*/src/ 产品模块使用 .ts 或 .tsx。Node 构建脚本和�
 - 工作流程需显式选择；普通工作直接编辑并执行相关检查。使用流程时阅读已安装技能。
 - 修改运行时边界前，阅读所属 Engine 包契约并复现相关路径；浏览器与 GPU 证据和 mock 分开。
 - 代码和面向产品的文档使用英文；设计和知识正文可使用中文。CLAUDE.md 只包含英文入口文件。
-- 架构关卡 pnpm check:architecture 独立于必需 CI build 检查源码和 manifest 边界。最终 bootstrap 要求架构、构建和全部四个浏览器分片成功后才交付。保持拒绝反例有效，不通过宽泛抑制让功能过关。Host/core/bootstrap 变化需上述公开接口及插件缺失证据，使用 [PR 清单](.github/pull_request_template.md)。参见[关卡范围和限制](README.zh-CN.md#architecture-gate)。
+- 架构关卡 pnpm check:architecture 独立于必需 CI build 检查源码和 manifest 边界。Engine CI 在交付前执行 View 架构、包类型检查、单元测试与全部浏览器分片。保持拒绝反例有效，不通过宽泛抑制让功能过关。Host/core/bootstrap 变化需上述公开接口及插件缺失证据。参见[关卡范围和限制](README.zh-CN.md#architecture-gate)。
 - Bootstrap 检查为 pnpm test、Harness --verify、KB lint、git diff --check。未来运行时变化必须增加真实集成检查。
 - 不仅凭 bootstrap 检查声称 View 功能完整、GPU 后端兼容或 CI 通过。报告实际产物及验证边界。
 - 修改 packages/view-components/ 中公开 React 组件、overlay 工具或 token 驱动样式时，例如 components.tsx 或放置辅助，同次更新 Storybook：新增或调整 stories，保持 autodocs 描述准确；新增顶层故事时对齐 .storybook/preview.tsx 顺序。不要在包 README 写局部组件 API；该文件仅规范包层级契约，包括 styles 入口、token 流程、Storybook 命令，只有这些变化才修改。运行 pnpm --filter @forgeax/view-components check；stories 变化且 Storybook 属交付边界时，从仓库根运行 pnpm build:storybook。

@@ -95,11 +95,36 @@ export function usesAccelerationStructures(tape: Tape): boolean {
   );
 }
 
+function collectStorageReadFeatures(
+  desc: GPUBindGroupLayoutDescriptor,
+  features: Set<GPUFeatureName>,
+): void {
+  for (const entry of desc.entries) {
+    const storage = entry.storageTexture;
+    // Core read access only covers the three R32 formats. Other captured
+    // read-only/read-write formats require tier2 on the fresh device too.
+    if (
+      storage !== undefined &&
+      (storage.access === 'read-only' || storage.access === 'read-write') &&
+      !['r32float', 'r32sint', 'r32uint'].includes(storage.format)
+    ) {
+      features.add('texture-formats-tier2' as GPUFeatureName);
+    }
+  }
+}
+
 /** Derive descriptor requirements from the captured resources, including bootstrap shaders. */
 export function requiredReplayDescriptorFeatures(tape: Tape): ReadonlySet<GPUFeatureName> {
   const features = new Set<GPUFeatureName>();
   if (usesFilterableFloat32Textures(tape)) features.add('float32-filterable');
   for (const event of [...tape.bootstrap.map((resource) => resource.create), ...tape.events]) {
+    if (event.kind === 'createTexture') {
+      const desc = event.desc as GPUTextureDescriptor;
+      if (desc.dimension === '3d' && desc.format.startsWith('bc')) {
+        features.add('texture-compression-bc');
+        features.add('texture-compression-bc-sliced-3d');
+      }
+    }
     if (event.kind === 'createRenderPipeline') {
       const targets = (event.desc as GPURenderPipelineDescriptor).fragment?.targets ?? [];
       for (const target of targets) {
@@ -111,21 +136,8 @@ export function requiredReplayDescriptorFeatures(tape: Tape): ReadonlySet<GPUFea
         }
       }
     }
-    if (event.kind === 'createBindGroupLayout') {
-      const entries = (event.desc as GPUBindGroupLayoutDescriptor).entries;
-      for (const entry of entries) {
-        const storage = entry.storageTexture;
-        // Core read access only covers the three R32 formats. Other captured
-        // read-only/read-write formats require tier2 on the fresh device too.
-        if (
-          storage !== undefined &&
-          (storage.access === 'read-only' || storage.access === 'read-write') &&
-          !['r32float', 'r32sint', 'r32uint'].includes(storage.format)
-        ) {
-          features.add('texture-formats-tier2' as GPUFeatureName);
-        }
-      }
-    }
+    if (event.kind === 'createBindGroupLayout')
+      collectStorageReadFeatures(event.desc as GPUBindGroupLayoutDescriptor, features);
     if (
       event.kind === 'createTexture' &&
       typeof event.desc === 'object' &&
@@ -171,7 +183,9 @@ export function replayDeviceRequest(
     requiredFeatures.push('timestamp-query');
   // Do not filter descriptor requirements against adapter support: an
   // unsupported replay must fail admission instead of compiling weaker work.
-  requiredFeatures.push(...requiredReplayDescriptorFeatures(tape));
+  for (const feature of requiredReplayDescriptorFeatures(tape)) {
+    if (!requiredFeatures.includes(feature)) requiredFeatures.push(feature);
+  }
   // Acceleration structures only exist behind the Ray Query extension feature;
   // without it the fresh device reports caps.rayQuery unsupported.
   if (usesAccelerationStructures(tape)) requiredFeatures.push(RAY_QUERY_FEATURE as GPUFeatureName);

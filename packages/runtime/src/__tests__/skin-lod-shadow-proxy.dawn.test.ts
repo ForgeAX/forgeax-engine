@@ -15,6 +15,7 @@ import {
   type Renderer,
   ShadowParticipation,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { decodeTape, kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type {
@@ -313,6 +314,7 @@ it('draws skinned LOD levels and a shadow proxy from one shared palette', {
   );
   const built = await createKernelCompatRenderer(target.canvas, {
     gpuDeviceObserver: recording.observer,
+    renderPlugins: [standard3dBrowserPlugin()],
   });
   if (!built.ok) throw new Error(JSON.stringify(built.error));
   const renderer = built.value.renderer;

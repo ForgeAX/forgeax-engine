@@ -18,6 +18,8 @@
     "libraries": "资源库",
     "readOnlyBadge": "只读",
     "noVisibleLibraries": "暂无可见资源库",
+    "engineContentHidden": "引擎内容已隐藏",
+    "engineContentHiddenDescription": "开启“显示引擎内容”以浏览已挂载的内置引擎资产库。",
     "libraryMatchesSingle": "在资源库 {{library}} 中找到 {{count}} 个匹配项",
     "libraryMatchesMultiple": "在 {{libraries}} 个资源库中找到 {{count}} 个匹配项",
     "viewLibraryMatches": "查看资源库结果",
@@ -29,6 +31,7 @@
     "runtimeTools": "运行时资产工具",
     "runtime": {
       "title": "运行时内容",
+      "close": "关闭运行时工具",
       "unavailable": "运行时内容不可用",
       "waitForTarget": "等待项目目标就绪。",
       "import": "导入内容",

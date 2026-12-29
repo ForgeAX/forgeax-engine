@@ -12,7 +12,7 @@ import {
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { RigidBody, TempContactManifold, World } from '../pkg/rapier.mjs';
 import { isRigidDynamic } from './body-type.js';
-import { isFiniteVec3, rotateVecByQuat, toRapierVec3 } from './physics-entity-records.js';
+import { isFiniteVec3, toRapierVec3 } from './physics-entity-records.js';
 import type { Rapier3DModule } from './wasm-loader.js';
 
 const limit = 4096;
@@ -393,7 +393,6 @@ export function readContactObservation(
     const colliderB = world.getCollider(handleB);
     if (colliderA?.handle === handleA && colliderB?.handle === handleB) {
       const types = RAPIER.ShapeType;
-      const rotated: [number, number, number] = [0, 0, 0];
       world.contactPair(colliderA, colliderB, (manifold: TempContactManifold, flipped: boolean) => {
         const dir = flipped ? -1 : 1;
         if (
@@ -403,19 +402,28 @@ export function readContactObservation(
         ) {
           const first = flipped ? colliderB : colliderA;
           const second = flipped ? colliderA : colliderB;
-          for (const [collider, local] of [
-            [first, manifold.localContactPoint1(0)],
-            [second, manifold.localContactPoint2(0)],
-          ] as const) {
+          for (let side = 0; side < 2; side += 1) {
+            const collider = side === 0 ? first : second;
+            const local =
+              side === 0 ? manifold.localContactPoint1(0) : manifold.localContactPoint2(0);
+            if (local == null) continue;
+            const shapeType = collider.shapeType();
             if (
-              local == null ||
-              ![types.Ball, types.Cuboid, types.Capsule].includes(collider.shapeType())
+              shapeType !== types.Ball &&
+              shapeType !== types.Cuboid &&
+              shapeType !== types.Capsule
             )
               continue;
             const q = collider.rotation();
-            rotateVecByQuat(rotated, q.x, q.y, q.z, q.w, local.x, local.y, local.z);
+            const tx = 2 * (q.y * local.z - q.z * local.y);
+            const ty = 2 * (q.z * local.x - q.x * local.z);
+            const tz = 2 * (q.x * local.y - q.y * local.x);
             const p = collider.translation();
-            geometricPoint = [rotated[0] + p.x, rotated[1] + p.y, rotated[2] + p.z];
+            geometricPoint = [
+              local.x + q.w * tx + q.y * tz - q.z * ty + p.x,
+              local.y + q.w * ty + q.z * tx - q.x * tz + p.y,
+              local.z + q.w * tz + q.x * ty - q.y * tx + p.z,
+            ];
             const n = manifold.normal();
             geometricNormal = [n.x * dir, n.y * dir, n.z * dir];
             break;
@@ -436,9 +444,14 @@ export function readContactObservation(
     point = geometricPoint;
     normal = geometricNormal;
   }
-  return Object.freeze({
-    ...observation,
-    ...(point === undefined ? {} : { point: Object.freeze(point) }),
-    ...(normal === undefined ? {} : { normal: Object.freeze(normal) }),
-  });
+  if (point === undefined && normal === undefined) return Object.freeze(observation);
+  if (point !== undefined && normal !== undefined) {
+    return Object.freeze({
+      ...observation,
+      point: Object.freeze(point),
+      normal: Object.freeze(normal),
+    });
+  }
+  if (point !== undefined) return Object.freeze({ ...observation, point: Object.freeze(point) });
+  return Object.freeze({ ...observation, normal: Object.freeze(normal as PhysicsVector) });
 }

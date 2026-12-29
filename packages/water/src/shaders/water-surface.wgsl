@@ -424,11 +424,7 @@ fn evaluateWaterSurfaceFoam(
     let baseDriver = clamp(max(oceanCrestDriver, shoreFoamDriver), 0.0, 64.0);
 
     // BeachFoam Exp[29, 52, 83, 106, 115]: Saturate((SceneDepthWithoutWater - PixelDepth) / FoamDpethMin)
-    let contactDepthFade = select(
-      1.0,
-      clamp(rawThicknessM / max(material.foamDepthMinM, 1e-3), 0.0, 1.0),
-      input.frontFacing,
-    );
+    let contactDepthFade = clamp(rawThicknessM / max(material.foamDepthMinM, 1e-3), 0.0, 1.0);
 
     // BeachFoam Exp[18, 30, 32, 42, 92, 127, 129]: Lerp(WorldPos_WPO, WorldPos_NoWPO, FoamAttachment)
     let attachAlpha = clamp(material.foamAttachment, 0.0, 1.0);
@@ -515,11 +511,7 @@ fn evaluateWaterSurfaceFoam(
     );
     let simSample = mix(simSampleA, simSampleB, simPhaseBlend);
 
-    let simContactFade = select(
-      1.0,
-      clamp(rawThicknessM / max(material.simFoamDepthMinM, 1e-3), 0.0, 1.0),
-      input.frontFacing,
-    );
+    let simContactFade = clamp(rawThicknessM / max(material.simFoamDepthMinM, 1e-3), 0.0, 1.0);
     let simDetect = 1.0 - exp(-max(fluidFoam, 0.0) / max(material.simFlowmapDetection, 1e-4));
     let simLerp = evaluateHeightLerp(simDetect, simSample.r, material.simFoamContrast);
     let simOpacity = clamp(simLerp.alpha * simContactFade, 0.0, 1.0);
@@ -710,10 +702,8 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
     surfaceNormalYUp = normalize(mix(surfaceNormalYUp, foam.normalYUp, foam.opacityMask));
   }
 
-  // Orient normal toward the camera hemisphere: true underwater underside uses -surfaceNormalYUp (TwoSidedSign = -1),
-  // whereas an above-water camera seeing a steep or locally folded wave crest preserves an upper-hemisphere air-water normal.
-  let cameraPosY = input.positionWS.y + input.viewDirectionWS.y;
-  let isUnderwaterUnderside = !input.frontFacing && (cameraPosY <= mapped.waterHeightM);
+  // Orient normal toward the camera hemisphere via two-sided sign (!frontFacing flips underside normal downward)
+  let isUnderwaterUnderside = !input.frontFacing;
   var orientedNormalWS = surfaceNormalYUp;
   if (isUnderwaterUnderside) {
     orientedNormalWS = -surfaceNormalYUp;
@@ -739,38 +729,20 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
   );
   let inRefraction = mix(material.refractionNear, material.refractionFar, refrDistAlpha);
 
-  // 7. WaterOpacityMaskFromDepth Exp[2, 6, 7, 10, 12..20] (S1E §1.1.3 & V7-P1-07):
-  // 1 cm transition ramp (* 100.0 from SI meters) synchronously masking Opacity, Specular, AND Refraction!
-  let depthRamp = max(
-    clamp((mappedWaterDepthM - material.waterOpacityMaskOffsetM) * 100.0, 0.0, 1.0),
-    clamp(fluidDepthM * 100.0, 0.0, 1.0),
-  );
-  let depthOpacityMask = select(clamp(2.0 * depthRamp - 1.0, 0.0, 1.0), 1.0, isFarMesh);
-
-  let maskedOpacity = inOpacity * depthOpacityMask;
-  let maskedSpecular = inSpecular * depthOpacityMask;
-  let maskedRefraction = mix(1.0, inRefraction, depthOpacityMask);
-
-  // 8. WaterCoefficientMask Exp[6, 7]: Participating medium absorption & scattering (SI m^-1)
+  // 7. Participating medium absorption & scattering (SI m^-1)
   let safeAbsScale = max(material.absorptionScale, 1e-4);
   let baseAbsorption = vec3<f32>(1.0) /
     max(material.absorptionDistanceM * safeAbsScale, vec3<f32>(1e-5));
   let baseScattering = material.scatteringColor * max(material.scatteringScalePerM, 0.0) +
     material.foamScatteringColor * (max(material.foamScatteringScalePerM, 0.0) * foam.scatteringMask);
 
-  let maskedAbsorption = baseAbsorption * depthOpacityMask;
-  let maskedScattering = baseScattering * depthOpacityMask;
-
-  // 9. Water_Underside V7 binary truth (S1E §1.1.2 & V7-P0-01):
-  // CriticalAngleDot = 0.225, CriticalAngleWidth = 0.01, CriticalAngleBendWidth = -0.75, LipRefraction = 0.95.
-  // Scoped strictly to genuine underwater upward views (isUnderwaterUnderside); WaterAttributes Exp[20]
-  // keeps MP_BaseColor = foam.albedo untouched on both sides.
-  var finalOpacity = maskedOpacity;
-  var finalSpecular = maskedSpecular;
-  var finalScattering = maskedScattering;
-  var finalAbsorption = maskedAbsorption;
-  var finalRefraction = maskedRefraction;
-  var baseColor = foam.albedo;
+  // 8. Water_Underside (evaluated before WaterOpacityMaskFromDepth, preserving neutral baseColor on both sides)
+  var undersideOpacity = inOpacity;
+  var undersideSpecular = inSpecular;
+  var undersideScattering = baseScattering;
+  var undersideAbsorption = baseAbsorption;
+  var undersideRefraction = inRefraction;
+  let baseColor = foam.albedo;
 
   if (isUnderwaterUnderside) {
     let backTir = clamp(
@@ -784,16 +756,28 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
       material.criticalAngleBendWidth >= 0.0,
     );
     let lipAlpha = 1.0 - clamp((material.criticalAngleDot - nDotV) / safeBendWidth, 0.0, 1.0);
-    let bottomRefraction = mix(1.0, maskedRefraction, material.refractionBottomAmount);
+    let bottomRefraction = mix(1.0, inRefraction, material.refractionBottomAmount);
 
-    finalOpacity = mix(maskedOpacity, 1.0, backTir);
-    finalSpecular = mix(maskedSpecular, 1.0, backTir);
-    finalScattering = vec3<f32>(0.0);
-    finalAbsorption = vec3<f32>(0.0);
-    finalRefraction = mix(bottomRefraction, material.lipRefraction, lipAlpha);
-    // Clear water outside Snell's window undergoes total internal reflection rather than diffuse foam shading.
-    baseColor = mix(foam.albedo, vec3<f32>(0.0), backTir * (1.0 - maskedOpacity));
+    undersideOpacity = mix(inOpacity, 1.0, backTir);
+    undersideSpecular = mix(inSpecular, 1.0, backTir);
+    undersideScattering = vec3<f32>(0.0);
+    undersideAbsorption = vec3<f32>(0.0);
+    undersideRefraction = mix(bottomRefraction, material.lipRefraction, lipAlpha);
   }
+
+  // 9. WaterOpacityMaskFromDepth (final output stage after Water_Underside and BeachFoam):
+  // 1 cm transition ramp (* 100.0 from SI meters) synchronously fading shallow-shore Opacity, Specular, AND Refraction.
+  let depthRamp = max(
+    clamp((mappedWaterDepthM - material.waterOpacityMaskOffsetM) * 100.0, 0.0, 1.0),
+    clamp(fluidDepthM * 100.0, 0.0, 1.0),
+  );
+  let depthOpacityMask = select(clamp(2.0 * depthRamp - 1.0, 0.0, 1.0), 1.0, isFarMesh);
+
+  let finalOpacity = undersideOpacity * depthOpacityMask;
+  let finalSpecular = undersideSpecular * depthOpacityMask;
+  let finalRefraction = mix(1.0, undersideRefraction, depthOpacityMask);
+  let finalAbsorption = undersideAbsorption * depthOpacityMask;
+  let finalScattering = undersideScattering * depthOpacityMask;
 
   let physicalIor = dielectricSpecularToPhysicalIor(finalSpecular);
   let phaseG = clamp(material.anisotropy, -0.99, 0.99);

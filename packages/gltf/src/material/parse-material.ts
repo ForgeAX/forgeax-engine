@@ -94,6 +94,9 @@ export interface GltfMaterialJson {
       readonly attenuationColor?: readonly number[];
       readonly attenuationDistance?: number;
     };
+    readonly KHR_materials_dispersion?: {
+      readonly dispersion?: number;
+    };
     readonly KHR_materials_clearcoat?: {
       readonly clearcoatFactor?: number;
       readonly clearcoatTexture?: TextureInfoJson;
@@ -157,6 +160,7 @@ export interface GltfMaterialIr {
   readonly thicknessChannel?: number;
   readonly attenuationColor?: readonly [number, number, number];
   readonly attenuationDistance?: number;
+  readonly dispersion?: number;
   readonly clearcoatFactor?: number;
   readonly clearcoatChannel?: number;
   readonly clearcoatTexture?: GltfTextureInfoIr | number;
@@ -411,6 +415,13 @@ function validateTransmissionGroup(
       vol?.thicknessFactor,
       0,
     ) ??
+    checkScalar(
+      transmissionErr,
+      'KHR_materials_dispersion',
+      'dispersion',
+      ext.KHR_materials_dispersion?.dispersion,
+      0,
+    ) ??
     checkRgb(
       transmissionErr,
       'KHR_materials_volume',
@@ -527,6 +538,9 @@ function opticalExtensionFields(
       ...(attenColor && { attenuationColor: attenColor }),
       ...(attenDist !== undefined &&
         Number.isFinite(attenDist) && { attenuationDistance: attenDist }),
+    }),
+    ...(ext.KHR_materials_dispersion && {
+      dispersion: ext.KHR_materials_dispersion.dispersion ?? 0,
     }),
     ...(cc && {
       clearcoatFactor: cc.clearcoatFactor ?? 0,

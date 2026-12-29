@@ -21,7 +21,8 @@ export default definePack({
   build: () =>
     ok({
       [CONTENT_SOURCE_KEYS.cloudMaterial]: Materials.volume.cloud({
-        model: { kind: 'program', source: 'simple-volumetric-cloud.wgsl' },
+        source: 'simple-volumetric-cloud.wgsl',
+        settings: { overrideAO: true },
         parameters: SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS,
       }),
       ...Object.fromEntries(

@@ -323,4 +323,101 @@ describe('selectWaterView zero-FFI stateless camera underwater & Split-Lens sele
       error: { code: 'invalid-view' },
     });
   });
+
+  it('respects authored spline depthM on overhanging river aqueducts and bounds dry air below the 0.10 m precise collision sweep', () => {
+    const aqueductPoints = [
+      {
+        inputKey: 0,
+        positionM: [0, 12, -20] as const,
+        arriveTangentM: [0, 0, 40] as const,
+        leaveTangentM: [0, 0, 40] as const,
+        up: [0, 1, 0] as const,
+        rollAngle: 0,
+        angleUnit: 'degrees' as const,
+        widthM: 8,
+        depthM: 1.2,
+        velocityMPerSec: 1,
+        audioIntensity: 0,
+      },
+      {
+        inputKey: 1,
+        positionM: [0, 12, 20] as const,
+        arriveTangentM: [0, 0, 40] as const,
+        leaveTangentM: [0, 0, 40] as const,
+        up: [0, 1, 0] as const,
+        rollAngle: 0,
+        angleUnit: 'degrees' as const,
+        widthM: 8,
+        depthM: 1.2,
+        velocityMPerSec: 1,
+        audioIntensity: 0,
+      },
+    ];
+    const aqueduct = makeBody('river-aqueduct', {
+      type: 'river',
+      baseHeightM: 12,
+      channelDepthM: 12.8,
+      collision: { type: 'river-prism', enabled: true, channelDepthM: 12.8 },
+      spline: { closed: false, points: aqueductPoints },
+    });
+
+    // 4.5 m in dry air below the 1.2 m-deep aqueduct floor (segmentBottomYM = 10.8 m -> cameraY = 6.3 m)
+    const dryWalkwayBelow = selectWaterView({
+      view: makeView([0, 6.3, 0], 0.25),
+      sceneGeneration: 3,
+      bodies: [aqueduct],
+      queryBody: (_guid, query) =>
+        ok(makeQueryResult('river-aqueduct', 12, query.positionM[1], 0, 0)),
+    }).unwrap();
+    expect(dryWalkwayBelow.intersection).toBe('above-water');
+    expect(dryWalkwayBelow.visualPpActive).toBe(false);
+    expect(dryWalkwayBelow.audioUnderwater).toBe(false);
+    expect(dryWalkwayBelow.overlappedBodies).toEqual([]);
+
+    // 15 cm below the 1.2 m prism bottom (cameraY = 10.65 m < 10.80 m - 0.10 m precise sweep) rejects immersion
+    const belowSweepSlab = selectWaterView({
+      view: makeView([0, 10.65, 0], 0.25),
+      sceneGeneration: 3,
+      bodies: [aqueduct],
+      queryBody: (_guid, query) =>
+        ok(makeQueryResult('river-aqueduct', 12, query.positionM[1], 0, 0)),
+    }).unwrap();
+    expect(belowSweepSlab.intersection).toBe('above-water');
+    expect(belowSweepSlab.visualPpActive).toBe(false);
+    expect(belowSweepSlab.audioUnderwater).toBe(false);
+
+    // Inside the flume (cameraY = 11.4 m) and 6 cm laterally beside the flume side wall (x = 4.06 m, within 10 cm sweep) still activate!
+    const insideFlume = selectWaterView({
+      view: makeView([0, 11.4, 0], 0.25),
+      sceneGeneration: 3,
+      bodies: [aqueduct],
+      queryBody: (_guid, query) =>
+        ok(makeQueryResult('river-aqueduct', 12, query.positionM[1], 0, 0)),
+    }).unwrap();
+    expect(insideFlume.visualPpActive).toBe(true);
+    expect(insideFlume.audioUnderwater).toBe(true);
+
+    const lateralNearSweep = selectWaterView({
+      view: makeView([4.06, 11.95, 0], 0.25),
+      sceneGeneration: 3,
+      bodies: [aqueduct],
+      queryBody: (_guid, query) =>
+        ok(makeQueryResult('river-aqueduct', 12, query.positionM[1], 0, 0)),
+    }).unwrap();
+    expect(lateralNearSweep.visualPpActive).toBe(true);
+
+    // Disabled collision continues to reject hits
+    const disabledAqueduct = makeBody('river-disabled', {
+      type: 'river',
+      baseHeightM: 12,
+      collision: { type: 'none', enabled: false },
+      spline: { closed: false, points: aqueductPoints },
+    });
+    const disabledRes = selectWaterView({
+      view: makeView([0, 11.4, 0], 0.25),
+      sceneGeneration: 3,
+      bodies: [disabledAqueduct],
+    }).unwrap();
+    expect(disabledRes.visualPpActive).toBe(false);
+  });
 });

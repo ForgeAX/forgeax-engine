@@ -30,7 +30,7 @@ import {
   type SamplerId,
   type ShaderProgramId,
 } from '../kernel-primitives.js';
-import type { KernelStandardPipelineFrame } from '../types.js';
+import type { KernelStandardCloudShadow, KernelStandardPipelineFrame } from '../types.js';
 import {
   addCustomHitClearPass,
   addCustomHitResolvePasses,
@@ -41,46 +41,200 @@ import {
 
 export type LumenReflectionDownsampleFactor = 1 | 2;
 
-export const LUMEN_REFL_PBR_HIT_BOOKMARK_STRIDE_BYTES = 64;
+export const LUMEN_REFL_PBR_HIT_BOOKMARK_STRIDE_BYTES = 20;
+export const LUMEN_REFL_PBR_HIT_NUM_BUCKETS = 128;
 
 const STORAGE_BUF_USAGE = 0x80 | 0x08 | 0x04; // STORAGE | COPY_DST | COPY_SRC
 const INDIRECT_BUF_USAGE = 0x100 | STORAGE_BUF_USAGE;
 const INDIRECT_ARGS_BYTES = 16;
+const PBR_HIT_INDIRECT_ARGS_BYTES = 32;
 
 export const WGSL_LUMEN_REFL_PBR_HIT_CLEAR = /* wgsl */ `
+struct ReflPbrHitBookmarkClear {
+  ray_idx: u32,
+  hit_t_bits: u32,
+  inst_flags: u32,
+  prim_id: u32,
+  bary_packed: u32,
+};
+
 @group(0) @binding(0) var<storage, read_write> s_pbr_hit_ctrl: array<atomic<u32>>;
-@group(0) @binding(1) var<storage, read> s_pbr_hit_queue_raw: array<vec4<u32>>;
+@group(0) @binding(1) var<storage, read> s_pbr_hit_queue: array<ReflPbrHitBookmarkClear>;
 
 @compute @workgroup_size(1, 1, 1)
 fn cs_main() {
   atomicStore(&s_pbr_hit_ctrl[0], 0u);
-  atomicStore(&s_pbr_hit_ctrl[1], arrayLength(&s_pbr_hit_queue_raw) >> 2u);
+  atomicStore(&s_pbr_hit_ctrl[1], arrayLength(&s_pbr_hit_queue));
   atomicStore(&s_pbr_hit_ctrl[2], 0u);
   atomicStore(&s_pbr_hit_ctrl[3], 0u);
 }
 `;
 
-export const WGSL_LUMEN_REFL_PBR_HIT_SETUP_INDIRECT = /* wgsl */ `
+// Indirect dispatch setup (`cs_pbr_hit_count`) for 1-pass workgroup-local 128-bin sort + Stage 2 shade.
+// Writes two 16-byte indirect dispatch commands into `s_pbr_hit_indirect` (32 bytes total):
+// - Offset 0  ([0..3]): Stage 2 shade dispatch ((hit_cnt + 63) >> 6, 1, 1) + hit_cnt
+// - Offset 16 ([4..7]): 128-bin local sort dispatch ((hit_cnt + 4095) >> 12, 1, 1) + hit_cnt
+export const WGSL_LUMEN_REFL_PBR_HIT_COUNT = /* wgsl */ `
 @group(0) @binding(0) var<storage, read> s_pbr_hit_ctrl: array<u32>;
 @group(0) @binding(1) var<storage, read_write> s_pbr_hit_indirect: array<u32>;
 
 @compute @workgroup_size(1, 1, 1)
-fn cs_main() {
+fn cs_pbr_hit_count() {
   let raw_cnt = s_pbr_hit_ctrl[0];
   let cap = s_pbr_hit_ctrl[1];
   let hit_cnt = min(raw_cnt, cap);
-  let wgs = (hit_cnt + 63u) >> 6u;
-  s_pbr_hit_indirect[0] = wgs;
-  s_pbr_hit_indirect[1] = select(0u, 1u, wgs > 0u);
-  s_pbr_hit_indirect[2] = select(0u, 1u, wgs > 0u);
+  let shade_wgs = (hit_cnt + 63u) >> 6u;
+  s_pbr_hit_indirect[0] = shade_wgs;
+  s_pbr_hit_indirect[1] = select(0u, 1u, shade_wgs > 0u);
+  s_pbr_hit_indirect[2] = select(0u, 1u, shade_wgs > 0u);
   s_pbr_hit_indirect[3] = hit_cnt;
+
+  let sort_wgs = (hit_cnt + 4095u) >> 12u;
+  s_pbr_hit_indirect[4] = sort_wgs;
+  s_pbr_hit_indirect[5] = select(0u, 1u, sort_wgs > 0u);
+  s_pbr_hit_indirect[6] = select(0u, 1u, sort_wgs > 0u);
+  s_pbr_hit_indirect[7] = hit_cnt;
 }
 `;
+
+// UE 5.9.0 LumenReflectionTracing.usf:411-505 (`ReflectionSortTracesByMaterialCS`):
+// 1-pass workgroup-local 128-bin counting sort (256 threads x 16 elements = 4,096 hits/WG).
+// Uses exactly 1 KiB WGSM (`wg_bin_counts[128]` + `wg_bin_offsets[128]`) and ZERO global atomics,
+// preserving 4096-hit Morton spatial locality while sorting into 128 coherent material bins.
+export const WGSL_LUMEN_REFL_PBR_HIT_SORT_LOCAL = /* wgsl */ `
+struct ReflPbrHitBookmarkHdr {
+  ray_idx: u32,
+  hit_t_bits: u32,
+  inst_flags: u32,
+  prim_id: u32,
+  bary_packed: u32,
+};
+
+const SORT_WG_SIZE: u32 = 256u;
+const SORT_NUM_BINS: u32 = 128u;
+const SORT_ELEMENTS_PER_THREAD: u32 = 16u;
+const SORT_NUM_ELEMENTS: u32 = 4096u;
+
+@group(0) @binding(0) var<storage, read> s_pbr_hit_indirect: array<u32>;
+@group(0) @binding(1) var<storage, read> s_pbr_hit_queue: array<ReflPbrHitBookmarkHdr>;
+@group(0) @binding(2) var<storage, read_write> s_pbr_sorted_indices: array<u32>;
+
+var<workgroup> wg_bin_counts: array<atomic<u32>, 128>;
+var<workgroup> wg_bin_offsets: array<u32, 128>;
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_pbr_hit_sort_local(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let tid = lid.x;
+  if (tid < SORT_NUM_BINS) {
+    atomicStore(&wg_bin_counts[tid], 0u);
+    wg_bin_offsets[tid] = 0u;
+  }
+  workgroupBarrier();
+
+  let total = min(
+    s_pbr_hit_indirect[3],
+    min(arrayLength(&s_pbr_hit_queue), arrayLength(&s_pbr_sorted_indices)),
+  );
+  let group_base = wid.x * SORT_NUM_ELEMENTS;
+
+  var local_bins: array<u32, 16>;
+  var local_ranks: array<u32, 16>;
+
+  for (var e: u32 = 0u; e < SORT_ELEMENTS_PER_THREAD; e = e + 1u) {
+    let idx = group_base + e * SORT_WG_SIZE + tid;
+    if (idx < total) {
+      let bin = (s_pbr_hit_queue[idx].inst_flags >> 24u) & 127u;
+      local_bins[e] = bin;
+      local_ranks[e] = atomicAdd(&wg_bin_counts[bin], 1u);
+    }
+  }
+  workgroupBarrier();
+
+  if (tid < SORT_NUM_BINS) {
+    wg_bin_offsets[tid] = atomicLoad(&wg_bin_counts[tid]);
+  }
+
+  // Parallel in-place Blelloch exclusive prefix sum over 128 bins (strictly uniform barriers).
+  var offset: u32 = 1u;
+  for (var d: u32 = SORT_NUM_BINS >> 1u; d > 0u; d = d >> 1u) {
+    workgroupBarrier();
+    if (tid < d) {
+      let ai = offset * (2u * tid + 1u) - 1u;
+      let bi = offset * (2u * tid + 2u) - 1u;
+      wg_bin_offsets[bi] = wg_bin_offsets[bi] + wg_bin_offsets[ai];
+    }
+    offset = offset << 1u;
+  }
+
+  workgroupBarrier();
+  if (tid == 0u) {
+    wg_bin_offsets[SORT_NUM_BINS - 1u] = 0u;
+  }
+
+  for (var d: u32 = 1u; d < SORT_NUM_BINS; d = d << 1u) {
+    offset = offset >> 1u;
+    workgroupBarrier();
+    if (tid < d) {
+      let ai = offset * (2u * tid + 1u) - 1u;
+      let bi = offset * (2u * tid + 2u) - 1u;
+      let tmp = wg_bin_offsets[ai];
+      wg_bin_offsets[ai] = wg_bin_offsets[bi];
+      wg_bin_offsets[bi] = wg_bin_offsets[bi] + tmp;
+    }
+  }
+  workgroupBarrier();
+
+  for (var e: u32 = 0u; e < SORT_ELEMENTS_PER_THREAD; e = e + 1u) {
+    let idx = group_base + e * SORT_WG_SIZE + tid;
+    if (idx < total) {
+      let bin = local_bins[e];
+      let dst = group_base + wg_bin_offsets[bin] + local_ranks[e];
+      s_pbr_sorted_indices[dst] = idx;
+    }
+  }
+}
+`;
+
+export const WGSL_LUMEN_REFL_PBR_HIT_SCATTER = WGSL_LUMEN_REFL_PBR_HIT_SORT_LOCAL;
+
+export const WGSL_LUMEN_REFL_FF_CLEAR = /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> s_ff_ctrl: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read> s_ff_rays: array<u32>;
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_main() {
+  atomicStore(&s_ff_ctrl[0], 0u);
+  atomicStore(&s_ff_ctrl[1], arrayLength(&s_ff_rays));
+  atomicStore(&s_ff_ctrl[2], 0u);
+  atomicStore(&s_ff_ctrl[3], 0u);
+}
+`;
+
+export const WGSL_LUMEN_REFL_FF_SETUP_INDIRECT = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> s_ff_ctrl: array<u32>;
+@group(0) @binding(1) var<storage, read_write> s_ff_indirect: array<u32>;
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_main() {
+  let cnt = min(s_ff_ctrl[0], s_ff_ctrl[1]);
+  let wgs = (cnt + 63u) >> 6u;
+  s_ff_indirect[0] = wgs;
+  s_ff_indirect[1] = select(0u, 1u, wgs > 0u);
+  s_ff_indirect[2] = select(0u, 1u, wgs > 0u);
+  s_ff_indirect[3] = cnt;
+}
+`;
+
+export const WGSL_LUMEN_REFL_PBR_HIT_SETUP_INDIRECT = WGSL_LUMEN_REFL_PBR_HIT_COUNT;
 
 export interface LumenReflPbrHitShaders {
   readonly clearCtrl: ShaderProgramId;
   readonly traceStage1: ShaderProgramId;
   readonly setupIndirect: ShaderProgramId;
+  readonly pbrHitScatter: ShaderProgramId;
   readonly shadeStage2: ShaderProgramId;
 }
 
@@ -95,7 +249,8 @@ export function registerLumenReflPbrHitShaders(
   const specs = [
     ['clearCtrl', WGSL_LUMEN_REFL_PBR_HIT_CLEAR, 'cs_main', 'clear'],
     ['traceStage1', WGSL_LUMEN_REFL_TRACE_HWRT, 'cs_trace_stage1', 'stage1'],
-    ['setupIndirect', WGSL_LUMEN_REFL_PBR_HIT_SETUP_INDIRECT, 'cs_main', 'setupIndirect'],
+    ['setupIndirect', WGSL_LUMEN_REFL_PBR_HIT_COUNT, 'cs_pbr_hit_count', 'count'],
+    ['pbrHitScatter', WGSL_LUMEN_REFL_PBR_HIT_SORT_LOCAL, 'cs_pbr_hit_sort_local', 'sort'],
     ['shadeStage2', WGSL_LUMEN_REFL_TRACE_HWRT, 'cs_shade_pbr_hits', 'stage2'],
   ] as const;
   const out: Record<string, ShaderProgramId> = {};
@@ -123,6 +278,7 @@ export function destroyLumenReflPbrHitShaders(
   assets.destroyShaderProgram(shaders.clearCtrl);
   assets.destroyShaderProgram(shaders.traceStage1);
   assets.destroyShaderProgram(shaders.setupIndirect);
+  assets.destroyShaderProgram(shaders.pbrHitScatter);
   assets.destroyShaderProgram(shaders.shadeStage2);
 }
 
@@ -131,17 +287,25 @@ export interface LumenReflPbrHitBuffers {
   ctrl: BufferId;
   indirectArgs: BufferId;
   queue: BufferId;
+  sortedIndices: BufferId;
 }
 
 export interface LumenReflPbrHitGraphHandles {
   readonly ctrl: KernelGraphBufferHandle;
   readonly indirectArgs: KernelGraphBufferHandle;
   readonly queue: KernelGraphBufferHandle;
+  readonly sortedIndices: KernelGraphBufferHandle;
 }
 
 export function createLumenReflPbrHitBuffers(): LumenReflPbrHitBuffers {
   const z = 0 as BufferId;
-  return { capacity: 0, ctrl: z, indirectArgs: z, queue: z };
+  return {
+    capacity: 0,
+    ctrl: z,
+    indirectArgs: z,
+    queue: z,
+    sortedIndices: z,
+  };
 }
 
 export function destroyLumenReflPbrHitBuffers(
@@ -152,9 +316,11 @@ export function destroyLumenReflPbrHitBuffers(
   if (bufs.ctrl !== 0) assets.destroyBuffer(bufs.ctrl);
   if (bufs.indirectArgs !== 0) assets.destroyBuffer(bufs.indirectArgs);
   if (bufs.queue !== 0) assets.destroyBuffer(bufs.queue);
+  if (bufs.sortedIndices !== 0) assets.destroyBuffer(bufs.sortedIndices);
   bufs.ctrl = z;
   bufs.indirectArgs = z;
   bufs.queue = z;
+  bufs.sortedIndices = z;
   bufs.capacity = 0;
 }
 
@@ -165,7 +331,13 @@ export function ensureLumenReflPbrHitBuffers(
   maxHits: number,
 ): boolean {
   const safeCap = Math.max(64, Math.floor(maxHits));
-  if (bufs.capacity === safeCap && bufs.queue !== 0 && bufs.ctrl !== 0 && bufs.indirectArgs !== 0) {
+  if (
+    bufs.capacity === safeCap &&
+    bufs.queue !== 0 &&
+    bufs.ctrl !== 0 &&
+    bufs.indirectArgs !== 0 &&
+    bufs.sortedIndices !== 0
+  ) {
     return true;
   }
   destroyLumenReflPbrHitBuffers(assets, bufs);
@@ -174,29 +346,32 @@ export function ensureLumenReflPbrHitBuffers(
     usage: STORAGE_BUF_USAGE,
     label: `${name}.refl.pbrHitCtrl`,
   });
-  if (!ctrlRes.ok) return false;
   const indRes = assets.createBuffer({
-    size: INDIRECT_ARGS_BYTES,
+    size: PBR_HIT_INDIRECT_ARGS_BYTES,
     usage: INDIRECT_BUF_USAGE,
     label: `${name}.refl.pbrHitIndirect`,
   });
-  if (!indRes.ok) {
-    assets.destroyBuffer(ctrlRes.value);
-    return false;
-  }
   const qRes = assets.createBuffer({
     size: safeCap * LUMEN_REFL_PBR_HIT_BOOKMARK_STRIDE_BYTES,
     usage: STORAGE_BUF_USAGE,
     label: `${name}.refl.pbrHitQueue`,
   });
-  if (!qRes.ok) {
-    assets.destroyBuffer(ctrlRes.value);
-    assets.destroyBuffer(indRes.value);
+  const sortRes = assets.createBuffer({
+    size: safeCap * 4,
+    usage: STORAGE_BUF_USAGE,
+    label: `${name}.refl.pbrSortedIndices`,
+  });
+  if (!ctrlRes.ok || !indRes.ok || !qRes.ok || !sortRes.ok) {
+    if (ctrlRes.ok) assets.destroyBuffer(ctrlRes.value);
+    if (indRes.ok) assets.destroyBuffer(indRes.value);
+    if (qRes.ok) assets.destroyBuffer(qRes.value);
+    if (sortRes.ok) assets.destroyBuffer(sortRes.value);
     return false;
   }
   bufs.ctrl = ctrlRes.value;
   bufs.indirectArgs = indRes.value;
   bufs.queue = qRes.value;
+  bufs.sortedIndices = sortRes.value;
   bufs.capacity = safeCap;
   return true;
 }
@@ -208,22 +383,25 @@ export function importLumenReflPbrHitHandles(
   bufs: LumenReflPbrHitBuffers,
   dummyBuf: BufferId,
 ): Result<LumenReflPbrHitGraphHandles, KernelError> {
-  const ctrl = builder.importBuffer(`${name}.refl.pbrHitCtrl`, (f) => {
-    ensureFrameResources(f);
-    return (bufs.ctrl || dummyBuf) as BufferId;
-  });
+  const imp = (tag: string, pick: () => BufferId) =>
+    builder.importBuffer(`${name}.refl.${tag}`, (f) => {
+      ensureFrameResources(f);
+      return (pick() || dummyBuf) as BufferId;
+    });
+  const ctrl = imp('pbrHitCtrl', () => bufs.ctrl);
   if (!ctrl.ok) return ctrl;
-  const indirectArgs = builder.importBuffer(`${name}.refl.pbrHitIndirect`, (f) => {
-    ensureFrameResources(f);
-    return (bufs.indirectArgs || dummyBuf) as BufferId;
-  });
+  const indirectArgs = imp('pbrHitIndirect', () => bufs.indirectArgs);
   if (!indirectArgs.ok) return indirectArgs;
-  const queue = builder.importBuffer(`${name}.refl.pbrHitQueue`, (f) => {
-    ensureFrameResources(f);
-    return (bufs.queue || dummyBuf) as BufferId;
-  });
+  const queue = imp('pbrHitQueue', () => bufs.queue);
   if (!queue.ok) return queue;
-  return ok({ ctrl: ctrl.value, indirectArgs: indirectArgs.value, queue: queue.value });
+  const sortedIndices = imp('pbrSortedIndices', () => bufs.sortedIndices);
+  if (!sortedIndices.ok) return sortedIndices;
+  return ok({
+    ctrl: ctrl.value,
+    indirectArgs: indirectArgs.value,
+    queue: queue.value,
+    sortedIndices: sortedIndices.value,
+  });
 }
 
 export interface LumenReflPbrHitPassContext {
@@ -233,9 +411,45 @@ export interface LumenReflPbrHitPassContext {
   readonly graphBufs: LumenReflPbrHitGraphHandles;
 }
 
+export interface LumenReflScreenColorHandles {
+  readonly depthView: KernelGraphTextureViewHandle;
+  readonly hzb: KernelGraphTextureHandle;
+  readonly normal: KernelGraphTextureHandle;
+  readonly prevSceneColor: KernelGraphTextureHandle;
+  readonly giGeomRead: KernelGraphTextureHandle;
+  readonly sceneVelocity: KernelGraphTextureHandle;
+}
+
+export interface LumenReflFarFieldPassContext {
+  readonly shaders: {
+    readonly clearFfCtrl: ShaderProgramId;
+    readonly setupFfIndirect: ShaderProgramId;
+    readonly traceScOnly: ShaderProgramId;
+    readonly traceFarFieldSc: ShaderProgramId;
+    readonly traceFarField: ShaderProgramId;
+  };
+  readonly bufs: {
+    readonly ffCtrl: BufferId;
+    readonly ffIndirectArgs: BufferId;
+    readonly ffRays: BufferId;
+  };
+  readonly graphBufs: {
+    readonly ffCtrl: KernelGraphBufferHandle;
+    readonly ffIndirectArgs: KernelGraphBufferHandle;
+    readonly ffRays: KernelGraphBufferHandle;
+  };
+}
+
+export type LumenCloudShadowBinder = (
+  frame: KernelStandardPipelineFrame,
+  b: BindingSetBuilder,
+  texSlot: number,
+) => void;
+
 export interface LumenReflHwrtPassSpec {
   readonly prefix: string;
   readonly isActive: (frame: KernelStandardPipelineFrame) => boolean;
+  readonly isFarFieldEnabled?: ((frame: KernelStandardPipelineFrame) => boolean) | undefined;
   readonly getUbo: (
     frame: KernelStandardPipelineFrame,
     res: {
@@ -250,9 +464,11 @@ export interface LumenReflHwrtPassSpec {
   readonly repeatSampler: SamplerId;
   readonly reflRaw: KernelGraphTextureHandle;
   readonly rcFinalIrr: KernelGraphTextureHandle;
+  readonly rcFinalRad?: KernelGraphTextureHandle | undefined;
   readonly rcOcc: KernelGraphTextureHandle;
   readonly atmoIblCube?: KernelGraphTextureHandle | undefined;
   readonly lightFunctionAtlas?: KernelGraphTextureHandle | undefined;
+  readonly cloudShadowMap?: KernelGraphTextureHandle | undefined;
   readonly reflCtrl: KernelGraphBufferHandle;
   readonly reflHwrtRays: KernelGraphBufferHandle;
   readonly reflIndirectArgs: KernelGraphBufferHandle;
@@ -278,23 +494,397 @@ export interface LumenReflHwrtPassSpec {
     b: BindingSetBuilder,
     startSlot: number,
   ) => void;
+  readonly bindCloudShadow?: LumenCloudShadowBinder | undefined;
   readonly pbrHit?: LumenReflPbrHitPassContext | undefined;
+  readonly farField?: LumenReflFarFieldPassContext | undefined;
+  readonly screenColor?: LumenReflScreenColorHandles | undefined;
+}
+
+type PrepareResLike = {
+  readonly beginBindingSet: () => BindingSetBuilder;
+  readonly bindTexture: (
+    b: BindingSetBuilder,
+    slot: number,
+    handle: KernelGraphTextureHandle | KernelGraphTextureViewHandle,
+  ) => void;
+  readonly bindSceneTlas: (b: BindingSetBuilder, slot: number) => void;
+  readonly bindSceneRtInstances: (b: BindingSetBuilder, slot: number) => void;
+  readonly bindSceneRtTriangles: (b: BindingSetBuilder, slot: number) => void;
+  readonly bindSceneRtTexTable: (b: BindingSetBuilder, slot: number) => void;
+  readonly bindSceneLights: (b: BindingSetBuilder, slot: number) => void;
+  readonly bindSceneLightTree: (b: BindingSetBuilder, slot: number) => void;
+  readonly writeUniform: (bytes: Uint8Array) => {
+    readonly offset: number;
+    readonly length: number;
+  };
+};
+
+function bindCloudShadowSlot(
+  spec: LumenReflHwrtPassSpec,
+  frame: KernelStandardPipelineFrame,
+  b: BindingSetBuilder,
+): void {
+  if (spec.bindCloudShadow !== undefined) {
+    spec.bindCloudShadow(frame, b, 51);
+    return;
+  }
+  const cs = (frame as { readonly cloudShadow?: KernelStandardCloudShadow | undefined })
+    .cloudShadow;
+  b.bindTextureView(51, cs?.texture ?? frame.defaultWhiteTexture, { dimension: '2d' });
+}
+
+function bindScreenColorSlots(
+  sc: LumenReflScreenColorHandles,
+  b: BindingSetBuilder,
+  res: PrepareResLike,
+  includeHzb: boolean,
+): void {
+  res.bindTexture(b, 45, sc.depthView);
+  if (includeHzb) res.bindTexture(b, 46, sc.hzb);
+  res.bindTexture(b, 47, sc.normal);
+  res.bindTexture(b, 48, sc.prevSceneColor);
+  res.bindTexture(b, 49, sc.giGeomRead);
+  res.bindTexture(b, 50, sc.sceneVelocity);
+}
+
+function bindCommonScAtlas(b: BindingSetBuilder, includeFeedback: boolean): void {
+  b.bindSceneScMeshCards(18);
+  b.bindSceneScCards(19);
+  b.bindSceneScPageTable(20);
+  b.bindSceneScDepthAtlas(21);
+  b.bindSceneScFinalAtlas(22);
+  if (includeFeedback) b.bindSceneScFeedbackRaw(24);
+}
+
+function bindReflHwrtPrimarySet(
+  spec: LumenReflHwrtPassSpec,
+  frame: KernelStandardPipelineFrame,
+  res: PrepareResLike,
+): { readonly bg: BindingSetId; readonly shader: ShaderProgramId } {
+  const { pbrHit, farField, screenColor } = spec;
+  const bufs = spec.getBuffers(frame);
+  const u = spec.getUbo(frame, res);
+  const useStage1 =
+    pbrHit?.isHitLightingActive(frame) === true &&
+    pbrHit.bufs.ctrl !== 0 &&
+    pbrHit.bufs.queue !== 0 &&
+    farField !== undefined &&
+    farField.bufs.ffCtrl !== 0 &&
+    farField.bufs.ffRays !== 0 &&
+    screenColor !== undefined;
+  const useScOnly =
+    !useStage1 &&
+    pbrHit?.isHitLightingActive(frame) !== true &&
+    farField !== undefined &&
+    farField.bufs.ffCtrl !== 0 &&
+    farField.bufs.ffRays !== 0 &&
+    screenColor !== undefined;
+  const b = res.beginBindingSet();
+  b.bindUniformSlice(0, u.offset, u.length);
+  res.bindSceneTlas(b, 1);
+  res.bindSceneRtInstances(b, 2);
+  res.bindSceneRtTriangles(b, 3);
+  b.bindBuffer(4, bufs.reflCtrl, 0);
+  b.bindBuffer(5, bufs.reflHwrtRays, 0);
+  b.bindSampler(11, spec.linearSampler);
+  res.bindTexture(b, 12, spec.reflRaw);
+  b.bindTextureView(17, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
+    dimension: 'cube',
+    baseArrayLayer: 0,
+  });
+  bindCommonScAtlas(b, true);
+
+  const rcFinalRad = spec.rcFinalRad ?? spec.rcFinalIrr;
+  if (useScOnly) {
+    b.bindBuffer(6, bufs.rcUbo, 0);
+    b.bindBuffer(7, bufs.rcIndir, 0);
+    b.bindBuffer(8, bufs.rcMeta, 0);
+    res.bindTexture(b, 9, spec.rcFinalIrr);
+    res.bindTexture(b, 10, spec.rcOcc);
+    res.bindSceneRtTexTable(b, 13);
+    res.bindTexture(b, 16, rcFinalRad);
+    b.bindSampler(23, spec.repeatSampler);
+    b.bindBuffer(41, farField.bufs.ffCtrl, 0);
+    b.bindBuffer(42, farField.bufs.ffRays, 0);
+    bindScreenColorSlots(screenColor, b, res, true);
+    return { bg: b.finish(), shader: farField.shaders.traceScOnly };
+  }
+  if (useStage1) {
+    b.bindBuffer(6, bufs.rcUbo, 0);
+    b.bindBuffer(7, bufs.rcIndir, 0);
+    b.bindBuffer(8, bufs.rcMeta, 0);
+    res.bindTexture(b, 10, spec.rcOcc);
+    res.bindSceneRtTexTable(b, 13);
+    res.bindTexture(b, 16, rcFinalRad);
+    b.bindSampler(23, spec.repeatSampler);
+    b.bindBuffer(28, bufs.customCtrl, 0);
+    b.bindBuffer(29, bufs.customHits, 0);
+    b.bindBuffer(37, pbrHit.bufs.ctrl, 0);
+    b.bindBuffer(38, pbrHit.bufs.queue, 0);
+    b.bindBuffer(41, farField.bufs.ffCtrl, 0);
+    b.bindBuffer(42, farField.bufs.ffRays, 0);
+    bindScreenColorSlots(screenColor, b, res, true);
+    return { bg: b.finish(), shader: pbrHit.shaders.traceStage1 };
+  }
+  b.bindBuffer(6, bufs.rcUbo, 0);
+  b.bindBuffer(7, bufs.rcIndir, 0);
+  b.bindBuffer(8, bufs.rcMeta, 0);
+  res.bindTexture(b, 9, spec.rcFinalIrr);
+  res.bindTexture(b, 10, spec.rcOcc);
+  res.bindSceneRtTexTable(b, 13);
+  res.bindSceneLights(b, 14);
+  res.bindSceneLightTree(b, 15);
+  res.bindTexture(b, 16, rcFinalRad);
+  b.bindSampler(23, spec.repeatSampler);
+  b.bindBuffer(25, bufs.wlg, 0);
+  b.bindSceneFarFieldTlas(26);
+  b.bindSceneFarFieldRtInstances(27);
+  b.bindBuffer(28, bufs.customCtrl, 0);
+  b.bindBuffer(29, bufs.customHits, 0);
+  spec.bindLightMods(frame, b, 30);
+  b.bindSceneScIndirectAtlas(36);
+  bindCloudShadowSlot(spec, frame, b);
+  return { bg: b.finish(), shader: spec.reflTraceHwrtShader };
+}
+
+function addReflFarFieldCompactedPasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  spec: LumenReflHwrtPassSpec,
+  farField: LumenReflFarFieldPassContext,
+  screenColor: LumenReflScreenColorHandles,
+  isFfActive: (frame: KernelStandardPipelineFrame) => boolean,
+): Result<void, KernelError> {
+  const { prefix, pbrHit } = spec;
+  let ffIndBg: BindingSetId | 0 = 0;
+  const pFfInd = builder.addComputePass(`${prefix}.refl-ff-setup-indirect`, {
+    when: isFfActive,
+    bufferReads: [farField.graphBufs.ffCtrl],
+    bufferWrites: [farField.graphBufs.ffIndirectArgs],
+    prepare(_frame, res) {
+      if (farField.bufs.ffCtrl === 0 || farField.bufs.ffIndirectArgs === 0) {
+        ffIndBg = 0;
+        return;
+      }
+      const b = res.beginBindingSet();
+      b.bindBuffer(0, farField.bufs.ffCtrl, 0);
+      b.bindBuffer(1, farField.bufs.ffIndirectArgs, 0);
+      ffIndBg = b.finish();
+    },
+    encode(pass) {
+      if (ffIndBg !== 0) pass.dispatch(farField.shaders.setupFfIndirect, ffIndBg, 0, 0, 1, 1, 1);
+    },
+  });
+  if (!pFfInd.ok) return pFfInd;
+
+  let ffTraceBg: BindingSetId | 0 = 0;
+  let ffTraceShader: ShaderProgramId = farField.shaders.traceFarFieldSc;
+  const ffTexR: (KernelGraphTextureHandle | KernelGraphTextureViewHandle)[] = [
+    screenColor.depthView,
+    screenColor.normal,
+    screenColor.prevSceneColor,
+    screenColor.giGeomRead,
+    screenColor.sceneVelocity,
+    ...(spec.atmoIblCube !== undefined ? [spec.atmoIblCube] : []),
+  ];
+  const ffBufW: KernelGraphBufferHandle[] =
+    pbrHit !== undefined ? [pbrHit.graphBufs.ctrl, pbrHit.graphBufs.queue] : [];
+  return builder.addComputePass(`${prefix}.refl-trace-far-field`, {
+    when: isFfActive,
+    textureReads: ffTexR as KernelGraphTextureHandle[],
+    bufferReads: [
+      spec.reflHwrtRays,
+      farField.graphBufs.ffRays,
+      farField.graphBufs.ffIndirectArgs,
+      spec.scUpdateCtx,
+    ],
+    ...(ffBufW.length > 0 ? { bufferWrites: ffBufW } : {}),
+    textureWrites: [spec.reflRaw],
+    prepare(frame, res) {
+      if (farField.bufs.ffRays === 0 || farField.bufs.ffIndirectArgs === 0) {
+        ffTraceBg = 0;
+        return;
+      }
+      const useHl =
+        pbrHit?.isHitLightingActive(frame) === true &&
+        pbrHit.bufs.ctrl !== 0 &&
+        pbrHit.bufs.queue !== 0;
+      const bufs = spec.getBuffers(frame);
+      const u = spec.getUbo(frame, res);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      res.bindSceneRtTriangles(b, 3);
+      b.bindBuffer(5, bufs.reflHwrtRays, 0);
+      b.bindSampler(11, spec.linearSampler);
+      res.bindTexture(b, 12, spec.reflRaw);
+      b.bindTextureView(17, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
+        dimension: 'cube',
+        baseArrayLayer: 0,
+      });
+      bindCommonScAtlas(b, false);
+      b.bindSceneFarFieldTlas(26);
+      b.bindSceneFarFieldRtInstances(27);
+      b.bindBuffer(43, farField.bufs.ffRays, 0);
+      b.bindBuffer(44, farField.bufs.ffIndirectArgs, 0);
+      bindScreenColorSlots(screenColor, b, res as unknown as PrepareResLike, false);
+      if (useHl) {
+        b.bindBuffer(37, pbrHit.bufs.ctrl, 0);
+        b.bindBuffer(38, pbrHit.bufs.queue, 0);
+        ffTraceShader = farField.shaders.traceFarField;
+      } else {
+        ffTraceShader = farField.shaders.traceFarFieldSc;
+      }
+      ffTraceBg = b.finish();
+    },
+    encode(pass) {
+      if (ffTraceBg !== 0 && farField.bufs.ffIndirectArgs !== 0) {
+        pass.dispatchIndirect(ffTraceShader, ffTraceBg, farField.bufs.ffIndirectArgs, 0);
+      }
+    },
+  });
+}
+
+function addReflPbrBucketSortAndShadePasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  spec: LumenReflHwrtPassSpec,
+  pbrHit: LumenReflPbrHitPassContext,
+  isPbrActive: (frame: KernelStandardPipelineFrame) => boolean,
+  hwrtTexR: readonly KernelGraphTextureHandle[],
+): Result<void, KernelError> {
+  const { prefix } = spec;
+  let countBg: BindingSetId | 0 = 0;
+  const pCount = builder.addComputePass(`${prefix}.refl-pbr-hit-count`, {
+    when: isPbrActive,
+    bufferReads: [pbrHit.graphBufs.ctrl],
+    bufferWrites: [pbrHit.graphBufs.indirectArgs],
+    prepare(_frame, res) {
+      if (pbrHit.bufs.ctrl === 0 || pbrHit.bufs.indirectArgs === 0) {
+        countBg = 0;
+        return;
+      }
+      const b = res.beginBindingSet();
+      b.bindBuffer(0, pbrHit.bufs.ctrl, 0);
+      b.bindBuffer(1, pbrHit.bufs.indirectArgs, 0);
+      countBg = b.finish();
+    },
+    encode(pass) {
+      if (countBg !== 0) pass.dispatch(pbrHit.shaders.setupIndirect, countBg, 0, 0, 1, 1, 1);
+    },
+  });
+  if (!pCount.ok) return pCount;
+
+  let sortBg: BindingSetId | 0 = 0;
+  const pSort = builder.addComputePass(`${prefix}.refl-pbr-hit-sort`, {
+    when: isPbrActive,
+    bufferReads: [pbrHit.graphBufs.indirectArgs, pbrHit.graphBufs.queue],
+    bufferWrites: [pbrHit.graphBufs.sortedIndices],
+    prepare(_frame, res) {
+      if (
+        pbrHit.bufs.indirectArgs === 0 ||
+        pbrHit.bufs.queue === 0 ||
+        pbrHit.bufs.sortedIndices === 0
+      ) {
+        sortBg = 0;
+        return;
+      }
+      const b = res.beginBindingSet();
+      b.bindBuffer(0, pbrHit.bufs.indirectArgs, 0);
+      b.bindBuffer(1, pbrHit.bufs.queue, 0);
+      b.bindBuffer(2, pbrHit.bufs.sortedIndices, 0);
+      sortBg = b.finish();
+    },
+    encode(pass) {
+      if (sortBg !== 0 && pbrHit.bufs.indirectArgs !== 0) {
+        pass.dispatchIndirect(pbrHit.shaders.pbrHitScatter, sortBg, pbrHit.bufs.indirectArgs, 16);
+      }
+    },
+  });
+  if (!pSort.ok) return pSort;
+
+  let shadeBg: BindingSetId | 0 = 0;
+  return builder.addComputePass(`${prefix}.refl-pbr-hit-shade`, {
+    when: isPbrActive,
+    textureReads: [...hwrtTexR],
+    bufferReads: [
+      spec.reflHwrtRays,
+      pbrHit.graphBufs.queue,
+      pbrHit.graphBufs.indirectArgs,
+      pbrHit.graphBufs.sortedIndices,
+      spec.rcUbo,
+      spec.rcIndir,
+      spec.rcMeta,
+      spec.scUpdateCtx,
+      spec.wlgBuf,
+    ],
+    textureWrites: [spec.reflRaw],
+    prepare(frame, res) {
+      const bufs = spec.getBuffers(frame);
+      if (
+        bufs.reflHwrtRays === 0 ||
+        pbrHit.bufs.queue === 0 ||
+        pbrHit.bufs.indirectArgs === 0 ||
+        pbrHit.bufs.sortedIndices === 0
+      ) {
+        shadeBg = 0;
+        return;
+      }
+      const u = spec.getUbo(frame, res);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      res.bindSceneTlas(b, 1);
+      res.bindSceneRtInstances(b, 2);
+      res.bindSceneRtTriangles(b, 3);
+      b.bindBuffer(5, bufs.reflHwrtRays, 0);
+      b.bindBuffer(6, bufs.rcUbo, 0);
+      b.bindBuffer(7, bufs.rcIndir, 0);
+      b.bindBuffer(8, bufs.rcMeta, 0);
+      res.bindTexture(b, 9, spec.rcFinalIrr);
+      res.bindTexture(b, 10, spec.rcOcc);
+      b.bindSampler(11, spec.linearSampler);
+      res.bindTexture(b, 12, spec.reflRaw);
+      res.bindSceneRtTexTable(b, 13);
+      res.bindSceneLights(b, 14);
+      res.bindSceneLightTree(b, 15);
+      b.bindTextureView(17, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
+        dimension: 'cube',
+        baseArrayLayer: 0,
+      });
+      bindCommonScAtlas(b, false);
+      b.bindSampler(23, spec.repeatSampler);
+      b.bindBuffer(25, bufs.wlg, 0);
+      b.bindSceneFarFieldTlas(26);
+      b.bindSceneFarFieldRtInstances(27);
+      spec.bindLightMods(frame, b, 30);
+      b.bindSceneScIndirectAtlas(36);
+      b.bindBuffer(38, pbrHit.bufs.queue, 0);
+      b.bindBuffer(39, pbrHit.bufs.indirectArgs, 0);
+      b.bindBuffer(40, pbrHit.bufs.sortedIndices, 0);
+      bindCloudShadowSlot(spec, frame, b);
+      shadeBg = b.finish();
+    },
+    encode(pass) {
+      if (shadeBg !== 0 && pbrHit.bufs.indirectArgs !== 0) {
+        pass.dispatchIndirect(pbrHit.shaders.shadeStage2, shadeBg, pbrHit.bufs.indirectArgs, 0);
+      }
+    },
+  });
 }
 
 /**
- * Installs reflection HWRT trace plus optional UE 5.9.0 two-stage Standard PBR Hit Lighting
- * bookmark/compaction passes (`clear -> stage1 -> setup-indirect -> stage2`).
- * When `lightingMode === 'surface-cache'` (`isHitLightingActive === false`), Stage 2 passes
- * are skipped (`when: false`) and `refl-trace-hwrt` dispatches single-pass `cs_main` with zero
- * extra pass overhead.
+ * Installs reflection HWRT trace with:
+ * - Pure Surface-Cache lightweight pass (`cs_main_sc_only`) when Hit Lighting is inactive
+ * - Separate compacted Far-Field indirect pass (`refl-ff-clear -> refl-ff-setup-indirect -> refl-trace-far-field`)
+ * - UE 5.9.0 two-stage Material-Sorted (1-pass local 128-bin) Standard PBR Hit Lighting
+ *   (`refl-pbr-hit-clear -> stage1 -> refl-pbr-hit-count -> refl-pbr-hit-sort -> refl-pbr-hit-shade`)
  */
 export function addLumenReflHwrtAndPbrHitPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   spec: LumenReflHwrtPassSpec,
 ): Result<void, KernelError> {
-  const { prefix, isActive, pbrHit } = spec;
+  const { prefix, isActive, pbrHit, farField, screenColor } = spec;
   const isPbrActive = (frame: KernelStandardPipelineFrame) =>
     pbrHit !== undefined && isActive(frame) && pbrHit.isHitLightingActive(frame);
+  const isFfActive = (frame: KernelStandardPipelineFrame) =>
+    isActive(frame) && (spec.isFarFieldEnabled?.(frame) ?? true);
 
   if (pbrHit !== undefined) {
     let pbrClearBg: BindingSetId | 0 = 0;
@@ -313,29 +903,67 @@ export function addLumenReflHwrtAndPbrHitPasses(
         pbrClearBg = b.finish();
       },
       encode(pass) {
-        if (pbrClearBg !== 0) {
-          pass.dispatch(pbrHit.shaders.clearCtrl, pbrClearBg, 0, 0, 1, 1, 1);
-        }
+        if (pbrClearBg !== 0) pass.dispatch(pbrHit.shaders.clearCtrl, pbrClearBg, 0, 0, 1, 1, 1);
       },
     });
     if (!pClear.ok) return pClear;
+  }
+
+  const hasCompactedFf = farField !== undefined && screenColor !== undefined;
+  if (hasCompactedFf) {
+    let ffClearBg: BindingSetId | 0 = 0;
+    const pFfClear = builder.addComputePass(`${prefix}.refl-ff-clear`, {
+      when: isFfActive,
+      bufferReads: [farField.graphBufs.ffRays],
+      bufferWrites: [farField.graphBufs.ffCtrl],
+      prepare(_frame, res) {
+        if (farField.bufs.ffCtrl === 0 || farField.bufs.ffRays === 0) {
+          ffClearBg = 0;
+          return;
+        }
+        const b = res.beginBindingSet();
+        b.bindBuffer(0, farField.bufs.ffCtrl, 0);
+        b.bindBuffer(1, farField.bufs.ffRays, 0);
+        ffClearBg = b.finish();
+      },
+      encode(pass) {
+        if (ffClearBg !== 0) pass.dispatch(farField.shaders.clearFfCtrl, ffClearBg, 0, 0, 1, 1, 1);
+      },
+    });
+    if (!pFfClear.ok) return pFfClear;
   }
 
   let hwrtBg: BindingSetId | 0 = 0;
   let hwrtShader: ShaderProgramId = spec.reflTraceHwrtShader;
   const hwrtTexR: KernelGraphTextureHandle[] = [
     spec.rcFinalIrr,
+    ...(spec.rcFinalRad !== undefined ? [spec.rcFinalRad] : []),
     spec.rcOcc,
     ...(spec.atmoIblCube !== undefined ? [spec.atmoIblCube] : []),
     ...(spec.lightFunctionAtlas !== undefined ? [spec.lightFunctionAtlas] : []),
+    ...(spec.cloudShadowMap !== undefined ? [spec.cloudShadowMap] : []),
+  ];
+  const primaryTexR: (KernelGraphTextureHandle | KernelGraphTextureViewHandle)[] = [
+    ...hwrtTexR,
+    ...(screenColor !== undefined
+      ? [
+          screenColor.depthView,
+          screenColor.hzb,
+          screenColor.normal,
+          screenColor.prevSceneColor,
+          screenColor.giGeomRead,
+          screenColor.sceneVelocity,
+        ]
+      : []),
   ];
   const hwrtBufW: KernelGraphBufferHandle[] = [
     ...(spec.customHitWriteBufs ?? []),
     ...(pbrHit !== undefined ? [pbrHit.graphBufs.ctrl, pbrHit.graphBufs.queue] : []),
+    ...(hasCompactedFf ? [farField.graphBufs.ffCtrl, farField.graphBufs.ffRays] : []),
   ];
   const pHwrt = builder.addComputePass(`${prefix}.refl-trace-hwrt`, {
     when: isActive,
-    textureReads: hwrtTexR,
+    textureReads: primaryTexR as KernelGraphTextureHandle[],
     bufferReads: [
       spec.reflCtrl,
       spec.reflHwrtRays,
@@ -349,74 +977,9 @@ export function addLumenReflHwrtAndPbrHitPasses(
     ...(hwrtBufW.length > 0 ? { bufferWrites: hwrtBufW } : {}),
     textureWrites: [spec.reflRaw],
     prepare(frame, res) {
-      const bufs = spec.getBuffers(frame);
-      const u = spec.getUbo(frame, res);
-      const useStage1 =
-        pbrHit?.isHitLightingActive(frame) === true &&
-        pbrHit.bufs.ctrl !== 0 &&
-        pbrHit.bufs.queue !== 0;
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, u.offset, u.length);
-      res.bindSceneTlas(b, 1);
-      res.bindSceneRtInstances(b, 2);
-      res.bindSceneRtTriangles(b, 3);
-      b.bindBuffer(4, bufs.reflCtrl, 0);
-      b.bindBuffer(5, bufs.reflHwrtRays, 0);
-      if (useStage1) {
-        // Stage 1 minimal binding set (`cs_trace_stage1`): zero light/WLG/RC/modifier bindings.
-        b.bindSampler(11, spec.linearSampler);
-        res.bindTexture(b, 12, spec.reflRaw);
-        res.bindSceneRtTexTable(b, 13);
-        b.bindTextureView(17, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
-          dimension: 'cube',
-          baseArrayLayer: 0,
-        });
-        b.bindSceneScMeshCards(18);
-        b.bindSceneScCards(19);
-        b.bindSceneScPageTable(20);
-        b.bindSceneScDepthAtlas(21);
-        b.bindSceneScFinalAtlas(22);
-        b.bindSampler(23, spec.repeatSampler);
-        b.bindSceneScFeedbackRaw(24);
-        b.bindSceneFarFieldTlas(26);
-        b.bindSceneFarFieldRtInstances(27);
-        b.bindBuffer(28, bufs.customCtrl, 0);
-        b.bindBuffer(29, bufs.customHits, 0);
-        b.bindBuffer(37, pbrHit.bufs.ctrl, 0);
-        b.bindBuffer(38, pbrHit.bufs.queue, 0);
-        hwrtShader = pbrHit.shaders.traceStage1;
-      } else {
-        b.bindBuffer(6, bufs.rcUbo, 0);
-        b.bindBuffer(7, bufs.rcIndir, 0);
-        b.bindBuffer(8, bufs.rcMeta, 0);
-        res.bindTexture(b, 9, spec.rcFinalIrr);
-        res.bindTexture(b, 10, spec.rcOcc);
-        b.bindSampler(11, spec.linearSampler);
-        res.bindTexture(b, 12, spec.reflRaw);
-        res.bindSceneRtTexTable(b, 13);
-        res.bindSceneLights(b, 14);
-        res.bindSceneLightTree(b, 15);
-        b.bindTextureView(17, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
-          dimension: 'cube',
-          baseArrayLayer: 0,
-        });
-        b.bindSceneScMeshCards(18);
-        b.bindSceneScCards(19);
-        b.bindSceneScPageTable(20);
-        b.bindSceneScDepthAtlas(21);
-        b.bindSceneScFinalAtlas(22);
-        b.bindSampler(23, spec.repeatSampler);
-        b.bindSceneScFeedbackRaw(24);
-        b.bindBuffer(25, bufs.wlg, 0);
-        b.bindSceneFarFieldTlas(26);
-        b.bindSceneFarFieldRtInstances(27);
-        b.bindBuffer(28, bufs.customCtrl, 0);
-        b.bindBuffer(29, bufs.customHits, 0);
-        spec.bindLightMods(frame, b, 30);
-        b.bindSceneScIndirectAtlas(36);
-        hwrtShader = spec.reflTraceHwrtShader;
-      }
-      hwrtBg = b.finish();
+      const bound = bindReflHwrtPrimarySet(spec, frame, res as unknown as PrepareResLike);
+      hwrtBg = bound.bg;
+      hwrtShader = bound.shader;
     },
     encode(pass, frame) {
       const ind = spec.getBuffers(frame).reflIndirectArgs;
@@ -427,94 +990,14 @@ export function addLumenReflHwrtAndPbrHitPasses(
   });
   if (!pHwrt.ok) return pHwrt;
 
-  if (pbrHit !== undefined) {
-    let pbrIndBg: BindingSetId | 0 = 0;
-    const pInd = builder.addComputePass(`${prefix}.refl-pbr-hit-setup-indirect`, {
-      when: isPbrActive,
-      bufferReads: [pbrHit.graphBufs.ctrl],
-      bufferWrites: [pbrHit.graphBufs.indirectArgs],
-      prepare(_frame, res) {
-        if (pbrHit.bufs.ctrl === 0 || pbrHit.bufs.indirectArgs === 0) {
-          pbrIndBg = 0;
-          return;
-        }
-        const b = res.beginBindingSet();
-        b.bindBuffer(0, pbrHit.bufs.ctrl, 0);
-        b.bindBuffer(1, pbrHit.bufs.indirectArgs, 0);
-        pbrIndBg = b.finish();
-      },
-      encode(pass) {
-        if (pbrIndBg !== 0) {
-          pass.dispatch(pbrHit.shaders.setupIndirect, pbrIndBg, 0, 0, 1, 1, 1);
-        }
-      },
-    });
-    if (!pInd.ok) return pInd;
-
-    let shadeBg: BindingSetId | 0 = 0;
-    const pShade = builder.addComputePass(`${prefix}.refl-pbr-hit-shade`, {
-      when: isPbrActive,
-      textureReads: hwrtTexR,
-      bufferReads: [
-        pbrHit.graphBufs.queue,
-        pbrHit.graphBufs.indirectArgs,
-        spec.rcUbo,
-        spec.rcIndir,
-        spec.rcMeta,
-        spec.scUpdateCtx,
-        spec.wlgBuf,
-      ],
-      textureWrites: [spec.reflRaw],
-      prepare(frame, res) {
-        if (pbrHit.bufs.queue === 0 || pbrHit.bufs.indirectArgs === 0) {
-          shadeBg = 0;
-          return;
-        }
-        const bufs = spec.getBuffers(frame);
-        const u = spec.getUbo(frame, res);
-        const b = res.beginBindingSet();
-        b.bindUniformSlice(0, u.offset, u.length);
-        res.bindSceneTlas(b, 1);
-        res.bindSceneRtInstances(b, 2);
-        res.bindSceneRtTriangles(b, 3);
-        b.bindBuffer(6, bufs.rcUbo, 0);
-        b.bindBuffer(7, bufs.rcIndir, 0);
-        b.bindBuffer(8, bufs.rcMeta, 0);
-        res.bindTexture(b, 9, spec.rcFinalIrr);
-        res.bindTexture(b, 10, spec.rcOcc);
-        b.bindSampler(11, spec.linearSampler);
-        res.bindTexture(b, 12, spec.reflRaw);
-        res.bindSceneRtTexTable(b, 13);
-        res.bindSceneLights(b, 14);
-        res.bindSceneLightTree(b, 15);
-        b.bindTextureView(17, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
-          dimension: 'cube',
-          baseArrayLayer: 0,
-        });
-        b.bindSceneScMeshCards(18);
-        b.bindSceneScCards(19);
-        b.bindSceneScPageTable(20);
-        b.bindSceneScDepthAtlas(21);
-        b.bindSceneScFinalAtlas(22);
-        b.bindSampler(23, spec.repeatSampler);
-        b.bindBuffer(25, bufs.wlg, 0);
-        b.bindSceneFarFieldTlas(26);
-        b.bindSceneFarFieldRtInstances(27);
-        spec.bindLightMods(frame, b, 30);
-        b.bindSceneScIndirectAtlas(36);
-        b.bindBuffer(38, pbrHit.bufs.queue, 0);
-        b.bindBuffer(39, pbrHit.bufs.indirectArgs, 0);
-        shadeBg = b.finish();
-      },
-      encode(pass) {
-        if (shadeBg !== 0 && pbrHit.bufs.indirectArgs !== 0) {
-          pass.dispatchIndirect(pbrHit.shaders.shadeStage2, shadeBg, pbrHit.bufs.indirectArgs, 0);
-        }
-      },
-    });
-    if (!pShade.ok) return pShade;
+  if (hasCompactedFf) {
+    const pFf = addReflFarFieldCompactedPasses(builder, spec, farField, screenColor, isFfActive);
+    if (!pFf.ok) return pFf;
   }
 
+  if (pbrHit !== undefined) {
+    return addReflPbrBucketSortAndShadePasses(builder, spec, pbrHit, isPbrActive, hwrtTexR);
+  }
   return ok(undefined);
 }
 
@@ -617,6 +1100,11 @@ export interface LumenReflTileShaders {
   readonly reflResolveTiled: ShaderProgramId;
   readonly reflDenoiseTiled: ShaderProgramId;
   readonly reflSpatialTiled: ShaderProgramId;
+  readonly clearFfCtrl: ShaderProgramId;
+  readonly setupFfIndirect: ShaderProgramId;
+  readonly traceScOnly: ShaderProgramId;
+  readonly traceFarFieldSc: ShaderProgramId;
+  readonly traceFarField: ShaderProgramId;
 }
 
 export function registerLumenReflTileShaders(
@@ -655,6 +1143,11 @@ export function registerLumenReflTileShaders(
     ['reflResolveTiled', WGSL_LUMEN_REFL_RESOLVE, 'cs_main_tiled', 'resolveTiled'],
     ['reflDenoiseTiled', WGSL_LUMEN_REFL_DENOISE, 'cs_main_tiled', 'denoiseTiled'],
     ['reflSpatialTiled', WGSL_LUMEN_REFL_SPATIAL, 'cs_main_tiled', 'spatialTiled'],
+    ['clearFfCtrl', WGSL_LUMEN_REFL_FF_CLEAR, 'cs_main', 'clearFfCtrl'],
+    ['setupFfIndirect', WGSL_LUMEN_REFL_FF_SETUP_INDIRECT, 'cs_main', 'setupFfIndirect'],
+    ['traceScOnly', WGSL_LUMEN_REFL_TRACE_HWRT, 'cs_main_sc_only', 'traceScOnly'],
+    ['traceFarFieldSc', WGSL_LUMEN_REFL_TRACE_HWRT, 'cs_trace_far_field_sc', 'traceFfSc'],
+    ['traceFarField', WGSL_LUMEN_REFL_TRACE_HWRT, 'cs_trace_far_field', 'traceFfHl'],
   ] as const;
 
   const out: Record<string, ShaderProgramId> = {};
@@ -680,6 +1173,11 @@ export function destroyLumenReflTileShaders(
   assets.destroyShaderProgram(shaders.reflResolveTiled);
   assets.destroyShaderProgram(shaders.reflDenoiseTiled);
   assets.destroyShaderProgram(shaders.reflSpatialTiled);
+  assets.destroyShaderProgram(shaders.clearFfCtrl);
+  assets.destroyShaderProgram(shaders.setupFfIndirect);
+  assets.destroyShaderProgram(shaders.traceScOnly);
+  assets.destroyShaderProgram(shaders.traceFarFieldSc);
+  assets.destroyShaderProgram(shaders.traceFarField);
 }
 
 export type LumenReflTileBufferKey =
@@ -691,7 +1189,10 @@ export type LumenReflTileBufferKey =
   | 'traceTileArgs'
   | 'traceTiles'
   | 'clearTraceTileArgs'
-  | 'clearTraceTiles';
+  | 'clearTraceTiles'
+  | 'ffCtrl'
+  | 'ffIndirectArgs'
+  | 'ffRays';
 
 const TILE_BUF_KEYS: readonly LumenReflTileBufferKey[] = [
   'activeTileArgs',
@@ -703,6 +1204,9 @@ const TILE_BUF_KEYS: readonly LumenReflTileBufferKey[] = [
   'traceTiles',
   'clearTraceTileArgs',
   'clearTraceTiles',
+  'ffCtrl',
+  'ffIndirectArgs',
+  'ffRays',
 ];
 
 export interface LumenReflTileBuffers {
@@ -717,6 +1221,9 @@ export interface LumenReflTileBuffers {
   traceTiles: BufferId;
   clearTraceTileArgs: BufferId;
   clearTraceTiles: BufferId;
+  ffCtrl: BufferId;
+  ffIndirectArgs: BufferId;
+  ffRays: BufferId;
 }
 
 export type LumenReflTileGraphHandles = Readonly<
@@ -737,6 +1244,9 @@ export function createLumenReflTileBuffers(): LumenReflTileBuffers {
     traceTiles: z,
     clearTraceTileArgs: z,
     clearTraceTiles: z,
+    ffCtrl: z,
+    ffIndirectArgs: z,
+    ffRays: z,
   };
 }
 
@@ -762,7 +1272,7 @@ export function ensureLumenReflTileBuffers(
 ): boolean {
   const safeW = Math.max(1, Math.floor(rw));
   const safeH = Math.max(1, Math.floor(rh));
-  if (bufs.rw === safeW && bufs.rh === safeH && bufs.activeTiles !== 0) {
+  if (bufs.rw === safeW && bufs.rh === safeH && bufs.activeTiles !== 0 && bufs.ffRays !== 0) {
     return true;
   }
   destroyLumenReflTileBuffers(assets, bufs);
@@ -772,6 +1282,7 @@ export function ensureLumenReflTileBuffers(
   );
   const numResolveTiles = Math.max(1, resolveTilesX * resolveTilesY);
   const numTraceTiles = Math.max(1, traceTiles2x2X * traceTiles2x2Y);
+  const maxFfRays = Math.max(64, safeW * safeH);
   const specs: readonly (readonly [LumenReflTileBufferKey, number, number])[] = [
     ['activeTileArgs', INDIRECT_ARGS_BYTES, INDIRECT_BUF_USAGE],
     ['activeTiles', numResolveTiles * 4, STORAGE_BUF_USAGE],
@@ -782,6 +1293,9 @@ export function ensureLumenReflTileBuffers(
     ['traceTiles', numTraceTiles * 4, STORAGE_BUF_USAGE],
     ['clearTraceTileArgs', INDIRECT_ARGS_BYTES, INDIRECT_BUF_USAGE],
     ['clearTraceTiles', numTraceTiles * 4, STORAGE_BUF_USAGE],
+    ['ffCtrl', 16, STORAGE_BUF_USAGE],
+    ['ffIndirectArgs', INDIRECT_ARGS_BYTES, INDIRECT_BUF_USAGE],
+    ['ffRays', maxFfRays * 4, STORAGE_BUF_USAGE],
   ];
   for (const [k, size, usage] of specs) {
     const r = assets.createBuffer({ size: Math.max(16, size), usage, label: `${name}.refl.${k}` });
@@ -818,6 +1332,7 @@ export function importLumenReflTileHandles(
 export interface LumenTiledReflectionPassContext {
   readonly name: string;
   readonly isReflActive: (frame: KernelStandardPipelineFrame) => boolean;
+  readonly isFarFieldEnabled?: ((frame: KernelStandardPipelineFrame) => boolean) | undefined;
   readonly getDownsampleFactor: () => LumenReflectionDownsampleFactor;
   readonly isCustomHitActive: (frame: KernelStandardPipelineFrame) => boolean;
   readonly getRenderDims: (frame: KernelStandardPipelineFrame) => {
@@ -845,6 +1360,7 @@ export interface LumenTiledReflectionPassContext {
     readonly sceneVelocity: KernelGraphTextureHandle;
     readonly dummyReflRead: KernelGraphTextureHandle;
     readonly rcFinalIrr: KernelGraphTextureHandle;
+    readonly rcFinalRad?: KernelGraphTextureHandle | undefined;
     readonly rcOcc: KernelGraphTextureHandle;
     readonly reflRaw: KernelGraphTextureHandle;
     readonly reflRay: KernelGraphTextureHandle;
@@ -865,6 +1381,7 @@ export interface LumenTiledReflectionPassContext {
     readonly customHit: LumenCustomHitGraphHandles;
     readonly atmoIblCube?: KernelGraphTextureHandle | undefined;
     readonly lightFunctionAtlas?: KernelGraphTextureHandle | undefined;
+    readonly cloudShadowMap?: KernelGraphTextureHandle | undefined;
   };
   readonly getBuffers: () => {
     readonly rcUbo: BufferId;
@@ -884,6 +1401,7 @@ export interface LumenTiledReflectionPassContext {
     b: BindingSetBuilder,
     startSlot: number,
   ) => void;
+  readonly bindCloudShadow?: LumenCloudShadowBinder | undefined;
 }
 
 function addTileClassificationPasses(
@@ -1047,6 +1565,7 @@ function addTiledTraceAndHwrtPasses(
       h.rcOcc,
       h.shadingAux,
       prevScHandle,
+      h.sceneVelocity,
     ],
     bufferReads: [
       h.rcUbo,
@@ -1091,6 +1610,7 @@ function addTiledTraceAndHwrtPasses(
       res.bindTexture(b, 19, h.shadingAux);
       res.bindTexture(b, 21, prevScHandle);
       b.bindBuffer(22, tileBuf, 0);
+      res.bindTexture(b, 23, h.sceneVelocity);
       traceBg = b.finish();
     },
     encode(pass) {
@@ -1128,15 +1648,18 @@ function addTiledTraceAndHwrtPasses(
   const pHwrt = addLumenReflHwrtAndPbrHitPasses(builder, {
     prefix: name,
     isActive: isReflActive,
+    isFarFieldEnabled: ctx.isFarFieldEnabled,
     getUbo: () => ctx.getUbo(),
     reflTraceHwrtShader: ctx.reflTraceHwrtShader,
     linearSampler: ctx.linearSampler,
     repeatSampler: ctx.repeatSampler,
     reflRaw: h.reflRaw,
     rcFinalIrr: h.rcFinalIrr,
+    rcFinalRad: h.rcFinalRad,
     rcOcc: h.rcOcc,
     atmoIblCube: h.atmoIblCube,
     lightFunctionAtlas: h.lightFunctionAtlas,
+    cloudShadowMap: h.cloudShadowMap,
     reflCtrl: h.reflCtrl,
     reflHwrtRays: h.reflHwrtRays,
     reflIndirectArgs: h.reflIndirectArgs,
@@ -1163,7 +1686,21 @@ function addTiledTraceAndHwrtPasses(
       };
     },
     bindLightMods: ctx.bindLightMods,
+    bindCloudShadow: ctx.bindCloudShadow,
     pbrHit: ctx.pbrHit,
+    farField: {
+      shaders: ts,
+      bufs: tb,
+      graphBufs: tgh,
+    },
+    screenColor: {
+      depthView: h.depthView,
+      hzb: h.hzb,
+      normal: h.gbufNormal,
+      prevSceneColor: prevScHandle,
+      giGeomRead: h.giGeomRead,
+      sceneVelocity: h.sceneVelocity,
+    },
   });
   if (!pHwrt.ok) return pHwrt;
 

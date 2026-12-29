@@ -1,4 +1,4 @@
-import { model, rig } from '@forgeax/engine-modeling';
+import { model, rig } from '@forgeax/engine-modeling/edit';
 import { PackageId } from '@forgeax/engine-pack/guid';
 import type { AnimationClip } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';

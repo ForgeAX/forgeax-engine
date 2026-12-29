@@ -4,7 +4,7 @@
     _lumen_tr_gi = kernel_sample_lumen_translucency_gi(in.world_pos, n, u_view.camera_pos_exposure.xyz);
   }
   var ssr_hit = vec4<f32>(0.0);
-  let _lumen_tr_hwrt = is_transparent && !_curr_frame_ssr && (u_view.subsurface_profile_meta.w & 8u) != 0u;
+  let _lumen_tr_hwrt = is_transparent && !_curr_frame_ssr && (u_view.subsurface_profile_meta.w & 8u) != 0u && kernel_lumen_refl_enabled();
   let _lumen_tr_ssr = (is_transparent || _curr_frame_ssr) && !_lumen_tr_hwrt && (u_view.subsurface_profile_meta.w & 2u) != 0u;
   let _ssr_rough = __FX_TPL_1__;
   let _want_ssr = (__FX_ALLOW_SSR__u_view.ssr_params.x > 0.5 && (!is_transparent || _curr_frame_ssr) && _ssr_rough < u_view.ssr_params.w) || (_lumen_tr_ssr && _ssr_rough < max(u_view.ssr_params.w, 0.5));
@@ -21,13 +21,14 @@
       let _fl_d_dims = vec2<i32>(textureDimensions(t_hzb, 0));
       let _fl_d_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), _fl_d_dims - vec2<i32>(1));
       let _fl_depth = textureLoad(t_hzb, _fl_d_px, 0).r;
-      let _fl_match = _fl_depth > 0.0 && abs(in.pos.z - _fl_depth) <= max(_fl_depth * 0.02, 1e-4);
+      // UE 5.9.0 FrontLayerTranslucencyShared.ush:35 integer Reverse-Z DeviceZ ULP match.
+      let _fl_match = _fl_depth > 0.0 && abs(bitcast<i32>(in.pos.z) - bitcast<i32>(_fl_depth)) <= 1024;
       if (_fl_match) {
         let _fl_tap = textureLoad(t_ssr_history, _fl_px, 0);
         if (_fl_tap.r >= 0.0 && _fl_tap.a > 0.0) {
           let _fl_fade = saturate((_fl_max_rough - _ssr_rough) / 0.12);
           if (_fl_fade > 0.0) {
-            ssr_hit = vec4<f32>(max(_fl_tap.rgb, vec3<f32>(0.0)) / max(u_view.camera_pos_exposure.w, 1e-4), _fl_fade);
+            ssr_hit = vec4<f32>(max(_fl_tap.rgb, vec3<f32>(0.0)) / select(1.0, u_view.camera_pos_exposure.w, u_view.camera_pos_exposure.w > 0.0), _fl_fade);
             _fl_used = _fl_fade >= 0.999;
           }
         }

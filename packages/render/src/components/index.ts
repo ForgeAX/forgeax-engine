@@ -53,6 +53,8 @@ export {
   validateRectAreaLightData,
 } from '@forgeax/engine-render-kernel';
 
+export { VolumetricCloudLayer, VolumetricCloudRendering } from './volumetric-cloud-layer';
+
 const cf32 = <const D extends number>(d: D) => ({ type: 'f32', default: d }) as const;
 const cu32 = <const D extends number>(d: D) => ({ type: 'u32', default: d }) as const;
 const ci32 = <const D extends number>(d: D) => ({ type: 'i32', default: d }) as const;
@@ -79,7 +81,18 @@ export const Atmosphere = defineComponent('Atmosphere', {
   multipleScattering: cf32(1),
   transmittanceMinLightElevationDegrees: cf32(-90),
   sunAngularRadius: cf32(0.004675),
-  aerialPerspectiveStart: cf32(0),
+  skyLuminanceFactor: cvec3(1, 1, 1),
+  heightFogContribution: cf32(1),
+  skyViewSampleCountMin: cf32(4),
+  skyViewSampleCountMax: cf32(32),
+  /** Full atmosphere integration, independent of the fast SkyView LUT. */
+  rayMarchSampleCountMin: cf32(2),
+  rayMarchSampleCountMax: cf32(32),
+  rayMarchDistanceToMaxSamplesMeters: cf32(150_000),
+  transmittanceSmallFormat: cbool(false),
+  /** Number of slices in the fast aerial volume. Zero uses the device quality profile. */
+  aerialPerspectiveDepth: cu32(0),
+  aerialPerspectiveStart: cf32(100),
   aerialPerspectiveDistanceScale: cf32(1),
 });
 export const CameraView = defineComponent('CameraView', {
@@ -123,7 +136,20 @@ export const DirectionalLight = defineComponent('DirectionalLight', {
   color: cvec3(1, 1, 1),
   useTemperature: cbool(false),
   temperature: cf32(6500),
+  atmosphereSunLight: cbool(true),
+  atmosphereSunLightIndex: cu32(0),
   perPixelAtmosphereTransmittance: cbool(false),
+  castShadowsOnClouds: cbool(false),
+  castShadowsOnAtmosphere: cbool(false),
+  castCloudShadows: cbool(false),
+  cloudShadowExtentMeters: cf32(150_000),
+  cloudShadowMapResolutionScale: cf32(1),
+  cloudShadowRaySampleCountScale: cf32(1),
+  cloudShadowStrength: cf32(1),
+  cloudShadowOnAtmosphereStrength: cf32(1),
+  cloudShadowOnSurfaceStrength: cf32(1),
+  cloudShadowDepthBiasMeters: cf32(0),
+  cloudScatteredLuminanceScale: cvec3(1, 1, 1),
   intensity: cf32(1),
   indirectLightingIntensity: cf32(1),
   castShadow: cbool(false),
@@ -183,8 +209,12 @@ export const Fog = defineComponent('Fog', {
   mode: { type: 'enum', default: FogModeValue.exp, labels: FogModeValue },
   near: cf32(0),
   far: cf32(100),
+  /** Zero disables the distance cut. */
+  cutoffDistance: cf32(0),
   skyOpacity: cf32(1),
   sunScatter: cf32(0),
+  directionalInscatteringExponent: cf32(4),
+  directionalInscatteringStartDistance: cf32(100),
 });
 export const GpuMeshVertexSource = defineComponent('GpuMeshVertexSource', {
   feature: { type: 'string' },
@@ -193,6 +223,7 @@ export const GpuMeshVertexSource = defineComponent('GpuMeshVertexSource', {
 export const Layer = defineComponent('Layer', { value: ci32(0) });
 export const LensEffects = defineComponent('LensEffects', {
   vignetteIntensity: cf32(0),
+  vignetteCosineFourth: cbool(false),
   vignetteRadius: cf32(0.5),
   vignetteSoftness: cf32(0.5),
   vignetteColor: cvec3(0, 0, 0),
@@ -249,6 +280,8 @@ export const MeshRenderer = defineComponent('MeshRenderer', {
   materials: { type: 'array<asset<material>>', default: [] },
   preparePipelines: cbool(false),
 });
+/** Resolve this contrast scale from the current post-processing quality, or 1 without a default. */
+export const LOCAL_EXPOSURE_INHERIT = -1;
 export const LocalExposure = defineComponent('LocalExposure', {
   highlightContrastScale: cf32(1),
   shadowContrastScale: cf32(1),
@@ -304,6 +337,7 @@ export const PointLightShadow = defineComponent('PointLightShadow', {
   shadowIntensity: cf32(1),
 });
 export const PointLight = defineComponent('PointLight', {
+  volumetricScatteringIntensity: cf32(1),
   lightingChannels: { type: 'f64', default: LIGHTING_CHANNELS_DEFAULT },
   color: cvec3(1, 1, 1),
   useTemperature: cbool(false),
@@ -336,6 +370,7 @@ export const ProjectedDecal = defineComponent('ProjectedDecal', {
   roughnessOpacity: cf32(1),
 });
 export const RectAreaLight = defineComponent('RectAreaLight', {
+  volumetricScatteringIntensity: cf32(1),
   lightingChannels: { type: 'f64', default: LIGHTING_CHANNELS_DEFAULT },
   color: cvec3(1, 1, 1),
   useTemperature: cbool(false),
@@ -388,6 +423,16 @@ export const ShadowParticipation = defineComponent('ShadowParticipation', {
  * directions. An environment image or captured atmosphere replaces the solid sky.
  */
 export const Skylight = defineComponent('Skylight', {
+  realTimeCapture: cbool(false),
+  timeSlice: cbool(true),
+  cloudResolutionDivider: cu32(2),
+  lowerHemisphereIsSolidColor: cbool(true),
+  lowerHemisphereColor: cvec3(0, 0, 0),
+  cloudAmbientOcclusion: cbool(false),
+  cloudAmbientOcclusionExtentMeters: cf32(150_000),
+  cloudAmbientOcclusionStrength: cf32(1),
+  cloudAmbientOcclusionMapResolutionScale: cf32(1),
+  cloudAmbientOcclusionApertureScale: cf32(0.05),
   equirect: { type: 'asset<equirect>', simulationTransient: true },
   generatedEquirect: { type: 'asset<gpu-texture>', simulationTransient: true },
   color: cvec3(1, 1, 1),
@@ -396,6 +441,7 @@ export const Skylight = defineComponent('Skylight', {
 });
 export const SortKey = defineComponent('SortKey', { value: cf32(0) });
 export const SpotLight = defineComponent('SpotLight', {
+  volumetricScatteringIntensity: cf32(1),
   lightingChannels: { type: 'f64', default: LIGHTING_CHANNELS_DEFAULT },
   direction: { type: 'array<f32, 3>' },
   color: cvec3(1, 1, 1),

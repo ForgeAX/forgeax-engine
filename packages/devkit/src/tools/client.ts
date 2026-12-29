@@ -49,6 +49,8 @@ export interface ToolClientOptions extends ProjectToolDiscoveryOptions {
   /** Injectable builtins for physical host tests and alternate Engine adapters. */
   readonly baseContributions?: readonly ToolContribution[];
   readonly projectDiscovery?: (projectRoot: string) => Promise<readonly ProjectToolBinding[]>;
+  /** Discover live resident backend tools even when offline projectDiscovery is overridden. */
+  readonly includeBackendTools?: boolean;
   /** Load `model.*` command contributions (default true; CLI skips them for non-model commands). */
   readonly includeModeling?: boolean;
   /** Use the Tool API owned by an existing Host when one is available. */
@@ -352,7 +354,7 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
   const projectIds = new Set(projectContributions.map(({ descriptor }) => descriptor.id));
   const declared = new Set([...projectIds, ...builtins.map(({ descriptor }) => descriptor.id)]);
   let liveContributions: readonly ToolContribution[] = [];
-  if (projectDiscovery === undefined) {
+  if (options.includeBackendTools ?? projectDiscovery === undefined) {
     try {
       const { discoverDevKitBackendTools } = await import('../backend-process.js');
       liveContributions = (await discoverDevKitBackendTools(options.projectRoot)).filter(

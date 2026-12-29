@@ -14,6 +14,7 @@ import {
   type RenderWorldLease,
   type SurfaceDynamicInputFrame,
 } from '@forgeax/engine-render';
+import { cloudSyncPlugin } from '@forgeax/engine-render/cloud';
 import type {
   CatalogDelta,
   MaterialAsset,
@@ -169,6 +170,7 @@ export async function verifySurfaceMaterialPublication(options: {
     addEventListener() {},
     removeEventListener() {},
   };
+  cloudSyncPlugin.install();
   const constructed = await constructRuntimeRendererHost(
     canvas,
     {},

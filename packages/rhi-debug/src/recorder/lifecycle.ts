@@ -24,6 +24,7 @@ import {
   type RecorderInternal,
   RecorderState,
   retainsCaptureBootstrap,
+  runInside,
   SNAPSHOT_RESOURCE_BATCH_SIZE,
   SNAPSHOT_STAGING_BYTES,
   SNAPSHOT_TIMEOUT_MS,
@@ -120,7 +121,6 @@ export function createRecorderLifecycle(s: RecorderInternal) {
     flushDeferredAccelerationStructureBuilds(s);
     s.bootstrapCreates.releaseCapture();
     s.state = RecorderState.Armed;
-    s._skipRecord = false;
     s.snapshotGeneration += 1;
     s.requestedFrames = frames;
     s.recordedFrames = 0;
@@ -224,7 +224,6 @@ export function createRecorderLifecycle(s: RecorderInternal) {
     ) {
       s.state = RecorderState.Error;
       s.snapshotGeneration += 1;
-      s._skipRecord = false;
       s.valid = false;
     }
   }
@@ -240,7 +239,6 @@ export function createRecorderLifecycle(s: RecorderInternal) {
     if (s.state === RecorderState.Error) {
       s.state = RecorderState.Idle;
       s.snapshotGeneration += 1;
-      s._skipRecord = false;
       s.events = [];
       s.blobPool = new Map();
       s.bootstrapCreates.releaseCapture();
@@ -277,6 +275,7 @@ export function createRecorderLifecycle(s: RecorderInternal) {
       height,
       layerCount,
       entry.mipLevelCount ?? 1,
+      entry.dimension,
     );
     if (layout === undefined) {
       return fail(
@@ -290,28 +289,33 @@ export function createRecorderLifecycle(s: RecorderInternal) {
         if (!snapshotIsActive()) return cancelled();
         const depth =
           entry.format === 'depth32float'
-            ? await readbackDepthTexture(
-                device,
-                texture,
-                slice.width,
-                slice.height,
-                slice.mip,
-                slice.layer,
-                layerCount > 1 || entry.textureBindingViewDimension === '2d-array',
-                () => !snapshotIsActive(),
-                isDepth32FloatCopySource(entry.format, entry.usage),
+            ? await runInside(s, () =>
+                readbackDepthTexture(
+                  device,
+                  texture,
+                  slice.width,
+                  slice.height,
+                  slice.mip,
+                  slice.layer,
+                  layerCount > 1 || entry.textureBindingViewDimension === '2d-array',
+                  () => !snapshotIsActive(),
+                  isDepth32FloatCopySource(entry.format, entry.usage),
+                  (op) => runInside(s, op),
+                ),
               )
             : undefined;
         if (depth !== undefined && !depth.ok) return depth;
         const sub =
           depth?.value ??
-          (await readbackTexturePixels(device, texture, slice.width, slice.height, {
-            bytesPerBlock: layout.bytesPerBlock,
-            blockWidth: layout.blockWidth,
-            blockHeight: layout.blockHeight,
-            mipLevel: slice.mip,
-            baseArrayLayer: slice.layer,
-          }));
+          (await runInside(s, () =>
+            readbackTexturePixels(device, texture, slice.width, slice.height, {
+              bytesPerBlock: layout.bytesPerBlock,
+              blockWidth: layout.blockWidth,
+              blockHeight: layout.blockHeight,
+              mipLevel: slice.mip,
+              baseArrayLayer: slice.layer,
+            }),
+          ));
         if (!snapshotIsActive()) return cancelled();
         blob.set(sub.subarray(0, slice.byteLength), slice.byteOffset);
       }
@@ -357,24 +361,18 @@ export function createRecorderLifecycle(s: RecorderInternal) {
       });
 
     let bytes: ArrayBuffer;
-    const prevSkip = s._skipRecord;
-    s._skipRecord = true;
-    try {
-      if (entry.kind === 'buffer') {
-        const size = typeof entry.size === 'number' ? entry.size : 0;
-        const res = await readbackBufferBytes(device, entry.resource as GPUBuffer, size);
-        if (!res.ok) return fail(snapshotStageOf(res.error), res.error.hint);
-        bytes = res.value;
-        if (!snapshotIsActive()) return cancelled();
-      } else {
-        const read = await readTextureSlices(device, handleId, entry, snapshotIsActive);
-        if (!read.ok) return read;
-        bytes = read.value;
-      }
-    } finally {
-      if (snapshotGeneration === undefined || s.snapshotGeneration === snapshotGeneration) {
-        s._skipRecord = prevSkip;
-      }
+    if (entry.kind === 'buffer') {
+      const size = typeof entry.size === 'number' ? entry.size : 0;
+      const res = await runInside(s, () =>
+        readbackBufferBytes(device, entry.resource as GPUBuffer, size),
+      );
+      if (!res.ok) return fail(snapshotStageOf(res.error), res.error.hint);
+      bytes = res.value;
+      if (!snapshotIsActive()) return cancelled();
+    } else {
+      const read = await readTextureSlices(device, handleId, entry, snapshotIsActive);
+      if (!read.ok) return read;
+      bytes = read.value;
     }
 
     let dataHash: string;
@@ -392,7 +390,8 @@ export function createRecorderLifecycle(s: RecorderInternal) {
   }
 
   function selectSnapshotCandidates(maxResourceBytes: number): LiveResourceEntry[] {
-    const candidates: LiveResourceEntry[] = [];
+    const buffers: LiveResourceEntry[] = [];
+    const textures: LiveResourceEntry[] = [];
     for (const [handleId, entry] of s.descriptorTable.entries()) {
       if (entry.kind === 'buffer' && isMappableBuffer(entry.usage)) {
         skipProgressResource();
@@ -410,9 +409,10 @@ export function createRecorderLifecycle(s: RecorderInternal) {
         skipProgressResource();
         continue;
       }
-      candidates.push([handleId, entry]);
+      if (entry.kind === 'buffer') buffers.push([handleId, entry]);
+      else textures.push([handleId, entry]);
     }
-    return candidates;
+    return [...buffers, ...textures];
   }
 
   async function commitBatchedSnapshot(
@@ -447,11 +447,8 @@ export function createRecorderLifecycle(s: RecorderInternal) {
     batchEntries: readonly LiveResourceEntry[],
     snapshotIsActive: () => boolean,
   ): Promise<Result<void, RhiDebugError>> {
-    const prevSkip = s._skipRecord;
-    s._skipRecord = true;
-    let batch: Awaited<ReturnType<typeof readbackBufferBytesBatch>>;
-    try {
-      batch = await readbackBufferBytesBatch(
+    const batch = await runInside(s, () =>
+      readbackBufferBytesBatch(
         device,
         batchEntries.map(([handleId, entry]) => ({
           handleId,
@@ -471,10 +468,8 @@ export function createRecorderLifecycle(s: RecorderInternal) {
           },
           isCancelled: () => !snapshotIsActive(),
         },
-      );
-    } finally {
-      if (snapshotIsActive()) s._skipRecord = prevSkip;
-    }
+      ),
+    );
     if (!batch.ok) return batch;
     if (!snapshotIsActive()) {
       return debugFailure('capture-snapshot-failed', {
@@ -506,7 +501,8 @@ export function createRecorderLifecycle(s: RecorderInternal) {
         cause: 'snapshot was cancelled while live resources were being seeded',
       });
     for (const [handleId, entry] of batchEntries) {
-      if (entry.format !== 'depth32float') continue;
+      if (entry.format !== 'depth32float' || isDepth32FloatCopySource(entry.format, entry.usage))
+        continue;
       if (!s.descriptorTable.has(handleId)) {
         skipProgressResource();
         continue;
@@ -522,7 +518,8 @@ export function createRecorderLifecycle(s: RecorderInternal) {
       completeProgressResource();
     }
     const colorEntries = batchEntries.filter(([handleId, entry]) => {
-      if (entry.format === 'depth32float') return false;
+      if (entry.format === 'depth32float' && !isDepth32FloatCopySource(entry.format, entry.usage))
+        return false;
       if (s.descriptorTable.has(handleId)) return true;
       skipProgressResource();
       return false;
@@ -538,6 +535,7 @@ export function createRecorderLifecycle(s: RecorderInternal) {
           extent.height,
           extent.layerCount,
           entry.mipLevelCount ?? 1,
+          entry.dimension,
         );
         if (layout === undefined) {
           throw new Error(`texture '${handleId}' has no snapshottable byte layout`);
@@ -550,22 +548,19 @@ export function createRecorderLifecycle(s: RecorderInternal) {
           blockHeight: layout.blockHeight,
           totalBytes: layout.totalBytes,
           slices: layout.slices,
+          ...(entry.format === 'depth32float' ? { aspect: 'depth-only' as const } : {}),
         };
       });
     let batch: Awaited<ReturnType<typeof readbackTexturePixelsBatch>>;
     if (requests.length === 0) {
       batch = makeOk(new Map<HandleId, ArrayBuffer>());
     } else {
-      const prevSkip = s._skipRecord;
-      s._skipRecord = true;
-      try {
-        batch = await readbackTexturePixelsBatch(device, requests, {
+      batch = await runInside(s, () =>
+        readbackTexturePixelsBatch(device, requests, {
           onResourceStart: (handleId) => startProgressResource(handleId, 'texture', null),
           isCancelled: () => !snapshotIsActive(),
-        });
-      } finally {
-        if (snapshotIsActive()) s._skipRecord = prevSkip;
-      }
+        }),
+      );
     }
     if (!batch.ok) return batch;
     if (!snapshotIsActive()) return cancelledResult();
@@ -636,13 +631,7 @@ export function createRecorderLifecycle(s: RecorderInternal) {
 
     const device = s.capturedDevice;
     if (device !== undefined && candidates.length > 0) {
-      const prevSkip = s._skipRecord;
-      s._skipRecord = true;
-      try {
-        await device.queue.onSubmittedWorkDone();
-      } finally {
-        if (s.snapshotGeneration === snapshotGeneration) s._skipRecord = prevSkip;
-      }
+      await device.queue.onSubmittedWorkDone();
       advanceProgress(() => ({ stage: 'resource-readback' }));
       if (s.state !== RecorderState.Snapshotting || s.snapshotGeneration !== snapshotGeneration) {
         return debugFailure('capture-snapshot-failed', {

@@ -12,6 +12,13 @@ import {
 } from '@forgeax/engine-render';
 import { EcsEnvSync } from '@forgeax/engine-render/kernel';
 import { Transform } from '@forgeax/engine-scene';
+import {
+  computeEnvPmremMipCount,
+  IBL_PREFILTER_PMREM_WGSL,
+  pmremCubeUvExtent,
+  prefilterEnvironmentCubemapRgb32f,
+  prefilterEnvironmentCubemapRgba16f,
+} from '@forgeax/engine-shader/srp-ibl-pmrem';
 import { type EquirectAsset, ok, type TextureFormat } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { assert, describe, expect, it } from 'vitest';
@@ -292,6 +299,13 @@ describe('t51 (M3.5) -- dawn IBL precompute non-zero finite readback', () => {
           {
             installKernelFeature: () => ok(undefined),
             setFeatureEnabled: () => true,
+            getIblPmrem: () => ({
+              prefilterEnvironmentCubemapRgb32f,
+              prefilterEnvironmentCubemapRgba16f,
+              computeEnvPmremMipCount,
+              pmremCubeUvExtent,
+              iblPrefilterPmremWgsl: IBL_PREFILTER_PMREM_WGSL,
+            }),
           },
         );
         const packed = binding.envSkySh;

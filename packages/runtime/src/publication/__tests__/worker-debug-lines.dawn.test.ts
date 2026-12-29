@@ -10,6 +10,7 @@ import { World } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
 import { Camera, perspective } from '@forgeax/engine-render';
 import { KernelRenderHost } from '@forgeax/engine-render/kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { debugLines, GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { createOwnedHeadlessKernel } from '../../../../render/src/kernel/__tests__/owned-kernel.fixture';
@@ -89,6 +90,7 @@ describe('split-worker DebugLines GPU rendering (Dawn Metal)', () => {
     const height = 128;
     const kernel = await createOwnedHeadlessKernel();
     const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();

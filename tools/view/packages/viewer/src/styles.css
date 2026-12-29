@@ -8,17 +8,28 @@ html,
 body {
   margin: 0;
   width: 100%;
-  height: 100%;
+  height: 100vh;
+  height: 100dvh;
+  max-height: 100vh;
+  max-height: 100dvh;
   overflow: hidden;
+  overflow: clip;
+  overscroll-behavior: none;
   background: var(--fx-color-surface-canvas);
   color: var(--fx-color-text-primary);
 }
 
-#root {
+#root,
+#forgeax-view-root {
   position: relative;
-  height: 100%;
+  height: 100vh;
+  height: 100dvh;
+  max-height: 100vh;
+  max-height: 100dvh;
   min-height: 0;
   overflow: hidden;
+  overflow: clip;
+  overscroll-behavior: none;
 }
 
 #root[data-forgeax-codex-browser],
@@ -52,9 +63,14 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
   position: relative;
   display: flex;
   flex-direction: column;
-  height: 100%;
+  height: 100vh;
+  height: 100dvh;
+  max-height: 100vh;
+  max-height: 100dvh;
   min-height: 0;
   overflow: hidden;
+  overflow: clip;
+  overscroll-behavior: none;
   --fx-view-shell-chrome-height: var(--fx-component-navigation-row-height);
   --fx-view-unconfigured-offset: calc(var(--fx-ref-space-48) * 2 + var(--fx-ref-space-8) - var(--fx-ref-space-6));
 }
@@ -164,10 +180,56 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  overflow: clip;
 }
 
 .fx-view-app > .fx-page-tab-strip {
   flex: 0 0 auto;
+}
+
+/* Lock pinned (non-closable) page tabs at the left edge of the horizontal scroll strip. */
+.fx-view-app > .fx-page-tab-strip .fx-page-tab.is-pinned {
+  position: sticky;
+  left: var(--fx-pinned-tab-left, 0px);
+  z-index: 2;
+  background: var(--fx-color-surface-canvas);
+}
+
+.fx-view-app > .fx-page-tab-strip .fx-page-tab.is-pinned:not([data-fx-pinned-last="true"])::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: calc(-1 * var(--fx-ref-space-2) - 1px);
+  width: calc(var(--fx-ref-space-2) + 1px);
+  background: var(--fx-color-surface-canvas);
+  pointer-events: none;
+}
+
+.fx-view-app > .fx-page-tab-strip .fx-page-tab.is-pinned:hover {
+  background: var(--fx-color-surface-hover);
+}
+
+.fx-view-app > .fx-page-tab-strip .fx-page-tab.is-pinned.is-active,
+.fx-view-app > .fx-page-tab-strip .fx-page-tab.is-pinned.is-active:hover {
+  background: var(--fx-color-surface-raised);
+  z-index: 3;
+}
+
+.fx-view-app > .fx-page-tab-strip .fx-page-tab.is-pinned[data-fx-pinned-last="true"] {
+  border-right: var(--fx-border-width) solid var(--fx-color-border-subtle);
+  box-shadow: 4px 0 6px -4px color-mix(in srgb, var(--fx-color-scrim, #000) 28%, transparent);
+}
+
+.fx-view-app > .fx-page-tab-strip .fx-page-tab.is-pinned.is-active[data-fx-pinned-last="true"] {
+  box-shadow:
+    inset 0 var(--fx-ref-space-2) 0 var(--fx-color-brand-accent),
+    4px 0 6px -4px color-mix(in srgb, var(--fx-color-scrim, #000) 28%, transparent);
+}
+
+.fx-view-project-pill--degraded {
+  border-color: var(--fx-color-status-error-fg) !important;
+  color: var(--fx-color-status-error-fg) !important;
 }
 
 
@@ -230,6 +292,11 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
   border-radius: var(--fx-radius-control);
 }
 
+.fx-tooltip__description {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .fx-view-unconfigured {
   position: absolute;
   right: var(--fx-view-unconfigured-offset);
@@ -269,6 +336,7 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
   min-height: 0;
   min-width: 0;
   overflow: hidden;
+  overflow: clip;
 }
 
 .fx-view-shell-bottom {
@@ -281,6 +349,10 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
   min-height: 0;
   border-top: var(--fx-border-width) solid var(--fx-color-border-subtle);
   background: var(--fx-color-surface-inset);
+}
+
+.fx-view-shell-bottom:has(.fx-edge-drawer-flyout) {
+  z-index: 50;
 }
 
 .fx-view-dockview-host.fx-view-shell-bottom__host {
@@ -359,6 +431,7 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
   min-height: 0;
   width: 100%;
   overflow: hidden;
+  overflow: clip;
   background: var(--fx-color-surface-canvas);
   visibility: hidden;
   pointer-events: none;
@@ -390,6 +463,7 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  overflow: clip;
 }
 
 .fx-view-dockview-host {
@@ -406,7 +480,7 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
   isolation: auto;
 }
 
-/* Map dockview theme vars to ForgeaX tokens (interface DockShell.css `.fx-dockshell`).
+/* Map dockview theme vars to ForgeAX tokens (interface DockShell.css `.fx-dockshell`).
    Dockview 6.6.1 applies `theme.className` on `.dv-shell` only (see dockview-core updateTheme),
    so overrides must target the shell — not `.fx-view-dockview` — to beat `.dockview-theme-abyss`. */
 .fx-view-dockview-host,
@@ -732,6 +806,16 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
   min-width: 104px;
   padding: var(--fx-ref-space-6) var(--fx-ref-space-12);
   box-sizing: border-box;
+  cursor: pointer;
+}
+
+.fx-view-dockview-host .dv-groupview-edge .dv-tab {
+  cursor: pointer;
+}
+
+.fx-view-dockview-host .dv-groupview-edge .dv-tab:hover {
+  background-color: var(--fx-color-surface-hover) !important;
+  color: var(--fx-color-text-primary) !important;
 }
 
 .fx-view-dockview-host .dv-groupview-edge .dv-default-tab {
@@ -819,7 +903,7 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
   top: auto;
   left: calc(var(--fx-edge-strip-left) + var(--fx-edge-drawer-inset));
   width: calc(var(--fx-edge-strip-width) - 2 * var(--fx-edge-drawer-inset));
-  height: calc(var(--fx-edge-drawer-height, 300px) + 3px);
+  height: calc(var(--fx-edge-drawer-height, 348px) + 3px);
   bottom: calc(var(--fx-edge-drawer-bottom) - 3px);
   box-shadow: 0 -4px 12px color-mix(in srgb, var(--fx-color-scrim) 30%, transparent),
     0 -1px 3px color-mix(in srgb, var(--fx-color-scrim) 22%, transparent);
@@ -840,7 +924,7 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
 .fx-view-shell-bottom > .fx-edge-drawer-portal-host > .fx-edge-drawer-grip {
   position: absolute;
   inset-inline: var(--fx-ref-space-6);
-  bottom: calc(100% + var(--fx-edge-drawer-height, 300px) - 3px);
+  bottom: calc(100% + var(--fx-edge-drawer-height, 348px) - 3px);
   height: var(--fx-ref-space-6);
   cursor: ns-resize;
 }
@@ -1088,6 +1172,76 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
   flex: 1 1 auto;
   border: 0;
   background: var(--fx-color-surface-inset);
+}
+
+iframe[data-forgeax-project-document],
+iframe[data-forgeax-preview-target] {
+  background: var(--fx-color-surface-inset);
+  color-scheme: light dark;
+}
+
+.fx-scene-viewport-overlay {
+  position: fixed;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: var(--fx-ref-space-24);
+  background: var(--fx-color-surface-inset);
+  color: var(--fx-color-text-primary);
+}
+
+.fx-scene-viewport-overlay__diagnostic {
+  display: grid;
+  gap: var(--fx-ref-space-6);
+  max-width: 560px;
+  text-align: left;
+}
+
+.fx-scene-viewport-overlay__diagnostic-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fx-ref-space-6);
+}
+
+.fx-scene-viewport-overlay__code,
+.fx-scene-viewport-overlay__location {
+  padding: 2px var(--fx-ref-space-6);
+  border-radius: var(--fx-ref-radius-4);
+  background: var(--fx-color-surface-raised);
+  border: var(--fx-border-width) solid var(--fx-color-border-subtle);
+  font: var(--fx-type-code-font-weight) var(--fx-type-code-font-size) / var(--fx-type-code-line-height) var(--fx-type-code-font-family);
+  word-break: break-all;
+}
+
+.fx-scene-viewport-overlay__code {
+  color: var(--fx-color-status-error-fg);
+}
+
+.fx-scene-viewport-overlay__message {
+  margin: 0;
+  padding: var(--fx-ref-space-8);
+  border-radius: var(--fx-radius-control);
+  background: var(--fx-color-surface-raised);
+  border: var(--fx-border-width) solid var(--fx-color-border-subtle);
+  font: var(--fx-type-code-font-weight) var(--fx-type-code-font-size) / var(--fx-type-code-line-height) var(--fx-type-code-font-family);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.fx-scene-viewport-overlay__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--fx-ref-space-8);
+}
+
+.fx-scene-viewport-overlay__error-icon {
+  color: var(--fx-color-status-error-fg);
 }
 
 .fx-view-page-mount > .fx-view-display-surface {
@@ -1395,9 +1549,21 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
 .fx-workspace-preparation__current > span,
 .fx-workspace-preparation__count { color: var(--fx-color-text-secondary); }
 .fx-workspace-preparation__details { border-top: 1px solid var(--fx-color-border-subtle); margin-top: 8px; padding-top: 8px; }
-.fx-workspace-preparation__task { display: flex; align-items: flex-start; gap: 6px; padding: 3px 0; overflow-wrap: anywhere; }
-.fx-workspace-preparation__task > span { min-width: 0; }
-.fx-workspace-preparation__task > .fx-icon { flex-shrink: 0; }
+.fx-workspace-preparation__task { display: flex; align-items: flex-start; gap: 6px; padding: 3px 0; }
+.fx-workspace-preparation__phase { flex: 0 0 auto; white-space: nowrap; color: var(--fx-color-text-secondary); }
+.fx-workspace-preparation__source { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.fx-workspace-preparation__badge {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--fx-color-surface-inset);
+  color: var(--fx-color-text-secondary);
+  font-size: 11px;
+  line-height: 18px;
+}
+.fx-workspace-preparation__actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.fx-workspace-preparation__task > .fx-icon { flex-shrink: 0; margin-top: 2px; }
 .fx-workspace-preparation__failure { overflow-wrap: anywhere; margin: 6px 0 0; color: var(--fx-color-status-warning-fg); }
 .fx-workspace-preparation__failure p { margin: 6px 0 0; }
 .fx-workspace-preparation[data-failed] { border-color: var(--fx-color-status-warning-fg); }

@@ -169,7 +169,7 @@ still finds its faces when a parameter moves.
 ## Runnable shape
 
 ```ts
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 
 const m = model({ tolerance: 1e-5 });
 // ... build parts; tag each panel with part:<name>

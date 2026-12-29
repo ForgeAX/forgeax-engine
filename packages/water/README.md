@@ -45,7 +45,8 @@ Author water assets in `.pack.ts` (`schemaVersion: '2.0.0'`, passing `sceneCompo
 ## Render & App entry
 
 - `@forgeax/engine/water/render` exports `kernelWater`, `KernelWaterSystems`, `OCEAN_PATCH_DEFAULTS`, `OCEAN_PATCH_WORLD_CONFIG`, `type WaterOceanFftWorldConfig`, `type WaterOceanFftWorldState`, and `inspectWaterRenderCapabilities` (world resources `WATER_OCEAN_FFT_RESOURCE` and `WATER_SHALLOW_WATER_SETTINGS_RESOURCE` are exported from `@forgeax/engine/water`).
-- Pass `water: appWater` from `@forgeax/engine/water/app` to `createApp`, or provide `devkitAppOptions: { water: true }` in a Pack project's build root plugin.
+- Pass `water: appWater` from `@forgeax/engine/water/app` to `createApp` for programmatic browser Apps. In DevKit Pack projects, `appWater` / `kernelWater` is enabled automatically whenever project source or Packs reference `@forgeax/engine/water` or water assets/components (use `devkitAppOptions: { water: false }` in a build root plugin only to opt out explicitly).
+- Standalone `MeshFilter` + `MeshRenderer` entities can bind `createWaterMaterialAsset({ kind: 'custom', overrides })` directly without `WaterZone` or `WaterBody` — default procedural normal/foam/noise textures and live opaque-depth refraction bindings populate automatically via the `'single-layer-water'` surface model provider.
 
 <a id="optional-terminal-surface-continuity"></a>
 ## Multi-Body Watershed Topology

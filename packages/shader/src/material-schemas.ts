@@ -450,6 +450,7 @@ const PARTICLE_SURFACE_NUMERIC_FIELDS = [
   'transmission',
   'ior',
   'thickness',
+  'dispersion',
   'attenuationColor',
   'attenuationDistance',
 ] as const;

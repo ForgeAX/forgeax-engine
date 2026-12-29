@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { definePackageId, executePackBuild } from '@forgeax/engine-pack/source';
-import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, recordingSessions, sourceCalls } from '../../case/record';
 import { FRONT_TIRE_DIAMETER } from '../../mech-gt/proportions';

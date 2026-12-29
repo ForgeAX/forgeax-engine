@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { arrayGeometry, cutPanelLine, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
 import { coverage } from '@forgeax/engine-modeling/bake';
-import { model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling/edit';
 import { textRegion } from '@forgeax/engine-modeling/recipes';
 import { PNG } from 'pngjs';
 import { aoFromHeightField, bakeModule, bakeTile, type Dump, fromModel, grid, History, merge, meshBytes, type Module, normalFromHeightField, replicate, save, type Scene, srgb8, translate, tris, verts, wrapCylinder, writeMaps, writeMesh } from './lib.mts';

@@ -6,7 +6,7 @@ import {
   Update,
   type World,
 } from '@forgeax/engine-ecs';
-import type { Plugin } from '@forgeax/engine-plugin/core';
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
 import { ChildOf, Children } from './components/children';
 import { Cloth, Flesh } from './components/deformation';
 import { Mobility, MobilityKindValue } from './components/mobility';
@@ -21,6 +21,45 @@ const STATIC_MOVED_QUERIES = new WeakMap<
   { readonly declared: Query; readonly moved: Query }
 >();
 
+function collectStaticMovedCandidates(moved: Query): EntityHandle[] | undefined {
+  let violations: EntityHandle[] | undefined;
+  for (const span of moved.spans().unwrap()) {
+    const kinds = span.get(Mobility).kind;
+    for (let row = 0; row < span.length; row += 1) {
+      if (kinds[row] !== MobilityKindValue.static) continue;
+      violations ??= [];
+      violations.push(span.entities[row] as EntityHandle);
+    }
+  }
+  return violations;
+}
+
+function emitUnplacedStaticMoved(
+  world: World,
+  declared: Query,
+  violations: readonly EntityHandle[],
+): void {
+  let firstPlaced: number | undefined;
+  let placed: Set<number> | undefined;
+  for (const span of declared.spans().unwrap()) {
+    for (let row = 0; row < span.length; row += 1) {
+      const entity = span.entities[row] as number;
+      if (placed !== undefined) {
+        placed.add(entity);
+      } else if (firstPlaced === undefined) {
+        firstPlaced = entity;
+      } else {
+        placed = new Set<number>([firstPlaced, entity]);
+      }
+    }
+  }
+  for (let index = 0; index < violations.length; index += 1) {
+    const entity = violations[index] as EntityHandle;
+    if (placed !== undefined ? placed.has(entity as number) : entity === firstPlaced) continue;
+    emitMobilityDiagnostic(world, entity, { code: 'mobility-static-moved' });
+  }
+}
+
 function detectMobilityStaticMoved(world: World): void {
   let queries = STATIC_MOVED_QUERIES.get(world);
   if (queries === undefined) {
@@ -30,21 +69,12 @@ function detectMobilityStaticMoved(world: World): void {
     };
     STATIC_MOVED_QUERIES.set(world, queries);
   }
-  const placed = new Set<number>();
-  for (const span of queries.declared.spans().unwrap()) {
-    for (let row = 0; row < span.length; row += 1) placed.add(span.entities[row] as number);
+  const violations = collectStaticMovedCandidates(queries.moved);
+  if (violations === undefined) {
+    queries.declared.markObserved();
+    return;
   }
-  const violations: EntityHandle[] = [];
-  for (const span of queries.moved.spans().unwrap()) {
-    const kinds = span.get(Mobility).kind;
-    for (let row = 0; row < span.length; row += 1) {
-      if (kinds[row] !== MobilityKindValue.static) continue;
-      const entity = span.entities[row] as number;
-      if (!placed.has(entity)) violations.push(entity as EntityHandle);
-    }
-  }
-  for (const entity of violations)
-    emitMobilityDiagnostic(world, entity, { code: 'mobility-static-moved' });
+  emitUnplacedStaticMoved(world, queries.declared, violations);
 }
 
 export function registerMobilityStaticMoved(world: World): () => void {
@@ -86,13 +116,24 @@ export function registerCoreSceneComponents(world: World): () => void {
  * Core scene hierarchy and transform propagation plugin without water-domain component registration.
  */
 export function sceneHierarchyPlugin(): Plugin {
-  return {
-    name: 'scene-hierarchy',
-    inject: ['world'],
-    apply(ctx) {
-      ctx.effect(() => registerCoreSceneComponents(ctx.world), 'scene/components');
-      ctx.effect(() => registerPropagateTransforms(ctx.world), 'scene/propagate-transforms');
-      ctx.effect(() => registerMobilityStaticMoved(ctx.world), 'scene/mobility-static-moved');
+  return definePlugin(
+    {
+      id: 'forgeax.scene.hierarchy',
+      displayName: 'Scene Hierarchy',
+      realm: 'world',
+      tier: 'kernel',
+      dependsOn: ['forgeax.ecs.world'],
+      origin: 'engine',
+      summary: 'Core scene hierarchy and transform propagation without water-domain components.',
     },
-  };
+    {
+      name: 'scene-hierarchy',
+      inject: ['world'],
+      apply(ctx) {
+        ctx.effect(() => registerCoreSceneComponents(ctx.world), 'scene/components');
+        ctx.effect(() => registerPropagateTransforms(ctx.world), 'scene/propagate-transforms');
+        ctx.effect(() => registerMobilityStaticMoved(ctx.world), 'scene/mobility-static-moved');
+      },
+    },
+  );
 }

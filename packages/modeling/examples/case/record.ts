@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { type BooleanOperation, type Domain, type JournalEntry, type Model, type Selector, type ModelOptions, model } from '@forgeax/engine-modeling';
+import { type BooleanOperation, type Domain, type JournalEntry, type Model, type Selector, type ModelOptions, model } from '@forgeax/engine-modeling/edit';
 import { isSelector } from '@forgeax/engine-modeling/recipes';
 
 /** Creates the modeling sessions of a case build; tools pass an observing factory. */
@@ -94,6 +94,7 @@ export function recordingSessions(options: ModelOptions = {}): {
 export interface SourceCall {
   readonly session: string;
   readonly op: string;
+  readonly kind?: BooleanOperation;
   readonly line: number;
   /** The join helper also records role operations before its boolean operation. */
   readonly helper?: boolean;
@@ -129,7 +130,7 @@ export function sourceCalls(file: string): SourceCall[] {
   }
   const lines = text.split('\n');
   const loops = sourceLoops(lines);
-  const calls: { session: string; op: string; line: number; helper?: boolean }[] = [];
+  const calls: { session: string; op: string; kind?: BooleanOperation; line: number; helper?: boolean }[] = [];
   const recipeOps: Readonly<Record<string, string>> = {
     arrayGeometry: 'array',
     buildPipeNetwork: 'pipeNetwork',
@@ -142,11 +143,12 @@ export function sourceCalls(file: string): SourceCall[] {
     intersectThreeView: 'threeView',
   };
   for (const [index, line] of lines.entries()) {
-    for (const match of line.matchAll(/\b(?:(\w+)\.(uv\.\w+|cleanup\.\w+|voxel\.\w+|smooth\.implicit|\w+)\(|join\(\s*(\w+),\s*'(?:union|difference)'|(arrayGeometry|buildPipeNetwork|addSupportLoops|cutPanelLine|growStrands|buildLowpoly|attachDrawing|extrudeDrawingContour|intersectThreeView)\(\s*(\w+)\b)/g)) {
-      const session = names.get((match[1] ?? match[3] ?? match[5]) as string);
-      const op = match[3] !== undefined ? 'boolean' : match[4] !== undefined ? (recipeOps[match[4]] as string) : (match[2] as string);
+    for (const match of line.matchAll(/\b(?:(\w+)\.(uv\.\w+|cleanup\.\w+|voxel\.\w+|smooth\.implicit|\w+)\(|join\(\s*(\w+),\s*'(union|difference)'|(arrayGeometry|buildPipeNetwork|addSupportLoops|cutPanelLine|growStrands|buildLowpoly|attachDrawing|extrudeDrawingContour|intersectThreeView)\(\s*(\w+)\b)/g)) {
+      const session = names.get((match[1] ?? match[3] ?? match[6]) as string);
+      const kind = match[4] as BooleanOperation | undefined;
+      const op = match[3] !== undefined ? 'boolean' : match[5] !== undefined ? (recipeOps[match[5]] as string) : (match[2] as string);
       if (session === undefined || op === 'toMesh' || op === 'checkpoint' || op === 'readSnapshot' || op === 'select' || op === 'importMesh' || op === 'editSnapshot') continue;
-      calls.push({ session, op, line: index + 1, ...(match[3] === undefined ? {} : { helper: true }) });
+      calls.push({ session, op, ...(kind === undefined ? {} : { kind }), line: index + 1, ...(match[3] === undefined ? {} : { helper: true }) });
     }
   }
   return calls.map((call) => {
@@ -167,7 +169,9 @@ export function attachSourceLines(
 ): (RecordedStep & { readonly line: number })[] {
   const calls = sourceCalls(file);
   const matches = (i: number, step: RecordedStep) =>
-    calls[i]?.session === step.session && calls[i]?.op === step.entry.op;
+    calls[i]?.session === step.session &&
+    calls[i]?.op === step.entry.op &&
+    (calls[i]?.kind === undefined || calls[i]?.kind === booleanKind(step.entry));
   let c = 0;
   const paired = steps.map((step, i) => {
     const previous = calls[c - 1]?.loop;
@@ -180,8 +184,10 @@ export function attachSourceLines(
       return { ...step, line: call.line };
     }
     if (call === undefined || !matches(c, step)) {
+      const recordedOp = booleanKind(step.entry) ?? step.entry.op;
+      const sourceOp = call?.kind ?? call?.op;
       throw new Error(
-        `step ${i + 1}: the journal recorded ${step.session}.${step.entry.op}, the source has ${call === undefined ? 'no further call' : `${call.session}.${call.op} on line ${call.line}`}`,
+        `step ${i + 1}: the journal recorded ${step.session}.${recordedOp}, the source has ${call === undefined ? 'no further call' : `${call.session}.${sourceOp} on line ${call.line}`}`,
       );
     }
     c++;

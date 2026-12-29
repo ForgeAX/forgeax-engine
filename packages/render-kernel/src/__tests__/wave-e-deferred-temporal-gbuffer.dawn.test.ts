@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
-  createSubsurfaceScatterKernelFeature,
   type KernelStandardFrameInput,
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
@@ -8,6 +8,8 @@ import {
   kernelMat4Perspective,
   packKernelMeshVertices,
 } from '../index.js';
+import { createSubsurfaceScatterKernelFeature } from '../pipeline/features/subsurface-scatter-feature.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const QUAD_VERTS = packKernelMeshVertices(
@@ -44,6 +46,7 @@ describe('generated material shaders in a G-buffer pass with the scene-temporal 
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
+      mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
       const sss =
         layout === 'full-subsurface'
           ? createSubsurfaceScatterKernelFeature(kernel.assets).unwrap()

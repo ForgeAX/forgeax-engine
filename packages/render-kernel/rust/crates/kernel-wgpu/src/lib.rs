@@ -20,6 +20,8 @@ pub mod scene_gpu;
 pub mod surface_cache;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod surface_cache_card_build;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod surface_cache_protocol;
 pub(crate) mod shader_label;
 pub(crate) mod staging_ring;
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,6 +68,7 @@ pub use spirv_cache::{
     any(target_os = "android", target_os = "linux", feature = "aot-spv-bake")
 ))]
 pub use spirv_cache::compile_wgsl_to_separate_spirv;
+pub use rt_skinning::SkinnedRtStats;
 pub use scene_accel::{
     RayQueryCaps, SceneAccelStats, SceneRtCullConfig, RT_INSTANCE_MASK_MASKED,
     RT_INSTANCE_MASK_OPAQUE, RT_INSTANCE_MASK_TRANSPARENT, SCENE_RT_INSTANCE_STRIDE_BYTES,
@@ -83,6 +86,8 @@ pub use ui_compositor::{
     UiCompositorPlan, UiEffectNode, UiPropertyTrees, UiRasterAtlasCopy, UiRasterBatchPlan,
     UiRasterTarget, UiScrollNode, UiTileKey, UiTransformNode, UI_TILE_SIZE,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use types::{NativeMeshCardBounds, NativeMeshCardLayout, NativeMeshCardProjection};
 pub use types::{
     format_to_webgpu_str, NativeBufferDesc, NativeColorTargetDesc, NativeCullRequest,
     NativeCullSummary, NativeDepthStencilDesc, NativeFrameReceipt, NativeKernelError,
@@ -237,8 +242,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     is_uint32_index: false,
                     topology: 0,
                     submeshes: Vec::new(),
-            vertex_streams: Vec::new(),
+                    vertex_streams: Vec::new(),
                     label: Some("quad-tri".to_owned()),
+                    ..Default::default()
                 },
                 vbytes,
                 Some(ibytes),
@@ -647,8 +653,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     is_uint32_index: false,
                     topology: 0,
                     submeshes: Vec::new(),
-            vertex_streams: Vec::new(),
+                    vertex_streams: Vec::new(),
                     label: Some("lit-quad".to_owned()),
+                    ..Default::default()
                 },
                 vbytes,
                 Some(ibytes),
@@ -1324,8 +1331,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     is_uint32_index: false,
                     topology: 0,
                     submeshes: Vec::new(),
-            vertex_streams: Vec::new(),
+                    vertex_streams: Vec::new(),
                     label: Some("rt-tri".to_owned()),
+                    ..Default::default()
                 },
                 vbytes,
                 Some(ibytes),
@@ -1896,8 +1904,9 @@ fn cs_main() {
                     is_uint32_index: false,
                     topology: 0,
                     submeshes: Vec::new(),
-            vertex_streams: Vec::new(),
+                    vertex_streams: Vec::new(),
                     label: Some("gi-wall".to_owned()),
+                    ..Default::default()
                 },
                 verts.iter().flat_map(|f| f.to_le_bytes()).collect(),
                 Some(indices.iter().flat_map(|i| i.to_le_bytes()).collect()),

@@ -51,31 +51,33 @@ describe('checkProjectAssets', () => {
             kind: 'cloud-material',
             refs: [],
             payload: {
-              version: 1,
-              model: {
-                kind: 'uniform',
-                sample: {
-                  extinctionPerMeter: 0.00012,
-                  albedo: [1, 1, 1],
-                  emissivePerMeter: [0, 0, 0],
-                  materialAO: 1,
-                },
+              version: 2,
+              source: 'volume.wgsl',
+              parameters: {
+                extinctionPerMeter: { kind: 'scalar', unit: 'm^-1', default: 0.00012 },
               },
-              parameters: {},
             },
           },
           instance: {
             kind: 'cloud-material-instance',
             refs: [material],
             payload: {
-              version: 1,
+              version: 2,
               material,
-              parameters: {},
+              parameters: {
+                extinctionPerMeter: { kind: 'scalar', unit: 'm^-1', default: 0.00012 },
+              },
               overrides: {},
             },
           },
         },
       }),
+    );
+    await writeFile(
+      resolve(root, 'assets/volume.wgsl'),
+      `fn evaluateVolume(c:VolumeContext,p:VolumeParameters,d:vec4f)->VolumeSample {
+        return VolumeSample(vec3f(p.extinctionPerMeter),vec3f(1),vec3f(0),1.0);
+      }`,
     );
     expect(await check(root, ['assets'])).toEqual({
       checked: 2,

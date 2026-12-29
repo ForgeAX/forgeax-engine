@@ -25,6 +25,7 @@ export const CLOUD_GUIDS = {
   layoutCirrus: cloudAssetGuid('gpu-texture/hero-clouds/layout-cirrus'),
   profileCirrus: cloudAssetGuid('gpu-texture/hero-clouds/profile-cirrus'),
   material: cloudAssetGuid('material/hero-clouds'),
+  beerMaterial: cloudAssetGuid('material/hero-clouds-beer'),
   instances: {
     'golden-cumulus': cloudAssetGuid('instance/golden-cumulus'),
     'golden-cumulus-base': cloudAssetGuid('instance/golden-cumulus-base'),
@@ -63,32 +64,53 @@ export interface SkyPresetSpec {
     readonly entryLimitMeters: number;
     readonly traceLimitMeters: number;
     readonly coverageBias: number;
-    readonly extinctionOverridePerMeter: number;
     readonly phaseG: number;
     readonly phaseG2: number;
     readonly phaseBlend: number;
-    readonly multiScatteringOctaves: number;
     readonly msContribution: number;
     readonly msOcclusion: number;
     readonly msEccentricity: number;
-    readonly selfShadow: boolean;
-    readonly shadowMode: number;
     readonly shadowSamples: number;
     readonly shadowDistanceMeters: number;
     readonly castCloudShadows: boolean;
     readonly shadowExtentMeters: number;
     readonly shadowResolution: number;
-    readonly shadowMapSpatialPasses: number;
     readonly shadowMapSamples: number;
     readonly shadowStrength: number;
     readonly surfaceShadowStrength: number;
     readonly atmosphereShadowStrength: number;
     readonly viewSampleCountScale: number;
-    readonly viewBlueNoise: boolean;
     readonly stopTransmittance: number;
   };
   readonly windVelocity: readonly [number, number, number];
   readonly defaultCamera: CameraPresetId;
+}
+
+// See VolumetricCloudRendering.cpp (GetVolumetricCloudShadowmapResolution,
+// CloudShadowRayMapSampleCount). The presets specify the full projected width.
+export function cloudPresetInputs({ layer, windVelocity }: SkyPresetSpec) {
+  const {
+    phaseG, phaseG2, phaseBlend, msContribution, msOcclusion, msEccentricity,
+    shadowSamples, castCloudShadows, shadowExtentMeters, shadowResolution,
+    shadowMapSamples, shadowStrength, surfaceShadowStrength, atmosphereShadowStrength,
+    coverageBias, ...shell
+  } = layer;
+  return {
+    shell: { ...shell, shadowViewSampleCountScale: shadowSamples / 10 },
+    sun: {
+      castCloudShadows, cloudShadowExtentMeters: shadowExtentMeters / 4,
+      cloudShadowMapResolutionScale: shadowResolution / 512,
+      cloudShadowRaySampleCountScale: shadowMapSamples / 16,
+      cloudShadowStrength: shadowStrength,
+      cloudShadowOnSurfaceStrength: surfaceShadowStrength,
+      cloudShadowOnAtmosphereStrength: atmosphereShadowStrength,
+    },
+    parameters: {
+      phase: [phaseG, phaseG2, phaseBlend],
+      scattering: [msContribution, msOcclusion, msEccentricity],
+      wind: windVelocity, coverageBias,
+    } as const,
+  };
 }
 
 export const SKY_PRESETS: readonly SkyPresetSpec[] = [
@@ -113,28 +135,22 @@ export const SKY_PRESETS: readonly SkyPresetSpec[] = [
       entryLimitMeters: 350_000,
       traceLimitMeters: 130_000,
       coverageBias: -0.1,
-      extinctionOverridePerMeter: 0.026,
       phaseG: 0.78,
       phaseG2: -0.26,
       phaseBlend: 0.34,
-      multiScatteringOctaves: 2,
       msContribution: 0.44,
       msOcclusion: 0.42,
       msEccentricity: 0.54,
-      selfShadow: true,
-      shadowMode: 0,
       shadowSamples: 12,
       shadowDistanceMeters: 16_000,
       castCloudShadows: true,
       shadowExtentMeters: 110_000,
       shadowResolution: 256,
-      shadowMapSpatialPasses: 1,
       shadowMapSamples: 48,
       shadowStrength: 1.0,
       surfaceShadowStrength: 0.92,
       atmosphereShadowStrength: 0.85,
       viewSampleCountScale: 1.8,
-      viewBlueNoise: true,
       stopTransmittance: 0.005,
     },
     windVelocity: [55, 8, -38],
@@ -161,28 +177,22 @@ export const SKY_PRESETS: readonly SkyPresetSpec[] = [
       entryLimitMeters: 350_000,
       traceLimitMeters: 125_000,
       coverageBias: -0.16,
-      extinctionOverridePerMeter: 0.032,
       phaseG: 0.64,
       phaseG2: -0.24,
       phaseBlend: 0.3,
-      multiScatteringOctaves: 2,
       msContribution: 0.46,
       msOcclusion: 0.44,
       msEccentricity: 0.52,
-      selfShadow: true,
-      shadowMode: 0,
       shadowSamples: 12,
       shadowDistanceMeters: 15_000,
       castCloudShadows: true,
       shadowExtentMeters: 100_000,
       shadowResolution: 256,
-      shadowMapSpatialPasses: 1,
       shadowMapSamples: 48,
       shadowStrength: 1.0,
       surfaceShadowStrength: 0.95,
       atmosphereShadowStrength: 0.72,
       viewSampleCountScale: 1.8,
-      viewBlueNoise: true,
       stopTransmittance: 0.005,
     },
     windVelocity: [42, 5, -28],
@@ -209,28 +219,22 @@ export const SKY_PRESETS: readonly SkyPresetSpec[] = [
       entryLimitMeters: 350_000,
       traceLimitMeters: 155_000,
       coverageBias: -0.02,
-      extinctionOverridePerMeter: 0.0095,
       phaseG: 0.82,
       phaseG2: -0.18,
       phaseBlend: 0.28,
-      multiScatteringOctaves: 2,
       msContribution: 0.56,
       msOcclusion: 0.38,
       msEccentricity: 0.56,
-      selfShadow: true,
-      shadowMode: 0,
       shadowSamples: 10,
       shadowDistanceMeters: 14_000,
       castCloudShadows: true,
       shadowExtentMeters: 140_000,
       shadowResolution: 256,
-      shadowMapSpatialPasses: 1,
       shadowMapSamples: 48,
       shadowStrength: 0.85,
       surfaceShadowStrength: 0.6,
       atmosphereShadowStrength: 0.65,
       viewSampleCountScale: 1.8,
-      viewBlueNoise: true,
       stopTransmittance: 0.005,
     },
     windVelocity: [95, 4, -65],
@@ -257,28 +261,22 @@ export const SKY_PRESETS: readonly SkyPresetSpec[] = [
       entryLimitMeters: 350_000,
       traceLimitMeters: 130_000,
       coverageBias: 0.02,
-      extinctionOverridePerMeter: 0.038,
       phaseG: 0.8,
       phaseG2: -0.28,
       phaseBlend: 0.36,
-      multiScatteringOctaves: 2,
       msContribution: 0.38,
       msOcclusion: 0.48,
       msEccentricity: 0.5,
-      selfShadow: true,
-      shadowMode: 0,
       shadowSamples: 12,
       shadowDistanceMeters: 18_000,
       castCloudShadows: true,
       shadowExtentMeters: 120_000,
       shadowResolution: 256,
-      shadowMapSpatialPasses: 1,
       shadowMapSamples: 48,
       shadowStrength: 1.0,
       surfaceShadowStrength: 1.0,
       atmosphereShadowStrength: 0.95,
       viewSampleCountScale: 1.8,
-      viewBlueNoise: true,
       stopTransmittance: 0.005,
     },
     windVelocity: [75, 14, -48],

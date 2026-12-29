@@ -10,4 +10,4 @@ export {
   type LumenHwrtKernelFeatureOptions,
   type LumenHwrtLightingMode,
   type LumenHwrtRuntimeParams,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-lumen-hwrt';

@@ -20,6 +20,17 @@ use forgeax_render_kernel_core::pso::{
 };
 use forgeax_render_kernel_core::scene::RetainedRenderScene;
 
+#[inline]
+pub(super) fn format_supports_blending(
+    format: wgpu::TextureFormat,
+    features: wgpu::Features,
+) -> bool {
+    format
+        .guaranteed_format_features(features)
+        .flags
+        .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
+}
+
 /// High-bit tag stored in `NativeShader.max_vertex_stream_count` to select an explicit bitmask of
 /// mesh split vertex stream indices (bits 0..30) instead of a contiguous prefix count.
 /// Example: `SPLIT_STREAM_MASK_TAG_BIT | 0b101` binds mesh streams 0 and 2 while skipping stream 1.
@@ -828,11 +839,30 @@ impl WgpuKernelExecutor {
         let target_samples = if pass_sample_count > 1 { 4 } else { 1 };
         let shader_id = Self::shader_map_key(PsoKey::shader_program_id(key));
         let pass = (key, target_samples, pass_depth_format);
-        let (layout, vb_override) = {
+        let split_layout_id = self
+            .meshes
+            .get(&mesh_id)
+            .map(|m| m.split_layout_id)
+            .unwrap_or(0);
+        if split_layout_id == 0 {
+            return false;
+        }
+        // O(1) compact split_layout_id cache hit: avoids vertex_streams lookup and deep layout comparison.
+        if let Some(shader) = self.shaders.get(&shader_id) {
+            if let Some(bucket) = shader.split_pso_variants.get(&pass) {
+                if bucket.iter().any(|variant| {
+                    variant.colors == pass_color_formats
+                        && variant.layout_ids.contains(&split_layout_id)
+                }) {
+                    return true;
+                }
+            }
+        }
+        let (layout, bindings, binding_count, vb_override) = {
             let Some(streams) = self.meshes.vertex_streams.get(&mesh_id) else {
                 return false;
             };
-            let Some(shader) = self.shaders.get(&shader_id) else {
+            let Some(shader) = self.shaders.get_mut(&shader_id) else {
                 return false;
             };
             let Some((bindings, count)) = compute_split_stream_bindings(
@@ -843,12 +873,25 @@ impl WgpuKernelExecutor {
                 return false;
             };
             let selected = &bindings[..count];
-            if cached_split_pipeline(shader, pass, pass_color_formats, streams, selected).is_some() {
-                return true;
+            if let Some(bucket) = shader.split_pso_variants.get_mut(&pass) {
+                if let Some(variant) = bucket.iter_mut().find(|variant| {
+                    variant.colors == pass_color_formats
+                        && matches_split_layout(&variant.layout, streams, selected)
+                }) {
+                    if !variant.layout_ids.contains(&split_layout_id) {
+                        variant.layout_ids.push(split_layout_id);
+                    }
+                    return true;
+                }
             }
             let vb_override =
                 selected_vertex_buffer_layouts(&shader.desc.vertex_buffer_layouts, streams, selected);
-            (split_selected_stream_layout_key(streams, selected), vb_override)
+            (
+                split_selected_stream_layout_key(streams, selected),
+                bindings,
+                count,
+                vb_override,
+            )
         };
         if let Some(entry) = self.compile_render_pipeline_entry(
             w0,
@@ -862,11 +905,17 @@ impl WgpuKernelExecutor {
             Some(&vb_override),
         ) {
             if let Some(s) = self.shaders.get_mut(&shader_id) {
-                s.split_pso_variants.entry(pass).or_default().push(SplitPipeline {
-                    colors: pass_color_formats.to_vec(),
-                    layout,
-                    entry,
-                });
+                s.split_pso_variants
+                    .entry(pass)
+                    .or_default()
+                    .push(SplitPipeline {
+                        colors: pass_color_formats.to_vec(),
+                        layout,
+                        layout_ids: vec![split_layout_id],
+                        bindings,
+                        binding_count,
+                        entry,
+                    });
             }
         }
         true
@@ -896,6 +945,61 @@ impl WgpuKernelExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_split_stream_pso_by_layout(
+        &self,
+        w0: u32,
+        w1: u32,
+        w2: u32,
+        w3: u32,
+        pass_sample_count: u32,
+        pass_color_formats: &[wgpu::TextureFormat],
+        pass_depth_format: Option<wgpu::TextureFormat>,
+        split_layout_id: u32,
+        fallback_mesh_id: Option<u32>,
+        fallback_streams: Option<&[NativeMeshVertexStreamDesc]>,
+    ) -> Option<(
+        &PsoEntry,
+        [SplitStreamBinding; MAX_SPLIT_VERTEX_STREAMS],
+        usize,
+    )> {
+        let key = [w0, w1, w2, w3];
+        let target_samples = if pass_sample_count > 1 { 4 } else { 1 };
+        let shader_id = Self::shader_map_key(PsoKey::shader_program_id(key));
+        let shader = self.shaders.get(&shader_id)?;
+        let pass = (key, target_samples, pass_depth_format);
+        if split_layout_id != 0 {
+            if let Some(bucket) = shader.split_pso_variants.get(&pass) {
+                if let Some(variant) = bucket.iter().find(|variant| {
+                    variant.colors == pass_color_formats
+                        && variant.layout_ids.contains(&split_layout_id)
+                }) {
+                    variant.entry.touch(self.executed_frame_count);
+                    return Some((&variant.entry, variant.bindings, variant.binding_count));
+                }
+            }
+        }
+        let streams = fallback_streams.or_else(|| {
+            fallback_mesh_id
+                .and_then(|mid| self.meshes.vertex_streams.get(&mid).map(Vec::as_slice))
+        })?;
+        let (bindings, binding_count) = compute_split_stream_bindings(
+            &shader.desc.vertex_buffer_layouts,
+            streams.len(),
+            shader.max_vertex_stream_count,
+        )?;
+        let entry = cached_split_pipeline(
+            shader,
+            pass,
+            pass_color_formats,
+            streams,
+            &bindings[..binding_count],
+        )?;
+        entry.touch(self.executed_frame_count);
+        Some((entry, bindings, binding_count))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn resolve_split_stream_pso(
         &self,
         w0: u32,
@@ -911,24 +1015,18 @@ impl WgpuKernelExecutor {
         [SplitStreamBinding; MAX_SPLIT_VERTEX_STREAMS],
         usize,
     )> {
-        let key = [w0, w1, w2, w3];
-        let target_samples = if pass_sample_count > 1 { 4 } else { 1 };
-        let shader_id = Self::shader_map_key(PsoKey::shader_program_id(key));
-        let shader = self.shaders.get(&shader_id)?;
-        let (bindings, binding_count) = compute_split_stream_bindings(
-            &shader.desc.vertex_buffer_layouts,
-            streams.len(),
-            shader.max_vertex_stream_count,
-        )?;
-        let entry = cached_split_pipeline(
-            shader,
-            (key, target_samples, pass_depth_format),
+        self.resolve_split_stream_pso_by_layout(
+            w0,
+            w1,
+            w2,
+            w3,
+            pass_sample_count,
             pass_color_formats,
-            streams,
-            &bindings[..binding_count],
-        )?;
-        entry.touch(self.executed_frame_count);
-        Some((entry, bindings, binding_count))
+            pass_depth_format,
+            0,
+            None,
+            Some(streams),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1284,6 +1382,7 @@ impl WgpuKernelExecutor {
             .or_else(|| parse_blend_mode(shader.desc.blend_mode.as_deref()))
             .or_else(|| decode_render_state_blend(render_state_bits));
         let topology = parse_primitive_topology(shader.desc.primitive_topology.as_deref());
+        let device_features = self.device_features;
         let color_targets: Vec<Option<wgpu::ColorTargetState>> = if is_depth_only {
             Vec::new()
         } else if !shader.desc.color_targets.is_empty() {
@@ -1306,13 +1405,21 @@ impl WgpuKernelExecutor {
                         .write_mask
                         .map(wgpu::ColorWrites::from_bits_truncate)
                         .unwrap_or(wgpu::ColorWrites::ALL);
+                    let format = if need_color_override {
+                        pass_color_formats[index]
+                    } else {
+                        parse_texture_format(&ct.format)
+                    };
+                    let blend = if !write_mask.is_empty()
+                        && format_supports_blending(format, device_features)
+                    {
+                        ct_blend
+                    } else {
+                        None
+                    };
                     Some(wgpu::ColorTargetState {
-                        format: if need_color_override {
-                            pass_color_formats[index]
-                        } else {
-                            parse_texture_format(&ct.format)
-                        },
-                        blend: ct_blend,
+                        format,
+                        blend,
                         write_mask,
                     })
                 })
@@ -1334,14 +1441,22 @@ impl WgpuKernelExecutor {
                 .iter()
                 .enumerate()
                 .map(|(index, &format)| {
+                    let write_mask = if index > 0 && !has_frag_location1 {
+                        wgpu::ColorWrites::empty()
+                    } else {
+                        wgpu::ColorWrites::ALL
+                    };
+                    let blend = if !write_mask.is_empty()
+                        && format_supports_blending(format, device_features)
+                    {
+                        blend_state
+                    } else {
+                        None
+                    };
                     Some(wgpu::ColorTargetState {
                         format,
-                        blend: blend_state,
-                        write_mask: if index > 0 && !has_frag_location1 {
-                            wgpu::ColorWrites::empty()
-                        } else {
-                            wgpu::ColorWrites::ALL
-                        },
+                        blend,
+                        write_mask,
                     })
                 })
                 .collect()
@@ -2009,6 +2124,7 @@ impl WgpuKernelExecutor {
             .as_ref()
             .map(parse_custom_blend_state)
             .or_else(|| parse_blend_mode(shader.desc.blend_mode.as_deref()));
+        let device_features = self.device_features;
         let color_targets: Vec<Option<wgpu::ColorTargetState>> = if shader.desc.no_color_targets {
             Vec::new()
         } else if !shader.desc.color_targets.is_empty() {
@@ -2039,9 +2155,16 @@ impl WgpuKernelExecutor {
                     } else {
                         parse_texture_format(&ct.format)
                     };
+                    let blend = if !write_mask.is_empty()
+                        && format_supports_blending(format, device_features)
+                    {
+                        ct_blend
+                    } else {
+                        None
+                    };
                     Some(wgpu::ColorTargetState {
                         format,
-                        blend: ct_blend,
+                        blend,
                         write_mask,
                     })
                 })
@@ -2050,17 +2173,27 @@ impl WgpuKernelExecutor {
             pass_color_formats
                 .iter()
                 .map(|&format| {
+                    let blend = if format_supports_blending(format, device_features) {
+                        fs_blend
+                    } else {
+                        None
+                    };
                     Some(wgpu::ColorTargetState {
                         format,
-                        blend: fs_blend,
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })
                 })
                 .collect()
         } else if shader.desc.color_formats.is_empty() {
+            let blend = if format_supports_blending(default_color_fmt, device_features) {
+                fs_blend
+            } else {
+                None
+            };
             vec![Some(wgpu::ColorTargetState {
                 format: default_color_fmt,
-                blend: fs_blend,
+                blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })]
         } else {
@@ -2069,9 +2202,15 @@ impl WgpuKernelExecutor {
                 .color_formats
                 .iter()
                 .map(|fmt| {
+                    let format = parse_texture_format(fmt);
+                    let blend = if format_supports_blending(format, device_features) {
+                        fs_blend
+                    } else {
+                        None
+                    };
                     Some(wgpu::ColorTargetState {
-                        format: parse_texture_format(fmt),
-                        blend: fs_blend,
+                        format,
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })
                 })

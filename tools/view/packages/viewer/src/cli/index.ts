@@ -1,5 +1,4 @@
 import type { ViewCliOptions, ViewCliCapabilities } from '../config.ts';
-import plugins from '@forgeax/view-plugin-plugins';
 
 export const VIEW_CLI_CONTRIBUTION_ID = 'forgeax.view.cli';
 
@@ -12,6 +11,5 @@ export function createViewCliContributions(options: ViewCliOptions = {}) {
     path: ['view', 'workspace', ...description.id.split('.')],
     summary: description.summary, operation: description.id,
   }));
-  const operations: readonly string[] = capabilities?.operations ?? (Array.isArray(options.capabilities) ? options.capabilities : []);
-  return Object.freeze([...domain, ...plugins.cliContributions.filter(item => operations.includes(item.operation))]);
+  return Object.freeze(domain);
 }

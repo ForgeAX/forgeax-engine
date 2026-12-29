@@ -151,8 +151,8 @@ export async function uploadTape(
   return ok(value.value);
 }
 
-const DEFAULT_CHUNK_BYTES = 16 * 1024 * 1024;
-const UPLOAD_WINDOW = 2;
+const DEFAULT_CHUNK_BYTES = 32 * 1024 * 1024;
+const UPLOAD_WINDOW = 4;
 
 async function request(
   endpoint: string,

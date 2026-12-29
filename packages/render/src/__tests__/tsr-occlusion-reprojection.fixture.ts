@@ -7,7 +7,7 @@ import {
   type RecorderAttachment,
   replayTsrDiagnosticGrid,
 } from '@forgeax/engine-rhi-debug';
-import { computeTsrPrevAtomicBufferWords } from '@forgeax/engine-shader/kernel-srp';
+import { computeTsrPrevAtomicBufferWords } from '@forgeax/engine-shader/srp-tsr';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 
 function encodeSceneVelocityCpu(mx: number, my: number): number {

@@ -1,7 +1,8 @@
-// Pass SC-4: BuildCardsUpdateListCS + SetCardPageIndexIndirectArgsCS (UE 5.8.1 LumenSceneDirectLighting).
+// Pass SC-4: BuildCardsUpdateListCS + SetCardPageIndexIndirectArgsCS (UE 5.9.0 LumenSceneDirectLighting).
 // Admits pages within `max_update_bucket` (and residual `max_update_bucket_max_tiles`), records
-// `s_page_state[slot].x = frame_idx`, appends `page_idx` to `s_update_pages`, and sets
-// `sc_indirect_args[0]` (`SpliceCardPagesIntoTiles` workgroup count).
+// `s_page_state[slot * 2u]` frame/epoch metadata and advances per-page temporal indices in
+// `s_page_state[slot * 2u + 1u]` (.x = DirectLightingTemporalIndex, .y = IndirectLightingTemporalIndex),
+// appends `page_idx` to `s_update_pages`, and sets `sc_indirect_args[0]`.
 
 __FX_TPL_0__
 
@@ -96,7 +97,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let card = s_cards[card_idx];
   let state_slot = page.temporal.x;
-  let valid_state = state_slot < arrayLength(&s_page_state);
+  let valid_state = state_slot < (arrayLength(&s_page_state) >> 1u);
+  let meta_idx = state_slot * 2u;
+  let temp_idx = meta_idx + 1u;
   let is_rad = u32(u_sc_dir.tuning.w + 0.5) != 0u;
   let target_epoch = u_sc_dir.solar_meta.y & 0xffffu;
   let local_change_frame = u_sc_dir.solar_meta.z;
@@ -111,7 +114,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var needs_global_update = false;
   var needs_local_update = false;
   if (valid_state) {
-    let st = s_page_state[state_slot];
+    let st = s_page_state[meta_idx];
     prev_dir_frame = st.x;
     prev_rad_frame = st.y;
     last_frame = select(st.x, st.y, is_rad);
@@ -149,11 +152,17 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let tx = max(page.card_meta.w & 0xffffu, 1u);
   let ty = max(page.card_meta.w >> 16u, 1u);
   let num_tiles = tx * ty;
+  // Reserve whole pages before changing history (UE 5.9 LumenSceneLighting.usf).
+  // A rejected page consumes its position in the monotonic reservation order.
   if (bucket == max_bucket) {
     let prev = atomicAdd(&ctx.bucket_tile_accum, num_tiles);
-    if (prev >= ctx.max_update_bucket_max_tiles) {
+    if (prev + num_tiles > ctx.max_update_bucket_max_tiles) {
       return;
     }
+  }
+  let tile_base = atomicAdd(&ctx.reserved_tile_count, num_tiles);
+  if (tile_base + num_tiles > min(u_sc_dir.params0.y, u_sc_dir.params0.z)) {
+    return;
   }
   let dst = atomicAdd(&ctx.update_page_count, 1u);
   let cap = arrayLength(&s_update_pages);
@@ -178,20 +187,28 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
           (prev_rad_frame == 0u && !is_resampled) ||
           (target_epoch != 0u && rad_epoch != target_epoch && dir_is_fresh) ||
           local_rad_reset;
-        s_page_state[state_slot].y = cur_frame;
-        let prev_z = s_page_state[state_slot].z;
+        s_page_state[meta_idx].y = cur_frame;
+        let prev_z = s_page_state[meta_idx].z;
         let prev_hist = prev_z & 0xffffu;
         let seeded_hist = select(min(prev_hist + 1u, 1024u), 5u, is_resampled && prev_hist == 0u);
         let next_hist = select(seeded_hist, 1u, reset_hist);
-        s_page_state[state_slot].z = (prev_z & 0xffff0000u) | next_hist;
+        s_page_state[meta_idx].z = (prev_z & 0xffff0000u) | next_hist;
         if (dir_is_fresh) {
-          let prev_w = s_page_state[state_slot].w;
-          s_page_state[state_slot].w = (prev_w & 0xffffu) | (target_epoch << 16u);
+          let prev_w = s_page_state[meta_idx].w;
+          s_page_state[meta_idx].w = (prev_w & 0xffffu) | (target_epoch << 16u);
         }
+        let prev_ind_temporal = s_page_state[temp_idx].y;
+        s_page_state[temp_idx].y = select(prev_ind_temporal + 1u, 0u, just_captured);
       } else {
-        s_page_state[state_slot].x = cur_frame;
-        let prev_rad_hi = select(s_page_state[state_slot].w & 0xffff0000u, 0u, just_captured);
-        s_page_state[state_slot].w = prev_rad_hi | target_epoch;
+        s_page_state[meta_idx].x = cur_frame;
+        let prev_rad_hi = select(
+          s_page_state[meta_idx].w & 0xffff0000u,
+          0u,
+          just_captured && !is_resampled,
+        );
+        s_page_state[meta_idx].w = prev_rad_hi | target_epoch;
+        let prev_dir_temporal = s_page_state[temp_idx].x;
+        s_page_state[temp_idx].x = select(prev_dir_temporal + 1u, 0u, just_captured);
       }
     }
     atomicMax(&sc_indirect_args[0], dst + 1u);

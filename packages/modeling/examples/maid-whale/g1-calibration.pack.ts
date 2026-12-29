@@ -1,6 +1,6 @@
 import { definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { attachDrawing } from '@forgeax/engine-modeling/recipes';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/edit';
 import { BOARD, LANDMARK, part, REF } from './reference.ts';
 
 /** Gauge plates: one thin plate per body landmark, spanning the figure in X and Z. */

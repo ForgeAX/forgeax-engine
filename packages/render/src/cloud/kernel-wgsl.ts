@@ -1,272 +1,246 @@
-import {
-  CLOUD_KERNEL_PRELUDE_WGSL,
-  CLOUD_KERNEL_REFERENCE_MEDIUM_WGSL,
-  CLOUD_KERNEL_TRACE_NO_SECONDARY_WGSL,
-  CLOUD_KERNEL_TRACE_WGSL,
-  RENDER_WGSL_ASSETS,
-} from '@forgeax/engine-shader';
+import type {
+  KernelBindGroupLayoutEntry,
+  KernelPipelineTargets,
+} from '@forgeax/engine-render-kernel';
+import { CLOUD_WGSL as shader } from '@forgeax/engine-shader/embedded/cloud';
+import type { ExtractedVolumeMaterial } from './authoring/extract';
+import { cloudFogWgsl, cloudLightingWgsl } from './lighting/wgsl';
 
-/**
- * Where a layer's density comes from.
- * - `procedural`: renderer noise for a layer without a cooked material.
- * - `analytic`: one cooked uniform sample filling the shell.
- * - `sampled`: the cooked layout, mask, height profile and body noise textures.
- */
-export type CloudKernelMedium = 'procedural' | 'analytic' | 'sampled' | 'program';
+const view = [shader.frame, shader.coordinates].join('\n');
+const depthInput = `
+@group(0) @binding(1) var cloud_depth_input: texture_depth_2d;
+fn cloud_read_depth(p: vec2i) -> vec2f { return vec2f(textureLoad(cloud_depth_input, p, 0)); }`;
+const minMaxInput = `
+@group(0) @binding(1) var cloud_depth_input: texture_2d<f32>;
+fn cloud_read_depth(p: vec2i) -> vec2f { return textureLoad(cloud_depth_input, p, 0).xy; }`;
 
-export interface CloudKernelProgramTextureBinding {
-  readonly name: string;
-  readonly dimension: '2d' | '3d';
+export function cloudDepthWgsl(kind: 'checker' | 'half' | 'quarter'): string {
+  const entry =
+    kind === 'checker'
+      ? `
+@fragment fn fs_main(v: CloudVertex) -> @builtin(frag_depth) f32 {
+  let pixel = vec2i(v.position.xy);
+  let range = cloud_depth_range(pixel);
+  return select(range.x, range.y, ((pixel.x + pixel.y) & 1) != 0);
+}`
+      : `
+@fragment fn fs_main(v: CloudVertex) -> @location(0) vec2f {
+  return cloud_depth_range(vec2i(v.position.xy));
+}`;
+  return [shader.frame, kind === 'quarter' ? minMaxInput : depthInput, shader.depth, entry].join(
+    '\n',
+  );
 }
 
-/** `vec4f` slots of `CloudFrame.material`; the cooked medium module unpacks the same count. */
-export const CLOUD_FRAME_MATERIAL_VEC4S = 8;
+const captureEntry = `
+fn cloud_trace(origin: vec3f, direction: vec3f, depth_km: vec2f, jitter: f32) -> CloudTrace {
+  let ray = CloudRay(origin, direction);
+  return cloud_march(ray, ray, ray, depth_km, jitter, 0.0);
+}`;
 
-/** Float offsets of `CloudFrame`; every member is one `vec4f` unless noted. */
-export const CLOUD_FRAME = {
-  invViewProj: 0,
-  prevViewProj: 16,
-  camera: 32,
-  layer: 36,
-  optical: 40,
-  albedo: 44,
-  weights: 48,
-  windErosion: 52,
-  probe: 56,
-  sampling: 60,
-  phase: 64,
-  multipleScattering: 68,
-  shadow: 72,
-  mode0: 76,
-  mapOrigin: 80,
-  mapRight: 84,
-  mapUp: 88,
-  mapDirection: 92,
-  mapSettings: 96,
-  skyAmbient: 100,
-  environment: 104,
-  sunDirection: 108,
-  sunIlluminance: 112,
-  emissive: 116,
-  /** `CLOUD_FRAME_MATERIAL_VEC4S` vec4f: parameters of a `program` medium. */
-  material: 120,
-  /** `vec4f`: rgb ground-level solar transmittance fallback, w reserved. */
-  groundSolar: 152,
-  /** `vec4f`: xyz planet origin (km), w planet radius (km) for `AtmosphereMedium`. */
-  atmosphereOriginRadius: 156,
-  /** `vec4f`: x atmosphere thickness (km), yzw reserved for `AtmosphereMedium`. */
-  atmosphereGeometry: 160,
-  /** `vec4f`: xyz fog color, w density (negative for exp2, linear far when maxOpacity < 0). */
-  fogColorDensity: 164,
-  /** `vec4f`: x heightFalloff (or linear near), y maxOpacity (negative for linear), z aerialFadeEnabled, w fogEnabled. */
-  fogHeightOpacity: 168,
-  /** Main view only. x is budget distance in meters, y is the minimum count. */
-  viewSampling: 172,
-  floats: 176,
-} as const;
-
-const CLOUD_FRAME_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/frame'];
-
-const PROCEDURAL_MEDIUM_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/procedural-medium'];
-
-const ANALYTIC_MEDIUM_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/analytic-medium'];
-
-// A cooked program material: the author's function is the medium. Occupancy is the layer alone,
-// so each in-layer sample evaluates the function once.
-const PROGRAM_MEDIUM_ADAPTER_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/program-medium-adapter'];
-
-function mediumBindingsWgsl(medium: CloudKernelMedium, first: number): string {
-  const body = medium === 'sampled' ? 'texture_3d<f32>' : 'texture_2d<f32>';
-  return RENDER_WGSL_ASSETS['cloud/kernel/medium-bindings']
-    .replaceAll('__FX_RTPL_0__', String(first))
-    .replaceAll('__FX_RTPL_1__', String(first + 1))
-    .replaceAll('__FX_RTPL_2__', String(first + 2))
-    .replaceAll('__FX_RTPL_3__', String(first + 3))
-    .replaceAll('__FX_RTPL_4__', String(body))
-    .replaceAll('__FX_RTPL_5__', String(first + 4));
-}
-
-function programBindingsWgsl(
-  first: number,
-  textures?: readonly CloudKernelProgramTextureBinding[],
-  samplerName?: string,
+/** Only the selected volume module is linked. Captures and both main entries
+ * share geometry, material evaluation, optical integration and lighting. */
+export function cloudVolumeWgsl(
+  material: ExtractedVolumeMaterial,
+  pass: 'main' | 'capture' | 'shadow' | 'empty',
+  minMax = false,
+  targets?: KernelPipelineTargets,
 ): string {
-  if (textures === undefined || textures.length === 0) return '';
-  const decls = textures.map(
-    (tex, index) =>
-      `@group(0) @binding(${first + index}) var ${tex.name}: ${tex.dimension === '3d' ? 'texture_3d<f32>' : 'texture_2d<f32>'};`,
-  );
-  decls.push(
-    `@group(0) @binding(${first + textures.length}) var ${samplerName ?? 'cloudSampler'}: sampler;`,
-  );
-  return `${decls.join('\n')}\n`;
+  const modules = [view, material.wgsl, shader.geometry];
+  if (pass === 'empty') modules.push(shader.emptySpace);
+  if (pass === 'main' || pass === 'capture') {
+    modules.push(
+      `const CLOUD_MIN_MAX = ${minMax};`,
+      cloudLightingWgsl(pass, targets),
+      shader.lighting,
+      shader.trace,
+    );
+    if (pass === 'capture') modules.push(captureEntry);
+  }
+  return modules.join('\n');
 }
 
-const CLOUD_KERNEL_ATMOSPHERE_STUB_PATTERN =
-  /struct AtmosphereMedium \{ planet: vec4f \}\s*fn atmosphere_position\([\s\S]*?fn atmosphere_solar_transmittance\([\s\S]*?\}/;
-
-const CLOUD_KERNEL_REAL_ATMOSPHERE_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/kernel-real-atmosphere'];
-
-/** Shared program text: frame uniform, the selected medium and the production kernels. */
-function cloudProgramWgsl(
-  medium: CloudKernelMedium,
-  programWgsl: string | undefined,
-  allowSecondaryMarch = true,
-): string {
-  const prelude = CLOUD_KERNEL_PRELUDE_WGSL.replace(
-    CLOUD_KERNEL_ATMOSPHERE_STUB_PATTERN,
-    CLOUD_KERNEL_REAL_ATMOSPHERE_WGSL,
-  );
-  const mediumWgsl =
-    medium === 'program'
-      ? `${programWgsl ?? ''}\n${PROGRAM_MEDIUM_ADAPTER_WGSL}`
-      : medium === 'sampled'
-        ? CLOUD_KERNEL_REFERENCE_MEDIUM_WGSL
-        : medium === 'analytic'
-          ? ANALYTIC_MEDIUM_WGSL
-          : PROCEDURAL_MEDIUM_WGSL;
-  const baseTrace = allowSecondaryMarch
-    ? CLOUD_KERNEL_TRACE_WGSL
-    : CLOUD_KERNEL_TRACE_NO_SECONDARY_WGSL;
-  // Media without cooked textures keep one binding shape by naming the body lane as 2D.
-  const kernels =
-    medium === 'sampled' ? baseTrace : baseTrace.replaceAll('texture_3d<f32>', 'texture_2d<f32>');
-  return [prelude, CLOUD_FRAME_WGSL, mediumWgsl, kernels].join('\n');
+export interface CloudTraceVariant {
+  readonly compute: boolean;
+  readonly minMax: boolean;
+  readonly emptySpace: boolean;
+  readonly direct: boolean;
 }
 
-function depthWgsl(binding: number, msaa: boolean): string {
-  return RENDER_WGSL_ASSETS['cloud/kernel/depth-size']
-    .replaceAll('__FX_RTPL_0__', String(binding))
-    .replaceAll(
-      '__FX_RTPL_1__',
-      String(msaa ? 'texture_depth_multisampled_2d' : 'texture_depth_2d'),
-    )
-    .replaceAll('__FX_RTPL_2__', String(msaa ? '' : ', 0'));
+const skipInput = `
+@group(0) @binding(3) var cloud_start: texture_2d<f32>;
+fn cloud_skip_m(uv:vec2f) -> f32 {
+  let size = textureDimensions(cloud_start);
+  let p = min(vec2u(uv * vec2f(size)), size - 1u);
+  return textureLoad(cloud_start, p, 0).x * 1000.0;
+}`;
+
+const traceFragment = `
+struct CloudTargets { @location(0) color: vec4f, @location(1) depth: vec4f };
+@fragment fn fs_main(v: CloudVertex) -> CloudTargets {
+  let value = cloud_trace_view(v.position.xy);
+  return CloudTargets(value.color, vec4f(value.depth.xy, 0.0, 0.0));
+}`;
+const directFragment = `
+@fragment fn fs_main(v: CloudVertex) -> @location(0) vec4f {
+  return cloud_trace_view(v.position.xy).color;
+}`;
+function traceCompute(minMax: boolean): string {
+  return `
+@group(0) @binding(5) var out_color: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var out_depth: texture_storage_2d<rgba16float, write>;
+${minMax ? '@group(0) @binding(7) var out_closest: texture_storage_2d<rgba16float, write>;' : ''}
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) id: vec3u) {
+  if any(id.xy >= vec2u(cloud.trace.xy)) { return; }
+  let value = cloud_trace_view(vec2f(id.xy) + 0.5);
+  textureStore(out_color, id.xy, value.color);
+  textureStore(out_depth, id.xy, value.depth);
+  ${minMax ? 'textureStore(out_closest, id.xy, value.closest);' : ''}
+}`;
 }
 
-// The lit trace of the view ray through uv with the frame's settings; `range` is the nearest
-// and farthest scene distance in meters the ray may meet.
-const TRACE_RAY_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/trace-ray'];
+/** An atmosphere-only pass. No material module, texture or cloud marching entry. */
+export function cloudAerialWgsl(targets: KernelPipelineTargets, minMax: boolean): string {
+  return [
+    view,
+    cloudLightingWgsl('aerial', targets),
+    minMax
+      ? `
+@group(0) @binding(3) var air_closest: texture_2d<f32>;
+struct CloudAerialOutput { @location(0) far: vec4f, @location(1) near: vec4f };`
+      : '',
+    `@fragment fn fs_main(v:CloudVertex) -> ${minMax ? 'CloudAerialOutput' : '@location(0) vec4f'} {
+  let pixel = vec2i(v.position.xy);
+  let value = textureLoad(air_cloud,pixel,0);
+  ${minMax ? 'let closest = textureLoad(air_closest,pixel,0);' : ''}
+  if value.a > 0.999 ${minMax ? '&& closest.a > 0.999' : ''} {
+    return ${minMax ? 'CloudAerialOutput(CLOUD_CLEAR,CLOUD_CLEAR)' : 'CLOUD_CLEAR'};
+  }
+  let depth = textureLoad(air_depth,pixel,0).r;
+  let ray = cloud_ray(cloud.inv_view_proj, v.position.xy * cloud.trace.zw + cloud.jitter.xy);
+  let air = cloud_integrate_air(ray, depth,vec2u(pixel));
+  let relative = ray.direction * (depth * 1000.0);
+  let far = cloud_apply_air(value, air, relative);
+  return ${minMax ? 'CloudAerialOutput(far,cloud_apply_air(closest, air, relative))' : 'far'};
+}`,
+  ].join('\n');
+}
 
-const KM = 'vec4f(0.001)';
-const MAX_KM = 'vec4f(65504.0)';
-
-/**
- * Quarter-resolution trace of one checkerboard phase. Lanes: far transport, near transport, and
- * kilometers of (representative, scene, nearest scene, farthest scene) distance.
- */
 export function cloudTraceWgsl(
-  medium: CloudKernelMedium,
-  msaaDepth: boolean,
-  /** The cooked medium module; required by the `program` medium. */
-  programWgsl?: string,
-  programTextures?: readonly CloudKernelProgramTextureBinding[],
-  programSamplerName?: string,
-  allowSecondaryMarch = true,
+  material: ExtractedVolumeMaterial,
+  variant: CloudTraceVariant,
+  targets: KernelPipelineTargets,
 ): string {
-  return RENDER_WGSL_ASSETS['cloud/kernel/msaa-depth-resolve']
-    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl, allowSecondaryMarch)))
-    .replaceAll('__FX_RTPL_1__', String(depthWgsl(1, msaaDepth)))
-    .replaceAll('__FX_RTPL_2__', String(mediumBindingsWgsl(medium, 2)))
-    .replaceAll('__FX_RTPL_3__', String(TRACE_RAY_WGSL))
-    .replaceAll(
-      '__FX_RTPL_4__',
-      String(programBindingsWgsl(8, programTextures, programSamplerName)),
-    )
-    .replaceAll('__FX_RTPL_5__', String(KM))
-    .replaceAll('__FX_RTPL_6__', String(MAX_KM));
+  return [
+    cloudVolumeWgsl(material, 'main', variant.minMax, targets),
+    variant.minMax ? minMaxInput : depthInput,
+    variant.emptySpace ? skipInput : 'fn cloud_skip_m(uv: vec2f) -> f32 { return 0.0; }',
+    shader.traceEntry,
+    variant.compute
+      ? traceCompute(variant.minMax)
+      : variant.direct
+        ? directFragment
+        : traceFragment,
+  ].join('\n');
 }
 
-/**
- * One-pixel inspection for diagnostic modes 1 and 2, drawn into a 2x1 RGBA32F target. The ray
- * goes through the centre of output pixel `probe.yz` with a half-step phase. Texel 0: mode 1 the
- * conservative sample at the witness, mode 2 the counts (budget, traversed, full calls,
- * occupied). Texel 1: mode 1 extinction per meter at the witness, mode 2 the witness distance in
- * meters; then transmittance, representative depth and scene depth in meters.
- */
-export function cloudProbeWgsl(
-  medium: CloudKernelMedium,
-  msaaDepth: boolean,
-  programWgsl?: string,
-  programTextures?: readonly CloudKernelProgramTextureBinding[],
-  programSamplerName?: string,
-  allowSecondaryMarch = true,
+// Explicit layout avoids deriving a different binding set for each entry when
+// a compiler removes a texture sampled only in one branch of the material.
+export function cloudVolumeLayout(
+  material: ExtractedVolumeMaterial,
+  bindings: readonly KernelBindGroupLayoutEntry[],
+  compute: boolean,
+): readonly KernelBindGroupLayoutEntry[] {
+  const visibility = compute ? 4 : 2;
+  const layout: KernelBindGroupLayoutEntry[] = [
+    { binding: 0, visibility, buffer: { type: 'uniform' } },
+    ...bindings.map((binding) => ({ ...binding, visibility })),
+    { binding: 32, visibility, buffer: { type: 'uniform' } },
+  ];
+  for (const [index, texture] of material.textures.entries()) {
+    layout.push({ binding: 33 + index, visibility, texture: { viewDimension: texture.dimension } });
+  }
+  if (material.textures.length) {
+    layout.push({
+      binding: 33 + material.textures.length,
+      visibility,
+      sampler: { type: 'filtering' },
+    });
+  }
+  return layout;
+}
+
+export function cloudReconstructWgsl(minMax: boolean): string {
+  const secondary = minMax
+    ? `
+@group(0) @binding(7) var current_closest: texture_2d<f32>;
+@group(0) @binding(8) var previous_closest: texture_2d<f32>;
+fn cloud_load_closest(p: vec2i) -> vec4f { return textureLoad(current_closest, p, 0); }
+fn cloud_sample_closest(p: vec2f) -> vec4f { return textureSampleLevel(current_closest, vrt_linear, p, 0.0); }
+fn cloud_sample_prior_closest(p: vec2f) -> vec4f { return textureSampleLevel(previous_closest, vrt_linear, p, 0.0); }
+fn cloud_checker_depth(p: vec2i) -> f32 { return 0.0; }
+struct CloudTargets { @location(0) color: vec4f, @location(1) depth: vec4f, @location(2) closest: vec4f };
+@fragment fn fs_main(v: CloudVertex) -> CloudTargets {
+  let value = cloud_reconstruct(v.position.xy);
+  return CloudTargets(value.color, value.depth, value.closest);
+}`
+    : `
+@group(0) @binding(1) var checker: texture_depth_2d;
+fn cloud_checker_depth(p: vec2i) -> f32 { return textureLoad(checker, p, 0); }
+fn cloud_load_closest(p: vec2i) -> vec4f { return CLOUD_CLEAR; }
+fn cloud_sample_closest(p: vec2f) -> vec4f { return CLOUD_CLEAR; }
+fn cloud_sample_prior_closest(p: vec2f) -> vec4f { return CLOUD_CLEAR; }
+struct CloudTargets { @location(0) color: vec4f, @location(1) depth: vec4f };
+@fragment fn fs_main(v: CloudVertex) -> CloudTargets {
+  let value = cloud_reconstruct(v.position.xy);
+  return CloudTargets(value.color, vec4f(value.depth.xy, 0.0, 0.0));
+}`;
+  return [view, `const CLOUD_MIN_MAX = ${minMax};`, shader.reconstruct, secondary].join('\n');
+}
+
+export interface CloudComposeVariant {
+  readonly refraction?: boolean;
+  readonly minMax: boolean;
+  readonly water: boolean;
+  readonly msaaDepth: boolean;
+}
+
+export function cloudComposeWgsl(
+  { minMax, water, msaaDepth, refraction = false }: CloudComposeVariant,
+  targets: KernelPipelineTargets,
 ): string {
-  return RENDER_WGSL_ASSETS['cloud/kernel/single-sample-depth-resolve']
-    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl, allowSecondaryMarch)))
-    .replaceAll('__FX_RTPL_1__', String(depthWgsl(1, msaaDepth)))
-    .replaceAll('__FX_RTPL_2__', String(mediumBindingsWgsl(medium, 2)))
-    .replaceAll('__FX_RTPL_3__', String(TRACE_RAY_WGSL))
-    .replaceAll(
-      '__FX_RTPL_4__',
-      String(programBindingsWgsl(8, programTextures, programSamplerName)),
-    );
-}
-
-/** Half-resolution reconstruction: this frame's phase is traced, the rest is reprojected. */
-export function cloudReconstructWgsl(): string {
-  return RENDER_WGSL_ASSETS['cloud/kernel/reconstruct-output']
-    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl('procedural', undefined)))
-    .replaceAll('__FX_RTPL_1__', String(KM))
-    .replaceAll('__FX_RTPL_2__', String(MAX_KM));
-}
-
-/** Full-resolution depth-aware upsample over the scene color, or a diagnostic display. */
-export function cloudComposeWgsl(msaaDepth: boolean): string {
-  return RENDER_WGSL_ASSETS['cloud/kernel/cloud-compose']
-    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl('procedural', undefined)))
-    .replaceAll('__FX_RTPL_1__', String(depthWgsl(1, msaaDepth)));
-}
-
-/** Beer shadow map column: front depth in km, mean extinction, total optical depth. */
-export function cloudShadowWgsl(
-  medium: CloudKernelMedium,
-  programWgsl?: string,
-  programTextures?: readonly CloudKernelProgramTextureBinding[],
-  programSamplerName?: string,
-): string {
-  return RENDER_WGSL_ASSETS['cloud/kernel/medium']
-    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl, false)))
-    .replaceAll('__FX_RTPL_1__', String(mediumBindingsWgsl(medium, 1)))
-    .replaceAll(
-      '__FX_RTPL_2__',
-      String(programBindingsWgsl(6, programTextures, programSamplerName)),
-    );
-}
-
-/** One 2x2 reduction of the encoded Beer shadow map. */
-export function cloudShadowFilterWgsl(): string {
-  return RENDER_WGSL_ASSETS['cloud/kernel/cloud-shadow-filter'].replaceAll(
-    '__FX_RTPL_0__',
-    String(cloudProgramWgsl('procedural', undefined)),
-  );
-}
-
-/** Six-face SkyLight cubemap capture shader for real-time sky+cloud specular IBL and SH. */
-export function cloudIblCubeWgsl(
-  medium: CloudKernelMedium,
-  programWgsl?: string,
-  programTextures?: readonly CloudKernelProgramTextureBinding[],
-  programSamplerName?: string,
-  allowSecondaryMarch = true,
-): string {
-  const probeAtmo = RENDER_WGSL_ASSETS['cloud/kernel/probe-atmo-bindings'];
-  const traceRay = TRACE_RAY_WGSL.replace(
-    '@group(0) @binding(7) var t_shadow_map: texture_2d<f32>;',
-    `@group(0) @binding(7) var t_shadow_map: texture_2d<f32>;\n${probeAtmo}`,
-  )
-    .replace(
-      't_shadow_map, t_pattern, t_pattern)',
-      't_shadow_map, t_atmo_transmittance, t_atmo_distant_sky)',
-    )
-    .replace('sample, t_pattern, t_pattern)', 'sample, t_atmo_transmittance, t_atmo_distant_sky)');
-  return RENDER_WGSL_ASSETS['cloud/kernel/ibl-cube']
-    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl, allowSecondaryMarch)))
-    .replaceAll('__FX_RTPL_1__', String(mediumBindingsWgsl(medium, 2)))
-    .replaceAll('__FX_RTPL_2__', String(traceRay))
-    .replaceAll(
-      '__FX_RTPL_3__',
-      String(programBindingsWgsl(8, programTextures, programSamplerName)),
-    )
-    .replaceAll('__FX_RTPL_4__', '');
+  const scene = msaaDepth
+    ? `
+@group(0) @binding(1) var scene_depth: texture_depth_multisampled_2d;
+fn cloud_scene_z(p: vec2i, index: u32) -> f32 { return textureLoad(scene_depth, p, i32(index)); }
+@fragment fn fs_main(v: CloudVertex, @builtin(sample_index) index: u32) -> @location(0) vec4f {
+  return cloud_compose(v.position.xy, index);
+}`
+    : `
+@group(0) @binding(1) var scene_depth: texture_depth_2d;
+fn cloud_scene_z(p: vec2i, index: u32) -> f32 { return textureLoad(scene_depth, p, 0); }
+@fragment fn fs_main(v: CloudVertex) -> @location(0) vec4f {
+  return cloud_compose(v.position.xy, 0u);
+}`;
+  const closest = minMax
+    ? `
+@group(0) @binding(5) var volume_closest: texture_2d<f32>;
+fn cloud_near_color(p: vec2i) -> vec4f { return textureLoad(volume_closest, p, 0); }`
+    : 'fn cloud_near_color(p: vec2i) -> vec4f { return textureLoad(volume_color, p, 0); }';
+  const waterMask = water
+    ? `
+@group(0) @binding(6) var pre_water_depth: texture_depth_2d;
+fn cloud_water_pixel(p: vec2i, z: f32) -> bool { return textureLoad(pre_water_depth, p, 0) < z; }`
+    : 'fn cloud_water_pixel(p: vec2i, z: f32) -> bool { return false; }';
+  return [
+    view,
+    `const CLOUD_MIN_MAX = ${minMax};`,
+    `const CLOUD_REFRACTION = ${refraction};`,
+    cloudFogWgsl(targets),
+    scene,
+    closest,
+    waterMask,
+    shader.compose,
+  ].join('\n');
 }

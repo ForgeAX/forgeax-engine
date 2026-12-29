@@ -329,6 +329,13 @@ and DevKit with separate project lifecycles. Use the
 [CI guide](../../scripts/ci/README.md) for Coverage
 receipt admission and benchmarked GPU runner routing.
 
+For frame allocation or pass ordering regressions, reproduce the Render Kernel
+step of `primary-pnpm` from `packages/render-kernel`. Its four files run outside
+the package shard roster. For sky invalidation, run
+`pnpm ci:focus --kind browser --select packages/runtime/src/__tests__/atmosphere-full-webgl2.browser.test.ts`
+from the repository root. Check the captured sky rebuilds and aerial updates
+separately from on-device presentation intervals and allocation traces.
+
 ## PR CI repair workflow
 
 For RenderKernel Dawn failures while loading the kernel module, verify the Core artifact

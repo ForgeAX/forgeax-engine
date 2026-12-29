@@ -25,6 +25,11 @@
       "import": "./dist/guid.mjs",
       "default": "./dist/guid.mjs"
     },
+    "./contract": {
+      "types": "./dist/contract.d.ts",
+      "import": "./dist/contract.mjs",
+      "default": "./dist/contract.mjs"
+    },
     "./errors": {
       "types": "./dist/errors.d.ts",
       "import": "./dist/errors.mjs"

@@ -20,6 +20,7 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { World } from '@forgeax/engine-ecs';
+import { standard3dPlugin } from '../../../../packages/render-kernel/dist/plugins/standard-3d.mjs';
 import {
   Atmosphere,
   CAMERA_EXPOSURE_MODE_AUTO,
@@ -132,7 +133,10 @@ const r1FogInit = initialOnOff('fog', option('fog', round1AllInit ? 'on' : 'off'
 const r1IesLightInit = initialOnOff('ies-light', option('ies-light', round1AllInit ? 'on' : 'off'));
 const lfSlotResArg = option('lf-slot-res', '');
 const lfSlotResInit = lfSlotResArg ? Math.max(32, Number(lfSlotResArg) | 0) : undefined;
-const lfSupersampleInit = initialOnOff('lf-supersample', option('lf-supersample', 'off'));
+const lfSupersampleArg = option('lf-supersample', '');
+const lfSupersampleInit = lfSupersampleArg
+  ? initialOnOff('lf-supersample', lfSupersampleArg)
+  : undefined;
 const lfDeferredAtlasInit = initialOnOff('lf-deferred-atlas', option('lf-deferred-atlas', 'on'));
 const sunPresetNameInit = option('sun-preset', '').trim().toLowerCase();
 const camOriginArg = option('cam-origin', '');
@@ -317,6 +321,8 @@ function setupKernelAndHost(SPONZA) {
   );
   const outputFormat = headless ? 'rgba8unorm' : (initStats.surfaceFormat ?? 'bgra8unorm');
   const hostRes = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dPlugin()],
+    targetCapabilities: ['webgpu', 'ray-query'],
     headless,
     shadowMapSize: 2048,
     hdrFormat: 'rgba16float',
@@ -1341,6 +1347,7 @@ function buildFrameRenderOptions(state, deltaSeconds, elapsedSeconds, lumenHandl
     renderPath: state.renderPath,
     mrtGBuffer: lumenHandle !== null,
     renderScale: state.tsrScale,
+    hwrtDirectionalShadow: false,
     virtualShadowMap: state.shadowMode === 'vsm' ? SPONZA_VSM_OPTIONS : false,
     ...(ticketId === undefined ? {} : { readbackTicketId: ticketId }),
   };
@@ -1421,10 +1428,10 @@ function parseVec3Option(raw) {
 }
 
 function applyInitialLightFunctionAndViewOverrides(world, state) {
-  if (lfSlotResInit !== undefined || lfSupersampleInit || !lfDeferredAtlasInit) {
+  if (lfSlotResInit !== undefined || lfSupersampleInit !== undefined || !lfDeferredAtlasInit) {
     setLightFunctionAtlasSettings(world, {
       ...(lfSlotResInit !== undefined ? { slotResolution: lfSlotResInit } : {}),
-      supersample: lfSupersampleInit,
+      ...(lfSupersampleInit !== undefined ? { supersample: lfSupersampleInit } : {}),
       deferredUsesAtlas: lfDeferredAtlasInit,
     });
   }
@@ -1570,10 +1577,14 @@ async function main() {
   startup?.stop('stopped');
   startup?.dispose();
   kernel.flush();
+  await host.readRadianceCacheStats().catch(() => undefined);
+  const lumenTelemetry = host.getLumenTelemetry();
+  console.log(host.dumpLumenSceneStats());
   const finalStats = kernel.getThreadStats().unwrap();
   const lfStats = readLightFunctionAtlasStats(world);
   const summary = {
     ...buildSummary(finalStats, frameTimesMs, totalStartMs, state, readbackSaved, rhiCaptureInfo),
+    lumenTelemetry,
     lightFunctionAtlas: {
       slotResolution: lfStats.slotResolution,
       supersample: lfStats.supersample,

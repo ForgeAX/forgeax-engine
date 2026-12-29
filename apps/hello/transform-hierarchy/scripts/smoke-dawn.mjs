@@ -45,6 +45,9 @@ import { createReceipt } from './dataflow-receipt.mjs';
 import { smokeFrameBudget } from '../../../shared/scripts/smoke-receipt.mjs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { readShaderManifestText } from '../../../../scripts/lib/shader-manifest.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 const BUILTIN_CUBE = createPrimitiveMesh('cube').unwrap();
 const BUILTIN_SPHERE = createPrimitiveMesh('sphere').unwrap();
 
@@ -178,7 +181,7 @@ const { setMalformedParentEdge } = await import('./malformed-hierarchy-edge.mjs'
 
 let renderer;
 try {
-  const constructed = await createKernelCompatRenderer(mockCanvas);
+  const constructed = await createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()] });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   var hostAssets = constructed.value.assets;

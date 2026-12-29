@@ -5,6 +5,7 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import { Camera, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
@@ -39,7 +40,9 @@ it('cooks color-only and depth filters, draws them in camera order and removes t
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'forgeax-camera-filters-'));
   const target = offscreenCanvas(32);
-  const host = await createKernelCompatRenderer(target.canvas);
+  const host = await createKernelCompatRenderer(target.canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
+  });
   if (!host.ok) throw host.error;
   const { assets, renderer } = host.value;
   try {

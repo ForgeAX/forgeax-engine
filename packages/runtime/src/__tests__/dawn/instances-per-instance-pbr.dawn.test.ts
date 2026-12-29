@@ -1,4 +1,5 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import testQuality from '../../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { testAssets } from '../helpers/runtime-assets';
 import { shaderManifestUrl } from '../shader-manifest-url.fixture';
@@ -157,6 +158,7 @@ describe('w2 -- PBR dual-state dawn smoke (AC-01 / AC-06)', () => {
     let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
       host = await createKernelCompatRenderer(mockCanvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         outputFormat: 'rgba8unorm',
         bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
@@ -448,6 +450,7 @@ describe('w2 -- PBR dual-state dawn smoke (AC-01 / AC-06)', () => {
     let host2: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
       host2 = await createKernelCompatRenderer(mockCanvas2, {
+        renderPlugins: [standard3dBrowserPlugin()],
         outputFormat: 'rgba8unorm',
         bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,

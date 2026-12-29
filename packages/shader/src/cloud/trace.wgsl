@@ -1,387 +1,148 @@
-#define_import_path forgeax_cloud::trace
-#import forgeax_cloud::geometry::{CLOUD_UNTRACED_DEPTH_METERS, cloud_shell_interval}
-#import forgeax_cloud::coordinates::{cloud_height_fraction}
-#import forgeax_cloud::medium::{CloudDensityPoint, CloudDensityControls, MediumSample, evaluate_uniform_medium, evaluate_reference_conservative, evaluate_reference_medium}
-#import forgeax_cloud::lighting::{cloud_double_henyey_greenstein, cloud_optical_octaves, cloud_solar_light, cloud_sky_light}
-#import forgeax_view::common::{AtmosphereMedium}
-#import forgeax_cloud::shadow::{cloud_shadow_segment, cloud_shadow_ray_octave_tau, cloud_shadow_map_octave_tau, cloud_shadow_query_tau, cloud_shadow_uv}
-
-struct CloudTraceLighting {
-  directionToLight: vec3f,
-  illuminance: vec3f,
-  phase: vec4f,
-  multipleScattering: vec4f,
-  shadow: vec4f,
-  enabled: bool,
-  mapOrigin: vec4f,
-  mapRight: vec4f,
-  mapUp: vec4f,
-  mapDirection: vec4f,
-  mapSettings: vec4f,
-  atmosphere: AtmosphereMedium,
-  skyAmbient: vec4f,
-  environment: vec4f,
-  groundSolar: vec4f,
-}
-
-fn cloud_secondary_optical_depth(positionMeters: vec3f, planetPositionMeters: vec3f,
-  cameraMeters: vec3f, directionToLight: vec3f, windMeters: vec3f,
-  density: CloudDensityControls, pattern: texture_2d<f32>, mask: texture_2d<f32>,
-  profile: texture_2d<f32>, body: texture_3d<f32>, wrapSampler: sampler,
-  settings: CloudSampledTraceSettings, lighting: CloudTraceLighting) -> f32 {
-#ifdef CLOUD_NO_SECONDARY_MARCH
-  return 0.0;
-#else
-  if lighting.shadow.x < 0.5 || lighting.shadow.z <= 0.0 { return 0.0; }
-  let interval = cloud_shell_interval(planetPositionMeters, directionToLight,
-    settings.planetRadiusMeters, settings.layer.x, settings.layer.y,
-    settings.layer.z, lighting.shadow.z, true, 0.0, CLOUD_UNTRACED_DEPTH_METERS);
-  if interval.x < 0.0 { return 0.0; }
-  let count = u32(clamp(lighting.shadow.y, 1.0, 64.0));
-  var tau = 0.0;
-  for (var index = 0u; index < count; index += 1u) {
-    let segment = cloud_shadow_segment(index, count, interval.y - interval.x);
-    let offset = directionToLight * (interval.x + segment.x);
-    let pointPosition = positionMeters + offset;
-    let eyeRadial = length(planetPositionMeters);
-    let radial = length(planetPositionMeters + offset);
-    let distanceMeters = interval.x + segment.x;
-    let altitude = eyeRadial - settings.planetRadiusMeters + distanceMeters *
-      (distanceMeters + 2.0 * dot(planetPositionMeters, directionToLight)) / (radial + eyeRadial);
-    let point = CloudDensityPoint(pointPosition, pointPosition - cameraMeters,
-      cloud_height_fraction(altitude, settings.layer.x, settings.layer.y), windMeters);
-    let c4 = evaluate_reference_conservative(point, density, pattern, mask, profile,
-      body, wrapSampler, settings.useDetail);
-    if c4.x > 0.0 {
-      tau += evaluate_reference_medium(point, density, c4).extinctionPerMeter * segment.y;
-    }
-  }
-  return tau;
-#endif
-}
-
-struct CloudTraceResult {
+// VolumetricCloud.usf:MainCommon. Both fragment and compute calls use this march.
+// color and closest are pre-exposed RGB with mean transmittance in alpha.
+// depth stores representative cloud distance, scene distance and optional min/max (km).
+struct CloudTrace {
+  color: vec4f,
+  depth: vec4f,
+  closest: vec4f,
+};
+struct CloudIntegral {
   radiance: vec3f,
-  transmittance: f32,
-  entryMeters: f32,
-  exitMeters: f32,
-  sceneDepthMeters: f32,
-  representativeDepthMeters: f32,
+  transmission: vec3f,
+  depth_sum: f32,
+  weight_sum: f32,
+};
+
+fn cloud_front_depth(acc: CloudIntegral, fallback: f32) -> f32 {
+  return select(fallback, acc.depth_sum / max(1.0e-10, acc.weight_sum), acc.weight_sum != 0.0);
 }
 
-struct CloudSegmentTransfer {
-  radiance: vec3f,
-  transmittance: f32,
-}
-
-// Taylor expansion avoids losing low optical depths in 1 - exp(-x).
-fn cloud_one_minus_beer(opticalDepth: f32, transmittance: f32) -> f32 {
-  if opticalDepth < 0.125 {
-    let x = opticalDepth;
-    return x * (1.0 + x * (-0.5 + x * (1.0 / 6.0 + x * (-1.0 / 24.0 + x / 120.0))));
+fn cloud_finish(acc: CloudIntegral, direction: vec3f, depth: f32) -> vec4f {
+  let mean = dot(acc.transmission, vec3f(1.0 / 3.0));
+  var value = vec4f(acc.radiance, mean);
+  if cloud.transport.w > 0.0 { value = vec4f(0.0, 0.0, 0.0, mean); }
+  if !CLOUD_DEFER_AP && (acc.weight_sum > 0.0 || cloud.transport.z > 0.0) {
+    let relative = direction * depth;
+    if cloud.transport.x > 0.0 { value = cloud_aerial_transport(relative, value); }
+    if cloud.transport.y == 0.0 { value = cloud_fog_transport(relative, value); }
   }
-  return 1.0 - transmittance;
+  return vec4f(value.rgb * cloud.exposure.x, select(mean, 0.0, mean < cloud.clip.w));
 }
 
-// Incident scatterRadiance already includes the phase and light intensity.
-fn cloud_segment_transfer(
-  sample: MediumSample,
-  scatterRadiance: vec3f,
-  distanceMeters: f32,
-) -> CloudSegmentTransfer {
-  let opticalDepth = sample.extinctionPerMeter * distanceMeters;
-  let transmittance = exp(-opticalDepth);
-  let removed = cloud_one_minus_beer(opticalDepth, transmittance);
-  var emissionLength = distanceMeters;
-  if opticalDepth > 0.0 {
-    emissionLength *= removed / opticalDepth;
+fn cloud_march(ray: CloudRay, offset_x: CloudRay, offset_y: CloudRay, depth_km: vec2f,
+    jitter: f32, skip_m: f32) -> CloudTrace {
+  var output = CloudTrace(CLOUD_CLEAR, vec4f(CLOUD_MAX_KM), CLOUD_CLEAR);
+  let shell = cloud_shell(ray.origin, ray.direction);
+  if shell.y <= shell.x || shell.x > cloud.layer.z { return output; }
+  if cloud.view.z > 0.0 && length(ray.origin - cloud.planet.xyz) < cloud.planet.w + cloud.layer.x + cloud.layer.y {
+    return output;
   }
-  return CloudSegmentTransfer(
-    sample.albedo * scatterRadiance * removed + sample.emissivePerMeter * emissionLength,
-    transmittance
-  );
-}
+  output.depth = vec4f(depth_km.yy, depth_km);
+  let far_m = depth_km.y * 1000.0;
+  if cloud.view.x != 2.0 && far_m < shell.x { return output; }
+  let segment = cloud_clip_shell(shell, far_m);
+  let length_m = segment.y - segment.x;
+  if length_m <= 0.0 { return output; }
 
-fn cloud_representative_depth(
-  interval: vec2f,
-  extinctionPerMeter: f32,
-  transmittance: f32,
-) -> f32 {
-  if transmittance > 0.99 {
-    return interval.y;
-  }
-  let lengthMeters = interval.y - interval.x;
-  let x = extinctionPerMeter * lengthMeters;
-  // Mean distance under exponentially attenuated uniform scattering weights.
-  var fraction = 0.5 + x * (-1.0 / 12.0 + x * x / 720.0);
-  if x >= 0.125 {
-    fraction = 1.0 / x - transmittance / (1.0 - transmittance);
-  }
-  return interval.x + lengthMeters * fraction;
-}
-
-fn cloud_untraced(sceneDepthMeters: f32) -> CloudTraceResult {
-  return CloudTraceResult(vec3f(0.0), 1.0, CLOUD_UNTRACED_DEPTH_METERS,
-    CLOUD_UNTRACED_DEPTH_METERS, sceneDepthMeters, CLOUD_UNTRACED_DEPTH_METERS);
-}
-
-fn trace_uniform_cloud(
-  cameraRelativeToPlanetMeters: vec3f,
-  direction: vec3f,
-  planetRadiusMeters: f32,
-  bottomMeters: f32,
-  thicknessMeters: f32,
-  entryLimitMeters: f32,
-  traceLimitMeters: f32,
-  limitFromEntry: bool,
-  sceneDistanceMeters: f32,
-  sample: MediumSample,
-  scatterRadiance: vec3f,
-) -> CloudTraceResult {
-  let interval = cloud_shell_interval(cameraRelativeToPlanetMeters, direction, planetRadiusMeters,
-    bottomMeters, thicknessMeters, entryLimitMeters, traceLimitMeters, limitFromEntry, 0.0,
-    sceneDistanceMeters);
-  if interval.x < 0.0 {
-    return cloud_untraced(sceneDistanceMeters);
-  }
-  let medium = evaluate_uniform_medium(sample, 0.5);
-  let transfer = cloud_segment_transfer(medium, scatterRadiance, interval.y - interval.x);
-  return CloudTraceResult(transfer.radiance, transfer.transmittance, interval.x, interval.y,
-    sceneDistanceMeters, cloud_representative_depth(interval, medium.extinctionPerMeter,
-    transfer.transmittance));
-}
-
-const CLOUD_SAMPLED_MAX_STEPS: u32 = 768u;
-
-struct CloudSampledTraceSettings {
-  layer: vec4f, // bottom, thickness, entry limit, trace limit (meters)
-  planetRadiusMeters: f32,
-  sceneDistanceMeters: f32,
-  distanceToMaxSamplesMeters: f32,
-  minSamples: u32,
-  maxSamples: u32,
-  loopCap: u32,
-  limitFromEntry: bool,
-  skipEmpty: bool,
-  useDetail: bool,
-  stopTransmittance: f32,
-  samplePhase: f32,
-}
-
-struct CloudSampledTraceResult {
-  trace: CloudTraceResult,
-  near: CloudSegmentTransfer,
-  nearRepresentativeDepthMeters: f32,
-  conservative: vec4f,
-  extinctionPerMeter: f32,
-  witnessDistanceMeters: f32,
-  counts: vec4u, // evaluated budget, traversed, full calls, occupied
-  opticalDepth: f32,
-}
-
-fn trace_sampled_cloud_lit(
-  cameraPositionMeters: vec3f,
-  cameraRelativeToPlanetMeters: vec3f,
-  direction: vec3f,
-  windOffsetMeters: vec3f,
-  density: CloudDensityControls,
-  pattern: texture_2d<f32>,
-  mask: texture_2d<f32>,
-  profile: texture_2d<f32>,
-  body: texture_3d<f32>,
-  wrapSampler: sampler,
-  scatterRadiance: vec3f,
-  settings: CloudSampledTraceSettings,
-  nearSceneDistanceMeters: f32,
-  lighting: CloudTraceLighting,
-  shadowMap: texture_2d<f32>,
-  solarTransmittance: texture_2d<f32>,
-  distantSky: texture_2d<f32>,
-) -> CloudSampledTraceResult {
-  let interval = cloud_shell_interval(cameraRelativeToPlanetMeters, direction, settings.planetRadiusMeters,
-    settings.layer.x, settings.layer.y, settings.layer.z, settings.layer.w, settings.limitFromEntry,
-    0.0, settings.sceneDistanceMeters);
-  if interval.x < 0.0 {
-    return CloudSampledTraceResult(cloud_untraced(settings.sceneDistanceMeters),
-      CloudSegmentTransfer(vec3f(0.0), 1.0), CLOUD_UNTRACED_DEPTH_METERS,
-      vec4f(0.0), 0.0, CLOUD_UNTRACED_DEPTH_METERS, vec4u(0u), 0.0);
+  // The clamp shortens work at the tail; it does not redistribute the steps.
+  let evaluated = u32(max(cloud.sampling.x, cloud.sampling.y * saturate(length_m * cloud.sampling.w)));
+  if evaluated == 0u { return output; }
+  let step_m = length_m / f32(evaluated);
+  let count = min(evaluated, u32(cloud.sampling.z));
+  var t = segment.x + jitter * step_m;
+  var i = 0u;
+  if t < skip_m {
+    i = u32(skip_m / step_m);
+    t += f32(i) * step_m;
   }
 
-  let lengthMeters = interval.y - interval.x;
-  var evaluated = 0u;
-  if settings.minSamples > 0u && settings.maxSamples >= settings.minSamples &&
-    settings.distanceToMaxSamplesMeters > 0.0 {
-    let distanceFactor = saturate(lengthMeters / settings.distanceToMaxSamplesMeters);
-    evaluated = u32(max(f32(settings.minSamples), f32(settings.maxSamples) * distanceFactor));
-  }
-  let count = min(evaluated, min(settings.loopCap, CLOUD_SAMPLED_MAX_STEPS));
-  // Evaluate the step before the loop clamp, as in the shared view budget.
-  let stepMeters = lengthMeters / f32(max(1u, evaluated));
-  let eyeRadial = length(cameraRelativeToPlanetMeters);
-  let eyeAltitude = eyeRadial - settings.planetRadiusMeters;
-  let radialDirection = dot(cameraRelativeToPlanetMeters, direction);
-  var conservative = vec4f(0.0);
-  var extinctionPerMeter = 0.0;
-  var witnessDistanceMeters = CLOUD_UNTRACED_DEPTH_METERS;
-  var radiance = vec3f(0.0);
-  var nearRadiance = vec3f(0.0);
-  var nearTransmittance = 1.0;
-  var transmittance = 1.0;
-  var opticalDepth = 0.0;
-  var weightSum = 0.0;
-  var weightedDepth = 0.0;
-  var nearWeightSum = 0.0;
-  var nearWeightedDepth = 0.0;
-  var fullCalls = 0u;
-  var traversed = 0u;
-  var occupied = 0u;
-  let useBeerMap = lighting.mapSettings.x > 0.5;
-  let basePhase = cloud_double_henyey_greenstein(lighting.phase.x, lighting.phase.y,
-    lighting.phase.z, dot(direction, lighting.directionToLight));
-  let skyLight = cloud_sky_light(lighting.skyAmbient, lighting.environment.y > 0.5,
-    lighting.illuminance, distantSky);
-  // Each octave changes scattering and extinction linearly. The view/light
-  // phase, scales and shadow factors have the same values at every midpoint.
-  let octaveScale = cloud_optical_octaves(1.0, vec3f(1.0),
-    basePhase, lighting.multipleScattering.x, lighting.multipleScattering.y,
-    lighting.multipleScattering.z, u32(lighting.multipleScattering.w), false, true);
-  let occlusion = saturate(lighting.multipleScattering.y);
-  let shadowScale = vec3f(1.0, occlusion,
-    select(occlusion * occlusion * occlusion, occlusion * occlusion, useBeerMap));
-
-  for (var index = 0u; index < count; index += 1u) {
-    traversed += 1u;
-    let t = interval.x + (f32(index) + settings.samplePhase) * stepMeters;
-    let offsetMeters = direction * t;
-    let radial = length(cameraRelativeToPlanetMeters + offsetMeters);
-    // (r^2 - eye^2) / (r + eye) preserves submeter variation near planet scale.
-    let altitude = eyeAltitude + t * (t + 2.0 * radialDirection) / (radial + eyeRadial);
-    let point = CloudDensityPoint(cameraPositionMeters + offsetMeters, offsetMeters,
-      cloud_height_fraction(altitude, settings.layer.x, settings.layer.y), windOffsetMeters);
-    let sampleConservative = evaluate_reference_conservative(point, density, pattern, mask, profile,
-      body, wrapSampler, settings.useDetail);
-    let positive = sampleConservative.x > 0.0;
-    // Prefer the first occupied midpoint; if there is none, keep the first midpoint.
-    // This diagnostic point is identical regardless of whether skip is enabled.
-    let chosen = index == 0u || (positive && occupied == 0u);
-    if chosen {
-      conservative = sampleConservative;
-      witnessDistanceMeters = t;
-    }
-    if positive {
-      occupied += 1u;
-    }
-    if settings.skipEmpty && !positive {
+  let nearest_m = depth_km.x * 1000.0;
+  var far = CloudIntegral(vec3f(0.0), vec3f(1.0), 0.0, 0.0);
+  var near = far;
+  var view_ctx = cloud_volume_context(ray.origin, ray.direction, 0.0);
+  let factors = volumeScattering(view_ctx);
+  var phase = vec3f(0.0);
+  if !VOLUME_PER_SAMPLE_PHASE { phase = volumePhase(view_ctx); }
+  let n_suns = cloud_light_count();
+  var sky = vec3f(0.0);
+  if cloud.light.y > 0.0 { sky = cloud_distant_sky(); }
+  while i < count {
+    let position = ray.origin + ray.direction * t;
+    var ctx = cloud_volume_context(position, ray.direction, 0.0);
+    ctx.sampleDxMeters = (offset_x.origin - ray.origin) + (offset_x.direction - ray.direction) * t;
+    ctx.sampleDyMeters = (offset_y.origin - ray.origin) + (offset_y.direction - ray.direction) * t;
+    let density = volumeConservativeDensity(ctx);
+    if VOLUME_CONSERVATIVE && density.x <= 0.0 {
+      i += u32(cloud.shadow.y);
+      t += cloud.shadow.y * step_m;
       continue;
     }
-    fullCalls += 1u;
-    let medium = evaluate_reference_medium(point, density, sampleConservative);
-    if chosen {
-      extinctionPerMeter = medium.extinctionPerMeter;
+    i += 1u;
+    if ctx.heightFraction <= 0.0 || ctx.heightFraction >= 1.0 {
+      t += step_m;
+      continue;
     }
-    if medium.extinctionPerMeter > 0.0 {
-      weightSum += transmittance;
-      weightedDepth += t * transmittance;
-      if t <= nearSceneDistanceMeters {
-        nearWeightSum += transmittance;
-        nearWeightedDepth += t * transmittance;
-      }
-    }
-    var segment = cloud_segment_transfer(medium, scatterRadiance, stepMeters);
-    // UE evaluates incident lighting only for a scattering medium. The initial
-    // transfer above still integrates absorption and emission independently.
-    if lighting.enabled && medium.extinctionPerMeter > 0.0 && any(medium.albedo > vec3f(0.0)) {
-      var lightTau = 0.0;
-      if lighting.shadow.x > 0.5 {
-        if useBeerMap {
-          let relative = cameraPositionMeters + offsetMeters - lighting.mapOrigin.xyz;
-          let uv = cloud_shadow_uv(relative, lighting.mapRight.xyz, lighting.mapUp.xyz, lighting.mapOrigin.w);
-          lightTau = cloud_shadow_query_tau(shadowMap, uv, dot(relative, -lighting.mapDirection.xyz), lighting.mapRight.w);
-        } else {
-          lightTau = cloud_secondary_optical_depth(cameraPositionMeters + offsetMeters,
-            cameraRelativeToPlanetMeters + offsetMeters, cameraPositionMeters,
-            lighting.directionToLight, windOffsetMeters, density, pattern, mask, profile,
-            body, wrapSampler, settings, lighting);
-        }
-      }
-      var source = vec3f(0.0);
-      let scattering = medium.extinctionPerMeter * medium.albedo;
-      let solar = cloud_solar_light(lighting.atmosphere, cameraPositionMeters + offsetMeters,
-        lighting.groundSolar.rgb, lighting.directionToLight, lighting.skyAmbient.w > 0.5,
-        lighting.environment.x > 0.5, solarTransmittance, wrapSampler);
-      let sky = skyLight * medium.materialAO;
-      for (var octave = i32(lighting.multipleScattering.w); octave >= 0; octave -= 1) {
-        let scale = octaveScale[u32(octave)];
-        let tau = medium.extinctionPerMeter * scale.extinctionPerMeter * stepMeters;
-        let removed = cloud_one_minus_beer(tau, exp(-tau));
-        var integral = stepMeters;
-        if tau > 0.0 { integral *= removed / tau; }
-        let sunT = exp(-lightTau * shadowScale[u32(octave)]);
-        let octaveScattering = scattering * scale.scatteringPerMeter;
-        source += octaveScattering * lighting.illuminance * solar *
-          (sunT * scale.phase * integral);
-        if octave == 0 { source += (medium.emissivePerMeter + octaveScattering * sky) * integral; }
-      }
-      segment.radiance = source;
-    }
-    if t <= nearSceneDistanceMeters {
-      nearRadiance += transmittance * segment.radiance;
-    }
-    if t < nearSceneDistanceMeters {
-      nearTransmittance *= segment.transmittance;
-    }
-    radiance += transmittance * segment.radiance;
-    transmittance *= segment.transmittance;
-    opticalDepth += medium.extinctionPerMeter * stepMeters;
-    if settings.stopTransmittance > 0.0 && transmittance < settings.stopTransmittance {
-      break;
-    }
-  }
-  var representative = interval.y;
-  if transmittance <= 0.99 && weightSum > 0.0 {
-    representative = weightedDepth / weightSum;
-  }
-  let publishedTransmittance = select(transmittance, 0.0,
-    settings.stopTransmittance > 0.0 && transmittance < settings.stopTransmittance);
-  let trace = CloudTraceResult(radiance, publishedTransmittance, interval.x, interval.y,
-    settings.sceneDistanceMeters, representative);
-  let nearRepresentative = select(min(interval.y, nearSceneDistanceMeters),
-    nearWeightedDepth / max(nearWeightSum, 1e-20), nearWeightSum > 0.0);
-  return CloudSampledTraceResult(trace, CloudSegmentTransfer(nearRadiance, nearTransmittance), nearRepresentative,
-    conservative, extinctionPerMeter, witnessDistanceMeters,
-    vec4u(evaluated, traversed, fullCalls, occupied), opticalDepth);
-}
 
-fn trace_sampled_cloud_near(
-  cameraPositionMeters: vec3f,
-  cameraRelativeToPlanetMeters: vec3f,
-  direction: vec3f,
-  windOffsetMeters: vec3f,
-  density: CloudDensityControls,
-  pattern: texture_2d<f32>,
-  mask: texture_2d<f32>,
-  profile: texture_2d<f32>,
-  body: texture_3d<f32>,
-  wrapSampler: sampler,
-  scatterRadiance: vec3f,
-  settings: CloudSampledTraceSettings,
-  nearSceneDistanceMeters: f32,
-) -> CloudSampledTraceResult {
-  var atmosphere: AtmosphereMedium;
-  let unlit = CloudTraceLighting(vec3f(0.0, 1.0, 0.0), vec3f(0.0), vec4f(0.0),
-    vec4f(0.0), vec4f(0.0), false, vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), atmosphere, vec4f(0.0), vec4f(0.0), vec4f(1.0));
-  return trace_sampled_cloud_lit(cameraPositionMeters, cameraRelativeToPlanetMeters, direction,
-    windOffsetMeters, density, pattern, mask, profile, body, wrapSampler, scatterRadiance,
-    settings, nearSceneDistanceMeters, unlit, pattern, pattern, pattern);
-}
+    let medium = volumeSample(ctx, density);
+    let extinction = cloud_material_channels(medium.extinctionPerMeter);
+    let scattering = cloud_material_channels(medium.albedo) * extinction;
+    let emission = cloud_material_channels(medium.emissivePerMeter);
+    if VOLUME_PER_SAMPLE_PHASE { phase = volumePhase(ctx); }
+    let ao = select(saturate(cloud.ground.w + ctx.heightFraction), medium.materialAO, VOLUME_OVERRIDE_AO);
+    var ambient = sky * ao;
+    var sun0 = CloudSun();
+    var sun1 = CloudSun();
+    var local: CloudLocalRadiance;
+    if any(scattering > vec3f(0.0)) {
+      if cloud.light.z > 0.0 { local = cloud_local_lighting(ctx, ray.direction, factors); }
+      if VOLUME_GROUND && n_suns > 0u && any(far.transmission > vec3f(0.01)) {
+        ambient += cloud_ground(ctx, n_suns);
+      }
+      if cloud.light.x > 0.0 {
+        if n_suns > 0u { sun0 = cloud_sun(0u, ctx, ray.direction, phase); }
+        if n_suns > 1u { sun1 = cloud_sun(1u, ctx, ray.direction, phase); }
+      }
+    }
 
-fn trace_sampled_cloud(
-  cameraPositionMeters: vec3f, cameraRelativeToPlanetMeters: vec3f, direction: vec3f,
-  windOffsetMeters: vec3f, density: CloudDensityControls, pattern: texture_2d<f32>,
-  mask: texture_2d<f32>, profile: texture_2d<f32>, body: texture_3d<f32>,
-  wrapSampler: sampler, scatterRadiance: vec3f, settings: CloudSampledTraceSettings,
-) -> CloudSampledTraceResult {
-  return trace_sampled_cloud_near(cameraPositionMeters, cameraRelativeToPlanetMeters, direction,
-    windOffsetMeters, density, pattern, mask, profile, body, wrapSampler, scatterRadiance,
-    settings, settings.sceneDistanceMeters);
+    // The depth witness is weighted by the least transmitting channel *before* this step.
+    if any(extinction > vec3f(0.0)) {
+      let weight = min(far.transmission.x, min(far.transmission.y, far.transmission.z));
+      far.depth_sum += weight * t;
+      far.weight_sum += weight;
+      if CLOUD_MIN_MAX && t <= nearest_m {
+        near.depth_sum += weight * t;
+        near.weight_sum += weight;
+      }
+    }
+
+    // Higher-order terms share the view transmittance. Only order zero advances it.
+    for (var order = i32(VOLUME_OCTAVES); order >= 0; order -= 1) {
+      let scale = cloud_octave(factors, u32(order));
+      var incident = cloud_direct(sun0, scale);
+      if n_suns > 1u { incident += cloud_direct(sun1, scale); }
+      if order == 0 { incident += ambient; }
+      incident += local[u32(order)];
+      let source = incident * (scattering * scale.x) + emission;
+      let safe = max(vec3f(1.0e-6), extinction * scale.y);
+      let segment_t = exp(-safe * step_m);
+      let integral = (source - source * segment_t) / safe;
+      let contribution = far.transmission * integral;
+      far.radiance += contribution;
+      if CLOUD_MIN_MAX && t <= nearest_m { near.radiance += contribution; }
+      if order == 0 {
+        far.transmission *= segment_t;
+        if CLOUD_MIN_MAX && t < nearest_m { near.transmission *= segment_t; }
+      }
+    }
+    if all(far.transmission < vec3f(cloud.clip.w)) { break; }
+    t += step_m;
+  }
+
+  let depth_m = cloud_front_depth(far, segment.y);
+  output.color = cloud_finish(far, ray.direction, depth_m);
+  output.depth.x = select(depth_m, segment.y, output.color.a > 0.99) * 0.001;
+  if CLOUD_MIN_MAX {
+    output.closest = cloud_finish(near, ray.direction, cloud_front_depth(near, segment.y));
+  }
+  return output;
 }

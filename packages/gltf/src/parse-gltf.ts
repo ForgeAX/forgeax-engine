@@ -1033,7 +1033,13 @@ function nextImportSettings(
             : { compressionMode: previous.compressionMode }),
         }
       : {}),
-    diagnostics: { ...doc.diagnostics },
+    diagnostics: {
+      ...doc.diagnostics,
+      // An external driver can animate an imported mesh without a project-side component reference.
+      ...(doc.meshes.some((mesh) => (mesh.morphTargets?.length ?? 0) > 0)
+        ? { hasMorphTargets: true as const }
+        : {}),
+    },
   };
 }
 

@@ -209,13 +209,34 @@ function hasUsedDepthSamplerSlot(source: string): boolean {
   return uses !== null && uses.length > 1;
 }
 
+function resolveImplicitFullscreenDecls(
+  fsDecls: readonly RenderFeatureFullscreenProgramDeclaration[],
+  works: readonly RenderFeatureWork[],
+): readonly RenderFeatureFullscreenProgramDeclaration[] {
+  if (fsDecls.length === 0 || !works.some((w) => w.passes.length > 0)) return fsDecls;
+  let gfxRefs: Set<string> | undefined;
+  for (const w of works)
+    for (const r of w.resources)
+      if (r.kind === 'graphics-program') {
+        gfxRefs ??= new Set<string>();
+        gfxRefs.add(r.program.shader);
+      }
+  return gfxRefs !== undefined ? fsDecls.filter((d) => !gfxRefs.has(d.name)) : fsDecls;
+}
 function extractFullscreenDeclarations(
   plan: RenderFeaturePlan,
-): readonly RenderFeatureFullscreenProgramDeclaration[] {
-  const out: RenderFeatureFullscreenProgramDeclaration[] = [];
-  for (const w of plan.work) {
-    for (const r of w.resources) {
-      if (r.kind === 'fullscreen-program') out.push(r);
+): readonly RenderFeatureFullscreenProgramDeclaration[] | undefined {
+  let out: RenderFeatureFullscreenProgramDeclaration[] | undefined;
+  const works = plan.work;
+  for (let wi = 0; wi < works.length; wi += 1) {
+    const resources = works[wi]?.resources;
+    if (resources === undefined) continue;
+    for (let ri = 0; ri < resources.length; ri += 1) {
+      const r = resources[ri];
+      if (r !== undefined && r.kind === 'fullscreen-program') {
+        out ??= [];
+        out.push(r);
+      }
     }
   }
   return out;
@@ -227,99 +248,212 @@ function planSignatureForFullscreen(
   return decls.map((d) => `${d.name}:${d.stage ?? ''}:${d.source.length}`).join('|');
 }
 
-function passStructuralSignature(pass: RenderFeaturePassDeclaration): string {
-  if (pass.kind === 'compute') {
-    const extraBindings = new Set<string>();
-    const indirectBufs = new Set<string>();
-    for (const d of pass.dispatches) {
-      if (d.bindings !== undefined) extraBindings.add(d.bindings);
-      if (d.kind === 'indirect') indirectBufs.add(d.resource);
+function formatSortedUnique(items: string[]): string {
+  items.sort();
+  let out = items[0] ?? '';
+  let prev = out;
+  for (let i = 1; i < items.length; i += 1) {
+    const cur = items[i] ?? '';
+    if (cur !== prev) {
+      out += `,${cur}`;
+      prev = cur;
     }
-    return `compute:${pass.name}:${pass.program}:${pass.bindings}:[${[...extraBindings].sort().join(',')}]:[${[...indirectBufs].sort().join(',')}]`;
   }
-  if (pass.kind === 'copy') {
-    const copies = pass.copies.map((c) => `${c.source}->${c.destination}`).join(',');
-    const rbs = (pass.textureReadbacks ?? []).map((r) => `${r.name}@${r.target}`).join(',');
-    return `copy:${pass.name}:${copies}:${rbs}`;
+  return out;
+}
+
+function computePassStructuralSignature(
+  pass: Extract<RenderFeaturePassDeclaration, { readonly kind: 'compute' }>,
+): string {
+  let eb0: string | undefined;
+  let ebList: string[] | undefined;
+  let ib0: string | undefined;
+  let ibList: string[] | undefined;
+  const dispatches = pass.dispatches;
+  for (let i = 0; i < dispatches.length; i += 1) {
+    const d = dispatches[i];
+    if (d === undefined) continue;
+    const b = d.bindings;
+    if (b !== undefined && b !== eb0) {
+      if (eb0 === undefined) eb0 = b;
+      else if (ebList === undefined) ebList = [eb0, b];
+      else ebList.push(b);
+    }
+    if (d.kind === 'indirect' && d.resource !== ib0) {
+      if (ib0 === undefined) ib0 = d.resource;
+      else if (ibList === undefined) ibList = [ib0, d.resource];
+      else ibList.push(d.resource);
+    }
   }
-  if (pass.kind === 'raster') {
-    const ca = pass.colorAttachments.map((a) => `${a.target}:${a.loadOp}:${a.storeOp}`).join(',');
-    const da = pass.depthStencilAttachment?.target ?? '';
-    return `raster:${pass.name}:[${ca}]:${da}`;
+  const eb = ebList !== undefined ? formatSortedUnique(ebList) : (eb0 ?? '');
+  const ib = ibList !== undefined ? formatSortedUnique(ibList) : (ib0 ?? '');
+  return `compute:${pass.name}:${pass.program}:${pass.bindings}:[${eb}]:[${ib}]`;
+}
+
+function copyPassStructuralSignature(
+  pass: Extract<RenderFeaturePassDeclaration, { readonly kind: 'copy' }>,
+): string {
+  let copies = '';
+  for (let i = 0; i < pass.copies.length; i += 1) {
+    const c = pass.copies[i];
+    if (c === undefined) continue;
+    copies += i === 0 ? `${c.source}->${c.destination}` : `,${c.source}->${c.destination}`;
   }
+  let rbs = '';
+  const list = pass.textureReadbacks;
+  if (list !== undefined) {
+    for (let i = 0; i < list.length; i += 1) {
+      const r = list[i];
+      if (r === undefined) continue;
+      rbs += i === 0 ? `${r.name}@${r.target}` : `,${r.name}@${r.target}`;
+    }
+  }
+  return `copy:${pass.name}:${copies}:${rbs}`;
+}
+
+function rasterPassStructuralSignature(
+  pass: Extract<RenderFeaturePassDeclaration, { readonly kind: 'raster' }>,
+): string {
+  let ca = '';
+  for (let i = 0; i < pass.colorAttachments.length; i += 1) {
+    const a = pass.colorAttachments[i];
+    if (a === undefined) continue;
+    ca +=
+      i === 0 ? `${a.target}:${a.loadOp}:${a.storeOp}` : `,${a.target}:${a.loadOp}:${a.storeOp}`;
+  }
+  return `raster:${pass.name}:[${ca}]:${pass.depthStencilAttachment?.target ?? ''}`;
+}
+
+function passStructuralSignature(pass: RenderFeaturePassDeclaration): string {
+  if (pass.kind === 'compute') return computePassStructuralSignature(pass);
+  if (pass.kind === 'copy') return copyPassStructuralSignature(pass);
+  if (pass.kind === 'raster') return rasterPassStructuralSignature(pass);
   if (pass.kind === 'deformation-texture') {
     return `deformation-texture:${pass.name}:${pass.width}x${pass.height}:${pass.vertexCount}:${pass.volume ? 1 : 0}:${pass.bindings}->${pass.destination}`;
   }
   return `${pass.kind}:${pass.name}`;
 }
 
+function appendResourceSignature(
+  r: RenderFeatureResourceDeclaration,
+  featureIdentity: string,
+): string {
+  if (r.kind === 'graph-texture') {
+    const s = r.descriptor.size;
+    return `|gt:${r.name}:${r.descriptor.format}:${s.width}x${s.height}x${s.depthOrArrayLayers}`;
+  }
+  if (r.kind === 'buffer') return `|buf:${r.name}:${r.size}:${r.allocationKey ?? ''}`;
+  if (r.kind === 'texture') return `|tex:${r.name}:${r.format}:${r.width}x${r.height}`;
+  if (r.kind === 'texture-alias') return `|alias:${r.name}->${r.resource}`;
+  if (r.kind === 'prepared-gpu-resource') {
+    const target = preparedGraphTextureAlias(r, featureIdentity);
+    return target === undefined ? '' : `|alias:${r.name}->${target}`;
+  }
+  if (r.kind === 'scene-sdf') return `|sdf:${r.name}`;
+  if (r.kind === 'scene-depth') return `|sd:${r.name}`;
+  return '';
+}
+
 function buildGeneralPlanTopologySignature(
   works: readonly RenderFeatureWork[],
   featureIdentity: string,
 ): string {
-  const parts: string[] = [];
-  for (const work of works) {
-    const scope = work.scope === 'frame' ? 'frame' : `view:${work.scope.view}`;
-    parts.push(`@${scope}:${work.placement ?? ''}`);
-    for (const r of work.resources) {
-      if (r.kind === 'graph-texture') {
-        const s = r.descriptor.size;
-        parts.push(
-          `gt:${r.name}:${r.descriptor.format}:${s.width}x${s.height}x${s.depthOrArrayLayers}`,
-        );
-      } else if (r.kind === 'buffer') {
-        parts.push(`buf:${r.name}:${r.size}:${r.allocationKey ?? ''}`);
-      } else if (r.kind === 'texture') {
-        parts.push(`tex:${r.name}:${r.format}:${r.width}x${r.height}`);
-      } else if (r.kind === 'texture-alias') {
-        parts.push(`alias:${r.name}->${r.resource}`);
-      } else if (r.kind === 'prepared-gpu-resource') {
-        const target = preparedGraphTextureAlias(r, featureIdentity);
-        if (target !== undefined) parts.push(`alias:${r.name}->${target}`);
-      } else if (r.kind === 'scene-sdf') {
-        parts.push(`sdf:${r.name}`);
-      } else if (r.kind === 'scene-depth') {
-        parts.push(`sd:${r.name}`);
-      }
-    }
-    for (const p of work.passes) {
-      parts.push(passStructuralSignature(p));
-    }
-  }
-  return parts.join('|');
-}
-
-function buildLivePlanMaps(
-  works: readonly RenderFeatureWork[],
-): Omit<LiveGeneralPlanState, 'textureReadbacks'> {
-  const computeBindings = new Map<
-    string,
-    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'compute-bindings' }>
-  >();
-  const graphicsBindings = new Map<
-    string,
-    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'graphics-bindings' }>
-  >();
-  const computePrograms = new Map<
-    string,
-    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'compute-program' }>
-  >();
-  const graphicsPrograms = new Map<
-    string,
-    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'graphics-program' }>
-  >();
-  const passesByKey = new Map<string, RenderFeaturePassDeclaration>();
-  const passWorkScopeByKey = new Map<string, RenderFeatureWork['scope']>();
+  if (works.length === 0) return '';
+  let sig = '';
   for (let wi = 0; wi < works.length; wi += 1) {
     const work = works[wi];
     if (work === undefined) continue;
-    const scopeKey = workScopeKey(work.scope);
-    for (const r of work.resources) {
-      const key = scopedResourceKey(scopeKey, r.name);
-      if (r.kind === 'compute-bindings') computeBindings.set(key, r);
-      else if (r.kind === 'graphics-bindings') graphicsBindings.set(key, r);
-      else if (r.kind === 'compute-program') computePrograms.set(key, r);
-      else if (r.kind === 'graphics-program') graphicsPrograms.set(key, r);
+    const scope = work.scope === 'frame' ? 'frame' : `view:${work.scope.view}`;
+    sig += wi === 0 ? `@${scope}:${work.placement ?? ''}` : `|@${scope}:${work.placement ?? ''}`;
+    for (let ri = 0; ri < work.resources.length; ri += 1) {
+      const r = work.resources[ri];
+      if (r !== undefined) sig += appendResourceSignature(r, featureIdentity);
+    }
+    for (let pi = 0; pi < work.passes.length; pi += 1) {
+      const p = work.passes[pi];
+      if (p !== undefined) sig += `|${passStructuralSignature(p)}`;
+    }
+  }
+  return sig;
+}
+
+function clearIfNonEmpty(map: Map<string, unknown>): void {
+  if (map.size > 0) map.clear();
+}
+
+function recordWorkResource(
+  scopeKey: string,
+  r: RenderFeatureResourceDeclaration,
+  computeBindings: Map<
+    string,
+    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'compute-bindings' }>
+  >,
+  graphicsBindings: Map<
+    string,
+    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'graphics-bindings' }>
+  >,
+  computePrograms: Map<
+    string,
+    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'compute-program' }>
+  >,
+  graphicsPrograms: Map<
+    string,
+    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'graphics-program' }>
+  >,
+): void {
+  if (r.kind === 'compute-bindings') computeBindings.set(scopedResourceKey(scopeKey, r.name), r);
+  else if (r.kind === 'graphics-bindings') {
+    graphicsBindings.set(scopedResourceKey(scopeKey, r.name), r);
+  } else if (r.kind === 'compute-program') {
+    computePrograms.set(scopedResourceKey(scopeKey, r.name), r);
+  } else if (r.kind === 'graphics-program') {
+    graphicsPrograms.set(scopedResourceKey(scopeKey, r.name), r);
+  }
+}
+
+function refillLivePlanMaps(
+  works: readonly RenderFeatureWork[],
+  computeBindings: Map<
+    string,
+    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'compute-bindings' }>
+  >,
+  graphicsBindings: Map<
+    string,
+    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'graphics-bindings' }>
+  >,
+  computePrograms: Map<
+    string,
+    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'compute-program' }>
+  >,
+  graphicsPrograms: Map<
+    string,
+    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'graphics-program' }>
+  >,
+  passesByKey: Map<string, RenderFeaturePassDeclaration>,
+  passWorkScopeByKey: Map<string, RenderFeatureWork['scope']>,
+): void {
+  clearIfNonEmpty(computeBindings);
+  clearIfNonEmpty(graphicsBindings);
+  clearIfNonEmpty(computePrograms);
+  clearIfNonEmpty(graphicsPrograms);
+  clearIfNonEmpty(passesByKey);
+  clearIfNonEmpty(passWorkScopeByKey);
+  for (let wi = 0; wi < works.length; wi += 1) {
+    const work = works[wi];
+    if (work === undefined) continue;
+    const scopeKey = work.resources.length > 0 ? workScopeKey(work.scope) : 'frame';
+    for (let ri = 0; ri < work.resources.length; ri += 1) {
+      const r = work.resources[ri];
+      if (r !== undefined) {
+        recordWorkResource(
+          scopeKey,
+          r,
+          computeBindings,
+          graphicsBindings,
+          computePrograms,
+          graphicsPrograms,
+        );
+      }
     }
     for (let pi = 0; pi < work.passes.length; pi += 1) {
       const p = work.passes[pi];
@@ -330,15 +464,6 @@ function buildLivePlanMaps(
       }
     }
   }
-  return {
-    works,
-    computeBindings,
-    graphicsBindings,
-    computePrograms,
-    graphicsPrograms,
-    passesByKey,
-    passWorkScopeByKey,
-  };
 }
 
 function resolveShaderFromWorldAssets(
@@ -363,7 +488,7 @@ type FeaturePlanValidationErr = {
 
 function validateWorkGraphicsBinding(
   r: Extract<RenderFeatureResourceDeclaration, { readonly kind: 'graphics-bindings' }>,
-  programUsesSceneDepth: ReadonlyMap<string, boolean>,
+  programUsesSceneDepth: ReadonlyMap<string, boolean> | undefined,
   worldAssets:
     | {
         readonly read?: (h: number) => {
@@ -381,7 +506,7 @@ function validateWorkGraphicsBinding(
   const group = typeof vals.group === 'number' ? vals.group : 0;
   if (
     (typeof vals.sceneDepthBinding === 'number' ||
-      (group === 0 && programUsesSceneDepth.get(r.program) === true)) &&
+      (group === 0 && programUsesSceneDepth?.get(r.program) === true)) &&
     r.logicalTargets?.sceneDepth === undefined
   ) {
     return {
@@ -412,140 +537,241 @@ function validateWorkGraphicsBinding(
   return undefined;
 }
 
-function validateFeatureWorkPlan(
-  works: readonly RenderFeatureWork[],
+function validateSingleWorkGraphics(
+  w: RenderFeatureWork,
   resolveShaderSource: (identifier: string) => string | undefined,
   world: unknown,
+  state: {
+    declaredGraphics: Set<string> | undefined;
+    programUsesSceneDepth: Map<string, boolean> | undefined;
+  },
 ): FeaturePlanValidationErr | undefined {
-  const declaredGraphics = new Set<string>();
-  const programUsesSceneDepth = new Map<string, boolean>();
+  for (let ri = 0; ri < w.resources.length; ri += 1) {
+    const r = w.resources[ri];
+    if (r === undefined || r.kind !== 'graphics-program') continue;
+    state.declaredGraphics ??= new Set<string>();
+    state.programUsesSceneDepth ??= new Map<string, boolean>();
+    state.declaredGraphics.add(r.name);
+    const inline = r.program.shader.includes('@vertex') || r.program.shader.includes('@fragment');
+    const resolved = inline ? r.program.shader : resolveShaderSource(r.program.shader);
+    if (resolved === undefined) {
+      return {
+        code: 'material-shader-not-found',
+        shader: r.program.shader,
+        message: `material shader not found: ${r.program.shader}`,
+      };
+    }
+    state.programUsesSceneDepth.set(
+      r.name,
+      /@group\s*\(\s*0\s*\)\s*@binding\s*\(\s*\d+\s*\)\s*var\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*texture_depth_2d\b/.test(
+        resolved,
+      ),
+    );
+  }
   const worldAssets = (world as { readonly assets?: unknown } | undefined)?.assets as Parameters<
     typeof validateWorkGraphicsBinding
   >[2];
-  for (const w of works) {
-    for (const r of w.resources) {
-      if (r.kind !== 'graphics-program') continue;
-      declaredGraphics.add(r.name);
-      const inline = r.program.shader.includes('@vertex') || r.program.shader.includes('@fragment');
-      const resolved = inline ? r.program.shader : resolveShaderSource(r.program.shader);
-      if (resolved === undefined)
+  for (let ri = 0; ri < w.resources.length; ri += 1) {
+    const r = w.resources[ri];
+    if (r?.kind !== 'graphics-bindings') continue;
+    const err = validateWorkGraphicsBinding(r, state.programUsesSceneDepth, worldAssets);
+    if (err !== undefined) return err;
+  }
+  return undefined;
+}
+
+function validateWorkPasses(
+  w: RenderFeatureWork,
+  declaredGraphics: ReadonlySet<string> | undefined,
+): FeaturePlanValidationErr | undefined {
+  for (let pi = 0; pi < w.passes.length; pi += 1) {
+    const p = w.passes[pi];
+    if (p?.kind !== 'raster') continue;
+    for (let di = 0; di < p.draws.length; di += 1) {
+      const d = p.draws[di];
+      if (d !== undefined && d.enabled !== false && !declaredGraphics?.has(d.program)) {
         return {
-          code: 'material-shader-not-found',
-          shader: r.program.shader,
-          message: `material shader not found: ${r.program.shader}`,
+          code: 'render-feature-stage-failed',
+          program: d.program,
+          message: `undeclared graphics program: ${d.program}`,
         };
-      programUsesSceneDepth.set(
-        r.name,
-        /@group\s*\(\s*0\s*\)\s*@binding\s*\(\s*\d+\s*\)\s*var\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*texture_depth_2d\b/.test(
-          resolved,
-        ),
-      );
-    }
-    for (const r of w.resources) {
-      if (r.kind === 'graphics-bindings') {
-        const err = validateWorkGraphicsBinding(r, programUsesSceneDepth, worldAssets);
-        if (err) return err;
-      }
-    }
-    for (const p of w.passes) {
-      if (p.kind !== 'raster') continue;
-      for (const d of p.draws) {
-        if (d.enabled !== false && !declaredGraphics.has(d.program)) {
-          return {
-            code: 'render-feature-stage-failed',
-            program: d.program,
-            message: `undeclared graphics program: ${d.program}`,
-          };
-        }
       }
     }
   }
   return undefined;
 }
 
-function inspectRasterAttachmentTargets(works: readonly RenderFeatureWork[]): {
-  readonly writesScene: boolean;
-  readonly writesColor: boolean;
-  readonly writesSwapchain: boolean;
-} {
-  let [writesScene, writesColor, writesSwapchain] = [false, false, false];
-  for (const w of works) {
-    for (const p of w.passes) {
-      if (p.kind !== 'raster') continue;
-      if (p.depthStencilAttachment !== undefined) writesScene = true;
-      for (const ca of p.colorAttachments) {
-        if (ca.target === 'swapchain' || ca.target === 'output') writesSwapchain = true;
+function validateFeatureWorkPlan(
+  works: readonly RenderFeatureWork[],
+  resolveShaderSource: (identifier: string) => string | undefined,
+  world: unknown,
+): FeaturePlanValidationErr | undefined {
+  if (works.length === 0) return undefined;
+  let state:
+    | {
+        declaredGraphics: Set<string> | undefined;
+        programUsesSceneDepth: Map<string, boolean> | undefined;
+      }
+    | undefined;
+  for (let wi = 0; wi < works.length; wi += 1) {
+    const w = works[wi];
+    if (w === undefined) continue;
+    let needsGraphicsValidation = false;
+    for (let ri = 0; ri < w.resources.length; ri += 1) {
+      const kind = w.resources[ri]?.kind;
+      if (kind === 'graphics-program' || kind === 'graphics-bindings') {
+        needsGraphicsValidation = true;
+        break;
+      }
+    }
+    if (needsGraphicsValidation) {
+      state ??= { declaredGraphics: undefined, programUsesSceneDepth: undefined };
+      const resErr = validateSingleWorkGraphics(w, resolveShaderSource, world, state);
+      if (resErr !== undefined) return resErr;
+    }
+    const passErr = validateWorkPasses(w, state?.declaredGraphics);
+    if (passErr !== undefined) return passErr;
+  }
+  return undefined;
+}
+
+const TARGET_WRITES_SCENE = 1;
+const TARGET_WRITES_COLOR = 2;
+const TARGET_WRITES_SWAPCHAIN = 4;
+
+function inspectRasterAttachmentTargets(works: readonly RenderFeatureWork[]): number {
+  let mask = 0;
+  for (let wi = 0; wi < works.length; wi += 1) {
+    const passes = works[wi]?.passes;
+    if (passes === undefined) continue;
+    for (let pi = 0; pi < passes.length; pi += 1) {
+      const p = passes[pi];
+      if (p?.kind !== 'raster') continue;
+      if (p.depthStencilAttachment !== undefined) mask |= TARGET_WRITES_SCENE;
+      const cas = p.colorAttachments;
+      for (let ci = 0; ci < cas.length; ci += 1) {
+        const target = cas[ci]?.target;
+        if (target === 'swapchain' || target === 'output') mask |= TARGET_WRITES_SWAPCHAIN;
         else {
-          writesColor = true;
-          if (ca.target === 'color' || ca.target === 'scene-color') writesScene = true;
+          mask |= TARGET_WRITES_COLOR;
+          if (target === 'color' || target === 'scene-color') mask |= TARGET_WRITES_SCENE;
         }
       }
     }
   }
-  return { writesScene, writesColor, writesSwapchain };
+  return mask;
 }
 
 function resolvePlanStage(
   featurePlacement: RenderFeaturePlacement | undefined,
   works: readonly RenderFeatureWork[],
-  fullscreenDecls: readonly RenderFeatureFullscreenProgramDeclaration[],
+  fullscreenDecls: readonly RenderFeatureFullscreenProgramDeclaration[] | undefined,
 ): KernelRenderFeatureStage {
-  const effectivePlacement =
-    works.find((w) => w.placement !== undefined)?.placement ?? featurePlacement;
-  const targets = inspectRasterAttachmentTargets(works);
+  let effectivePlacement = featurePlacement;
+  for (let wi = 0; wi < works.length; wi += 1) {
+    const pl = works[wi]?.placement;
+    if (pl !== undefined) {
+      effectivePlacement = pl;
+      break;
+    }
+  }
+  const mask = inspectRasterAttachmentTargets(works);
+  const writesScene = (mask & TARGET_WRITES_SCENE) !== 0;
+  const writesColor = (mask & TARGET_WRITES_COLOR) !== 0;
+  const writesSwapchain = (mask & TARGET_WRITES_SWAPCHAIN) !== 0;
   if (
     effectivePlacement === 'after-tonemap' &&
-    !targets.writesColor &&
-    (targets.writesSwapchain || works.length === 0)
+    !writesColor &&
+    (writesSwapchain || works.length === 0)
   ) {
     return 'after-post';
   }
   if (
     effectivePlacement === undefined &&
-    fullscreenDecls.length === 0 &&
+    (fullscreenDecls === undefined || fullscreenDecls.length === 0) &&
     works.length > 0 &&
-    targets.writesScene &&
-    !targets.writesSwapchain
+    writesScene &&
+    !writesSwapchain
   ) {
     return 'scene';
   }
-  return mapPlacementToKernelStage(effectivePlacement, fullscreenDecls[0]?.stage);
+  return mapPlacementToKernelStage(effectivePlacement, fullscreenDecls?.[0]?.stage);
 }
+
+function logicalTargetsIncludeOutputDepth(
+  logicalTargets: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+  if (logicalTargets === undefined) return false;
+  for (const key in logicalTargets) {
+    if (Object.hasOwn(logicalTargets, key) && logicalTargets[key] === 'output-depth') return true;
+  }
+  return false;
+}
+
 function planNeedsOutputDepth(works: readonly RenderFeatureWork[]): boolean {
-  for (const w of works) {
-    for (const r of w.resources) {
-      if (
-        r.kind === 'graphics-bindings' &&
-        Object.values(r.logicalTargets ?? {}).includes('output-depth')
-      ) {
+  for (let wi = 0; wi < works.length; wi += 1) {
+    const w = works[wi];
+    if (w === undefined) continue;
+    const resources = w.resources;
+    for (let ri = 0; ri < resources.length; ri += 1) {
+      const r = resources[ri];
+      if (r === undefined) continue;
+      if (r.kind === 'graphics-bindings' && logicalTargetsIncludeOutputDepth(r.logicalTargets)) {
         return true;
       }
-      if (
-        r.kind === 'fullscreen-program' &&
-        (r.reads ?? []).some((rd) => (typeof rd === 'string' ? rd : rd.key) === 'output-depth')
-      ) {
-        return true;
+      if (r.kind === 'fullscreen-program' && r.reads !== undefined) {
+        const reads = r.reads;
+        for (let di = 0; di < reads.length; di += 1) {
+          const rd = reads[di];
+          if ((typeof rd === 'string' ? rd : rd?.key) === 'output-depth') return true;
+        }
       }
     }
-    for (const p of w.passes) {
-      if (p.kind === 'raster' && (p.sampledTargets ?? []).includes('output-depth')) {
-        return true;
+    const passes = w.passes;
+    for (let pi = 0; pi < passes.length; pi += 1) {
+      const p = passes[pi];
+      if (p?.kind === 'raster' && p.sampledTargets !== undefined) {
+        const st = p.sampledTargets;
+        for (let si = 0; si < st.length; si += 1) {
+          if (st[si] === 'output-depth') return true;
+        }
       }
     }
   }
   return false;
 }
 
-function buildFeatureExecutionCaps(
+function applyFeatureFormatCaps(
+  out: Record<string, unknown>,
   rhiCaps: AdaptRenderFeatureOptions['caps'],
   isWebGl2Fallback: boolean,
-) {
-  return {
-    compute: rhiCaps?.compute ?? !isWebGl2Fallback,
-    storageBuffer: rhiCaps?.storageBuffer ?? !isWebGl2Fallback,
-    storageTexture: rhiCaps?.storageTexture ?? rhiCaps?.compute ?? !isWebGl2Fallback,
+): void {
+  const rgba16floatRenderable = rhiCaps?.rgba16floatRenderable ?? true;
+  out.float32Filterable = rhiCaps?.float32Filterable ?? false;
+  out.textureImport = rhiCaps?.textureImport ?? false;
+  out.externalTexture = rhiCaps?.externalTexture ?? false;
+  out.rgba16floatRenderable = rgba16floatRenderable;
+  out.rgba32floatRenderable = rhiCaps?.rgba32floatRenderable ?? rgba16floatRenderable;
+  out.rg16floatRenderable = rhiCaps?.rg16floatRenderable ?? rgba16floatRenderable;
+  out.rg11b10ufloatRenderable = rhiCaps?.rg11b10ufloatRenderable ?? false;
+  out.maxColorAttachments = rhiCaps?.maxColorAttachments ?? (isWebGl2Fallback ? 4 : 8);
+  out.textureCompressionBc = rhiCaps?.textureCompressionBc ?? false;
+  out.textureCompressionEtc2 = rhiCaps?.textureCompressionEtc2 ?? false;
+  out.textureCompressionAstc = rhiCaps?.textureCompressionAstc ?? false;
+}
+
+function buildFeaturePlanCaps(
+  rhiCaps: AdaptRenderFeatureOptions['caps'],
+): import('@forgeax/engine-types/internal/rhi').RhiCaps {
+  const isWebGl2Fallback = rhiCaps?.backendKind === 'wgpu-webgl2';
+  const compute = rhiCaps?.compute ?? !isWebGl2Fallback;
+  const storageBuffer = rhiCaps?.storageBuffer ?? !isWebGl2Fallback;
+  const out = {
+    compute,
+    storageBuffer,
+    storageTexture: rhiCaps?.storageTexture ?? compute,
     depthTextureLoad: rhiCaps?.depthTextureLoad ?? !isWebGl2Fallback,
-    indirectDrawing: rhiCaps?.indirectDrawing ?? rhiCaps?.storageBuffer ?? !isWebGl2Fallback,
+    indirectDrawing: rhiCaps?.indirectDrawing ?? storageBuffer,
     firstInstanceIndirect: rhiCaps?.firstInstanceIndirect ?? false,
     multiDrawIndirect: rhiCaps?.multiDrawIndirect ?? false,
     pushConstants: rhiCaps?.pushConstants ?? false,
@@ -562,36 +788,20 @@ function buildFeatureExecutionCaps(
       | 'wgpu-native'
       | 'wgpu-webgl2'
       | 'null',
+    float32Filterable: false,
+    textureImport: false,
+    externalTexture: false,
+    rgba16floatRenderable: true,
+    rgba32floatRenderable: true,
+    rg16floatRenderable: true,
+    rg11b10ufloatRenderable: false,
+    maxColorAttachments: 8,
+    textureCompressionBc: false,
+    textureCompressionEtc2: false,
+    textureCompressionAstc: false,
   };
-}
-
-function buildFeatureFormatCaps(
-  rhiCaps: AdaptRenderFeatureOptions['caps'],
-  isWebGl2Fallback: boolean,
-) {
-  return {
-    float32Filterable: rhiCaps?.float32Filterable ?? false,
-    textureImport: rhiCaps?.textureImport ?? false,
-    externalTexture: rhiCaps?.externalTexture ?? false,
-    rgba16floatRenderable: rhiCaps?.rgba16floatRenderable ?? true,
-    rgba32floatRenderable: rhiCaps?.rgba32floatRenderable ?? rhiCaps?.rgba16floatRenderable ?? true,
-    rg16floatRenderable: rhiCaps?.rg16floatRenderable ?? rhiCaps?.rgba16floatRenderable ?? true,
-    rg11b10ufloatRenderable: rhiCaps?.rg11b10ufloatRenderable ?? false,
-    maxColorAttachments: rhiCaps?.maxColorAttachments ?? (isWebGl2Fallback ? 4 : 8),
-    textureCompressionBc: rhiCaps?.textureCompressionBc ?? false,
-    textureCompressionEtc2: rhiCaps?.textureCompressionEtc2 ?? false,
-    textureCompressionAstc: rhiCaps?.textureCompressionAstc ?? false,
-  };
-}
-
-function buildFeaturePlanCaps(
-  rhiCaps: AdaptRenderFeatureOptions['caps'],
-): import('@forgeax/engine-types/internal/rhi').RhiCaps {
-  const isWebGl2Fallback = rhiCaps?.backendKind === 'wgpu-webgl2';
-  return {
-    ...buildFeatureExecutionCaps(rhiCaps, isWebGl2Fallback),
-    ...buildFeatureFormatCaps(rhiCaps, isWebGl2Fallback),
-  };
+  applyFeatureFormatCaps(out, rhiCaps, isWebGl2Fallback);
+  return out;
 }
 
 interface WorldFeatureAssetLookupLike {
@@ -602,13 +812,13 @@ interface WorldFeatureAssetLookupLike {
 }
 
 function resolveFeaturePlanAsset(
-  extractedAssetVersions: ReadonlyMap<string, unknown>,
+  extractedAssetVersions: ReadonlyMap<string, unknown> | undefined,
   worldAssets: WorldFeatureAssetLookupLike | undefined,
   handle: number,
   revision?: number,
 ) {
   if (revision !== undefined) {
-    const captured = extractedAssetVersions.get(`${handle}:${revision}`);
+    const captured = extractedAssetVersions?.get(`${handle}:${revision}`);
     if (captured !== undefined) return ok(captured);
   }
   if (typeof worldAssets?.resolveSourceAsset === 'function') {
@@ -650,6 +860,67 @@ function resolveMaterialShaderBindingContract(
   return { bindings: 'view-and-scene-depth' };
 }
 
+function buildSingleFeaturePlanView(
+  featureIdentity: string,
+  frameNumber: number,
+  deviceGen: number,
+  v: AdaptedFeatureBatchView,
+  planCaps: import('@forgeax/engine-types/internal/rhi').RhiCaps,
+  hdrFormat: GPUTextureFormat,
+  depthFormat: GPUTextureFormat,
+  outputFormat: GPUTextureFormat,
+) {
+  const sceneData = createSceneDataCatalog({
+    featureIdentity,
+    viewIdentity: v.identity,
+    deviceGeneration: deviceGen - 1,
+    generation: deviceGen,
+    planIdentity: `kernel-plan-${frameNumber}`,
+    lane: 'direct',
+    rgba16floatRenderable: planCaps.rgba16floatRenderable,
+    producerPresent: true,
+    surfaceAdmissionRevision: 1,
+    surfaceAdmission: {
+      identity: `kernel-surface-${v.identity}`,
+      lane: 'direct',
+      status: 'available',
+      missingContributorIds: [],
+    },
+  });
+  const targets = [
+    { name: 'color', kind: 'color', format: hdrFormat, width: v.width, height: v.height },
+    { name: 'depth', kind: 'depth', format: depthFormat, width: v.width, height: v.height },
+    {
+      name: 'swapchain',
+      kind: 'swapchain',
+      format: outputFormat,
+      width: v.width,
+      height: v.height,
+    },
+  ];
+  if (v.selectedView === undefined) {
+    return {
+      identity: v.identity,
+      render: v.render,
+      width: v.width,
+      height: v.height,
+      frame: { frameNumber, width: v.width, height: v.height },
+      sceneData,
+      targets,
+    };
+  }
+  return {
+    identity: v.identity,
+    render: v.render,
+    width: v.width,
+    height: v.height,
+    frame: { frameNumber, width: v.width, height: v.height },
+    selectedView: v.selectedView,
+    sceneData,
+    targets,
+  };
+}
+
 function buildFeaturePlanViews(
   featureIdentity: string,
   frameNumber: number,
@@ -660,50 +931,125 @@ function buildFeaturePlanViews(
   depthFormat: GPUTextureFormat,
   outputFormat: GPUTextureFormat,
 ) {
-  return views.map((v) => ({
-    identity: v.identity,
-    render: v.render,
-    width: v.width,
-    height: v.height,
-    frame: { frameNumber, width: v.width, height: v.height },
-    ...(v.selectedView === undefined ? {} : { selectedView: v.selectedView }),
-    sceneData: createSceneDataCatalog({
+  if (views.length === 1) {
+    return [
+      buildSingleFeaturePlanView(
+        featureIdentity,
+        frameNumber,
+        deviceGen,
+        views[0] as AdaptedFeatureBatchView,
+        planCaps,
+        hdrFormat,
+        depthFormat,
+        outputFormat,
+      ),
+    ];
+  }
+  const out = new Array(views.length);
+  for (let i = 0; i < views.length; i += 1) {
+    out[i] = buildSingleFeaturePlanView(
       featureIdentity,
-      viewIdentity: v.identity,
-      deviceGeneration: deviceGen - 1,
-      generation: deviceGen,
-      planIdentity: `kernel-plan-${frameNumber}`,
-      lane: 'direct',
-      rgba16floatRenderable: planCaps.rgba16floatRenderable,
-      producerPresent: true,
-      surfaceAdmissionRevision: 1,
-      surfaceAdmission: {
-        identity: `kernel-surface-${v.identity}`,
-        lane: 'direct',
-        status: 'available',
-        missingContributorIds: [],
-      },
-    }),
-    targets: [
-      { name: 'color', kind: 'color', format: hdrFormat, width: v.width, height: v.height },
-      { name: 'depth', kind: 'depth', format: depthFormat, width: v.width, height: v.height },
-      {
-        name: 'swapchain',
-        kind: 'swapchain',
-        format: outputFormat,
-        width: v.width,
-        height: v.height,
-      },
-    ],
-  }));
+      frameNumber,
+      deviceGen,
+      views[i] as AdaptedFeatureBatchView,
+      planCaps,
+      hdrFormat,
+      depthFormat,
+      outputFormat,
+    );
+  }
+  return out;
 }
 
-function collectHeldViewScopes(views: readonly AdaptedFeatureBatchView[]): Set<string> {
-  const heldViewScopes = new Set<string>();
-  for (const v of views) {
-    if (!v.render) heldViewScopes.add(`view:${v.identity}`);
+function collectHeldViewScopes(views: readonly AdaptedFeatureBatchView[]): Set<string> | undefined {
+  let heldViewScopes: Set<string> | undefined;
+  for (let i = 0; i < views.length; i += 1) {
+    const v = views[i];
+    if (v !== undefined && !v.render) {
+      heldViewScopes ??= new Set<string>();
+      heldViewScopes.add(`view:${v.identity}`);
+    }
   }
   return heldViewScopes;
+}
+
+function reconcileSingleWorkNoHeld(
+  only: RenderFeatureWork,
+  retainedViewWorks: Map<string, RenderFeatureWork>,
+): void {
+  if (only.scope === 'frame') {
+    if (retainedViewWorks.size > 0) retainedViewWorks.clear();
+    return;
+  }
+  const onlyKey = workScopeKey(only.scope);
+  if (retainedViewWorks.size === 1 && retainedViewWorks.has(onlyKey)) {
+    retainedViewWorks.set(onlyKey, only);
+    return;
+  }
+  if (retainedViewWorks.size > 0) retainedViewWorks.clear();
+  retainedViewWorks.set(onlyKey, only);
+}
+
+function hasAnyViewScopeWork(planWorks: readonly RenderFeatureWork[]): boolean {
+  for (let i = 0; i < planWorks.length; i += 1) {
+    if (planWorks[i]?.scope !== 'frame') return true;
+  }
+  return false;
+}
+
+function reconcileMultipleRetainedWorks(
+  planWorks: readonly RenderFeatureWork[],
+  heldViewScopes: ReadonlySet<string> | undefined,
+  retainedViewWorks: Map<string, RenderFeatureWork>,
+): readonly RenderFeatureWork[] {
+  const presentScopes = new Set<string>();
+  for (let i = 0; i < planWorks.length; i += 1) {
+    const w = planWorks[i];
+    if (w === undefined) continue;
+    const sk = workScopeKey(w.scope);
+    presentScopes.add(sk);
+    if (sk !== 'frame') retainedViewWorks.set(sk, w);
+  }
+  let works: RenderFeatureWork[] | undefined;
+  if (heldViewScopes !== undefined) {
+    for (const heldScope of heldViewScopes) {
+      if (!presentScopes.has(heldScope)) {
+        const prev = retainedViewWorks.get(heldScope);
+        if (prev !== undefined) {
+          works ??= [...planWorks];
+          works.push(prev);
+        }
+      }
+    }
+  }
+  if (retainedViewWorks.size > 0) {
+    for (const sk of retainedViewWorks.keys()) {
+      if (!presentScopes.has(sk) && heldViewScopes?.has(sk) !== true) {
+        retainedViewWorks.delete(sk);
+      }
+    }
+  }
+  return works ?? planWorks;
+}
+
+function reconcileRetainedWorksWithMap(
+  planWorks: readonly RenderFeatureWork[],
+  heldViewScopes: ReadonlySet<string> | undefined,
+  retainedViewWorks: Map<string, RenderFeatureWork>,
+): readonly RenderFeatureWork[] {
+  const noHeld = heldViewScopes === undefined || heldViewScopes.size === 0;
+  if (noHeld && planWorks.length === 0) {
+    if (retainedViewWorks.size > 0) retainedViewWorks.clear();
+    return planWorks;
+  }
+  if (noHeld && planWorks.length === 1 && planWorks[0] !== undefined) {
+    reconcileSingleWorkNoHeld(planWorks[0], retainedViewWorks);
+    return planWorks;
+  }
+  if (retainedViewWorks.size === 0 && noHeld && !hasAnyViewScopeWork(planWorks)) {
+    return planWorks;
+  }
+  return reconcileMultipleRetainedWorks(planWorks, heldViewScopes, retainedViewWorks);
 }
 
 /**
@@ -742,13 +1088,32 @@ export function adaptRenderFeatureToKernelImpl<FrameData = any>(
     collectSceneDepthDraws: options?.worldHooks?.collectSceneDepthDraws,
     extractSceneSdfRows: options?.worldHooks?.extractSceneSdfRows,
   });
+  const computeBindings = new Map<
+    string,
+    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'compute-bindings' }>
+  >();
+  const graphicsBindings = new Map<
+    string,
+    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'graphics-bindings' }>
+  >();
+  const computePrograms = new Map<
+    string,
+    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'compute-program' }>
+  >();
+  const graphicsPrograms = new Map<
+    string,
+    Extract<RenderFeatureResourceDeclaration, { readonly kind: 'graphics-program' }>
+  >();
+  const passesByKey = new Map<string, RenderFeaturePassDeclaration>();
+  const passWorkScopeByKey = new Map<string, RenderFeatureWork['scope']>();
   const liveGeneral: LiveGeneralPlanState = {
     works: [],
-    computeBindings: new Map(),
-    graphicsBindings: new Map(),
-    computePrograms: new Map(),
-    graphicsPrograms: new Map(),
-    passesByKey: new Map(),
+    computeBindings,
+    graphicsBindings,
+    computePrograms,
+    graphicsPrograms,
+    passesByKey,
+    passWorkScopeByKey,
     textureReadbacks: [],
     depthFormat,
   };
@@ -823,25 +1188,8 @@ export function adaptRenderFeatureToKernelImpl<FrameData = any>(
   const reconcileRetainedWorks = (
     planWorks: readonly RenderFeatureWork[],
     heldViewScopes: ReadonlySet<string> | undefined,
-  ): RenderFeatureWork[] => {
-    const presentScopes = new Set<string>();
-    for (const w of planWorks) {
-      const sk = workScopeKey(w.scope);
-      presentScopes.add(sk);
-      if (sk !== 'frame') retainedViewWorks.set(sk, w);
-    }
-    const works: RenderFeatureWork[] = [...planWorks];
-    for (const heldScope of heldViewScopes ?? []) {
-      if (!presentScopes.has(heldScope)) {
-        const prev = retainedViewWorks.get(heldScope);
-        if (prev !== undefined) works.push(prev);
-      }
-    }
-    for (const sk of [...retainedViewWorks.keys()]) {
-      if (!presentScopes.has(sk) && heldViewScopes?.has(sk) !== true) retainedViewWorks.delete(sk);
-    }
-    return works;
-  };
+  ): readonly RenderFeatureWork[] =>
+    reconcileRetainedWorksWithMap(planWorks, heldViewScopes, retainedViewWorks);
 
   const extractRawMaterialTexHandle = (raw: unknown): number | undefined => {
     if (typeof raw === 'number') return raw;
@@ -938,31 +1286,48 @@ export function adaptRenderFeatureToKernelImpl<FrameData = any>(
 
   const syncPlan = (
     plan: RenderFeaturePlan,
-    worldParams: Uint8Array | undefined,
     world: unknown,
-    heldViewScopes?: ReadonlySet<string>,
+    heldViewScopes: ReadonlySet<string> | undefined,
+    baseResolveShader: (id: string) => string | undefined,
   ): boolean => {
     const works = reconcileRetainedWorks(plan.work, heldViewScopes);
     const fsDecls = extractFullscreenDeclarations(plan);
+    const hasFsDecls = fsDecls !== undefined && fsDecls.length > 0;
     const nextStage = resolvePlanStage(feature.placement, works, fsDecls);
     const targetFormat = resolveStageColorFormat(nextStage, hdrFormat, outputFormat);
     const stageChanged = nextStage !== activeStage;
-    const fsByName = new Map(fsDecls.map((d) => [d.name, d.source]));
-    const resolveShaderSource = (id: string): string | undefined =>
-      fsByName.get(id) ??
-      options?.resolveShaderSource?.(id) ??
-      resolveShaderFromWorldAssets(world, id, options?.deviceLimits);
+    let resolveShaderSource = baseResolveShader;
+    if (hasFsDecls) {
+      if (fsDecls.length === 1) {
+        const singleFs = fsDecls[0] as RenderFeatureFullscreenProgramDeclaration;
+        resolveShaderSource = (id: string): string | undefined =>
+          singleFs.name === id ? singleFs.source : baseResolveShader(id);
+      } else {
+        const fsByName = new Map<string, string>();
+        for (let i = 0; i < fsDecls.length; i += 1) {
+          const d = fsDecls[i];
+          if (d !== undefined) fsByName.set(d.name, d.source);
+        }
+        resolveShaderSource = (id: string): string | undefined =>
+          fsByName.get(id) ?? baseResolveShader(id);
+      }
+    }
     const planError = validateFeatureWorkPlan(works, resolveShaderSource, world);
     if (planError !== undefined) return handlePlanFailure(planError);
     const recovered = featureFailed || featureDisabled;
     [featureFailed, featureDisabled, latestError] = [false, false, undefined];
-    const gfxRefs = new Set<string>();
-    for (const w of works)
-      for (const r of w.resources) if (r.kind === 'graphics-program') gfxRefs.add(r.program.shader);
-    const implicitFs = works.some((w) => w.passes.length > 0)
-      ? fsDecls.filter((d) => !gfxRefs.has(d.name))
-      : fsDecls;
-    const fsChanged = syncFullscreen(implicitFs, nextStage, targetFormat, worldParams);
+    const fsChanged = hasFsDecls
+      ? (() => {
+          const implicitFs = resolveImplicitFullscreenDecls(fsDecls, works);
+          const worldParams =
+            implicitFs.length > 0
+              ? options?.worldHooks?.readWorldParams?.(world, feature.identity)
+              : undefined;
+          return syncFullscreen(implicitFs, nextStage, targetFormat, worldParams);
+        })()
+      : orderedPrograms.length > 0 || lastFullscreenSignature !== ''
+        ? syncFullscreen([], nextStage, targetFormat, undefined)
+        : false;
     const resChanged = registry.sync(plan.work, {
       featureIdentity: feature.identity,
       defaultColorFormat: targetFormat,
@@ -973,10 +1338,25 @@ export function adaptRenderFeatureToKernelImpl<FrameData = any>(
     const nextGeneralSig = buildGeneralPlanTopologySignature(works, feature.identity);
     const generalChanged = nextGeneralSig !== lastGeneralSignature;
     [lastGeneralSignature, activeStage] = [nextGeneralSig, nextStage];
-    Object.assign(liveGeneral, buildLivePlanMaps(works));
-    liveGeneral.fog = options?.worldHooks?.readWorldFog?.(world);
-    liveGeneral.lighting = options?.worldHooks?.readWorldLighting?.(world);
-    liveGeneral.resolveMaterial = (h: number) => resolveFeatureMaterialValues(world, h);
+    liveGeneral.works = works;
+    refillLivePlanMaps(
+      works,
+      computeBindings,
+      graphicsBindings,
+      computePrograms,
+      graphicsPrograms,
+      passesByKey,
+      passWorkScopeByKey,
+    );
+    if (graphicsBindings.size > 0) {
+      liveGeneral.fog = options?.worldHooks?.readWorldFog?.(world);
+      liveGeneral.lighting = options?.worldHooks?.readWorldLighting?.(world);
+    } else {
+      liveGeneral.fog = undefined;
+      liveGeneral.lighting = undefined;
+    }
+    liveGeneral.resolveMaterial =
+      graphicsBindings.size > 0 ? (h: number) => resolveFeatureMaterialValues(world, h) : undefined;
     lastPlanReadbacks = plan.readbacks ?? [];
     lastSourceFeedback = plan.sourceFeedback;
     const nextOutDepth = planNeedsOutputDepth(liveGeneral.works);
@@ -1149,30 +1529,56 @@ export function adaptRenderFeatureToKernelImpl<FrameData = any>(
     views: readonly AdaptedFeatureBatchView[],
     publishedData?: unknown,
   ): boolean => {
-    const extractedAssetVersions = new Map<string, unknown>();
+    let extractedAssetVersions: Map<string, unknown> | undefined;
     let frameData: FrameData;
     if (publishedData !== undefined) {
       frameData = publishedData as FrameData;
       lastWasPublished = true;
     } else {
       lastWasPublished = false;
+      let extViews: unknown[];
+      if (views.length === 1) {
+        const v = views[0] as AdaptedFeatureBatchView;
+        extViews = [
+          v.selectedView === undefined
+            ? {
+                identity: v.identity,
+                render: v.render,
+                frameSize: { width: v.width, height: v.height },
+              }
+            : {
+                identity: v.identity,
+                render: v.render,
+                frameSize: { width: v.width, height: v.height },
+                selectedView: v.selectedView,
+              },
+        ];
+      } else {
+        extViews = views.map((v) =>
+          v.selectedView === undefined
+            ? {
+                identity: v.identity,
+                render: v.render,
+                frameSize: { width: v.width, height: v.height },
+              }
+            : {
+                identity: v.identity,
+                render: v.render,
+                frameSize: { width: v.width, height: v.height },
+                selectedView: v.selectedView,
+              },
+        );
+      }
       const extRes = feature.extract({
         world,
         frameNumber,
-        views: views.map(
-          (v) =>
-            ({
-              identity: v.identity,
-              render: v.render,
-              frameSize: { width: v.width, height: v.height },
-              ...(v.selectedView === undefined ? {} : { selectedView: v.selectedView }),
-            }) as never,
-        ),
+        views: extViews as never,
         referenceAssetVersion(entry: {
           readonly handle: number;
           readonly revision: number;
           readonly value: unknown;
         }) {
+          extractedAssetVersions ??= new Map<string, unknown>();
           extractedAssetVersions.set(`${entry.handle}:${entry.revision}`, entry.value);
         },
       });
@@ -1189,19 +1595,18 @@ export function adaptRenderFeatureToKernelImpl<FrameData = any>(
     const deviceGen = Math.max(1, (options?.getDeviceGeneration?.() ?? 1) | 0);
     const planCaps = buildFeaturePlanCaps(options?.caps);
     const deviceLimits = options?.deviceLimits;
+    const materialShape = computeRenderMaterialContextShape(planCaps, deviceLimits);
     const planRes = feature.plan(frameData, {
       frameNumber,
       frame: { frameNumber },
       generation: deviceGen,
       deviceGeneration: deviceGen,
       caps: planCaps,
-      ...(deviceLimits === undefined ? {} : { limits: deviceLimits }),
-      ...(computeRenderMaterialContextShape(planCaps, deviceLimits) as Record<string, unknown>),
+      limits: deviceLimits,
+      materialContext: materialShape.materialContext,
       resolveAsset: (handle: number, revision?: number) =>
         resolveFeaturePlanAsset(extractedAssetVersions, worldAssets, handle, revision),
-      ...(worldAssets?.resolveMaterialTemplate === undefined
-        ? {}
-        : { resolveMaterialTemplate: worldAssets.resolveMaterialTemplate }),
+      resolveMaterialTemplate: worldAssets?.resolveMaterialTemplate,
       getFeatureShaderSource: resolveShader,
       materialShaderBindingContract: (shaderId: string) =>
         resolveMaterialShaderBindingContract(world, shaderId, resolveShader),
@@ -1217,20 +1622,36 @@ export function adaptRenderFeatureToKernelImpl<FrameData = any>(
       ),
     } as never);
     if (!planRes.ok) return handlePlanFailure(planRes.error);
-    const missingCap: RenderFeatureCapabilityKey | undefined = feature.requiredCapabilities?.find(
-      (capability: RenderFeatureCapabilityKey) => planCaps[capability] !== true,
-    );
-    const planHasActiveWork =
-      (planRes.value.work?.some(
-        (w: RenderFeatureWork) => w.resources.length > 0 || w.passes.length > 0,
-      ) ??
-        false) ||
-      extractFullscreenDeclarations(planRes.value).length > 0;
-    if (missingCap !== undefined && planHasActiveWork) {
-      return handleMissingCapability(missingCap);
+    let missingCap: RenderFeatureCapabilityKey | undefined;
+    const reqCaps = feature.requiredCapabilities as
+      | readonly RenderFeatureCapabilityKey[]
+      | undefined;
+    if (reqCaps !== undefined) {
+      for (let i = 0; i < reqCaps.length; i += 1) {
+        const cap = reqCaps[i];
+        if (cap !== undefined && planCaps[cap] !== true) {
+          missingCap = cap;
+          break;
+        }
+      }
     }
-    const worldParams = options?.worldHooks?.readWorldParams?.(world, feature.identity);
-    return syncPlan(planRes.value, worldParams, world, collectHeldViewScopes(views));
+    if (missingCap !== undefined) {
+      const planWorks = planRes.value.work;
+      let planHasActiveWork = (extractFullscreenDeclarations(planRes.value)?.length ?? 0) > 0;
+      if (!planHasActiveWork && planWorks !== undefined) {
+        for (let wi = 0; wi < planWorks.length; wi += 1) {
+          const w = planWorks[wi];
+          if (w !== undefined && (w.resources.length > 0 || w.passes.length > 0)) {
+            planHasActiveWork = true;
+            break;
+          }
+        }
+      }
+      if (planHasActiveWork) {
+        return handleMissingCapability(missingCap);
+      }
+    }
+    return syncPlan(planRes.value, world, collectHeldViewScopes(views), resolveShader);
   };
 
   return {

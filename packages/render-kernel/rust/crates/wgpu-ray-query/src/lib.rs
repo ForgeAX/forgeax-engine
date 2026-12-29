@@ -97,7 +97,9 @@ mod tests {
             }),
         };
         assert_eq!(
-            unsupported.capabilities().map(|caps| (&*caps.backend, caps.ray_query)),
+            unsupported
+                .capabilities()
+                .map(|caps| (&*caps.backend, caps.ray_query)),
             Some(("Metal", false))
         );
         let errors = [

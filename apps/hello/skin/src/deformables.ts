@@ -1,6 +1,7 @@
 // Deformables showcase: a cape worn by a moving character, a flag in wind and a jelly block
 // under a dropped ball, with the physics debug overlay one switch away.
 import { createApp } from '@forgeax/engine-app/browser';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { defineSystem, type EntityHandle, FixedTime, FixedUpdate } from '@forgeax/engine/ecs';
 import {
@@ -33,6 +34,7 @@ async function start() {
       canvas,
       {
         plugins: [rapier3dPlugin],
+        renderPlugins: [standard3dBrowserPlugin()],
         pointerLockAllowed: () => false,
         ...(runtimeBinding ? { assetRuntimeBinding: runtimeBinding } : {}),
       },

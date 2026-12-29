@@ -49,6 +49,7 @@ fn fs_main() -> @location(0) vec4<f32> {
             vertex_layout_id: 0,
             submeshes: Vec::new(),
             vertex_streams: Vec::new(),
+            ..Default::default()
         },
         vbytes,
         Some(ibytes),
@@ -65,7 +66,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         if exec.ray_query_supported() {
             // Lazy GPU readback hydration must reconstruct exact face normal [0, 0, 1] on demand.
             let empty_scene = RetainedRenderScene::new();
-            exec.ensure_rt_mesh_tables(&empty_scene, &[1], false);
+            exec.ensure_rt_mesh_tables(&empty_scene, &[1], true, false);
             let m = exec.meshes.get(&1).unwrap();
             let tris = m.rt_triangles.as_ref().expect("hydrated rt triangles");
             assert_eq!(tris.len(), 1);
@@ -3349,6 +3350,7 @@ fn split_vertex_streams_updates_mesh_vertex_stride_for_hwrt_and_face_normals() {
         vertex_layout_id: 0,
         submeshes: Vec::new(),
         vertex_streams: Vec::new(),
+        ..Default::default()
     };
     let streams = vec![
         NativeMeshVertexStreamDesc {
@@ -3438,7 +3440,7 @@ fn split_vertex_streams_updates_mesh_vertex_stride_for_hwrt_and_face_normals() {
         );
         if exec.ray_query_supported() {
             let empty_scene = RetainedRenderScene::new();
-            exec.ensure_rt_mesh_tables(&empty_scene, &[MESH_RT_EAGER_ID], false);
+            exec.ensure_rt_mesh_tables(&empty_scene, &[MESH_RT_EAGER_ID], true, false);
             let hydrated = exec
                 .meshes
                 .get(&MESH_RT_EAGER_ID)
@@ -3873,6 +3875,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             submeshes: Vec::new(),
             vertex_streams: Vec::new(),
             label: Some("test.vis-surf-occ.mesh".to_owned()),
+            ..Default::default()
         },
         &verts,
         Some(&ibytes),

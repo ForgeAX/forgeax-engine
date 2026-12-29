@@ -1,4 +1,5 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import type { AssetHandle } from '@forgeax/engine-types';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { testAssets } from './helpers/runtime-assets';
@@ -373,6 +374,7 @@ async function renderMixedPair(
   const errors: unknown[] = [];
   try {
     const host = await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       outputFormat: 'rgba8unorm',
       bundler: {
         shaderManifestUrl: ENGINE_MANIFEST_URL,

@@ -41,6 +41,7 @@ import {
   createKernelCompatRenderer,
   type KernelCompatDebugDrawHost,
 } from '@forgeax/engine-runtime';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import {
   Camera,
@@ -445,6 +446,7 @@ async function createForgeaxCaptureContext(
     ? { surfaceAlphaMode: 'premultiplied' as const, standardProfile: { ...DEFAULT_STANDARD_PROFILE, gpuOcclusion: false } }
     : { surfaceAlphaMode: 'premultiplied' as const };
   const constructed = await createKernelCompatRenderer(canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     ...options,
     bundler: forgeaxBundlerAdapter() as never,
   });

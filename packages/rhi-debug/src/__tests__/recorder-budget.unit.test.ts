@@ -94,7 +94,7 @@ it.each([
   ['bc1-rgba-unorm', 5, 7, 32, 512],
   ['astc-5x4-unorm', 11, 7, 96, 512],
   ['rgba16float', 33, 3, 792, 1536],
-  ['depth32float', 33, 3, 396, 2304],
+  ['depth32float', 33, 3, 396, 768],
 ] as const)('accounts padded staging separately from %s payload', (format, width, height, payload, staging) => {
   expect(
     snapshotResourceBytes({

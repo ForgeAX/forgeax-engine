@@ -7,10 +7,12 @@
 
 ## 快速开始
 
+**尽快进入编码**：只打开当前任务真正需要的 **2–3 篇**单特性文档（**不要**批量通读 `feature-catalog.md` 中的所有文档），并将符号查询合并为 **1–2 次** `pnpm exec forgeax api "Sym1,Sym2,..."` 调用（或使用 `pnpm exec forgeax api --search <term>`，可同时检索 TS API 与 WGSL `proc*` 函数）。
+
 - **特性树与单特性文档（首选入口）**：[特性目录](references/feature-catalog.md)（层次化能力总览，直链 `references/features/` 下的独立特性文档）。
 - **工程规则与命令**：游戏根目录 `AGENTS.md`。
 - **能力与默认行为**：[Engine 概览](ENGINE-OVERVIEW.md)。
-- **导入路径与签名**：[API 索引](references/api-index.md)，或直接通过 `pnpm exec forgeax api <Symbol>` 按需查询精确的公共 TypeScript/WGSL 声明——支持点分成员（`Materials.standard`、`mat4.lookAt`）、逗号批量查询（`forgeax api "Atmosphere,Fog,PlanarReflection"`——建议把所需符号合并为 1–2 次批量查询；默认自动去重关联类型并精简 JSDoc 注释，需完整注释时加 `--docs`）、常量/参数表运行时值检查（`--values`）、符号/成员/模块增强搜索（`--search <词>`）、WGSL 表面契约查询（`--wgsl SurfaceInput`）与 `--facade <名>`，无需手翻 `node_modules`。
+- **导入路径与签名**：[API 索引](references/api-index.md)，或直接通过 `pnpm exec forgeax api <Symbol>` 按需查询精确的公共 TypeScript/WGSL 声明——支持点分成员（`Materials.standard`、`mat4.lookAt`）、逗号批量查询（`forgeax api "Atmosphere,Fog,PlanarReflection"`——把所需符号合并为 1–2 次批量查询；默认自动去重关联类型并精简 JSDoc 注释，需完整注释时加 `--docs`）、常量/参数表运行时值检查（`--values`）、TS 符号/成员/模块增强与 WGSL `proc*` 函数统一搜索（`--search <词>`）、WGSL 表面契约查询（`--wgsl SurfaceInput`）与 `--facade <名>`，无需手翻 `node_modules`。
 - **CLI 参数**：`pnpm exec forgeax help --tree --json` 或 `pnpm exec forgeax help <command> --json`。
 
 在 Engine 安装目录外新建项目时需指定模板（`game-3d` 提供可运行的 3D 示例，`empty` 为空白起点；省略 `--template` 会返回 `engine-template-required`）：
@@ -107,13 +109,13 @@ export const hud: Plugin.Object<Record<string, never>> = {
 
 ## 特性树导航（按需查阅）
 
-引擎能力只有在 `forge.json`、插件、组件、资产或相机配置中显式使用时才会启用。先看[特性目录](references/feature-catalog.md)，再按需打开其中链接的 1–3 篇单特性文档即可：
+引擎能力只有在 `forge.json`、插件、组件、资产或相机配置中显式使用时才会启用。先看[特性目录](references/feature-catalog.md)，只打开当前任务需要的 2–3 篇单特性文档即可，不要在写代码前批量通读无关文档：
 
 | 领域 | 特性树分支 |
 |:--|:--|
 | 帧循环、ECS、场景层级/路径、数学、输入、拾取 | `core`（`core.engine`、`core.types`、`core.math`、`core.plugin`、`core.ecs`、`core.scene`、`core.app`、`core.runtime`、`core.input`） |
 | Scriptable Pack、AssetRegistry、glTF/FBX/图像/网格导入、几何体、NavMesh、建模 | `assets`（`assets.pack`、`assets.runtime`、`assets.import`、`assets.gltf`、`assets.fbx`、`assets.image`、`assets.mesh-io`、`assets.geometry`、`assets.modeling`） |
-| 标准管线、光影、大气、体积云（天气预设和可编程密度场）、雾效、GI、反射、PBR 材质、后处理、调试绘制、WGSL 着色器、水体、地形、VFX、3D 文字 | `rendering`（`rendering.render`、`rendering.shader`、`rendering.water`、`rendering.terrain`、`rendering.vfx`、`rendering.font`、`rendering.three`） |
+| 标准管线、光影、大气、体积云（预设、可编程 Volume 材质和逐视图渲染）、雾效、GI、反射、PBR 材质、后处理、调试绘制、WGSL 着色器、水体、地形、VFX、3D 文字 | `rendering`（`rendering.render`、`rendering.shader`、`rendering.water`、`rendering.terrain`、`rendering.vfx`、`rendering.font`、`rendering.three`） |
 | 物理、骨骼动画、空间音频、可移植 UI/HUD、OpenXR/WebXR | `simulation`（`simulation.physics`、`simulation.animation`、`simulation.audio`、`simulation.ui`、`simulation.xr`） |
 | 微信小游戏目标 | `platform`（`platform.wechat`） |
 | DevKit CLI、实时取帧/求值/游玩、RHI GPU 截帧与回放、CPU 性能剖析 | `tooling`（`tooling.devkit`、`tooling.rhi-debug`、`tooling.profiler`） |
@@ -132,6 +134,8 @@ export const hud: Plugin.Object<Record<string, never>> = {
 
 ## 高频创作契约提醒
 
+- 制作程序化材质时优先走 GPU 路径，避免用 CPU `Uint8Array` 循环手算像素：四方连续 PBR 纹理与镂空叶片（砖石、木板、瓦片、金属、织物、`fs_pbr_alpha` 镂空卡——透明区保持叶色 RGB 防黑边）用 `GpuTextures.bakePbr(assets, ...)` 搭配 `...GpuTextures.pbrBindings(set, { sampler, scale })`（`@forgeax/engine/render`，全 GPU 烘焙高度/SlopeBlur/法线/AO/曲率与 Toksvig 共生 Mip，并自动填入 `roughness: 1, metallic: 1` 与 4 个纹理槽）；世界空间风化/青苔/水渍/大尺度变化用 `surfaceWgsl` 内置 `surfaceSampleNormalWS(input, nRgb, strength)` 与 `proc*` WGSL 原子（`procFbm3`、`procMacroVariation`、`procWorldWetness`、`procUpwardLayerMask`）；`OffscreenCanvas` 仅用于非四方连续的文字/招牌/图标。
+- 制作程序化硬表面 3D 资产时，优先使用无状态可组合的 `Solid` API（从 `@forgeax/engine/modeling` 调用 `await loadModeling()`——仅加载精简核心 WASM，`0 B` `modeling_kernel.wasm`——配合 `modelingScope((m) => ...)`；旧版 `model()`/`sel.*`/`loadModelingFull()` 位于 `@forgeax/engine/modeling/edit`，通过独立的 `solidCachedExports` 槽位共存），而非手写顶点数组：非重叠多部件拼装用 `m.join()`，重叠或开槽才用 `.add()`/`.cut()`，在语义 `bevel()`/`inset()` 之后再调用 `.rotate()`，并通过 `toMeshAsset`/`finish` 导出权威的 `attributeStorage: 'interleaved'` `MeshAsset`（步长 12 floats）。
 - `Transform` schema 字段严格为 `{ pos, quat, scale }`（无 `euler` 字段——请用 `quat.fromEuler` 或数学工具转换；数学函数参数需要 `@forgeax/engine/math` 的 branded `Quat`，`Transform.quat` 支持 `[x, y, z, w]` 元组）。
 - `new GeometryBatcher<K>()` 直接构造即可（构造函数不返回 `Result`，勿对其调用 `.unwrap()`；仅 `.addTransformed(...)` / `.addBetween(...)` / `.build()` 返回 `Result`）。
 - Deferred 管线下，`ReflectionProbe` 与次表面材质（`Materials.surface({ shadingModel: 'subsurface' })` 及 Deferred 次表面扩散）可在同一场景中直接共存。

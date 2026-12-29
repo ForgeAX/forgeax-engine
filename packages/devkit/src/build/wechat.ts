@@ -175,7 +175,13 @@ register(launch);`,
     name: 'forgeax:wechat-package',
     enforce: 'pre',
     resolveId(id, importer) {
-      if (id === '@forgeax/engine-render-wasm') return WECHAT_WGPU_MODULE;
+      if (
+        id === '@forgeax/engine-render-wasm' ||
+        id === '@forgeax/engine-render-wasm/webgpu' ||
+        id === '@forgeax/engine-render-wasm/webgl2' ||
+        id === '@forgeax/engine-render-wasm/composer'
+      )
+        return WECHAT_WGPU_MODULE;
       if (importer?.startsWith(native) && id.startsWith('@noble/hashes/'))
         return wgpuRequire?.resolve(id) ?? null;
       return null;
@@ -451,7 +457,11 @@ export function wechatHostSource(
   glx = false,
 ): string {
   const loadingLabels = resolveLoadProgressLabels(appOptions.loadingLabels);
-  const assembly = nativeHostSource(appOptions, { target: 'wechat', rhiDebug, cpuProfile });
+  const assembly = nativeHostSource(
+    appOptions,
+    { target: 'wechat', rhiDebug, cpuProfile },
+    facts.root,
+  );
   return `import { createWechatPlatform,${frameTrace ? ' createWechatFrameTrace,' : ''} createWechatWgpuHost, createWechatInputBackend, createWechatAudioBackend, createWechatPackageFetcher, createWechatRecordStore, createWechatFileStore } from '@forgeax/engine/platform-wechat';
 import { inspectUi } from '@forgeax/engine/ui';
 import { ensureKernelModuleReady as ensureReady } from '@forgeax/engine/render-kernel';

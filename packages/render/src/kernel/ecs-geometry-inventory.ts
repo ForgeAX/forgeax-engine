@@ -364,13 +364,14 @@ function freezeRendererInventoryOwner(
       : undefined;
   const liveDirectDraws = owner.directRowIndirect?.getLastMainDrawsBySceneRow();
   const frozenDirectDraws = liveDirectDraws !== undefined ? new Map(liveDirectDraws) : new Map();
-  const liveVbPlan = owner.visibilityBuffer.currentPlan;
+  const liveVb = owner.visibilityBuffer ?? owner.slotSubs?.vis;
+  const liveVbPlan = liveVb?.currentPlan;
   const frozenVbPlan =
     liveVbPlan !== undefined
       ? { ...liveVbPlan, rasterDraws: [...liveVbPlan.rasterDraws] }
       : undefined;
   const frozenClDiag = owner.clusterLod.diagnostics;
-  const frozenVbDiag = owner.visibilityBuffer.diagnostics;
+  const frozenVbDiag = liveVb?.diagnostics;
 
   const frozenController = {
     currentMainPlan: frozenPlan,
@@ -398,10 +399,14 @@ function freezeRendererInventoryOwner(
       controller: frozenController,
       diagnostics: frozenClDiag,
     },
-    visibilityBuffer: {
-      diagnostics: frozenVbDiag,
-      currentPlan: frozenVbPlan,
-    },
+    ...(frozenVbDiag !== undefined
+      ? {
+          visibilityBuffer: {
+            diagnostics: frozenVbDiag,
+            currentPlan: frozenVbPlan,
+          },
+        }
+      : {}),
   };
 
   return { frozenOwner, provenanceByObjectId };

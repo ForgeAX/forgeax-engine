@@ -14,6 +14,7 @@
 import { MessageChannel, MessagePort as NodeMessagePort } from 'node:worker_threads';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { World } from '@forgeax/engine-ecs';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildFrameModel, decodeTape, kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import {
   createKernelCompatRenderer,
@@ -177,6 +178,7 @@ describe('Local and MessageChannel TSR host integration [dawn]', () => {
         outputFormat: 'rgba8unorm',
         gpuDeviceObserver: recording.observer,
         standardProfile: sharedStartup.rendering.profile,
+        renderPlugins: [standard3dBrowserPlugin()],
       });
       if (!hostRes.ok) throw new Error(hostRes.error.message);
       const baseHost = hostRes.value;
@@ -409,7 +411,10 @@ describe('Local and MessageChannel TSR host integration [dawn]', () => {
       vi.stubGlobal('Worker', MessageChannelRenderWorker);
 
       const scene = buildGameTsrScene({ bloomEnabled: true, autoExposure: true });
-      const bootstrapUrl = `data:text/javascript,${encodeURIComponent('export default () => ({});')}`;
+      const bootstrapUrl = new URL(
+        '../../__tests__/render-worker-tsr-bootstrap.ts',
+        import.meta.url,
+      ).href;
       const manifestObj = await buildEngineShaderTemplateManifest();
       const shaderManifestUrl = URL.createObjectURL(
         new Blob([JSON.stringify(manifestObj)], { type: 'application/json' }),
@@ -620,6 +625,7 @@ describe('Local and MessageChannel TSR host integration [dawn]', () => {
       outputFormat: 'rgba8unorm',
       gpuDeviceObserver: recording.observer,
       standardProfile: { renderPath: 'deferred' } as never,
+      renderPlugins: [standard3dBrowserPlugin()],
     });
     if (!hostRes.ok) throw new Error(hostRes.error.message);
     const baseHost = hostRes.value;

@@ -15,6 +15,7 @@ import {
   bloomDownsamplePassName,
   bloomUpsamplePassName,
   deriveBloomLevelDimensions,
+  gaussianBloomKernel,
   packBloomPrefilterUniform,
   resolveBloomQualityLevel,
   updateBloomBlurParams,
@@ -286,6 +287,7 @@ function addBloomComputeDownsamplePass(
 function addBloomRasterDownsamplePasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   downMips: readonly KernelGraphTextureHandle[],
+  highQuality: boolean,
 ): Result<void, KernelError> {
   for (let i = 1; i < downMips.length; i++) {
     const prev = downMips[i - 1] as KernelGraphTextureHandle;
@@ -299,9 +301,9 @@ function addBloomRasterDownsamplePasses(
         { target: dst, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
       ],
       prepare(frame, res) {
-        const downShader =
-          frame.lensPost?.halfSceneShader || frame.shaders.bloomDownsampleRaster || 0;
-        useGroup1Downsample = downShader !== 0;
+        useGroup1Downsample =
+          !highQuality &&
+          Boolean(frame.lensPost?.halfSceneShader || frame.shaders.bloomDownsampleRaster);
         const b = res.beginBindingSet();
         res.bindTexture(b, 0, prev);
         if (!useGroup1Downsample) {
@@ -311,6 +313,11 @@ function addBloomRasterDownsamplePasses(
       },
       encode(pass, frame) {
         if (downBg === 0) return;
+        if (highQuality) {
+          const shader = frame.shaders.bloomDownsampleHigh;
+          if (shader) pass.drawFullscreen(shader, downBg as BindingSetId);
+          return;
+        }
         if (useGroup1Downsample) {
           const downShader =
             frame.lensPost?.halfSceneShader || frame.shaders.bloomDownsampleRaster || 0;
@@ -337,10 +344,12 @@ function addBloomBlurLevelPasses(
   bloomFormat: GPUTextureFormat,
   srcMip: KernelGraphTextureHandle,
   prevCoarser: KernelGraphTextureHandle | undefined,
+  tier: KernelStandardGraphTopology['bloomGaussianTier'],
 ): Result<KernelGraphTextureHandle, KernelError> {
+  const gaussian = tier === undefined ? undefined : gaussianBloomKernel(dim.width, idx, tier);
   const horizRes = builder.createTexture(`bloom-horizontal-${idx}`, {
     format: bloomFormat,
-    width: dim.width,
+    width: gaussian?.horizontalWidth ?? dim.width,
     height: dim.height,
     colorDomain: COLOR_DOMAIN_LINEAR_HDR,
   });
@@ -361,17 +370,22 @@ function addBloomBlurLevelPasses(
       { target: horizRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
     ],
     prepare(frame, res) {
-      const uBytes = frame.bloomBlurHorizUboBytes?.[idx] ?? frame.bloomBlurUboBytes[idx * 2];
+      const uBytes =
+        gaussian?.horizontal ??
+        frame.bloomBlurHorizUboBytes?.[idx] ??
+        frame.bloomBlurUboBytes[idx * 2];
       const u = res.writeUniform(uBytes ?? frame.bloomUboBytes);
       const b = res.beginBindingSet();
       res.bindTexture(b, 0, srcMip);
       b.bindSampler(1, frame.postSampler);
-      b.bindUniformSlice(2, u.offset, u.length);
+      b.bindUniformSlice(gaussian ? 4 : 2, u.offset, u.length);
       hBg = b.finish();
     },
     encode(pass, frame) {
-      const shader = frame.shaders.bloomBlurH || frame.shaders.bloomExtractH;
-      if (hBg !== 0 && shader !== 0) pass.drawFullscreen(shader, hBg as BindingSetId);
+      const shader = gaussian
+        ? frame.shaders.bloomGaussianH
+        : frame.shaders.bloomBlurH || frame.shaders.bloomExtractH;
+      if (hBg !== 0 && shader) pass.drawFullscreen(shader, hBg as BindingSetId);
     },
   });
   if (!hPass.ok) return hPass;
@@ -385,22 +399,40 @@ function addBloomBlurLevelPasses(
       { target: vertRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
     ],
     prepare(frame, res) {
-      const uBytes = frame.bloomBlurVertUboBytes?.[idx] ?? frame.bloomBlurUboBytes[idx * 2 + 1];
+      gaussian?.setIntensity(frame.camera.bloom?.intensity ?? 0);
+      const uBytes =
+        gaussian?.vertical ??
+        frame.bloomBlurVertUboBytes?.[idx] ??
+        frame.bloomBlurUboBytes[idx * 2 + 1];
       const u = res.writeUniform(uBytes ?? frame.bloomUboBytes);
       const b = res.beginBindingSet();
       res.bindTexture(b, 0, horizRes.value);
       res.bindTexture(b, 1, prevCoarser ?? horizRes.value);
       b.bindSampler(2, frame.postSampler);
-      b.bindUniformSlice(3, u.offset, u.length);
+      b.bindUniformSlice(gaussian ? 4 : 3, u.offset, u.length);
       vBg = b.finish();
     },
     encode(pass, frame) {
-      if (vBg !== 0 && frame.shaders.bloomBlurV !== 0) {
-        pass.drawFullscreen(frame.shaders.bloomBlurV, vBg as BindingSetId);
+      const shader = gaussian ? frame.shaders.bloomGaussianV : frame.shaders.bloomBlurV;
+      if (vBg !== 0 && shader) {
+        pass.drawFullscreen(shader, vBg as BindingSetId);
       }
     },
   });
   return vPass.ok ? vertRes : vPass;
+}
+
+function canComputeBloomDownsample(
+  topology: KernelStandardGraphTopology,
+  downsampleFormat: GPUTextureFormat,
+): boolean {
+  const supportsCompute = topology.supportsCompute ?? topology.supportsScene4Bgl;
+  return (
+    topology.bloomGaussianTier === undefined &&
+    supportsCompute &&
+    topology.supportsStorageTexture !== false &&
+    downsampleFormat === 'rgba16float'
+  );
 }
 
 /**
@@ -416,11 +448,16 @@ export function addStandardBloomV2Passes(
 ): Result<KernelGraphTextureHandle, KernelError> {
   const surfW = Math.max(1, topology.surfaceWidth ?? 1);
   const surfH = Math.max(1, topology.surfaceHeight ?? 1);
-  const downsampleFormat: GPUTextureFormat =
-    topology.hdrFormat === 'rg11b10ufloat' ? 'rgba16float' : topology.hdrFormat;
+  const gaussian = topology.bloomGaussianTier;
   const bloomFormat = topology.bloomFormat ?? topology.hdrFormat;
+  const downsampleFormat: GPUTextureFormat =
+    gaussian !== undefined
+      ? bloomFormat
+      : topology.hdrFormat === 'rg11b10ufloat'
+        ? 'rgba16float'
+        : topology.hdrFormat;
   const quality = resolveBloomQualityLevel(topology.bloomQuality);
-  const dims = deriveBloomLevelDimensions(surfW, surfH, quality);
+  const dims = deriveBloomLevelDimensions(surfW, surfH, quality, gaussian);
   const levelCount = dims.length;
 
   const seedRes = resolveBloomHalfSeed(
@@ -456,11 +493,7 @@ export function addStandardBloomV2Passes(
     downOutputs.push(res.value);
   }
 
-  const supportsCompute = topology.supportsCompute ?? topology.supportsScene4Bgl;
-  const useComputeDownsample =
-    supportsCompute &&
-    topology.supportsStorageTexture !== false &&
-    downsampleFormat === 'rgba16float';
+  const useComputeDownsample = canComputeBloomDownsample(topology, downsampleFormat);
   const quarter = dims[1];
   const downRes =
     useComputeDownsample && quarter !== undefined
@@ -472,14 +505,24 @@ export function addStandardBloomV2Passes(
           quarter.height,
           quality,
         )
-      : addBloomRasterDownsamplePasses(builder, downMips);
+      : addBloomRasterDownsamplePasses(builder, downMips, gaussian !== undefined);
   if (!downRes.ok) return downRes;
 
   let coarser: KernelGraphTextureHandle | undefined;
-  for (let level = levelCount - 1; level >= 0; level--) {
+  // PostProcessBloomSetup.cpp: Q4 filters levels 6..2, Q5 filters levels 6..1.
+  const finest = gaussian !== undefined && gaussian < 2 ? 1 : 0;
+  for (let level = levelCount - 1; level >= finest; level--) {
     const d = dims[level] as { readonly width: number; readonly height: number };
     const srcMip = downMips[level] as KernelGraphTextureHandle;
-    const blurRes = addBloomBlurLevelPasses(builder, level, d, bloomFormat, srcMip, coarser);
+    const blurRes = addBloomBlurLevelPasses(
+      builder,
+      level,
+      d,
+      bloomFormat,
+      srcMip,
+      coarser,
+      gaussian,
+    );
     if (!blurRes.ok) return blurRes;
     coarser = blurRes.value;
   }
@@ -584,6 +627,7 @@ export function selectSrgbGrade(
     f32[17] === 0 &&
     f32[23] === 0 &&
     f32[24] === 0 &&
+    f32[31] === 0 &&
     hasIdentityWhiteBalance(f32);
   if (!neutral) return undefined;
   if (u32[38] === STANDARD_OUTPUT_V2_DITHER_POLICY.atEncoding) {
@@ -673,6 +717,24 @@ function canUseFilmicLut(desc: V2PassDescriptor): boolean {
   );
 }
 
+function usesExplicitFilmicGamma(
+  desc: V2PassDescriptor,
+  f32: Float32Array,
+  u32: Uint32Array,
+): boolean {
+  return (
+    desc.uboKind === 'grade' &&
+    !desc.bindColorLut &&
+    desc.outputContract !== 'standard-output-v1' &&
+    f32[3] === TONEMAP_SHADER_MODE.filmic &&
+    f32[31] === Math.fround(2.2) &&
+    u32[36] === STANDARD_OUTPUT_V2_GAMUT.srgb &&
+    u32[37] === 0 &&
+    f32[23] === 0 &&
+    (f32[24] === 0 || f32[27] === 1)
+  );
+}
+
 export function isBoundedFilmic(f: Float32Array): boolean {
   const inversePreExposure = f[0] ?? 0;
   const exposure = f[1] ?? 0;
@@ -682,6 +744,52 @@ export function isBoundedFilmic(f: Float32Array): boolean {
     exposure >= 0 &&
     exposure * inversePreExposure <= 1
   );
+}
+
+// The encoded scene has one mip. Its spatial finish is exactly a filtered
+// blit only while the current camera needs no display-domain operations.
+export function isPlainSpatialFinish(f: Float32Array, u: Uint32Array): boolean {
+  const dither = u[38];
+  return (
+    f[23] === 0 &&
+    f[32] === 0 &&
+    f[34] === 0 &&
+    (dither === STANDARD_OUTPUT_V2_DITHER_POLICY.off ||
+      dither === STANDARD_OUTPUT_V2_DITHER_POLICY.atEncoding)
+  );
+}
+
+function resolveStandardOutputFilmicLut(
+  desc: V2PassDescriptor,
+  frame: KernelStandardPipelineFrame,
+  passUboF32: Float32Array,
+  passUboU32: Uint32Array,
+  allowFilmicLut: boolean,
+  srgbGrade: StandardOutputV2EntryPoint | undefined,
+): { readonly shader: ShaderProgramId; readonly texture: TextureId } | undefined {
+  const explicitFilmic = usesExplicitFilmicGamma(desc, passUboF32, passUboU32);
+  const boundedFilmic =
+    allowFilmicLut &&
+    srgbGrade === STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeSrgb &&
+    isBoundedFilmic(passUboF32);
+  if (
+    (!explicitFilmic && !boundedFilmic) ||
+    frame.camera.postProcessing === false ||
+    frame.getStandardOutputV2Shader === undefined
+  ) {
+    return undefined;
+  }
+  const texture = frame.getFilmicLut?.(explicitFilmic ? 'gamma22' : 'srgb');
+  if (!texture) return undefined;
+  const shader = frame.getStandardOutputV2Shader(
+    desc.secondaryImage !== undefined
+      ? STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeFilmicLutBloom
+      : explicitFilmic
+        ? STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeFilmicLutGamma
+        : STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeFilmicLut,
+    desc.destination.format,
+  );
+  return shader ? { shader, texture } : undefined;
 }
 
 function addStandardOutputV2Pass(
@@ -713,8 +821,9 @@ function addStandardOutputV2Pass(
   );
 
   const allowFilmicLut = canUseFilmicLut(desc);
+  const spatial = desc.entryPoint === STANDARD_OUTPUT_V2_ENTRY_POINTS.spatialFinish;
   let srgbGrade: StandardOutputV2EntryPoint | undefined;
-  let lutShader = 0 as ShaderProgramId;
+  let preparedShader = 0 as ShaderProgramId;
   let bg0 = 0;
   let bg1 = 0;
   return builder.addRasterPass(desc.passName, {
@@ -743,11 +852,15 @@ function addStandardOutputV2Pass(
         frame.camera.postProcessing !== false && passUboF32[3] === TONEMAP_SHADER_MODE.filmic
           ? quantizationStep
           : 0;
-      const u = res.writeUniform(passUboBytes);
+      preparedShader =
+        spatial && isPlainSpatialFinish(passUboF32, passUboU32)
+          ? frame.shaders.presentBlitOutput
+          : (0 as ShaderProgramId);
+      const u = preparedShader ? undefined : res.writeUniform(passUboBytes);
       const b0 = res.beginBindingSet();
       res.bindTexture(b0, 0, desc.source);
       b0.bindSampler(1, frame.postSampler);
-      b0.bindUniformSlice(2, u.offset, u.length);
+      if (u) b0.bindUniformSlice(2, u.offset, u.length);
       if (desc.bindCandidateUbo) bindV2CandidateBuffer(b0, frame, res, desc.ae);
       if (desc.secondaryImage !== undefined) res.bindTexture(b0, 4, desc.secondaryImage);
       bg0 = b0.finish();
@@ -756,23 +869,18 @@ function addStandardOutputV2Pass(
         desc.entryPoint === STANDARD_OUTPUT_V2_ENTRY_POINTS.grade
           ? selectSrgbGrade(passUboF32, passUboU32)
           : undefined;
-      lutShader = 0 as ShaderProgramId;
       let lut: TextureId | undefined = desc.bindColorLut ? frame.colorLutTextureId : undefined;
-      if (
-        allowFilmicLut &&
-        srgbGrade === STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeSrgb &&
-        frame.camera.postProcessing !== false &&
-        frame.getStandardOutputV2Shader !== undefined &&
-        isBoundedFilmic(passUboF32)
-      ) {
-        const texture = frame.getFilmicLut?.();
-        if (texture) {
-          lutShader = frame.getStandardOutputV2Shader(
-            STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeFilmicLut,
-            desc.destination.format,
-          );
-          if (lutShader) lut = texture;
-        }
+      const filmicLut = resolveStandardOutputFilmicLut(
+        desc,
+        frame,
+        passUboF32,
+        passUboU32,
+        allowFilmicLut,
+        srgbGrade,
+      );
+      if (filmicLut !== undefined) {
+        preparedShader = filmicLut.shader;
+        lut = filmicLut.texture;
       }
       if (lut) {
         const b1 = res.beginBindingSet();
@@ -787,7 +895,7 @@ function addStandardOutputV2Pass(
       if (bg0 === 0) return;
       // The graph can outlive the camera mode. Select from the bytes bound by this prepare.
       const shader =
-        lutShader ||
+        preparedShader ||
         resolveV2ShaderId(
           frame,
           desc.entryPoint,
@@ -1222,30 +1330,30 @@ function asyncOrSyncFinalDest(
   });
 }
 
-function resolveV2PackPolicyFlags(
+function resolveV2RouteFinish(
   input: Omit<import('./types.js').KernelStandardFrameInput, 'objects'>,
   route: StandardOutputV2RoutePlan | undefined,
-): {
-  readonly ditherPolicy: 0 | 1 | 2;
-  readonly gradeLinear: boolean;
-  readonly gradeFinish: boolean;
-  readonly encodeFinish: boolean;
-} {
+  policy: {
+    ditherPolicy: 0 | 1 | 2;
+    linearGrade: boolean;
+    finishInGrade: boolean;
+  },
+): boolean {
   if (route !== undefined) {
-    return {
-      ditherPolicy: route.ditherPolicy,
-      gradeLinear: route.linearGrade,
-      gradeFinish: !route.needsLinearLdrSeam && route.finishInGrade,
-      encodeFinish: !route.usesFxaa,
-    };
+    policy.ditherPolicy = route.ditherPolicy;
+    policy.linearGrade = route.linearGrade;
+    policy.finishInGrade = !route.needsLinearLdrSeam && route.finishInGrade;
+    return !route.usesFxaa;
   }
   const finish = input.camera.fxaa !== true;
-  return {
-    ditherPolicy: (input.outputDither ?? input.camera.outputDither) === false ? 0 : 1,
-    gradeLinear: false,
-    gradeFinish: finish,
-    encodeFinish: finish,
-  };
+  policy.ditherPolicy = (input.outputDither ?? input.camera.outputDither) === false ? 0 : 1;
+  policy.linearGrade = false;
+  policy.finishInGrade = finish;
+  return finish;
+}
+
+function positiveExposureOrOne(exposure: number | undefined): number {
+  return exposure !== undefined && Number.isFinite(exposure) && exposure > 0 ? exposure : 1.0;
 }
 
 /** Packs Bloom V2 prefilter/blur UBOs and the 3 StandardOutputV2 UBOs (grade/encode/final). */
@@ -1263,7 +1371,7 @@ export function packStandardOutputV2FrameUniforms(
   route?: StandardOutputV2RoutePlan,
   preExposure = 1.0,
 ): void {
-  const safePreExp = Number.isFinite(preExposure) && preExposure > 0 ? preExposure : 1.0;
+  const safePreExp = positiveExposureOrOne(preExposure);
   const oneOverPreExposure = 1.0 / safePreExp;
   const bloom = input.camera.bloom;
   const bloomQuality = resolveBloomQualityLevel(input.camera.bloomQuality ?? bloom?.quality);
@@ -1275,12 +1383,7 @@ export function packStandardOutputV2FrameUniforms(
     // Match UE 5.9 PostProcessBloom.usf:54 (`TotalLuminance = Luminance(LinearColor) * ExposureScale`):
     // sceneColor is stored in `L * preExposure` while `gradeScene` applies `camera.exposure`, so
     // an explicit threshold >= 0 converts into pre-exposed scene space via `safePreExp / manualExp`.
-    const rawExposure = input.camera.exposure;
-    const safeManualExp =
-      rawExposure !== undefined && Number.isFinite(rawExposure) && rawExposure > 0
-        ? rawExposure
-        : 1.0;
-    const thresholdScale = safePreExp / safeManualExp;
+    const thresholdScale = safePreExp / positiveExposureOrOne(input.camera.exposure);
     packBloomPrefilterUniform(bloomPrefilterUboF32, {
       outputWidth: Math.max(1, width),
       outputHeight: Math.max(1, height),
@@ -1291,46 +1394,51 @@ export function packStandardOutputV2FrameUniforms(
       packed: packedBloom,
       quality: bloomQuality,
     });
-    updateBloomBlurParams(bloomBlurBank, bloom.radius ?? 0.4, packedBloom, bloomQuality);
+    if (bloom.gaussianTier === undefined)
+      updateBloomBlurParams(bloomBlurBank, bloom.radius ?? 0.4, packedBloom, bloomQuality);
   }
-  const bloomIntensity: 0 | 1 | 'camera' = hasLensFlare
-    ? 1
-    : bloom?.enabled === true
-      ? 'camera'
-      : 0;
+  const bloomIntensity: 0 | 1 | 'camera' =
+    hasLensFlare || (bloom?.enabled === true && bloom.gaussianTier !== undefined)
+      ? 1
+      : bloom?.enabled === true
+        ? 'camera'
+        : 0;
   const outputGamut: 'srgb' | 'display-p3' =
     input.camera.outputColorSpace === 'display-p3' ? 'display-p3' : 'srgb';
-  const flags = resolveV2PackPolicyFlags(input, route);
-  const basePolicy = {
+  const policy: {
+    bloomIntensity: 0 | 1 | 'camera';
+    tonemapCode: number;
+    outputGamut: 'srgb' | 'display-p3';
+    ditherPolicy: 0 | 1 | 2;
+    premultipliedAlpha: boolean;
+    lutStrength: number;
+    sharpen: number;
+    sampleTimeSeconds: number;
+    oneOverPreExposure: number;
+    linearGrade: boolean;
+    finishInGrade: boolean;
+  } = {
     bloomIntensity,
     tonemapCode,
     outputGamut,
-    ditherPolicy: flags.ditherPolicy,
+    ditherPolicy: 1,
     premultipliedAlpha: resolveOutputPremultipliedAlpha(input.camera, input.premultipliedAlpha),
     lutStrength: input.camera.outputEffects?.colorLutStrength ?? 1.0,
     sharpen: input.camera.sharpen ?? 0,
     sampleTimeSeconds: input.elapsedSeconds ?? 0,
-  };
-  packStandardOutputV2Params(v2GradeScratch.f32, v2GradeScratch.u32, input.camera, {
-    ...basePolicy,
     oneOverPreExposure,
-    linearGrade: flags.gradeLinear,
-    finishInGrade: flags.gradeFinish,
-  });
-  packStandardOutputV2Params(v2EncodeScratch.f32, v2EncodeScratch.u32, input.camera, {
-    ...basePolicy,
-    oneOverPreExposure: 1.0,
-    bloomIntensity: 0,
     linearGrade: false,
-    finishInGrade: flags.encodeFinish,
-  });
-  packStandardOutputV2Params(v2FinalScratch.f32, v2FinalScratch.u32, input.camera, {
-    ...basePolicy,
-    oneOverPreExposure: 1.0,
-    bloomIntensity: 0,
-    linearGrade: false,
-    finishInGrade: true,
-  });
+    finishInGrade: false,
+  };
+  const encodeFinish = resolveV2RouteFinish(input, route, policy);
+  packStandardOutputV2Params(v2GradeScratch.f32, v2GradeScratch.u32, input.camera, policy);
+  policy.oneOverPreExposure = 1.0;
+  policy.bloomIntensity = 0;
+  policy.linearGrade = false;
+  policy.finishInGrade = encodeFinish;
+  packStandardOutputV2Params(v2EncodeScratch.f32, v2EncodeScratch.u32, input.camera, policy);
+  policy.finishInGrade = true;
+  packStandardOutputV2Params(v2FinalScratch.f32, v2FinalScratch.u32, input.camera, policy);
 }
 
 /** Returns true when a `before-present` feature directly consumes an unblitted scene color target. */

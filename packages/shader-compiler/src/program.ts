@@ -1,6 +1,11 @@
 /** Portable program compiler. Filesystem discovery and Pack production are separate tool APIs. */
 
 export {
+  manifestMalformed,
+  ShaderError,
+  shaderCompilerProfilesEqual,
+} from '@forgeax/engine-shader';
+export {
   type CompileOptions,
   type CompileResult,
   type PreparedShaderCompiler,

@@ -8,7 +8,7 @@ import {
   computeCompactVsOutVaryingCount,
   formatMissingVertexLocationFailure,
   KERNEL_VIEW_FLAG_IS_ORTHO,
-} from '../kernel/index.js';
+} from '../kernel/shared-pbr-wgsl.js';
 
 export {
   buildCompactVsOutStructWgsl,

@@ -106,7 +106,7 @@ for (const dimension of ['3d']) {
       'LICENSE',
       'rapier-native.d.mts',
       'rapier-native.mjs',
-      ...(dimension === '3d' ? ['rapier-simd.d.mts', 'rapier-simd.mjs'] : []),
+      ...(dimension === '3d' ? ['rapier-simd.d.mts', 'rapier-simd.mjs', 'rapier-simd.wasm'] : []),
       'rapier.d.mts',
       'rapier.mjs',
       'rapier.wasm',
@@ -129,6 +129,25 @@ for (const dimension of ['3d']) {
     const scalar = await readFile(scalarPath, 'utf8');
     assert.doesNotMatch(scalar, /AGFzbQ/);
     assert.match(scalar, /new URL\(["']\.\/rapier\.wasm["'],\s*import\.meta\.url\)/);
+    if (dimension === '3d') {
+      const simdBytes = await readFile(resolve(owner, 'pkg/rapier-simd.wasm'));
+      assertPortableRustArtifact(simdBytes);
+      assert.ok(WebAssembly.validate(simdBytes), 'rapier-simd.wasm must be valid WebAssembly');
+      const simdPath = resolve(owner, 'pkg/rapier-simd.mjs');
+      const simdGlue = await readFile(simdPath, 'utf8');
+      assert.doesNotMatch(simdGlue, /AGFzbQ/);
+      assert.match(simdGlue, /new URL\(["']\.\/rapier-simd\.wasm["'],\s*import\.meta\.url\)/);
+      const { default: simd } = await import(pathToFileURL(simdPath).href);
+      await simd.init();
+      const simdWorld = new simd.World({ x: 0, y: 0, z: 0 });
+      try {
+        const body = simdWorld.createRigidBody(simd.RigidBodyDesc.dynamic());
+        simdWorld.step();
+        assert.deepEqual({ ...body.translation() }, { x: 0, y: 0, z: 0 });
+      } finally {
+        simdWorld.free();
+      }
+    }
     const { default: rapier } = await import(pathToFileURL(scalarPath).href);
     await rapier.init();
     const zero = dimension === '2d' ? { x: 0, y: 0 } : { x: 0, y: 0, z: 0 };

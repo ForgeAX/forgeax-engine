@@ -26,16 +26,22 @@ import type {
   KernelBackendKind,
   KernelCullParams,
   KernelCullSummary,
+  KernelLumenRuntimeStats,
   KernelMeshDesc,
   KernelMeshVertexStreamDesc,
   KernelOwnedAssetApi,
   KernelRtCullConfig,
   KernelSceneCulling,
   KernelSceneLightModifierIds,
+  KernelSkinnedRtStats,
+  KernelSurfaceCacheStats,
   PendingFrameSubmission,
 } from '../contract.js';
 import {
+  EMPTY_KERNEL_SKINNED_RT_STATS,
+  EMPTY_KERNEL_SURFACE_CACHE_STATS,
   encodeRtCullConfigPairs,
+  isSurfaceCacheAtlasOversubscribed,
   pendingFrameSubmission,
   TEXTURE_FORMAT_R64_UINT,
 } from '../contract.js';
@@ -480,13 +486,53 @@ export interface NativeThreadStats {
   readonly rayQuery?: boolean;
   readonly shaderF16?: boolean;
   readonly textureAtomic64?: boolean;
+  readonly float16StorageLoadMask?: number;
   readonly maxBlasPrimitiveCount?: number;
   readonly maxBlasGeometryCount?: number;
   readonly maxTlasInstanceCount?: number;
   readonly rtBlasCount?: number;
   readonly rtCompactedBlasCount?: number;
   readonly rtTlasInstanceCount?: number;
+  readonly rtFarFieldInstanceCount?: number;
   readonly rtTriangleCount?: number;
+  readonly surfaceCache?: KernelSurfaceCacheStats;
+  readonly skinnedRt?: KernelSkinnedRtStats;
+}
+
+/** Projects `NativeThreadStats` into the portable `KernelLumenRuntimeStats` contract. */
+export function toKernelLumenRuntimeStats(stats: NativeThreadStats): KernelLumenRuntimeStats {
+  const rawSc = stats.surfaceCache;
+  const totalTexels = rawSc?.totalTexels ?? 0;
+  const occupiedTexels = rawSc?.occupiedTexels ?? 0;
+  const atlasOccupancy =
+    rawSc?.atlasOccupancy ?? (totalTexels > 0 ? occupiedTexels / totalTexels : 0);
+  const downgradedCards = rawSc?.downgradedCards ?? 0;
+  const evictedPages = rawSc?.evictedPages ?? 0;
+  const surfaceCache: KernelSurfaceCacheStats =
+    rawSc === undefined
+      ? EMPTY_KERNEL_SURFACE_CACHE_STATS
+      : {
+          ...rawSc,
+          atlasOccupancy,
+          oversubscribed:
+            rawSc.oversubscribed ||
+            isSurfaceCacheAtlasOversubscribed({
+              atlasOccupancy,
+              downgradedCards,
+              evictedPages,
+            }),
+        };
+  const skinnedRt: KernelSkinnedRtStats = stats.skinnedRt ?? EMPTY_KERNEL_SKINNED_RT_STATS;
+  return {
+    rayQuery: stats.rayQuery === true,
+    rtBlasCount: stats.rtBlasCount ?? 0,
+    rtCompactedBlasCount: stats.rtCompactedBlasCount ?? 0,
+    rtTlasInstanceCount: stats.rtTlasInstanceCount ?? 0,
+    rtFarFieldInstanceCount: stats.rtFarFieldInstanceCount ?? 0,
+    rtTriangleCount: stats.rtTriangleCount ?? 0,
+    surfaceCache,
+    skinnedRt,
+  };
 }
 
 export interface NativeAddonHandle {
@@ -1293,7 +1339,15 @@ export class NativeRenderKernel {
   readonly supportsForwardExtras: boolean;
   readonly supportsExtendedLighting: boolean;
   private sceneAccelSupported = false;
-  private deviceCaps = { textureAtomic64: false, uniformShadowGather: false };
+  private deviceCaps = {
+    textureAtomic64: false,
+    float16StorageLoadMask: 0,
+    textureCompressionBc: false,
+    textureCompressionEtc2: false,
+    textureCompressionAstc: false,
+    timestampPeriodNs: undefined as number | undefined,
+    uniformShadowGather: false,
+  };
   private specializeOpaquePbr = false;
   private enabledShaderF16 = false;
   get supportsShaderF16(): boolean {
@@ -2073,6 +2127,31 @@ export class NativeRenderKernel {
       : false;
   }
 
+  get textureCompressionBc(): boolean {
+    return this.deviceCaps.textureCompressionBc;
+  }
+  get textureCompressionEtc2(): boolean {
+    return this.deviceCaps.textureCompressionEtc2;
+  }
+  get textureCompressionAstc(): boolean {
+    return this.deviceCaps.textureCompressionAstc;
+  }
+  timestampPeriodNanoseconds(): number | undefined {
+    return this.deviceCaps.timestampPeriodNs;
+  }
+
+  get supportsR16FloatStorageLoad(): boolean {
+    return (this.deviceCaps.float16StorageLoadMask & 1) !== 0;
+  }
+
+  get supportsRg16FloatStorageLoad(): boolean {
+    return (this.deviceCaps.float16StorageLoadMask & 2) !== 0;
+  }
+
+  get supportsRgba16FloatStorageLoad(): boolean {
+    return (this.deviceCaps.float16StorageLoadMask & 4) !== 0;
+  }
+
   get supportsTextureAtomic64(): boolean {
     return this.deviceCaps.textureAtomic64;
   }
@@ -2092,6 +2171,13 @@ export class NativeRenderKernel {
       this.sceneAccelSupported = stats?.rayQuery === true;
       this.enabledShaderF16 = stats?.shaderF16 === true;
       this.deviceCaps.textureAtomic64 = stats?.textureAtomic64 === true;
+      this.deviceCaps.float16StorageLoadMask = stats?.float16StorageLoadMask ?? 0;
+      this.deviceCaps.textureCompressionBc = stats?.textureCompressionBc === true;
+      this.deviceCaps.textureCompressionEtc2 = stats?.textureCompressionEtc2 === true;
+      this.deviceCaps.textureCompressionAstc = stats?.textureCompressionAstc === true;
+      this.deviceCaps.timestampPeriodNs = stats?.timestampQuery
+        ? stats.timestampPeriodNs
+        : undefined;
       // The GL adapter reports GL_VERSION. Only ES 3.1+ and desktop GL 4+
       // expose textureGather as a core operation.
       this.deviceCaps.uniformShadowGather =
@@ -2106,6 +2192,11 @@ export class NativeRenderKernel {
     } catch {
       this.sceneAccelSupported = false;
       this.deviceCaps.textureAtomic64 = false;
+      this.deviceCaps.float16StorageLoadMask = 0;
+      this.deviceCaps.textureCompressionBc = false;
+      this.deviceCaps.textureCompressionEtc2 = false;
+      this.deviceCaps.textureCompressionAstc = false;
+      this.deviceCaps.timestampPeriodNs = undefined;
       this.deviceCaps.uniformShadowGather = false;
       this.specializeOpaquePbr = false;
       this.enabledShaderF16 = false;
@@ -2203,6 +2294,11 @@ export class NativeRenderKernel {
 
   getThreadStats(): Result<NativeThreadStats, KernelError> {
     return this.wrap('getThreadStats', () => this.handle.stats());
+  }
+
+  getLumenRuntimeStats(): KernelLumenRuntimeStats | undefined {
+    const res = this.getThreadStats();
+    return res.ok ? toKernelLumenRuntimeStats(res.value) : undefined;
   }
 
   supportsPrimitiveIndex(): boolean {

@@ -1,10 +1,26 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { readMutationEpoch, routeWorldError } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
-import * as K from '@forgeax/engine-render-kernel';
 import {
+  buildEditorAssistanceSourceFrame,
+  computeOitAndSubsurfaceSyncState,
   type EcsLumenAutowireConfig,
+  type EditorAssistanceOverlayFeatureHandle,
+  type EditorAssistanceSourceFrame,
+  freezeSubmittedEditorAssistanceFrame,
+  type KernelAmbientOcclusionInput,
+  type KernelAutowireComponents,
+  type KernelAutowireHostAdapter,
+  KernelAutowireSync,
+  KernelEditorAssistanceController,
+  KernelEnvSync,
+  type KernelError,
+  type KernelMeshAttributeWindowLike,
   lumenOptionsFromStandardGi,
+  type OitCompositeKernelFeatureHandle,
+  type Result,
+  type OitSubsurfaceSyncState as RK_OitSubsurfaceSyncState,
+  type SubsurfaceScatterKernelFeatureHandle,
   standardGiFromLumenConfig,
 } from '@forgeax/engine-render-kernel';
 import { Children, GlobalTransform, Transform } from '@forgeax/engine-scene';
@@ -31,11 +47,11 @@ export {
 export { collectProjectedDecalInputs } from '../features/plan';
 export type { EcsLumenAutowireConfig };
 export { lumenOptionsFromStandardGi, standardGiFromLumenConfig };
-export type EcsAmbientOcclusionInput = K.KernelAmbientOcclusionInput;
-export type EcsAutowireHostAdapter = K.KernelAutowireHostAdapter<World>;
-export type OitSubsurfaceSyncState = K.OitSubsurfaceSyncState;
+export type EcsAmbientOcclusionInput = KernelAmbientOcclusionInput;
+export type EcsAutowireHostAdapter = KernelAutowireHostAdapter<World>;
+export type OitSubsurfaceSyncState = RK_OitSubsurfaceSyncState;
 
-const AUTOWIRE_COMPS: K.KernelAutowireComponents = {
+const AUTOWIRE_COMPS: KernelAutowireComponents = {
   AmbientOcclusion,
   Atmosphere: comp.Atmosphere,
   Camera: camC.Camera,
@@ -55,20 +71,22 @@ const AUTOWIRE_COMPS: K.KernelAutowireComponents = {
   getActiveCameraEntity: (w) => getActiveCamera(w as World)?.entity,
   onLightShaftError: (world, error) =>
     routeWorldError(world as World, error, { systemName: 'KernelRenderHost.light-shafts' }),
+  getWorldRead: (w) => (w as World)[worldRead],
 };
 
-export class EcsAutowireSync extends K.KernelAutowireSync<World> {
+export class EcsAutowireSync extends KernelAutowireSync<World> {
   constructor(cfg?: EcsLumenAutowireConfig, defaultAerialQuality: 'rgb' | 'fast' = 'rgb') {
     super(AUTOWIRE_COMPS, cfg, defaultAerialQuality);
   }
 }
 
-export class EcsEnvSync extends K.KernelEnvSync {
+export class EcsEnvSync extends KernelEnvSync {
   constructor() {
     super({
       Skylight: comp.Skylight,
       SkyboxBackground: comp.SkyboxBackground,
       Atmosphere: comp.Atmosphere,
+      getWorldRead: (w) => (w as World)[worldRead],
     });
   }
 }
@@ -76,12 +94,14 @@ export class EcsEnvSync extends K.KernelEnvSync {
 export function createOitSubsurfaceFeatureSyncer(
   bridge: EcsSceneBridge<World>,
   getHandles: () => {
-    readonly subsurface?: K.SubsurfaceScatterKernelFeatureHandle | undefined;
-    readonly oit?: K.OitCompositeKernelFeatureHandle | undefined;
+    readonly subsurface?: SubsurfaceScatterKernelFeatureHandle | undefined;
+    readonly oit?: OitCompositeKernelFeatureHandle | undefined;
     readonly r16floatRenderable: boolean;
   },
   onState?: (s: OitSubsurfaceSyncState) => void,
 ): EcsFeatureSyncer<World> {
+  let warnedMissingOit = false;
+  let warnedMissingSss = false;
   return {
     id: 'render.oit-subsurface',
     order: 200,
@@ -115,18 +135,30 @@ export function createOitSubsurfaceFeatureSyncer(
         }
       }
       const profiles = cache.collectSubsurfaceProfiles(ctx.world, mats);
+      if (wantsOit && !h.oit && !warnedMissingOit) {
+        warnedMissingOit = true;
+        console.warn(
+          '[forgeax/render] TRANSPARENCY_WEIGHTED_BLENDED requested but oitPlugin is not installed; falling back to sorted transparency (install oitPlugin from @forgeax/engine/render-kernel/plugins/oit).',
+        );
+      }
+      if (profiles.length > 0 && !h.subsurface && !warnedMissingSss) {
+        warnedMissingSss = true;
+        console.warn(
+          '[forgeax/render] Subsurface material detected but sssPlugin is not installed; subsurface scattering stays inactive (install sssPlugin from @forgeax/engine/render-kernel/plugins/sss).',
+        );
+      }
       bridge.syncSubsurfaceProfileSlots(
         ctx.world,
         profiles.map((p) => p.key),
       );
       onState?.(
-        K.computeOitAndSubsurfaceSyncState({
+        computeOitAndSubsurfaceSyncState({
           profiles,
           transparentFacts,
           wantsOit,
           r16: h.r16floatRenderable,
-          setSubsurface: (p) => h.subsurface?.setParams(p as never),
-          setOit: (p) => h.oit?.setState(p),
+          setSubsurface: h.subsurface ? (p) => h.subsurface?.setParams(p as never) : undefined,
+          setOit: h.oit ? (p) => h.oit?.setState(p) : undefined,
         }),
       );
       cache.retainHandles(mats);
@@ -137,9 +169,9 @@ export function createOitSubsurfaceFeatureSyncer(
 function extractEcsEditorAssistance(
   world: World,
   fallbackCam?: EntityHandle,
-): K.EditorAssistanceSourceFrame<EntityHandle> | undefined {
+): EditorAssistanceSourceFrame<EntityHandle> | undefined {
   const res = worldRenderResources(world);
-  return K.buildEditorAssistanceSourceFrame<EntityHandle>({
+  return buildEditorAssistanceSourceFrame<EntityHandle>({
     input: readEditorAssistanceSource(world),
     fallbackCam,
     sourceIdentity: world.identity,
@@ -162,12 +194,12 @@ function extractEcsEditorAssistance(
 }
 
 export class EcsEditorAssistanceSync {
-  private readonly ctrl = new K.KernelEditorAssistanceController<EntityHandle>();
+  private readonly ctrl = new KernelEditorAssistanceController<EntityHandle>();
   constructor(
     private readonly getAttrWin: (
       m: MeshAsset,
       k: string,
-    ) => K.KernelMeshAttributeWindowLike | undefined,
+    ) => KernelMeshAttributeWindowLike | undefined,
   ) {}
   setPublishedSource = (src: unknown, res?: (h: number, rev?: number) => MeshAsset | undefined) =>
     this.ctrl.setPublishedSource(src, res);
@@ -176,7 +208,7 @@ export class EcsEditorAssistanceSync {
   sync(
     world: World,
     host: {
-      enableEditorAssistance: () => K.Result<K.EditorAssistanceOverlayFeatureHandle, K.KernelError>;
+      enableEditorAssistance: () => Result<EditorAssistanceOverlayFeatureHandle, KernelError>;
       setFeatureEnabled: (n: string, e: boolean) => boolean;
     },
     input: {
@@ -200,7 +232,7 @@ export class EcsEditorAssistanceSync {
       getAttrWin: this.getAttrWin,
       host,
       ...input,
-      freezeSubmitted: K.freezeSubmittedEditorAssistanceFrame,
+      freezeSubmitted: freezeSubmittedEditorAssistanceFrame,
     });
   }
 }

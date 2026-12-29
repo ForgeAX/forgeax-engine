@@ -20,7 +20,7 @@
 // source as ancestorTitles[0]. Top-level imports merged + deduped.
 // Path adjustment: src/__tests__/ -> test/ means ../X -> ../src/X, ./X -> ../src/__tests__/X.
 
-import { describe, expect, it, test, expectTypeOf, beforeAll } from 'vitest';
+import { describe, expect, it, test, expectTypeOf } from 'vitest';
 import type { BindGroupLayoutDescriptor } from '@forgeax/engine-types';
 import { checkBindGroupOverflow } from '../src/compare-param-schema.js';
 import { compileShader, generateParameterModule } from '../src/index.js';
@@ -29,6 +29,7 @@ import { detectCycle } from '../src/module-path.js';
 import { scanDefineConflicts } from '../src/conditionals.js';
 import { mapWasmError } from '../src/compile.js';
 import * as compilerModule from '../src/index.js';
+import { entryImports, readSrc } from './standard-test-composition.js';
 import { REFLECTION_FIXTURES } from '../src/__tests__/reflection.fixtures.js';
 import {
   compileFailed,
@@ -1084,54 +1085,8 @@ describe.each(REFLECTION_FIXTURES)('reflection oracle: $name', (fixture) => {
 // silently ignores unrecognised directives, so #pragma variant_axis lines are
 // compile-neutral; the #ifdef branches are the surface under test.
 //
-// Physically, @forgeax/engine-shader-compiler is a devDependency (test-only);
-// the production dist grep gates (check-shader-no-naga-in-dist) only scan
-// packages/shader/dist, where this import chain is absent.
-
-// node:* are accessed via `await import(varId)` (vite-ignore) -- the
-// established cross-package pattern in ibl-modules-parse.test.ts -- so
-// the shader tsconfig keeps `types: ["@webgpu/types"]` without pulling in
-// `@types/node` (which would regress unrelated brand-type narrowing).
-//
-// @forgeax/engine-shader-compiler is likewise imported via a string variable
-// to avoid a typecheck dependency on the build-time compiler's .d.ts
-// (the shader package's tsconfig references only types + rhi).
-
-
-interface NodeFs {
-  readFileSync: (p: string, enc: string) => string;
-}
-interface NodePath {
-  resolve: (...parts: string[]) => string;
-  dirname: (p: string) => string;
-}
-interface NodeUrl {
-  fileURLToPath: (u: string) => string;
-}
-
-interface CompileResultValue {
-  wgsl: string;
-}
-
-interface CompileResultOk {
-  ok: true;
-  readonly value: CompileResultValue;
-}
-interface CompileResultErr {
-  ok: false;
-  readonly error: { message: string };
-}
-type CompileResult = CompileResultOk | CompileResultErr;
-
-// biome-ignore lint/suspicious/noExplicitAny: dynamic import type
-type CompileFn = (source: string, options: any) => Promise<CompileResult>;
-
-let compileShader!: CompileFn;
-let readSrc!: (file: string) => string;
-
-// Import map bundles -- lazily initialised in beforeAll.
-let PBR_ENTRY_IMPORTS!: Record<string, string>;
-let UNLIT_ENTRY_IMPORTS!: Record<string, string>;
+// Exercise the package export alongside the source-based compiler tests above.
+const { compileShader } = await import('@forgeax/engine-shader-compiler');
 
 const GENERATED_STANDARD_INTERFACE = generateParameterModule(DEFAULT_STANDARD_PBR_PARAM_SCHEMA, {
   includeResources: false,
@@ -1143,144 +1098,6 @@ const PRAGMA_RE = /^\s*#pragma\s+(?!material_slot\b)\S.*$/gm;
 function stripPragmas(source: string): string {
   return source.replace(PRAGMA_RE, '');
 }
-
-beforeAll(async () => {
-  const fsId = 'node:fs';
-  const pathId = 'node:path';
-  const urlId = 'node:url';
-  const compilerId = '@forgeax/engine-shader-compiler';
-
-  const fs = (await import(/* @vite-ignore */ fsId)) as NodeFs;
-  const path = (await import(/* @vite-ignore */ pathId)) as NodePath;
-  const url = (await import(/* @vite-ignore */ urlId)) as NodeUrl;
-
-  const here = url.fileURLToPath(import.meta.url);
-  const srcDir = path.resolve(path.dirname(here), '..', '..', 'shader', 'src');
-  readSrc = (file: string) => fs.readFileSync(`${srcDir}/${file}`, 'utf8');
-
-  const mod = (await import(/* @vite-ignore */ compilerId)) as { compileShader: CompileFn };
-  compileShader = mod.compileShader;
-
-  // Shared import bundles (transitively closed).
-  const IBL_SHARED = readSrc('ibl-shared.wgsl');
-  const BRDF = readSrc('brdf.wgsl');
-  const PBR_TEMPORAL = readSrc('pbr-temporal.wgsl');
-  const TBN = readSrc('tbn.wgsl');
-  const LIGHTING_DIRECTIONAL = readSrc('lighting-directional.wgsl');
-  const LIGHTING_PUNCTUAL = readSrc('lighting-punctual.wgsl');
-  const LIGHTING_ATTENUATION = readSrc('lighting-attenuation.wgsl');
-  const IBL_SAMPLING = readSrc('ibl-sampling.wgsl');
-  const COMMON = readSrc('common.wgsl');
-  const SCENE_TEMPORAL = readSrc('scene-temporal.wgsl');
-  // Standard lit and skinned consumers share one cluster module. Keep this
-  // fixture on the canonical source/import path so the compiler contract
-  // cannot drift back to the removed HDRP-only owner.
-  const STANDARD_CLUSTER = readSrc('standard-cluster.wgsl');
-  // feat-20260612-point-light-shadows-urp-hdrp M2 / T-M2-1 (plan-strategy D-4):
-  // lighting-directional.wgsl now imports forgeax_pbr::shadow_pcf (shared PCF core).
-  const SHADOW_PCF = readSrc('shadow-pcf.wgsl');
-
-  PBR_ENTRY_IMPORTS = {
-    'forgeax_geometry::tangent_frame32': readSrc('tangent-frame32.wgsl'),
-    'forgeax_material::displacement': readSrc('standard-displacement.wgsl'),
-    'forgeax_material::texture_coordinates': readSrc('texture-coordinates.wgsl'),
-    'forgeax_material::terrain_vertex': readSrc('terrain-vertex.wgsl'),
-    'forgeax_material::terrain_layer_sampling': readSrc('terrain-layer-sampling.wgsl'),
-    'forgeax_material::terrain_surface': readSrc('terrain-surface.wgsl'),
-    'forgeax_material::standard_surface': readSrc('standard-surface.wgsl'),
-    'forgeax_clipping::planes': readSrc('clipping.wgsl'),
-    'forgeax_view::common': COMMON,
-    forgeax_scene_temporal: SCENE_TEMPORAL,
-    'forgeax_view::fog': readSrc('fog.wgsl'),
-    'forgeax_view::atmosphere': readSrc('view-atmosphere.wgsl'),
-    'forgeax_atmosphere::table_access': readSrc('atmosphere-table-access.wgsl'),
-    'forgeax_atmosphere::optics': readSrc('atmosphere-optics.wgsl'),
-    'forgeax_atmosphere::visibility': readSrc('atmosphere-visibility.wgsl'),
-    'forgeax_atmosphere::coordinates': readSrc('atmosphere-coordinates.wgsl'),
-    'forgeax_atmosphere::sampling': readSrc('atmosphere-sampling.wgsl'),
-    'forgeax_cloud::layer': readSrc('cloud.wgsl'),
-    'forgeax_cloud::geometry': readSrc('cloud/geometry.wgsl'),
-    'forgeax_cloud::shadow': readSrc('cloud/shadow.wgsl'),
-    'forgeax_pbr::brdf': BRDF,
-    'forgeax_pbr::specular_aa': readSrc('specular-aa.wgsl'),
-    'forgeax_material::fragment_output': readSrc('material/fragment-output.wgsl'),
-    'forgeax_view::tone_mapping': readSrc('tone-mapping.wgsl'),
-    'forgeax_view::output_encoding': readSrc('output-encoding.wgsl'),
-    'forgeax_material::alpha_hash': readSrc('alpha-hash.wgsl'),
-    'forgeax_material::oit': readSrc('oit.wgsl'),
-    'forgeax_shadow::surface': readSrc('shadow-surface.wgsl'),
-    'forgeax_pbr::temporal': PBR_TEMPORAL,
-    'forgeax_pbr::ibl_shared': IBL_SHARED,
-    'forgeax_pbr::pmrem': readSrc('ibl-pmrem.wgsl'),
-    'forgeax_pbr::ibl_sampling': IBL_SAMPLING,
-    'forgeax_pbr::tbn': TBN,
-    'forgeax_pbr::lighting_directional': LIGHTING_DIRECTIONAL,
-    'forgeax_pbr::lighting_punctual': LIGHTING_PUNCTUAL,
-    'forgeax_pbr::sky_sh_polynomial': readSrc('sky-sh-polynomial.wgsl'),
-    'forgeax_pbr::standard_lighting': readSrc('standard-lighting.wgsl'),
-    'forgeax_pbr::gbuffer': readSrc('standard-gbuffer.wgsl'),
-    'forgeax_pbr::gbuffer_output': readSrc('standard-gbuffer-output.wgsl'),
-    'forgeax_ssr::forward': readSrc('ssr-forward.wgsl'),
-    'forgeax_pbr::planar_reflection': readSrc('planar-reflection.wgsl'),
-    'forgeax_depth_pyramid::sample': readSrc('depth-pyramid-sample.wgsl'),
-    'forgeax_ssr::ray': readSrc('ssr-ray.wgsl'),
-    'forgeax_pbr::lighting_spot_modifiers': readSrc('lighting-spot-modifiers.wgsl'),
-    'forgeax_pbr::lighting_light_function': readSrc('lighting-light-function.wgsl'),
-    'forgeax_pbr::lighting_ies_profile': readSrc('lighting-ies-profile.wgsl'),
-    'forgeax_pbr::lighting_rect_area': readSrc('lighting-rect-area.wgsl'),
-    'forgeax_pbr::lighting_attenuation': LIGHTING_ATTENUATION,
-    'forgeax_pbr::lighting_spot_projector': readSrc('lighting-spot-projector.wgsl'),
-    'forgeax_standard::cluster_texture_data': readSrc('cluster-texture-data.wgsl'),
-    'forgeax_standard::cluster': STANDARD_CLUSTER,
-    'forgeax_standard::cluster_layout': readSrc('standard-cluster-layout.wgsl'),
-    'forgeax_pbr::shadow_pcf': SHADOW_PCF,
-    'forgeax_skin::task': readSrc('skin-task.wgsl'),
-    'forgeax_pbr::clearcoat': readSrc('material/physical/clearcoat.wgsl'),
-    'forgeax_pbr::anisotropy': readSrc('material/physical/anisotropy.wgsl'),
-    'forgeax_pbr::sheen': readSrc('material/physical/sheen.wgsl'),
-    'forgeax_material::thin_translucent': readSrc('thin-translucent.wgsl'),
-    'forgeax_pbr::iridescence': readSrc('material/physical/iridescence.wgsl'),
-    'forgeax_material::surface_v1': readSrc('surface_v1.wgsl'),
-    'forgeax_material::water_waves': fs.readFileSync(path.resolve(path.dirname(here), '..', '..', 'water', 'src', 'shaders', 'water-waves.wgsl'), 'utf8'),
-    'forgeax_material::surface_sampling': readSrc('surface-sampling.wgsl'),
-    'forgeax_material::default_standard_surface': readSrc('default_standard_surface.wgsl'),
-    'forgeax_material::standard_physical_inputs': readSrc('material/standard-physical-inputs.wgsl'),
-    'forgeax_material::standard_raster_surface': readSrc('material/standard-raster-surface.wgsl'),
-    'forgeax_material::standard_surface_maps': readSrc('material/standard-surface-maps.wgsl'),
-    'forgeax_material::slot::surface': readSrc('default_standard_surface.wgsl').replace(
-      /^\s*#define_import_path\s+[^\n]+/m,
-      '#define_import_path forgeax_material::slot::surface',
-    ),
-  };
-
-  UNLIT_ENTRY_IMPORTS = {
-    'forgeax_clipping::planes': readSrc('clipping.wgsl'),
-    'forgeax_pbr::gbuffer': readSrc('standard-gbuffer.wgsl'),
-    'forgeax_material::fragment_output': readSrc('material/fragment-output.wgsl'),
-    'forgeax_material::texture_coordinates': readSrc('texture-coordinates.wgsl'),
-    'forgeax_view::tone_mapping': readSrc('tone-mapping.wgsl'),
-    'forgeax_view::output_encoding': readSrc('output-encoding.wgsl'),
-    'forgeax_material::alpha_hash': readSrc('alpha-hash.wgsl'),
-    'forgeax_material::oit': readSrc('oit.wgsl'),
-    'forgeax_shadow::surface': readSrc('shadow-surface.wgsl'),
-    'forgeax_depth_pyramid::sample': readSrc('depth-pyramid-sample.wgsl'),
-    'forgeax_skin::task': readSrc('skin-task.wgsl'),
-    'forgeax_view::common': COMMON,
-    forgeax_scene_temporal: SCENE_TEMPORAL,
-    'forgeax_view::fog': readSrc('fog.wgsl'),
-    'forgeax_view::atmosphere': readSrc('view-atmosphere.wgsl'),
-    'forgeax_cloud::layer': readSrc('cloud.wgsl'),
-    'forgeax_cloud::geometry': readSrc('cloud/geometry.wgsl'),
-    'forgeax_cloud::shadow': readSrc('cloud/shadow.wgsl'),
-    'forgeax_standard::cluster_texture_data': readSrc('cluster-texture-data.wgsl'),
-    'forgeax_atmosphere::table_access': readSrc('atmosphere-table-access.wgsl'),
-    'forgeax_atmosphere::optics': readSrc('atmosphere-optics.wgsl'),
-    'forgeax_pbr::shadow_pcf': readSrc('shadow-pcf.wgsl'),
-    'forgeax_atmosphere::visibility': readSrc('atmosphere-visibility.wgsl'),
-    'forgeax_atmosphere::coordinates': readSrc('atmosphere-coordinates.wgsl'),
-    'forgeax_atmosphere::sampling': readSrc('atmosphere-sampling.wgsl'),
-  };
-});
 
 // ============================================================================
 // w3 -- AC-04: dual-path compose for common.wgsl
@@ -1308,7 +1125,7 @@ describe('w3 AC-04 -- common.wgsl #ifdef STORAGE_BUFFER_AVAILABLE dual-path comp
     const entry = readSrc('default-standard-pbr.wgsl');
     const r = await compileShader(entry, {
       id: 'forgeax::default-standard-pbr',
-      imports: PBR_ENTRY_IMPORTS,
+      imports: entryImports(entry),
       defines: STORAGE_AVAILABLE_DEFINES,
       generatedParameters: GENERATED_STANDARD_INTERFACE,
     });
@@ -1323,7 +1140,7 @@ describe('w3 AC-04 -- common.wgsl #ifdef STORAGE_BUFFER_AVAILABLE dual-path comp
     const entry = readSrc('default-standard-pbr.wgsl');
     const r = await compileShader(entry, {
       id: 'forgeax::default-standard-pbr',
-      imports: PBR_ENTRY_IMPORTS,
+      imports: entryImports(entry),
       defines: STORAGE_UNAVAILABLE_DEFINES,
       generatedParameters: GENERATED_STANDARD_INTERFACE,
     });
@@ -1353,7 +1170,7 @@ describe('w4 AC-08 -- three entry shaders uniform variant (STORAGE_BUFFER_AVAILA
     const entry = readSrc('default-standard-pbr.wgsl');
     const r = await compileShader(entry, {
       id: 'forgeax::default-standard-pbr',
-      imports: PBR_ENTRY_IMPORTS,
+      imports: entryImports(entry),
       defines: UNIFORM_DEFINES,
       generatedParameters: GENERATED_STANDARD_INTERFACE,
     });
@@ -1372,7 +1189,7 @@ describe('w4 AC-08 -- three entry shaders uniform variant (STORAGE_BUFFER_AVAILA
     const entry = stripPragmas(skinSource);
     const r = await compileShader(entry, {
       id: 'forgeax::pbr-skin',
-      imports: PBR_ENTRY_IMPORTS,
+      imports: entryImports(entry),
       defines: UNIFORM_DEFINES,
       generatedParameters: GENERATED_STANDARD_INTERFACE,
     });
@@ -1386,7 +1203,7 @@ describe('w4 AC-08 -- three entry shaders uniform variant (STORAGE_BUFFER_AVAILA
     const entry = stripPragmas(readSrc('unlit.wgsl'));
     const r = await compileShader(entry, {
       id: 'forgeax::unlit',
-      imports: UNLIT_ENTRY_IMPORTS,
+      imports: entryImports(entry),
       defines: UNIFORM_DEFINES,
     });
     expect(r.ok, `unlit uniform compose failed: ${r.ok ? '' : r.error.message}`).toBe(true);
@@ -1402,11 +1219,12 @@ describe('w4 AC-08 -- three entry shaders uniform variant (STORAGE_BUFFER_AVAILA
 describe('standard clustered projector composition', () => {
   it('keeps both projector resource layouts compilable across extension capability pairs', async () => {
     const cluster = readSrc('standard-cluster.wgsl');
+    const imports = entryImports(cluster);
     for (const extendedLighting of [false, true]) {
       for (const projector of [false, true]) {
         const result = await compileShader(cluster, {
           id: `forgeax_standard::cluster#extended=${extendedLighting},projector=${projector}`,
-          imports: PBR_ENTRY_IMPORTS,
+          imports,
           defines: {
             CLUSTER_FORWARD_AVAILABLE: true,
             EXTENDED_LIGHTING_AVAILABLE: extendedLighting,
@@ -1437,7 +1255,7 @@ describe('standard clustered projector composition', () => {
 
     const textureVariant = await compileShader(cluster, {
       id: 'forgeax_standard::cluster#texture-transport',
-      imports: PBR_ENTRY_IMPORTS,
+      imports,
       defines: {
         CLUSTER_FORWARD_AVAILABLE: true,
         EXTENDED_LIGHTING_AVAILABLE: false,

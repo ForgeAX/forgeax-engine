@@ -182,6 +182,19 @@ export interface AppWater {
  * hatches stay discoverable for the RHI debugging path (charter P1 -- not
  * default noise, but reachable when the AI user scrolls the type).
  */
+/** Optional runtime plugin capabilities controlled by callers or build closure. */
+export interface AppOptionalPlugins {
+  readonly audio?: boolean;
+  readonly animation?: boolean;
+  readonly input?: boolean;
+  readonly gamepad?: boolean;
+  readonly physics?: boolean;
+  readonly terrain?: boolean;
+  readonly water?: boolean;
+  readonly ui?: boolean;
+  readonly videoBridge?: boolean;
+}
+
 export interface CreateAppOptions extends InputAttachOptions {
   /** Project configuration, resolved before sizing, worker selection or native construction. */
   readonly configuration?: import('./configuration').EngineConfigurationDefinition;
@@ -215,6 +228,10 @@ export interface CreateAppOptions extends InputAttachOptions {
    * or `'core'` (minimal core without animation/audio presets).
    */
   readonly profile?: 'full' | 'core';
+  /** Explicitly enable or omit optional runtime plugins; omitted properties keep defaults. */
+  readonly optionalPlugins?: AppOptionalPlugins;
+  /** Optional animation plugins injected by DevKit or explicit callers. */
+  readonly animationPlugins?: readonly Plugin[];
   /** Program definitions owned by this realm's existing asset provider. */
   readonly pluginPrograms?: PluginPrograms;
   /** Opt-in producer; construct realm-bound hosts/imports inside an execution bootstrap when used. */
@@ -223,6 +240,12 @@ export interface CreateAppOptions extends InputAttachOptions {
   readonly assetRuntimeBinding?: RuntimeAssetBinding;
   /** Producer-owned render features forwarded to the renderer unchanged. */
   readonly features?: readonly RenderFeature<unknown>[];
+  /** Demand-driven pure-ESM Cordis render plugins installed on the renderer slot host. */
+  readonly renderPlugins?: NonNullable<
+    import('@forgeax/engine-runtime').CreateKernelCompatRendererOptions['renderPlugins']
+  >;
+  /** Target capability set used to prune unsupported plugins (no `'ray-query'` on browser/WeChat). */
+  readonly targetCapabilities?: readonly import('@forgeax/engine-plugin/core').TargetCapability[];
   /** Water for this App; with `execution`, the execution bootstrap returns it instead. */
   readonly water?: AppWater;
   /** Standard profile forwarded to the single renderer-owned pipeline. */

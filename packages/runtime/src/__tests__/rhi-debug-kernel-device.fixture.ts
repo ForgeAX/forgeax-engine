@@ -8,6 +8,7 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   attachGpuDeviceRecorder,
   buildFrameModel,
@@ -59,7 +60,7 @@ async function captureKernelJournalTape(
   if (!decoded.ok) throw new Error(decoded.reason);
   let recorder: RecorderAttachment | undefined;
   let pending: ReturnType<RecorderAttachment['captureFrame']> | undefined;
-  const loaded = await loadKernelWasmModule();
+  const loaded = await loadKernelWasmModule('webgpu');
   if (!loaded.ok) throw new Error(loaded.reason);
   const replayed = await reexecuteKernelJournal(
     loaded.module as WasmWgpuKernelModule,
@@ -186,6 +187,7 @@ export async function verifyKernelDeviceCapture(
   const surface =
     renderBackend === 'webgpu' ? (canvas?.getContext('webgpu') ?? undefined) : undefined;
   const created = await createKernelCompatRenderer(canvas, {
+    renderPlugins: [standard3dBrowserPlugin()],
     deviceOwner: 'kernel',
     renderBackend,
     width: SIZE,

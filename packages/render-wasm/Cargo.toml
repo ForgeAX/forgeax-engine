@@ -14,22 +14,46 @@ license = "Apache-2.0"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["full"]
+full = ["webgpu", "webgl2", "shader-composer"]
+webgpu = [
+    "dep:forgeax-render-kernel-core",
+    "dep:forgeax-render-kernel-wgpu",
+    "forgeax-render-kernel-wgpu/wasm-webgpu",
+    "dep:wgpu",
+    "wgpu/webgpu",
+    "dep:wasm-bindgen-futures",
+    "dep:web-sys",
+]
+webgl2 = [
+    "dep:forgeax-render-kernel-core",
+    "dep:forgeax-render-kernel-wgpu",
+    "forgeax-render-kernel-wgpu/wasm-webgl",
+    "dep:wgpu",
+    "wgpu/webgl",
+    "wgpu/wgsl",
+    "dep:wasm-bindgen-futures",
+    "dep:web-sys",
+]
+shader-composer = ["dep:naga", "dep:naga_oil"]
+
 [dependencies]
-forgeax-render-kernel-core = { path = "../render-kernel/rust/crates/kernel-core" }
-forgeax-render-kernel-wgpu = { path = "../render-kernel/rust/crates/kernel-wgpu", features = ["wasm-webgl", "wasm-webgpu"] }
-wgpu = { version = "=30.0.1", path = "../../third_party/wgpu/wgpu", default-features = false, features = ["webgl", "webgpu", "wgsl", "serde"] }
+forgeax-render-kernel-core = { path = "../render-kernel/rust/crates/kernel-core", optional = true }
+forgeax-render-kernel-wgpu = { path = "../render-kernel/rust/crates/kernel-wgpu", optional = true }
+wgpu = { version = "=30.0.1", path = "../../third_party/wgpu/wgpu", default-features = false, features = ["serde"], optional = true }
 # glsl-in serves translate_glsl_stage alone; composition and reflection stay WGSL.
-naga = { version = "=30.0.1", path = "../../third_party/wgpu/naga", features = ["wgsl-in", "wgsl-out", "glsl-in", "serialize"] }
+naga = { version = "=30.0.1", path = "../../third_party/wgpu/naga", features = ["wgsl-in", "wgsl-out", "glsl-in", "serialize"], optional = true }
 # Disable naga_oil's own GLSL composition and test-shader defaults in the merged WASM payload.
-naga_oil = { version = "0.23", default-features = false }
+naga_oil = { version = "0.23", default-features = false, optional = true }
 wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
+wasm-bindgen-futures = { version = "0.4", optional = true }
 js-sys = "0.3"
 console_error_panic_hook = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-wasm-bindgen = "0.6"
-web-sys = { version = "0.3", features = ["HtmlCanvasElement", "HtmlImageElement", "HtmlVideoElement", "ImageBitmap", "ImageData", "OffscreenCanvas", "VideoFrame", "Event", "EventTarget", "console"] }
+web-sys = { version = "0.3", features = ["HtmlCanvasElement", "HtmlImageElement", "HtmlVideoElement", "ImageBitmap", "ImageData", "OffscreenCanvas", "VideoFrame", "Event", "EventTarget", "console"], optional = true }
 
 [patch.crates-io]
 naga = { path = "../../third_party/wgpu/naga" }

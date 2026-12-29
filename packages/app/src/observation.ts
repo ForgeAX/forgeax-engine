@@ -1,7 +1,7 @@
 import { defineSystem, type EntityHandle, Update, type World } from '@forgeax/engine-ecs';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { INPUT_SNAPSHOT_RESOURCE_KEY, InputFrameStartScan } from '@forgeax/engine-input';
-import { quat } from '@forgeax/engine-math';
+import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import type { CameraExposure } from '@forgeax/engine-render';
 import {
   CAMERA_PROJECTION_ORTHOGRAPHIC,
@@ -9,6 +9,7 @@ import {
   Camera,
   cameraExposureColumns,
   cameraExposureFromColumns,
+  DynamicResolution,
   getActiveCamera,
   MeshFilter,
   type RenderSceneBounds,
@@ -46,6 +47,61 @@ export function rotateObservationCamera(
   const orientation = quat.rotateAxis(quat.create(), current, [0, 1, 0], -movementX * 0.003);
   quat.rotateAxis(orientation, orientation, [1, 0, 0], -movementY * 0.003);
   return orientation;
+}
+
+function rotateVec3ByQuat(
+  v: readonly [number, number, number],
+  q: ArrayLike<number>,
+): [number, number, number] {
+  const qx = q[0] ?? 0;
+  const qy = q[1] ?? 0;
+  const qz = q[2] ?? 0;
+  const qw = q[3] ?? 1;
+  const tx = 2 * (qy * v[2] - qz * v[1]);
+  const ty = 2 * (qz * v[0] - qx * v[2]);
+  const tz = 2 * (qx * v[1] - qy * v[0]);
+  return [
+    v[0] + qw * tx + (qy * tz - qz * ty),
+    v[1] + qw * ty + (qz * tx - qx * tz),
+    v[2] + qw * tz + (qx * ty - qy * tx),
+  ];
+}
+
+function resolveFocusBackDirection(
+  pos: ArrayLike<number>,
+  q: ArrayLike<number>,
+): [number, number, number] {
+  const qx = q[0] ?? 0;
+  const qy = q[1] ?? 0;
+  const qz = q[2] ?? 0;
+  const posLen = Math.hypot(pos[0] ?? 0, pos[1] ?? 0, pos[2] ?? 0);
+  const rotLen = Math.hypot(qx, qy, qz);
+  // Preserve default +Z pull-back when the camera is still at the untouched identity pose.
+  if (posLen < 1e-6 && rotLen < 1e-6) return [0, 0, 1];
+  const raw = rotateVec3ByQuat([0, 0, 1], q);
+  const rawLen = Math.hypot(raw[0], raw[1], raw[2]);
+  if (!(rawLen > 1e-6)) return [0, 0, 1];
+  const bx = raw[0] / rawLen;
+  const by = raw[1] / rawLen;
+  const bz = raw[2] / rawLen;
+  const fallbackElevationRad = (18 * Math.PI) / 180;
+  const levelThreshold = Math.sin((5 * Math.PI) / 180);
+  const horiz = Math.hypot(bx, bz);
+  if (horiz < 0.05) {
+    const upWorld = rotateVec3ByQuat([0, 1, 0], q);
+    const upHoriz = Math.hypot(upWorld[0], upWorld[2]);
+    const hx = upHoriz > 1e-4 ? upWorld[0] / upHoriz : 0;
+    const hz = upHoriz > 1e-4 ? upWorld[2] / upHoriz : 1;
+    const cosE = Math.cos(fallbackElevationRad);
+    return [hx * cosE, Math.sin(fallbackElevationRad), hz * cosE];
+  }
+  if (Math.abs(by) < levelThreshold) {
+    const hx = bx / horiz;
+    const hz = bz / horiz;
+    const cosE = Math.cos(fallbackElevationRad);
+    return [hx * cosE, Math.sin(fallbackElevationRad), hz * cosE];
+  }
+  return [bx, by, bz];
 }
 
 function finiteVector(value: unknown, length: number): number[] | undefined {
@@ -289,14 +345,79 @@ export function createAppObservation(
     return json as Record<string, unknown>;
   };
 
+  const decomposeUsableWorldMatrix = (
+    worldMatrix: Parameters<typeof mat4.decompose>[3],
+    localTransform: { readonly pos: ArrayLike<number>; readonly quat: ArrayLike<number> },
+  ): Record<string, unknown> | undefined => {
+    if (worldMatrix.length < 16) return undefined;
+    let nonZero = false;
+    let isIdentity = true;
+    for (let i = 0; i < 16; i += 1) {
+      const m = worldMatrix[i] ?? 0;
+      if (m !== 0) nonZero = true;
+      const expected = i % 5 === 0 ? 1 : 0;
+      if (Math.abs(m - expected) > 1e-6) isIdentity = false;
+    }
+    const localMoved =
+      Math.hypot(
+        localTransform.pos[0] ?? 0,
+        localTransform.pos[1] ?? 0,
+        localTransform.pos[2] ?? 0,
+      ) > 1e-6 ||
+      Math.hypot(
+        localTransform.quat[0] ?? 0,
+        localTransform.quat[1] ?? 0,
+        localTransform.quat[2] ?? 0,
+      ) > 1e-6;
+    if (!nonZero || (isIdentity && localMoved)) return undefined;
+    const pos = vec3.create();
+    const rot = quat.create();
+    const scale = vec3.create();
+    mat4.decompose(pos, rot, scale, worldMatrix);
+    const values = [
+      pos[0],
+      pos[1],
+      pos[2],
+      rot[0],
+      rot[1],
+      rot[2],
+      rot[3],
+      scale[0],
+      scale[1],
+      scale[2],
+    ];
+    if (!values.every(Number.isFinite)) return undefined;
+    return {
+      pos: [pos[0], pos[1], pos[2]],
+      quat: [rot[0], rot[1], rot[2], rot[3]],
+      scale: [scale[0], scale[1], scale[2]],
+    };
+  };
+
   const transformValue = (entity: EntityHandle): Record<string, unknown> => {
     const value = world.get(entity, Transform);
     if (!value.ok) throw new Error('live-camera-invalid-entity: entity has no Transform');
+    const gt = world.get(entity, GlobalTransform);
+    const decomposed = gt.ok ? decomposeUsableWorldMatrix(gt.value.world, value.value) : undefined;
+    if (decomposed !== undefined) return decomposed;
     return {
       pos: Array.from(value.value.pos),
       quat: Array.from(value.value.quat),
       scale: Array.from(value.value.scale),
     };
+  };
+
+  const syncDynamicResolution = (source: EntityHandle, target: EntityHandle) => {
+    const drs = world.get(source, DynamicResolution);
+    if (!drs.ok) return;
+    const data = jsonValue(drs.value);
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      if (world.get(target, DynamicResolution).ok) {
+        world.set(target, DynamicResolution, data as never).unwrap();
+      } else {
+        world.addComponent(target, { component: DynamicResolution, data: data as never }).unwrap();
+      }
+    }
   };
 
   /**
@@ -314,6 +435,7 @@ export function createAppObservation(
         gameCameraEntity = source;
         world.set(observationEntity, Camera, cameraValue(source) as never).unwrap();
         world.set(observationEntity, Transform, transformValue(source) as never).unwrap();
+        syncDynamicResolution(source, observationEntity);
       }
       setActiveCamera(world, observationEntity, gameCameraEntity);
       return observationEntity;
@@ -324,6 +446,7 @@ export function createAppObservation(
         { component: Transform, data: transformValue(source) as never },
       )
       .unwrap();
+    syncDynamicResolution(source, observationEntity);
     setActiveCamera(world, observationEntity, gameCameraEntity);
     return observationEntity;
   };
@@ -418,6 +541,42 @@ export function createAppObservation(
       },
     };
   };
+  const hasCameraPoseOrLensEdit = (
+    candidate: Record<string, unknown>,
+    transform: Record<string, unknown> | undefined,
+    projection: unknown,
+    patch: Record<string, unknown>,
+  ): boolean =>
+    projection !== undefined ||
+    Object.keys(patch).length > 0 ||
+    candidate.camera !== undefined ||
+    candidate.position !== undefined ||
+    candidate.target !== undefined ||
+    candidate.rotation !== undefined ||
+    candidate.quat !== undefined ||
+    transform !== undefined;
+
+  const resolveCameraOrientation = (
+    candidate: Record<string, unknown>,
+    transform: Record<string, unknown> | undefined,
+    position: number[],
+  ) => {
+    const explicit =
+      finiteVector(transform?.quat, 4) ??
+      finiteVector(candidate.rotation, 4) ??
+      finiteVector(candidate.quat, 4);
+    if (explicit !== undefined) return explicit;
+    const target = finiteVector(candidate.target, 3);
+    if (target === undefined) return undefined;
+    const up = finiteVector(candidate.up, 3) ?? [0, 1, 0];
+    return quat.fromLookAt(
+      quat.create(),
+      position as [number, number, number],
+      target as [number, number, number],
+      up as [number, number, number],
+    );
+  };
+
   const setCamera = (value: unknown): unknown => {
     if (value === null || typeof value !== 'object')
       throw new TypeError('camera.set expects an object');
@@ -437,42 +596,25 @@ export function createAppObservation(
         : undefined;
     const { projection, patch } = parseCameraLensPatch(candidate.lens, candidate.exposure);
     const observed = acquire(entity);
-    // UE 5.9 FSceneView::bCameraCut parity: every observation camera teleport/cut bumps
-    // Camera.historyVersion so temporal features (TSR/TAA/SSR/GTAO) flush pre-cut history
-    // and resurrection snapshots instead of reprojecting the prior camera onto the new view.
-    // When restoring a full saved snapshot (e.g. abortCameraInteraction), preserve its
-    // explicit camera.historyVersion so rollback restores the exact saved state (still
-    // changing the version token whenever prior draft edits incremented it).
     const prevCamera = world.get(observed, Camera).unwrap();
-    const nextHistoryVersion = resolveObservationHistoryVersion(
-      candidate.camera,
-      prevCamera.historyVersion,
-    );
-    world
-      .set(observed, Camera, {
-        ...(projection === undefined ? {} : { projection }),
-        ...patch,
-        historyVersion: nextHistoryVersion,
-      } as never)
-      .unwrap();
+    if (hasCameraPoseOrLensEdit(candidate, transform, projection, patch)) {
+      const nextHistoryVersion = resolveObservationHistoryVersion(
+        candidate.camera,
+        prevCamera.historyVersion,
+      );
+      world
+        .set(observed, Camera, {
+          ...(projection === undefined ? {} : { projection }),
+          ...patch,
+          historyVersion: nextHistoryVersion,
+        } as never)
+        .unwrap();
+    }
     const position =
       finiteVector(candidate.position, 3) ??
       finiteVector(transform?.pos, 3) ??
       Array.from(world.get(observed, Transform).unwrap().pos);
-    const target = finiteVector(candidate.target, 3);
-    const up = finiteVector(candidate.up, 3);
-    const orientation =
-      finiteVector(transform?.quat, 4) ??
-      finiteVector(candidate.rotation, 4) ??
-      finiteVector(candidate.quat, 4) ??
-      (target !== undefined
-        ? quat.fromLookAt(
-            quat.create(),
-            position as [number, number, number],
-            target as [number, number, number],
-            (up ?? [0, 1, 0]) as [number, number, number],
-          )
-        : undefined);
+    const orientation = resolveCameraOrientation(candidate, transform, position);
     const scale = finiteVector(transform?.scale, 3);
     world
       .set(observed, Transform, {
@@ -575,10 +717,12 @@ export function createAppObservation(
           })
           .unwrap();
       }
+      const currentTransform = world.get(observed, Transform).unwrap();
+      const backDir = resolveFocusBackDirection(currentTransform.pos, currentTransform.quat);
       const position = (finiteVector(candidate.position, 3) ?? [
-        targetPosition[0] ?? 0,
-        targetPosition[1] ?? 0,
-        (targetPosition[2] ?? 0) + distance,
+        (targetPosition[0] ?? 0) + backDir[0] * distance,
+        (targetPosition[1] ?? 0) + backDir[1] * distance,
+        (targetPosition[2] ?? 0) + backDir[2] * distance,
       ]) as [number, number, number];
       const up = (finiteVector(candidate.up, 3) ?? [0, 1, 0]) as [number, number, number];
       const orientation = quat.fromLookAt(

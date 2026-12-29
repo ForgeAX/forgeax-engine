@@ -90,9 +90,10 @@ fn sp_sample_rc_final_rad(probe_idx: u32, dir: vec3<f32>) -> vec3<f32> {
   let pool_shift = u_rc.params2.w;
   let pool_coord = vec2<f32>(f32(probe_idx & (pool_w - 1u)), f32(probe_idx >> pool_shift));
   let oct_res = f32(u_rc.params0.w);
-  let border_res = u_rc.params3.y; // 18.0
+  let border_res = u_rc.params3.y; // oct_res + 2 * RC_FINAL_RAD_BORDER
+  let border = max((border_res - oct_res) * 0.5, 1.0);
   let oct_uv = sp_equi_area_encode(dir);
-  let f = pool_coord * border_res + vec2<f32>(1.0) + oct_uv * oct_res - vec2<f32>(0.5);
+  let f = pool_coord * border_res + vec2<f32>(border) + oct_uv * oct_res - vec2<f32>(0.5);
   let dims = vec2<i32>(textureDimensions(t_rc_final_rad, 0));
   let max_px = dims - vec2<i32>(1);
   let base = vec2<i32>(floor(f));

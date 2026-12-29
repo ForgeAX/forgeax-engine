@@ -14,7 +14,8 @@ __FX_TPL_0__
   var n = geom_n;
 __FX_TPL_10__
   let normal_spread = __FX_TPL_13__;
-  var roughness = clamp(specularAntiAliasedRoughness(max(u_mat.pbr_params.x * mr_tex.g * split_roughness, 0.045), normal_spread), 0.045, 1.0);
+  var authored_roughness = saturate(u_mat.pbr_params.x * mr_tex.g * split_roughness);
+  var roughness = clamp(specularAntiAliasedRoughness(max(authored_roughness, 0.045), normal_spread), 0.045, 1.0);
   var metallic = saturate(u_mat.pbr_params.y * mr_tex.b * split_metallic);
   var ao = mix(1.0, occ_sample, u_mat.emissive_occ.w);
   var emissive = u_mat.emissive_occ.rgb * emissive_tex;

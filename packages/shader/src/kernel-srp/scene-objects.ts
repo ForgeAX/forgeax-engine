@@ -18,10 +18,11 @@ import {
   OBJ_FLAG_TRANSPARENT,
   OBJ_FLAG_VISIBLE,
   type SceneDeltaWriter,
+  type SceneInstancedBatchInput,
   type SceneTransformRow,
   type UpsertObjectInput,
 } from './scene-delta.js';
-import { ChangedShadowBoundsTracker } from './shadow-cache.js';
+import { aabbIntersectsFrustum, ChangedShadowBoundsTracker } from './shadow-cache.js';
 
 export function quantizeDistSqU16(dx: number, dy: number, dz: number): number {
   return (f32ToBits(dx * dx + dy * dy + dz * dz) >>> 15) & 0xffff;
@@ -302,6 +303,9 @@ export type SceneObjectRecord = {
     /** Untranslated model origin while a single ECS view owns this row. */
     rebasedAt?: number | undefined;
     absoluteOrigin?: [number, number, number] | undefined;
+    /** undefined for a plain row, null for a batch without a conservative aggregate. */
+    instanceShadowMin?: readonly [number, number, number] | null | undefined;
+    instanceShadowMax?: readonly [number, number, number] | null | undefined;
     baseQueue?: number | undefined;
     stamp: number;
     skinned: boolean;
@@ -331,6 +335,63 @@ function copyWorldIfChanged(row: SceneTransformRow, src: ArrayLike<number>): boo
     }
   }
   return false;
+}
+
+export interface MutableTranslucencyCountAccumulator {
+  standardTransparentCount: number;
+  waterSlwCount: number;
+  trackedStandardTotal: number;
+  trackedWaterSlwTotal: number;
+  standardTransparentConservative: boolean;
+  waterSlwConservative: boolean;
+}
+
+function isRowBoundsVisibleInFrustum(row: SceneObjectRecord, planes24: Float32Array): boolean {
+  const lMin = row.instanceShadowMin ?? row.localBoundsMin;
+  const lMax = row.instanceShadowMax ?? row.localBoundsMax;
+  if (lMin[0] > lMax[0] || lMin[1] > lMax[1] || lMin[2] > lMax[2]) return true;
+  const w = row.world;
+  const off = row.offset;
+  const cx = 0.5 * (lMin[0] + lMax[0]);
+  const cy = 0.5 * (lMin[1] + lMax[1]);
+  const cz = 0.5 * (lMin[2] + lMax[2]);
+  const ex = 0.5 * (lMax[0] - lMin[0]);
+  const ey = 0.5 * (lMax[1] - lMin[1]);
+  const ez = 0.5 * (lMax[2] - lMin[2]);
+  const m0 = w[off] as number;
+  const m1 = w[off + 1] as number;
+  const m2 = w[off + 2] as number;
+  const m4 = w[off + 4] as number;
+  const m5 = w[off + 5] as number;
+  const m6 = w[off + 6] as number;
+  const m8 = w[off + 8] as number;
+  const m9 = w[off + 9] as number;
+  const m10 = w[off + 10] as number;
+  const wcx = m0 * cx + m4 * cy + m8 * cz + (w[off + 12] as number);
+  const wcy = m1 * cx + m5 * cy + m9 * cz + (w[off + 13] as number);
+  const wcz = m2 * cx + m6 * cy + m10 * cz + (w[off + 14] as number);
+  const wex = Math.abs(m0) * ex + Math.abs(m4) * ey + Math.abs(m8) * ez;
+  const wey = Math.abs(m1) * ex + Math.abs(m5) * ey + Math.abs(m9) * ez;
+  const wez = Math.abs(m2) * ex + Math.abs(m6) * ey + Math.abs(m10) * ez;
+  if (
+    !Number.isFinite(wcx) ||
+    !Number.isFinite(wcy) ||
+    !Number.isFinite(wcz) ||
+    !Number.isFinite(wex) ||
+    !Number.isFinite(wey) ||
+    !Number.isFinite(wez)
+  ) {
+    return true;
+  }
+  return aabbIntersectsFrustum(
+    wcx - wex,
+    wcy - wey,
+    wcz - wez,
+    wcx + wex,
+    wcy + wey,
+    wcz + wez,
+    planes24,
+  );
 }
 
 /** Tracks the admitted entity rows for both full and incremental kernel scene publication. */
@@ -371,6 +432,8 @@ export class KernelSceneObjects {
   private readonly allocateIdFn: (() => RenderObjectId) | undefined;
   private readonly onRemoveFn: ((id: RenderObjectId) => void) | undefined;
   private beforeClearShadowCastersFn: ((objects: KernelSceneObjects) => void) | undefined;
+  private readonly skinnedCasters = new Set<SceneObjectRecord>();
+  private readonly transparentRows = new Set<SceneObjectRecord>();
   transparent = 0;
   waterSlw = 0;
   skinned = 0;
@@ -419,13 +482,17 @@ export class KernelSceneObjects {
   clear(): void {
     if (
       this.beforeClearShadowCastersFn !== undefined &&
-      this.staticShadowCasters + this.dynamicShadowCasters > 0
+      (this.staticShadowCasters + this.dynamicShadowCasters > 0 ||
+        this.staticShadowChanges.hasChanges ||
+        this.dynamicShadowChanges.hasChanges)
     ) {
       this.beforeClearShadowCastersFn(this);
     }
     this.begin();
     this.rows.clear();
     this.byObjectId.clear();
+    this.skinnedCasters.clear();
+    this.transparentRows.clear();
     this.denseRows.length = 0;
     this.matrices.clear();
     this.nextId = 1;
@@ -551,22 +618,63 @@ export class KernelSceneObjects {
 
   private recordShadowBounds(row: SceneObjectRecord, isStatic: boolean): void {
     const tracker = isStatic ? this.staticShadowChanges : this.dynamicShadowChanges;
-    tracker.recordTransformedBox(row.localBoundsMin, row.localBoundsMax, row.world, row.offset);
+    if (row.instanceShadowMin === null || row.instanceShadowMax === null) {
+      tracker.markUnbounded();
+      return;
+    }
+    tracker.recordTransformedBox(
+      row.instanceShadowMin ?? row.localBoundsMin,
+      row.instanceShadowMax ?? row.localBoundsMax,
+      row.world,
+      row.offset,
+    );
+  }
+
+  /** A partition may already have replaced the row's culling box. Keep its last published
+   * corners separately, including when instances only move within the padded box. */
+  recordInstanceBatch(row: SceneObjectRecord | undefined, batch: SceneInstancedBatchInput): void {
+    if (!row) {
+      this.staticShadowChanges.markUnbounded();
+      this.dynamicShadowChanges.markUnbounded();
+      return;
+    }
+    const casts = (row.objFlags & VISIBLE_SHADOW_CASTER) === VISIBLE_SHADOW_CASTER;
+    const fixed = (row.objFlags & OBJ_FLAG_STATIC) !== 0;
+    if (casts) this.recordShadowBounds(row, fixed);
+    const bounds = batch.shadowBounds;
+    row.instanceShadowMin = bounds?.boundsMin ?? null;
+    row.instanceShadowMax = bounds?.boundsMax ?? null;
+    if (casts) this.recordShadowBounds(row, fixed);
+    if (batch.instanceCount <= 0) {
+      row.instanceShadowMin = undefined;
+      row.instanceShadowMax = undefined;
+    }
+  }
+
+  /** Fold the partition's pending edits into the owner before either consumer resets them. */
+  consumeShadowChanges(partition: KernelSceneObjects, retiring = false): void {
+    if (partition.staticShadowChanges.hasChanges) {
+      this.staticShadowChanges.mergeFrom(partition.staticShadowChanges);
+      partition.staticShadowChanges.reset();
+    }
+    if (partition.dynamicShadowChanges.hasChanges) {
+      this.dynamicShadowChanges.mergeFrom(partition.dynamicShadowChanges);
+      partition.dynamicShadowChanges.reset();
+    }
+    if (retiring) {
+      for (const row of partition.rows.values()) {
+        if ((row.objFlags & VISIBLE_SHADOW_CASTER) === VISIBLE_SHADOW_CASTER) {
+          this.recordShadowBounds(row, (row.objFlags & OBJ_FLAG_STATIC) !== 0);
+        }
+      }
+    }
   }
 
   /** Records world AABBs of active skinned shadow casters into `dynamicShadowChanges` (avoids full-layer VSM invalidation). */
   recordSkinnedShadowChanges(): void {
-    if (this.skinned === 0) return;
-    for (let i = 0; i < this.denseRows.length; i++) {
-      const row = this.denseRows[i];
-      if (row === undefined || !row.skinned) continue;
-      if ((row.objFlags & VISIBLE_SHADOW_CASTER) !== VISIBLE_SHADOW_CASTER) continue;
-      this.dynamicShadowChanges.recordTransformedBox(
-        row.localBoundsMin,
-        row.localBoundsMax,
-        row.world,
-        row.offset,
-      );
+    if (this.skinnedCasters.size === 0) return;
+    for (const row of this.skinnedCasters) {
+      this.recordShadowBounds(row, false);
     }
   }
 
@@ -830,6 +938,10 @@ export class KernelSceneObjects {
     for (const row of this.rows.values()) {
       const nextQ = resolveQueue(row);
       if (row.queue === nextQ) continue;
+      if ((row.objFlags & VISIBLE_TRANSPARENT) === VISIBLE_TRANSPARENT) {
+        if (row.queue === 2550) this.waterSlw -= 1;
+        if (nextQ === 2550) this.waterSlw += 1;
+      }
       row.queue = nextQ;
       this.upserts.push(row);
       changed = true;
@@ -854,10 +966,16 @@ export class KernelSceneObjects {
   private count(row: SceneObjectRecord, sign: number): void {
     if ((row.objFlags & VISIBLE_TRANSPARENT) === VISIBLE_TRANSPARENT) {
       this.transparent += sign;
+      if (sign > 0) this.transparentRows.add(row);
+      else this.transparentRows.delete(row);
       if (row.queue === 2550) this.waterSlw += sign;
     }
     if (row.skinned && (row.objFlags & OBJ_FLAG_RT_ONLY) === 0) this.skinned += sign;
     if ((row.objFlags & VISIBLE_SHADOW_CASTER) === VISIBLE_SHADOW_CASTER) {
+      if (row.skinned) {
+        if (sign > 0) this.skinnedCasters.add(row);
+        else this.skinnedCasters.delete(row);
+      }
       if ((row.objFlags & OBJ_FLAG_STATIC) !== 0) this.staticShadowCasters += sign;
       else this.dynamicShadowCasters += sign;
     }
@@ -872,10 +990,44 @@ export class KernelSceneObjects {
   }
 
   getEntityIdForObjectId(objectId: number): number | undefined {
-    for (const [entityId, row] of this.rows) {
-      if (row.objectId === objectId) return entityId;
+    return this.byObjectId.get(objectId)?.entityId;
+  }
+
+  updateRowTintByObjectId(
+    objectId: number,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+    writer: SceneDeltaWriter,
+  ): boolean {
+    const row = this.byObjectId.get(objectId);
+    if (row === undefined) return false;
+    const fr = Math.fround(r);
+    const fg = Math.fround(g);
+    const fb = Math.fround(b);
+    const fa = Math.fround(a);
+    const last = row.params;
+    if (last[0] === fr && last[1] === fg && last[2] === fb && last[3] === fa) {
+      return false;
     }
-    return undefined;
+    const alphaChanged = last[3] !== fa;
+    if (last === NO_DRAW_PARAMS) {
+      row.params = new Float32Array(8);
+    }
+    row.params[0] = fr;
+    row.params[1] = fg;
+    row.params[2] = fb;
+    row.params[3] = fa;
+    writer.setDrawParams([row.objectId], row.params, 1);
+    if (
+      alphaChanged &&
+      (row.objFlags & (VISIBLE_SHADOW_CASTER | OBJ_FLAG_MASKED)) ===
+        (VISIBLE_SHADOW_CASTER | OBJ_FLAG_MASKED)
+    ) {
+      this.recordShadowBounds(row, (row.objFlags & OBJ_FLAG_STATIC) !== 0);
+    }
+    return true;
   }
 
   remove(entityId: number): void {
@@ -903,6 +1055,8 @@ export class KernelSceneObjects {
     }
     this.rows.clear();
     this.byObjectId.clear();
+    this.skinnedCasters.clear();
+    this.transparentRows.clear();
     this.denseRows.length = 0;
     this.matrices.clear();
     this.transparent = 0;
@@ -916,6 +1070,44 @@ export class KernelSceneObjects {
     return this.byObjectId.get(objectId);
   }
 
+  /**
+   * Accumulates per-view visible standard-transparent vs Single-Layer Water (`queue === 2550`)
+   * counts over the tracked visible transparent subset (`O(T)` with `O(1)` empty fast path).
+   * Accounts for `instanceShadowMin/Max` aggregate instance bounds and unbounded batches (`null`).
+   */
+  accumulateVisibleTranslucencyCounts(
+    planes24: Float32Array,
+    layerMask: number,
+    out: MutableTranslucencyCountAccumulator,
+    isExternallyInstanced?: (entityId: number) => boolean,
+  ): void {
+    if (this.transparentRows.size === 0) return;
+    for (const row of this.transparentRows) {
+      const isWaterSlw = row.queue === 2550;
+      if (isWaterSlw) out.trackedWaterSlwTotal += 1;
+      else out.trackedStandardTotal += 1;
+      if ((row.layerMask & layerMask) === 0) continue;
+      const unboundedInstance =
+        row.instanceShadowMin === null ||
+        row.instanceShadowMax === null ||
+        isExternallyInstanced?.(row.entityId) === true;
+      const alwaysVisible =
+        unboundedInstance ||
+        row.skinned ||
+        row.skinSlot !== 0 ||
+        (row.objFlags & OBJ_FLAG_FRUSTUM_CULLED) === 0;
+      if (alwaysVisible || isRowBoundsVisibleInFrustum(row, planes24)) {
+        if (isWaterSlw) {
+          out.waterSlwCount += 1;
+          if (unboundedInstance) out.waterSlwConservative = true;
+        } else {
+          out.standardTransparentCount += 1;
+          if (unboundedInstance) out.standardTransparentConservative = true;
+        }
+      }
+    }
+  }
+
   /** Mirrored writes have already been submitted in render space. */
   private rememberRenderPosition(row: SceneObjectRecord): void {
     const origin = row.absoluteOrigin;
@@ -924,15 +1116,28 @@ export class KernelSceneObjects {
       origin[i] = (row.world[row.offset + 12 + i] ?? 0) - (this.viewOffset[i] ?? 0);
   }
 
-  mirrorWorldByObjectId(objectId: number, matrix: ArrayLike<number>): void {
+  mirrorWorldByObjectId(
+    objectId: number,
+    matrix: ArrayLike<number>,
+    writer?: SceneDeltaWriter,
+  ): void {
     const row = this.byObjectId.get(objectId);
     if (row === undefined) return;
+    const moved = worldMatrixDiffers(row, matrix);
     const isShadowCaster = (row.objFlags & VISIBLE_SHADOW_CASTER) === VISIBLE_SHADOW_CASTER;
-    const isStatic = (row.objFlags & OBJ_FLAG_STATIC) !== 0;
-    if (isShadowCaster) this.recordShadowBounds(row, isStatic);
+    const wasStatic = (row.objFlags & OBJ_FLAG_STATIC) !== 0;
+    if (isShadowCaster) this.recordShadowBounds(row, wasStatic);
     for (let k = 0; k < 16; k++) row.world[row.offset + k] = matrix[k] as number;
     this.rememberRenderPosition(row);
-    if (isShadowCaster) this.recordShadowBounds(row, isStatic);
+    let nextStatic = wasStatic;
+    if (wasStatic && moved) {
+      this.count(row, -1);
+      row.objFlags &= ~OBJ_FLAG_STATIC;
+      this.count(row, 1);
+      nextStatic = false;
+      writer?.upsertObjects([row]);
+    }
+    if (isShadowCaster) this.recordShadowBounds(row, nextStatic);
   }
 
   finishSnapshot(): void {

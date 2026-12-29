@@ -25,47 +25,50 @@ function isCurrentActionsWorkspace(root, env = process.env) {
   );
 }
 
-export function cleanRetiredModelingSubmoduleCheckout(root = process.cwd(), env = process.env) {
+function cleanRetiredSubmoduleCheckout(
+  submodulePath,
+  label,
+  root = process.cwd(),
+  env = process.env,
+) {
   if (!isCurrentActionsWorkspace(root, env)) return false;
 
   const repository = git(root, ['rev-parse', '--show-toplevel']);
   if (repository.status !== 0 || realpathSync(repository.stdout.trim()) !== realpathSync(root))
     return false;
 
-  const checkout = resolve(root, retiredModelingSubmodulePath);
+  const checkout = resolve(root, submodulePath);
   if (!existsSync(checkout) || lstatSync(checkout).isSymbolicLink()) return false;
   if (!inside(realpathSync(root), realpathSync(checkout))) return false;
 
-  const tracked = git(root, ['ls-files', '--error-unmatch', retiredModelingSubmodulePath]);
+  const tracked = git(root, ['ls-files', '--error-unmatch', submodulePath]);
   if (tracked.status === 0) {
-    const source = git(root, ['ls-tree', 'HEAD', '--', retiredModelingSubmodulePath]);
+    const source = git(root, ['ls-tree', 'HEAD', '--', submodulePath]);
     const metadata = resolve(checkout, '.git');
     if (source.status !== 0 || !source.stdout.startsWith('040000 tree ') || !existsSync(metadata))
       return false;
     // Git checkout preserves old submodule files when it replaces a gitlink with a tree.
     rmSync(metadata, { recursive: true, force: true });
-    const clean = git(root, ['clean', '-ffdx', '--', retiredModelingSubmodulePath]);
+    const clean = git(root, ['clean', '-ffdx', '--', submodulePath]);
     if (clean.status !== 0)
       throw new Error(
-        clean.stderr || clean.error?.message || 'Unable to clean stale Modeling files',
+        clean.stderr || clean.error?.message || `Unable to clean stale ${label} files`,
       );
   } else {
     rmSync(checkout, { recursive: true, force: true });
   }
-  const configured = git(root, [
-    'config',
-    '--local',
-    '--get',
-    `submodule.${retiredModelingSubmodulePath}.url`,
-  ]);
+  const configured = git(root, ['config', '--local', '--get', `submodule.${submodulePath}.url`]);
   if (configured.status === 0)
-    git(root, [
-      'config',
-      '--local',
-      '--remove-section',
-      `submodule.${retiredModelingSubmodulePath}`,
-    ]);
+    git(root, ['config', '--local', '--remove-section', `submodule.${submodulePath}`]);
   return true;
+}
+
+export function cleanRetiredModelingSubmoduleCheckout(root = process.cwd(), env = process.env) {
+  return cleanRetiredSubmoduleCheckout(retiredModelingSubmodulePath, 'Modeling', root, env);
+}
+
+export function cleanRetiredViewSubmoduleCheckout(root = process.cwd(), env = process.env) {
+  return cleanRetiredSubmoduleCheckout(viewPath, 'View', root, env);
 }
 
 function inside(parent, path) {
@@ -142,8 +145,18 @@ function pruneRetiredWorkspaceSubmodules(root) {
 export function preparePnpmWorkspace(root = process.cwd()) {
   if (cleanRetiredModelingSubmoduleCheckout(root))
     console.error('[pnpm-workspace] cleaned retired submodule files in packages/modeling');
+  if (cleanRetiredViewSubmoduleCheckout(root))
+    console.error('[pnpm-workspace] cleaned retired submodule files in tools/view');
   if (hasExpandedSource(root, viewPath, 'package.json'))
     return { path: viewPath, status: 'expanded' };
+  const entry = git(root, ['ls-tree', 'HEAD', '--', viewPath]);
+  if (entry.status === 0 && entry.stdout.startsWith('040000 tree ')) {
+    pruneRetiredWorkspaceSubmodules(root);
+    if (!existsSync(resolve(root, viewPath, 'package.json'))) {
+      throw new Error(`[pnpm-workspace] in-tree-source-missing: ${viewPath}/package.json`);
+    }
+    return { path: viewPath, status: 'in-tree' };
+  }
   const pin = git(root, ['rev-parse', `HEAD:${viewPath}`]);
   if (pin.status !== 0) {
     throw new Error(

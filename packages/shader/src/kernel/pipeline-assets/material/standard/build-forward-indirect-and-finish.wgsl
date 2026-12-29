@@ -14,11 +14,12 @@
       let _back_eqi = vec3<f32>(-_back_er.x, -_back_er.y, -_back_er.z);
       let _back_nt = 2.0 * cross(_back_eqi, -n);
       let _back_n_rot = -n + _back_er.w * _back_nt + cross(_back_eqi, _back_nt);
+      let _back_env_tint = max(vec3<f32>(1.0) + u_view.surface_mip_bias.yzw, vec3<f32>(0.0));
       var _back_env_raw: vec3<f32>;
       if (u_view.env_sky_sh[6].w > 0.5) {
-        _back_env_raw = forward_sky_irradiance(_back_n_rot, u_view.env_sky_sh) * _back_ibl_s;
+        _back_env_raw = forward_sky_irradiance(_back_n_rot, u_view.env_sky_sh) * _back_ibl_s * _back_env_tint;
       } else {
-        _back_env_raw = textureSampleLevel(t_env_cube, s_env_cube, _back_n_rot, u_view.env_meta.y).rgb * _back_ibl_s;
+        _back_env_raw = textureSampleLevel(t_env_cube, s_env_cube, _back_n_rot, u_view.env_meta.y).rgb * _back_ibl_s * _back_env_tint;
       }
       _back_irr = mix(_back_env_raw, _back_probe.rgb, _back_probe.w);
     }

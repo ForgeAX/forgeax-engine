@@ -136,4 +136,25 @@ describe('PipelineState completeness', () => {
     }
     expect(container.querySelector('[data-forgeax-work-index="2"]')).not.toBeNull();
   });
+
+  it('renders structured @group/@binding list, formatted Input Assembly, and GPU timing status', () => {
+    const { container } = render(<ViewerPanels model={model()} />);
+    fireEvent.click(container.querySelector('[data-forgeax-work-index="2"]') as HTMLElement);
+
+    const bindingsList = container.querySelector('[data-forgeax-binding-list="structured"]');
+    expect(bindingsList).not.toBeNull();
+    expect(bindingsList?.textContent).toContain('@group(2) @binding(1)');
+    expect(bindingsList?.textContent).toContain('texture:color');
+
+    const inputAssembly = container.querySelector('[data-forgeax-input-assembly="structured"]');
+    expect(inputAssembly).not.toBeNull();
+    expect(inputAssembly?.textContent).toContain('triangle-list');
+    expect(inputAssembly?.textContent).toContain('3');
+    expect(inputAssembly?.textContent).toContain('4');
+    // Must not dump raw JSON string in Input Assembly section.
+    expect(inputAssembly?.textContent).not.toContain('{"vertexCount"');
+
+    const gpuTiming = container.querySelector('[data-forgeax-gpu-timing]');
+    expect(gpuTiming).not.toBeNull();
+  });
 });

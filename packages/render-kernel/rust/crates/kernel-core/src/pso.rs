@@ -80,9 +80,10 @@ pub const RENDER_STATE_STENCIL_REF_SHIFT: u32 = 16;
 pub const RENDER_STATE_STENCIL_REF_MASK: u32 = 0xFF << 16;
 /// Bitmask of all planner-only metadata bits in `MaterialMeta::render_state_bits` that must be
 /// stripped before packing into `PsoKey` so pipeline cache slots never split on planner state.
-pub const RENDER_STATE_PLANNER_METADATA_MASK: u32 =
-    RENDER_STATE_SEEDED_EQUAL | RENDER_STATE_HAS_STENCIL_REF | RENDER_STATE_STENCIL_REF_MASK
-        | RENDER_STATE_PASS_VARIANT;
+pub const RENDER_STATE_PLANNER_METADATA_MASK: u32 = RENDER_STATE_SEEDED_EQUAL
+    | RENDER_STATE_HAS_STENCIL_REF
+    | RENDER_STATE_STENCIL_REF_MASK
+    | RENDER_STATE_PASS_VARIANT;
 /// Bitmask covering the 3-bit depth-compare encoding (bits 1..=2 and bit 7).
 pub const RENDER_STATE_DEPTH_COMPARE_MASK: u32 = (0x3 << 1) | RENDER_STATE_DEPTH_COMPARE_HI;
 
@@ -96,7 +97,10 @@ pub const fn pack_render_state_stencil_ref(stencil_ref: u8) -> u32 {
 #[inline]
 pub const fn unpack_render_state_stencil_ref(render_state_bits: u32) -> Option<u8> {
     if (render_state_bits & RENDER_STATE_HAS_STENCIL_REF) != 0 {
-        Some(((render_state_bits & RENDER_STATE_STENCIL_REF_MASK) >> RENDER_STATE_STENCIL_REF_SHIFT) as u8)
+        Some(
+            ((render_state_bits & RENDER_STATE_STENCIL_REF_MASK) >> RENDER_STATE_STENCIL_REF_SHIFT)
+                as u8,
+        )
     } else {
         None
     }
@@ -283,7 +287,7 @@ impl PsoTable {
     }
 }
 
-/// Canonical pre-seeded 8-bit `vertex_layout_id` values (`1..=9`) for Wave E 5-Stream & legacy layouts.
+/// Canonical pre-seeded 8-bit `vertex_layout_id` values (`1..=10`) for Wave E 5-Stream & legacy layouts.
 pub const VERTEX_LAYOUT_ID_LEGACY_STATIC_48: u8 = 1;
 pub const VERTEX_LAYOUT_ID_LEGACY_SKINNED_80: u8 = 2;
 pub const VERTEX_LAYOUT_ID_STATIC_PACKED_24: u8 = 3;
@@ -293,7 +297,8 @@ pub const VERTEX_LAYOUT_ID_SKINNED_PACKED_U16_40: u8 = 6;
 pub const VERTEX_LAYOUT_ID_DEPTH_POS_12: u8 = 7;
 pub const VERTEX_LAYOUT_ID_DEPTH_MASKED_20: u8 = 8;
 pub const VERTEX_LAYOUT_ID_SKINNED_DEPTH_24: u8 = 9;
-pub const VERTEX_LAYOUT_ID_DYNAMIC_FIRST: u8 = 10;
+pub const VERTEX_LAYOUT_ID_UNIFORM_SINGLE_WEIGHT_52: u8 = 10;
+pub const VERTEX_LAYOUT_ID_DYNAMIC_FIRST: u8 = 11;
 
 pub const CANONICAL_VERTEX_LAYOUT_SIGNATURES: &[(u8, &str)] = &[
     (
@@ -329,6 +334,10 @@ pub const CANONICAL_VERTEX_LAYOUT_SIGNATURES: &[(u8, &str)] = &[
         VERTEX_LAYOUT_ID_SKINNED_DEPTH_24,
         "skinned-depth-24:24:0@0:float32x3,4@12:uint16x4,5@20:unorm8x4",
     ),
+    (
+        VERTEX_LAYOUT_ID_UNIFORM_SINGLE_WEIGHT_52,
+        "uniform-single-weight-52:52:0@0:float32x3,1@12:float32x3,2@24:float32x2,3@32:float32x4,4@48:uint8x4",
+    ),
 ];
 
 /// Deterministic 64-bit FNV-1a digest for canonical vertex layout signature strings.
@@ -343,7 +352,7 @@ pub fn hash_vertex_layout_signature(signature: &str) -> u64 {
 }
 
 /// Projects arbitrary multi-stream vertex layout descriptors into the 8-bit `vertex_layout_id`
-/// (`1..=255`) field of `PsoKey`. Pre-seeds canonical IDs `1..=9` and assigns `10..=255` on demand.
+/// (`1..=255`) field of `PsoKey`. Pre-seeds canonical IDs `1..=10` and assigns `11..=255` on demand.
 #[derive(Clone)]
 pub struct VertexLayoutProjectionTable {
     by_signature: HashMap<String, u8>,
@@ -368,7 +377,9 @@ impl VertexLayoutProjectionTable {
         };
         for &(id, sig) in CANONICAL_VERTEX_LAYOUT_SIGNATURES {
             let owned = sig.to_owned();
-            table.by_digest.insert(hash_vertex_layout_signature(sig), id);
+            table
+                .by_digest
+                .insert(hash_vertex_layout_signature(sig), id);
             table.by_signature.insert(owned.clone(), id);
             table.signatures_by_id[id as usize] = Some(owned);
         }
@@ -376,7 +387,7 @@ impl VertexLayoutProjectionTable {
     }
 
     /// Returns the existing 8-bit `vertex_layout_id` for `signature` or allocates the next free ID
-    /// in `10..=255` (`None` only when all 255 non-zero slots are exhausted).
+    /// in `11..=255` (`None` only when all 255 non-zero slots are exhausted).
     pub fn project_or_register(&mut self, signature: &str) -> Option<u8> {
         let trimmed = signature.trim();
         if trimmed.is_empty() {
@@ -462,7 +473,15 @@ mod tests {
             | RENDER_STATE_PREMULTIPLIED_BLEND
             | RENDER_STATE_ALPHA_TO_COVERAGE
             | RENDER_STATE_FRONT_FACE_CW;
-        let key = PsoKey::pack(42, 3, 7, PASS_TAG_FORWARD_OPAQUE, LAYOUT_FAMILY_SCENE_4BGL, bits, 5);
+        let key = PsoKey::pack(
+            42,
+            3,
+            7,
+            PASS_TAG_FORWARD_OPAQUE,
+            LAYOUT_FAMILY_SCENE_4BGL,
+            bits,
+            5,
+        );
         let words = key.to_u32x4();
         assert_eq!(PsoKey::shader_program_id(words), 42);
         assert_eq!(PsoKey::vertex_layout_id(words), 3);
@@ -475,16 +494,22 @@ mod tests {
         assert_eq!(VIEW_UNIFORM_BYTES, 2048);
         assert_eq!(VIEW_UNIFORM_SLOT_STRIDE, 2048);
         let mut table = VertexLayoutProjectionTable::new();
-        assert_eq!(table.len(), 9);
+        assert_eq!(table.len(), 10);
         assert_eq!(
-            table.id_for_signature("static-packed-24:12:0@0:float32x3|8:2@0:float32x2|4:14@0:uint32"),
+            table.id_for_signature("uniform-single-weight-52:52:0@0:float32x3,1@12:float32x3,2@24:float32x2,3@32:float32x4,4@48:uint8x4"),
+            Some(VERTEX_LAYOUT_ID_UNIFORM_SINGLE_WEIGHT_52)
+        );
+        assert_eq!(
+            table.id_for_signature(
+                "static-packed-24:12:0@0:float32x3|8:2@0:float32x2|4:14@0:uint32"
+            ),
             Some(VERTEX_LAYOUT_ID_STATIC_PACKED_24)
         );
         assert_eq!(
             table.id_for_signature("skinned-packed-36:24:0@0:float32x3,4@12:uint16x4,5@20:unorm8x4|8:2@0:float32x2|4:14@0:uint32"),
             Some(VERTEX_LAYOUT_ID_SKINNED_PACKED_36)
         );
-        for idx in 10u16..=255u16 {
+        for idx in u16::from(VERTEX_LAYOUT_ID_DYNAMIC_FIRST)..=255u16 {
             let sig = format!("custom-layout-{idx}");
             let assigned = table.project_or_register(&sig);
             assert_eq!(assigned, Some(idx as u8));

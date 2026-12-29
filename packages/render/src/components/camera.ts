@@ -1,6 +1,7 @@
 import { defineComponent, type SchemaOf, type ShapeOf } from '@forgeax/engine-ecs';
 import {
   ANTIALIAS_INHERIT,
+  AUTO_EXPOSURE_DEFAULT_BIAS_EV,
   BLOOM_QUALITY_HIGH,
   buildCameraBasePod,
   CAMERA_EXPOSURE_MODE_MANUAL,
@@ -97,6 +98,8 @@ export const Camera = defineComponent('Camera', {
   aspect: { type: 'f32' },
   near: cf32(0.1),
   far: cf32(2000),
+  // Keep the finite culling range while using near / distance in the depth buffer.
+  infiniteFarPlane: cbool(false),
   projection: cf32(0),
   projectionOffset: { type: 'array<f32, 2>', default: new Float32Array([0, 0]) },
   left: cf32(-1),
@@ -107,28 +110,33 @@ export const Camera = defineComponent('Camera', {
   postEffects: { type: 'array<asset<material>>', default: [] },
   tonemap: cf32(TONEMAP_FILMIC),
   exposure: cf32(1.0),
-  // Raw Camera columns currently default to Manual / compensationEv=0 / rangeEv=[-8, 8]
-  // (distinct from reference new-project Histogram / +1.0 EV / [-10, 20] defaults).
-  // Opt into 64-bin Histogram Eye Adaptation via CAMERA_EXPOSURE_MODE_AUTO or
-  // perspective({ exposure: { kind: 'auto', ... } }) (which defaults compensationEv to +1.0 EV).
+  // Raw Camera columns default to Manual exposure with compensationEv=+1.0 EV and rangeEv=[-8, 8].
+  // Manual mode ignores compensationEv; opting into CAMERA_EXPOSURE_MODE_AUTO directly or via
+  // perspective({ exposure: { kind: 'auto', ... } }) shares the same +1.0 EV default bias.
   exposureMode: cf32(CAMERA_EXPOSURE_MODE_MANUAL),
-  compensationEv: cf32(0),
+  compensationEv: cf32(AUTO_EXPOSURE_DEFAULT_BIAS_EV),
   rangeEv: { type: 'array<f32, 2>', default: new Float32Array([-8, 8]) },
   rates: { type: 'array<f32, 2>', default: new Float32Array([3, 1]) },
   whitePoint: cf32(4.0),
+  outputGamma: cf32(0),
   temperature: cf32(6504),
   tint: cf32(0),
   colorLut: { type: 'asset<texture>', default: 0 as never },
   generatedColorLut: { type: 'asset<gpu-texture>', default: 0 as never },
   colorLutStrength: cf32(1),
   antialias: cf32(ANTIALIAS_INHERIT),
+  // -1 inherits the host settings. 0..3 select low, medium, high and epic.
+  tsrQuality: cf32(-1),
   taaFlickering: cf32(1),
   transparency: cf32(TRANSPARENCY_SORTED),
   historyVersion: cu32(0),
   bloom: cf32(0),
   bloomQuality: cf32(BLOOM_QUALITY_HIGH),
+  bloomGaussianTier: cf32(-1),
   bloomThreshold: cf32(-1),
-  bloomIntensity: cf32(0.5),
+  // Calibrated to the unthresholded Gaussian pyramid total energy (~0.0894 = 0.675 * 0.7951 / 6)
+  // so bare `bloom: BLOOM_ENABLED` gives natural highlight glow without full-screen haze.
+  bloomIntensity: cf32(0.09),
   bloomSmoothWidth: cf32(0.01),
   bloomRadius: cf32(0),
   target: { type: 'shared<RenderTarget>', simulationTransient: true },
@@ -146,7 +154,7 @@ type CameraCommonOpts = CameraBuilderCommonOpts<
   CameraPod['generatedColorLut']
 >;
 type CameraPerspectiveOpts = CameraCommonOpts &
-  Record<'fov' | 'aspect', number> & { autoAspect?: boolean };
+  Record<'fov' | 'aspect', number> & { autoAspect?: boolean; infiniteFarPlane?: boolean };
 type CameraOrthographicOpts = CameraCommonOpts &
   Record<'left' | 'right' | 'bottom' | 'top', number>;
 
@@ -164,6 +172,7 @@ export function perspective(opts: CameraPerspectiveOpts): CameraPod {
     fov: validateCameraPerspectiveFov(opts.fov),
     aspect: opts.aspect,
     projection: CAMERA_PROJECTION_PERSPECTIVE,
+    infiniteFarPlane: opts.infiniteFarPlane ?? false,
     ...(opts.autoAspect !== undefined ? { autoAspect: opts.autoAspect } : {}),
   };
 }

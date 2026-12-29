@@ -1,9 +1,9 @@
+import { DEBUG_DRAW_WGSL_ASSETS } from '../../kernel/wgsl-slices/debug-draw.js';
 // Immediate-Mode 3D Wireframe DebugDraw KernelRenderFeature on KernelRenderGraph:
 // Unified replacement for dual RHI vs kernel debug line paths.
 // Supports depth-tested (`less-equal` against shared `targets.sceneDepth`) and X-ray (`always`) modes
 // with zero per-frame JS allocations within capacity, across both Dawn WebGPU and Native Rust wgpu.
 
-import { PIPELINE_WGSL_ASSETS } from '../../kernel/index.js';
 import type {
   KernelAssetApi,
   KernelRenderFeature,
@@ -21,7 +21,7 @@ const KERNEL_VERTEX_LAYOUT_DEBUG_LINES: readonly GPUVertexBufferLayout[] = [
     ],
   },
 ];
-const WGSL_KERNEL_DEBUG_LINES = PIPELINE_WGSL_ASSETS['pbr/shared/debug-view-uniform'];
+const WGSL_KERNEL_DEBUG_LINES = DEBUG_DRAW_WGSL_ASSETS['pbr/shared/debug-view-uniform'];
 
 import type { KernelStandardPipelineFrame } from '../pipeline-types.js';
 

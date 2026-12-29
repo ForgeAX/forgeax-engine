@@ -1,59 +1,44 @@
 import * as shaderPkg from '@forgeax/engine-shader';
 import {
-  ATMOSPHERE_BACKGROUND_MSAA_WGSL,
-  ATMOSPHERE_BACKGROUND_WGSL,
-  ATMOSPHERE_LUTS_COMPUTE_WGSL,
-  ATMOSPHERE_LUTS_FRAGMENT_WGSL,
-  buildBakedFieldCompositeWgsl,
-  buildBakedFieldGatherWgsl,
-  buildBakedFieldUpsampleWgsl,
-  buildCapsuleShadowFallbackWgsl,
-  buildCapsuleShadowWgsl,
-  buildCoarseForwardSsaoWgsl,
-  buildDepthPyramidFirstLevelNdcWgsl,
   buildForwardDepthPrepassCustomWgsl,
   buildForwardDirectionalShadowRouteAWgsl,
   buildForwardScreenShadowReceiverWgsl,
-  buildFullDepthForwardSsaoUpsampleWgsl,
-  buildFullDepthForwardSsaoWgsl,
-  buildGtaoApplyWgsl,
-  buildGtaoDenoiseWgsl,
-  buildGtaoHorizonWgsl,
   buildKernel4BglCustomDeferredGbufferWgsl,
   buildKernel4BglCustomShadowCasterWgsl,
   buildKernel4BglCustomShadowWgsl,
   buildKernel4BglCustomSurfaceWgsl,
   buildKernelDeferredLightingWgsl,
-  buildMotionBlurGatherWgsl,
-  buildMotionBlurNeighborMaxWgsl,
-  buildMotionBlurTileMaxWgsl,
-  buildOcclusionCullWgsl,
-  buildPortableGlareWgsl,
-  buildPreOpaqueAtmosphereBackgroundWgsl,
+  kernelDebugLinesShader,
+  kernelFxaaShader,
+  stripUnsupportedForwardExtrasWgsl,
+  stripUnsupportedPointShadowCubeArrayWgsl,
+  WGSL_KERNEL_4BGL_PBR,
+} from '@forgeax/engine-shader';
+import { buildStandardMaterialCompanionPrograms } from '@forgeax/engine-shader/kernel-srp';
+import { buildPreOpaqueAtmosphereBackgroundWgsl } from '@forgeax/engine-shader/srp-atmosphere-sky';
+import {
+  buildBakedFieldCompositeWgsl,
+  buildBakedFieldGatherWgsl,
+  buildBakedFieldUpsampleWgsl,
+} from '@forgeax/engine-shader/srp-baked-field';
+import {
+  buildGtaoApplyWgsl,
+  buildGtaoDenoiseWgsl,
+  buildGtaoHorizonWgsl,
+  HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL,
+  HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL,
+} from '@forgeax/engine-shader/srp-gtao';
+import {
+  DEPTH_PYRAMID_REDUCE_BATCH4_COMPUTE_WGSL,
+  DEPTH_PYRAMID_SEED_BATCH_COMPUTE_WGSL,
+} from '@forgeax/engine-shader/srp-hzb';
+import { PLANAR_MIP_DOWNSAMPLE_WGSL } from '@forgeax/engine-shader/srp-planar-reflection';
+import {
   buildSsgiApplyWgsl,
   buildSsgiTemporalWgsl,
   buildSsgiTraceWgsl,
-  buildTaaResolveWgsl,
-  DEPTH_PYRAMID_NEXT_LEVEL_NDC_WGSL,
-  DEPTH_PYRAMID_SEED_MSAA_BINDING3_WGSL,
-  GTAO_DENOISE_H_WGSL,
-  GTAO_DENOISE_V_WGSL,
-  HDRP_SCREEN_GTAO_DEPTH_RASTER_WGSL,
-  HDRP_SCREEN_GTAO_NORMAL_COMPUTE_WGSL,
-  HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL,
-  HDRP_SCREEN_GTAO_RESOLVE_WGSL,
-  HDRP_SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL,
-  HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL,
-  HDRP_SCREEN_SSAO_FULL_NORMAL_UPSAMPLE_WGSL,
-  HDRP_SCREEN_SSAO_FULL_NORMAL_WGSL,
-  HDRP_SCREEN_SSAO_SETUP_DEPTH_WGSL,
-  HDRP_SCREEN_SSAO_SETUP_WGSL,
-  HDRP_SCREEN_SSAO_SMOOTH_WGSL,
-  kernelDebugLinesShader,
-  kernelFxaaShader,
-  OCCLUSION_STATISTICS_WGSL,
-  PIPELINE_WGSL_ASSETS,
-  PLANAR_MIP_DOWNSAMPLE_WGSL,
+} from '@forgeax/engine-shader/srp-ssgi';
+import {
   SSR_COMPOSE_COMPACT_WGSL,
   SSR_COMPOSE_FRAGMENT_COMPACT_WGSL,
   SSR_COMPOSE_FRAGMENT_WGSL,
@@ -64,18 +49,57 @@ import {
   SSR_TRACE_COMPACT_COMPUTE_WGSL,
   SSR_TRACE_FRAGMENT_COMPACT_WGSL,
   SSR_TRACE_FRAGMENT_WGSL,
-  stripUnsupportedForwardExtrasWgsl,
-  stripUnsupportedPointShadowCubeArrayWgsl,
+} from '@forgeax/engine-shader/srp-ssr';
+import { describe, expect, it } from 'vitest';
+import { withAtmosphereCloudShadowVisibility } from '../../../shader/src/kernel/features-wgsl/atmosphere-sky.js';
+import {
+  buildCapsuleShadowFallbackWgsl,
+  buildCapsuleShadowWgsl,
+} from '../../../shader/src/kernel/features-wgsl/capsule-shadow.js';
+import {
+  GTAO_DENOISE_H_WGSL,
+  GTAO_DENOISE_V_WGSL,
+} from '../../../shader/src/kernel/features-wgsl/gtao.js';
+import {
+  buildDepthPyramidFirstLevelNdcWgsl,
+  DEPTH_PYRAMID_NEXT_LEVEL_NDC_WGSL,
+  DEPTH_PYRAMID_SEED_MSAA_BINDING3_WGSL,
+} from '../../../shader/src/kernel/features-wgsl/hzb.js';
+import { buildPortableGlareWgsl } from '../../../shader/src/kernel/features-wgsl/lens-post.js';
+import {
+  buildMotionBlurGatherWgsl,
+  buildMotionBlurNeighborMaxWgsl,
+  buildMotionBlurTileMaxWgsl,
+} from '../../../shader/src/kernel/features-wgsl/motion-blur.js';
+import {
+  buildOcclusionCullWgsl,
+  OCCLUSION_STATISTICS_WGSL,
+} from '../../../shader/src/kernel/features-wgsl/occlusion-cull.js';
+import {
+  buildCoarseForwardSsaoWgsl,
+  buildFullDepthForwardSsaoUpsampleWgsl,
+  buildFullDepthForwardSsaoWgsl,
   toCompactAoNormalLayoutWgsl,
   toPortableGtaoRasterWgsl,
+} from '../../../shader/src/kernel/features-wgsl/ssao.js';
+import { buildTaaResolveWgsl } from '../../../shader/src/kernel/features-wgsl/taa.js';
+import {
   VFX_BILLBOARD_VB_WGSL,
   VFX_BILLBOARD_WGSL,
   VFX_SIMULATE_WGSL,
-  WGSL_KERNEL_4BGL_PBR,
-  withAtmosphereCloudShadowVisibility,
-} from '@forgeax/engine-shader';
-import { buildStandardMaterialCompanionPrograms } from '@forgeax/engine-shader/kernel-srp';
-import { describe, expect, it } from 'vitest';
+} from '../../../shader/src/kernel/features-wgsl/vfx.js';
+import { PIPELINE_WGSL_ASSETS } from '../../../shader/src/kernel/pipeline-wgsl-assets.js';
+import {
+  HDRP_SCREEN_GTAO_DEPTH_RASTER_WGSL,
+  HDRP_SCREEN_GTAO_NORMAL_COMPUTE_WGSL,
+  HDRP_SCREEN_GTAO_RESOLVE_WGSL,
+  HDRP_SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL,
+  HDRP_SCREEN_SSAO_FULL_NORMAL_UPSAMPLE_WGSL,
+  HDRP_SCREEN_SSAO_FULL_NORMAL_WGSL,
+  HDRP_SCREEN_SSAO_SETUP_DEPTH_WGSL,
+  HDRP_SCREEN_SSAO_SETUP_WGSL,
+  HDRP_SCREEN_SSAO_SMOOTH_WGSL,
+} from '../../../shader/src/ssao-gtao-wgsl.js';
 import { prepareNagaCompiler } from '../naga/index.js';
 
 describe('Cutover #2A: Rust naga static validation of all externalized kernel pipeline WGSL shaders & permutations', () => {
@@ -157,6 +181,8 @@ describe('Cutover #2A: Rust naga static validation of all externalized kernel pi
     // 2. Concrete macro / variant permutations across all externalized kernel shader builders
     programs.push(
       ['depth-pyramid/seed-msaa-b3', DEPTH_PYRAMID_SEED_MSAA_BINDING3_WGSL],
+      ['depth-pyramid/seed-batch4', DEPTH_PYRAMID_SEED_BATCH_COMPUTE_WGSL],
+      ['depth-pyramid/reduce-batch4', DEPTH_PYRAMID_REDUCE_BATCH4_COMPUTE_WGSL],
       ['depth-pyramid/ndc-first-1x', buildDepthPyramidFirstLevelNdcWgsl(false)],
       ['depth-pyramid/ndc-first-msaa', buildDepthPyramidFirstLevelNdcWgsl(true)],
       ['depth-pyramid/ndc-next', DEPTH_PYRAMID_NEXT_LEVEL_NDC_WGSL],
@@ -277,27 +303,11 @@ describe('Cutover #2A: Rust naga static validation of all externalized kernel pi
         buildForwardDirectionalShadowRouteAWgsl({ punctual: false }),
       ],
       ['atmosphere/pre-opaque-bg', buildPreOpaqueAtmosphereBackgroundWgsl()],
-      [
-        'atmosphere/cloud-vis-luts-compute',
-        withAtmosphereCloudShadowVisibility(ATMOSPHERE_LUTS_COMPUTE_WGSL, 'parameters', 8) ?? '',
-      ],
-      [
-        'atmosphere/cloud-vis-luts-fragment',
-        withAtmosphereCloudShadowVisibility(ATMOSPHERE_LUTS_FRAGMENT_WGSL, 'parameters', 5) ?? '',
-      ],
-      [
-        'atmosphere/cloud-vis-bg',
-        withAtmosphereCloudShadowVisibility(ATMOSPHERE_BACKGROUND_WGSL, 'view', 6) ?? '',
-      ],
-      [
-        'atmosphere/cloud-vis-bg-msaa',
-        withAtmosphereCloudShadowVisibility(ATMOSPHERE_BACKGROUND_MSAA_WGSL, 'view', 6) ?? '',
-      ],
-      [
-        'atmosphere/cloud-vis-pre-opaque-bg',
-        withAtmosphereCloudShadowVisibility(buildPreOpaqueAtmosphereBackgroundWgsl(), 'view', 5) ??
-          '',
-      ],
+      ['atmosphere/cloud-vis-luts-compute', withAtmosphereCloudShadowVisibility('lut-compute')],
+      ['atmosphere/cloud-vis-luts-fragment', withAtmosphereCloudShadowVisibility('lut-fragment')],
+      ['atmosphere/cloud-vis-bg', withAtmosphereCloudShadowVisibility('background')],
+      ['atmosphere/cloud-vis-bg-msaa', withAtmosphereCloudShadowVisibility('background-msaa')],
+      ['atmosphere/cloud-vis-pre-opaque-bg', withAtmosphereCloudShadowVisibility('pre-opaque')],
       ['baked-field/gather-float', buildBakedFieldGatherWgsl('float')],
       ['baked-field/gather-packed-full', buildBakedFieldGatherWgsl('packed-full')],
       ['baked-field/gather-packed-compact', buildBakedFieldGatherWgsl('packed-compact')],

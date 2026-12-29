@@ -33,3 +33,43 @@ export { deriveImageSourceKey } from './source-key.js';
 export type { SubAssetKey, SubAssetKeyInput } from './sub-asset-key.js';
 export { subAssetKey, subAssetKeyEqual } from './sub-asset-key.js';
 export * from './to-asset-pack.js';
+
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+
+/** Descriptor plugin for standard PNG/JPEG/WebP image decoding. */
+export function imageDecoderPlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.image.decoder',
+      displayName: 'Image Decoder',
+      realm: 'shared',
+      origin: 'engine',
+      summary: 'Browser and runtime image decoding for PNG, JPEG, and WebP textures.',
+    },
+    {
+      name: 'image-decoder',
+      apply() {
+        // Pure decoder functions; registered explicitly by asset assembly when enabled.
+      },
+    },
+  );
+}
+
+/** Descriptor plugin for Radiance HDR (RGBE) environment image decoding. */
+export function hdrDecoderPlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.image.hdr-decoder',
+      displayName: 'HDR Image Decoder',
+      realm: 'shared',
+      origin: 'engine',
+      summary: 'Pure TypeScript Radiance RGBE (.hdr) image decoder.',
+    },
+    {
+      name: 'hdr-decoder',
+      apply() {
+        // Pure functional decoder; zero startup work.
+      },
+    },
+  );
+}

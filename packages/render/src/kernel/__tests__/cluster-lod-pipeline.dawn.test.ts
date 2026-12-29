@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, createSphereGeometry } from '@forgeax/engine-geometry';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -122,6 +123,7 @@ describe.skipIf(SKIP_DAWN)(
     it('enforces single-selector authority in mixed ECS scenes, handles overflow fallback & recover(), and interoperates with Visibility Buffer', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         retainForRecovery: true,
         outputFormat: 'rgba8unorm',
@@ -510,6 +512,7 @@ describe.skipIf(SKIP_DAWN)(
     it('renders all 9 Cluster LOD & Visibility Buffer ViewportOutputModes across Hardware Raster and Visibility Buffer with zero overhead in lit mode', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 1024,
@@ -985,6 +988,7 @@ describe.skipIf(SKIP_DAWN)(
     it('matches independent transforms through the explicit instance partition threshold', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
@@ -1119,6 +1123,7 @@ describe.skipIf(SKIP_DAWN)(
     it('batches multi-archetype & budget-split multi-chunk fleets with exact pixel parity across Hardware Raster, Visibility Buffer (primitive-index & manual-index), all 9 debug modes, and recover()', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
+        renderPlugins: [standard3dBrowserPlugin()],
         headless: true,
         retainForRecovery: true,
         outputFormat: 'rgba8unorm',

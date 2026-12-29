@@ -22,6 +22,9 @@ export default defineConfig([
       'build-process': 'src/build/build-process.ts',
       'pack-program-host': 'src/build/pack-program-host.ts',
       'plugin-build': 'src/plugin-build.ts',
+      'analyze/index': 'src/analyze/index.ts',
+      'analyze/types': 'src/analyze/types.ts',
+      'analyze/feature-byte-audit': 'src/analyze/feature-byte-audit.ts',
     },
   },
   {

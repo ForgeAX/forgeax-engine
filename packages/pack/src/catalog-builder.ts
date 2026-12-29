@@ -28,7 +28,9 @@ export type CatalogBuildErrorCode =
   | 'catalog-scriptable-pack-invalid'
   | 'catalog-host-kind-conflict'
   | 'pack-source-revision-conflict'
-  | 'pack-source-mutation-unsupported';
+  | 'pack-source-mutation-unsupported'
+  | 'pack-source-syntax-error'
+  | 'pack-source-load-failed';
 
 export interface CatalogBuildError {
   readonly code: CatalogBuildErrorCode;
@@ -281,6 +283,40 @@ function catalogScanError(scannedError: PackError, roots: readonly string[]): Ca
         : '<scan>';
     return {
       code: 'pack-source-mutation-unsupported',
+      path,
+      message,
+      expected: scannedError.expected,
+      actual: message,
+      hint: scannedError.hint,
+      subjects: [...roots],
+      cause: scannedError,
+    };
+  }
+  if (scannedError.code === 'pack-source-syntax-error') {
+    const path =
+      'filePath' in detail && typeof detail.filePath === 'string'
+        ? detail.filePath
+        : 'sourcePath' in detail && typeof detail.sourcePath === 'string'
+          ? detail.sourcePath
+          : '<scan>';
+    return {
+      code: 'pack-source-syntax-error',
+      path,
+      message,
+      expected: scannedError.expected,
+      actual: message,
+      hint: scannedError.hint,
+      subjects: [...roots],
+      cause: scannedError,
+    };
+  }
+  if (scannedError.code === 'pack-source-load-failed') {
+    const path =
+      'sourcePath' in detail && typeof detail.sourcePath === 'string'
+        ? detail.sourcePath
+        : '<scan>';
+    return {
+      code: 'pack-source-load-failed',
       path,
       message,
       expected: scannedError.expected,

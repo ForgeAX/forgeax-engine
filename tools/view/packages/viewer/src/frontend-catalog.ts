@@ -1,7 +1,6 @@
 import type { ViewFrontendConfig } from './config.ts';
 import type { Plugin } from '@forgeax/engine-plugin';
 import displayPlugin from '@forgeax/view-plugin-display/frontend';
-import pluginsPlugin from '@forgeax/view-plugin-plugins/frontend';
 import inspectorPlugin from '@forgeax/view-plugin-inspector/frontend';
 import contentBrowserPlugin from '@forgeax/view-plugin-content-browser/frontend';
 import sceneTreePlugin from '@forgeax/view-plugin-scene-tree/frontend';
@@ -15,7 +14,6 @@ import scenePagePlugin from '@forgeax/view-plugin-scene/frontend';
 import shellPlugin, { SHELL_MODULE } from './plugins/shell.ts';
 import presentationPlugin, { PRESENTATION_MODULE } from '@forgeax/view-plugin-viewport/presentation';
 import * as displayIdentity from '@forgeax/view-plugin-display/identity';
-import * as pluginsIdentity from '@forgeax/view-plugin-plugins/identity';
 import * as inspectorIdentity from '@forgeax/view-plugin-inspector/identity';
 import * as contentBrowserIdentity from '@forgeax/view-plugin-content-browser/identity';
 import * as sceneTreeIdentity from '@forgeax/view-plugin-scene-tree/identity';
@@ -47,7 +45,6 @@ const implementations = new Map<string, Plugin.Object<ViewFrontendConfig>>([
   [displayIdentity.FRONTEND_MODULE, displayPlugin],
   [viewportIdentity.FRONTEND_MODULE, viewportPlugin],
   [contentBrowserIdentity.FRONTEND_MODULE, contentBrowserPlugin],
-  [pluginsIdentity.FRONTEND_MODULE, pluginsPlugin],
   [inspectorIdentity.FRONTEND_MODULE, inspectorPlugin],
   [sceneTreeIdentity.FRONTEND_MODULE, sceneTreePlugin],
   [materialIdentity.FRONTEND_MODULE, materialPlugin],

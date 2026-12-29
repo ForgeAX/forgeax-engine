@@ -19,6 +19,7 @@ import type {
   RenderKernelExecutionTarget,
 } from '../kernel-interfaces.js';
 import type { BufferId } from '../kernel-primitives.js';
+import { VsmRetirementOwner } from './vsm-retirement-owner.js';
 import {
   type NormalizedVirtualShadowMapDynamicBudgetOptions,
   type VirtualShadowMapClipmapLevelCount,
@@ -1098,25 +1099,15 @@ export class VsmDynamicBudgetFeedbackController {
   }
 }
 
-interface PendingRetirementEntry {
-  readonly id: number;
-  readonly deviceEpoch: number;
-  readonly buffers: readonly BufferId[];
-  readonly bytes: number;
-  readonly countAsPoolRetirement: boolean;
-}
-
 export class VsmDeferredBufferRetirementQueue {
-  private nextEntryId = 1;
-  private readonly entries = new Map<number, PendingRetirementEntry>();
-  private totalRetiringBytes = 0;
+  private readonly entries = new VsmRetirementOwner();
 
   get pendingCount(): number {
-    return this.entries.size;
+    return this.entries.pendingCount;
   }
 
   get retiringBytes(): number {
-    return this.totalRetiringBytes;
+    return this.entries.retiringBytes;
   }
 
   retireBuffers(args: {
@@ -1129,60 +1120,18 @@ export class VsmDeferredBufferRetirementQueue {
     readonly countAsPoolRetirement: boolean;
     readonly onRetired: (countAsPoolRetirement: boolean) => void;
   }): void {
-    const validBuffers = args.buffers.filter((b) => b !== 0);
-    if (validBuffers.length === 0) {
-      if (args.countAsPoolRetirement) args.onRetired(true);
-      return;
-    }
-
-    const waitWorkDone = args.usedInSubmittedFrame ? args.kernel.onSubmittedWorkDone : undefined;
-    if (typeof waitWorkDone !== 'function') {
-      for (const b of validBuffers) args.assets.destroyBuffer(b);
-      args.onRetired(args.countAsPoolRetirement);
-      return;
-    }
-
-    const id = this.nextEntryId++;
-    const entry: PendingRetirementEntry = {
-      id,
-      deviceEpoch: args.deviceEpoch,
-      buffers: validBuffers,
-      bytes: Math.max(0, args.bytes),
-      countAsPoolRetirement: args.countAsPoolRetirement,
-    };
-    this.entries.set(id, entry);
-    this.totalRetiringBytes += entry.bytes;
-
-    const finalize = (): void => {
-      const current = this.entries.get(id);
-      if (current === undefined) return;
-      this.entries.delete(id);
-      this.totalRetiringBytes = Math.max(0, this.totalRetiringBytes - current.bytes);
-      for (const b of current.buffers) args.assets.destroyBuffer(b);
-      args.onRetired(current.countAsPoolRetirement);
-    };
-
-    void waitWorkDone.call(args.kernel).then(finalize, finalize);
+    this.entries.transfer(args);
   }
 
-  /** Drops handles after device loss without invoking `destroyBuffer` on dead device handles. */
+  /** Drop obsolete device handles without destroying buffers on the replacement device. */
   dropOnDeviceRecovery(): void {
-    this.entries.clear();
-    this.totalRetiringBytes = 0;
+    this.entries.dropOnDeviceRecovery();
   }
 
-  /** Immediately destroys all remaining queued buffers on controller `dispose()`. */
   flushImmediate(
     assets: KernelAssetApi,
     onRetired: (countAsPoolRetirement: boolean) => void,
   ): void {
-    if (this.entries.size === 0) return;
-    const remaining = [...this.entries.values()];
-    this.entries.clear();
-    this.totalRetiringBytes = 0;
-    for (const entry of remaining) {
-      for (const b of entry.buffers) assets.destroyBuffer(b);
-      onRetired(entry.countAsPoolRetirement);
-    }
+    this.entries.flushImmediate(assets, onRetired);
   }
 }

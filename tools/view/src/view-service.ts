@@ -18,6 +18,7 @@ export async function createViewService(options: ViewServiceOptions) {
   const server = await startViewerStaticServer({
     staticRoot: options.staticRoot ?? resolve(import.meta.dirname, '../viewer'),
     port: options.port,
+    ...(options.port === undefined && options.project !== undefined ? { preferredPortSeed: options.project } : {}),
     waitForBootstrap: true,
     launcher: async project => {
       if (lifetime.signal.aborted) return { ok: false, error: { code: 'view-service-closed', hint: 'The View presentation service is closed.' } };

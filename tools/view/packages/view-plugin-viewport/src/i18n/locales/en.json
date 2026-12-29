@@ -24,7 +24,7 @@
     "lightingG": "G",
     "lightingB": "B",
     "execution": "Scene execution",
-    "navigation": "WASD/QE move · Shift boost · RMB look/fly · wheel speed · F focus",
+    "navigation": "Wheel zoom · MMB pan · Alt+LMB orbit · RMB look (WASD/QE move · Wheel speed) · F focus",
     "play": "Play",
     "stop": "Stop",
     "eject": "Eject",
@@ -56,6 +56,13 @@
     "outputScreenAo": "Screen AO",
     "outputEmissive": "Emissive",
     "outputDepth": "Depth",
-    "outputUnavailable": "GBuffer visualization unavailable on this backend"
+    "outputUnavailable": "GBuffer visualization unavailable on this backend",
+    "caveats": {
+      "screen-ao-disabled": "Screen AO off",
+      "forward-only-omitted": "Forward-only omitted",
+      "msaa-suspended-for-gbuffer": "MSAA suspended",
+      "roughness-includes-specular-aa": "Includes specular AA",
+      "geometric-normal-unavailable-in-compact-gbuffer": "Compact GBuffer normal"
+    }
   }
 }

@@ -43,7 +43,7 @@ export const MODELING_ERROR_HINTS: Readonly<Record<ModelingErrorCode, string>> =
     'the iterative solve did not converge; check detail (method, iterations, residual), loosen tolerance or raise maxIterations',
   'model-work-budget': 'reduce the element count or raise the declared budget',
   'model-capability-unavailable':
-    "install the native modeling toolchain or use compute: 'auto' to fall back to the TypeScript baseline",
+    "in browser or Worker runtime code, await loadModelingKernel() for full modeling ops (bevel, shell, loft, NURBS, UV unwrap/auto, bake) or await loadModelingKernelPoly() for lightweight polyhedral/boolean ops; for compute: 'native' jobs, install the native modeling toolchain or omit compute: 'native'",
   'model-partial':
     "the compute job produced a partial result; inspect detail.locations, or pass onPartial: 'accept' to keep a closed result whose faces lost their source",
   'model-cancelled': 'the build was cancelled; rerun it',

@@ -239,7 +239,22 @@ it.each([
       crypto: { randomUUID: () => 'fixture' },
       root: null,
       audioPlugin: () => ({}),
+      audioDecoderPlugin: () => ({}),
+      createAudioIntentBackend: () => ({}),
       skinningPlugin: () => ({}),
+      animationPlugin: () => ({}),
+      animationClipsPlugin: () => ({}),
+      animationVisibilityPlugin: () => ({}),
+      vfxCorePlugin: () => ({}),
+      gamepadPlugin: () => ({}),
+      physicsComponentsPlugin: () => ({}),
+      terrainCorePlugin: () => ({}),
+      terrainAssetPlugin: () => ({}),
+      terrainRenderPlugin: () => ({}),
+      installTerrainRenderHostBridge: () => {},
+      installRhiDebugHostHooks: () => {},
+      createProfiler: () => ({}),
+      appWater: {},
     });
     const page = await readFile(resolve(generated, 'main.ts'), 'utf8');
     const taskSelection = page.match(/^const renderTaskYield = .*;$/m)?.[0];

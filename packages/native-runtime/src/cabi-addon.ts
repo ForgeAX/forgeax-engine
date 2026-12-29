@@ -1734,7 +1734,14 @@ export function createCabiNativeAddon(
     }
 
     resource_requests(): Uint32Array {
-      return new Uint32Array(this.queryJson<number[]>('resource_requests'));
+      this.flushMutations();
+      const raw = requireFn(host, 'uiQueryJson')(
+        this[FORGEAX_NATIVE_HANDLE],
+        'resource_requests',
+        '{}',
+      );
+      if (raw === '[]') return new Uint32Array(0);
+      return new Uint32Array(JSON.parse(raw) as number[]);
     }
 
     resource_url(id: number): string {
@@ -1758,7 +1765,14 @@ export function createCabiNativeAddon(
     }
 
     resource_errors(): string[] {
-      return this.queryJson<string[]>('resource_errors');
+      this.flushMutations();
+      const raw = requireFn(host, 'uiQueryJson')(
+        this[FORGEAX_NATIVE_HANDLE],
+        'resource_errors',
+        '{}',
+      );
+      if (raw === '[]') return [];
+      return JSON.parse(raw) as string[];
     }
 
     root(): bigint {
@@ -2177,7 +2191,15 @@ export function createCabiNativeAddon(
     }
 
     is_compositor_active(): boolean {
-      return Boolean(this.queryJson<boolean>('is_compositor_active'));
+      this.flushMutations();
+      const raw = requireFn(host, 'uiQueryJson')(
+        this[FORGEAX_NATIVE_HANDLE],
+        'is_compositor_active',
+        '{}',
+      );
+      if (raw === 'true') return true;
+      if (raw === 'false') return false;
+      return Boolean(JSON.parse(raw));
     }
 
     set_compositor_enabled(enabled: boolean): void {

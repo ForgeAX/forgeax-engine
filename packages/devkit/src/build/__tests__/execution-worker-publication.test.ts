@@ -111,3 +111,51 @@ it.each([
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('shares modules imported by main and the Rapier solver Worker instead of duplicating them', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'forgeax-solver-dedup-'));
+  const marker = `SOLVER_SHARED_MARKER_${'x'.repeat(2048)}`;
+  try {
+    await writeFile(
+      resolve(root, 'package.json'),
+      JSON.stringify({ name: '@forgeax/engine-physics-rapier3d', type: 'module' }),
+    );
+    await writeFile(
+      resolve(root, 'shared-rapier.mjs'),
+      `export const sharedPayload = ${JSON.stringify(marker)};\n`,
+    );
+    await writeFile(
+      resolve(root, 'entry.js'),
+      [
+        "import { sharedPayload } from './shared-rapier.mjs';",
+        'export const mainPayload = sharedPayload;',
+        "export function create() { return new Worker(new URL('./solver-worker-entry.mjs', import.meta.url), { type: 'module' }); }",
+      ].join('\n'),
+    );
+    await writeFile(
+      resolve(root, 'solver-worker-entry.mjs'),
+      ["import { sharedPayload } from './shared-rapier.mjs';", 'postMessage(sharedPayload);'].join(
+        '\n',
+      ),
+    );
+    const result = await build({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      plugins: [executionWorkerEntries([], 'native', undefined, {})],
+      build: {
+        minify: false,
+        rolldownOptions: { input: resolve(root, 'entry.js'), preserveEntrySignatures: 'strict' },
+      },
+    });
+    if (Array.isArray(result) || !('output' in result)) throw Error('Expected one output');
+    const chunks = result.output.filter((file) => file.type === 'chunk');
+    const solverChunk = chunks.find((chunk) => chunk.name === 'solver-worker-entry');
+    expect(solverChunk).toBeDefined();
+    const chunksContainingMarker = chunks.filter((chunk) => chunk.code.includes(marker));
+    expect(chunksContainingMarker).toHaveLength(1);
+    expect(solverChunk?.imports.length).toBeGreaterThan(0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

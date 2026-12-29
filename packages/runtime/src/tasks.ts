@@ -43,33 +43,42 @@ type TemplateProgramReply =
     }
   | { readonly ok: false; readonly error: ConstructorParameters<typeof ShaderError>[0] };
 
-async function loadShaderTaskModules() {
-  const [compiler, shader] = await Promise.all([
-    import('@forgeax/engine-shader-compiler/program'),
-    import('@forgeax/engine-shader'),
-  ]);
-  return { compiler, shader };
+type ShaderCompilerProgramModule = typeof import('@forgeax/engine-shader-compiler/program');
+
+let registeredShaderCompilerModuleLoader: (() => Promise<ShaderCompilerProgramModule>) | undefined;
+
+/** Override the lazy loader for `@forgeax/engine-shader-compiler/program`. */
+export function registerShaderCompilerModuleLoader(
+  loader: (() => Promise<ShaderCompilerProgramModule>) | undefined,
+): void {
+  registeredShaderCompilerModuleLoader = loader;
+}
+
+function loadShaderCompilerModule(): Promise<ShaderCompilerProgramModule> {
+  return registeredShaderCompilerModuleLoader !== undefined
+    ? registeredShaderCompilerModuleLoader()
+    : import('@forgeax/engine-shader-compiler/program');
 }
 
 function loadTemplateProgramTask(): TaskModule<TemplateProgramRequest, TemplateProgramReply> {
   // The dispatcher can load the task definition for its shared inputs.
   // Only the execution realm imports the compiler, on its first shader request.
   const initialize = async () => {
-    const { compiler, shader } = await loadShaderTaskModules();
-    return { prepared: await compiler.prepareShaderProgramCompiler(), shader };
+    const compiler = await loadShaderCompilerModule();
+    return { prepared: await compiler.prepareShaderProgramCompiler(), compiler };
   };
-  let compiler: ReturnType<typeof initialize> | undefined;
+  let initialized: ReturnType<typeof initialize> | undefined;
   const encoder = new TextEncoder();
   return {
     async run({ template, defines }) {
-      compiler ??= initialize();
-      const { prepared, shader } = await compiler;
+      initialized ??= initialize();
+      const { prepared, compiler } = await initialized;
       const result = !prepared.ok
         ? prepared
-        : shader.shaderCompilerProfilesEqual(prepared.value.profile, template.compilerProfile)
+        : compiler.shaderCompilerProfilesEqual(prepared.value.profile, template.compilerProfile)
           ? prepared.value.compile(template, defines)
           : err(
-              shader.manifestMalformed({
+              compiler.manifestMalformed({
                 message: 'Task Worker shader compiler profile does not match the selected template',
                 hint: 'load the task Worker and shader publication from the same build',
               }),
@@ -104,11 +113,11 @@ function loadMaterialSourceProgramTask(): TaskModule<
 > {
   const encoder = new TextEncoder();
   const initialize = async () => {
-    const { compiler, shader } = await loadShaderTaskModules();
+    const compiler = await loadShaderCompilerModule();
     return {
       prepared: await compiler.prepareShaderCompiler(),
       rebuild: compiler.rebuildMaterialSourcePrograms,
-      ShaderError: shader.ShaderError,
+      ShaderError: compiler.ShaderError,
     };
   };
   let compiler: ReturnType<typeof initialize> | undefined;
@@ -155,7 +164,7 @@ export async function taskCompileMaterialSourcePrograms(
     case 'ready':
       return ok(result.programs);
     case 'shader-error': {
-      const { ShaderError } = await import('@forgeax/engine-shader');
+      const { ShaderError } = await loadShaderCompilerModule();
       return err(new ShaderError(result.error));
     }
     case 'material-error':
@@ -188,7 +197,7 @@ export function taskShaderProgramCompiler(
         { priority: 'critical' },
       ).result;
       if (!result.ok) {
-        const { ShaderError } = await import('@forgeax/engine-shader');
+        const { ShaderError } = await loadShaderCompilerModule();
         return err(new ShaderError(result.error));
       }
       return ok({

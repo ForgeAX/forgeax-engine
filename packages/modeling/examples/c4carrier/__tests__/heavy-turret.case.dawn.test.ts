@@ -1,7 +1,7 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type Model, model } from '@forgeax/engine-modeling';
+import { type Model, model } from '@forgeax/engine-modeling/edit';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import { booleanKind, attachSourceLines, type RecordedStep, recordingSessions } from '../../case/record';

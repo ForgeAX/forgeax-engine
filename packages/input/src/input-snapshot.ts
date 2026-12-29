@@ -563,69 +563,148 @@ function indexBy<T, K, V>(
  * @param previousSnapshot - Previous frame snapshot used to derive press/release edges
  *   when the backend did not supply explicit edge sets.
  */
+const RETURN_FALSE = () => false;
+const EMPTY_KEYBOARD: InputSnapshot['keyboard'] = Object.freeze({
+  down: RETURN_FALSE,
+  justPressed: RETURN_FALSE,
+  up: RETURN_FALSE,
+  downCode: RETURN_FALSE,
+  justPressedCode: RETURN_FALSE,
+  upCode: RETURN_FALSE,
+});
+const EMPTY_POINTER_EVENTS: readonly PointerPhaseEvent[] = Object.freeze([]);
+const EMPTY_CAPS: Capabilities = Object.freeze({ gamepad: false, pointer: false });
+
 function derivePressedSet(
-  held: ReadonlySet<string>,
+  held: ReadonlySet<string> | undefined,
   provided: ReadonlySet<string> | undefined,
   prev: InputSnapshot | undefined,
   byCode: boolean,
-): Set<string> {
-  if (provided !== undefined) return new Set(provided);
-  const out = new Set<string>();
+): Set<string> | undefined {
+  if (provided !== undefined) return provided.size > 0 ? new Set(provided) : undefined;
+  if (held === undefined) return undefined;
+  let out: Set<string> | undefined;
   for (const k of held) {
     const down = byCode ? prev?.keyboard.downCode(k) : prev?.keyboard.down(k);
-    if (!down) out.add(k);
+    if (!down) {
+      out ??= new Set<string>();
+      out.add(k);
+    }
   }
   return out;
 }
 
-function deriveButtonEdges(
-  buttons: readonly [boolean, boolean, boolean],
+function selectButtonSlot(b0: boolean, b1: boolean, b2: boolean, index: number): boolean {
+  return index === 0 ? b0 : index === 1 ? b1 : index === 2 ? b2 : false;
+}
+
+function buildKeyboardReader(
   sample: InputBackendSample,
-  prev: InputSnapshot | undefined,
-): {
-  readonly pressed: readonly [boolean, boolean, boolean];
-  readonly released: readonly [boolean, boolean, boolean];
-} {
-  const b0 = prev?.mouse.button(0) === true;
-  const b1 = prev?.mouse.button(1) === true;
-  const b2 = prev?.mouse.button(2) === true;
-  const pressed: readonly [boolean, boolean, boolean] = sample.pressedButtons
-    ? [...sample.pressedButtons]
-    : [buttons[0] && !b0, buttons[1] && !b1, buttons[2] && !b2];
-  const released: readonly [boolean, boolean, boolean] = sample.releasedButtons
-    ? [...sample.releasedButtons]
-    : sample.focusReset === true
-      ? [false, false, false]
-      : [b0 && !buttons[0], b1 && !buttons[1], b2 && !buttons[2]];
-  return { pressed, released };
+  previousSnapshot: InputSnapshot | undefined,
+): InputSnapshot['keyboard'] {
+  const heldKeys = sample.downKeys.size > 0 ? new Set<string>(sample.downKeys) : undefined;
+  const upEdges = sample.upKeys.size > 0 ? new Set<string>(sample.upKeys) : undefined;
+  // Keep previousSnapshot out of any nested closure so V8 cannot retain frame history.
+  const justPressedKeys = derivePressedSet(heldKeys, sample.pressedKeys, previousSnapshot, false);
+  const heldCodes =
+    sample.downCodes && sample.downCodes.size > 0 ? new Set<string>(sample.downCodes) : undefined;
+  const upCodeEdges =
+    sample.upCodes && sample.upCodes.size > 0 ? new Set<string>(sample.upCodes) : undefined;
+  const justPressedCodes = derivePressedSet(heldCodes, sample.pressedCodes, previousSnapshot, true);
+  if (
+    !heldKeys &&
+    !upEdges &&
+    !justPressedKeys &&
+    !heldCodes &&
+    !upCodeEdges &&
+    !justPressedCodes
+  ) {
+    return EMPTY_KEYBOARD;
+  }
+  return {
+    down: heldKeys ? (key: string) => heldKeys.has(key) : RETURN_FALSE,
+    justPressed: justPressedKeys ? (key: string) => justPressedKeys.has(key) : RETURN_FALSE,
+    up: upEdges ? (key: string) => upEdges.has(key) : RETURN_FALSE,
+    downCode: heldCodes ? (code: string) => heldCodes.has(code) : RETURN_FALSE,
+    justPressedCode: justPressedCodes ? (code: string) => justPressedCodes.has(code) : RETURN_FALSE,
+    upCode: upCodeEdges ? (code: string) => upCodeEdges.has(code) : RETURN_FALSE,
+  };
+}
+
+function readMouseButton(mouse: InputSnapshot['mouse'] | undefined, i: MouseButtonIndex): boolean {
+  return mouse?.button(i) === true;
+}
+
+function resolvePressedButton(
+  pBtns: readonly [boolean, boolean, boolean] | undefined,
+  index: MouseButtonIndex,
+  cur: boolean,
+  prev: boolean,
+): boolean {
+  return pBtns ? pBtns[index] === true : cur && !prev;
+}
+
+function resolveReleasedButton(
+  rBtns: readonly [boolean, boolean, boolean] | undefined,
+  suppressRelease: boolean,
+  index: MouseButtonIndex,
+  cur: boolean,
+  prev: boolean,
+): boolean {
+  return rBtns ? rBtns[index] === true : !suppressRelease && prev && !cur;
+}
+
+function buildMouseReader(
+  sample: InputBackendSample,
+  previousSnapshot: InputSnapshot | undefined,
+): InputSnapshot['mouse'] {
+  const b0 = sample.buttons[0] === true;
+  const b1 = sample.buttons[1] === true;
+  const b2 = sample.buttons[2] === true;
+  const prevMouse = previousSnapshot?.mouse;
+  const prevB0 = readMouseButton(prevMouse, 0);
+  const prevB1 = readMouseButton(prevMouse, 1);
+  const prevB2 = readMouseButton(prevMouse, 2);
+  const pBtns = sample.pressedButtons;
+  const rBtns = sample.releasedButtons;
+  const pb0 = resolvePressedButton(pBtns, 0, b0, prevB0);
+  const pb1 = resolvePressedButton(pBtns, 1, b1, prevB1);
+  const pb2 = resolvePressedButton(pBtns, 2, b2, prevB2);
+  const suppressRelease = !rBtns && sample.focusReset === true;
+  const rb0 = resolveReleasedButton(rBtns, suppressRelease, 0, b0, prevB0);
+  const rb1 = resolveReleasedButton(rBtns, suppressRelease, 1, b1, prevB1);
+  const rb2 = resolveReleasedButton(rBtns, suppressRelease, 2, b2, prevB2);
+  const movementDelta =
+    sample.movementX === 0 && sample.movementY === 0
+      ? EMPTY_AXIS
+      : Object.freeze({ x: sample.movementX, y: sample.movementY });
+  const position =
+    sample.mouseX === undefined || sample.mouseY === undefined
+      ? undefined
+      : Object.freeze({ x: sample.mouseX, y: sample.mouseY });
+  return {
+    position,
+    movementDelta,
+    pointerLocked: sample.pointerLocked,
+    button: (i) => selectButtonSlot(b0, b1, b2, i),
+    justPressed: (i) => selectButtonSlot(pb0, pb1, pb2, i),
+    justReleased: (i) => selectButtonSlot(rb0, rb1, rb2, i),
+    wheelDelta: sample.wheelDelta,
+  };
 }
 
 export function snapshotFromSample(
   sample: InputBackendSample,
   previousSnapshot?: InputSnapshot,
 ): InputSnapshot {
-  const heldKeys = new Set<string>(sample.downKeys);
-  const upEdges = new Set<string>(sample.upKeys);
-  // Keep previousSnapshot out of any nested closure so V8 cannot retain frame history.
-  const justPressedKeys = derivePressedSet(heldKeys, sample.pressedKeys, previousSnapshot, false);
-  const heldCodes = new Set<string>(sample.downCodes ?? []);
-  const upCodeEdges = new Set<string>(sample.upCodes ?? []);
-  const justPressedCodes = derivePressedSet(heldCodes, sample.pressedCodes, previousSnapshot, true);
-  const buttons: readonly [boolean, boolean, boolean] = [...sample.buttons];
-  const { pressed: justPressedButtons, released: justReleasedButtons } = deriveButtonEdges(
-    buttons,
-    sample,
-    previousSnapshot,
-  );
-  const movementDelta = Object.freeze({ x: sample.movementX, y: sample.movementY });
-  const mousePosition =
-    sample.mouseX === undefined || sample.mouseY === undefined
-      ? undefined
-      : Object.freeze({ x: sample.mouseX, y: sample.mouseY });
-  const caps = Object.freeze({ ...(sample.capabilities ?? { gamepad: false, pointer: false }) });
-  const pointerEvts = Object.freeze(
-    (sample.pointerEvents ?? []).map((event) => Object.freeze({ ...event })),
-  );
+  const keyboard = buildKeyboardReader(sample, previousSnapshot);
+  const mouse = buildMouseReader(sample, previousSnapshot);
+  const caps =
+    sample.capabilities === undefined ? EMPTY_CAPS : Object.freeze({ ...sample.capabilities });
+  const pointerEvts =
+    sample.pointerEvents && sample.pointerEvents.length > 0
+      ? Object.freeze(sample.pointerEvents.map((event) => Object.freeze({ ...event })))
+      : EMPTY_POINTER_EVENTS;
   const gamepadSlotMap = indexBy(sample.gamepads, (s) => s.index, buildGamepadReader);
   const pointers = indexBy(
     sample.pointers,
@@ -633,27 +712,11 @@ export function snapshotFromSample(
     (s) => Object.freeze({ ...s, delta: Object.freeze({ ...s.delta }) }),
     true,
   );
-
   const snapshot: InputSnapshot = {
     focused: sample.focused,
     focusReset: sample.focusReset === true,
-    keyboard: {
-      down: (key) => heldKeys.has(key),
-      justPressed: (key) => justPressedKeys.has(key),
-      up: (key) => upEdges.has(key),
-      downCode: (code) => heldCodes.has(code),
-      justPressedCode: (code) => justPressedCodes.has(code),
-      upCode: (code) => upCodeEdges.has(code),
-    },
-    mouse: {
-      position: mousePosition,
-      movementDelta,
-      pointerLocked: sample.pointerLocked,
-      button: (i) => buttons[i] === true,
-      justPressed: (i) => justPressedButtons[i] === true,
-      justReleased: (i) => justReleasedButtons[i] === true,
-      wheelDelta: sample.wheelDelta,
-    },
+    keyboard,
+    mouse,
     gamepad: (i) => gamepadSlotMap?.get(i) ?? DISCONNECTED_GAMEPAD,
     capabilities: caps,
     pointer: (id) => pointers?.get(id) ?? EMPTY_POINTER,

@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "ForgeaX View product plugin: read-only mesh preview and facts.",
+  "description": "ForgeAX View product plugin: read-only mesh preview and facts.",
   "exports": {
     ".": "./src/index.ts",
     "./frontend": "./src/frontend.ts",

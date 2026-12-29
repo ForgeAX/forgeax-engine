@@ -3,6 +3,9 @@
     "empty": "打开资产",
     "searchParameters": "搜索参数",
     "overridden": "实例覆盖",
+    "parameterColumn": "参数",
+    "overrideColumn": "覆盖",
+    "valueColumn": "数值",
     "parametersTruncated": "仅显示前 256 个参数。",
     "programFacts": "Cook 程序与静态变体",
     "programFactsScope": "显示 Registry 解析的静态选择；实际帧采用情况见 Renderer 观察。",
@@ -31,6 +34,8 @@
     "facts": "资产事实",
     "loading": "正在读取资产身份...",
     "copyGuid": "复制 GUID",
-    "cloudParametersUnavailable": "材质参数与效果预览暂不支持"
+    "cloudParametersUnavailable": "材质参数与效果预览暂不支持",
+    "readOnlyLibraryTitle": "只读资产库资源",
+    "readOnlyLibraryDescription": "外部只读资产库源文件「{{source}}」不支持在当前项目中直接编辑参数。"
   }
 }

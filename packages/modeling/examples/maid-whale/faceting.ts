@@ -1,4 +1,5 @@
-import { type DesignedContact, type FaceSelector, type Model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type DesignedContact, type FaceSelector, type Model, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import type { MeshJob } from '@forgeax/engine-modeling/tools';
 import { attachmentContacts, buildAttached, flukeContacts } from './attachments.ts';
 import { facetRegions } from './facet-metrics.ts';

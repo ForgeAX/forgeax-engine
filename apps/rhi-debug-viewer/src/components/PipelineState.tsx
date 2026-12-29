@@ -1,11 +1,12 @@
+import { EmptyState } from '@forgeax/view-components';
 import { resolveTextureResource } from '../draw-call-resources';
-import { useViewerTranslation } from '../i18n';
+import { type Translate, useViewerTranslation } from '../i18n';
 import { useOpenViewerPanel } from '../panel-navigation';
 import { useSelection } from '../selection-context';
 import { pipelineStateAnchor } from '../selectors';
 import type { ShaderPreviewSelection, ShaderPreviewWorkFacts } from '../shader-preview/session';
-import { useViewModel } from '../viewer-context';
-import type { ViewerModel, WorkPipeline } from '../viewer-model';
+import { useViewerContext, useViewModel } from '../viewer-context';
+import type { ViewerModel, ViewerWork, WorkPipeline } from '../viewer-model';
 import { CodeMirrorShader } from './CodeMirrorShader';
 
 export const ALL_SECTIONS = [
@@ -81,8 +82,127 @@ export function selectedShaderPreview(
   return Object.keys(stages).length === 0 ? baseSelection : { ...baseSelection, stages };
 }
 
+function formatGpuNanoseconds(ns: number): string {
+  if (ns >= 1_000_000) return `${(ns / 1_000_000).toFixed(2)} ms`;
+  if (ns >= 1_000) return `${(ns / 1_000).toFixed(1)} us`;
+  return `${Math.round(ns)} ns`;
+}
+
+interface KeyValueRow {
+  readonly label: string;
+  readonly value: string;
+}
+
+function extractDescriptorTopology(descriptor: unknown): string | undefined {
+  if (!descriptor || typeof descriptor !== 'object' || Array.isArray(descriptor)) return undefined;
+  const record = descriptor as Record<string, unknown>;
+  if (typeof record.topology === 'string') return record.topology;
+  const primitive = record.primitive;
+  if (primitive && typeof primitive === 'object') {
+    const primTopology = (primitive as Record<string, unknown>).topology;
+    if (typeof primTopology === 'string') return primTopology;
+  }
+  return undefined;
+}
+
+const NUMERIC_DRAW_FIELDS = [
+  ['vertexCount', 'vertexCount'],
+  ['indexCount', 'indexCount'],
+  ['instanceCount', 'instanceCount'],
+  ['firstVertex', 'firstVertex'],
+  ['firstIndex', 'firstIndex'],
+  ['baseVertex', 'baseVertex'],
+  ['firstInstance', 'firstInstance'],
+  ['indirectOffset', 'indirectOffset'],
+] as const;
+
+function appendDrawCallRows(rows: KeyValueRow[], draw: Record<string, unknown>, t: Translate) {
+  for (const [field, labelKey] of NUMERIC_DRAW_FIELDS) {
+    if (typeof draw[field] === 'number')
+      rows.push({ label: t(labelKey), value: String(draw[field]) });
+  }
+  if (typeof draw.indirectBufferHandleId === 'string') {
+    rows.push({ label: t('indirectBuffer'), value: draw.indirectBufferHandleId });
+  }
+  if (typeof draw.workgroupCountX === 'number') {
+    const y = typeof draw.workgroupCountY === 'number' ? draw.workgroupCountY : 1;
+    const z = typeof draw.workgroupCountZ === 'number' ? draw.workgroupCountZ : 1;
+    rows.push({ label: t('workgroups'), value: `${draw.workgroupCountX} × ${y} × ${z}` });
+  }
+}
+
+function formatInputAssemblyRows(work: ViewerWork, t: Translate): readonly KeyValueRow[] {
+  const rows: KeyValueRow[] = [{ label: t('drawKind'), value: work.kind }];
+  const topology = extractDescriptorTopology(work.pipeline.descriptor);
+  if (topology !== undefined) rows.push({ label: t('topology'), value: topology });
+  const draw = work.drawCall as Record<string, unknown> | null;
+  if (draw !== null && typeof draw === 'object') appendDrawCallRows(rows, draw, t);
+  return rows;
+}
+
+function PipelineGpuTimingCell({
+  gpuTiming,
+  passTiming,
+  measureGpuTiming,
+  t,
+}: {
+  readonly gpuTiming: NonNullable<ReturnType<typeof useViewerContext>>['gpuTiming'] | undefined;
+  readonly passTiming: { readonly gpuNanoseconds?: number | null } | undefined;
+  readonly measureGpuTiming: (() => void) | undefined;
+  readonly t: Translate;
+}) {
+  if (gpuTiming?.status === 'ready') {
+    return (
+      <>
+        <span>
+          {passTiming?.gpuNanoseconds !== null && passTiming?.gpuNanoseconds !== undefined
+            ? formatGpuNanoseconds(passTiming.gpuNanoseconds)
+            : t('gpuTimingPassUnknown')}
+        </span>
+        {gpuTiming.timing !== null && (
+          <span className="text-muted-foreground">
+            (
+            {t('gpuTimingFrameTotal', {
+              duration: formatGpuNanoseconds(gpuTiming.timing.totalGpuNanoseconds),
+            })}
+            )
+          </span>
+        )}
+      </>
+    );
+  }
+  if (gpuTiming?.status === 'measuring') return <span>{t('measuringGpuTiming')}</span>;
+  if (gpuTiming?.status === 'error') {
+    return (
+      <span className="text-muted-foreground">
+        {t('gpuTimingFailed', { reason: gpuTiming.error ?? t('unavailable') })}
+      </span>
+    );
+  }
+  return (
+    <>
+      <span className="text-muted-foreground">
+        {t(gpuTiming?.tapeHasTimestamps ? 'gpuTimingRecordedInTape' : 'gpuTimingNotRecorded')}
+      </span>
+      {measureGpuTiming !== undefined ? (
+        <button
+          type="button"
+          className="forgeax-inline-action"
+          data-forgeax-measure-gpu-timing="true"
+          onClick={measureGpuTiming}
+        >
+          {t('measureGpuTiming')}
+        </button>
+      ) : (
+        <span className="text-muted-foreground">· {t('gpuTimingUnavailable')}</span>
+      )}
+    </>
+  );
+}
+
 export function PipelineState(_props?: { readonly className?: string }) {
   const t = useViewerTranslation();
+  const viewerContext = useViewerContext();
   const model = useViewModel();
   const openPanel = useOpenViewerPanel();
   const { selectedWorkIndex, selectResource } = useSelection();
@@ -93,13 +213,24 @@ export function PipelineState(_props?: { readonly className?: string }) {
     if (model === null) return;
     const texture = resolveTextureResource(model, resourceId);
     if (texture !== undefined) {
-      selectResource(texture.resourceId);
+      selectResource(texture.resourceId, undefined, { focus: true });
       openPanel('draw-call-viewer');
       return;
     }
-    selectResource(resourceId);
+    selectResource(resourceId, undefined, { focus: true });
     openPanel('resource-inspector');
   };
+  const openInResourceInspector = (resourceId: string) => {
+    if (model === null) return;
+    selectResource(resourceId, undefined, { focus: true });
+    openPanel('resource-inspector');
+  };
+  const gpuTiming = viewerContext?.gpuTiming;
+  const measureGpuTiming = viewerContext?.measureGpuTiming;
+  const passTiming =
+    work === undefined
+      ? undefined
+      : gpuTiming?.timing?.passes.find((entry) => entry.passIndex === work.passIndex);
 
   return (
     <section
@@ -122,43 +253,151 @@ export function PipelineState(_props?: { readonly className?: string }) {
             <span>{work.passIndex}</span>
             <span className="text-muted-foreground">{t('method')}</span>
             <span className="font-mono">{work.kind}</span>
+            <span className="text-muted-foreground">{t('gpuTiming')}</span>
+            <span
+              className="flex flex-wrap items-center gap-fx-6 font-mono text-caption"
+              data-forgeax-gpu-timing={gpuTiming?.status ?? 'unavailable'}
+            >
+              <PipelineGpuTimingCell
+                gpuTiming={gpuTiming}
+                passTiming={passTiming}
+                measureGpuTiming={measureGpuTiming}
+                t={t}
+              />
+            </span>
           </div>
           <div className="grid grid-cols-2 gap-fx-6">
-            {ALL_SECTIONS.map((section) => (
-              <div key={section} className="border-b border-border p-fx-8">
-                <div className="text-caption font-medium text-foreground">{t(section)}</div>
-                <div className="mt-fx-4 break-all text-muted-foreground">
-                  {section === 'shaders'
-                    ? work.pipeline.shaders
+            {ALL_SECTIONS.map((section) => {
+              const fullWidth = section === 'inputAssembly' || section === 'resourceBindings';
+              return (
+                <div
+                  key={section}
+                  className={
+                    fullWidth
+                      ? 'col-span-2 border-b border-border p-fx-8'
+                      : 'border-b border-border p-fx-8'
+                  }
+                >
+                  <div className="flex items-center justify-between gap-fx-8 text-caption font-medium text-foreground">
+                    <span>{t(section)}</span>
+                    {section === 'resourceBindings' && work.bindings.length > 0 && (
+                      <span className="font-normal text-muted-foreground">
+                        {t('bindingCount', { count: work.bindings.length })}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-fx-4 break-all text-muted-foreground">
+                    {section === 'shaders' ? (
+                      work.pipeline.shaders
                         .map((shader) => `${shader.stage}:${shader.entryPoint ?? '-'}`)
                         .join(', ') || t('none')
-                    : section === 'resourceBindings'
-                      ? work.bindings.length === 0
-                        ? t('none')
-                        : t('bindings', {
-                            count: work.bindings.length,
-                            kinds: work.bindings
-                              .map((binding) => binding.resourceKind ?? t('unknown'))
-                              .join(', '),
-                          })
-                      : section === 'vertexInput'
-                        ? t('vertexBuffers', {
-                            count: work.vertexBuffers.length,
-                            index:
-                              work.indexBuffer === null
-                                ? ''
-                                : t('indexFormat', { format: work.indexBuffer.format }),
-                          })
-                        : section === 'inputAssembly'
-                          ? JSON.stringify(work.drawCall)
-                          : section === 'rasterizer'
-                            ? (work.pipeline.kind ?? t('unavailable'))
-                            : section === 'depthStencil'
-                              ? (work.attachments?.depthStencilViewHandleId ?? t('none'))
-                              : t('captured')}
+                    ) : section === 'resourceBindings' ? (
+                      work.bindings.length === 0 ? (
+                        t('none')
+                      ) : (
+                        <ul className="forgeax-binding-list" data-forgeax-binding-list="structured">
+                          {work.bindings.map((binding) => {
+                            const resourceId = binding.resourceId;
+                            const texture =
+                              resourceId === null
+                                ? undefined
+                                : resolveTextureResource(model, resourceId);
+                            const primaryPanel = t(
+                              texture === undefined ? 'resourceInspector' : 'drawCallViewer',
+                            );
+                            const rangeMeta = [
+                              binding.bufferOffset === null
+                                ? null
+                                : t('bindingOffset', { offset: binding.bufferOffset }),
+                              binding.bufferSize === null
+                                ? null
+                                : t('bindingSize', { size: binding.bufferSize }),
+                              binding.dynamicOffset === null
+                                ? null
+                                : t('bindingDynamicOffset', { offset: binding.dynamicOffset }),
+                            ]
+                              .filter((item): item is string => item !== null)
+                              .join(' · ');
+                            return (
+                              <li
+                                key={`${binding.groupIndex}:${binding.binding}`}
+                                className="forgeax-binding-row"
+                                data-forgeax-binding={`${binding.groupIndex}:${binding.binding}`}
+                              >
+                                <button
+                                  type="button"
+                                  className="forgeax-resource-link forgeax-binding-primary"
+                                  aria-label={t('openResource', {
+                                    id: resourceId ?? t('unavailableResource'),
+                                    panel: primaryPanel,
+                                  })}
+                                  title={t('openPanel', { panel: primaryPanel })}
+                                  disabled={resourceId === null}
+                                  onClick={() => {
+                                    if (resourceId !== null) openResource(resourceId);
+                                  }}
+                                >
+                                  <span className="forgeax-binding-slot font-mono">
+                                    @group({binding.groupIndex}) @binding({binding.binding})
+                                  </span>
+                                  <span className="forgeax-binding-kind">
+                                    {binding.resourceKind ?? t('unknown')}
+                                  </span>
+                                  <span className="font-mono text-foreground">
+                                    {resourceId ?? t('noResource')}
+                                  </span>
+                                  <span className="font-mono text-caption text-muted-foreground">
+                                    {binding.bindGroupId}
+                                    {rangeMeta.length > 0 ? ` · ${rangeMeta}` : ''}
+                                  </span>
+                                </button>
+                                {resourceId !== null && (
+                                  <button
+                                    type="button"
+                                    className="forgeax-inline-action shrink-0"
+                                    data-forgeax-binding-inspect={resourceId}
+                                    aria-label={t('inspectInResourceInspector', {
+                                      id: resourceId,
+                                    })}
+                                    title={t('openPanel', { panel: t('resourceInspector') })}
+                                    onClick={() => openInResourceInspector(resourceId)}
+                                  >
+                                    {t('inspectorShort')}
+                                  </button>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )
+                    ) : section === 'vertexInput' ? (
+                      t('vertexBuffers', {
+                        count: work.vertexBuffers.length,
+                        index:
+                          work.indexBuffer === null
+                            ? ''
+                            : t('indexFormat', { format: work.indexBuffer.format }),
+                      })
+                    ) : section === 'inputAssembly' ? (
+                      <dl className="forgeax-kv-grid" data-forgeax-input-assembly="structured">
+                        {formatInputAssemblyRows(work, t).map((row) => (
+                          <div key={row.label} className="forgeax-kv-item">
+                            <dt className="text-caption text-muted-foreground">{row.label}</dt>
+                            <dd className="font-mono text-foreground">{row.value}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    ) : section === 'rasterizer' ? (
+                      (work.pipeline.kind ?? t('unavailable'))
+                    ) : section === 'depthStencil' ? (
+                      (work.attachments?.depthStencilViewHandleId ?? t('none'))
+                    ) : (
+                      t('captured')
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
           <div className="grid grid-cols-2 gap-x-fx-12 gap-y-fx-8 border-t border-border pt-fx-12">
             <span className="text-muted-foreground">{t('pipeline')}</span>
@@ -197,35 +436,6 @@ export function PipelineState(_props?: { readonly className?: string }) {
                     <CodeMirrorShader selection={selection} />
                   )}
                 </div>
-              );
-            })}
-            {work.bindings.map((binding) => {
-              const resourceId = binding.resourceId;
-              const texture =
-                resourceId === null ? undefined : resolveTextureResource(model, resourceId);
-              const panel = t(texture === undefined ? 'resourceInspector' : 'drawCallViewer');
-              return (
-                <button
-                  type="button"
-                  key={`${binding.groupIndex}:${binding.binding}`}
-                  className="forgeax-resource-link col-span-2"
-                  aria-label={t('openResource', {
-                    id: resourceId ?? t('unavailableResource'),
-                    panel,
-                  })}
-                  title={t('openPanel', { panel })}
-                  disabled={resourceId === null}
-                  onClick={() => {
-                    if (resourceId !== null) openResource(resourceId);
-                  }}
-                >
-                  {t('bindingDescription', {
-                    group: binding.groupIndex,
-                    binding: binding.binding,
-                  })}{' '}
-                  · {binding.resourceKind ?? t('unknown')} · {binding.bindGroupId} ·{' '}
-                  {resourceId ?? t('noResource')}
-                </button>
               );
             })}
             {work.vertexBuffers.map((buffer) => (
@@ -273,5 +483,3 @@ export function PipelineState(_props?: { readonly className?: string }) {
     </section>
   );
 }
-
-import { EmptyState } from '@forgeax/view-components';

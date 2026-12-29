@@ -20,6 +20,7 @@ import {
   TRANSPARENCY_WEIGHTED_BLENDED,
 } from '@forgeax/engine-render';
 import { renderGraphCompileCount } from '@forgeax/engine-render/internal';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { buildFrameModel, decodeTape, type Tape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
@@ -388,6 +389,7 @@ async function runCase(options: {
   let host: Awaited<ReturnType<typeof createKernelCompatRenderer>> | undefined;
   try {
     host = await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       ...recording.options,
       surfaceAlphaMode: 'opaque',
       standardProfile: {
@@ -471,7 +473,7 @@ async function runBackendModes<
     readonly directOutput: boolean;
     readonly forwardPrepass: boolean;
     readonly antialias: number;
-    readonly tone?: { tonemap: number; exposure: number };
+    readonly tone?: { tonemap: number; exposure: number; outputGamma?: number };
   }[],
 >(backend: 'webgl2' | 'webgpu', modes: TModes, maxRenderShortSide?: number) {
   const canvas = document.createElement('canvas');
@@ -484,6 +486,7 @@ async function runBackendModes<
     const first = modes[0];
     if (first === undefined) throw new Error('Expected at least one mode');
     host = await createKernelCompatRenderer(canvas, {
+      renderPlugins: [standard3dBrowserPlugin()],
       ...recording.options,
       ...(maxRenderShortSide !== undefined ? { maxRenderShortSide } : {}),
       surfaceAlphaMode: 'opaque',
@@ -515,6 +518,7 @@ async function runBackendModes<
       bandwidth: ReturnType<typeof summarizeTapeBandwidth>;
       rgba: Uint8Array;
       gradeEntries: string[];
+      finalEntry: string | undefined;
     }[] = [];
     try {
       for (const mode of modes) {
@@ -543,12 +547,20 @@ async function runBackendModes<
         );
         const display = observed.observations?.find((entry) => entry.domain === 'final-display');
         if (display === undefined) throw new Error('Missing final-display observation');
-        const gradeEntries = mode.tone
+        const fragments = mode.tone
           ? buildFrameModel(tape)
-              .works.flatMap((work) => work.pipeline.shaders.map((shader) => shader.entryPoint))
-              .filter((entry): entry is string => entry?.startsWith('fs_grade') === true)
+              .works.flatMap((work) => work.pipeline.shaders)
+              .filter((shader) => shader.stage === 'fragment')
+              .map((shader) => shader.entryPoint)
+              .filter((entry): entry is string => entry !== null)
           : [];
-        results.push({ bandwidth, rgba: unpackPixels(display), gradeEntries });
+        const gradeEntries = fragments.filter((entry) => entry.startsWith('fs_grade'));
+        results.push({
+          bandwidth,
+          rgba: unpackPixels(display),
+          gradeEntries,
+          finalEntry: fragments.at(-1),
+        });
       }
       expect(errors).toEqual([]);
       return results;
@@ -564,6 +576,22 @@ async function runBackendModes<
 }
 
 describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () => {
+  it('switches Filmic LUT domains without retaining an explicit gamma on the next view', async () => {
+    const mode = { directOutput: false, forwardPrepass: false, antialias: ANTIALIAS_NONE };
+    const tone = { tonemap: TONEMAP_FILMIC, exposure: 1 };
+    const gamma = { ...mode, tone: { ...tone, outputGamma: 2.2 } };
+    const frames = await runBackendModes(
+      'webgl2',
+      [gamma, { ...mode, tone: { ...tone, outputGamma: 0 } }, gamma],
+      HEIGHT / 2,
+    );
+    expect(frames[0]?.gradeEntries).toEqual(['fs_grade_filmic_lut_gamma']);
+    expect(frames[1]?.gradeEntries).not.toEqual(frames[0]?.gradeEntries);
+    expect(frames[2]?.gradeEntries).toEqual(frames[0]?.gradeEntries);
+    expect(frames[0]?.rgba).not.toEqual(frames[1]?.rgba);
+    expect(frames[0]?.rgba).toEqual(frames[2]?.rgba);
+  }, 60_000);
+
   it('keeps spatial Filmic grading within the recorded WebGL2 scene domain across camera edits', async () => {
     const base = { directOutput: false, forwardPrepass: false, antialias: ANTIALIAS_NONE };
     const neutral = { ...base, tone: { tonemap: TONEMAP_FILMIC, exposure: 1 } };
@@ -588,6 +616,7 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
       ['fs_grade_srgb'],
       [neutralGrade],
     ]);
+    expect(frames.map((frame) => frame.finalEntry)).toEqual(Array(4).fill('fragment'));
     expect(frames[0]?.rgba).toEqual(frames[3]?.rgba);
     expect(frames[0]?.rgba).not.toEqual(frames[1]?.rgba);
     expect(frames[0]?.rgba).not.toEqual(frames[2]?.rgba);
@@ -737,6 +766,7 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
       let host: Awaited<ReturnType<typeof createKernelCompatRenderer>> | undefined;
       try {
         host = await createKernelCompatRenderer(canvas, {
+          renderPlugins: [standard3dBrowserPlugin()],
           renderBackend: backend,
           surfaceAlphaMode: 'opaque',
           standardProfile: {

@@ -1,8 +1,8 @@
 import { type AssetRegistry, retainAssetPublications } from '@forgeax/engine-assets-runtime';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { type RuntimePackContent, RuntimePackProducer } from '@forgeax/engine-import';
+import { isScriptablePackAssetKind } from '@forgeax/engine-pack/contract';
 import type { RuntimePackEnvelope } from '@forgeax/engine-pack/runtime';
-import { isScriptablePackAssetKind } from '@forgeax/engine-pack/source';
 import { sceneEntity, worldWriteSceneField } from '@forgeax/engine-scene';
 import type { AssetHandle, SceneAsset } from '@forgeax/engine-types';
 

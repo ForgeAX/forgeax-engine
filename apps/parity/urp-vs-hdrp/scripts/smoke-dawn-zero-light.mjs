@@ -16,6 +16,9 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 
 const SMOKE_MIN_FRAMES = 60;
@@ -133,7 +136,7 @@ async function createStandardRenderer(renderPath, label) {
       };
     },
   };
-  const hostResult = await createKernelCompatRenderer(canvas, {
+  const hostResult = await createKernelCompatRenderer(canvas, { renderPlugins: [standard3dBrowserPlugin()],
     standardProfile: {
       ...DEFAULT_STANDARD_PROFILE,
       renderPath,

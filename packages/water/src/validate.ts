@@ -488,8 +488,87 @@ const waterZoneSchema = closedRecord({
   farExtentM: opt(zoneExtentSchema),
 });
 
+const WATER_ZONE_ALLOWED_KEYS = new Set([
+  'kind',
+  'extentM',
+  'tileSizeM',
+  'tessellationFactor',
+  'lodScale',
+  'waterInfo',
+  'farExtentM',
+  'farMaterialGuid',
+  'farOwnerBodyGuid',
+  'farWaterLevelM',
+  'priority',
+]);
+
+const WATER_INFO_ALLOWED_KEYS = new Set([
+  'resolution',
+  'format',
+  'blurRadius',
+  'localTessellation',
+  'localExtentM',
+]);
+
+function diagnoseWaterInfoPayload(wi: unknown): string | undefined {
+  if (typeof wi !== 'object' || wi === null || Array.isArray(wi)) {
+    return 'WaterZone.waterInfo object';
+  }
+  const wiRec = wi as ValidationRecord;
+  for (const key of Object.keys(wiRec)) {
+    if (!WATER_INFO_ALLOWED_KEYS.has(key)) return `unexpected WaterZone.waterInfo key "${key}"`;
+  }
+  if (
+    !closedRecord(fieldsOf(intRange(1, Number.MAX_SAFE_INTEGER), 'widthPx heightPx'))(
+      wiRec.resolution,
+    )
+  ) {
+    return 'WaterZone.waterInfo.resolution ({ widthPx >= 1, heightPx >= 1 } integers)';
+  }
+  if (!enumOf('rgba16f', 'rgba32f')(wiRec.format)) {
+    return "WaterZone.waterInfo.format ('rgba16f' | 'rgba32f')";
+  }
+  if (!intRange(WATER_INFO_MIN_BLUR_RADIUS, WATER_INFO_MAX_BLUR_RADIUS)(wiRec.blurRadius)) {
+    return `WaterZone.waterInfo.blurRadius (integer in [${WATER_INFO_MIN_BLUR_RADIUS}, ${WATER_INFO_MAX_BLUR_RADIUS}])`;
+  }
+  if (!bool(wiRec.localTessellation)) return 'WaterZone.waterInfo.localTessellation (boolean)';
+  if (!opt(vec(3, positive))(wiRec.localExtentM)) {
+    return 'WaterZone.waterInfo.localExtentM ([x > 0, y > 0, z > 0])';
+  }
+  return undefined;
+}
+
+function diagnoseWaterZonePayload(asset: ValidationRecord): string {
+  for (const key of Object.keys(asset)) {
+    if (!WATER_ZONE_ALLOWED_KEYS.has(key)) return `unexpected WaterZone key "${key}"`;
+  }
+  if (!zoneExtentSchema(asset.extentM)) return 'WaterZone.extentM ({ spanXM > 0, spanZM > 0 })';
+  if (!positive(asset.tileSizeM)) return 'WaterZone.tileSizeM (> 0)';
+  if (
+    !intRange(
+      WATER_MESH_MIN_TESSELLATION_FACTOR,
+      WATER_MESH_MAX_TESSELLATION_FACTOR,
+    )(asset.tessellationFactor)
+  ) {
+    return `WaterZone.tessellationFactor (integer in [${WATER_MESH_MIN_TESSELLATION_FACTOR}, ${WATER_MESH_MAX_TESSELLATION_FACTOR}])`;
+  }
+  if (!atLeast(WATER_MESH_MIN_LOD_SCALE)(asset.lodScale)) {
+    return `WaterZone.lodScale (>= ${WATER_MESH_MIN_LOD_SCALE})`;
+  }
+  const wiIssue = diagnoseWaterInfoPayload(asset.waterInfo);
+  if (wiIssue !== undefined) return wiIssue;
+  if (!opt(zoneExtentSchema)(asset.farExtentM)) {
+    return 'WaterZone.farExtentM ({ spanXM > 0, spanZM > 0 })';
+  }
+  if (!optionalGuid(asset.farMaterialGuid)) return 'WaterZone.farMaterialGuid (valid GUID)';
+  if (!optionalGuid(asset.farOwnerBodyGuid)) return 'WaterZone.farOwnerBodyGuid (valid GUID)';
+  if (!opt(finite)(asset.farWaterLevelM)) return 'WaterZone.farWaterLevelM (finite number)';
+  if (!opt(finite)(asset.priority)) return 'WaterZone.priority (finite number)';
+  return 'closed WaterZone schema';
+}
+
 function validateWaterZonePayload(asset: ValidationRecord): string | undefined {
-  return waterZoneSchema(asset) ? undefined : 'closed WaterZone schema';
+  return waterZoneSchema(asset) ? undefined : diagnoseWaterZonePayload(asset);
 }
 
 const waveSchema = closedRecord(

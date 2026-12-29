@@ -51,26 +51,43 @@ export type VisibilitySnapshot = Readonly<
   readonly diagnostics: readonly SceneHierarchyDiagnostic[];
 };
 const CYCLE_SENTINEL: unique symbol = Symbol('visibility-cycle');
+const NOOP_VISIBILITY_GET = (): VisibilityResolution | undefined => undefined;
+const ALWAYS_VISIBLE = (): 'hidden' | 'visible' => 'visible';
+const VISIBILITY_READ_QUERY = Object.freeze({ read: [Visibility] } as const);
 export function resolveVisibility(
   world: World,
   hierarchy?: SceneHierarchySnapshot,
 ): VisibilitySnapshot {
-  const intents = new Map<EntityHandle, VisibilityState>();
-  let intentCount = 0,
-    hasAnyHiddenIntent = false;
-  const q = world.query({ read: [Visibility] });
+  let intents: Map<EntityHandle, VisibilityState> | undefined;
+  let intentCount = 0;
+  let hasAnyHiddenIntent = false;
+  const read = world[worldRead];
+  const q = world.query(VISIBILITY_READ_QUERY);
   if (q.ok) {
     q.value.forEach((row) => {
       intentCount += 1;
-      const st = visibilityStateFromU32(row.get(Visibility).state);
+      const raw = read.getFieldValue(row.entity, Visibility, 'state');
+      const st = raw === undefined ? undefined : visibilityStateFromU32(raw);
       if (st !== undefined) {
+        intents ??= new Map<EntityHandle, VisibilityState>();
         intents.set(row.entity, st);
         if (st === 'hidden') hasAnyHiddenIntent = true;
       }
     });
   }
-  const read = world[worldRead],
-    relEpoch = read.getRelationshipEpoch(ChildOf);
+  if (intentCount === 0 || intents === undefined) {
+    return {
+      get diagnostics(): readonly SceneHierarchyDiagnostic[] {
+        return (hierarchy ?? projectHierarchy(world)).diagnostics;
+      },
+      hasAnyIntent: intentCount > 0,
+      hasAnyHiddenIntent: false,
+      get: NOOP_VISIBILITY_GET,
+      effective: ALWAYS_VISIBLE,
+    };
+  }
+  const activeIntents = intents;
+  const relEpoch = read.getRelationshipEpoch(ChildOf);
   let projected = hierarchy;
   const project = (): SceneHierarchySnapshot => {
     projected ??= projectHierarchy(world);
@@ -85,26 +102,29 @@ export function resolveVisibility(
       ? (parent as EntityHandle)
       : undefined;
   };
-  let resolved = new Map<EntityHandle, VisibilityResolution>();
-  const resolving = new Set<EntityHandle>();
+  let resolved: Map<EntityHandle, VisibilityResolution> | undefined;
+  let resolving: Set<EntityHandle> | undefined;
   const resolveOnce = (entity: EntityHandle): VisibilityResolution | undefined => {
-    const hit = resolved.get(entity);
+    const hit = resolved?.get(entity);
     if (hit !== undefined) return hit;
-    if (resolving.has(entity)) {
+    if (resolving?.has(entity)) {
       if (projected === undefined) throw CYCLE_SENTINEL;
       return undefined;
     }
-    const intent = intents.get(entity) ?? 'inherited';
+    const intent = activeIntents.get(entity) ?? 'inherited';
     if (intent === 'hidden') {
       const r: VisibilityResolution = { intent, effective: 'hidden', source: 'self' };
+      resolved ??= new Map<EntityHandle, VisibilityResolution>();
       resolved.set(entity, r);
       return r;
     }
     if (intent === 'visible') {
       const r: VisibilityResolution = { intent, effective: 'visible', source: 'self' };
+      resolved ??= new Map<EntityHandle, VisibilityResolution>();
       resolved.set(entity, r);
       return r;
     }
+    resolving ??= new Set<EntityHandle>();
     resolving.add(entity);
     const parent = parentOf(entity);
     const pr = parent === undefined ? undefined : resolveOnce(parent);
@@ -113,6 +133,7 @@ export function resolveVisibility(
       pr === undefined
         ? { intent, effective: 'visible', source: 'default' }
         : { intent, effective: pr.effective, source: 'parent' };
+    resolved ??= new Map<EntityHandle, VisibilityResolution>();
     resolved.set(entity, r);
     return r;
   };
@@ -121,7 +142,7 @@ export function resolveVisibility(
       return resolveOnce(entity);
     } catch (cause) {
       if (cause !== CYCLE_SENTINEL) throw cause;
-      resolving.clear();
+      resolving?.clear();
       resolved = new Map();
       project();
       return resolveOnce(entity);
@@ -134,7 +155,7 @@ export function resolveVisibility(
     hasAnyIntent: intentCount > 0,
     hasAnyHiddenIntent,
     get(entity: EntityHandle): VisibilityResolution | undefined {
-      return intents.has(entity) ? evalEntity(entity) : undefined;
+      return activeIntents.has(entity) ? evalEntity(entity) : undefined;
     },
     effective(entity: EntityHandle): 'hidden' | 'visible' {
       if (!hasAnyHiddenIntent) return 'visible';

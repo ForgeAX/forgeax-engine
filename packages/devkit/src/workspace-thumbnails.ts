@@ -133,7 +133,9 @@ function failure(cause: unknown): NonNullable<WorkspaceThumbnail['error']> {
 
 /** The project owns a bounded asynchronous queue; View only reads its progressive results. */
 export function createWorkspaceThumbnails(
-  runtime: Pick<EngineWorkspaceRuntime, 'project'>,
+  runtime: Pick<EngineWorkspaceRuntime, 'project'> & {
+    readonly play?: EngineWorkspaceRuntime['play'];
+  },
   changed: () => void,
   dependencies = { readInputs: readPreviewInputs, createBatch: createWorkspacePreviewBatch },
 ) {
@@ -144,6 +146,8 @@ export function createWorkspaceThumbnails(
   let controller = new AbortController();
   let revision = 0;
   let producer = '';
+  let scannedUrl: string | undefined;
+  let readerActive = false;
   let scanning = false;
   let draining = false;
   let closed = false;
@@ -164,15 +168,22 @@ export function createWorkspaceThumbnails(
     idle = undefined;
     await old?.close();
   };
+  const nextDrainableJob = (signal: AbortSignal): { job: Job; url: string } | undefined => {
+    if (closed || signal.aborted || runtime.play !== undefined || !cache) return undefined;
+    const url = runningWorkspaceTarget(project)?.url;
+    if (!url) return undefined;
+    const job = [...jobs.values()].find((candidate) => candidate.row.state === 'queued');
+    return job?.checked ? { job, url } : undefined;
+  };
   const drain = async () => {
-    if (draining || closed) return;
+    if (draining || closed || runtime.play !== undefined) return;
     draining = true;
     const signal = controller.signal;
     try {
       for (;;) {
-        const job = [...jobs.values()].find((candidate) => candidate.row.state === 'queued');
-        const url = runningWorkspaceTarget(project)?.url;
-        if (!job?.checked || !url || !cache || signal.aborted) break;
+        const next = nextDrainableJob(signal);
+        if (!next || !cache) break;
+        const { job, url } = next;
         job.row = { guid: job.asset.guid, state: 'cooking' };
         notify();
         try {
@@ -202,35 +213,33 @@ export function createWorkspaceThumbnails(
       }
     } finally {
       draining = false;
-      if (
-        !closed &&
-        runningWorkspaceTarget(project)?.url &&
-        cache &&
-        [...jobs.values()].find((job) => job.row.state === 'queued')?.checked
-      )
-        void drain();
+      if (nextDrainableJob(controller.signal)) void drain();
       else if (!scanning && batch)
         idle = setTimeout(() => {
           void closeBatch();
         }, 30_000);
     }
   };
+  const resetProjectState = (next: EngineWorkspaceRuntime['project']) => {
+    controller.abort();
+    controller = new AbortController();
+    project = next;
+    readerActive = false;
+    scannedUrl = undefined;
+    jobs.clear();
+    cache = undefined;
+    void closeBatch();
+    if (next)
+      cache = createThumbnailCache(resolve(next.project.root, '.forgeax/ddc/v2/thumbnails'));
+  };
   const refresh = () => {
     if (closed) return;
     const next = runtime.project;
-    if (next !== project) {
-      controller.abort();
-      controller = new AbortController();
-      project = next;
-      jobs.clear();
-      cache = undefined;
-      void closeBatch();
-      if (next)
-        cache = createThumbnailCache(resolve(next.project.root, '.forgeax/ddc/v2/thumbnails'));
-    }
+    if (next !== project) resetProjectState(next);
     const current = ++revision;
     const signal = controller.signal;
     const url = runningWorkspaceTarget(project)?.url;
+    scannedUrl = url;
     error = undefined;
     scanning = false;
     if (!url || !cache) {
@@ -306,10 +315,28 @@ export function createWorkspaceThumbnails(
         }
       });
   };
+  const refreshIfRequested = (): boolean => {
+    if (closed) return false;
+    const next = runtime.project;
+    if (next !== project) {
+      resetProjectState(next);
+      notify();
+      return false;
+    }
+    if (!readerActive) return false;
+    refresh();
+    return true;
+  };
+  const resumeDrain = (): void => {
+    if (!closed && runtime.play === undefined) void drain();
+  };
   const read = async (
     guids: readonly string[],
   ): Promise<{ thumbnails: readonly WorkspaceThumbnail[] }> => {
-    if (runtime.project !== project) refresh();
+    const currentUrl = runningWorkspaceTarget(runtime.project)?.url;
+    const projectChanged = runtime.project !== project;
+    if (projectChanged || currentUrl !== scannedUrl) refresh();
+    readerActive = runtime.project !== undefined;
     const active = project;
     const rows = await Promise.all(
       guids.map(async (guid): Promise<WorkspaceThumbnail> => {
@@ -421,6 +448,8 @@ export function createWorkspaceThumbnails(
   );
   return {
     refresh,
+    refreshIfRequested,
+    resumeDrain,
     read,
     tool,
     async close() {

@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { ok } from '../errors.js';
 import { compileKernelRenderPipeline } from '../graph/builder.js';
+import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
 import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
+import { autoExposurePlugin } from '../plugins/auto-exposure.js';
+
+const testSlots = new RenderPluginSlotRegistry();
+mountRenderPluginsSync(testSlots, [autoExposurePlugin]);
 
 describe('createKernelStandardPipeline windowed + readback graph compilation', () => {
   it('compiles cleanly without resource conflict when headless=false, hasReadback=true, fxaaEnabled=false', () => {
@@ -173,30 +178,33 @@ it.each([
   false,
   true,
 ])('isolates the original HDR readback from local gain and its Bloom branch (%s)', (enabled) => {
-  const pipeline = createKernelStandardPipeline({
-    hdrFormat: 'rgba16float',
-    outputFormat: 'bgra8unorm',
-    headless: false,
-    hasExternalOutputTarget: false,
-    directTargetOutput: false,
-    supportsScene4Bgl: true,
-    hasShadowLight: false,
-    shadowAtlasDim: 1024,
-    shadowAtlasHeight: 1024,
-    hasSkybox: false,
-    sampleCount: 1,
-    aoEnabled: false,
-    surfaceWidth: 3840,
-    surfaceHeight: 2160,
-    localExposure: enabled ? 'fast' : undefined,
-    bloomEnabled: true,
-    bloomPrefilter: true,
-    fxaaEnabled: false,
-    hasTransparent: false,
-    hasDebugLines: false,
-    hasUiOverlay: false,
-    hasReadback: true,
-  });
+  const pipeline = createKernelStandardPipeline(
+    {
+      hdrFormat: 'rgba16float',
+      outputFormat: 'bgra8unorm',
+      headless: false,
+      hasExternalOutputTarget: false,
+      directTargetOutput: false,
+      supportsScene4Bgl: true,
+      hasShadowLight: false,
+      shadowAtlasDim: 1024,
+      shadowAtlasHeight: 1024,
+      hasSkybox: false,
+      sampleCount: 1,
+      aoEnabled: false,
+      surfaceWidth: 3840,
+      surfaceHeight: 2160,
+      localExposure: enabled ? 'fast' : undefined,
+      bloomEnabled: true,
+      bloomPrefilter: true,
+      fxaaEnabled: false,
+      hasTransparent: false,
+      hasDebugLines: false,
+      hasUiOverlay: false,
+      hasReadback: true,
+    },
+    { slots: testSlots },
+  );
 
   const info = compileKernelRenderPipeline(pipeline, [], {
     surfaceSize: { width: 3840, height: 2160 },

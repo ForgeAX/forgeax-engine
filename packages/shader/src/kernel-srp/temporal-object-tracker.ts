@@ -9,6 +9,7 @@ import {
   VISIBLE_SURFACE_TEMPORAL_VIEW_FLOATS,
 } from './deferred-visible-surface.js';
 import type { KernelAssetApi } from './kernel-interfaces.js';
+import { projectionFar } from './math.js';
 import type { KernelStandardCameraInput } from './pipeline-types.js';
 import type { KernelSceneObjects } from './scene-objects.js';
 import type { KernelSceneSource } from './scene-source.js';
@@ -137,18 +138,20 @@ export class KernelTemporalObjectTracker {
     const prevVp = viewReset ? currVp : this.prevUnjitteredVp;
 
     const near = camera.near ?? 0.1;
-    const rawFar = camera.far ?? 1000;
+    const rawFar = projectionFar(camera) ?? 1000;
     const isOrtho = camera.projection === 'orthographic' || (camera.proj?.[15] ?? 0) > 0.5;
     const safeFar = Number.isFinite(rawFar) ? rawFar : isOrtho ? near + 1000 : 0;
 
-    this.temporalViewF32.set(currVp.subarray(0, 16), 0);
-    this.temporalViewF32.set(prevVp.subarray(0, 16), 16);
+    for (let i = 0; i < 16; i++) {
+      this.temporalViewF32[i] = currVp[i] as number;
+      this.temporalViewF32[16 + i] = prevVp[i] as number;
+    }
     this.temporalViewF32[32] = near;
     this.temporalViewF32[33] = safeFar;
     this.temporalViewF32[34] = isOrtho ? 1 : 0;
     this.temporalViewF32[35] = 0;
 
-    this.prevUnjitteredVp.set(currVp.subarray(0, 16), 0);
+    for (let i = 0; i < 16; i++) this.prevUnjitteredVp[i] = currVp[i] as number;
     this.hasPrevView = true;
     this.lastViewKey = viewKey;
     this.lastHistoryVersion = histVer;

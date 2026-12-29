@@ -38,6 +38,7 @@ import {
   RigidBodyTypeValue,
 } from '@forgeax/engine-physics';
 import type { Plugin } from '@forgeax/engine-plugin';
+import { definePlugin } from '@forgeax/engine-plugin/core';
 import {
   Camera,
   type InstallReceivedWorldSystems,
@@ -63,6 +64,7 @@ import {
   type TerrainAsset,
 } from '@forgeax/engine-types';
 import { waterAssetDecoderContributions, waterBodyReferences } from '../asset-decoder.js';
+import { registerWaterAssetExtensions } from '../asset-registration.js';
 import { WATER_OCEAN_DEFAULT_EXTENT_M } from '../body-geometry.js';
 import type { WaterSplashWakeEvent } from '../buoyancy.js';
 import {
@@ -87,6 +89,7 @@ import { type WaterDependencyMeshView, waterDependencyMeshView } from '../depend
 import { SHALLOW_WATER_DEFAULT_IMPACT_TRACKER_ACTIVE_FOR_SECONDS } from '../fluid-simulation.js';
 import { SINGLE_LAYER_WATER_PASS_MODULE } from '../material-family.js';
 import { transformPoint } from '../mesh-transforms.js';
+import { registerWaterRenderWorldPublication } from '../render/world-publication.js';
 import {
   doWaterBoundsIntersectXZ,
   type WaterExclusionVolumeRecord,
@@ -329,6 +332,7 @@ function isPostProcessSlotAbiSupported(
     closure.includes('forgeax_material::water_underwater') ||
     passes.includes('post-process') ||
     passes.includes('PostProcess') ||
+    passes.includes('after-tonemap') ||
     passes.includes('after-transparent')
   );
 }
@@ -1512,6 +1516,31 @@ function collectBodyDependencies(
   return Object.freeze(deps);
 }
 
+function resolveSceneCameraNearCornerDistanceM(camData: Record<string, unknown>): number {
+  const isOrtho = camData.projection === 1 || camData.projection === 'orthographic';
+  if (isOrtho) {
+    const left = Number.isFinite(Number(camData.left)) ? Number(camData.left) : -1;
+    const rawRight = Number(camData.right);
+    const right = Number.isFinite(rawRight) && rawRight > left ? rawRight : left + 2;
+    const bottom = Number.isFinite(Number(camData.bottom)) ? Number(camData.bottom) : -1;
+    const rawTop = Number(camData.top);
+    const top = Number.isFinite(rawTop) && rawTop > bottom ? rawTop : bottom + 2;
+    return Math.hypot(
+      Math.max(Math.abs(left), Math.abs(right)),
+      Math.max(Math.abs(bottom), Math.abs(top)),
+    );
+  }
+  const nearM = Math.max(1e-4, Number(camData.near ?? 0.1));
+  const fovRad = Number(camData.fov ?? Math.PI / 3);
+  const aspect = Math.max(0.1, Number(camData.aspect ?? 1.777));
+  if (Number.isFinite(nearM) && Number.isFinite(fovRad) && fovRad > 0 && fovRad < Math.PI) {
+    const halfH = nearM * Math.tan(fovRad * 0.5);
+    const halfW = halfH * aspect;
+    return Math.hypot(halfW, halfH);
+  }
+  return DEFAULT_NEAR_PLANE_CORNER_DISTANCE_M;
+}
+
 function evaluateAuthoritativePrimaryCameraView(
   world: World,
   water: WaterSystem,
@@ -1530,19 +1559,9 @@ function evaluateAuthoritativePrimaryCameraView(
     if (!isEntityActiveInScene(world, row.entity, visibility)) return;
     primaryCamEntity = row.entity;
 
-    const camData = row.get(camComp) as {
-      readonly fov?: unknown;
-      readonly aspect?: unknown;
-      readonly near?: unknown;
-    };
-    const nearM = Math.max(1e-4, Number(camData.near ?? 0.1));
-    const fovRad = Number(camData.fov ?? Math.PI / 3);
-    const aspect = Math.max(0.1, Number(camData.aspect ?? 1.777));
-    if (Number.isFinite(nearM) && Number.isFinite(fovRad) && fovRad > 0 && fovRad < Math.PI) {
-      const halfH = nearM * Math.tan(fovRad * 0.5);
-      const halfW = halfH * aspect;
-      nearPlaneCornerDistanceM = Math.hypot(nearM, halfW, halfH);
-    }
+    nearPlaneCornerDistanceM = resolveSceneCameraNearCornerDistanceM(
+      row.get(camComp) as Record<string, unknown>,
+    );
   });
 
   if (primaryCamEntity === undefined) return;
@@ -2140,6 +2159,7 @@ function mountWaterSceneCore(
 }
 
 function leaseWaterAssetDecoders(assets: AssetRegistry | undefined): () => void {
+  registerWaterAssetExtensions();
   if (!assets) {
     return () => {};
   }
@@ -2171,71 +2191,81 @@ function leaseWaterAssetDecoders(assets: AssetRegistry | undefined): () => void 
  * 3. `Update`: `waterSceneReconcile` (`after: [PropagateTransforms]`)
  */
 export function waterScenePlugin(options: WaterScenePluginOptions = {}): Plugin {
-  return {
-    name: 'water-scene',
-    inject: ['world'],
-    apply(ctx) {
-      const world = ctx.world;
-      const explicitAssets = ctx.get('assets', false) as AssetRegistry | undefined;
-      const disposeDecoders = leaseWaterAssetDecoders(explicitAssets);
-      const runtime = mountWaterSceneCore(world, {
-        isReplicaWorld: false,
-        explicitAssets,
-        publishFluidImpulses: options.fluidImpulses === 'publish',
-      });
-
-      const collisionHostPrepSystem = defineSystem({
-        name: 'waterSceneCollisionHostPrep',
-        before: [PropagateTransformsFixed, PhysicsSync],
-        queries: [],
-        fn: () => runtime.prepareCollisionHosts(),
-      });
-
-      const collisionSystem = defineSystem({
-        name: 'waterSceneCollisionReconcile',
-        sets: [WaterSceneCollisionReconcile],
-        after: [PhysicsSync],
-        before: [WaterBuoyancy, PhysicsSimulation],
-        queries: [],
-        fn: () => runtime.reconcileFixedCollisions(),
-      });
-
-      const sceneReconcileSystem = defineSystem({
-        name: 'waterSceneReconcile',
-        sets: [WaterSceneReconcile],
-        after: [PropagateTransforms],
-        queries: [],
-        fn: () => runtime.reconcileUpdate(),
-      });
-
-      world.addSystem(FixedUpdate, collisionHostPrepSystem).unwrap();
-      world.addSystem(FixedUpdate, collisionSystem).unwrap();
-      world.addSystem(Update, sceneReconcileSystem).unwrap();
-      const disposeBuoyancy = installWaterBuoyancy(world, runtime.water, (entity) =>
-        runtime.water.snapshotByEntity(entity),
-      );
-      const disposeBuoyancySplashSub =
-        options.fluidImpulses === 'publish'
-          ? subscribeWaterBuoyancyEvents(world, {
-              onEnteredWater: (evt) => runtime.enqueueFluidSplashEvent(evt),
-              onExitedWater: (evt) => runtime.enqueueFluidSplashEvent(evt),
-            })
-          : () => {};
-
-      ctx.effect(
-        () => () => {
-          disposeBuoyancySplashSub();
-          disposeBuoyancy();
-          world.removeSystem(FixedUpdate, collisionHostPrepSystem);
-          world.removeSystem(FixedUpdate, collisionSystem);
-          world.removeSystem(Update, sceneReconcileSystem);
-          runtime.dispose();
-          disposeDecoders();
-        },
-        'water/scene-plugin',
-      );
+  return definePlugin(
+    {
+      id: 'forgeax:water-scene',
+      displayName: 'Water Scene',
+      realm: 'world',
+      origin: 'engine',
+      summary: 'Mounts water bodies, zones, buoyancy, and fluid reconciliation onto a World.',
     },
-  };
+    {
+      name: 'water-scene',
+      inject: ['world'],
+      apply(ctx) {
+        registerWaterRenderWorldPublication();
+        const world = ctx.world;
+        const explicitAssets = ctx.get('assets', false) as AssetRegistry | undefined;
+        const disposeDecoders = leaseWaterAssetDecoders(explicitAssets);
+        const runtime = mountWaterSceneCore(world, {
+          isReplicaWorld: false,
+          explicitAssets,
+          publishFluidImpulses: options.fluidImpulses === 'publish',
+        });
+
+        const collisionHostPrepSystem = defineSystem({
+          name: 'waterSceneCollisionHostPrep',
+          before: [PropagateTransformsFixed, PhysicsSync],
+          queries: [],
+          fn: () => runtime.prepareCollisionHosts(),
+        });
+
+        const collisionSystem = defineSystem({
+          name: 'waterSceneCollisionReconcile',
+          sets: [WaterSceneCollisionReconcile],
+          after: [PhysicsSync],
+          before: [WaterBuoyancy, PhysicsSimulation],
+          queries: [],
+          fn: () => runtime.reconcileFixedCollisions(),
+        });
+
+        const sceneReconcileSystem = defineSystem({
+          name: 'waterSceneReconcile',
+          sets: [WaterSceneReconcile],
+          after: [PropagateTransforms],
+          queries: [],
+          fn: () => runtime.reconcileUpdate(),
+        });
+
+        world.addSystem(FixedUpdate, collisionHostPrepSystem).unwrap();
+        world.addSystem(FixedUpdate, collisionSystem).unwrap();
+        world.addSystem(Update, sceneReconcileSystem).unwrap();
+        const disposeBuoyancy = installWaterBuoyancy(world, runtime.water, (entity) =>
+          runtime.water.snapshotByEntity(entity),
+        );
+        const disposeBuoyancySplashSub =
+          options.fluidImpulses === 'publish'
+            ? subscribeWaterBuoyancyEvents(world, {
+                onEnteredWater: (evt) => runtime.enqueueFluidSplashEvent(evt),
+                onExitedWater: (evt) => runtime.enqueueFluidSplashEvent(evt),
+              })
+            : () => {};
+
+        ctx.effect(
+          () => () => {
+            disposeBuoyancySplashSub();
+            disposeBuoyancy();
+            world.removeSystem(FixedUpdate, collisionHostPrepSystem);
+            world.removeSystem(FixedUpdate, collisionSystem);
+            world.removeSystem(Update, sceneReconcileSystem);
+            runtime.dispose();
+            disposeDecoders();
+          },
+          'water/scene-plugin',
+        );
+      },
+    },
+  );
 }
 
 /**
@@ -2245,6 +2275,7 @@ export const installWaterRenderWorld: InstallReceivedWorldSystems = (
   world: World,
   assets: AssetRegistry,
 ): ReceivedWorldSystems => {
+  registerWaterRenderWorldPublication();
   const disposeDecoders = leaseWaterAssetDecoders(assets);
   const runtime = mountWaterSceneCore(world, {
     isReplicaWorld: true,

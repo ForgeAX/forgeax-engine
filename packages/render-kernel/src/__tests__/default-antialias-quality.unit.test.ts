@@ -8,8 +8,6 @@ import {
   ANTIALIAS_SMAA,
   ANTIALIAS_TAA,
   ANTIALIAS_TSR,
-  AUTO_EXPOSURE_DEFAULT_BIAS_EV,
-  AUTO_EXPOSURE_MIDDLE_GREY,
   applyAmbientOcclusionQuality,
   applyPostProcessQualityBudget,
   CAMERA_EXPOSURE_MODE_AUTO,
@@ -34,6 +32,10 @@ import {
   validateRenderQualityBudgets,
   validateRenderQualityLimits,
 } from '../index.js';
+import {
+  AUTO_EXPOSURE_DEFAULT_BIAS_EV,
+  AUTO_EXPOSURE_MIDDLE_GREY,
+} from '../pipeline/features/auto-exposure-feature.js';
 
 function groupsForTier(tier: RenderQualityLevel): RenderQualityGroups {
   return {
@@ -402,6 +404,7 @@ describe('5-tier PostProcessQuality scalability & unified auto-exposure calibrat
     expect(clampAmbientOcclusionIntensity(0.5)).toBe(0.5);
 
     const mixed = resolvePostProcessScalabilityBudgets('high', 'low');
+    expect(mixed.defaultLocalExposureContrastScale).toBe(0.8);
     expect(mixed.aoMultiBounce).toBe(false);
     expect(mixed.ambientOcclusionMaxQuality).toBe(0);
     expect(mixed.ambientOcclusionLevels).toBe(0);
@@ -426,17 +429,31 @@ describe('5-tier PostProcessQuality scalability & unified auto-exposure calibrat
     });
     expect(high.postProcess).toEqual({
       ...POST_PROCESS_SCALABILITY_TIERS[2],
+      defaultLocalExposureContrastScale: 0.8,
       aoMultiBounce: true,
     });
     expect(epic.postProcess).toEqual({
       ...POST_PROCESS_SCALABILITY_TIERS[3],
+      defaultLocalExposureContrastScale: 0.8,
       aoMultiBounce: true,
     });
     expect(cinematic.postProcess).toEqual({
       ...POST_PROCESS_SCALABILITY_TIERS[4],
+      defaultLocalExposureContrastScale: 0.8,
       aoMultiBounce: true,
     });
     expect(cinematic.shadowMapSize).toBe(4096);
+    for (const scale of [-0.1, 1.1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        validateRenderQualityBudgets({
+          ...high,
+          postProcess: {
+            ...resolvePostProcessScalabilityBudgets('high'),
+            defaultLocalExposureContrastScale: scale,
+          },
+        }),
+      ).toMatch(/post-process/);
+    }
 
     expect(qualityAllowsAmbientOcclusion(low)).toBe(false);
     expect(qualityAllowsAmbientOcclusion(medium)).toBe(true);

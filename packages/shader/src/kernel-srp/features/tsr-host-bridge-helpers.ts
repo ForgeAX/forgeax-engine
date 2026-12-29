@@ -339,6 +339,8 @@ export interface VelocityEntityExtraContext<TEntry> {
   readonly resolveOpaqueSubmeshRanges?: (
     eNum: number,
     entry: TEntry,
+    currModel?: Float32Array,
+    isSkinned?: boolean,
   ) =>
     | readonly {
         readonly firstIndex: number;
@@ -348,6 +350,7 @@ export interface VelocityEntityExtraContext<TEntry> {
       }[]
     | undefined;
   readonly hasUntrackedDisplacement?: (eNum: number, entry: TEntry) => boolean;
+  readonly admittedCull?: (entity: number, submesh: number) => GPUCullMode | undefined;
   readonly getCullMode?: (eNum: number, entry: TEntry) => 'back' | 'front' | 'none' | undefined;
   readonly resolveVelocityMaterial?: (
     eNum: number,
@@ -437,6 +440,7 @@ export function assembleVelocityDrawItem(
   cullMode?: 'back' | 'front' | 'none' | undefined,
   untrackedDisp = false,
   matProps?: SceneVelocityMaterialDrawProps | undefined,
+  skinInLocalSpace = false,
 ): SceneVelocityDrawItem {
   // Local and affine bindings keep the entity model. World-space joints use
   // identity or the matching view translation for each velocity frame.
@@ -472,6 +476,7 @@ export function assembleVelocityDrawItem(
     draw.currJointsBuf = skinDraw.currJointsBuf;
     draw.prevJointsBuf = skinDraw.prevJointsBuf;
     draw.jointCount = skinDraw.jointCount;
+    if (skinInLocalSpace) draw.skinInLocalSpace = true;
   }
   return draw;
 }
@@ -549,8 +554,9 @@ export function resolveMaterialVelocityCullMode(
     | { readonly cullMode?: 'back' | 'front' | 'none' }
     | undefined;
   if (rs?.cullMode) return rs.cullMode;
-  const vals = mat.values as { readonly doubleSided?: boolean } | undefined;
-  return vals?.doubleSided === true ? 'none' : undefined;
+  const vals = mat.values as { readonly doubleSided?: boolean; readonly side?: number } | undefined;
+  if (vals?.doubleSided === true || vals?.side === 2) return 'none';
+  return vals?.side === 1 ? 'front' : 'back';
 }
 
 export function buildBridgeVelocityEntityExtra<
@@ -595,9 +601,8 @@ export function buildBridgeVelocityEntityExtra<
             opts.readMaterial(mh)?.values as Readonly<Record<string, unknown>> | undefined,
           ),
       ),
-    getCullMode: (eNum, entry) => {
-      const cull = opts.admittedCull?.(eNum, 0);
-      if (cull !== undefined) return cull;
+    ...(opts.admittedCull === undefined ? {} : { admittedCull: opts.admittedCull }),
+    getCullMode: (_eNum, entry) => {
       const mh = entry.materialHandles[0] ?? 0;
       return mh > 0 ? resolveMaterialVelocityCullMode(opts.readMaterial(mh)) : undefined;
     },

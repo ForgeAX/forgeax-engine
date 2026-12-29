@@ -29,7 +29,15 @@ export interface CustomTextureMipPolicy {
 
 export type TextureMipPolicy =
   | { readonly kind: 'none' }
-  | { readonly kind: 'generate' }
+  | {
+      readonly kind: 'generate';
+      /**
+       * Optional alpha-cutout coverage threshold in `(0, 1)`. When set on a 2D or 2D-array
+       * RGBA texture, GPU mipmap generation preserves mip-0 alpha-test coverage at this cutoff
+       * across generated mip levels and alpha-weights RGB to avoid dark cutout fringes.
+       */
+      readonly alphaCoverageThreshold?: number;
+    }
   | { readonly kind: 'packed'; readonly levelCount: number };
 
 /** One logical texture identity; shape and mips are the only dimension facts. */

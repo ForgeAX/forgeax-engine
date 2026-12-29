@@ -1721,6 +1721,17 @@ export class AssetRecords implements AssetReferenceOwner {
     return found.ok ? ok(found.value.value as T) : found;
   }
 
+  /**
+   * Internal synchronous read-only consumption without copying or converting static-stream storage.
+   * Callers must never retain the returned object or any typed-array view backed by it across a write boundary.
+   */
+  borrowStored<T>(handle: number): Result<T, AssetError> {
+    const conflict = this.mutationError();
+    if (conflict !== undefined) return err(conflict);
+    const found = this.storedEntry(handle);
+    return found.ok ? ok(found.value.value as T) : found;
+  }
+
   /** A standalone presenter may transfer the owned native storage without a CPU read. */
   borrowMeshForPresentation(handle: number): Result<MeshAsset, AssetError> {
     const found = this.entry(handle);
@@ -1943,8 +1954,11 @@ export class AssetRecords implements AssetReferenceOwner {
   }
 
   version(handle: number): Result<number, AssetError> {
-    const found = this.entry(handle);
-    return found.ok ? ok(found.value.revision) : found;
+    if (this.closed) return err(failure('asset-owner-closed', this.identity));
+    const record = this.visibleRecord(handle);
+    return record === undefined
+      ? err(failure('asset-reference-invalid', `a live reference owned by ${this.identity}`))
+      : ok(record.revision);
   }
 
   kind(handle: number): Result<string, AssetError> {

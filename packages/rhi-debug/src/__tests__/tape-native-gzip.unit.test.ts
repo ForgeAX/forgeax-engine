@@ -8,6 +8,7 @@ import {
   digestBytes,
   encodeTape,
   encodeTapeParts,
+  encodeTapePartsAsync,
   TAPE_PREAMBLE_BYTES,
 } from '../protocol/codec';
 import type { Tape } from '../protocol/types';
@@ -119,4 +120,30 @@ it('retains structured digest and gzip validation failures', () => {
     expect(digest.error.code).toBe('tape-invalid');
     expect(digest.error.detail).toMatchObject({ stage: 'validate' });
   }
+});
+
+it('encodes v7 containers asynchronously with CompressionStream and preserves byte-exact decode', async () => {
+  const large = Uint8Array.from({ length: 65_536 }, (_, index) => (index * 13) & 255);
+  const encoded = await encodeTapePartsAsync(tape(large), {
+    contentHashes: false,
+    compression: 'auto',
+  });
+  expect(encoded.ok).toBe(true);
+  if (!encoded.ok) return;
+  const combined = new Uint8Array(encoded.value.byteLength);
+  let cursor = 0;
+  for (const part of encoded.value.parts) {
+    combined.set(part, cursor);
+    cursor += part.byteLength;
+  }
+  const decoded = decodeTape(combined).unwrap();
+  expect(equalBytes(decoded.blobs[0]?.bytes, large)).toBe(true);
+
+  const uncompressed = await encodeTapePartsAsync(tape(large), {
+    contentHashes: false,
+    compression: 'none',
+  });
+  expect(uncompressed.ok).toBe(true);
+  if (!uncompressed.ok) return;
+  expect(uncompressed.value.byteLength).toBeGreaterThan(encoded.value.byteLength);
 });

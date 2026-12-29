@@ -20,6 +20,7 @@ interface PluginPackFailureDetail {
 
 export interface PluginPackFailure {
   readonly code: PluginPackFailureCode;
+  readonly message: string;
   readonly expected: string;
   readonly hint: string;
   readonly detail: PluginPackFailureDetail;
@@ -27,11 +28,45 @@ export interface PluginPackFailure {
   readonly cleanup?: readonly PluginPackFailure[];
 }
 
+function deepestFailureMessage(
+  value: unknown,
+  depth = 0,
+  seen = new Set<object>(),
+): string | undefined {
+  if (depth > 6 || value === null || value === undefined) return undefined;
+  if (typeof value === 'string') return value.trim() || undefined;
+  if (typeof value !== 'object' || seen.has(value)) return undefined;
+  seen.add(value);
+  const record = value as Record<string, unknown>;
+  const detail =
+    record.detail && typeof record.detail === 'object'
+      ? (record.detail as Record<string, unknown>)
+      : undefined;
+  const nested =
+    deepestFailureMessage(record.rootCause, depth + 1, seen) ??
+    deepestFailureMessage(detail?.rootCause, depth + 1, seen) ??
+    deepestFailureMessage(record.cause, depth + 1, seen) ??
+    deepestFailureMessage(detail?.cause, depth + 1, seen);
+  if (nested) return nested;
+  if (typeof record.message === 'string' && record.message.trim()) return record.message.trim();
+  if (typeof detail?.reason === 'string' && detail.reason.trim()) return detail.reason.trim();
+  if (typeof record.hint === 'string' && record.hint.trim()) return record.hint.trim();
+  return undefined;
+}
+
 export function createPluginPackFailure(
-  input: Omit<PluginPackFailure, 'cleanup'>,
+  input: Omit<PluginPackFailure, 'cleanup' | 'message'> & { readonly message?: string },
 ): PluginPackFailure {
+  const causeMessage = deepestFailureMessage(input.cause);
+  const message =
+    typeof input.message === 'string' && input.message.trim().length > 0
+      ? input.message
+      : causeMessage
+        ? `${input.code}: ${causeMessage}`
+        : `${input.code}: ${input.hint}`;
   return {
     code: input.code,
+    message,
     expected: input.expected,
     hint: input.hint,
     detail: input.detail,
@@ -72,7 +107,9 @@ export function failureStage(error: unknown): PluginPackFailureStage {
 
 export function normalizePluginPackFailure(
   error: unknown,
-  fallback: Omit<PluginPackFailure, 'cleanup' | 'cause'>,
+  fallback: Omit<PluginPackFailure, 'cleanup' | 'cause' | 'message'> & {
+    readonly message?: string;
+  },
 ): PluginPackFailure {
   return isPluginPackFailure(error)
     ? error

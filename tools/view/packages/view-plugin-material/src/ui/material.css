@@ -28,6 +28,45 @@
   overflow-wrap: anywhere;
 }
 
+.fx-material-preview-error {
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--fx-color-surface-inset);
+}
+
+.fx-material-preview-error > .fx-icon {
+  color: var(--fx-color-status-error-fg);
+}
+
+.fx-preview-error-card__body {
+  display: grid;
+  gap: var(--fx-ref-space-6);
+  max-width: 480px;
+}
+
+.fx-preview-error-card__code {
+  justify-self: center;
+  padding: 2px var(--fx-ref-space-6);
+  border: var(--fx-border-width) solid var(--fx-color-border-subtle);
+  border-radius: var(--fx-ref-radius-4);
+  background: var(--fx-color-surface-raised);
+  color: var(--fx-color-status-error-fg);
+  font: var(--fx-type-code-font-weight) var(--fx-type-code-font-size) / var(--fx-type-code-line-height) var(--fx-type-code-font-family);
+}
+
+.fx-preview-error-card__message {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.fx-preview-error-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--fx-ref-space-8);
+}
+
 .fx-asset-preview-surface {
   display: flex;
   flex: 1 1 auto;
@@ -39,6 +78,15 @@
   min-width: 0;
   position: relative;
   overflow: hidden;
+}
+
+.fx-asset-preview-surface[hidden] {
+  display: none;
+}
+
+.fx-material-preview-error {
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .fx-material {

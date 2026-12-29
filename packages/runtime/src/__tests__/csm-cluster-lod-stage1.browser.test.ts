@@ -1,3 +1,4 @@
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 /// <reference types="@webgpu/types" />
 
 // Stage 1 Real WebGPU Chromium Browser (Local + Dedicated Engine Worker + Split Render Worker)
@@ -460,7 +461,7 @@ function lookAtQuat(eye, target) {
 }
 
 async function loadModules() {
-  const [ecs, geom, render, rhiDebug, scene, compat, readyMod, clImport] = await Promise.all([
+  const [ecs, geom, render, rhiDebug, scene, compat, readyMod, clImport, renderPluginsMod] = await Promise.all([
     import(ORIGIN + '/packages/ecs/dist/index.mjs'),
     import(ORIGIN + '/packages/geometry/dist/index.mjs'),
     import(ORIGIN + '/packages/render/src/index.ts'),
@@ -469,8 +470,9 @@ async function loadModules() {
     import(ORIGIN + '/packages/runtime/src/index.ts'),
     import(ORIGIN + '/scripts/test/ready-render-frame.mjs'),
     import(ORIGIN + '/packages/import/src/cluster-lod/index.ts'),
+    import(ORIGIN + '/packages/render-kernel/src/plugins/standard-3d-browser.ts'),
   ]);
-  return { ecs, geom, render, rhiDebug, scene, compat, readyMod, clImport };
+  return { ecs, geom, render, rhiDebug, scene, compat, readyMod, clImport, renderPluginsMod };
 }
 
 function buildLeafBytes() {
@@ -594,10 +596,10 @@ function makeProfile(render, clusterEnabled) {
 
 async function runDedicatedEngineWorker(msg) {
   const mods = await loadModules();
-  const { ecs, render, rhiDebug, scene, compat, readyMod } = mods;
+  const { ecs, render, rhiDebug, scene, compat, readyMod, renderPluginsMod } = mods;
   const surface = msg.canvas.getContext('webgpu') ?? undefined;
   let recorder;
-  const host = unwrap(await compat.createKernelCompatRenderer(msg.canvas, {
+  const host = unwrap(await compat.createKernelCompatRenderer(msg.canvas, { renderPlugins: [renderPluginsMod.standard3dBrowserPlugin()],
     renderBackend: 'webgpu',
     width: msg.w,
     height: msg.h,
@@ -663,7 +665,7 @@ async function runDedicatedEngineWorker(msg) {
 
 async function runSplitEnginePublisherWorker(msg) {
   const mods = await loadModules();
-  const { ecs, render, scene, compat } = mods;
+  const { ecs, render, scene, compat, renderPluginsMod } = mods;
   const port = msg.port;
   const waitRenderMsg = (expectedKind) => new Promise((resolve, reject) => {
     const onMsg = (ev) => {
@@ -681,7 +683,7 @@ async function runSplitEnginePublisherWorker(msg) {
 
   const ready = await waitRenderMsg('split-render-ready');
   const localCanvas = new OffscreenCanvas(msg.w, msg.h);
-  const localHost = unwrap(await compat.createKernelCompatRenderer(localCanvas, {
+  const localHost = unwrap(await compat.createKernelCompatRenderer(localCanvas, { renderPlugins: [renderPluginsMod.standard3dBrowserPlugin()],
     renderBackend: 'webgpu',
     width: msg.w,
     height: msg.h,
@@ -736,11 +738,11 @@ async function runSplitEnginePublisherWorker(msg) {
 
 async function runSplitRenderReceiverWorker(msg) {
   const mods = await loadModules();
-  const { render, rhiDebug, compat } = mods;
+  const { render, rhiDebug, compat, renderPluginsMod } = mods;
   const port = msg.port;
   const surface = msg.canvas.getContext('webgpu') ?? undefined;
   let recorder;
-  const host = unwrap(await compat.createKernelCompatRenderer(msg.canvas, {
+  const host = unwrap(await compat.createKernelCompatRenderer(msg.canvas, { renderPlugins: [renderPluginsMod.standard3dBrowserPlugin()],
     renderBackend: 'webgpu',
     width: msg.w,
     height: msg.h,
@@ -906,6 +908,7 @@ describe('Stage 1 CSM + GPU-Driven Cluster LOD Light-Space Selection [Browser Lo
     let recorder: RecorderAttachment | undefined;
     const host = unwrapResult(
       await createKernelCompatRenderer(localCanvas, {
+        renderPlugins: [standard3dBrowserPlugin()],
         renderBackend: 'webgpu',
         width: VIEW_W,
         height: VIEW_H,

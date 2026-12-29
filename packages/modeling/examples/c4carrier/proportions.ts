@@ -1,5 +1,5 @@
-import type { Point2, Tuple3 } from '@forgeax/engine-modeling';
-
+import type { Point2 } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 /**
  * Case C-600 heavy twin turret: dimensions of design/heavy-turret.json (draft-01) in the
  * modeling frame. The sheet is drawn X forward / Z starboard; the model is Y up, barrels

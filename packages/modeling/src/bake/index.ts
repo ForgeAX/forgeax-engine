@@ -1,4 +1,7 @@
-import '@forgeax/modeling-kernel/wasm/auto';
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+import { enableModelingKernelAutoInit } from '@forgeax/modeling-kernel/wasm/auto';
+
+enableModelingKernelAutoInit();
 
 export {
   type AnalyticOptions,
@@ -130,3 +133,23 @@ export {
   uvCheckerTexture,
   uvHeatmapTexture,
 } from '../uv';
+
+/** Descriptor plugin for procedural texture and geometry map baking. */
+export function modelingBakePlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.modeling.bake',
+      displayName: 'Modeling Bake',
+      realm: 'shared',
+      dependsOn: ['forgeax.modeling.core'],
+      origin: 'engine',
+      summary: 'High-to-low map baking, correspondence, cages, and atlas dilation.',
+    },
+    {
+      name: 'modeling-bake',
+      apply() {
+        enableModelingKernelAutoInit();
+      },
+    },
+  );
+}

@@ -95,10 +95,6 @@ function exhaustiveSwitchOnRenderCode(
       return code;
     case 'cloud-layer-invalid-parameter':
       return code;
-    case 'cloud-layer-owner-conflict':
-      return code;
-    case 'cloud-layer-cache-invalid':
-      return code;
     case 'cloud-layer-capability-missing':
       return code;
     case 'cloud-layer-resource-failed':
@@ -591,13 +587,6 @@ function narrowRenderError(err: Exclude<RenderError, { code: MaterialDomainMisma
       void err.detail.field;
       void err.detail.value;
       void err.detail.expected;
-      break;
-    case 'cloud-layer-owner-conflict':
-      void err.detail.count;
-      break;
-    case 'cloud-layer-cache-invalid':
-      void err.detail.sourceKey;
-      void err.detail.reason;
       break;
     case 'cloud-layer-capability-missing':
       void err.detail.capability;

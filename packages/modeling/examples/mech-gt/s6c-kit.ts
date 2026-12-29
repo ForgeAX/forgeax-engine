@@ -1,6 +1,7 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
-import { type Model, ModelingError, model, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, type Point2, sel } from '@forgeax/engine-modeling/edit';
+import { ModelingError, type Tuple3 } from '@forgeax/engine-modeling';
 import { ACCENT, GT_STENCILS, PRIMER, type StencilSpec, stencilPlate } from './s6b-paint.ts';
 
 /**

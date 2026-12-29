@@ -12,6 +12,7 @@ import {
   MeshFilter,
   MeshRenderer,
   type RendererOptions,
+  TONEMAP_REINHARD,
 } from '@forgeax/engine-render';
 
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
@@ -98,7 +99,7 @@ export async function scene(
           far: 20,
           antialias: 0,
           bloom: 0,
-          tonemap: 7,
+          tonemap: TONEMAP_REINHARD,
           clearColor: [0.015, 0.015, 0.015, 1],
         },
       },

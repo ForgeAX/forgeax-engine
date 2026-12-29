@@ -87,7 +87,7 @@ export type WorkspaceState = {
   project?: WorkspaceProject | null; projectTarget?: WorkspaceTarget | null; projectDocument?: EngineWorkspaceProjectDocument | null;
   projectStatus?: EngineWorkspaceProjectStatus | null; assets?: readonly WorkspaceAsset[] | null;
   preview?: WorkspacePreview | null; previews?: readonly WorkspacePreview[]; scenePreview?: WorkspacePreview | null;
-  play?: { target: WorkspaceTarget; phase?: string } | null; targetBinding?: string;
+  play?: { target: WorkspaceTarget; phase?: string; failure?: unknown } | null; targetBinding?: string;
   inspection?: WorkspaceInspection | null; openRequest?: WorkspaceOpenRequest | null;
   resourceOpens?: Map<string, WorkspaceResourceOpen> | Record<string, WorkspaceResourceOpen>;
   sceneSelection?: WorkspaceSceneSelection | null; workspaceTargetLost?: boolean; projectPhase?: string; browserGeneration?: number; catalogEpoch?: number; thumbnailEpoch?: number;
@@ -101,7 +101,7 @@ export type WorkspaceSummary = {
   hasMoreTargets: boolean;
 };
 export type WorkspacePages = { pages: readonly ({ connectionId: string } & WorkspaceSummary)[]; hasMorePages: boolean };
-export type WorkspacePackReveal = { projectId: string; sourcePath: string; revision: string; packageId?: string; connectionId?: string };
+export type WorkspacePackReveal = { projectId: string; sourcePath: string; revision?: string; packageId?: string; connectionId?: string };
 export type WorkspacePackRevealResult = {
   ok: boolean; code: string; requestId?: string; connectionId?: string;
   projectId?: string; sourcePath?: string; revision?: string;
@@ -126,6 +126,7 @@ export const VIEW_FILE_GET_SERVICE = 'forgeax.view.file.get';
 export const VIEW_HTML_FILES_SERVICE = 'forgeax.view.html.files';
 export const VIEW_PACK_SOURCES_SERVICE = 'forgeax.view.pack.sources';
 export const VIEW_PACK_REVEAL_TOPIC = 'forgeax.view.pack.reveal';
+export const VIEW_PACK_REVEAL_SINGLE_TOPIC = 'forgeax.view.pack.reveal.single';
 export const VIEW_PACK_REVEAL_ACK_SERVICE = 'forgeax.view.pack.reveal.ack';
 
 export const VIEW_WORKSPACE_STATE_TOPIC = 'forgeax.view.workspace.state';
@@ -134,7 +135,6 @@ export const VIEW_PAGE_TYPES = Object.freeze({
   history: 'history',
   scene: 'scene',
   display: 'display',
-  plugins: 'plugins',
   material: 'material',
   mesh: 'mesh',
   texture: 'texture',
@@ -236,9 +236,6 @@ export const VIEW_WORKSPACE_DOMAIN_OPERATION_EFFECTS = Object.freeze({
 } as const);
 export const VIEW_WORKSPACE_OPERATION_EFFECTS = Object.freeze({
   ...VIEW_WORKSPACE_DOMAIN_OPERATION_EFFECTS,
-  'plugins.sources': 'query',
-  'plugins.inspect': 'query',
-  'plugins.watch': 'command',
 } as const);
 
 export const VIEW_WORKSPACE_CORE_OPERATIONS = Object.freeze(Object.keys(VIEW_WORKSPACE_CORE_OPERATION_EFFECTS));
@@ -343,9 +340,76 @@ export function requireWorkspaceInteger(value: unknown, field: string, { min = 0
   return value;
 }
 
+function cloneErrorRecord(
+  value: Record<string, unknown>,
+  seen: WeakSet<object>,
+  depth: number,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const descriptorNames = ['name', 'message', 'stack', 'code', 'expected', 'hint'] as const;
+  for (const key of descriptorNames) {
+    const field = value[key];
+    if (typeof field === 'string') out[key] = field;
+  }
+  for (const key of ['detail', 'cause', 'rootCause'] as const) {
+    if (value[key] !== undefined) {
+      out[key] = cloneWorkspaceValueInner(value[key], seen, depth + 1);
+    }
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if (key in out || entry === undefined) continue;
+    const cloned = cloneWorkspaceValueInner(entry, seen, depth + 1);
+    if (cloned !== undefined) out[key] = cloned;
+  }
+  return out;
+}
+
+function isErrorLikeObject(value: object): value is Record<string, unknown> {
+  if (value instanceof Error) return true;
+  const record = value as Record<string, unknown>;
+  const hasNonEnumMsg =
+    Object.prototype.hasOwnProperty.call(record, 'message') &&
+    !Object.prototype.propertyIsEnumerable.call(record, 'message') &&
+    typeof record.message === 'string';
+  return hasNonEnumMsg;
+}
+
+function cloneWorkspaceValueInner(value: unknown, seen: WeakSet<object>, depth: number): unknown {
+  if (value === undefined || value === null) return value;
+  if (typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value !== 'object') return undefined;
+  if (depth > 16 || seen.has(value)) return '[Circular]';
+  if (typeof (value as { toJSON?: unknown }).toJSON === 'function' && !(value instanceof Error)) {
+    return cloneWorkspaceValueInner((value as { toJSON: () => unknown }).toJSON(), seen, depth + 1);
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((entry) => {
+        const cloned = cloneWorkspaceValueInner(entry, seen, depth + 1);
+        return cloned === undefined ? null : cloned;
+      });
+    }
+    if (isErrorLikeObject(value)) {
+      return cloneErrorRecord(value, seen, depth);
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry === undefined) continue;
+      const cloned = cloneWorkspaceValueInner(entry, seen, depth + 1);
+      if (cloned !== undefined) out[key] = cloned;
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 export function cloneWorkspaceValue<T>(value: T): T {
   if (value === undefined) return value;
-  return JSON.parse(JSON.stringify(value));
+  return cloneWorkspaceValueInner(value, new WeakSet<object>(), 0) as T;
 }
 
 export function jsonUnchanged(left: unknown, right: unknown) {
@@ -666,7 +730,15 @@ export function serializeWorkspaceState(state: WorkspaceState): WorkspaceState {
       : null,
     previews: (state.previews ?? []).map(preview => ({ target: serializeWorkspaceTarget(preview.target), asset: preview.asset ? serializeWorkspaceAsset(preview.asset) : null, assetBinding: preview.assetBinding })),
     scenePreview: state.scenePreview ? { target: serializeWorkspaceTarget(state.scenePreview.target), asset: state.scenePreview.asset ? serializeWorkspaceAsset(state.scenePreview.asset) : null, assetBinding: state.scenePreview.assetBinding } : null,
-    play: state.play ? { target: serializeWorkspaceTarget(state.play.target), phase: state.play.phase } : null,
+    play: state.play
+      ? {
+          target: serializeWorkspaceTarget(state.play.target),
+          phase: state.play.phase,
+          ...(state.play.failure === undefined
+            ? {}
+            : { failure: cloneWorkspaceValue(state.play.failure) }),
+        }
+      : null,
     targetBinding: state.targetBinding ?? 'scene',
     inspection: serializeWorkspaceInspection(state.inspection),
     openRequest: serializeWorkspaceOpenRequest(state.openRequest),

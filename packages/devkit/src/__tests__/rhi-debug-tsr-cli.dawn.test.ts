@@ -19,6 +19,7 @@ import {
   type WasmWgpuKernelModule,
   WasmWgpuRenderKernel,
 } from '@forgeax/engine-render-kernel';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import {
   attachGpuDeviceRecorder,
   buildFrameModel,
@@ -38,7 +39,8 @@ import {
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { ensureReady } from '../../../render-wasm/src/index';
-import { computeTsrJitter, decodeTsrDiagnosticAtlas } from '../../../shader/src/kernel-srp';
+import { computeTsrJitter } from '../../../shader/src/kernel-srp';
+import { decodeTsrDiagnosticAtlas } from '../../../shader/src/srp-tsr';
 import { runCliTsrCommand } from '../rhi-debug/tsr-cli';
 import { runUnifiedCli } from '../unified-cli';
 
@@ -252,6 +254,7 @@ async function renderCliReferenceFrames(camXs: readonly number[]): Promise<Float
   const module = (await ensureReady()) as unknown as WasmWgpuKernelModule;
   const refKernel = await WasmWgpuRenderKernel.createForCanvas(module, null, 'webgpu');
   const refHost = KernelRenderHost.create(refKernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba16float',
   }).unwrap();
@@ -386,6 +389,7 @@ async function captureUnlabeledFaultyRun(rootDir: string): Promise<{
 
   const { kernel, device, recorder } = await createRecordedDawnKernel();
   const host = KernelRenderHost.create(kernel, {
+    renderPlugins: [standard3dBrowserPlugin()],
     headless: true,
     outputFormat: 'rgba16float',
   }).unwrap();

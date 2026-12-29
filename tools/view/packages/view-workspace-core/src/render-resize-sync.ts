@@ -20,13 +20,20 @@ export function attachPreviewRenderResizeSync({
   surface,
   target,
   debounceMs = DEFAULT_DEBOUNCE_MS,
-}: { api?: Pick<ViewWorkspaceClient, 'resizePreview'>; surface?: HTMLElement; target?: WorkspaceTarget | null; debounceMs?: number } = {}) {
+  measure,
+}: {
+  api?: Pick<ViewWorkspaceClient, 'resizePreview'>;
+  surface?: HTMLElement;
+  target?: WorkspaceTarget | null;
+  debounceMs?: number;
+  measure?: () => { width: number; height: number } | undefined;
+} = {}) {
   if (!api || typeof api.resizePreview !== 'function' || !surface || !target?.targetId || !Number.isSafeInteger(target.generation)) {
-    return () => {};
+    return Object.assign(() => {}, { schedule() {} });
   }
   const host = surface;
   if (!host || typeof ResizeObserver === 'undefined') {
-    return () => {};
+    return Object.assign(() => {}, { schedule() {} });
   }
 
   let requestedWidth = target.width ?? 0;
@@ -35,10 +42,15 @@ export function attachPreviewRenderResizeSync({
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
   const controller = new AbortController();
+  let inFlight: AbortController | undefined;
 
   const submit = (width: number, height: number, attempt: number) => {
     requestedWidth = width;
     requestedHeight = height;
+    inFlight?.abort();
+    const requestController = new AbortController();
+    inFlight = requestController;
+    const signal = AbortSignal.any([controller.signal, requestController.signal]);
     void Promise.resolve()
       .then(() => !disposed && api.resizePreview({
         tabId: VIEW_WORKSPACE_TAB_ID,
@@ -47,10 +59,10 @@ export function attachPreviewRenderResizeSync({
         width,
         height,
         reportError: false,
-        signal: controller.signal,
+        signal,
       }))
       .catch((error: unknown) => {
-        if (disposed || controller.signal.aborted) return;
+        if (disposed || signal.aborted) return;
         const current = requestedWidth === width && requestedHeight === height;
         // Seeding the mesh pivot holds a camera transaction. Engine refuses
         // resize until that transaction commits, so wait and try the same extent.
@@ -66,8 +78,11 @@ export function attachPreviewRenderResizeSync({
   const flush = () => {
     if (disposed) return;
     const dpr = Math.max(1, surface.ownerDocument?.defaultView?.devicePixelRatio ?? 1);
-    const width = Math.round(host.clientWidth * dpr);
-    const height = Math.round(host.clientHeight * dpr);
+    const measured = measure?.();
+    const cssWidth = measured ? measured.width : host.clientWidth;
+    const cssHeight = measured ? measured.height : host.clientHeight;
+    const width = Math.round(cssWidth * dpr);
+    const height = Math.round(cssHeight * dpr);
     if (width <= 0 || height <= 0) return;
     if (width === requestedWidth && height === requestedHeight) return;
     clearTimeout(retryTimer);
@@ -84,13 +99,14 @@ export function attachPreviewRenderResizeSync({
   // The first extent belongs to attachment; only later layout changes debounce.
   flush();
 
-  return () => {
+  const detach = () => {
     disposed = true;
     controller.abort();
     clearTimeout(timer);
     clearTimeout(retryTimer);
     observer.disconnect();
   };
+  return Object.assign(detach, { schedule });
 }
 
 /** @deprecated Use attachPreviewRenderResizeSync */

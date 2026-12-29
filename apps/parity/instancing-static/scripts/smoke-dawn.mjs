@@ -20,6 +20,9 @@
 // bright-pixel positions distinguishes the two states.
 
 import { setTimeout as delay } from 'node:timers/promises';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 const SMOKE_DURATION_MS = Number.parseInt(process.env.SMOKE_DURATION_MS ?? '5000', 10);
 const SMOKE_MIN_FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
@@ -180,7 +183,7 @@ function buildTranslationGrid() {
 let renderer;
 let assets;
 try {
-  const created = await createKernelRenderer(mockCanvas, { width: WIDTH, height: HEIGHT });
+  const created = await createKernelRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()], width: WIDTH, height: HEIGHT });
   if (!created.ok) throw created.error;
   renderer = created.value;
   assets = renderer.assets;

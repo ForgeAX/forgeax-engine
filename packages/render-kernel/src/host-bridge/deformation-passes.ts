@@ -1,4 +1,4 @@
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
+import { RENDER_CORE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-core';
 import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
 import type { KernelAssetApi } from '../contract.js';
 import { TEXTURE_FORMAT_RGBA32_UINT } from '../dynamic-texture.js';
@@ -1005,18 +1005,24 @@ export class KernelEcsDeformationSync {
     comp: unknown,
     mf: unknown,
     mr: unknown,
-  ): unknown[] {
-    const out: unknown[] = [];
+  ): unknown[] | undefined {
+    let out: unknown[] | undefined;
     if (typeof world.querySpans === 'function') {
       const sp = world.querySpans({ with: [comp, mf, mr] });
       if (sp.ok && sp.value) {
-        for (const s of sp.value) for (let i = 0; i < s.length; i++) out.push(s.entities[i]);
+        for (const s of sp.value) {
+          for (let i = 0; i < s.length; i++) {
+            out ??= [];
+            out.push(s.entities[i]);
+          }
+        }
       }
       return out;
     }
     const q = world.query({ with: [comp, mf, mr] });
     if (q.ok && q.value) {
       q.value.forEach((r) => {
+        out ??= [];
         out.push(r.entity);
       });
     }
@@ -1173,28 +1179,28 @@ export class KernelEcsDeformationSync {
     return created;
   }
 
-  private syncKind(params: {
-    readonly world: DeformWorldLike;
-    readonly read: DeformWorldReadLike;
-    readonly reg: DeformRegistryLike;
-    readonly source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource;
-    readonly hooks: KernelDeformationSyncHooks;
-    readonly kind: 'cloth' | 'flesh';
-    readonly comp: unknown;
-    readonly otherComp: unknown | undefined;
-    readonly hasExternalOverride: (eNum: number) => boolean;
-    readonly setOverride: (eNum: number, key: string | undefined) => void;
-    readonly seen: Set<number>;
-    readonly changed: number[];
-  }): void {
-    const { world, read, reg, source, hooks, kind, comp, otherComp, seen, changed } = params;
+  private syncCollectedEntities(
+    world: DeformWorldLike,
+    read: DeformWorldReadLike,
+    reg: DeformRegistryLike,
+    source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource,
+    hooks: KernelDeformationSyncHooks,
+    kind: 'cloth' | 'flesh',
+    comp: unknown,
+    otherComp: unknown | undefined,
+    entities: readonly unknown[],
+    hasExternalOverride: (eNum: number) => boolean,
+    setOverride: (eNum: number, key: string | undefined) => void,
+    seen: Set<number>,
+    changed: number[],
+  ): void {
     const srcRevOf = (
       reg as unknown as Record<symbol, ((h: number) => number | undefined) | undefined>
     )[SOURCE_REV_SYM];
-    const entities = this.collectKindEntities(world, comp, hooks.MeshFilter, hooks.MeshRenderer);
-    for (const entity of entities) {
+    for (let i = 0; i < entities.length; i++) {
+      const entity = entities[i];
       const eNum = Number(entity);
-      if (params.hasExternalOverride(eNum)) continue;
+      if (hasExternalOverride(eNum)) continue;
       seen.add(eNum);
       const bh = read.getFieldValue(entity, comp, 'asset') ?? 0;
       const mh = read.getFieldValue(entity, hooks.MeshFilter, 'assetHandle') ?? 0;
@@ -1211,11 +1217,139 @@ export class KernelEcsDeformationSync {
         reg,
         source,
         hooks,
-        setOverride: params.setOverride,
+        setOverride,
         changed,
       });
       if (rec && this.evaluateEntityPose(entity, comp, read, rec, source)) changed.push(eNum);
     }
+  }
+
+  private releaseStaleEntities(
+    activeSeen: ReadonlySet<number> | undefined,
+    source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource,
+    setOverride: (eNum: number, key: string | undefined) => void,
+    changed: number[] | undefined,
+  ): number[] | undefined {
+    if (this.records.size > 0) {
+      let staleRecords: number[] | undefined;
+      for (const eNum of this.records.keys()) {
+        if (!activeSeen?.has(eNum)) {
+          staleRecords ??= [];
+          staleRecords.push(eNum);
+        }
+      }
+      if (staleRecords !== undefined) {
+        changed ??= [];
+        for (let i = 0; i < staleRecords.length; i++) {
+          this.releaseEntity(staleRecords[i] as number, source, setOverride, changed);
+        }
+      }
+    }
+    if (this.rejections.size > 0) {
+      for (const eNum of this.rejections.keys()) {
+        if (!activeSeen?.has(eNum)) this.rejections.delete(eNum);
+      }
+    }
+    return changed;
+  }
+
+  private syncActiveKind(
+    world: DeformWorldLike,
+    read: DeformWorldReadLike,
+    reg: DeformRegistryLike,
+    source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource,
+    hooks: KernelDeformationSyncHooks,
+    kind: 'cloth' | 'flesh',
+    comp: unknown,
+    otherComp: unknown | undefined,
+    hasExternalOverride: (eNum: number) => boolean,
+    setOverride: (eNum: number, key: string | undefined) => void,
+    activeSeen: Set<number> | undefined,
+    changed: number[],
+  ): Set<number> | undefined {
+    const entities = this.collectKindEntities(world, comp, hooks.MeshFilter, hooks.MeshRenderer);
+    if (!entities) return activeSeen;
+    const seen = activeSeen ?? new Set<number>();
+    this.syncCollectedEntities(
+      world,
+      read,
+      reg,
+      source,
+      hooks,
+      kind,
+      comp,
+      otherComp,
+      entities,
+      hasExternalOverride,
+      setOverride,
+      seen,
+      changed,
+    );
+    return seen;
+  }
+
+  syncDirect(
+    rawWorld: unknown,
+    rawRead: unknown,
+    source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource,
+    hooks: KernelDeformationSyncHooks,
+    hasExternalOverride: (eNum: number) => boolean,
+    setOverride: (eNum: number, key: string | undefined) => void,
+  ): readonly number[] {
+    const world = rawWorld as DeformWorldLike;
+    const clothC = world.components.resolve(hooks.Cloth.name);
+    const fleshC = world.components.resolve(hooks.Flesh.name);
+    if (
+      clothC === undefined &&
+      fleshC === undefined &&
+      this.records.size === 0 &&
+      this.rejections.size === 0
+    ) {
+      return [];
+    }
+    let activeSeen =
+      this.records.size > 0 || this.rejections.size > 0 ? new Set<number>() : undefined;
+    let changed: number[] | undefined;
+    const reg = world.assets;
+    if (reg) {
+      const read = rawRead as DeformWorldReadLike;
+      if (clothC !== undefined) {
+        changed ??= [];
+        activeSeen = this.syncActiveKind(
+          world,
+          read,
+          reg,
+          source,
+          hooks,
+          'cloth',
+          clothC,
+          fleshC,
+          hasExternalOverride,
+          setOverride,
+          activeSeen,
+          changed,
+        );
+      }
+      if (fleshC !== undefined) {
+        changed ??= [];
+        activeSeen = this.syncActiveKind(
+          world,
+          read,
+          reg,
+          source,
+          hooks,
+          'flesh',
+          fleshC,
+          clothC,
+          hasExternalOverride,
+          setOverride,
+          activeSeen,
+          changed,
+        );
+      }
+    }
+    changed = this.releaseStaleEntities(activeSeen, source, setOverride, changed);
+    return changed ?? [];
   }
 
   sync(params: {
@@ -1226,61 +1360,13 @@ export class KernelEcsDeformationSync {
     readonly hasExternalOverride: (eNum: number) => boolean;
     readonly setOverride: (eNum: number, key: string | undefined) => void;
   }): readonly number[] {
-    const world = params.world as DeformWorldLike;
-    const clothC = world.components.resolve(params.hooks.Cloth.name);
-    const fleshC = world.components.resolve(params.hooks.Flesh.name);
-    if (
-      clothC === undefined &&
-      fleshC === undefined &&
-      this.records.size === 0 &&
-      this.rejections.size === 0
-    ) {
-      return [];
-    }
-    const seen = new Set<number>();
-    const changed: number[] = [];
-    const reg = world.assets;
-    if (reg) {
-      const read = params.read as DeformWorldReadLike;
-      if (clothC !== undefined) {
-        this.syncKind({
-          world,
-          read,
-          reg,
-          source: params.source,
-          hooks: params.hooks,
-          kind: 'cloth',
-          comp: clothC,
-          otherComp: fleshC,
-          hasExternalOverride: params.hasExternalOverride,
-          setOverride: params.setOverride,
-          seen,
-          changed,
-        });
-      }
-      if (fleshC !== undefined) {
-        this.syncKind({
-          world,
-          read,
-          reg,
-          source: params.source,
-          hooks: params.hooks,
-          kind: 'flesh',
-          comp: fleshC,
-          otherComp: clothC,
-          hasExternalOverride: params.hasExternalOverride,
-          setOverride: params.setOverride,
-          seen,
-          changed,
-        });
-      }
-    }
-    for (const eNum of [...this.records.keys()]) {
-      if (!seen.has(eNum)) this.releaseEntity(eNum, params.source, params.setOverride, changed);
-    }
-    for (const eNum of [...this.rejections.keys()]) {
-      if (!seen.has(eNum)) this.rejections.delete(eNum);
-    }
-    return changed;
+    return this.syncDirect(
+      params.world,
+      params.read,
+      params.source,
+      params.hooks,
+      params.hasExternalOverride,
+      params.setOverride,
+    );
   }
 }

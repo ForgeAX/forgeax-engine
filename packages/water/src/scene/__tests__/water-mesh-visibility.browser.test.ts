@@ -258,12 +258,14 @@ async function exerciseOrderedImmersion(
     const frame = buildFrameModel(value(decodeTape(value(await pending).bytes)));
     const passes = summarizePasses(frame);
     const composite = passes.find((pass) => pass.label === 'water-underwater-post');
-    const present = passes.findLast(
-      (pass) => pass.label.includes('present') || pass.label === 'standard-grade',
-    );
+    const grade = passes.find((pass) => pass.label === 'standard-grade');
+    const present = passes.findLast((pass) => pass.label.includes('present'));
     expect(composite?.workCounts.draw).toBe(1);
-    if (present !== undefined) {
-      expect(composite?.passIndex).toBeLessThan(present.passIndex);
+    if (grade !== undefined && composite !== undefined) {
+      expect(composite.passIndex).toBeGreaterThan(grade.passIndex);
+    }
+    if (present !== undefined && composite !== undefined) {
+      expect(composite.passIndex).toBeLessThan(present.passIndex);
     }
   }
 

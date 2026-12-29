@@ -52,6 +52,7 @@ import {
   devProgramSessionQuery,
   invalidateDevProgramImmutableCache,
   isImmutableDevProgramModuleId,
+  isVitePrebundledDepModuleId,
   markDevProgramResources,
   normalizeDevProgramUrl,
   withDevProgramSession,
@@ -61,7 +62,36 @@ export const pluginRuntimeQuery = '?forgeax-plugin-runtime';
 const prefix = 'virtual:forgeax/plugin-programs/';
 const exportPrefix = 'virtual:forgeax/plugin-export/';
 const nativeEntriesMarker = '__forgeax_native_program_entries__';
-const devProgramSessions = new WeakMap<ResolvedConfig, string>();
+
+type DevProgramSessionRegistry = {
+  readonly initial: string;
+  readonly activeByOwner: Map<symbol, string>;
+};
+
+const devProgramSessionRegistries = new WeakMap<ResolvedConfig, DevProgramSessionRegistry>();
+
+function devProgramRegistryFor(config: ResolvedConfig): DevProgramSessionRegistry {
+  let registry = devProgramSessionRegistries.get(config);
+  if (registry === undefined) {
+    registry = { initial: randomUUID(), activeByOwner: new Map() };
+    devProgramSessionRegistries.set(config, registry);
+  }
+  return registry;
+}
+
+function isActiveConfigProgramSession(
+  registry: DevProgramSessionRegistry | undefined,
+  fallbackSession: string,
+  requestedSession: string,
+): boolean {
+  if (registry !== undefined && registry.activeByOwner.size > 0) {
+    for (const active of registry.activeByOwner.values()) {
+      if (active === requestedSession) return true;
+    }
+    return false;
+  }
+  return requestedSession === fallbackSession;
+}
 
 /** Player delivery admits the portable program service, never its Node authoring umbrella. */
 export function assertPlayerModule(id: string, filename: string, desktopAdapter?: string): void {
@@ -632,6 +662,45 @@ export interface PluginProgramBuildOptions {
   readonly pack: PluginPack;
 }
 
+function shouldStampDevProgramSession(
+  projectRoot: string,
+  resolvedId: string,
+  modulePrefix: string,
+  importer: string | undefined,
+  session: string,
+  sessionModules: ReadonlySet<string>,
+): boolean {
+  if (
+    resolvedId.startsWith(`\0${exportPrefix}`) ||
+    resolvedId.startsWith(`\0${modulePrefix}`) ||
+    sessionModules.has(resolvedId)
+  ) {
+    return true;
+  }
+  const filename = resolvedId.split('?')[0] ?? resolvedId;
+  if (!isAbsolute(filename) || !/\.[cm]?[jt]sx?$/.test(filename)) return false;
+  if (importer !== undefined && devProgramSession(importer) === session) return true;
+  const relPath = filesystemPathRelative(projectRoot, filename);
+  if (relPath === undefined) return false;
+  const segments = filesystemPathSegments(relPath);
+  return !segments.includes('node_modules') && !segments.includes('.forgeax');
+}
+
+function isEngineOrExternalCapability(
+  resolved: {
+    readonly id: string;
+    readonly external?: boolean | 'absolute' | 'relative';
+    readonly meta?: Record<string, unknown>;
+  },
+  clean: string,
+): boolean {
+  return (
+    resolved.external === true ||
+    Boolean(resolved.meta?.[engineCapabilityMeta]) ||
+    /^@forgeax\/engine(?:$|[/-])/.test(clean)
+  );
+}
+
 export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin & {
   prepare(): Promise<void>;
   refreshInPlace(
@@ -652,6 +721,8 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
   let facades: ReadonlySet<string> = new Set();
   let runtimeFacades: ReadonlySet<string> = new Set();
   let session = '';
+  let sessionRegistry: DevProgramSessionRegistry | undefined;
+  const sessionOwnerKey = Symbol(options.namespace ?? 'default');
   const sessionModules = new Set<string>();
   const hasRoots = options.roots.engine !== undefined || options.roots.frontend !== undefined;
   let dev:
@@ -714,6 +785,7 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
       if (command === 'serve') {
         dev?.inventory.sourceSnapshot.releaseResolvers();
         dev = undefined;
+        sessionRegistry?.activeByOwner.delete(sessionOwnerKey);
         sessionModules.clear();
         preparation = undefined;
         preparePrograms = undefined;
@@ -728,9 +800,9 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
       runtimeFacades = workerEntries?.runtimeFacadeModules ?? new Set();
       // A restarted standalone Vite Host can reuse its root. Its previous
       // frozen graph must retire, while all namespaces share the current Host.
-      const identity = devProgramSessions.get(config) ?? randomUUID();
-      devProgramSessions.set(config, identity);
-      session = identity;
+      sessionRegistry = devProgramRegistryFor(config);
+      session = sessionRegistry.initial;
+      if (hasRoots) sessionRegistry.activeByOwner.set(sessionOwnerKey, session);
     },
     hotUpdate: {
       order: 'pre',
@@ -797,7 +869,10 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
           if (request.method !== 'GET' || !request.url?.startsWith(base)) return next();
           const url = normalizeDevProgramUrl(`/${request.url.slice(base.length)}`);
           const requestedSession = devProgramSession(url);
-          if (requestedSession !== null && requestedSession !== session) {
+          if (
+            requestedSession !== null &&
+            !isActiveConfigProgramSession(sessionRegistry, session, requestedSession)
+          ) {
             response.statusCode = 410;
             response.setHeader('cache-control', 'no-store');
             response.end('Plugin program session retired');
@@ -966,6 +1041,7 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
           const nextSession = randomUUID();
           invalidateForRefresh(environment, changedPaths);
           session = nextSession;
+          if (hasRoots) sessionRegistry?.activeByOwner.set(sessionOwnerKey, nextSession);
           sessionModules.clear();
           try {
             const nextDev = await captureIntoSession(
@@ -980,6 +1056,7 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
             server.watcher?.add([...nextInventory.sourceInputs.keys()]);
           } catch (cause) {
             session = previousSession;
+            if (hasRoots) sessionRegistry?.activeByOwner.set(sessionOwnerKey, previousSession);
             dev = previousDev;
             sessionModules.clear();
             for (const id of previousSessionModules) sessionModules.add(id);
@@ -1003,7 +1080,11 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
         const marker = 'forgeax:program-session';
         if (resolveOptions.custom?.[marker]) return null;
         const requestedSession = devProgramSession(id);
-        if (command === 'serve' && requestedSession !== null && requestedSession !== session)
+        if (
+          command === 'serve' &&
+          requestedSession !== null &&
+          !isActiveConfigProgramSession(sessionRegistry, session, requestedSession)
+        )
           this.error('Plugin program session retired');
         if (command !== 'serve' || !hasRoots || ('scan' in resolveOptions && resolveOptions.scan))
           return id.startsWith(modulePrefix) ? `\0${id}` : null;
@@ -1018,28 +1099,19 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
             });
         if (
           !resolved ||
-          ('external' in resolved && resolved.external) ||
-          ('meta' in resolved && resolved.meta?.[engineCapabilityMeta])
+          isEngineOrExternalCapability(resolved, clean) ||
+          isVitePrebundledDepModuleId(resolved.id)
         )
           return resolved;
-        const filename = resolved.id.split('?')[0] ?? resolved.id;
-        const path = filesystemPathRelative(options.projectRoot, filename);
-        const projectModule =
-          isAbsolute(filename) &&
-          /\.[cm]?[jt]sx?$/.test(filename) &&
-          path !== undefined &&
-          !filesystemPathSegments(path).includes('node_modules');
-        const facade =
-          resolved.id.startsWith(`\0${exportPrefix}`) ||
-          resolved.id.startsWith(`\0${modulePrefix}`);
         if (
-          facade ||
-          projectModule ||
-          sessionModules.has(resolved.id) ||
-          (isAbsolute(filename) &&
-            /\.[cm]?[jt]sx?$/.test(filename) &&
-            importer !== undefined &&
-            devProgramSession(importer) === session)
+          shouldStampDevProgramSession(
+            options.projectRoot,
+            resolved.id,
+            modulePrefix,
+            importer,
+            session,
+            sessionModules,
+          )
         ) {
           sessionModules.add(resolved.id);
           return { ...resolved, id: withDevProgramSession(resolved.id, session) };

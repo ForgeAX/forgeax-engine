@@ -2808,6 +2808,25 @@ pub fn boolean_op_full(
         }
     }
 
+    // Reject any remaining face at or below the validator's degenerate-area floor
+    // (tolerance^2) so finer-tolerance boolean attempts never return an invalid solid.
+    let min_face_area = options.tolerance * options.tolerance;
+    for piece in &pieces {
+        for &f in &piece.faces {
+            let area = face_area(&next, f);
+            if area <= min_face_area {
+                if locations.len() < BOOLEAN_MAX_LOCATIONS {
+                    locations.push(BooleanFullLocation {
+                        reason: "degenerate-face",
+                        position: face_centroid(&next, f),
+                        detail_json: Some(format!("{{\"face\":{f},\"area\":{}}}", json_f64(area))),
+                    });
+                }
+                raw_broken = true;
+            }
+        }
+    }
+
     let result_faces: usize = pieces.iter().map(|p| p.faces.len()).sum();
     let input_faces = survivors.len();
     metrics.insert("work".to_string(), job.work_spent);

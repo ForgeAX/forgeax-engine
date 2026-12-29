@@ -38,11 +38,13 @@ import {
   type KernelStandardGraphTopology,
   prepareScene4BglBindings,
 } from './standard-graph-passes.js';
-import type {
-  KernelStandardPipelineFrame,
-  KernelUniformFallbackDraw,
-  UniformPbrOitVariantKind,
+import {
+  type KernelStandardPipelineFrame,
+  type KernelUniformFallbackDraw,
+  shouldRenderStandardOitPass,
+  type UniformPbrOitVariantKind,
 } from './types.js';
+import { fallbackVertexLayoutId, usesSingleWeightVertices } from './uniform-vertex-layout.js';
 
 export interface AddStandardOitPassesInput {
   readonly topology: KernelStandardGraphTopology;
@@ -117,7 +119,7 @@ function selectFallbackOitShader(
 ): ShaderProgramId {
   const kind = resolveFallbackOitVariantKind(draw);
   if (frame.getUniformPbrOitShader !== undefined) {
-    return frame.getUniformPbrOitShader(kind, variantFlags);
+    return frame.getUniformPbrOitShader(kind, variantFlags, usesSingleWeightVertices(draw));
   }
   return selectLegacyFallbackOitShader(frame, kind);
 }
@@ -194,7 +196,7 @@ function encodeFallbackOitAccumulate(
     if (shader === 0) continue;
     const bits = oitFallbackStateBits(draw);
     if (activeShader !== shader || activeBits !== bits) {
-      pass.setShaderPipeline(shader, bits, 2, draw.skinned === true ? 2 : 1);
+      pass.setShaderPipeline(shader, bits, 2, fallbackVertexLayoutId(draw));
       activeShader = shader;
       activeBits = bits;
     }
@@ -291,7 +293,8 @@ export function addStandardOitPasses(
   let oitExtraBindSet: BindingSetId | 0 = 0;
 
   const accumPass = builder.addRasterPass(OIT_ACCUMULATE_PASS_NAME, {
-    when: (frame) => !frame.compositeOnly && frame.oitEnabled === true && frame.hasTransparent,
+    when: (frame) =>
+      !frame.compositeOnly && frame.oitEnabled === true && shouldRenderStandardOitPass(frame),
     reads,
     colorAttachments: createOitAccumulateColorAttachments(oit),
     depthAttachment: {
@@ -365,7 +368,8 @@ export function addStandardOitPasses(
     weight: oit.weight,
     targetColor: compositeTarget,
     compositeShader: (frame) => frame.shaders.oitComposite,
-    when: (frame) => !frame.compositeOnly && frame.oitEnabled === true && frame.hasTransparent,
+    when: (frame) =>
+      !frame.compositeOnly && frame.oitEnabled === true && shouldRenderStandardOitPass(frame),
   });
   if (!compPass.ok) return compPass;
 

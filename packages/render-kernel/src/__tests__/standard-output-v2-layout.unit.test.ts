@@ -10,29 +10,33 @@ import type {
   KernelStandardPipelineFrame,
 } from '@forgeax/engine-shader/kernel-srp';
 import {
-  addPostSceneColorHalfPass,
   addStandardBloomV2Passes,
-  BLOOM_PREFILTER_UBO_FLOATS,
   BLOOM_QUALITY_HIGH,
   BLOOM_QUALITY_LOW,
   BLOOM_QUALITY_MEDIUM,
+  computeBloomStageWeights,
+  createBloomBlurUboBank,
+  packStandardOutputV2FrameUniforms,
+  resolveBloomQualityLevel,
+  updateBloomBlurParams,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  BLOOM_PREFILTER_UBO_FLOATS,
   bloomDownsamplePassName,
   bloomUpsamplePassName,
   buildBloomDownsampleComputeShader,
-  computeBloomStageWeights,
-  createBloomBlurUboBank,
   deriveBloomLevelDimensions,
-  POST_SCENE_COLOR_HALF_WGSL,
+  gaussianBloomKernel,
   packBloomPrefilterUniform,
-  packStandardOutputV2FrameUniforms,
   resolveBloomPrefilterInput,
-  resolveBloomQualityLevel,
-  updateBloomBlurParams,
   WGSL_KERNEL_BLOOM_PREFILTER,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-bloom';
+import {
+  addPostSceneColorHalfPass,
+  POST_SCENE_COLOR_HALF_WGSL,
+} from '@forgeax/engine-shader/srp-camera-post-effects';
 import { describe, expect, it } from 'vitest';
-import { KernelRenderGraphBuilder } from '../graph/builder.js';
-import type { MutableKernelPipelineTargets } from '../graph/types.js';
+import { createPipelineTargets, KernelRenderGraphBuilder } from '../graph/builder.js';
 import type { TextureOrTempId } from '../handles.js';
 import { buildFallbackKernelCamera } from '../host-bridge/scene-helpers.js';
 import {
@@ -55,14 +59,17 @@ import {
 } from '../pipeline/output-effects.js';
 import { mapNumericTonemapMode } from '../scene-sync-primitives.js';
 
-it('keeps native defaults separate from Three.js renderer constants', () => {
+it('keeps native defaults in the low block (0..15) and Three.js compatibility curves after (16..22)', () => {
   const fallback = buildFallbackKernelCamera(1, false, [0, 0, 0, 1]);
   expect(fallback.tonemap).toBe('filmic');
+  expect(TONEMAP_SHADER_MODE.none).toBe(0);
+  expect(TONEMAP_SHADER_MODE.filmic).toBe(1);
   expect(tonemapModeToCode(fallback.tonemap)).toBe(TONEMAP_SHADER_MODE.filmic);
-  // Three.js CustomToneMapping (5) has no built-in curve. Native ID 8 is not a Three.js mode.
+  // Three.js numeric renderer constants map by name onto compatibility IDs (16..22);
+  // Three.js CustomToneMapping (5) and out-of-range (8) map to none (0).
   const threeCodes = [0, 1, 2, 3, 4, 5, 6, 7, 8];
   expect(threeCodes.map((id) => tonemapModeToCode(mapNumericTonemapMode(id)))).toEqual([
-    0, 2, 7, 3, 4, 0, 5, 6, 0,
+    0, 16, 17, 19, 20, 0, 21, 22, 0,
   ]);
 });
 
@@ -163,6 +170,31 @@ describe('standard-output-v2 routing layout (Cases A / B / C)', () => {
 });
 
 describe('160-byte StandardOutputV2Params packing & DirectOutput parity', () => {
+  it('packs either lens model and clears previous lens data on disabled views', () => {
+    const scratch = createStandardOutputV2ParamsBuffer();
+    const lens = {
+      vignetteIntensity: 0.4,
+      vignetteRadius: 0.2,
+      vignetteSoftness: 0.7,
+      vignetteColor: [0.1, 0.2, 0.3] as const,
+    };
+    for (const cosine of [false, true]) {
+      const camera = makeCamera({ lensEffects: { ...lens, vignetteCosineFourth: cosine } });
+      const policy = { bloomIntensity: 0, tonemapCode: TONEMAP_SHADER_MODE.filmic } as const;
+      packStandardOutputV2Params(scratch.f32, scratch.u32, camera, policy);
+      expect(scratch.f32.slice(24, 32)).toEqual(
+        Float32Array.of(0.4, 0.2, 0.7, Number(cosine), 0.1, 0.2, 0.3, 0),
+      );
+      packStandardOutputV2Params(
+        scratch.f32,
+        scratch.u32,
+        { ...camera, postProcessing: false },
+        policy,
+      );
+      expect(scratch.f32.slice(24, 32)).toEqual(Float32Array.of(0, 0.5, 0.5, 0, 0, 0, 0, 0));
+    }
+  });
+
   it('packs every STANDARD_OUTPUT_V2_PARAMS_LAYOUT field at its exact byte offset with neutral retired slots', () => {
     expect(STANDARD_OUTPUT_V2_UBO_FLOATS * 4).toBe(STANDARD_OUTPUT_V2_PARAMS_LAYOUT.byteSize);
     expect(STANDARD_OUTPUT_V2_PARAMS_LAYOUT.byteSize).toBe(160);
@@ -215,7 +247,7 @@ describe('160-byte StandardOutputV2Params packing & DirectOutput parity', () => 
     expect(scratch.f32[22]).toBe(0);
     expect(scratch.f32[23]).toBe(1.0);
 
-    // retired vignette & vignetteColor [96..127] remain neutral
+    // No lens effects: vignette and vignetteColor [96..127] remain neutral
     expect(scratch.f32[24]).toBe(0);
     expect(scratch.f32[28]).toBe(0);
     expect(scratch.f32[29]).toBe(0);
@@ -387,17 +419,12 @@ describe('§2.2 post-scene-color-half priority chain & retired lens-post passes'
     const hdr = builder
       .importTexture('hdr', { format: 'rgba16float' }, () => 1 as TextureOrTempId)
       .unwrap();
-    const extras: Record<string, typeof hdr> = {};
-    const targets: MutableKernelPipelineTargets = {
+    const targets = createPipelineTargets({
       sceneColor: hdr,
       sceneDepth: hdr,
-      currentColor: hdr,
+      outputTarget: hdr,
       hdrFormat: 'rgba16float',
-      outputFormat: 'bgra8unorm',
-      extras,
-      setCurrentColor() {},
-    };
-
+    });
     const half = addPostSceneColorHalfPass(
       builder,
       hdr,
@@ -408,7 +435,7 @@ describe('§2.2 post-scene-color-half priority chain & retired lens-post passes'
       targets,
     );
     expect(half.ok).toBe(true);
-    expect(extras['post-scene-color-half']).toBe(half.ok ? half.value : undefined);
+    expect(targets.extras['post-scene-color-half']).toBe(half.ok ? half.value : undefined);
 
     const compiled = builder.compile({ surfaceSize: { width: 129, height: 65 } });
     expect(compiled.ok).toBe(true);
@@ -556,12 +583,37 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
     );
   });
 
+  it('matches Gaussian sample counts, bilinear offsets and normalized tint at 1080p', () => {
+    const widths = [30, 60, 120, 240, 480];
+    const counts = [25, 23, 16, 7, 7];
+    for (const [stage, width] of widths.entries()) {
+      const kernel = gaussianBloomKernel(width, 5 - stage, 0);
+      const words = new Float32Array(kernel.horizontal.buffer);
+      expect(words[0]).toBe(counts[stage]);
+      let sum = 0;
+      for (let tap = 0; tap < (words[0] ?? 0); tap++) sum += words[5 + 2 * tap] ?? 0;
+      expect(sum).toBeCloseTo(1, 6);
+      if (stage === 0) {
+        expect((words[4] ?? 0) / width).toBeCloseTo(-0.776881814, 6);
+        expect(words[5]).toBeCloseTo(1.0913319e-5, 9);
+        kernel.setIntensity(0.675);
+        expect(new Float32Array(kernel.vertical.buffer)[1]).toBeCloseTo((0.675 * 0.061) / 6, 8);
+      }
+    }
+    expect(
+      Array.from(new Float32Array(gaussianBloomKernel(1, 0, 2).horizontal.buffer)).every(
+        Number.isFinite,
+      ),
+    ).toBe(true);
+  });
+
   it('emits authoritative bloom-downsample-1..N-1 (raster) and bloom-downsample (compute) with rgba16float reduction mips and conditional bloom-prefilter', () => {
     const compileBloom = (opts: {
       supportsCompute: boolean;
       supportsStorageTexture: boolean;
       bloomPrefilter: boolean;
       bloomQuality: 3 | 4 | 5;
+      gaussianTier?: 0 | 1 | 2 | 3;
       width: number;
       height: number;
     }) => {
@@ -569,21 +621,12 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
       const hdr = builder
         .importTexture('hdr', { format: 'rgba16float' }, () => 1 as TextureOrTempId)
         .unwrap();
-      const extras: Record<string, typeof hdr> = {};
-      const targets: MutableKernelPipelineTargets = {
+      const targets = createPipelineTargets({
         sceneColor: hdr,
         sceneDepth: hdr,
-        currentColor: hdr,
+        outputTarget: hdr,
         hdrFormat: 'rgba16float',
-        outputFormat: 'rgba8unorm',
-        extras,
-        extraBuffers: {},
-        extraBufferResolvers: {},
-        setCurrentColor() {},
-        setExtra(key, tex) {
-          extras[key] = tex;
-        },
-      };
+      });
       const half = addPostSceneColorHalfPass(
         builder,
         hdr,
@@ -602,11 +645,13 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
         supportsCompute: opts.supportsCompute,
         supportsStorageTexture: opts.supportsStorageTexture,
         hasShadowLight: false,
+        shadowAtlasDim: 1,
         hasSkybox: false,
         hasTransparent: false,
         bloomEnabled: true,
         bloomPrefilter: opts.bloomPrefilter,
         bloomQuality: opts.bloomQuality,
+        bloomGaussianTier: opts.gaussianTier,
         fxaaEnabled: false,
         hasDebugLines: false,
         hasUiOverlay: false,
@@ -620,6 +665,33 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
       expect(compiled.ok).toBe(true);
       return compiled.unwrap().inspect();
     };
+
+    for (const tier of [0, 1, 2, 3] as const) {
+      const view = compileBloom({
+        supportsCompute: true,
+        supportsStorageTexture: true,
+        bloomPrefilter: false,
+        bloomQuality: 5,
+        gaussianTier: tier,
+        width: 1920,
+        height: 1080,
+      });
+      const stages = view.passes.map((pass) => pass.name);
+      expect(stages.filter((name) => name.startsWith('bloom-downsample-'))).toHaveLength(5);
+      expect(stages.filter((name) => name.startsWith('bloom-vertical-'))).toHaveLength(
+        tier < 2 ? 5 : 6,
+      );
+      expect(view.resources.find((t) => t.name === 'bloom-horizontal-5')).toMatchObject({
+        width: tier === 3 ? 30 : 15,
+        height: 17,
+      });
+      expect(
+        view.resources.find((t) => t.name === (tier < 2 ? 'bloom-vertical-1' : 'bloom-vertical-0')),
+      ).toMatchObject({
+        width: tier < 2 ? 480 : 960,
+        height: tier < 2 ? 270 : 540,
+      });
+    }
 
     // WebGL2 / raster path at odd 65x65 with default bloomThreshold < 0 (bloomPrefilter = false):
     // skips bloom-prefilter, emits bloom-downsample-1..4 in rgba16float reading post-scene-color-half directly.
@@ -727,10 +799,7 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
   it('scales positive bloomThreshold and bloomSmoothWidth by preExposure / camera.exposure (UE 5.9 PostProcessBloom.usf:54)', () => {
     const prefilterUbo = new Float32Array(BLOOM_PREFILTER_UBO_FLOATS);
     const blurBank = createBloomBlurUboBank();
-    const scratch = () => ({
-      f32: new Float32Array(STANDARD_OUTPUT_V2_PARAMS_LAYOUT.floatCount),
-      u32: new Uint32Array(STANDARD_OUTPUT_V2_PARAMS_LAYOUT.floatCount),
-    });
+    const scratch = createStandardOutputV2ParamsBuffer;
     const baseCamera = {
       position: [0, 0, 5] as const,
       viewProj: new Float32Array(16),
@@ -738,7 +807,7 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
       bloom: { enabled: true, threshold: 1.0, smoothWidth: 0.4, intensity: 0.5, radius: 0.35 },
     } as unknown as KernelStandardCameraInput;
     packStandardOutputV2FrameUniforms(
-      { camera: baseCamera, lights: [] },
+      { camera: baseCamera, lights: [], width: 1280, height: 720 },
       1280,
       720,
       'rg11b10ufloat',
@@ -761,7 +830,7 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
       bloom: { enabled: true, threshold: -1.0, intensity: 0.5, radius: 0.35 },
     } as unknown as KernelStandardCameraInput;
     packStandardOutputV2FrameUniforms(
-      { camera: physicalCamera, lights: [] },
+      { camera: physicalCamera, lights: [], width: 1280, height: 720 },
       1280,
       720,
       'rg11b10ufloat',

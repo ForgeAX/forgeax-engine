@@ -217,21 +217,47 @@ export class RapierCharacterControllers<C extends NativeController> extends Map<
     impulses = true,
     up: CharacterUpVector = DEFAULT_CHARACTER_UP,
   ): C {
+    return this.configureScalars(
+      world,
+      entity,
+      data.offset,
+      data.maxSlopeClimbDeg,
+      data.minSlopeSlideDeg,
+      data.autoStepMaxHeight,
+      data.autoStepMinWidth,
+      data.snapToGroundDist,
+      impulses,
+      up,
+    );
+  }
+
+  configureScalars(
+    world: ControllerWorld<C>,
+    entity: number,
+    offset: number,
+    maxSlopeClimbDeg: number,
+    minSlopeSlideDeg: number,
+    autoStepMaxHeight: number,
+    autoStepMinWidth: number,
+    snapToGroundDist: number,
+    impulses = true,
+    up: CharacterUpVector = DEFAULT_CHARACTER_UP,
+  ): C {
     let controller = this.get(entity);
-    if (!controller) controller = this.create(world, entity, data.offset);
-    else if (!Object.is(this.offsets.get(entity), data.offset)) {
-      controller.setOffset(data.offset);
-      this.offsets.set(entity, data.offset);
+    if (!controller) controller = this.create(world, entity, offset);
+    else if (!Object.is(this.offsets.get(entity), offset)) {
+      controller.setOffset(offset);
+      this.offsets.set(entity, offset);
     }
     controller.setUp?.(up);
-    controller.setMaxSlopeClimbAngle(data.maxSlopeClimbDeg * DEG_TO_RAD);
-    controller.setMinSlopeSlideAngle(data.minSlopeSlideDeg * DEG_TO_RAD);
+    controller.setMaxSlopeClimbAngle(maxSlopeClimbDeg * DEG_TO_RAD);
+    controller.setMinSlopeSlideAngle(minSlopeSlideDeg * DEG_TO_RAD);
     controller.setSlideEnabled(true);
     controller.setApplyImpulsesToDynamicBodies(impulses);
-    if (data.autoStepMaxHeight === 0) controller.disableAutostep();
-    else controller.enableAutostep(data.autoStepMaxHeight, data.autoStepMinWidth, false);
-    if (data.snapToGroundDist === 0) controller.disableSnapToGround();
-    else controller.enableSnapToGround(data.snapToGroundDist);
+    if (autoStepMaxHeight === 0) controller.disableAutostep();
+    else controller.enableAutostep(autoStepMaxHeight, autoStepMinWidth, false);
+    if (snapToGroundDist === 0) controller.disableSnapToGround();
+    else controller.enableSnapToGround(snapToGroundDist);
     return controller;
   }
 

@@ -2,18 +2,44 @@ import {
   buildMotionBlurGatherWgsl,
   buildMotionBlurNeighborMaxWgsl,
   buildMotionBlurTileMaxWgsl,
-} from '../kernel/index.js';
+} from '../kernel/features-wgsl/motion-blur.js';
 // Camera-reprojection + moving-object velocity Motion Blur pass on KernelRenderGraph.
 // Executes in linear HDR immediately after TAA/TSR resolve and before post-scene-color-half / Bloom / Tonemap,
 // using per-frame uniform ring writes so steady-state frames allocate zero GPU resources.
 // Compute tile-summary + reconstruct is gated strictly on `supportsCompute && supportsStorageTexture`;
 // WebGL2 / non-compute runs the 3-pass raster fragment tile-max -> neighbor-max -> gather pipeline.
 
-import { MOTION_BLUR_COMPUTE_SCENE_VELOCITY_WGSL } from '../scene-velocity-source.js';
 import {
+  EMPTY_MOTION_BLUR_HANDLES,
+  MOTION_BLUR_DEPTH_PARAMS_OFFSET_F32,
+  MOTION_BLUR_MAX_OBJECTS,
+  MOTION_BLUR_TILE_COUNT,
+  MOTION_BLUR_TILE_GRID_DIM,
+  MOTION_BLUR_UBO_BYTES,
+  MOTION_BLUR_UBO_FLOATS,
+  type MotionBlurFrameHandles,
   SCENE_VELOCITY_DEPTH_EXTRA_KEY,
   SCENE_VELOCITY_EXTRA_KEY,
-} from './features/scene-velocity-feature.js';
+} from './feature-keys.js';
+
+export {
+  EMPTY_MOTION_BLUR_HANDLES,
+  MOTION_BLUR_DEPTH_PARAMS_OFFSET_F32,
+  MOTION_BLUR_MAX_OBJECTS,
+  MOTION_BLUR_TILE_COUNT,
+  MOTION_BLUR_TILE_GRID_DIM,
+  MOTION_BLUR_UBO_BYTES,
+  MOTION_BLUR_UBO_FLOATS,
+  type MotionBlurFrameHandles,
+};
+
+let motionBlurComputeSceneVelocityWgsl: string | undefined;
+
+/** Register compute Motion Blur WGSL when `motionBlurPlugin` is installed. */
+export function setMotionBlurComputeSceneVelocityWgsl(wgsl: string | undefined): void {
+  motionBlurComputeSceneVelocityWgsl = wgsl;
+}
+
 import type {
   KernelAssetApi,
   KernelGraphTextureHandle,
@@ -31,16 +57,7 @@ import type {
   KernelStandardPipelineFrame,
 } from './types.js';
 
-export const MOTION_BLUR_MAX_OBJECTS = 32;
-export const MOTION_BLUR_TILE_GRID_DIM = 16;
-export const MOTION_BLUR_TILE_COUNT = MOTION_BLUR_TILE_GRID_DIM * MOTION_BLUR_TILE_GRID_DIM;
-// inv_curr_vp(16) + prev_vp(16) + params(4) + screen(4) + obj_bounds(32*4) + obj_vel_depth(32*4) + tile_masks(64*4 u32) + depth_params(4)
 const MOTION_BLUR_TILE_MASKS_OFFSET_U32 = 40 + MOTION_BLUR_MAX_OBJECTS * 8;
-export const MOTION_BLUR_DEPTH_PARAMS_OFFSET_F32 =
-  MOTION_BLUR_TILE_MASKS_OFFSET_U32 + MOTION_BLUR_TILE_COUNT;
-export const MOTION_BLUR_UBO_FLOATS = MOTION_BLUR_DEPTH_PARAMS_OFFSET_F32 + 4;
-export const MOTION_BLUR_UBO_BYTES = MOTION_BLUR_UBO_FLOATS * 4;
-
 const RASTER_TILE_SCALE = 1 / 16;
 
 export interface MotionBlurCapabilityOptions {
@@ -48,37 +65,6 @@ export interface MotionBlurCapabilityOptions {
   readonly supportsStorageTexture?: boolean | undefined;
   readonly rg16floatRenderable?: boolean | undefined;
 }
-
-export interface MotionBlurFrameHandles {
-  readonly shader: ShaderProgramId | 0;
-  readonly msaaShader: ShaderProgramId | 0;
-  readonly rasterTileMaxShader: ShaderProgramId | 0;
-  readonly rasterTileMaxMsaaShader: ShaderProgramId | 0;
-  readonly rasterNeighborMaxShader: ShaderProgramId | 0;
-  readonly uboBytes: Uint8Array;
-  readonly computeTileShader: ShaderProgramId | 0;
-  readonly computeReconstructShader: ShaderProgramId | 0;
-  readonly computeTileBuf: BufferId | 0;
-  readonly computeParamsBytes: Uint8Array;
-  readonly velocityViewBytes: Uint8Array | undefined;
-}
-
-const EMPTY_UBO_BYTES = new Uint8Array(MOTION_BLUR_UBO_BYTES);
-const EMPTY_COMPUTE_PARAMS_BYTES = new Uint8Array(48);
-
-export const EMPTY_MOTION_BLUR_HANDLES: MotionBlurFrameHandles = Object.freeze({
-  shader: 0,
-  msaaShader: 0,
-  rasterTileMaxShader: 0,
-  rasterTileMaxMsaaShader: 0,
-  rasterNeighborMaxShader: 0,
-  uboBytes: EMPTY_UBO_BYTES,
-  computeTileShader: 0,
-  computeReconstructShader: 0,
-  computeTileBuf: 0,
-  computeParamsBytes: EMPTY_COMPUTE_PARAMS_BYTES,
-  velocityViewBytes: undefined,
-});
 
 /**
  * Packs Reverse-Z linearization coefficients for finite Reverse-Z, infinite Reverse-Z
@@ -354,9 +340,11 @@ export class MotionBlurResources {
   }
 
   private ensureComputeShaders(): void {
+    const wgsl = motionBlurComputeSceneVelocityWgsl;
+    if (wgsl === undefined) return;
     if (this.computeTileShader === 0) {
       const r1 = this.assets.registerShaderProgram({
-        code: MOTION_BLUR_COMPUTE_SCENE_VELOCITY_WGSL,
+        code: wgsl,
         computeEntryPoint: 'tile_summary',
         layoutFamilyId: 0,
         label: 'standard.motion-blur.tile-summary',
@@ -365,7 +353,7 @@ export class MotionBlurResources {
     }
     if (this.computeReconstructShader === 0) {
       const r2 = this.assets.registerShaderProgram({
-        code: MOTION_BLUR_COMPUTE_SCENE_VELOCITY_WGSL,
+        code: wgsl,
         computeEntryPoint: 'reconstruct',
         layoutFamilyId: 0,
         label: 'standard.motion-blur.reconstruct',

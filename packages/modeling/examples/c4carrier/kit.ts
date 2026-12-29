@@ -1,6 +1,6 @@
 import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
-import { type Model, type OpReport, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
-
+import { type Model, type OpReport, type Point2, sel } from '@forgeax/engine-modeling/edit';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 /** Throws the first failure of an operation with its structured detail. */
 export function check(r: OpReport, what = ''): OpReport {
   if (r.status === 'failed') {

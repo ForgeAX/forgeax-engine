@@ -51,6 +51,13 @@ export interface Fxp1WorldHost {
   setBodyCcdEnabled(slot: number, handle: number, enabled: boolean): void;
   getBodyTranslation(slot: number): Fxp1Vec3;
   getBodyNextTranslation(slot: number): Fxp1Vec3;
+  writeColliderWorldPose?(
+    slot: number,
+    localPos: Fxp1Vec3,
+    localRot: Fxp1Quat,
+    outPos: Fxp1Vec3,
+    outRot: Fxp1Quat,
+  ): void;
   setBodyTranslation(
     slot: number,
     handle: number,

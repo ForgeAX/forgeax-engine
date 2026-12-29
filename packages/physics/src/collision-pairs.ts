@@ -1,4 +1,5 @@
 import type { Component, EntityHandle, World } from '@forgeax/engine-ecs';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 
 type Pairs = Map<number, Set<number>>;
 
@@ -44,9 +45,27 @@ export function snapshotCollisionPairs(pairs: Pairs): Pairs {
 }
 
 export function writebackCollisionPairs(pairs: Pairs, world: World, component: Component): void {
-  for (const [entity, others] of pairs) {
+  if (pairs.size === 0) return;
+  const reader = world[worldRead];
+  pairs.forEach((others, entity) => {
     const handle = entity as EntityHandle;
-    if (world.hasComponent(handle, component))
-      world.set(handle, component, { entities: [...others] });
-  }
+    if (!world.hasComponent(handle, component)) return;
+    if (reader !== undefined) {
+      const storedLen = reader.getArrayLength(handle, component, 'entities');
+      if (storedLen === others.size) {
+        if (storedLen === 0) return;
+        let same = true;
+        let index = 0;
+        for (const other of others) {
+          if (reader.getArrayElement(handle, component, 'entities', index) !== other) {
+            same = false;
+            break;
+          }
+          index += 1;
+        }
+        if (same) return;
+      }
+    }
+    world.set(handle, component, { entities: [...others] });
+  });
 }

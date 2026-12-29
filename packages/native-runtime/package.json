@@ -42,6 +42,7 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
+    "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-types": "workspace:*"
   },
   "forgeax": {

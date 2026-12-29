@@ -1,4 +1,4 @@
-import type { Model } from '@forgeax/engine-modeling';
+import type { Model } from '@forgeax/engine-modeling/edit';
 import blueprint from './reference/blueprint.json' with { type: 'json' };
 
 /**

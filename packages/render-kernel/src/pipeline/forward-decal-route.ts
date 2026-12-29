@@ -14,8 +14,9 @@ export function activeForwardDecals(
   topology?: KernelStandardGraphTopology,
 ) {
   if (topology && topology.forwardScreenRoute !== 'route-b') return undefined;
-  for (const feature of features) {
-    if (feature.enabled !== false && feature.getProjectedDecalHandle) {
+  for (let i = 0; i < features.length; i++) {
+    const feature = features[i];
+    if (feature !== undefined && feature.enabled !== false && feature.getProjectedDecalHandle) {
       return feature.getProjectedDecalHandle();
     }
   }

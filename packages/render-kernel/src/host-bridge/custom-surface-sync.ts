@@ -2,14 +2,33 @@
 // including @group(0) uniform-only WebGL2 uniformFallbackSurface synthesis (#6111).
 
 import {
-  buildCustomSurfaceSceneVelocityWgsl,
   buildSurfaceV1PreambleWgsl,
-  RENDER_WGSL_ASSETS,
+  PROCEDURAL_V1_WGSL,
   type SurfaceV1PreambleSwitches,
   surfaceWgsl,
   tokenizeWgsl,
   type WgslToken,
 } from '@forgeax/engine-shader';
+import { RENDER_CORE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-core';
+
+export type CustomSurfaceSceneVelocityWgslBuilder = (spec: {
+  readonly mode: 'rigid' | 'instanced' | 'skinned';
+  readonly useUniformPalette?: boolean | undefined;
+  readonly extraVec4Count: number;
+  readonly helperWgsl: string;
+  readonly hasPreviousHook: boolean;
+  readonly usesFrameTime: boolean;
+}) => string;
+
+let customSceneVelocityWgslBuilder: CustomSurfaceSceneVelocityWgslBuilder | undefined;
+
+/** Register the custom-surface scene-velocity WGSL builder when `sceneVelocityPlugin` is installed. */
+export function setCustomSceneVelocityWgslBuilder(
+  builder: CustomSurfaceSceneVelocityWgslBuilder | undefined,
+): void {
+  customSceneVelocityWgslBuilder = builder;
+}
+
 import type {
   KernelResourceKey,
   KernelSceneSource,
@@ -17,13 +36,10 @@ import type {
   KernelUniformFallbackSurfaceSpec,
   LumenCustomHitExtraBinding,
 } from '@forgeax/engine-shader/kernel-srp';
-import {
-  buildCustomRtHitEvalWgsl,
-  buildCustomRtWpoDeformWgsl,
-  buildForwardDepthPrepassCustomWgsl,
-} from '@forgeax/engine-shader/kernel-srp';
+import { buildForwardDepthPrepassCustomWgsl } from '@forgeax/engine-shader/kernel-srp';
 import type { MaterialAsset, MaterialParameter, MaterialValue } from '@forgeax/engine-types';
 import type { KernelCustomMaterialLayoutEntry } from '../contract.js';
+import type { CustomRtWgslBuilders } from '../graph/render-plugin-host.js';
 import {
   buildKernel4BglCustomCardCaptureWgsl,
   buildKernel4BglCustomDeferredGbufferWgsl,
@@ -457,6 +473,7 @@ function cleanNagaOilSurfaceIdentifiers(extracted: string, modSuffix: string): s
     .replace(/\bsurfaceEmissionOnlyX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'surfaceEmissionOnly')
     .replace(/\bsurfaceTriplanarWeightsX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'surfaceTriplanarWeights')
     .replace(/\bsurfacePerturbNormalX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'surfacePerturbNormal')
+    .replace(/\bsurfaceSampleNormalWSX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'surfaceSampleNormalWS')
     .replace(
       /\bsurfaceInstanceCustomDataX_naga_oil_mod_[A-Za-z0-9_]+\b/g,
       'surfaceInstanceCustomData',
@@ -510,35 +527,93 @@ function extractCookedSurfaceModuleWgsl(
   return chunks.length ? cleanNagaOilSurfaceIdentifiers(chunks.join('\n'), modSuffix) : undefined;
 }
 
+interface PreprocessorBranchFrame {
+  parentActive: boolean;
+  branchTaken: boolean;
+  active: boolean;
+}
+
+function isPreprocessorDefineTruthy(
+  defines: Readonly<Record<string, unknown>> | undefined,
+  name: string,
+): boolean {
+  if (defines === undefined || !(name in defines)) return false;
+  const v = defines[name];
+  return v !== false && v !== 0 && v !== undefined && v !== null && v !== '';
+}
+
+function evalPreprocessorIfExpr(
+  expr: string,
+  defines: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+  const c = expr.trim();
+  const eq = /^([A-Za-z_][A-Za-z0-9_]*)\s*(==|!=)\s*(true|false|1|0)$/.exec(c);
+  if (eq !== null) {
+    const same =
+      isPreprocessorDefineTruthy(defines, eq[1] ?? '') === (eq[3] === 'true' || eq[3] === '1');
+    return eq[2] === '==' ? same : !same;
+  }
+  return c.startsWith('!')
+    ? !isPreprocessorDefineTruthy(defines, c.slice(1).trim())
+    : isPreprocessorDefineTruthy(defines, c);
+}
+
+function stepPreprocessorDirective(
+  trimmed: string,
+  parentActive: boolean,
+  stack: PreprocessorBranchFrame[],
+  defines: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+  if (
+    trimmed.startsWith('#ifdef ') ||
+    trimmed.startsWith('#ifndef ') ||
+    trimmed.startsWith('#if ')
+  ) {
+    const raw = trimmed.startsWith('#ifdef ')
+      ? isPreprocessorDefineTruthy(defines, trimmed.slice(7).trim())
+      : trimmed.startsWith('#ifndef ')
+        ? !isPreprocessorDefineTruthy(defines, trimmed.slice(8).trim())
+        : evalPreprocessorIfExpr(trimmed.slice(4), defines);
+    const cond = parentActive && raw;
+    stack.push({ parentActive, branchTaken: cond, active: cond });
+    return true;
+  }
+  if (trimmed.startsWith('#elif ')) {
+    const top = stack[stack.length - 1];
+    if (top) {
+      const cond =
+        top.parentActive && !top.branchTaken && evalPreprocessorIfExpr(trimmed.slice(6), defines);
+      top.active = cond;
+      if (cond) top.branchTaken = true;
+    }
+    return true;
+  }
+  if (trimmed === '#else' || trimmed.startsWith('#else ')) {
+    const top = stack[stack.length - 1];
+    if (top) {
+      top.active = top.parentActive && !top.branchTaken;
+      top.branchTaken = true;
+    }
+    return true;
+  }
+  if (trimmed === '#endif' || trimmed.startsWith('#endif ')) {
+    stack.pop();
+    return true;
+  }
+  return false;
+}
+
 function stripPreprocessorIfdefBlocks(
   src: string,
   defines?: Readonly<Record<string, unknown>>,
 ): string {
   const out: string[] = [];
-  const stack: boolean[] = [];
-  const truthy = (name: string) => {
-    const v = defines?.[name];
-    return (
-      defines !== undefined &&
-      name in defines &&
-      v !== false &&
-      v !== 0 &&
-      v !== undefined &&
-      v !== null &&
-      v !== ''
-    );
-  };
+  const stack: PreprocessorBranchFrame[] = [];
   for (const line of src.split('\n')) {
-    const t = line.trim();
-    if (t.startsWith('#ifdef '))
-      stack.push((stack[stack.length - 1] ?? true) && truthy(t.slice(7).trim()));
-    else if (t.startsWith('#ifndef '))
-      stack.push((stack[stack.length - 1] ?? true) && !truthy(t.slice(8).trim()));
-    else if (t.startsWith('#else')) {
-      if (stack.length)
-        stack[stack.length - 1] = (stack[stack.length - 2] ?? true) && !stack[stack.length - 1];
-    } else if (t.startsWith('#endif')) stack.pop();
-    else if (!stack.length || stack[stack.length - 1]) out.push(line);
+    const parentActive = stack.length === 0 ? true : (stack[stack.length - 1]?.active ?? true);
+    if (!stepPreprocessorDirective(line.trim(), parentActive, stack, defines) && parentActive) {
+      out.push(line);
+    }
   }
   return out.join('\n');
 }
@@ -821,6 +896,12 @@ const SURFACE_V1_FINISH_HOOK_WGSL = `  let _fx_full_color = outgoing_lit + sheen
   sheen_indirect = vec3<f32>(0.0);
   emissive_out = vec3<f32>(0.0);`;
 
+const PROCEDURAL_V1_USAGE_RE = /\bproc[A-Z]\w*\b|\bProc(?:Voronoi|Tile)\b/;
+
+function proceduralPreambleForWgsl(wgsl: string): string {
+  return PROCEDURAL_V1_USAGE_RE.test(wgsl) ? `${PROCEDURAL_V1_WGSL}\n` : '';
+}
+
 function stripWgslCommentsLocal(src: string): string {
   return src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
 }
@@ -950,14 +1031,19 @@ export function resolveCustomSurfaceVelocityProgram(
     /\bu_mat\.extra\b/g,
     'u_custom_vel.extra',
   );
-  const helperWgsl = `${buildSurfaceV1PreambleWgsl(switches)}\n${paramsWgsl}\n${vertexOnlyWgsl.replace(/(?<![.\w])material\./g, '_fx_surface_params().')}`;
+  const helperWgsl = `${buildSurfaceV1PreambleWgsl(switches)}\n${proceduralPreambleForWgsl(stripWgslCommentsLocal(vertexOnlyWgsl))}${paramsWgsl}\n${vertexOnlyWgsl.replace(/(?<![.\w])material\./g, '_fx_surface_params().')}`;
   const key = `vel:${surfaceModule}|h:${hashWgslSource(preprocessed)}|d:${definesKey}|p:${Number(motion.hasDeformVertexPrevious)}|t:${Number(motion.vertexUsesFrameTime)}|s:${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}`;
   return {
     key,
     hasAnimatedMotion: motion.hasAnimatedMotion,
     slots,
     buildCode(mode, useUniformPalette) {
-      return buildCustomSurfaceSceneVelocityWgsl({
+      if (customSceneVelocityWgslBuilder === undefined) {
+        throw new Error(
+          'Custom surface scene-velocity WGSL requires forgeax.render.scene-velocity plugin.',
+        );
+      }
+      return customSceneVelocityWgslBuilder({
         mode,
         useUniformPalette,
         extraVec4Count,
@@ -1200,9 +1286,10 @@ function buildEcsVisibilitySurfaceSpec(
     extraTex === undefined
       ? ''
       : `${extraTex.wgsl.replace(/@group\(1\)\s*@binding\((\d+)\)/g, (_m, g1) => `@group(0) @binding(${16 + (Number(g1) - 1)})`)}\n`;
+  const proceduralWgsl = proceduralPreambleForWgsl(stripWgslCommentsLocal(preprocessed));
   const rewritten = preprocessed.replace(/(?<![.\w])material\./g, '_fx_surface_params().');
   return {
-    surfaceModuleWgsl: `${extraComputeWgsl}${buildParamsStructAndUnpackerWgsl(slots)}\n${rewritten}`,
+    surfaceModuleWgsl: `${extraComputeWgsl}${proceduralWgsl}${buildParamsStructAndUnpackerWgsl(slots)}\n${rewritten}`,
     forceTier0Layout: true,
     extraParamVec4Count: extraVec4Count,
     ...(extraComputeBindings.length > 0 ? { extraBindings: extraComputeBindings } : {}),
@@ -1370,15 +1457,21 @@ function buildSurfaceV1Plan(
   const defaultHelperWgsl = hasOwnDefaultSurfaceData
     ? ''
     : `${buildDefaultSurfaceDataHelperWgsl(switches)}\n`;
+  const proceduralFragmentWgsl = proceduralPreambleForWgsl(cleanPreprocessed);
   const fragmentSwitches: SurfaceV1PreambleSwitches = { ...switches, fragmentDerivatives: true };
-  const fragmentBody = `${defaultHelperWgsl}${buildParamsStructAndUnpackerWgsl(slots)}\n${rewritten}`;
+  const fragmentBody = `${proceduralFragmentWgsl}${defaultHelperWgsl}${buildParamsStructAndUnpackerWgsl(slots)}\n${rewritten}`;
   const helperWgsl = `${buildSurfaceV1PreambleWgsl(fragmentSwitches, 'scene')}\n${fragmentBody}`;
-  const rtHelperWgsl = `${buildSurfaceV1PreambleWgsl({ ...switches, fragmentDerivatives: false })}\n${fragmentBody}`;
+  const rtSwitches: SurfaceV1PreambleSwitches = {
+    ...switches,
+    instancePayload: false,
+    fragmentDerivatives: false,
+  };
+  const rtHelperWgsl = `${buildSurfaceV1PreambleWgsl(rtSwitches)}\n${fragmentBody}`;
   const vertexOnlyPreprocessed = hasDeformVertex
     ? stripNamedWgslFunctions(preprocessed, ['evaluate_surface', 'finish_surface'])
     : '';
   const vertexHelperWgsl = hasDeformVertex
-    ? `${buildSurfaceV1PreambleWgsl({ ...switches, fragmentDerivatives: false })}\n${buildParamsStructAndUnpackerWgsl(slots)}\n${vertexOnlyPreprocessed.replace(/(?<![.\w])material\./g, '_fx_surface_params().')}`
+    ? `${buildSurfaceV1PreambleWgsl(rtSwitches)}\n${proceduralPreambleForWgsl(stripWgslCommentsLocal(vertexOnlyPreprocessed))}${buildParamsStructAndUnpackerWgsl(slots)}\n${vertexOnlyPreprocessed.replace(/(?<![.\w])material\./g, '_fx_surface_params().')}`
     : undefined;
   const uniformTimeExpr = timeSlot !== undefined ? `u_custom_params.extra[${timeSlot}].x` : '0.0';
   const uniformSwitches: SurfaceV1PreambleSwitches = {
@@ -1443,10 +1536,24 @@ function buildSurfaceV1Plan(
   };
 }
 
+export function isSingleLayerWaterMaterialAsset(asset: MaterialAsset): boolean {
+  return (
+    asset.surface?.model === 'single-layer-water' ||
+    ('passes' in asset &&
+      Array.isArray(asset.passes) &&
+      asset.passes.some((pass) => pass.program?.module === 'forgeax::single-layer-water'))
+  );
+}
+
 export class KernelCustomSurfaceSync {
   private readonly uvPlans = new Map<KernelResourceKey, ReturnType<typeof buildSurfaceV1Plan>>();
   private readonly compiledShaders = new Map<string, KernelResourceKey>();
   private readonly shaderSlots = new Map<KernelResourceKey, readonly CustomSurfaceParamSlot[]>();
+  private customRtBuilders: CustomRtWgslBuilders | undefined;
+
+  setCustomRtWgslBuilders(builders: CustomRtWgslBuilders | undefined): void {
+    this.customRtBuilders = builders;
+  }
   private readonly shaderTimeSlots = new Map<KernelResourceKey, number>();
   private readonly shaderWgslByKey = new Map<KernelResourceKey, string>();
   private readonly surfaceModelProviders: CustomSurfaceModelProvider[] = [];
@@ -1532,6 +1639,7 @@ export class KernelCustomSurfaceSync {
         fragmentEntryPoint: isPrepass ? 'fs_depth_masked' : 'fs_shadow',
         ...(isSkinned ? { skinned: true } : {}),
         colorFormats: [],
+        lazy: true,
         ...(customLayout === undefined ? {} : { customMaterialLayout: customLayout }),
         depthStencil: isPrepass
           ? { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' }
@@ -1567,6 +1675,7 @@ export class KernelCustomSurfaceSync {
         ],
         depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
         sampleCount: 1,
+        lazy: true,
         ...(plan.extraTex === undefined ? {} : { customMaterialLayout: plan.extraTex.layout }),
       });
       if (r.ok) this.compiledShaders.set(ck, ck);
@@ -1596,6 +1705,7 @@ export class KernelCustomSurfaceSync {
       fragmentEntryPoint,
       ...(plan.isSkinned ? { skinned: true } : {}),
       colorFormats: [...baseColors],
+      lazy: true,
       ...(plan.extraTex === undefined ? {} : { customMaterialLayout: plan.extraTex.layout }),
       temporalVariant: {
         key: `${shaderKey}:temporal`,
@@ -1649,6 +1759,7 @@ export class KernelCustomSurfaceSync {
         ...(plan.isSkinned ? { skinned: true } : {}),
         colorFormats: ['rgba16float', 'rgba8unorm', 'rgba8unorm', 'rgba8unorm'],
         sampleCount: 1,
+        lazy: true,
         ...(plan.extraTex === undefined ? {} : { customMaterialLayout: plan.extraTex.layout }),
       });
       if (r.ok) this.compiledShaders.set(fgk, fgk);
@@ -1689,8 +1800,8 @@ export class KernelCustomSurfaceSync {
         }
       }
     }
-    if (!this.compiledShaders.has(hk)) {
-      const wgsl = buildCustomRtHitEvalWgsl({
+    if (!this.compiledShaders.has(hk) && this.customRtBuilders !== undefined) {
+      const wgsl = this.customRtBuilders.buildHitEval({
         helperWgsl: plan.rtHelperWgsl,
         extraTexWgsl: plan.extraTex?.wgsl,
         extraVec4Count: plan.extraVec4Count,
@@ -1711,8 +1822,8 @@ export class KernelCustomSurfaceSync {
     let wpoKey: KernelResourceKey | undefined;
     if (plan.hasDeformVertex && !plan.isSkinned && plan.vertexHelperWgsl !== undefined) {
       const wk = `${baseKey}:rt-wpo-deform`;
-      if (!this.compiledShaders.has(wk)) {
-        const wpoWgsl = buildCustomRtWpoDeformWgsl({
+      if (!this.compiledShaders.has(wk) && this.customRtBuilders !== undefined) {
+        const wpoWgsl = this.customRtBuilders.buildWpoDeform({
           vertexHelperWgsl: plan.vertexHelperWgsl,
           extraVec4Count: plan.extraVec4Count,
           timeSlot: plan.timeSlot,
@@ -2120,6 +2231,12 @@ export class KernelCustomSurfaceSync {
     if (passIndex === 0 && this.surfaceModelProviders.some((p) => p.matches(asset))) {
       return true;
     }
+    // Single-Layer Water shaders target SingleLayerWaterSurfaceInput, not surface_v1.
+    // When no SLW provider is registered (e.g. lightweight thumbnail host), skip custom
+    // surface_v1 compilation so the bridge lowers a clean standalone water preview fallback.
+    if (passIndex === 0 && isSingleLayerWaterMaterialAsset(asset)) {
+      return false;
+    }
     if (
       passIndex === 0 &&
       mediumHooks?.isSingleLayerMedium(asset) === true &&
@@ -2197,6 +2314,7 @@ export class KernelCustomSurfaceSync {
         vals,
       );
       if (provided !== undefined) return provided;
+      if (isSingleLayerWaterMaterialAsset(asset)) return undefined;
     }
     const tryBoth = (
       fn: (p: ShaderSourceProviderLike | undefined) => CustomSurfaceResolution | undefined | null,

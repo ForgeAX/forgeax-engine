@@ -1,14 +1,21 @@
-/** Numeric mode IDs consumed by the built-in tonemap WGSL module. */
+/**
+ * Numeric mode IDs consumed by the built-in tonemap WGSL module.
+ *
+ * Native curves occupy the low block (`0..15`: `0 = none`, `1 = filmic` default,
+ * `2..15` reserved for future native curves). Compatibility curves mapped by
+ * `@forgeax/engine/three` start after the native block at `16`.
+ */
 export const TONEMAP_SHADER_MODE = {
   none: 0,
-  reinhardExtended: 1,
-  linear: 2,
-  cineon: 3,
-  acesFilmic: 4,
-  agx: 5,
-  neutral: 6,
-  reinhard: 7,
-  filmic: 8,
+  filmic: 1,
+  // 2..15 reserved for native engine curves.
+  linear: 16,
+  reinhard: 17,
+  reinhardExtended: 18,
+  cineon: 19,
+  acesFilmic: 20,
+  agx: 21,
+  neutral: 22,
 } as const;
 
 /**

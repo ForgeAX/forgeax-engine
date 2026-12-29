@@ -41,13 +41,26 @@ function stagingFixture() {
     writeFileSync(join(root, 'forgeax-engine-assets', asset, 'asset.txt'), asset);
   }
   for (const [directory, files] of [
-    ['render-wasm', ['render_wasm.js', 'render_wasm_bg.wasm']],
+    [
+      'render-wasm',
+      [
+        'render_wasm.js',
+        'render_wasm_bg.wasm',
+        'webgpu/render_wasm.js',
+        'webgpu/render_wasm_bg.wasm',
+        'webgl2/render_wasm.js',
+        'webgl2/render_wasm_bg.wasm',
+        'composer/render_wasm.js',
+        'composer/render_wasm_bg.wasm',
+      ],
+    ],
     ['fbx', ['fbx-wasm.mjs', 'fbx-wasm.wasm']],
     ['codec', ['basis_transcoder.mjs', 'basis_transcoder.wasm']],
   ] as const) {
     mkdirSync(join(root, 'packages', directory, 'pkg'), { recursive: true });
     for (const file of files) {
       const path = join(root, 'packages', directory, 'pkg', file);
+      mkdirSync(resolve(path, '..'), { recursive: true });
       writeFileSync(path, file);
       if (file.endsWith('.wasm')) chmodSync(path, 0o755);
     }
@@ -82,6 +95,9 @@ describe('Engine desktop common producer', () => {
     ).toBe(true);
     for (const path of [
       'engine/node_modules/@forgeax/engine-render-wasm/pkg/render_wasm_bg.wasm',
+      'engine/node_modules/@forgeax/engine-render-wasm/pkg/webgpu/render_wasm_bg.wasm',
+      'engine/node_modules/@forgeax/engine-render-wasm/pkg/webgl2/render_wasm_bg.wasm',
+      'engine/node_modules/@forgeax/engine-render-wasm/pkg/composer/render_wasm_bg.wasm',
       'engine/node_modules/@forgeax/engine-fbx/pkg/fbx-wasm.wasm',
       'engine/node_modules/@forgeax/engine-codec/pkg/basis_transcoder.wasm',
       'engine/node_modules/@forgeax/engine-codec/pkg/encode/basis_encoder.wasm',

@@ -180,7 +180,10 @@ export function createWorkspacePreparation(changed: () => void) {
       let recent = snapshot.recent;
       if (event.kind === 'stage') {
         stage = event.stage;
-        if (stage === 'ready' || stage === 'cancelled') active.clear();
+        if (stage === 'ready' || stage === 'failed' || stage === 'cancelled') {
+          active.clear();
+          cacheHits.clear();
+        }
       } else {
         stage = 'produce';
         recent = observeSource(event.source, now, recent);

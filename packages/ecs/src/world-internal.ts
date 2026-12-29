@@ -71,6 +71,7 @@ export interface WorldInternal {
     entity: EntityHandle,
     componentId: number,
   ) => ChangeTicks | undefined;
+  readonly getChangedEpoch: (entity: EntityHandle, componentId: number) => number;
   /** Visit slots whose component was written in `(since, upper]`; returns rows examined. */
   readonly visitComponentChanged: (
     componentId: number,

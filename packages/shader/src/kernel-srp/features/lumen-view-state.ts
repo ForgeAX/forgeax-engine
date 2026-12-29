@@ -35,20 +35,30 @@ export interface LumenViewClassificationFrame {
   readonly isReflectionCapture?: boolean | undefined;
   readonly viewRole?: string | undefined;
   readonly camera?: {
+    readonly viewHistoryKey?: string | undefined;
     readonly viewKey?: string | undefined;
     readonly isPlanarReflection?: boolean | undefined;
     readonly isReflectionCapture?: boolean | undefined;
     readonly viewRole?: string | undefined;
-    readonly skipTemporalHistory?: boolean | undefined;
+    readonly skipTemporal?: boolean | undefined;
     readonly planarPrefilter?: unknown;
   };
+}
+
+function isCaptureViewRole(role: string | undefined): boolean {
+  return (
+    role === 'planar-reflection' ||
+    role === 'reflection-capture' ||
+    role === 'reflection' ||
+    role === 'probe'
+  );
 }
 
 /**
  * UE 5.9.0 `Lumen::IsLumenFeatureAllowedForView` (`Lumen.cpp:231-250`):
  * Skips Lumen temporal updates and feature execution for secondary capture views
- * (`bIsPlanarReflection` and `bIsReflectionCapture`) so reflection captures never corrupt
- * main-view temporal history or Surface Cache state.
+ * (`bIsPlanarReflection`, `bIsReflectionCapture`, `skipTemporal`, and `'reflection'` / `'probe'`
+ * capture roles) so reflection captures never corrupt main-view temporal history or Surface Cache state.
  */
 export function shouldSkipLumenForView(
   frame: KernelStandardPipelineFrame | LumenViewClassificationFrame | undefined,
@@ -58,22 +68,32 @@ export function shouldSkipLumenForView(
   const cam = f.camera;
   if (f.isPlanarReflection === true || cam?.isPlanarReflection === true) return true;
   if (f.isReflectionCapture === true || cam?.isReflectionCapture === true) return true;
-  if (cam?.planarPrefilter !== undefined) return true;
-  const role = f.viewRole ?? cam?.viewRole;
-  return role === 'planar-reflection' || role === 'reflection-capture';
+  if (cam?.planarPrefilter !== undefined || cam?.skipTemporal === true) return true;
+  return isCaptureViewRole(f.viewRole ?? cam?.viewRole);
 }
 
 /**
  * Resolves a deterministic per-view key for `FLumenViewState` isolation.
+ * Honors `KernelStandardCameraInput.viewHistoryKey` as well as explicit `viewKey` overrides.
  * Returns `DEFAULT_LUMEN_VIEW_KEY` (`'default'`) when no explicit view identity is attached.
  */
+function nonEmptyViewKey(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 export function resolveLumenViewKey(
   frame: KernelStandardPipelineFrame | LumenViewClassificationFrame | undefined,
 ): string {
   if (frame === undefined) return DEFAULT_LUMEN_VIEW_KEY;
   const f = frame as LumenViewClassificationFrame;
-  const raw = f.viewKey ?? f.camera?.viewKey;
-  return typeof raw === 'string' && raw.length > 0 ? raw : DEFAULT_LUMEN_VIEW_KEY;
+  return (
+    nonEmptyViewKey(f.viewKey) ??
+    nonEmptyViewKey(f.camera?.viewHistoryKey) ??
+    nonEmptyViewKey(f.camera?.viewKey) ??
+    DEFAULT_LUMEN_VIEW_KEY
+  );
 }
 
 /**
@@ -108,11 +128,19 @@ export interface LumenViewState {
   cachedPreExposureInitialized: boolean;
   hasPendingFrame: boolean;
   pendingRcFinish: boolean;
+  hasLastHistoryVersion: boolean;
+  lastHistoryVersion: number;
+  pendingHistoryVersion: number;
+  hasLastPreViewTranslation: boolean;
+  readonly lastPreViewTranslation: [number, number, number];
+  readonly pendingPreViewTranslation: [number, number, number];
   rcState: SparseRcResources | undefined;
   tvState: TranslucencyVolumeResources | undefined;
   /** Shared scene-level global/local lighting tracker (`FLumenSceneData` semantics). */
   readonly lightingTracker: LumenGlobalLightingTracker;
 }
+
+export type LumenViewTemporalResetReason = 'history-version' | 'pre-view-translation';
 
 export function createLumenViewState(
   viewKey: string,
@@ -135,10 +163,73 @@ export function createLumenViewState(
     cachedPreExposureInitialized: false,
     hasPendingFrame: false,
     pendingRcFinish: false,
+    hasLastHistoryVersion: false,
+    lastHistoryVersion: 0,
+    pendingHistoryVersion: 0,
+    hasLastPreViewTranslation: false,
+    lastPreViewTranslation: [0, 0, 0],
+    pendingPreViewTranslation: [0, 0, 0],
     rcState: undefined,
     tvState: undefined,
     lightingTracker,
   };
+}
+
+/**
+ * Detects camera cuts (`camera.historyVersion` change) and LWC anchor shifts
+ * (`camera.preViewTranslation` change) for a view. When either changes, resets the view's
+ * temporal history and Sparse RC/TV state cleanly and returns the reset reason so the caller
+ * can invalidate the view's `TemporalHistoryPool` slots.
+ */
+export function checkLumenViewTemporalContinuity(
+  view: LumenViewState,
+  frame:
+    | KernelStandardPipelineFrame
+    | {
+        readonly camera?:
+          | {
+              readonly historyVersion?: number | undefined;
+              readonly preViewTranslation?: readonly [number, number, number] | undefined;
+            }
+          | undefined;
+      },
+): LumenViewTemporalResetReason | undefined {
+  const cam = frame.camera;
+  const historyVersion = cam?.historyVersion ?? 0;
+  const pvt = cam?.preViewTranslation;
+  const px = pvt?.[0] ?? 0;
+  const py = pvt?.[1] ?? 0;
+  const pz = pvt?.[2] ?? 0;
+
+  let reason: LumenViewTemporalResetReason | undefined;
+  if (view.hasLastHistoryVersion && view.lastHistoryVersion !== historyVersion) {
+    reason = 'history-version';
+  } else if (
+    view.hasLastPreViewTranslation &&
+    (Math.abs(view.lastPreViewTranslation[0] - px) > 1e-4 ||
+      Math.abs(view.lastPreViewTranslation[1] - py) > 1e-4 ||
+      Math.abs(view.lastPreViewTranslation[2] - pz) > 1e-4)
+  ) {
+    reason = 'pre-view-translation';
+  }
+
+  view.pendingHistoryVersion = historyVersion;
+  view.pendingPreViewTranslation[0] = px;
+  view.pendingPreViewTranslation[1] = py;
+  view.pendingPreViewTranslation[2] = pz;
+
+  if (reason !== undefined) {
+    resetLumenViewStateHistory(view);
+  }
+  if (reason !== undefined || !view.hasLastHistoryVersion || !view.hasLastPreViewTranslation) {
+    view.lastHistoryVersion = historyVersion;
+    view.hasLastHistoryVersion = true;
+    view.lastPreViewTranslation[0] = px;
+    view.lastPreViewTranslation[1] = py;
+    view.lastPreViewTranslation[2] = pz;
+    view.hasLastPreViewTranslation = true;
+  }
+  return reason;
 }
 
 /** Resets all per-view temporal history and Sparse RC state without touching other views. */
@@ -169,6 +260,12 @@ export function commitLumenViewStateSubmitted(view: LumenViewState): boolean {
   view.prevCamPos[1] = view.pendingPrevCamPos[1];
   view.prevCamPos[2] = view.pendingPrevCamPos[2];
   view.prevPreExposure = view.cachedPreExposure;
+  view.lastHistoryVersion = view.pendingHistoryVersion;
+  view.hasLastHistoryVersion = true;
+  view.lastPreViewTranslation[0] = view.pendingPreViewTranslation[0];
+  view.lastPreViewTranslation[1] = view.pendingPreViewTranslation[1];
+  view.lastPreViewTranslation[2] = view.pendingPreViewTranslation[2];
+  view.hasLastPreViewTranslation = true;
   view.hasPrevVp = true;
   if (view.pendingRcFinish && view.rcState !== undefined) {
     finishSparseRcFrame(view.rcState.state);

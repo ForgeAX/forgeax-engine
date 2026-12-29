@@ -123,9 +123,10 @@ export function createWorldClock(policy: Required<TimePolicy>): WorldClock {
   const fixed = createFixedTimeResource(policy) as MutableFixedTimeResource;
   const scales = new Map<symbol, number>();
   const effectiveScale = (): number => {
+    if (scales.size === 0) return 1;
     let value = Infinity;
     for (const scale of scales.values()) value = Math.min(value, scale);
-    return scales.size === 0 ? 1 : value;
+    return value;
   };
   const acquireTimeScale = (initial: number): Result<TimeScaleLease, TimeScaleInvalidError> => {
     if (!Number.isFinite(initial) || initial < 0) return err(new TimeScaleInvalidError(initial));

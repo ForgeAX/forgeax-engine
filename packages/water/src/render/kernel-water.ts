@@ -17,8 +17,11 @@ import {
   type KernelStandardRenderObjectInput,
   ok,
   type Result,
+  resolveDirectionalDirection,
   type TextureId,
+  writeKernelPoseMatrixAt,
 } from '@forgeax/engine-render-kernel';
+import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { err, type MaterialAsset, type MaterialValue } from '@forgeax/engine-types';
 import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import {
@@ -283,6 +286,28 @@ function extractUnderwaterMaterialOverrides(
   return out;
 }
 
+function readLightPoseMatrix(
+  world: World,
+  entity: Parameters<World['get']>[0],
+  globalTransformComp: typeof GlobalTransform,
+  transformComp: typeof Transform,
+): Float32Array | undefined {
+  const gt = world.get(entity, globalTransformComp);
+  const tr = world.get(entity, transformComp);
+  if (!gt.ok && !tr.ok) return undefined;
+  const poseMat = new Float32Array(16);
+  writeKernelPoseMatrixAt(gt.ok ? gt.value : undefined, tr.ok ? tr.value : undefined, poseMat, 0);
+  return poseMat;
+}
+
+function hasExplicitLightDirection(rawDir: ArrayLike<number> | undefined): boolean {
+  if (!rawDir || rawDir.length < 3) return false;
+  const dx = Number(rawDir[0] ?? 0);
+  const dy = Number(rawDir[1] ?? 0);
+  const dz = Number(rawDir[2] ?? 0);
+  return Math.hypot(dx, dy, dz) > 1e-8;
+}
+
 function extractPrimaryDirectionalSunLight(world: World): {
   readonly sunDirection?: readonly [number, number, number];
   readonly sunIlluminance?: readonly [number, number, number];
@@ -290,6 +315,11 @@ function extractPrimaryDirectionalSunLight(world: World): {
   const dirLightComp =
     (world.components.resolve('DirectionalLight') as typeof DirectionalLight | undefined) ??
     DirectionalLight;
+  const globalTransformComp =
+    (world.components.resolve('GlobalTransform') as typeof GlobalTransform | undefined) ??
+    GlobalTransform;
+  const transformComp =
+    (world.components.resolve('Transform') as typeof Transform | undefined) ?? Transform;
   const query = world.query({ read: [dirLightComp] });
   if (!query.ok) return {};
 
@@ -305,13 +335,15 @@ function extractPrimaryDirectionalSunLight(world: World): {
     };
     const rawIntensity = typeof light.intensity === 'number' ? light.intensity : 1;
     if (!(rawIntensity > 0) || rawIntensity <= bestIntensity) return;
-    const rawDir = light.direction;
-    if (!rawDir || rawDir.length < 3) return;
-    const dx = Number(rawDir[0] ?? 0);
-    const dy = Number(rawDir[1] ?? -1);
-    const dz = Number(rawDir[2] ?? 0);
-    const len = Math.hypot(dx, dy, dz);
-    if (!(len > 1e-8)) return;
+    const explicitDir = hasExplicitLightDirection(light.direction);
+    const poseMat = explicitDir
+      ? undefined
+      : readLightPoseMatrix(world, row.entity, globalTransformComp, transformComp);
+    if (!explicitDir && poseMat === undefined) return;
+    const [dx, dy, dz] = resolveDirectionalDirection(
+      explicitDir ? light.direction : undefined,
+      poseMat,
+    );
 
     const r = Number(light.color?.[0] ?? 1);
     const g = Number(light.color?.[1] ?? 1);
@@ -319,7 +351,7 @@ function extractPrimaryDirectionalSunLight(world: World): {
 
     bestIntensity = rawIntensity;
     // Negate ray propagation direction to obtain unit vector pointing toward the sun.
-    bestDir = [-dx / len, -dy / len, -dz / len];
+    bestDir = [-dx, -dy, -dz];
     bestIllum = [r * rawIntensity, g * rawIntensity, b * rawIntensity];
   });
 
@@ -800,7 +832,7 @@ export class KernelWaterSystems implements KernelSurfaceSubsystem {
     const caps = this.host.capabilities();
     const created = createWaterAdvancedKernelFeature(this.host.assets, {
       name: WATER_ADVANCED_KERNEL_FEATURE,
-      stage: 'after-transparent',
+      stage: 'after-tonemap',
       supportsMsaaDepth: caps.supportsMsaaDepth !== false,
     });
     const registered = this.host.registerFeature(created);
@@ -969,6 +1001,7 @@ export class KernelWaterSystems implements KernelSurfaceSubsystem {
     cameraUnderwater: boolean,
     waterLevelM: number,
     clearParams: boolean,
+    possiblyIntersecting = false,
   ): void {
     if (clearParams) {
       this.waterAdvancedHandle?.setParams({ active: false });
@@ -977,6 +1010,7 @@ export class KernelWaterSystems implements KernelSurfaceSubsystem {
     this.currentUnderwaterStatus = {
       featureActive: false,
       cameraUnderwater,
+      possiblyIntersecting,
       postProcessActive: false,
       waterLevelM,
       activeBodyCount,
@@ -1033,23 +1067,32 @@ export class KernelWaterSystems implements KernelSurfaceSubsystem {
       viewState.selectedBody !== undefined
         ? this.surfaceSync.resolvedBody(viewState.selectedBody)
         : undefined;
-    //  WaterSubsystem.cpp:782-800, 982-1011: PossiblyIntersectingWater is a near-plane frustum
-    // broadphase hint that holds in dry air; true submersion requires underwater depth, post-process, or audio.
-    const cameraUnderwater =
-      viewState.depthUnderwaterM > 0 ||
-      viewState.visualPpActive ||
-      viewState.audioUnderwater ||
-      viewState.intersection === 'underwater';
+    // SceneView.h:IsUnderwater uses positive depth. Post processing can begin
+    // earlier, while the near plane alone intersects the wave envelope.
+    const cameraUnderwater = viewState.depthUnderwaterM > 0;
+    const possiblyIntersecting = viewState.intersection === 'possibly-intersecting';
     const waterLevelM = selectedRecord?.constantSurfaceYM ?? 0;
 
     if (!viewState.visualPpActive || selectedRecord === undefined) {
-      this.deactivateUnderwaterStatus(activeBodyCount, cameraUnderwater, waterLevelM, true);
+      this.deactivateUnderwaterStatus(
+        activeBodyCount,
+        cameraUnderwater,
+        waterLevelM,
+        true,
+        possiblyIntersecting,
+      );
       return;
     }
 
     const ensuredAdv = this.ensureWaterAdvancedFeature();
     if (!ensuredAdv.ok) {
-      this.deactivateUnderwaterStatus(activeBodyCount, cameraUnderwater, waterLevelM, false);
+      this.deactivateUnderwaterStatus(
+        activeBodyCount,
+        cameraUnderwater,
+        waterLevelM,
+        false,
+        possiblyIntersecting,
+      );
       return;
     }
 
@@ -1069,7 +1112,8 @@ export class KernelWaterSystems implements KernelSurfaceSubsystem {
     this.setAdvancedFeatureEnabled(true);
     this.currentUnderwaterStatus = {
       featureActive: true,
-      cameraUnderwater: true,
+      cameraUnderwater,
+      possiblyIntersecting,
       postProcessActive: true,
       waterLevelM,
       activeBodyCount,

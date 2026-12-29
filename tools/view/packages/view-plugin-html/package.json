@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "ForgeaX View standalone HTML UI preview page.",
+  "description": "ForgeAX View standalone HTML UI preview page.",
   "exports": {
     ".": "./src/frontend.ts",
     "./frontend": "./src/frontend.ts",

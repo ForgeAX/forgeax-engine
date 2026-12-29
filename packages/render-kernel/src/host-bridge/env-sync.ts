@@ -11,21 +11,49 @@ import {
   type KernelRenderFeature,
   type KernelStandardPipelineFrame,
   type KernelStandardSkylightInput,
-  prefilterEnvironmentCubemapRgb32f,
   type RenderKernelExecutionTarget,
   type Result,
+  TEXTURE_FORMAT_RGBA8_UNORM,
   TEXTURE_FORMAT_RGBA16_FLOAT,
   type TextureId,
 } from '../core-index.js';
+import { readEnvironmentHandle, resolveEnvironmentHandle } from './environment-handle.js';
+import { GeneratedEnvBakeRunner } from './generated-env-bake.js';
+
+type SkyCaptureSettings = NonNullable<
+  Parameters<NonNullable<import('../core-index.js').AtmosphereSkyKernelFeatureHandle['syncIbl']>>[3]
+>;
+
+export interface EnvWorldRead {
+  getFieldValue(entity: unknown, component: unknown, fieldName: string): number | undefined;
+  getArrayLength(entity: unknown, component: unknown, fieldName: string): number | undefined;
+  getArrayElement(
+    entity: unknown,
+    component: unknown,
+    fieldName: string,
+    index: number,
+  ): number | undefined;
+}
 
 export interface KernelEnvSyncComponents {
+  readonly Transform?: unknown;
+  readonly GlobalTransform?: unknown;
   readonly Skylight: unknown;
   readonly SkyboxBackground: unknown;
   readonly Atmosphere?: unknown;
+  readonly getWorldRead?: ((world: unknown) => EnvWorldRead | undefined) | undefined;
 }
 interface EnvEquirectRow {
+  readonly world?: ArrayLike<number>;
+  readonly pos?: ArrayLike<number>;
+  readonly realTimeCapture?: boolean;
+  readonly timeSlice?: boolean;
+  readonly cloudResolutionDivider?: number;
+  readonly lowerHemisphereIsSolidColor?: boolean;
+  readonly lowerHemisphereColor?: ArrayLike<number>;
   readonly color?: ArrayLike<number>;
   readonly equirect?: number;
+  readonly generatedEquirect?: number;
   readonly intensity?: number;
   readonly rotation?: ArrayLike<number>;
 }
@@ -67,9 +95,10 @@ interface CachedEnvCube {
   readonly revision: number;
   readonly textureId: TextureId;
   readonly prefilter2dTextureId: TextureId | undefined;
-  readonly skySh: Float32Array;
+  readonly skySh: Float32Array | undefined;
   readonly mipCount: number;
   readonly faceSize: number;
+  readonly srcTextureId?: TextureId | undefined;
 }
 
 export type EcsSkylightSourceKind =
@@ -98,6 +127,7 @@ export interface EcsSkylightDiagnostics {
 /** One immutable selection per admitted view. Never retain an ECS row across queries. */
 export interface EcsSkylightSelection {
   readonly diagnostics: EcsSkylightDiagnostics;
+  readonly capture?: SkyCaptureSettings;
   readonly intensity: number;
   readonly tint: readonly [number, number, number];
   readonly rotation?: readonly [number, number, number, number] | undefined;
@@ -131,21 +161,183 @@ function resolveSkylightRotation(
   return [rot[0] ?? 0, rot[1] ?? 0, rot[2] ?? 0, rot[3] ?? 1];
 }
 
-function buildSkylightSelection(
-  sky: EnvEquirectRow,
+function readSkylightRotation(
+  read: EnvWorldRead,
   entity: unknown,
-  hasAtmosphere: boolean,
+  component: unknown,
+): EcsSkylightSelection['rotation'] {
+  if ((read.getArrayLength(entity, component, 'rotation') ?? 0) < 4) return undefined;
+  return [
+    read.getArrayElement(entity, component, 'rotation', 0) ?? 0,
+    read.getArrayElement(entity, component, 'rotation', 1) ?? 0,
+    read.getArrayElement(entity, component, 'rotation', 2) ?? 0,
+    read.getArrayElement(entity, component, 'rotation', 3) ?? 1,
+  ];
+}
+
+function readSkylightPosition(
+  read: EnvWorldRead,
+  entity: unknown,
+  globalTransform: unknown,
+  transform: unknown,
+): readonly [number, number, number] {
+  if (globalTransform && (read.getArrayLength(entity, globalTransform, 'world') ?? 0) >= 15) {
+    return [
+      read.getArrayElement(entity, globalTransform, 'world', 12) ?? 0,
+      read.getArrayElement(entity, globalTransform, 'world', 13) ?? 0,
+      read.getArrayElement(entity, globalTransform, 'world', 14) ?? 0,
+    ];
+  }
+  if (transform && (read.getArrayLength(entity, transform, 'pos') ?? 0) >= 3) {
+    return [
+      read.getArrayElement(entity, transform, 'pos', 0) ?? 0,
+      read.getArrayElement(entity, transform, 'pos', 1) ?? 0,
+      read.getArrayElement(entity, transform, 'pos', 2) ?? 0,
+    ];
+  }
+  return [0, 0, 0];
+}
+
+function hasAtmosphere(world: World, component: unknown): boolean {
+  if (component === undefined) return false;
+  const q = world.query({ read: [component] });
+  if (!q.ok) return false;
+  let present = false;
+  q.value.forEach(() => {
+    present = true;
+  });
+  return present;
+}
+
+function clampCloudResolutionDivider(raw: number | undefined): number {
+  return Math.max(1, Math.min(8, Math.floor(raw ?? 2)));
+}
+
+function readRowSkylightColor(c: ArrayLike<number> | undefined): EcsSkylightSelection['tint'] {
+  return c !== undefined ? [lightChannel(c[0]), lightChannel(c[1]), lightChannel(c[2])] : WHITE;
+}
+
+function readRowLowerHemisphereColor(
+  sky: EnvEquirectRow,
+): readonly [number, number, number] | undefined {
+  if (!sky.lowerHemisphereIsSolidColor) return undefined;
+  const lower = sky.lowerHemisphereColor;
+  return [lower?.[0] ?? 0, lower?.[1] ?? 0, lower?.[2] ?? 0];
+}
+
+function readNarrowSkylightColor(
+  read: EnvWorldRead,
+  entity: unknown,
+  component: unknown,
+): EcsSkylightSelection['tint'] {
+  if (read.getArrayLength(entity, component, 'color') === undefined) return WHITE;
+  return [
+    lightChannel(read.getArrayElement(entity, component, 'color', 0)),
+    lightChannel(read.getArrayElement(entity, component, 'color', 1)),
+    lightChannel(read.getArrayElement(entity, component, 'color', 2)),
+  ];
+}
+
+function readNarrowLowerHemisphereColor(
+  read: EnvWorldRead,
+  entity: unknown,
+  component: unknown,
+): readonly [number, number, number] | undefined {
+  if (!read.getFieldValue(entity, component, 'lowerHemisphereIsSolidColor')) return undefined;
+  return [
+    read.getArrayElement(entity, component, 'lowerHemisphereColor', 0) ?? 0,
+    read.getArrayElement(entity, component, 'lowerHemisphereColor', 1) ?? 0,
+    read.getArrayElement(entity, component, 'lowerHemisphereColor', 2) ?? 0,
+  ];
+}
+
+function readRowPosCoord(
+  matrix: ArrayLike<number> | undefined,
+  pos: ArrayLike<number> | undefined,
+  matrixIdx: number,
+  posIdx: number,
+): number {
+  return matrix?.[matrixIdx] ?? pos?.[posIdx] ?? 0;
+}
+
+/** Resolve authored intent before touching the registry, device or GI configuration. */
+export function selectKernelSkylight(
+  rawWorld: unknown,
+  comps: Pick<
+    KernelEnvSyncComponents,
+    'Skylight' | 'Atmosphere' | 'GlobalTransform' | 'Transform' | 'getWorldRead'
+  >,
 ): EcsSkylightSelection {
-  const handle = Number(sky.equirect);
+  const world = rawWorld as World;
+  const component = comps.Skylight;
+  const q = world.query({
+    read: [component],
+    ...(comps.GlobalTransform && comps.Transform
+      ? { optional: [comps.GlobalTransform, comps.Transform] }
+      : {}),
+  });
+  if (!q.ok) return OFF;
+  const read = comps.getWorldRead?.(rawWorld);
+  let count = 0;
+  let entity: unknown;
+  let handle = 0;
+  let rawIntensity = 1;
+  let color: EcsSkylightSelection['tint'] = WHITE;
+  let rotation: EcsSkylightSelection['rotation'];
+  let realTimeCapture = false;
+  let timeSlice = true;
+  let cloudResolutionDivider = 2;
+  let lowerHemisphereColor: readonly [number, number, number] | undefined;
+  let posX = 0;
+  let posY = 0;
+  let posZ = 0;
+  q.value.forEach((row) => {
+    if (count++ !== 0) return;
+    entity = row.entity;
+    if (read === undefined) {
+      const sky = row.get(component);
+      handle = resolveEnvironmentHandle(sky.equirect, sky.generatedEquirect);
+      rawIntensity = Number(sky.intensity ?? 1);
+      color = readRowSkylightColor(sky.color);
+      rotation = resolveSkylightRotation(handle, sky.rotation);
+      realTimeCapture = sky.realTimeCapture === true;
+      timeSlice = sky.timeSlice !== false;
+      cloudResolutionDivider = clampCloudResolutionDivider(sky.cloudResolutionDivider);
+      lowerHemisphereColor = readRowLowerHemisphereColor(sky);
+      if (handle <= 0) {
+        const matrix = comps.GlobalTransform ? row.get(comps.GlobalTransform)?.world : undefined;
+        const pos = comps.Transform ? row.get(comps.Transform)?.pos : undefined;
+        posX = readRowPosCoord(matrix, pos, 12, 0);
+        posY = readRowPosCoord(matrix, pos, 13, 1);
+        posZ = readRowPosCoord(matrix, pos, 14, 2);
+      }
+      return;
+    }
+    handle = readEnvironmentHandle(read, entity, component);
+    rawIntensity = read.getFieldValue(entity, component, 'intensity') ?? 1;
+    color = readNarrowSkylightColor(read, entity, component);
+    rotation = handle > 0 ? readSkylightRotation(read, entity, component) : undefined;
+    realTimeCapture = read.getFieldValue(entity, component, 'realTimeCapture') === 1;
+    timeSlice = read.getFieldValue(entity, component, 'timeSlice') !== 0;
+    cloudResolutionDivider = clampCloudResolutionDivider(
+      read.getFieldValue(entity, component, 'cloudResolutionDivider'),
+    );
+    lowerHemisphereColor = readNarrowLowerHemisphereColor(read, entity, component);
+    if (handle <= 0) {
+      const pos = readSkylightPosition(read, entity, comps.GlobalTransform, comps.Transform);
+      posX = pos[0];
+      posY = pos[1];
+      posZ = pos[2];
+    }
+  });
+  if (count === 0) return OFF;
   const source: EcsSkylightSourceKind =
-    handle > 0 ? 'specified-equirect' : hasAtmosphere ? 'physical-atmosphere' : 'legacy-hemisphere';
-  const rawIntensity = Number(sky.intensity ?? 1);
+    handle > 0
+      ? 'specified-equirect'
+      : hasAtmosphere(world, comps.Atmosphere)
+        ? 'physical-atmosphere'
+        : 'legacy-hemisphere';
   const intensity = Number.isFinite(rawIntensity) ? Math.max(0, rawIntensity) : 0;
-  const c = sky.color;
-  const color =
-    c === undefined
-      ? WHITE
-      : ([lightChannel(c[0]), lightChannel(c[1]), lightChannel(c[2])] as const);
   const solid = source === 'legacy-hemisphere';
   return {
     diagnostics: {
@@ -153,45 +345,28 @@ function buildSkylightSelection(
       entityKey: entity === undefined ? undefined : Number(entity),
       assetHandle: handle > 0 ? handle : undefined,
       assetRevision: undefined,
-      duplicateEntityCount: 0,
+      duplicateEntityCount: count - 1,
       status: intensity <= 0 ? 'disabled' : solid ? 'ready' : 'unbound',
     },
     intensity,
     tint: color,
+    ...(source === 'physical-atmosphere'
+      ? {
+          capture: {
+            realTimeCapture,
+            timeSlice,
+            cloudResolutionDivider,
+            lowerHemisphereColor,
+            position: [posX, posY, posZ] as const,
+          },
+        }
+      : {}),
     skylight: solid ? { skyColor: color, groundColor: color, intensity } : DARK,
-    rotation: resolveSkylightRotation(handle, sky.rotation),
+    rotation,
   };
 }
-
-/** Resolve authored intent before touching the registry, device or GI configuration. */
-export function selectKernelSkylight(
-  rawWorld: unknown,
-  comps: Pick<KernelEnvSyncComponents, 'Skylight' | 'Atmosphere'>,
-): EcsSkylightSelection {
-  const world = rawWorld as World;
-  const q = world.query({ read: [comps.Skylight] });
-  if (!q.ok) return OFF;
-  let selected: EcsSkylightSelection | undefined;
-  let count = 0;
-  let hasAtmosphere = false;
-  if (comps.Atmosphere !== undefined) {
-    const aq = world.query({ read: [comps.Atmosphere] });
-    if (aq.ok)
-      aq.value.forEach(() => {
-        hasAtmosphere = true;
-      });
-  }
-  q.value.forEach((row) => {
-    if (count++ === 0)
-      selected = buildSkylightSelection(row.get(comps.Skylight), row.entity, hasAtmosphere);
-  });
-  const chosen: EcsSkylightSelection = selected ?? OFF;
-  return count <= 1
-    ? chosen
-    : { ...chosen, diagnostics: { ...chosen.diagnostics, duplicateEntityCount: count - 1 } };
-}
-
 export interface EcsEnvFrameBinding {
+  readonly skyCapture?: SkyCaptureSettings | undefined;
   readonly envCubeTint?: readonly [number, number, number] | undefined;
   readonly envCubeTextureId?: TextureId | undefined;
   readonly envCubeSource?: 'physical-atmosphere' | 'specified-equirect' | undefined;
@@ -211,12 +386,39 @@ export interface EcsEnvFrameBinding {
     | undefined;
 }
 
+export interface ResolvedGeneratedEnvTexture {
+  readonly textureId: TextureId;
+  readonly revision: number;
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface EcsEnvFeatureHostAdapter {
   readonly kernel?: RenderKernelExecutionTarget | undefined;
   readonly rgba16floatRenderable?: boolean | undefined;
+  resolveGeneratedTexture?(
+    registry: unknown,
+    handle: AssetHandle,
+  ): ResolvedGeneratedEnvTexture | undefined;
+  readonly getIblPmrem?:
+    | (() =>
+        | {
+            readonly prefilterEnvironmentCubemapRgb32f: (
+              baseRgb32f: Float32Array,
+              faceSize: number,
+            ) => {
+              readonly faceSize: number;
+              readonly mipCount: number;
+              readonly data: Uint8Array;
+            };
+            readonly iblPrefilterPmremWgsl: string;
+          }
+        | undefined)
+    | undefined;
   installKernelFeature(
     feature: KernelRenderFeature<KernelStandardPipelineFrame>,
   ): Result<void, KernelError>;
+  uninstallKernelFeature?(name: string): boolean;
   setFeatureEnabled(name: string, enabled: boolean): boolean;
 }
 
@@ -829,6 +1031,52 @@ function buildCpuCubeUvPrefilter2d(
   };
 }
 
+function sampleEquirectBilinearRgb32f(
+  srcRgb: Float32Array,
+  srcW: number,
+  srcH: number,
+  eu: number,
+  ev: number,
+  out: Float32Array,
+  dIdx: number,
+): void {
+  const maxY = srcH - 1;
+  // Align to texel centers: wrap horizontally across the +-180 deg azimuth seam and clamp at poles.
+  const fx = eu * srcW - 0.5;
+  const fy = ev * srcH - 0.5;
+  const ix0 = Math.floor(fx);
+  const iy0 = Math.floor(fy);
+  const tx = fx - ix0;
+  const ty = Math.max(0, Math.min(1, fy - iy0));
+  const x0 = ((ix0 % srcW) + srcW) % srcW;
+  const x1 = (x0 + 1) % srcW;
+  const y0 = Math.max(0, Math.min(maxY, iy0));
+  const y1 = Math.max(0, Math.min(maxY, iy0 + 1));
+  const i00 = (y0 * srcW + x0) * 3;
+  const i10 = (y0 * srcW + x1) * 3;
+  const i01 = (y1 * srcW + x0) * 3;
+  const i11 = (y1 * srcW + x1) * 3;
+  const w00 = (1 - tx) * (1 - ty);
+  const w10 = tx * (1 - ty);
+  const w01 = (1 - tx) * ty;
+  const w11 = tx * ty;
+  out[dIdx] =
+    (srcRgb[i00] as number) * w00 +
+    (srcRgb[i10] as number) * w10 +
+    (srcRgb[i01] as number) * w01 +
+    (srcRgb[i11] as number) * w11;
+  out[dIdx + 1] =
+    (srcRgb[i00 + 1] as number) * w00 +
+    (srcRgb[i10 + 1] as number) * w10 +
+    (srcRgb[i01 + 1] as number) * w01 +
+    (srcRgb[i11 + 1] as number) * w11;
+  out[dIdx + 2] =
+    (srcRgb[i00 + 2] as number) * w00 +
+    (srcRgb[i10 + 2] as number) * w10 +
+    (srcRgb[i01 + 2] as number) * w01 +
+    (srcRgb[i11 + 2] as number) * w11;
+}
+
 function projectEquirectToCubemapRgb32f(
   srcRgb: Float32Array,
   srcW: number,
@@ -839,8 +1087,6 @@ function projectEquirectToCubemapRgb32f(
   const invSize = 2 / faceSize;
   const inv2Pi = 1 / (Math.PI * 2);
   const invPi = 1 / Math.PI;
-  const maxX = srcW - 1;
-  const maxY = srcH - 1;
   const dir = new Float64Array(3);
   for (let face = 0; face < 6; face++) {
     const faceBase = face * faceSize * faceSize * 3;
@@ -857,13 +1103,7 @@ function projectEquirectToCubemapRgb32f(
         const eu = Math.atan2(dz * invLen, dx * invLen) * inv2Pi + 0.5;
         const ny = Math.max(-1, Math.min(1, dy * invLen));
         const ev = Math.acos(ny) * invPi;
-        const sx = Math.max(0, Math.min(maxX, (eu * srcW) | 0));
-        const sy = Math.max(0, Math.min(maxY, (ev * srcH) | 0));
-        const sIdx = (sy * srcW + sx) * 3;
-        const dIdx = rowBase + x * 3;
-        out[dIdx] = srcRgb[sIdx] as number;
-        out[dIdx + 1] = srcRgb[sIdx + 1] as number;
-        out[dIdx + 2] = srcRgb[sIdx + 2] as number;
+        sampleEquirectBilinearRgb32f(srcRgb, srcW, srcH, eu, ev, out, rowBase + x * 3);
       }
     }
   }
@@ -879,6 +1119,18 @@ export class KernelEnvSync {
   private readonly cubes = new Map<number, CachedEnvCube>();
   private registry: AssetRegistryLike | undefined;
   private gpuPmremRunner: KernelPmremPrefilterRunner | undefined;
+  private readonly generatedBakeRunner = new GeneratedEnvBakeRunner();
+
+  prepareGeneratedEnvBakes(
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    host: EcsEnvFeatureHostAdapter,
+  ): void {
+    this.generatedBakeRunner.prepareFrame(assets, host);
+  }
+
+  notifyFrameSubmitted(assets: KernelOwnedAssetApi, host: EcsEnvFeatureHostAdapter): void {
+    this.generatedBakeRunner.notifyFrameSubmitted(assets, host);
+  }
 
   selectSkylight(world: unknown): EcsSkylightSelection {
     return selectKernelSkylight(world, this.comps);
@@ -898,8 +1150,8 @@ export class KernelEnvSync {
       this.registry = registry;
     }
     const skylightEnv = this.syncSkylightEquirect(selection, registry, assets, host);
-    const skyboxBg = this.syncSkyboxBackground(world, registry, assets, host);
-    return skyboxBg === undefined ? skylightEnv : { ...skylightEnv, ...skyboxBg };
+    this.syncSkyboxBackgroundInto(skylightEnv, world, registry, assets, host);
+    return skylightEnv;
   }
 
   private syncSkylightEquirect(
@@ -907,11 +1159,12 @@ export class KernelEnvSync {
     registry: AssetRegistryLike | undefined,
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: EcsEnvFeatureHostAdapter,
-  ): EcsEnvFrameBinding {
+  ): { -readonly [P in keyof EcsEnvFrameBinding]: EcsEnvFrameBinding[P] } {
     const { diagnostics: diag, intensity, rotation, tint } = selection;
     if (diag.source === 'physical-atmosphere') {
       return {
         envCubeSource: diag.source,
+        skyCapture: selection.capture,
         envCubeIntensity: intensity,
         envCubeTint: tint,
         skylightDiagnostics: diag,
@@ -927,56 +1180,90 @@ export class KernelEnvSync {
       return { envCubeSource, skylightDiagnostics: { ...diag, status: 'failed' } };
     const cube = this.ensureEquirectCube(registry, assets, host, handle, revision);
     if (!cube) return { envCubeSource, skylightDiagnostics: { ...diag, status: 'pending' } };
+    const expectedRev = cube.srcTextureId !== undefined ? cube.revision : revision.value;
     return {
       envCubeSource,
       envCubeTextureId: cube.textureId,
       envCubeIntensity: intensity,
+      envCubeTint: tint,
       envCubeMipCount: cube.mipCount,
       envCubePrefiltered: true,
       ...(rotation === undefined ? {} : { envCubeRotation: rotation }),
       ...(cube.prefilter2dTextureId === undefined
         ? {}
         : { envPrefilter2dTextureId: cube.prefilter2dTextureId }),
-      envSkySh: cube.skySh,
+      ...(cube.skySh === undefined ? {} : { envSkySh: cube.skySh }),
       skylightDiagnostics: {
         ...diag,
         assetRevision: cube.revision,
-        status: cube.revision === revision.value ? 'ready' : 'stale-fallback',
+        status: cube.revision === expectedRev ? 'ready' : 'stale-fallback',
       },
     };
   }
 
-  private syncSkyboxBackground(
+  private syncSkyboxBackgroundInto(
+    out: { -readonly [P in keyof EcsEnvFrameBinding]: EcsEnvFrameBinding[P] },
     world: World,
     registry: AssetRegistryLike | undefined,
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: EcsEnvFeatureHostAdapter,
-  ): Partial<EcsEnvFrameBinding> | undefined {
+  ): void {
     let handleVal = 0;
     let rot: ArrayLike<number> | undefined;
+    let qx = 0;
+    let qy = 0;
+    let qz = 0;
+    let qw = 1;
+    const read = this.comps.getWorldRead?.(world);
     const q = world.query({ read: [this.comps.SkyboxBackground] });
     if (q.ok) {
       q.value.forEach((row) => {
         if (handleVal > 0) return;
+        if (read !== undefined) {
+          const h = readEnvironmentHandle(read, row.entity, this.comps.SkyboxBackground);
+          if (h > 0) {
+            handleVal = h;
+            const rotLen = read.getArrayLength(row.entity, this.comps.SkyboxBackground, 'rotation');
+            if (rotLen !== undefined && rotLen >= 4) {
+              qx =
+                read.getArrayElement(row.entity, this.comps.SkyboxBackground, 'rotation', 0) ?? 0;
+              qy =
+                read.getArrayElement(row.entity, this.comps.SkyboxBackground, 'rotation', 1) ?? 0;
+              qz =
+                read.getArrayElement(row.entity, this.comps.SkyboxBackground, 'rotation', 2) ?? 0;
+              qw =
+                read.getArrayElement(row.entity, this.comps.SkyboxBackground, 'rotation', 3) ?? 1;
+            }
+          }
+          return;
+        }
         const sb = row.get(this.comps.SkyboxBackground);
-        const h = Number(sb.equirect);
+        const h = resolveEnvironmentHandle(sb.equirect, sb.generatedEquirect);
         if (h > 0) {
           handleVal = h;
           rot = sb.rotation;
         }
       });
     }
-    const cube =
-      handleVal > 0 && registry !== undefined
-        ? this.ensureEquirectCube(registry, assets, host, handleVal as unknown as AssetHandle)
-        : undefined;
-    if (cube === undefined) return undefined;
-    const [qx, qy, qz, qw] =
-      rot !== undefined && rot.length >= 4
-        ? [rot[0] ?? 0, rot[1] ?? 0, rot[2] ?? 0, rot[3] ?? 1]
-        : [0, 0, 0, 1];
+    if (handleVal <= 0 || registry === undefined) return;
+    const cube = this.ensureEquirectCube(
+      registry,
+      assets,
+      host,
+      handleVal as unknown as AssetHandle,
+    );
+    if (cube === undefined) return;
+    if (read === undefined && rot !== undefined && rot.length >= 4) {
+      qx = rot[0] ?? 0;
+      qy = rot[1] ?? 0;
+      qz = rot[2] ?? 0;
+      qw = rot[3] ?? 1;
+    }
     // Rows of R^T for quaternion (qx, qy, qz, qw), matching inverse_rotate_env(rd, q).
-    const rows = [
+    out.backgroundCubeTextureId = cube.textureId;
+    out.backgroundCubeMipCount = cube.mipCount;
+    out.backgroundCubePrefiltered = true;
+    out.backgroundRotationRows = [
       1 - 2 * (qy * qy + qz * qz),
       2 * (qx * qy + qz * qw),
       2 * (qx * qz - qy * qw),
@@ -986,13 +1273,7 @@ export class KernelEnvSync {
       2 * (qx * qz + qy * qw),
       2 * (qy * qz - qx * qw),
       1 - 2 * (qx * qx + qy * qy),
-    ] as const;
-    return {
-      backgroundCubeTextureId: cube.textureId,
-      backgroundCubeMipCount: cube.mipCount,
-      backgroundCubePrefiltered: true,
-      backgroundRotationRows: rows,
-    };
+    ];
   }
 
   private buildGpuPrefilter2dAtlas(
@@ -1004,11 +1285,14 @@ export class KernelEnvSync {
   ): TextureId | undefined {
     if (host.kernel === undefined || host.rgba16floatRenderable === false) return undefined;
     if (this.gpuPmremRunner === undefined) {
+      const iblWgsl = host.getIblPmrem?.()?.iblPrefilterPmremWgsl;
+      if (iblWgsl === undefined) return undefined;
       this.gpuPmremRunner = new KernelPmremPrefilterRunner(
         host.kernel,
         assets,
         'rgba16float',
         'ecs.env-pmrem.gpu',
+        iblWgsl,
       );
     }
     if (!this.gpuPmremRunner.ready) return undefined;
@@ -1047,6 +1331,84 @@ export class KernelEnvSync {
     return atlasRes.value;
   }
 
+  private ensureGeneratedEquirectCube(
+    registry: AssetRegistryLike,
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    host: EcsEnvFeatureHostAdapter,
+    handle: AssetHandle,
+  ): CachedEnvCube | undefined {
+    const resolved = host.resolveGeneratedTexture?.(registry, handle);
+    if (resolved === undefined) return undefined;
+    const key = Number(handle);
+    const existing = this.cubes.get(key);
+    if (
+      existing !== undefined &&
+      existing.srcTextureId === resolved.textureId &&
+      existing.revision === resolved.revision
+    ) {
+      return existing;
+    }
+    const faceSize = 128;
+    const mipCount = 6;
+    const formatCode =
+      host.rgba16floatRenderable === false
+        ? TEXTURE_FORMAT_RGBA8_UNORM
+        : TEXTURE_FORMAT_RGBA16_FLOAT;
+    let cubeTextureId = existing?.srcTextureId !== undefined ? existing.textureId : undefined;
+    let pf2dTextureId =
+      existing?.srcTextureId !== undefined ? existing.prefilter2dTextureId : undefined;
+    if (cubeTextureId === undefined) {
+      const cubeRes = assets.createTexture({
+        width: faceSize,
+        height: faceSize,
+        format: formatCode,
+        usage: GPU_TEX_USAGE_PMREM_ATLAS,
+        mipLevelCount: mipCount,
+        arrayLayerCount: 6,
+        textureBindingViewDimension: 'cube',
+        label: `ecs.env-gen-pmrem.${key}`,
+      });
+      if (!cubeRes.ok) return existing;
+      cubeTextureId = cubeRes.value;
+      const ext = pmremExtent(64);
+      const pfRes = assets.createTexture({
+        width: ext.width,
+        height: ext.height,
+        format: formatCode,
+        usage: GPU_TEX_USAGE_PMREM_ATLAS,
+        label: `ecs.env-gen-pmrem-2d.${key}`,
+      });
+      pf2dTextureId = pfRes.ok ? pfRes.value : undefined;
+      if (existing !== undefined) {
+        assets.destroyTexture(existing.textureId);
+        if (existing.prefilter2dTextureId !== undefined) {
+          assets.destroyTexture(existing.prefilter2dTextureId);
+        }
+      }
+    }
+    this.generatedBakeRunner.enqueue({
+      key,
+      srcTextureId: resolved.textureId,
+      srcWidth: resolved.width,
+      srcHeight: resolved.height,
+      cubeTextureId,
+      prefilter2dTextureId: pf2dTextureId,
+      faceSize,
+      mipCount,
+    });
+    const entry: CachedEnvCube = {
+      revision: resolved.revision,
+      textureId: cubeTextureId,
+      prefilter2dTextureId: pf2dTextureId,
+      skySh: undefined,
+      mipCount,
+      faceSize,
+      srcTextureId: resolved.textureId,
+    };
+    this.cubes.set(key, entry);
+    return entry;
+  }
+
   private ensureEquirectCube(
     registry: AssetRegistryLike,
     assets: KernelAssetApi & KernelOwnedAssetApi,
@@ -1058,17 +1420,26 @@ export class KernelEnvSync {
     if (key <= 0) return undefined;
     if (!revision.ok) return undefined;
     const existing = this.cubes.get(key);
-    if (existing !== undefined && existing.revision === revision.value) return existing;
-
     const eq = readEquirectAsset(registry, handle);
-    if (eq === undefined) return existing;
+    if (eq === undefined) {
+      return this.ensureGeneratedEquirectCube(registry, assets, host, handle) ?? existing;
+    }
+    if (
+      existing !== undefined &&
+      existing.srcTextureId === undefined &&
+      existing.revision === revision.value
+    ) {
+      return existing;
+    }
     const srcRgb = decodeEquirectPixelsRgb32f(eq);
     if (srcRgb === undefined) return existing;
 
     const isFloat = eq.format === 'rgba16float' || eq.format === 'rgba32float';
     const faceSize = isFloat ? 128 : 64;
+    const iblPmrem = host.getIblPmrem?.();
+    if (iblPmrem === undefined) return existing;
     const baseCube = projectEquirectToCubemapRgb32f(srcRgb, eq.width, eq.height, faceSize);
-    const pmrem = prefilterEnvironmentCubemapRgb32f(baseCube, faceSize);
+    const pmrem = iblPmrem.prefilterEnvironmentCubemapRgb32f(baseCube, faceSize);
     if (host.kernel !== undefined && host.rgba16floatRenderable !== false) {
       alignCubemapSpecularMipsToProgressivePmrem(
         baseCube,
@@ -1128,7 +1499,8 @@ export class KernelEnvSync {
     return entry;
   }
 
-  dispose(assets: KernelAssetApi & KernelOwnedAssetApi): void {
+  dispose(assets: KernelAssetApi & KernelOwnedAssetApi, host?: EcsEnvFeatureHostAdapter): void {
+    this.generatedBakeRunner.dispose(assets, host);
     this.gpuPmremRunner?.dispose();
     this.gpuPmremRunner = undefined;
     this.releaseCubes(assets);

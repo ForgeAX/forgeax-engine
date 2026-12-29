@@ -10,6 +10,7 @@ import { VIEW_PACK_SOURCES_SERVICE } from '../packages/view-workspace-core/src/c
 
 const root = await mkdtemp(join(tmpdir(), 'view-startup-browser-'));
 const backendRoot = await mkdtemp(join(tmpdir(), 'view-startup-backend-'));
+process.env.FORGEAX_DATA_HOME ||= join(backendRoot, 'data-home');
 const viewStartInput = JSON.stringify({ frontendConfig: { layout: { responsiveAutoTuck: false } } });
 const brokenRoot = await mkdtemp(join(tmpdir(), 'view-startup-broken-'));
 const view = resolve(import.meta.dirname, '..');
@@ -125,7 +126,7 @@ try {
   await page.goto(state.url);
   await page.waitForFunction(() => !!globalThis.__forgeaxViewReady?.mounted, undefined, { timeout: 30_000 });
   await page.locator('[role="tab"][data-page-id="page-scene"]').click();
-  await page.getByRole('button', { name: 'Next', exact: true }).waitFor();
+  await page.getByRole('button', { name: /^(Next|Open project)$/ }).waitFor();
   assert.equal(await page.locator('canvas').count(), 0);
   assert.equal(await page.locator('.fx-viewport-navigation-hint').isVisible(), false,
     'an empty workspace must not advertise Scene navigation');

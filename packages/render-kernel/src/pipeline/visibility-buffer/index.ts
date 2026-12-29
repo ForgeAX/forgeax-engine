@@ -119,4 +119,4 @@ export {
   type VisibilitySurfaceReconstructionWgslOptions,
   type VisibilityViewEligibilityContext,
   validateVisibilityBufferCapacity,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-vis-buffer';

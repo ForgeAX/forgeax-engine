@@ -208,6 +208,8 @@ export interface ExecutionOptions {
   readonly diagnostics?: ExecutionDiagnosticsOptions;
   /** Explicit aggregate in-flight cap for Worker feature-texture readbacks. */
   readonly featureTextureReadbackBudgetBytes?: number;
+  /** Explicitly enable or omit optional runtime plugins before Worker bootstrap executes. */
+  readonly optionalPlugins?: import('../types').AppOptionalPlugins;
   /** Bounds initialization and the first source frame; null waits until completion or cancellation. */
   readonly startupTimeoutMs?: number | null;
   /** Bounds source frame admission after the first source completion. */

@@ -1,4 +1,4 @@
-import type { Pose, Rig } from '@forgeax/engine-modeling';
+import type { Pose, Rig } from '@forgeax/engine-modeling/edit';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { PackageId } from '@forgeax/engine-pack/guid';
 import { type Affine, add, cross, dot, norm, scale, sub, type V3 } from './s7-drives.ts';

@@ -1,13 +1,7 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import {
-  createCatalogSource,
-  createVideoFrameEndpoint,
-  installWorkerVideoSourceProvider,
-  VIDEO_SOURCE_PROVIDER_KEY,
-  type VideoFrameEndpoint,
-} from '@forgeax/engine-assets-runtime';
+import { createCatalogSource } from '@forgeax/engine-assets-runtime';
 import { stepRetainedBytes } from '@forgeax/engine-assets-runtime/internal';
-import { type AudioIntent, createAudioIntentBackend } from '@forgeax/engine-audio';
+import type { AudioBackend, AudioIntent } from '@forgeax/engine-audio';
 import {
   createWorldContext,
   SHARED_KERNEL_EXECUTOR_RESOURCE_KEY,
@@ -21,7 +15,6 @@ import {
   type InputBackendSample,
   makeCompositeBackend,
 } from '@forgeax/engine-input';
-import { PHYSICS_STARTUP_OPTIONS } from '@forgeax/engine-physics';
 import {
   createTaskPool,
   type TaskPool,
@@ -29,12 +22,18 @@ import {
   type TaskWorkerListener,
 } from '@forgeax/engine-platform';
 import { type Context, Inject, type Plugin } from '@forgeax/engine-plugin';
-import {
-  createProfiler,
-  type ProfileFrameToken,
-  type Profiler,
-  type RecorderSession,
+import type {
+  createProfiler as createProfilerFn,
+  ProfileCapture,
+  ProfileFrameToken,
+  ProfileRecord,
+  Profiler,
+  RecorderSession,
 } from '@forgeax/engine-profiler';
+
+type ProfilerOptions = Parameters<typeof createProfilerFn>[0];
+type ProfileCaptureLimits = Parameters<Profiler['startCapture']>[0];
+
 import {
   type FrameReceipt,
   type RenderError,
@@ -64,6 +63,10 @@ import {
   err,
   ok,
 } from '@forgeax/engine-types';
+import {
+  getAudioHostHooks,
+  setPendingPhysicsStartupOptions,
+} from '@forgeax/engine-types/internal/domain-hooks';
 import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from '../asset-runtime-catalog';
 import { syncCameraAspect } from '../canvas-policy';
 import {
@@ -78,9 +81,10 @@ import { makeAppError } from '../errors';
 import { coreEngineProfile, engineProfile } from '../internal/engine-profile';
 import { createRhiCapture, type RhiCapture } from '../internal/rhi-capture';
 import { attachWorkerRendererRecorder } from '../internal/worker-renderer-recorder';
-import { AppLevelOwner } from '../levels/app-level-owner';
-import { levelServicePlugin } from '../levels/level-service';
-import { createLocalLevelOwner } from '../levels/local-app-levels';
+import type { AppLevelOwner } from '../levels/app-level-owner';
+
+type LevelsEntryModule = typeof import('../levels-entry');
+
 import { type AppObservation, createAppObservation } from '../observation';
 import { createRenderFeatureHost, type RenderFeatureHost } from '../renderer-plugin';
 import { APP_PHASE_CATALOG, type CanvasDrawingBufferSize } from '../types';
@@ -262,7 +266,7 @@ interface WorkerRealm {
   disposed?: true;
   assetAssembly: AssetRuntimeAssembly | undefined;
   readonly pendingAudioIntents: AudioIntentQueue;
-  audioBackend: ReturnType<typeof createAudioIntentBackend> | undefined;
+  audioBackend: (AudioBackend & { rejectPublication?(asset: unknown): void }) | undefined;
   audioState?: import('@forgeax/engine-audio').AudioState;
   feedback: ReturnType<typeof createGamepadFeedback>;
   kernelSlices: SharedKernelSliceExecutor | undefined;
@@ -270,7 +274,7 @@ interface WorkerRealm {
   taskPool: TaskPool | undefined;
   pluginContext: Context | undefined;
   observation: AppObservation | undefined;
-  profiler: Profiler | undefined;
+  profiler: WorkerCoordinatedProfiler | undefined;
   releaseProfilerCatalog: (() => void) | undefined;
   rhiCapture: RhiCapture | undefined;
   rhiAttachment: RecorderAttachment | undefined;
@@ -299,6 +303,236 @@ function serializableEvalError(error: unknown): { readonly code: string; readonl
     };
   }
   return { code: 'worker-eval-error', hint: String(error) };
+}
+
+async function profilePhaseAsync<T>(
+  session: RecorderSession | undefined,
+  phase: string,
+  action: () => Promise<T>,
+): Promise<T> {
+  const opened = session?.beginPhase('app', phase).ok ?? false;
+  try {
+    return await action();
+  } finally {
+    if (opened) {
+      try {
+        session?.endPhase();
+      } catch {
+        // Profiling is observational and never changes Worker frame ownership.
+      }
+    }
+  }
+}
+
+interface WorkerHostFrameTiming {
+  readonly startMicros: number;
+  readonly hostMicros: number;
+  readonly audioMicros?: number;
+}
+
+interface WorkerCoordinatedProfiler extends Profiler {
+  recordHostTiming(frameId: number, timing: WorkerHostFrameTiming): void;
+  nowMicros(): number;
+  onFrameEnded(previousCaptureId: string | undefined): void;
+}
+
+function mergeWorkerProfileCaptures(
+  engineCapture: ProfileCapture,
+  renderCapture: ProfileCapture | undefined,
+  hostTimings: ReadonlyMap<number, WorkerHostFrameTiming>,
+): ProfileCapture {
+  const appPhases = [
+    ...new Set([...engineCapture.phaseCatalog.app, ...(renderCapture?.phaseCatalog.app ?? [])]),
+  ];
+  const renderPhases = [
+    ...new Set([
+      ...engineCapture.phaseCatalog.render,
+      ...(renderCapture?.phaseCatalog.render ?? []),
+    ]),
+  ];
+  const hostRecords: ProfileRecord[] = [];
+  for (const [frameId, timing] of hostTimings) {
+    if (frameId < 1) continue;
+    if (timing.hostMicros > 0) {
+      hostRecords.push({
+        kind: 'phase',
+        source: 'app',
+        phase: 'host-frame',
+        frameId,
+        startMicros: timing.startMicros,
+        endMicros: timing.startMicros + timing.hostMicros,
+        durationMicros: timing.hostMicros,
+      });
+    }
+    if (timing.audioMicros !== undefined && timing.audioMicros > 0) {
+      hostRecords.push({
+        kind: 'phase',
+        source: 'app',
+        phase: 'host-audio',
+        frameId,
+        startMicros: timing.startMicros,
+        endMicros: timing.startMicros + timing.audioMicros,
+        durationMicros: timing.audioMicros,
+      });
+    }
+  }
+  const combined: ProfileRecord[] = [
+    ...engineCapture.records,
+    ...(renderCapture?.records ?? []),
+    ...hostRecords,
+  ].filter((record) => Number.isSafeInteger(record.frameId) && record.frameId >= 1);
+  combined.sort((a, b) => {
+    if (a.frameId !== b.frameId) return a.frameId - b.frameId;
+    const aStart = a.kind === 'phase' ? a.startMicros : Number.MAX_SAFE_INTEGER;
+    const bStart = b.kind === 'phase' ? b.startMicros : Number.MAX_SAFE_INTEGER;
+    return aStart - bStart;
+  });
+
+  const droppedEventCount =
+    engineCapture.completeness.droppedEventCount +
+    (renderCapture?.completeness.droppedEventCount ?? 0);
+  let completeness: ProfileCapture['completeness'];
+  if (droppedEventCount > 0) {
+    const firstCandidates = [
+      engineCapture.completeness.firstAffectedFrameId,
+      renderCapture?.completeness.firstAffectedFrameId,
+      combined[0]?.frameId ?? 1,
+    ].filter((v): v is number => typeof v === 'number');
+    const lastCandidates = [
+      engineCapture.completeness.lastAffectedFrameId,
+      renderCapture?.completeness.lastAffectedFrameId,
+      combined.at(-1)?.frameId ?? 1,
+    ].filter((v): v is number => typeof v === 'number');
+    completeness = {
+      status: 'overflow',
+      retainedEventCount: combined.length,
+      droppedEventCount,
+      firstAffectedFrameId: Math.min(...firstCandidates),
+      lastAffectedFrameId: Math.max(...lastCandidates),
+    };
+  } else if (engineCapture.completeness.status === 'partial') {
+    completeness = {
+      status: 'partial',
+      retainedEventCount: combined.length,
+      droppedEventCount: 0,
+      incompleteReason: engineCapture.completeness.incompleteReason ?? 'capture-finished-early',
+    };
+  } else {
+    completeness = {
+      status: 'complete',
+      retainedEventCount: combined.length,
+      droppedEventCount: 0,
+    };
+  }
+
+  return {
+    ...engineCapture,
+    eventLimit: Math.max(engineCapture.eventLimit, combined.length),
+    phaseCatalog: {
+      app: appPhases,
+      render: renderPhases,
+    },
+    completeness,
+    records: combined,
+  };
+}
+
+function createWorkerCoordinatedProfiler(
+  getRenderWorker: () => SourceRenderWorker | undefined,
+  profilerFactory: (options?: ProfilerOptions) => Profiler,
+): WorkerCoordinatedProfiler {
+  let originEpochMs = performance.timeOrigin + performance.now();
+  let lastMicros = 0;
+  const nowMicros = () => {
+    const current = Math.max(
+      0,
+      Math.floor((performance.timeOrigin + performance.now() - originEpochMs) * 1000),
+    );
+    lastMicros = Math.max(lastMicros, current);
+    return lastMicros;
+  };
+  const base = profilerFactory({ clock: { nowMicros } });
+  let pendingMergeCaptureId: string | undefined;
+  let mergedLatest: ProfileCapture | undefined;
+  const hostTimings = new Map<number, WorkerHostFrameTiming>();
+
+  const finalizeCapture = (captureId: string, engineCapture: ProfileCapture | undefined) => {
+    if (engineCapture === undefined) return;
+    const renderWorker = getRenderWorker();
+    const capturedHostTimings = new Map(hostTimings);
+    hostTimings.clear();
+    if (renderWorker === undefined) {
+      mergedLatest = mergeWorkerProfileCaptures(engineCapture, undefined, capturedHostTimings);
+      return;
+    }
+    pendingMergeCaptureId = captureId;
+    void renderWorker
+      .finishProfileCapture()
+      .then(
+        (renderCapture) => {
+          mergedLatest = mergeWorkerProfileCaptures(
+            engineCapture,
+            renderCapture,
+            capturedHostTimings,
+          );
+        },
+        () => {
+          mergedLatest = mergeWorkerProfileCaptures(engineCapture, undefined, capturedHostTimings);
+        },
+      )
+      .finally(() => {
+        if (pendingMergeCaptureId === captureId) pendingMergeCaptureId = undefined;
+      });
+  };
+
+  return {
+    get phaseCatalog() {
+      return base.phaseCatalog;
+    },
+    registerPhaseCatalog: base.registerPhaseCatalog.bind(base),
+    startCapture(limits: ProfileCaptureLimits) {
+      originEpochMs = performance.timeOrigin + performance.now();
+      lastMicros = 0;
+      hostTimings.clear();
+      mergedLatest = undefined;
+      pendingMergeCaptureId = undefined;
+      const effectiveLimits: ProfileCaptureLimits = {
+        frameLimit: limits.frameLimit,
+        eventLimit: limits.eventLimit,
+        detail: limits.detail ?? 'nested',
+      };
+      const started = base.startCapture(effectiveLimits);
+      if (started.ok) {
+        getRenderWorker()?.startProfileCapture(
+          started.value.captureId,
+          effectiveLimits,
+          originEpochMs,
+        );
+      }
+      return started;
+    },
+    activeCaptureId() {
+      return base.activeCaptureId() ?? pendingMergeCaptureId;
+    },
+    activeSession() {
+      return base.activeSession();
+    },
+    latestCapture() {
+      return mergedLatest ?? base.latestCapture();
+    },
+    hasCompletionCpuObservers: base.hasCompletionCpuObservers.bind(base),
+    observeCompletionCpu: base.observeCompletionCpu.bind(base),
+    observeReceiptCompletion: base.observeReceiptCompletion.bind(base),
+    recordHostTiming(frameId, timing) {
+      hostTimings.set(frameId, timing);
+    },
+    nowMicros,
+    onFrameEnded(previousCaptureId) {
+      if (previousCaptureId !== undefined && base.activeCaptureId() === undefined) {
+        finalizeCapture(previousCaptureId, base.latestCapture());
+      }
+    },
+  };
 }
 
 function profilePhase<T>(session: RecorderSession | undefined, phase: string, action: () => T): T {
@@ -704,14 +938,22 @@ function createRealmWorld(init: ExecutionInitMessage): World {
     storage: init.workers.kernels.enabled ? 'shared' : 'local',
   });
   const physics = init.startup?.settings.simulation?.physics;
-  if (physics !== undefined) world.insertResource(PHYSICS_STARTUP_OPTIONS, physics);
+  if (physics !== undefined) setPendingPhysicsStartupOptions(world, physics);
   return world;
 }
 
-function createRealmCandidate(init: RetainedExecutionInit, world: World): WorkerRealm {
-  const profiler = init.diagnostics?.profiler === true ? createProfiler() : undefined;
+function createRealmCandidate(
+  init: RetainedExecutionInit,
+  world: World,
+  profilerFactory?: (options?: ProfilerOptions) => Profiler,
+): WorkerRealm {
+  let candidate!: WorkerRealm;
+  const profiler =
+    init.diagnostics?.profiler === true && profilerFactory !== undefined
+      ? createWorkerCoordinatedProfiler(() => candidate.renderWorker, profilerFactory)
+      : undefined;
   const profilerCatalog = profiler?.registerPhaseCatalog('app', APP_PHASE_CATALOG);
-  return {
+  candidate = {
     world,
     canvas: init.workers.render.enabled ? undefined : init.canvas,
     drawingBufferSize: { width: init.canvas.width, height: init.canvas.height },
@@ -730,18 +972,22 @@ function createRealmCandidate(init: RetainedExecutionInit, world: World): Worker
     rhiAttachment: undefined,
     rhiDeviceObserver: undefined,
   };
+  return candidate;
 }
 
 function createRealmAudioBackend(
   candidate: WorkerRealm,
-): ReturnType<typeof createAudioIntentBackend> {
-  return createAudioIntentBackend({
+  preparedFactory?: (options: unknown) => unknown,
+): WorkerRealm['audioBackend'] {
+  const factory = preparedFactory ?? getAudioHostHooks()?.createAudioIntentBackend;
+  if (factory === undefined) return undefined;
+  return factory({
     ...candidate.init.startup?.settings.audio?.publication,
-    emit: (intent) => {
+    emit: (intent: AudioIntent) => {
       candidate.pendingAudioIntents.push(intent);
     },
     state: () => candidate.audioState,
-  });
+  }) as WorkerRealm['audioBackend'];
 }
 
 function releasePreviousSurface(previousRenderer: Renderer | undefined): boolean {
@@ -815,11 +1061,15 @@ async function constructRealmRendererHost(
   gpuDeviceObserver: WorkerRealm['rhiDeviceObserver'],
   water: PreparedExecutionBootstrap['water'],
   assetDecoderContributions?: readonly import('@forgeax/engine-types').AssetDecoderContributionRef[],
+  renderPlugins?: PreparedExecutionBootstrap['renderPlugins'],
+  targetCapabilities?: PreparedExecutionBootstrap['targetCapabilities'],
 ): Promise<RendererHostAssembly | undefined> {
   if (init.workers.render.enabled) return undefined;
   const host = await constructWorkerRendererHost({
     ...(gpuDeviceObserver === undefined ? {} : { gpuDeviceObserver }),
     ...(assetDecoderContributions === undefined ? {} : { assetDecoderContributions }),
+    ...(renderPlugins === undefined ? {} : { renderPlugins }),
+    ...(targetCapabilities === undefined ? {} : { targetCapabilities }),
     water,
     canvas: init.canvas,
     rendererOptions,
@@ -998,31 +1248,15 @@ function realmBootstrapHost(
   };
 }
 
-/** Lazily wraps `init.videoPort`; one endpoint serves every realm of this Worker. */
-let videoEndpoint: VideoFrameEndpoint | undefined;
+let loadedVideoBridge: typeof import('./video-frame-bridge-plugin') | undefined;
 
-/**
- * Feed page-owned `<video>` frames into VideoAsset materials. A realm without
- * WebCodecs `VideoFrame` keeps no provider and reports why once.
- */
-function videoFrameBridgePlugin(port: MessagePort): Plugin {
-  return {
-    name: 'video-frame-bridge',
-    inject: ['world'],
-    apply(ctx) {
-      ctx.effect(() => {
-        if (ctx.world.hasResource(VIDEO_SOURCE_PROVIDER_KEY)) return () => {};
-        videoEndpoint ??= createVideoFrameEndpoint(port);
-        const installed = installWorkerVideoSourceProvider(ctx.world, videoEndpoint);
-        if (!installed.ok) {
-          console.warn(`[forgeax] ${installed.error.code}: ${installed.error.hint}`);
-          return () => {};
-        }
-        const provider = installed.value;
-        return () => provider.dispose();
-      }, 'execution/video-frame-bridge');
-    },
-  };
+async function loadOptionalVideoBridgePlugin(
+  prepared: PreparedExecutionBootstrap,
+  port: MessagePort | undefined,
+): Promise<Plugin | undefined> {
+  if (prepared.optionalPlugins?.videoBridge === false || port === undefined) return undefined;
+  loadedVideoBridge ??= await import('./video-frame-bridge-plugin');
+  return loadedVideoBridge.videoFrameBridgePlugin(port);
 }
 
 function realmExtensionPlugins(
@@ -1030,17 +1264,19 @@ function realmExtensionPlugins(
   prepared: PreparedExecutionBootstrap,
   stagedRenderWorker: SourceRenderWorker | undefined,
   renderer: Renderer | undefined,
+  videoBridgePluginInstance: Plugin | undefined,
+  levelsRuntime: LevelsEntryModule,
 ): Plugin[] {
   return [
     ...(candidate.init.workers.kernels.enabled ? [sharedKernelPlugin(candidate)] : []),
-    ...(candidate.init.videoPort === undefined
-      ? []
-      : [videoFrameBridgePlugin(candidate.init.videoPort)]),
+    ...(videoBridgePluginInstance === undefined ? [] : [videoBridgePluginInstance]),
     executionBootstrapHostPlugin(
       realmBootstrapHost(candidate, stagedRenderWorker, renderer),
       renderer,
     ),
-    ...(candidate.levels === undefined ? [] : [levelServicePlugin(candidate.levels.service)]),
+    ...(candidate.levels === undefined
+      ? []
+      : [levelsRuntime.levelServicePlugin(candidate.levels.service)]),
     ...(prepared.plugins ?? []),
   ];
 }
@@ -1083,10 +1319,11 @@ function stageSourceRenderWorker(
   assets: AssetRegistry,
   sourceFeatures: RenderFeature<unknown>[],
   renderer: Renderer | undefined,
+  levelsRuntime: LevelsEntryModule,
 ): SourceRenderWorker | undefined {
   if (!candidate.init.workers.render.enabled) {
     if (renderer !== undefined)
-      candidate.levels = createLocalLevelOwner(
+      candidate.levels = levelsRuntime.createLocalLevelOwner(
         candidate.world,
         assets,
         renderer,
@@ -1104,7 +1341,7 @@ function stageSourceRenderWorker(
     candidate.publicationTargets,
     realmTaskPool(candidate),
   );
-  candidate.levels = new AppLevelOwner({
+  candidate.levels = new levelsRuntime.AppLevelOwner({
     world: candidate.world,
     assets,
     render: () => worker.levelRenderHost(),
@@ -1183,6 +1420,75 @@ function attachRealmConfigurationControl(
   });
 }
 
+function buildRealmEngineProfile(input: {
+  readonly prepared: PreparedExecutionBootstrap;
+  readonly candidate: WorkerRealm;
+  readonly candidateRenderer: Renderer | undefined;
+  readonly host: Awaited<ReturnType<typeof constructRealmRendererHost>>;
+  readonly sourceFeatures: readonly import('@forgeax/engine-render').RenderFeature<unknown>[];
+  readonly videoBridgePlugin: Plugin | undefined;
+  readonly assets: ReturnType<typeof stageRealmAssets>['assets'];
+  readonly realmInput: InputBackend | undefined;
+  readonly audioBackend: WorkerRealm['audioBackend'];
+  readonly animationEnabled: boolean;
+  readonly programOptions: ReturnType<typeof bootstrapProgramOptions>;
+  readonly stagedRenderWorker: SourceRenderWorker | undefined;
+  readonly levelsRuntime: LevelsEntryModule;
+}): Plugin[] {
+  const { prepared, candidate, candidateRenderer, host, programOptions } = input;
+  const profileBase = {
+    ...(candidateRenderer === undefined ? {} : { renderer: candidateRenderer }),
+    water: prepared.water,
+    waterFluidImpulses: waterFluidImpulseRoute(candidate),
+    rendererFeatureHost:
+      host === undefined
+        ? sourceRenderFeatureHost(prepared, [...input.sourceFeatures])
+        : createRenderFeatureHost(host.featureHost),
+    assets: input.assets,
+    ...(input.realmInput === undefined ? {} : { input: input.realmInput }),
+    pointerSurfaceSize: () => candidate.drawingBufferSize,
+    assetAssembly: candidate.assetAssembly,
+    ...(programOptions.pluginPrograms === undefined
+      ? {}
+      : { pluginPrograms: programOptions.pluginPrograms }),
+    ...(programOptions.runtimePacks === undefined
+      ? {}
+      : { runtimePacks: programOptions.runtimePacks }),
+    extensions: realmExtensionPlugins(
+      candidate,
+      prepared,
+      input.stagedRenderWorker,
+      candidateRenderer,
+      input.videoBridgePlugin,
+      input.levelsRuntime,
+    ),
+  };
+  return prepared.profile === 'core'
+    ? coreEngineProfile(profileBase)
+    : engineProfile({
+        ...profileBase,
+        animationEnabled: input.animationEnabled,
+        ...(prepared.animationPlugins === undefined
+          ? {}
+          : { animationPlugins: prepared.animationPlugins }),
+        ...(input.audioBackend === undefined ? {} : { audio: input.audioBackend }),
+        ...(programOptions.animation === undefined ? {} : { animation: programOptions.animation }),
+      });
+}
+
+function readRealmOptionalFlags(prepared: PreparedExecutionBootstrap) {
+  const optionalPlugins = prepared.optionalPlugins;
+  return {
+    inputEnabled: optionalPlugins?.input !== false,
+    audioEnabled: optionalPlugins?.audio !== false,
+    animationEnabled: optionalPlugins?.animation !== false,
+  };
+}
+
+function resolveRealmDecoderSubset(prepared: PreparedExecutionBootstrap) {
+  return prepared.assetDecoderMode === 'explicit' ? (prepared.assetDecoders ?? []) : undefined;
+}
+
 async function createRealm(
   init: ExecutionInitMessage,
   takePreload?: () => RenderWorkerPreload | undefined,
@@ -1202,12 +1508,17 @@ async function createRealm(
     return false;
   }
   const prepared: PreparedExecutionBootstrap = preparedResult.value;
+  prepared.installRhiDebug?.();
+  prepared.installTerrainRender?.();
+  const { inputEnabled, audioEnabled, animationEnabled } = readRealmOptionalFlags(prepared);
   const sourceFeatures = [...(prepared.features ?? [])];
   appendWaterSourceFeatures(init, sourceFeatures, prepared.water);
   const nextWorld = createRealmWorld(init);
-  const candidate = createRealmCandidate(init, nextWorld);
-  const realmInput = { ...inputBackend, feedback: candidate.feedback };
-  const audioBackend = createRealmAudioBackend(candidate);
+  const candidate = createRealmCandidate(init, nextWorld, prepared.createProfiler);
+  const realmInput = inputEnabled ? { ...inputBackend, feedback: candidate.feedback } : undefined;
+  const audioBackend = audioEnabled
+    ? createRealmAudioBackend(candidate, prepared.createAudioBackend)
+    : undefined;
   candidate.audioBackend = audioBackend;
   let candidateRenderer: Renderer | undefined;
   let rendererLifecycleTransferred = false;
@@ -1215,8 +1526,6 @@ async function createRealm(
   const previousRenderer = renderer;
   let previousSurfaceReleased = false;
   let stagedRenderWorker: SourceRenderWorker | undefined;
-  // Load progress: Renderer creation belongs to starting workers; plugin
-  // bootstrap through World commit builds the scene.
   const rendererWork = beginLoadWork('workers');
   let sceneWork: (() => void) | undefined;
   try {
@@ -1226,8 +1535,7 @@ async function createRealm(
     attachRealmRhiRecorder(candidate);
     const split = init.workers.render.enabled;
     if (split) prepareSplitSource(candidate, prepared);
-    const explicitDecoderSubset =
-      prepared.assetDecoderMode === 'explicit' ? (prepared.assetDecoders ?? []) : undefined;
+    const explicitDecoderSubset = resolveRealmDecoderSubset(prepared);
     const endRenderer = beginLoadTimeline('boot', 'renderer');
     const host = await constructRealmRendererHost(
       init,
@@ -1236,6 +1544,8 @@ async function createRealm(
       candidate.rhiDeviceObserver,
       prepared.water,
       explicitDecoderSubset,
+      prepared.renderPlugins,
+      prepared.targetCapabilities,
     );
     candidateRenderer = host?.renderer;
     if (candidateRenderer !== undefined && init.startup === undefined)
@@ -1252,11 +1562,13 @@ async function createRealm(
       explicitDecoderSubset,
     );
     candidate.assetAssembly = admitRealmAssetAssembly(init, assets, catalogSource, prepared);
+    const levelsRuntime = await import('../levels-entry');
     stagedRenderWorker = stageSourceRenderWorker(
       candidate,
       assets,
       sourceFeatures,
       candidateRenderer,
+      levelsRuntime,
     );
     const stagedRenderFailure = preloadStagedRenderWorker(stagedRenderWorker, takePreload);
     attachRealmConfigurationControl(
@@ -1269,37 +1581,27 @@ async function createRealm(
     if (assetReadiness !== undefined) await assetReadiness;
     const endPlugins = beginLoadTimeline('boot', 'plugin-bootstrap');
     const programOptions = bootstrapProgramOptions(candidate, prepared);
-    const profileBase = {
-      ...(candidateRenderer === undefined ? {} : { renderer: candidateRenderer }),
-      water: prepared.water,
-      waterFluidImpulses: waterFluidImpulseRoute(candidate),
-      rendererFeatureHost:
-        host === undefined
-          ? sourceRenderFeatureHost(prepared, sourceFeatures)
-          : createRenderFeatureHost(host.featureHost),
-      assets,
-      input: realmInput,
-      pointerSurfaceSize: () => candidate.drawingBufferSize,
-      assetAssembly: candidate.assetAssembly,
-      ...(programOptions.pluginPrograms === undefined
-        ? {}
-        : { pluginPrograms: programOptions.pluginPrograms }),
-      ...(programOptions.runtimePacks === undefined
-        ? {}
-        : { runtimePacks: programOptions.runtimePacks }),
-      extensions: realmExtensionPlugins(candidate, prepared, stagedRenderWorker, candidateRenderer),
-    };
+    const videoBridgePluginInstance = await loadOptionalVideoBridgePlugin(
+      prepared,
+      candidate.init.videoPort,
+    );
     const pluginContext = await createWorldContext(
       nextWorld,
-      prepared.profile === 'core'
-        ? coreEngineProfile(profileBase)
-        : engineProfile({
-            ...profileBase,
-            audio: audioBackend,
-            ...(programOptions.animation === undefined
-              ? {}
-              : { animation: programOptions.animation }),
-          }),
+      buildRealmEngineProfile({
+        prepared,
+        candidate,
+        candidateRenderer,
+        host,
+        sourceFeatures,
+        videoBridgePlugin: videoBridgePluginInstance,
+        assets,
+        realmInput,
+        audioBackend,
+        animationEnabled,
+        programOptions,
+        stagedRenderWorker,
+        levelsRuntime,
+      }),
     );
     endPlugins();
     candidate.pluginContext = pluginContext;
@@ -1333,10 +1635,6 @@ async function createRealm(
       if (previousSurfaceReleased) previousRenderer?.restoreSurface();
       return false;
     }
-    // A successful World replacement is a lease boundary too. Revoke only
-    // after the candidate is committed so a failed rebuild cannot clear input
-    // still owned by the live previous World; the generation fence then makes
-    // every old async inspection handle permanently read-only.
     if (split) {
       const adopted = adoptStagedRenderWorker(candidate, stagedRenderWorker, stagedRenderFailure);
       stagedRenderWorker = undefined;
@@ -1362,7 +1660,6 @@ async function createRealm(
     if (previousSurfaceReleased) previousRenderer?.restoreSurface();
     throw cause;
   } finally {
-    // A failed or superseded realm settles its load work too.
     rendererWork();
     sceneWork?.();
     await stagedRenderWorker?.dispose();
@@ -1460,7 +1757,7 @@ function applyHostFrameState(activeRealm: WorkerRealm, message: ExecutionFrameMe
     };
   } else delete activeRealm.audioState;
   for (const asset of message.rejectedAudioPublications ?? [])
-    activeRealm.audioBackend?.rejectPublication(asset);
+    activeRealm.audioBackend?.rejectPublication?.(asset);
   currentSample = message.inputSample;
 }
 
@@ -1581,8 +1878,15 @@ async function publishSourceFrame(
   sampleTimeSeconds: number,
   simulation: FrameSimulationTiming,
   creditWaitMs: number,
+  profile?: { readonly captureId: string; readonly frameId: number },
 ): Promise<void> {
-  await renderWorker.publish(message, sampleTimeSeconds, simulation.engineUpdateMs, creditWaitMs);
+  await renderWorker.publish(
+    message,
+    sampleTimeSeconds,
+    simulation.engineUpdateMs,
+    creditWaitMs,
+    profile,
+  );
   renderSampleTimeSeconds = sampleTimeSeconds;
   lastFrameId = message.frameId;
   postSimulationComplete(activeRealm, message.frameId, simulation);
@@ -1799,8 +2103,27 @@ async function advanceFrame(
   applyDrawingBufferSize(activeRealm, message);
   admitInspections();
   const started = performance.now();
-  const profileSession = activeRealm.profiler?.activeSession();
+  // In split Engine/Render Worker mode, simulation-only ticks (render: false)
+  // are issued while the Render Worker pipeline is full; avoid burning all
+  // capture frames on non-rendered catchup ticks so profiles include real
+  // scene-admission and Render Worker phases.
+  const shouldProfileFrame = !(activeRealm.renderWorker !== undefined && message.render === false);
+  const profileSession = shouldProfileFrame ? activeRealm.profiler?.activeSession() : undefined;
+  const activeCaptureIdBeforeFrame = profileSession?.captureId;
   const profileFrame = beginProfileFrame(profileSession);
+  const frameTotalOpen =
+    profileFrame !== undefined && profileSession?.beginPhase('app', 'frame-total').ok === true;
+  if (
+    profileFrame !== undefined &&
+    activeRealm.profiler !== undefined &&
+    message.hostFrameMicros !== undefined
+  ) {
+    activeRealm.profiler.recordHostTiming(profileFrame.frameId, {
+      startMicros: activeRealm.profiler.nowMicros(),
+      hostMicros: message.hostFrameMicros,
+      ...(message.hostAudioMicros === undefined ? {} : { audioMicros: message.hostAudioMicros }),
+    });
+  }
   try {
     activeRealm.levels?.beginFrame(message.render !== false);
     const update = profilePhase(profileSession, 'world-update-primary', () =>
@@ -1826,13 +2149,21 @@ async function advanceFrame(
       return;
     }
     if (activeRealm.renderWorker !== undefined) {
-      await publishSourceFrame(
-        activeRealm,
-        activeRealm.renderWorker,
-        message,
-        sampleTimeSeconds,
-        simulation,
-        creditWaitMs,
+      const renderWorker = activeRealm.renderWorker;
+      const remoteProfile =
+        profileSession !== undefined && profileFrame !== undefined
+          ? { captureId: profileSession.captureId, frameId: profileFrame.frameId }
+          : undefined;
+      await profilePhaseAsync(profileSession, 'scene-admission', () =>
+        publishSourceFrame(
+          activeRealm,
+          renderWorker,
+          message,
+          sampleTimeSeconds,
+          simulation,
+          creditWaitMs,
+          remoteProfile,
+        ),
       );
       return;
     }
@@ -1850,7 +2181,13 @@ async function advanceFrame(
     if (world.execution.health === 'poisoned') activeRealm.levels?.stopRequests();
     postFrameFault(world, cause);
   } finally {
+    if (frameTotalOpen) {
+      try {
+        profileSession?.endPhase();
+      } catch {}
+    }
     endProfileFrame(profileSession, profileFrame);
+    activeRealm.profiler?.onFrameEnded(activeCaptureIdBeforeFrame);
   }
 }
 
@@ -1920,7 +2257,9 @@ function handleDisposeWorkerInput(): void {
       scope.postMessage({ kind: 'disposed', error: serializableDetail(cause) });
     } finally {
       target?.init.bootstrapPort?.close();
-      videoEndpoint?.close();
+      if (target?.init.videoPort !== undefined) {
+        loadedVideoBridge?.closeVideoFrameEndpoints(target.init.videoPort);
+      }
       scope.close();
     }
   });

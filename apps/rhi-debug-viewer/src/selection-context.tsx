@@ -9,11 +9,16 @@ export interface SelectionState {
   readonly selectedPassIndex: number;
   readonly selectedResourceId: string | null;
   readonly selectedSubresource: ReadbackSubresource | null;
+  readonly resourceFocusNonce: number;
   setSelectedWorkIndex: (index: number) => void;
   setSelectedCommandIndex: (index: number) => void;
   selectWork: (workIndex: number, eventIndex?: number, passIndex?: number) => void;
   selectCommand: (eventIndex: number, passIndex?: number, workIndex?: number) => void;
-  selectResource: (resourceId: string, subresource?: ReadbackSubresource) => void;
+  selectResource: (
+    resourceId: string,
+    subresource?: ReadbackSubresource,
+    options?: { readonly focus?: boolean },
+  ) => void;
   clearSelection: () => void;
 }
 
@@ -24,6 +29,7 @@ export const SelectionContext = createContext<SelectionState>({
   selectedPassIndex: -1,
   selectedResourceId: null,
   selectedSubresource: null,
+  resourceFocusNonce: 0,
   setSelectedWorkIndex: () => {},
   setSelectedCommandIndex: () => {},
   selectWork: () => {},
@@ -43,6 +49,7 @@ export function SelectionProvider({ children }: { readonly children: ReactNode }
   const [selectedPassIndex, setSelectedPassIndex] = useState(-1);
   const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
   const [selectedSubresource, setSelectedSubresource] = useState<ReadbackSubresource | null>(null);
+  const [resourceFocusNonce, setResourceFocusNonce] = useState(0);
   const value = useMemo<SelectionState>(
     () => ({
       selectedWorkIndex,
@@ -51,6 +58,7 @@ export function SelectionProvider({ children }: { readonly children: ReactNode }
       selectedPassIndex,
       selectedResourceId,
       selectedSubresource,
+      resourceFocusNonce,
       setSelectedWorkIndex: (index) => {
         setSelectedWorkIndexRaw(index);
         setSelectedCommandIndexRaw(-1);
@@ -80,9 +88,10 @@ export function SelectionProvider({ children }: { readonly children: ReactNode }
         setSelectedResourceId(null);
         setSelectedSubresource(null);
       },
-      selectResource: (resourceId, subresource) => {
+      selectResource: (resourceId, subresource, options) => {
         setSelectedResourceId(resourceId);
         setSelectedSubresource(subresource ?? null);
+        if (options?.focus) setResourceFocusNonce((nonce) => nonce + 1);
       },
       clearSelection: () => {
         setSelectedWorkIndexRaw(-1);
@@ -99,6 +108,7 @@ export function SelectionProvider({ children }: { readonly children: ReactNode }
       selectedPassIndex,
       selectedResourceId,
       selectedSubresource,
+      resourceFocusNonce,
       selectedWorkIndex,
     ],
   );

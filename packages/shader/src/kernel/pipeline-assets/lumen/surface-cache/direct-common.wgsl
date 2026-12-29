@@ -4,6 +4,8 @@ const SC_MAX_LIGHTS_PER_TILE_DEFAULT: u32 = 8u;
 const SC_MAX_LIGHTS_PER_TILE_CAP: u32 = 32u;
 // UE 5.9.0 `LUMEN_CARD_TILE_SHADOW_DOWNSAMPLE_FACTOR_DWORDS = 8` (256 lights per 8x8 tile).
 const SC_SHADOW_DS_WORDS_PER_TILE: u32 = 8u;
+// UE 5.9.0 `SHADOW_MASK_CARD_TILE_DWORDS = 32` (16-bit RGB555+1b per texel, 2 texels per u32).
+const SC_SHADOW_MASK_TILE_DWORDS: u32 = 32u;
 const SC_PAGE_FLAG_JUST_CAPTURED: u32 = 1u;
 const SC_PAGE_FLAG_LIGHT_DIRTY: u32 = 2u;
 const SC_PAGE_FLAG_UNCAPTURED: u32 = 4u;
@@ -76,6 +78,11 @@ struct ScDirectUniforms {
   frustum_padding: vec4<f32>,
   // Views 1..3: up to 3 extra view frustums (3 * 6 = 18 world-space planes, SC_MAX_VIEWS = 4)
   extra_frustum_planes: array<vec4<f32>, 18>,
+  // Cloud shadow map Beer-Lambert transmittance parameters (zero cost when cloud_shadow_up.w <= 0.0):
+  cloud_shadow_origin: vec4<f32>, // xyz light-plane origin, w lateral extent (m)
+  cloud_shadow_right: vec4<f32>,  // xyz right axis, w far depth (m)
+  cloud_shadow_up: vec4<f32>,     // xyz up axis, w strength (<= 0 disables cloud shadow)
+  cloud_shadow_dir: vec4<f32>,    // xyz unit direction toward shadowed light, w = 0
 };
 
 struct ScUpdateContext {
@@ -87,7 +94,8 @@ struct ScUpdateContext {
   card_tile_count: atomic<u32>,
   light_tile_count: atomic<u32>,
   shadow_trace_count: atomic<u32>,
-  pad0: u32,
+  rad_probe_count: atomic<u32>,
+  reserved_tile_count: atomic<u32>,
 };
 
 struct ScCardTile {
@@ -95,6 +103,15 @@ struct ScCardTile {
   phys_tile_xy: u32, // x = phys_tx | (phys_ty << 16)
   page_tile_xy: u32, // x = local_tx | (local_ty << 16)
   depth_min_max: u32, // pack2x16float(min_d, max_d), or SC_TILE_EMPTY_DEPTH if empty
+};
+
+// UE 5.9.0 compacted valid Radiosity probe entry (16B/probe; index 0 is header with tile_idx = num_probes).
+struct ScRadProbeItem {
+  tile_idx: u32,        // index into s_card_tiles
+  probe_atlas_idx: u32, // physical probe atlas index
+  // bits 0..1 = px, 2..3 = py, 4..6 = chosen_dx, 7..9 = chosen_dy, 10..20 = probe_ax, 21..31 = probe_ay
+  packed_coords: u32,
+  temporal_idx: u32,    // per-page IndirectLightingTemporalIndex captured at cull time
 };
 
 struct ScLightTile {
@@ -132,6 +149,32 @@ fn sc_unpack_shadow_trace(packed: u32) -> ScShadowTrace {
     (packed >> 27u) & 7u,
     (packed >> 30u) & 3u,
   );
+}
+
+// UE 5.9.0 LumenSceneDirectLighting.ush:46-95: 16-bit RGB555+1b ShadowMaskTiles packing.
+// Bits 0..4 = R5, 5..9 = G5, 10..14 = B5, 15 = bShadowFactorComplete.
+fn sc_pack_shadow_mask16(rgb: vec3<f32>, complete: bool) -> u32 {
+  let q = vec3<u32>(clamp(round(saturate(rgb) * 31.0), vec3<f32>(0.0), vec3<f32>(31.0)));
+  return (q.r & 0x1fu) |
+    ((q.g & 0x1fu) << 5u) |
+    ((q.b & 0x1fu) << 10u) |
+    select(0u, 0x8000u, complete);
+}
+
+fn sc_unpack_shadow_mask16_rgb(m16: u32) -> vec3<f32> {
+  return vec3<f32>(
+    f32(m16 & 0x1fu),
+    f32((m16 >> 5u) & 0x1fu),
+    f32((m16 >> 10u) & 0x1fu),
+  ) * (1.0 / 31.0);
+}
+
+fn sc_unpack_shadow_mask16_complete(m16: u32) -> bool {
+  return (m16 & 0x8000u) != 0u;
+}
+
+fn sc_is_visible_to_light(rgb: vec3<f32>) -> bool {
+  return any(rgb > vec3<f32>(0.01));
 }
 
 // UE 5.9.0 LumenSceneLighting.ush:27-37 `GetCardBiasForShadowing` & `GetCardWorldPositionForShadowing`.
@@ -320,8 +363,9 @@ fn sc_eval_light_irradiance(
     return out;
   }
 
-  // Align world-space card texel with translated-world s_lights positions.
-  let tw_pos = world_pos + pre_view_translation;
+  // card world_pos and s_lights positions are both already in translated-world space.
+  let _unused_pvt = pre_view_translation;
+  let tw_pos = world_pos;
   let to_light = light.position_range.xyz - tw_pos;
   let d_sq = dot(to_light, to_light);
 
@@ -452,13 +496,21 @@ fn sc_rad_hemi_res(u: ScDirectUniforms) -> u32 {
   return select(4u, 3u, u.rad_params.y == 3u);
 }
 
-// Deterministic per-page temporal sub-texel jitter in [0, probe_spacing - 1]^2 (matches radiosity-trace.wgsl).
-fn sc_rad_probe_jitter(frame_idx: u32, page_idx: u32, probe_spacing: u32) -> vec2<u32> {
+// Deterministic per-page temporal sub-texel jitter sequence index in [0, probe_spacing^2 - 1].
+// Uses per-page IndirectLightingTemporalIndex with quadrant-visiting coprime strides (7 mod 16, 29 mod 64).
+fn sc_rad_probe_jitter_seq(temporal_idx: u32, page_idx: u32, probe_spacing: u32) -> u32 {
   if (probe_spacing >= 8u) {
-    let j_seq = ((frame_idx + page_idx) * 21u) & 63u;
+    return (temporal_idx * 29u + page_idx * 21u) & 63u;
+  }
+  return (temporal_idx * 7u + page_idx * 5u) & 15u;
+}
+
+// Deterministic per-page temporal sub-texel jitter in [0, probe_spacing - 1]^2.
+fn sc_rad_probe_jitter(temporal_idx: u32, page_idx: u32, probe_spacing: u32) -> vec2<u32> {
+  let j_seq = sc_rad_probe_jitter_seq(temporal_idx, page_idx, probe_spacing);
+  if (probe_spacing >= 8u) {
     return vec2<u32>(j_seq & 7u, (j_seq >> 3u) & 7u);
   }
-  let j_seq = ((frame_idx + page_idx) * 5u) & 15u;
   return vec2<u32>(j_seq & 3u, (j_seq >> 2u) & 3u);
 }
 
@@ -469,6 +521,23 @@ fn sc_rad_probe_jitter(frame_idx: u32, page_idx: u32, probe_spacing: u32) -> vec
 //   bit 7     = spacing_is_8 (0 = spacing 4, 1 = spacing 8)
 //   bit 8     = hemi_is_3 (0 = hemi 4, 1 = hemi 3)
 //   bits 9..31 = rad_frame_tag (23 bits)
+fn sc_pack_rad_probe_meta(
+  chosen_dx: u32,
+  chosen_dy: u32,
+  probe_spacing: u32,
+  hemi_res: u32,
+  frame_idx: u32,
+) -> u32 {
+  let sp8 = select(0u, 1u, probe_spacing >= 8u);
+  let h3 = select(0u, 1u, hemi_res == 3u);
+  return 1u |
+    ((chosen_dx & 7u) << 1u) |
+    ((chosen_dy & 7u) << 4u) |
+    (sp8 << 7u) |
+    (h3 << 8u) |
+    ((frame_idx & 0x7fffffu) << 9u);
+}
+
 fn sc_rad_probe_meta_valid(pmeta: u32, last_rad_frame: u32) -> bool {
   return (last_rad_frame != 0u) && ((pmeta & 1u) != 0u) && ((pmeta >> 9u) == (last_rad_frame & 0x7fffffu));
 }
@@ -486,6 +555,90 @@ fn sc_rad_probe_meta_matches_config(pmeta: u32, probe_spacing: u32, hemi_res: u3
 
 fn sc_rad_probe_meta_jitter(pmeta: u32) -> vec2<u32> {
   return vec2<u32>((pmeta >> 1u) & 7u, (pmeta >> 4u) & 7u);
+}
+
+// Per-probe spatio-temporal Blue Noise (orthogonal IGN + temporal R2 sequence), matching
+// UE 5.9.0 LumenRadiosity.ush:203-214 GetProbeTexelCenter keyed by physical probe coord +
+// per-page IndirectLightingTemporalIndex. Must stay bit-identical to radiosity-trace.wgsl.
+fn sc_rad_probe_blue_noise(probe_coord: vec2<u32>, temporal_idx: u32) -> vec2<f32> {
+  let p = vec2<f32>(f32(probe_coord.x), f32(probe_coord.y));
+  let bu = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+  let bv = fract(52.9829189 * fract(dot(vec2<f32>(-p.y + 17.0, p.x + 31.0), vec2<f32>(0.06711056, 0.00583715))));
+  let t = f32(temporal_idx & 63u);
+  return fract(vec2<f32>(bu, bv) + vec2<f32>(t * 0.7548776662, t * 0.5698402909));
+}
+
+// Deterministic Duff branchless ONB matching radiosity-trace.wgsl to the last ULP.
+fn sc_rad_onb(n: vec3<f32>) -> mat3x3<f32> {
+  let s = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (s + n.z);
+  let b = n.x * n.y * a;
+  let t = vec3<f32>(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+  let bt = vec3<f32>(b, s + n.y * n.y * a, -n.y);
+  return mat3x3<f32>(t, bt, n);
+}
+
+fn sc_rad_hemisphere_dir(
+  wn: vec3<f32>,
+  rx: u32,
+  ry: u32,
+  hemi_res: u32,
+  probe_coord: vec2<u32>,
+  temporal_idx: u32,
+) -> vec3<f32> {
+  let bn = sc_rad_probe_blue_noise(probe_coord, temporal_idx);
+  let inv_hemi = 1.0 / f32(hemi_res);
+  let u = clamp((f32(rx) + bn.x) * inv_hemi, 0.02, 0.999);
+  let v = fract((f32(ry) + bn.y) * inv_hemi);
+  let sin_t = sqrt(max(1.0 - u * u, 0.0));
+  let phi = 2.0 * SC_PI * v;
+  let local_d = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), u);
+  let basis = sc_rad_onb(wn);
+  return normalize(basis * local_d);
+}
+
+// Beer-Lambert cloud shadow transmittance matching `pbr/shared/cloud-shadow.wgsl::kernel_cloud_shadow`.
+// Zero texture fetches when `cloud_shadow_up.w <= 0.0` (cloud shadow disabled) or non-matching light.
+fn sc_eval_cloud_shadow(
+  t_cloud_shadow: texture_2d<f32>,
+  u: ScDirectUniforms,
+  to_light: vec3<f32>,
+  world_pos: vec3<f32>,
+) -> f32 {
+  let strength = u.cloud_shadow_up.w;
+  let map_dir = u.cloud_shadow_dir.xyz;
+  if (strength <= 0.0 || u.cloud_shadow_origin.w <= 0.0 || dot(to_light, map_dir) < 0.999) {
+    return 1.0;
+  }
+  let offset = world_pos - u.cloud_shadow_origin.xyz;
+  let uv = vec2<f32>(
+    dot(offset, u.cloud_shadow_right.xyz),
+    dot(offset, u.cloud_shadow_up.xyz),
+  ) / u.cloud_shadow_origin.w + vec2<f32>(0.5);
+  if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+    return 1.0;
+  }
+  let dims = vec2<i32>(textureDimensions(t_cloud_shadow, 0));
+  if (dims.x <= 1 && dims.y <= 1) {
+    return 1.0;
+  }
+  let texel = uv * vec2<f32>(dims) - vec2<f32>(0.5);
+  let base = vec2<i32>(floor(texel));
+  let frac = fract(texel);
+  let last = dims - vec2<i32>(1);
+  let a = textureLoad(t_cloud_shadow, clamp(base, vec2<i32>(0), last), 0).xyz;
+  let b = textureLoad(t_cloud_shadow, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last), 0).xyz;
+  let c = textureLoad(t_cloud_shadow, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last), 0).xyz;
+  let d = textureLoad(t_cloud_shadow, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last), 0).xyz;
+  // 65024 in the first lane marks an unencoded column: no occlusion known.
+  if (max(max(a.x, b.x), max(c.x, d.x)) >= 65024.0) {
+    return 1.0;
+  }
+  let column = mix(mix(a, b, frac.x), mix(c, d, frac.x), frac.y);
+  let depth_m = clamp(dot(offset, -map_dir), 0.0, max(u.cloud_shadow_right.w, 0.0));
+  let path_m = max(0.0, depth_m - column.x * 1000.0);
+  let tau = min(column.z, column.y * path_m);
+  return mix(1.0, exp(-tau), saturate(strength));
 }
 
 fn sc_get_frustum_plane(u: ScDirectUniforms, view_idx: u32, plane_idx: u32) -> vec4<f32> {

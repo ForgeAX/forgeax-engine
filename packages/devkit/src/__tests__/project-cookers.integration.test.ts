@@ -674,7 +674,7 @@ it('retires an isolated cooker that sends an invalid build packet', async () => 
 
 it('initializes the Rust WASM modeling kernel for compiled build plugins', async () => {
   const facts = await fixture(`
-    import { model } from '@forgeax/engine/modeling';
+    import { model } from '@forgeax/engine/modeling/edit';
     import { bakeMaps } from '@forgeax/engine/modeling/bake';
     export default {
       inject: ['nativeCookers'],

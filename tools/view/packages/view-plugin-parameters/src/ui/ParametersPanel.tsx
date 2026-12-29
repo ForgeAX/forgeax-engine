@@ -1,10 +1,12 @@
 import { normalizeParameterValue } from '@forgeax/engine-pack/source';
 import { createPackAuthoringClient, packParameterReference, type PackDraftField } from '@forgeax/view-workspace-core/pack-authoring';
-import { Button, ColorPicker, colorHex, EmptyState, Field, formatInspectorFieldLabel, IconButton, PanelHeader, parseColorHex, PropertyRow, roundColorValue, Select, Switch, Text, TextInput, toColorValue, Tooltip } from '@forgeax/view-components';
+import { Button, ColorPicker, colorHex, EmptyState, Field, formatInspectorFieldLabel, IconButton, PanelHeader, parseColorHex, PropertyRow, RangeInput, roundColorValue, Select, Switch, Text, TextInput, toColorValue, Tooltip } from '@forgeax/view-components';
 import type { ViewWorkspaceClient } from '@forgeax/view-workspace-core/client';
+import { extractPreparationDiagnostic } from '@forgeax/view-workspace-core/preparation-diagnostic';
+import { workspaceAssetFreshnessKey } from '@forgeax/view-workspace-core/resource-open';
 import { createWorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
-import { generationPreviewTargetId, partitionPackFields, resolveAssetPageBinding } from '../field-partition.ts';
-import { ChevronDown, ChevronRight, CircleHelp, RotateCcw, Save, SlidersHorizontal } from 'lucide-react';
+import { generationPreviewTargetId, isReadOnlyLibrarySourcePath, numericFieldBounds, partitionPackFields, resolveAssetPageBinding } from '../field-partition.ts';
+import { ChevronDown, ChevronRight, CircleHelp, Lock, RotateCcw, Save, SlidersHorizontal } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from '../i18n/useTranslation.ts';
 import './parameters.css';
@@ -51,6 +53,7 @@ export function ParametersPanel({ client, sourcePath, addConversationReference, 
   const pageAssetIdentity = assetBinding?.asset;
   const sourceKey = assetBinding?.sourceKey;
   const effectiveSourcePath = mode === 'runtime' ? assetBinding?.sourcePath : sourcePath;
+  const readOnlyLibrarySource = isReadOnlyLibrarySourcePath(effectiveSourcePath, workspace?.project);
   const [error, setError] = useState('');
   const [generating, setGenerating] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -92,10 +95,26 @@ export function ParametersPanel({ client, sourcePath, addConversationReference, 
   const [presentation, setPresentation] = useState<ReturnType<ReturnType<typeof createPackAuthoringClient>['getSnapshot']>>({ pending: false, closed: false });
   const { draft, pending, closed } = presentation;
   const observedPreview = useRef<{ author: typeof author; draftId: string; targetId: string } | undefined>(undefined);
+  const freshnessKey = useMemo(() => {
+    if (pageAssetIdentity?.guid) return workspaceAssetFreshnessKey(workspace, pageAssetIdentity.guid);
+    const matching = workspace?.assets?.filter(asset => sameSource(asset.sourcePath ?? asset.path)) ?? [];
+    return JSON.stringify([
+      workspaceAssetFreshnessKey(workspace, undefined),
+      matching.map(asset => [asset.guid, asset.revision ?? null, asset.publicationId ?? null, asset.ddc?.desiredKey ?? null]),
+    ]);
+  }, [effectiveSourcePath, pageAssetIdentity?.guid, workspace]);
+  const lastFreshnessRef = useRef(freshnessKey);
+  const prepDiagnostic = extractPreparationDiagnostic(workspace);
+  const packDiagnostic = prepDiagnostic?.isPackSource
+    && (!effectiveSourcePath || !prepDiagnostic.filePath
+      || sameSource(prepDiagnostic.filePath)
+      || (prepDiagnostic.shortFilePath !== undefined && sameSource(prepDiagnostic.shortFilePath)))
+    ? prepDiagnostic
+    : null;
   useEffect(() => {
     setPresentation({ pending: false, closed: false }); setError('');
     if (!projectId || !sessionId || !targetId) { setAuthor(undefined); return; }
-    if (!effectiveSourcePath) { setAuthor(undefined); return; }
+    if (!effectiveSourcePath || readOnlyLibrarySource) { setAuthor(undefined); return; }
     const current = createPackAuthoringClient(client, { projectId, sessionId, targetId, sourcePath: effectiveSourcePath, previewTargetId: () => previewRef.current, previewTargetIdForAsset: key => previewBySourceKeyRef.current.get(key), previewTargetIds: () => packPreviewRefs.current });
     setAuthor(current);
     let disposed = false;
@@ -108,13 +127,28 @@ export function ParametersPanel({ client, sourcePath, addConversationReference, 
       signal.throwIfAborted();
       return current.flush();
     }) : undefined;
+    lastFreshnessRef.current = freshnessKey;
     void current.open().catch(cause => { if (!disposed) setError(message(cause)); });
     return () => {
       disposed = true; unsubscribeClose?.(); unsubscribe(); current.dispose();
       if (frame.current !== undefined) cancelAnimationFrame(frame.current);
       frame.current = undefined;
     };
-  }, [assetPage, client, effectiveSourcePath, mode, pageResourceRevision, projectId, sessionId, targetId]);
+  }, [assetPage, client, effectiveSourcePath, mode, pageResourceRevision, projectId, readOnlyLibrarySource, sessionId, targetId]);
+
+  // Auto-refresh clean drafts when disk hot-reload publishes a newer asset revision/digest.
+  useEffect(() => {
+    if (lastFreshnessRef.current === freshnessKey) return;
+    lastFreshnessRef.current = freshnessKey;
+    if (!author || pending || draft?.unsaved) return;
+    void author.open().catch(cause => setError(message(cause)));
+  }, [author, draft?.unsaved, freshnessKey, pending]);
+
+  useEffect(() => {
+    if (!packDiagnostic && workspace?.projectStatus?.preparation?.stage === 'ready') {
+      setError('');
+    }
+  }, [packDiagnostic, workspace?.projectStatus?.preparation?.stage]);
 
   useEffect(() => {
     if (mode !== 'runtime' || !author || !draft?.id || !previewTargetId || !effectiveSourcePath || (draft.sourcePath !== effectiveSourcePath && !effectiveSourcePath.endsWith(`/${draft.sourcePath}`))) return;
@@ -156,6 +190,15 @@ export function ParametersPanel({ client, sourcePath, addConversationReference, 
   })).catch(cause => setError(message(cause)))}>{t('contentBrowser.packAuthoring.addWithAgent')}</Button> : null;
 
   if (!projectId) return <p className="cb-author-note">{t('contentBrowser.packAuthoring.openProject')}</p>;
+  if (readOnlyLibrarySource && effectiveSourcePath) return <div className="cb-parameters-empty-surface" data-testid="parameters-readonly-library">
+    <EmptyState
+      role="status"
+      className="cb-parameters-empty"
+      icon={<Lock />}
+      title={t('contentBrowser.packAuthoring.readOnlyLibraryTitle')}
+      description={t('contentBrowser.packAuthoring.readOnlyLibraryDescription', { source: effectiveSourcePath })}
+    />
+  </div>;
   if (mode === 'runtime' && (!assetBinding || !effectiveSourcePath)) return <div className="cb-parameters-empty-surface">
     <EmptyState role="status" className="cb-parameters-empty" icon={<CircleHelp />} title={t('contentBrowser.packAuthoring.runtimeBindingUnavailableTitle')} description={t('contentBrowser.packAuthoring.runtimeBindingUnavailableDescription')} />
   </div>;
@@ -188,15 +231,53 @@ export function ParametersPanel({ client, sourcePath, addConversationReference, 
     <PanelHeader className="cb-parameter-panel-header" end={<span className="cb-parameter-header-actions">
       {draftDirty ? <>
         <Tooltip content={t('contentBrowser.packAuthoring.save')} portaled>
-          <IconButton size="compact" variant="primary" icon={<Save size={14} />} label={t('contentBrowser.packAuthoring.save')} title="" disabled={saving || restoring || draft.conflicts.length > 0} loading={saving} onClick={() => void act('save')} />
+          <Button
+            size="compact"
+            variant="primary"
+            leadingIcon={<Save size={14} aria-hidden />}
+            aria-label={t('contentBrowser.packAuthoring.save')}
+            data-testid="parameters-save"
+            disabled={saving || restoring || draft.conflicts.length > 0}
+            loading={saving}
+            onClick={() => void act('save')}
+          >
+            {t('contentBrowser.packAuthoring.save')}
+          </Button>
         </Tooltip>
         <Tooltip content={t('contentBrowser.packAuthoring.restoreDefaultsTooltip')} portaled>
-          <IconButton size="compact" variant="quiet" icon={<RotateCcw size={14} />} label={t('contentBrowser.packAuthoring.restoreDefaults')} title="" disabled={saving || restoring} loading={restoring} onClick={() => void act('discard')} />
+          <Button
+            size="compact"
+            variant="secondary"
+            leadingIcon={<RotateCcw size={14} aria-hidden />}
+            aria-label={t('contentBrowser.packAuthoring.restoreDefaults')}
+            data-testid="parameters-reset"
+            disabled={saving || restoring}
+            loading={restoring}
+            onClick={() => void act('discard')}
+          >
+            {t('contentBrowser.packAuthoring.restoreDefaults')}
+          </Button>
         </Tooltip>
       </> : <Text as="span" variant="caption" tone="secondary" className="cb-parameter-editable">{t('contentBrowser.packAuthoring.editable')}</Text>}
     </span>} />
     {mode === 'runtime' && matchingPreviews.length > 1 ? <Field className="cb-author-preview-target" label={t('contentBrowser.packAuthoring.previewTarget')}><Select aria-label={t('contentBrowser.packAuthoring.previewTarget')} value={previewTargetId ?? ''} onChange={event => selectTarget(event.target.value)}><option value="">{t('contentBrowser.packAuthoring.choosePreview')}</option>{matchingPreviews.map(p => <option key={p.target?.targetId} value={p.target?.targetId}>{p.asset?.name ?? p.asset?.sourceKey ?? p.target?.targetId}</option>)}</Select></Field> : null}
-    {error || draft.error ? <p role="alert" className="cb-author-error">{error || message(draft.error)}</p> : null}
+    {packDiagnostic ? (
+      <div role="alert" className="cb-author-error" data-testid="pack-source-diagnostic">
+        <strong>{packDiagnostic.code}</strong>
+        {packDiagnostic.location ? <> · <code>{packDiagnostic.location}</code></> : null}
+        <div>{packDiagnostic.diagnosticMessage ?? packDiagnostic.message}</div>
+      </div>
+    ) : null}
+    {(() => {
+      const inlineError = error || (draft.error ? message(draft.error) : '');
+      const diagText = packDiagnostic ? (packDiagnostic.diagnosticMessage ?? packDiagnostic.message) : '';
+      const duplicated = Boolean(
+        inlineError
+        && diagText
+        && (inlineError.includes(diagText) || diagText.includes(inlineError)),
+      );
+      return inlineError && !duplicated ? <p role="alert" className="cb-author-error">{inlineError}</p> : null;
+    })()}
     {draft.conflicts.length > 0 ? <p role="alert" className="cb-author-error">{t('contentBrowser.packAuthoring.sourceConflict', { fields: draft.conflicts.join(', ') })}</p> : null}
     {mode === 'generation' ? buildFields.length ? <>
       {rows(buildFields)}
@@ -224,6 +305,12 @@ export function ParametersPanel({ client, sourcePath, addConversationReference, 
 function PackField({ field, value, onChange, inspectorStyle = false, locale = 'en' }: { field: PackDraftField; value: unknown; onChange: (value: unknown) => void; inspectorStyle?: boolean; locale?: string }) {
   const label = fieldLabel(field);
   const isColor = field.type === 'color' || (['vec3', 'vec4'].includes(field.type) && /color|tint/i.test(label));
+  const numericValue = typeof value === 'number' && Number.isFinite(value)
+    ? value
+    : typeof field.default === 'number' && Number.isFinite(field.default)
+      ? field.default
+      : undefined;
+  const bounds = !isColor && numericValue !== undefined ? numericFieldBounds(field) : null;
   const [text, setText] = useState(() => displayFieldValue(value, isColor));
   const [invalid, setInvalid] = useState(false);
   const focused = useRef(false);
@@ -255,6 +342,28 @@ function PackField({ field, value, onChange, inspectorStyle = false, locale = 'e
     {field.type === 'bool' ? <Switch label={label} hideLabel checked={value === true} onCheckedChange={onChange} />
       : field.type === 'enum' ? <Select className={inspectorStyle ? 'fx-inspector-form__input' : undefined} aria-label={label} value={String(value)} onChange={event => onChange(event.target.value)}>
         {(field.values ?? []).map(choice => <option key={String(choice)} value={String(choice)}>{String(choice)}</option>)}
-      </Select> : <TextInput className={inspectorStyle ? 'fx-inspector-form__input' : undefined} aria-label={label} aria-invalid={invalid} value={text} onFocus={() => { focused.current = true; }} onBlur={() => { focused.current = false; }} onChange={event => change(event.target.value)} />}
+      </Select>
+      : bounds ? <div className="cb-author-range-field">
+        <RangeInput
+          className="cb-author-range-slider"
+          aria-label={`${label} slider`}
+          min={bounds.min}
+          max={bounds.max}
+          step={bounds.step}
+          value={Math.min(bounds.max, Math.max(bounds.min, numericValue ?? bounds.min))}
+          onChange={event => {
+            const numeric = Number(event.target.value);
+            const valid = normalizeParameterValue(field, numeric, field.name);
+            setInvalid(!valid.ok);
+            if (valid.ok) {
+              setText(displayFieldValue(valid.value, false));
+              onChange(valid.value);
+            }
+          }}
+        />
+        <TextInput className={inspectorStyle ? 'fx-inspector-form__input cb-author-range-number' : 'cb-author-range-number'} aria-label={label} aria-invalid={invalid} value={text} onFocus={() => { focused.current = true; }} onBlur={() => { focused.current = false; }} onChange={event => change(event.target.value)} />
+        {bounds.unit ? <span className="cb-author-unit">{bounds.unit}</span> : null}
+      </div>
+      : <TextInput className={inspectorStyle ? 'fx-inspector-form__input' : undefined} aria-label={label} aria-invalid={invalid} value={text} onFocus={() => { focused.current = true; }} onBlur={() => { focused.current = false; }} onChange={event => change(event.target.value)} />}
   </div></PropertyRow>;
 }

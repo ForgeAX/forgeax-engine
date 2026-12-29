@@ -8,15 +8,33 @@ import {
   Materials,
   MeshFilter,
   MeshRenderer,
+  SpotLight,
   VolumetricCloudLayer,
+  VolumetricCloudRendering,
 } from '@forgeax/engine-render';
 import { describe, expect, it, vi } from 'vitest';
 import { countWorldShadowLaneSplit } from '../kernel-compat-extras';
 import {
+  collectShadowCastersMeta,
   createCompatInspection,
   inspectForwardScreenShadowEligibility,
 } from '../kernel-compat-inspection';
 import { KernelCompatTargetRegistry } from '../kernel-compat-targets';
+
+it('tracks the first casting direction and live spot changes without a light snapshot', () => {
+  const world = new World();
+  const first = world
+    .spawn({ component: DirectionalLight, data: { castShadow: false, cascadeCount: 4 } })
+    .unwrap();
+  world
+    .spawn({ component: DirectionalLight, data: { castShadow: true, cascadeCount: 2 } })
+    .unwrap();
+  const spot = world.spawn({ component: SpotLight, data: { castShadow: true } }).unwrap();
+  expect(collectShadowCastersMeta(world)).toMatchObject({ directionalCascades: 2, spotShadows: 1 });
+  world.set(first, DirectionalLight, { castShadow: true }).unwrap();
+  world.set(spot, SpotLight, { castShadow: false }).unwrap();
+  expect(collectShadowCastersMeta(world)).toMatchObject({ directionalCascades: 4, spotShadows: 0 });
+});
 
 describe('display-only target planning', () => {
   it('does no offscreen or snapshot work without targets or armed requests', () => {
@@ -116,16 +134,22 @@ describe('compat inspection fast-path & shadow lane deduplication', () => {
   it('disables forward-screen-shadow eligibility when an active VolumetricCloudLayer casts surface shadows', () => {
     const world = new World();
     world.spawn({ component: Camera, data: {} }).unwrap();
-    world
+    const sun = world
       .spawn({
         component: DirectionalLight,
-        data: { direction: [0, -1, 0], color: [1, 1, 1], intensity: 3, castShadow: true },
+        data: {
+          direction: [0, -1, 0],
+          color: [1, 1, 1],
+          intensity: 3,
+          castShadow: true,
+          castCloudShadows: true,
+        },
       })
       .unwrap();
     const cloud = world
       .spawn({
         component: VolumetricCloudLayer,
-        data: { enabled: true, castCloudShadows: true, surfaceShadowStrength: 1 },
+        data: { enabled: true },
       })
       .unwrap();
 
@@ -137,13 +161,24 @@ describe('compat inspection fast-path & shadow lane deduplication', () => {
     expect(withCloudShadow.eligible).toBe(false);
     expect(withCloudShadow.reason).toBe('coverage');
 
-    world.set(cloud, VolumetricCloudLayer, { castCloudShadows: false }).unwrap();
+    world.set(sun, DirectionalLight, { castCloudShadows: false }).unwrap();
     const withoutCloudShadow = inspectForwardScreenShadowEligibility(
       world,
       { renderPath: 'forward', forwardPrepass: true } as never,
       false,
     );
     expect(withoutCloudShadow.eligible).toBe(true);
+    world.set(sun, DirectionalLight, { castCloudShadows: true }).unwrap();
+    world
+      .addComponent(cloud, { component: VolumetricCloudRendering, data: { shadowMap: false } })
+      .unwrap();
+    expect(
+      inspectForwardScreenShadowEligibility(
+        world,
+        { renderPath: 'forward', forwardPrepass: true } as never,
+        false,
+      ).eligible,
+    ).toBe(true);
   });
 });
 

@@ -1,9 +1,9 @@
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
 import {
   SCENE_VELOCITY_RECONSTRUCTION_WGSL,
   SCENE_VELOCITY_WRITER_WGSL,
-  TSR_OPAQUE_WGSL,
-} from '@forgeax/engine-shader';
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-scene-velocity';
+import { TSR_OPAQUE_WGSL } from '@forgeax/engine-shader/srp-tsr';
 import { describe, expect, it } from 'vitest';
 import { CMD_COPY_BUFFER, FrameRecorder } from '../command-stream.js';
 import type { KernelOwnedAssetApi, KernelShaderProgramDesc } from '../contract.js';

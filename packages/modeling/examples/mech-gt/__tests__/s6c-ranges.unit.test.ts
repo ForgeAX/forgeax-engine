@@ -1,4 +1,4 @@
-import type { Point2 } from '@forgeax/engine-modeling';
+import type { Point2 } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import { CONSOLE_RANGES, centerConsole, DASH_RANGES, dashboard, SEAT_RANGES, STEERING_RANGES, seat, steeringWheel } from '../s6c-cockpit';
 import { diffuserFins, doorHandle, doorMirror, EXHAUST_RANGES, exhaust, FIN_RANGES, HANDLE_RANGES, HINGE_RANGES, intakeMesh, intakeVanes, LAMP_RANGES, lampCavity, MESH_RANGES, MIRROR_RANGES, scissorHinge, VANE_RANGES, WIPER_RANGES, wiper } from '../s6c-details';

@@ -1,4 +1,5 @@
 import { encodePng } from '@forgeax/engine-image/png';
+import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
@@ -15,6 +16,7 @@ it('applies object receive toggles to real WebGL2 directional and spot shadows',
   try {
     host = await createKernelCompatRenderer(canvas, {
       ...recording.options,
+      renderPlugins: [standard3dBrowserPlugin()],
       bundler: { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
     });
     if (!host.ok) throw new Error(JSON.stringify(host.error));

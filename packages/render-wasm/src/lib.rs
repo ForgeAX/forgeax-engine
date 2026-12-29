@@ -14,12 +14,18 @@
 
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "shader-composer")]
 mod compose;
+#[cfg(any(feature = "webgpu", feature = "webgl2"))]
 mod kernel;
+#[cfg(feature = "shader-composer")]
 mod naga;
 
+#[cfg(feature = "shader-composer")]
 pub use crate::compose::*;
+#[cfg(any(feature = "webgpu", feature = "webgl2"))]
 pub use crate::kernel::*;
+#[cfg(feature = "shader-composer")]
 pub use crate::naga::*;
 
 #[wasm_bindgen(start)]

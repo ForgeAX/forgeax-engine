@@ -66,3 +66,25 @@ export { type FbxRawSkinDoc, parseSkin } from './parse-skin.js';
 export { type FbxRawTexture, type FbxRawTextures, parseTextures } from './parse-texture.js';
 export { toAssetPack } from './to-asset-pack.js';
 export { initFbxWasm, isFbxWasmReady, parseFbx, parseFbxToObject } from './wasm.js';
+
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+
+/** Descriptor plugin for the ufbx WASM FBX decoder and importer. */
+export function fbxDecoderPlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.fbx.decoder',
+      displayName: 'FBX Decoder',
+      realm: 'host',
+      capabilities: ['native-fs'],
+      origin: 'engine',
+      summary: 'ufbx WebAssembly FBX parser and importer bridge.',
+    },
+    {
+      name: 'fbx-decoder',
+      apply() {
+        // WASM initializes lazily via initFbxWasm().
+      },
+    },
+  );
+}

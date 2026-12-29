@@ -38,6 +38,7 @@ import {
   type TextareaHTMLAttributes,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { usePanelVisible } from './panel-visibility';
 import {
   resolveFloatingMenuPosition,
   resolveMenuDropdownPosition,
@@ -612,11 +613,12 @@ export function EmptyState({
   className,
   ...props
 }: EmptyStateProps) {
+  const inlineDescription = typeof description === 'string' || typeof description === 'number';
   return (
     <div {...props} className={classes('fx-empty', className)}>
       {icon}
       <Text as="strong" variant="heading">{title}</Text>
-      <p>{description}</p>
+      {inlineDescription ? <p>{description}</p> : <div className="fx-empty__description">{description}</div>}
       {action}
     </div>
   );
@@ -629,11 +631,12 @@ export function LoadingState({
   title?: ReactNode;
   description?: ReactNode;
 }) {
+  const inlineDescription = typeof description === 'string' || typeof description === 'number';
   return (
     <div className="fx-empty" role="status" aria-live="polite">
       <Spinner label={typeof title === 'string' ? title : 'Loading'} />
       <Text as="strong" variant="heading">{title}</Text>
-      {description && <p>{description}</p>}
+      {description && (inlineDescription ? <p>{description}</p> : <div className="fx-empty__description">{description}</div>)}
     </div>
   );
 }
@@ -701,6 +704,7 @@ export type MenuItem =
       selected?: boolean;
       selection?: 'radio' | 'checkbox';
       checked?: boolean;
+      closeOnSelect?: boolean;
       onSelect?: () => void;
       buttonProps?: Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'children' | 'disabled' | 'onClick'> & DataAttributes;
     };
@@ -881,11 +885,16 @@ export type MenuDropdownProps = {
 
 export function MenuDropdown({ label = 'Menu', items, align = 'end', className, trigger }: MenuDropdownProps) {
   const overlayRoot = useOverlayRoot();
+  const panelVisible = usePanelVisible();
   const anchorRef = useRef<HTMLSpanElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState({ x: 0, y: 0 });
   const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    if (!panelVisible && open) setOpen(false);
+  }, [panelVisible, open]);
 
   const menuItems = useMemo(
     () =>
@@ -895,7 +904,7 @@ export function MenuDropdown({ label = 'Menu', items, align = 'end', className, 
               ...item,
               onSelect: () => {
                 item.onSelect?.();
-                setOpen(false);
+                if (item.closeOnSelect !== false) setOpen(false);
               },
             }
           : item,
@@ -904,14 +913,18 @@ export function MenuDropdown({ label = 'Menu', items, align = 'end', className, 
   );
 
   const repositionMenu = useCallback(() => {
-    if (!open || !anchorRef.current || !menuRef.current) return;
+    if (!open || !panelVisible || !anchorRef.current || !menuRef.current) return;
     const anchor = anchorRef.current.getBoundingClientRect();
+    if (anchor.width <= 0 || anchor.height <= 0) {
+      setOpen(false);
+      return;
+    }
     const { width, height } = menuRef.current.getBoundingClientRect();
     if (width <= 0 || height <= 0) return;
     const resolved = resolveMenuDropdownPosition(anchor, width, height, align, { gap: 4 });
     setPosition(resolved);
     setVisible(true);
-  }, [align, open]);
+  }, [align, open, panelVisible]);
 
   useLayoutEffect(() => {
     if (!open) {
@@ -968,6 +981,7 @@ export function MenuDropdown({ label = 'Menu', items, align = 'end', className, 
         {triggerElement}
       </span>
       {open &&
+        panelVisible &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
@@ -1279,12 +1293,17 @@ export function Tooltip({
 
   useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
 
+  const hasExpandedPopup = (node: HTMLElement | null) =>
+    Boolean(node?.querySelector('[aria-expanded="true"]'));
+
   const show = (event: MouseEvent<HTMLSpanElement> | FocusEvent<HTMLSpanElement>) => {
     // Portaled children belong to the React tree, but not to this anchor's DOM.
     if (open || disabled || !event.currentTarget.contains(event.target as Node)) return;
+    if (hasExpandedPopup(anchorRef.current)) return;
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => {
       timer.current = null;
+      if (hasExpandedPopup(anchorRef.current)) return;
       setHoverVisible(true);
     }, 400);
   };
@@ -1330,6 +1349,7 @@ export function Tooltip({
     <span
       ref={anchorRef}
       className="fx-tooltip-anchor"
+      onPointerDown={hide}
       onMouseEnter={show}
       onMouseLeave={hide}
       onMouseOut={(event) => {
@@ -1600,7 +1620,7 @@ export function Conversation({ messages, label = 'Conversation', userLabel = 'Yo
       {messages.map((message) => (
         <article className={classes('fx-message', `fx-message--${message.role}`)} key={message.id}>
           <Text as="span" variant="caption">
-            {message.role === 'user' ? userLabel : 'ForgeaX'}
+            {message.role === 'user' ? userLabel : 'ForgeAX'}
           </Text>
           <div className="fx-message__bubble">{message.content}</div>
         </article>

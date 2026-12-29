@@ -1,5 +1,296 @@
 import type { EngineWorkspaceAssetBinding } from '@forgeax/engine/app/workspace';
-import type { WorkspaceAsset } from './contract.ts';
+import type { WorkspaceAsset, WorkspacePreview, WorkspaceState } from './contract.ts';
+import { isDeviceLostError } from './renderer-health.ts';
+
+export type PreviewFailure = {
+  code?: string;
+  hint?: string;
+  expected?: string;
+  compile?: boolean;
+  deviceLost?: boolean;
+  details?: string;
+};
+
+type ErrorLikeRecord = Record<string, unknown>;
+
+function asErrorRecord(value: unknown): ErrorLikeRecord | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as ErrorLikeRecord)
+    : null;
+}
+
+function nonEmptyErrorString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function isCompileFailureText(code: string | undefined, message: string | undefined): boolean {
+  const combined = `${code ?? ''} ${message ?? ''}`;
+  return /shader|wgsl|compil|material[-_ ]?(?:compile|program|pipeline|invalid)|pipeline[-_ ]?creation|shader-module-not-found/i.test(
+    combined,
+  );
+}
+
+const GENERIC_PREVIEW_FAILURE_CODES = new Set([
+  'engine-workspace-browser-failure',
+  'view-workspace-provider-failed',
+  'tool-domain-failed',
+  'produce-failed',
+  'native-cook-failed',
+]);
+
+function unwrapPreviewErrorRecord(raw: ErrorLikeRecord): ErrorLikeRecord {
+  const seen = new Set<object>();
+  let current = raw;
+  let best = raw;
+  for (let depth = 0; depth < 8; depth += 1) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const code = nonEmptyErrorString(current.code);
+    const bestCode = nonEmptyErrorString(best.code);
+    const currentSpecific = code !== undefined && !GENERIC_PREVIEW_FAILURE_CODES.has(code);
+    const bestGeneric = bestCode === undefined || GENERIC_PREVIEW_FAILURE_CODES.has(bestCode);
+    const detail = asErrorRecord(current.detail);
+    if (depth > 0 && (currentSpecific || (bestGeneric && Boolean(nonEmptyErrorString(current.message) ?? nonEmptyErrorString(current.reason) ?? nonEmptyErrorString(detail?.reason))))) {
+      best = current;
+    }
+    const next = asErrorRecord(
+      current.rootCause ?? detail?.rootCause ?? current.cause ?? detail?.cause ?? current.error ?? detail?.error,
+    );
+    if (!next) break;
+    current = next;
+  }
+  return best;
+}
+
+function previewFailureFromText(text: string, compileHint: boolean): PreviewFailure | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  const deviceLost = isDeviceLostError(trimmed);
+  return {
+    ...(deviceLost ? { code: 'device-lost' } : {}),
+    hint: trimmed,
+    compile: !deviceLost && (compileHint || isCompileFailureText(undefined, trimmed)),
+    ...(deviceLost ? { deviceLost: true } : {}),
+  };
+}
+
+function previewFailureDetails(
+  record: Record<string, unknown>,
+  rawRecord: Record<string, unknown>,
+  secondaryHint: string | undefined,
+  detail: Record<string, unknown> | null | undefined,
+  rawDetail: Record<string, unknown> | null | undefined,
+): string | undefined {
+  const jsonDetail = detail ?? rawDetail;
+  const parts = [
+    secondaryHint,
+    nonEmptyErrorString(record.details) ?? nonEmptyErrorString(rawRecord.details),
+    jsonDetail ? JSON.stringify(jsonDetail, null, 2) : undefined,
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join('\n') : undefined;
+}
+
+function extractPreviewCodeAndText(
+  error: unknown,
+  record: Record<string, unknown>,
+  rawRecord: Record<string, unknown>,
+  detail: Record<string, unknown> | null | undefined,
+  rawDetail: Record<string, unknown> | null | undefined,
+) {
+  const code =
+    nonEmptyErrorString(record.code) ??
+    nonEmptyErrorString(detail?.code) ??
+    nonEmptyErrorString(detail?.remoteCode) ??
+    nonEmptyErrorString(rawRecord.code);
+  const rawMessage =
+    nonEmptyErrorString(detail?.reason) ??
+    nonEmptyErrorString(record.reason) ??
+    nonEmptyErrorString(record.message) ??
+    nonEmptyErrorString(rawDetail?.reason) ??
+    nonEmptyErrorString(rawRecord.message) ??
+    (error instanceof Error ? nonEmptyErrorString(error.message) : undefined);
+  const rawHint = nonEmptyErrorString(record.hint) ?? nonEmptyErrorString(rawRecord.hint);
+  const expected = nonEmptyErrorString(record.expected) ?? nonEmptyErrorString(rawRecord.expected);
+  const distinctMessage = rawMessage && rawMessage !== code ? rawMessage : undefined;
+  const message = distinctMessage ?? rawHint ?? expected;
+  const secondaryHint = rawHint && rawHint !== message ? rawHint : undefined;
+  return { code, message, secondaryHint, expected };
+}
+
+export function normalizePreviewFailure(
+  error: unknown,
+  compileHint = false,
+): PreviewFailure | undefined {
+  if (!error) return undefined;
+  if (typeof error === 'string') return previewFailureFromText(error, compileHint);
+  const rawRecord = asErrorRecord(error);
+  if (!rawRecord) return previewFailureFromText(String(error), compileHint);
+  const record = unwrapPreviewErrorRecord(rawRecord);
+  const detail = asErrorRecord(record.detail);
+  const rawDetail = asErrorRecord(rawRecord.detail);
+  const { code, message, secondaryHint, expected } = extractPreviewCodeAndText(
+    error,
+    record,
+    rawRecord,
+    detail,
+    rawDetail,
+  );
+  if (!code && !message && !expected) return undefined;
+  const details = previewFailureDetails(record, rawRecord, secondaryHint, detail, rawDetail);
+  const deviceLost = isDeviceLostError(error) || isDeviceLostError(`${code ?? ''} ${message ?? ''}`);
+  return {
+    ...(code ? { code } : deviceLost ? { code: 'device-lost' } : {}),
+    ...(message ? { hint: message } : {}),
+    ...(expected && expected !== message ? { expected } : {}),
+    ...(details ? { details } : {}),
+    compile: !deviceLost && (compileHint || isCompileFailureText(code, message ?? expected)),
+    ...(deviceLost ? { deviceLost: true } : {}),
+  };
+}
+
+function failureFromEntries(value: unknown, compileFallback = true): PreviewFailure | undefined {
+  if (!Array.isArray(value)) return undefined;
+  for (const item of value) {
+    if (typeof item === 'string') {
+      const parsed = normalizePreviewFailure(item, compileFallback);
+      if (parsed) return parsed;
+      continue;
+    }
+    const entry = asErrorRecord(item);
+    if (!entry) continue;
+    const severity = nonEmptyErrorString(entry.severity ?? entry.level)?.toLowerCase();
+    if (severity && severity !== 'error' && severity !== 'fatal') continue;
+    const parsed = normalizePreviewFailure(
+      {
+        code: entry.code,
+        hint: entry.hint ?? entry.message ?? entry.text ?? entry.reason,
+        expected: entry.expected,
+        detail: entry.detail,
+      },
+      compileFallback,
+    );
+    if (parsed) return parsed;
+  }
+  return undefined;
+}
+
+/** Detect shader/material/mesh compile, render-backend, device-lost, or binding errors. */
+export function extractPreviewFailure(
+  workspace: WorkspaceState | null | undefined,
+  preview: WorkspacePreview | null | undefined,
+  subject: Pick<WorkspaceAsset, 'guid'> | null | undefined,
+): PreviewFailure | undefined {
+  const openRequest = asErrorRecord(workspace?.openRequest);
+  const openAsset = asErrorRecord(openRequest?.asset);
+  if (openRequest && (!subject?.guid || openAsset?.guid === subject.guid)) {
+    const requestError = normalizePreviewFailure(openRequest.error ?? openRequest.failure);
+    if (requestError) return requestError;
+  }
+
+  const previewRecord = asErrorRecord(preview);
+  if (previewRecord) {
+    const direct = normalizePreviewFailure(
+      previewRecord.renderError ??
+        previewRecord.backendError ??
+        previewRecord.rendererError ??
+        previewRecord.error ??
+        previewRecord.failure,
+    );
+    if (direct) return direct;
+    const listError = failureFromEntries(
+      previewRecord.errors ?? previewRecord.rendererErrors ?? previewRecord.diagnostics,
+      false,
+    );
+    if (listError) return listError;
+  }
+
+  const binding = asErrorRecord(preview?.assetBinding);
+  if (binding) {
+    const direct = normalizePreviewFailure(
+      binding.compileError ??
+        binding.shaderError ??
+        binding.renderError ??
+        binding.backendError ??
+        binding.rendererError ??
+        binding.error ??
+        binding.failure,
+      Boolean(binding.compileError ?? binding.shaderError),
+    );
+    if (direct) return direct;
+    const diag = failureFromEntries(
+      binding.diagnostics ?? binding.compileDiagnostics ?? binding.errors ?? binding.rendererErrors,
+    );
+    if (diag) return diag;
+
+    const publication = asErrorRecord(binding.publication);
+    if (publication) {
+      const pubError = normalizePreviewFailure(
+        publication.compileError ??
+          publication.shaderError ??
+          publication.renderError ??
+          publication.error ??
+          publication.failure,
+        Boolean(publication.compileError ?? publication.shaderError),
+      );
+      if (pubError) return pubError;
+      const pubDiag = failureFromEntries(publication.diagnostics ?? publication.errors);
+      if (pubDiag) return pubDiag;
+    }
+
+    const meta = asErrorRecord(binding.meta);
+    if (meta) {
+      const metaError = normalizePreviewFailure(
+        meta.compileError ??
+          meta.shaderError ??
+          meta.renderError ??
+          meta.backendError ??
+          meta.rendererError ??
+          meta.error ??
+          meta.failure,
+        Boolean(meta.compileError ?? meta.shaderError),
+      );
+      if (metaError) return metaError;
+      const metaDiag = failureFromEntries(
+        meta.diagnostics ?? meta.compileDiagnostics ?? meta.rendererErrors ?? meta.errors,
+      );
+      if (metaDiag) return metaDiag;
+      const status = nonEmptyErrorString(meta.status ?? meta.compileStatus)?.toLowerCase();
+      if (
+        status === 'failed' ||
+        status === 'error' ||
+        status === 'compile-failed' ||
+        status === 'device-lost'
+      ) {
+        return {
+          code: nonEmptyErrorString(meta.errorCode) ?? (status === 'device-lost' ? 'device-lost' : 'material-compile-failed'),
+          hint: nonEmptyErrorString(meta.message ?? meta.reason),
+          compile: status !== 'device-lost',
+          ...(status === 'device-lost' ? { deviceLost: true } : {}),
+        };
+      }
+    }
+  }
+
+  return undefined;
+}
+
+export function formatPreviewFailureCopyText(
+  failure: PreviewFailure,
+  context: { assetGuid?: string; targetId?: string } = {},
+): string {
+  const lines: string[] = [];
+  if (context.assetGuid) lines.push(`asset: ${context.assetGuid}`);
+  if (context.targetId) lines.push(`target: ${context.targetId}`);
+  if (failure.code) lines.push(`code: ${failure.code}`);
+  if (failure.hint) lines.push(`message: ${failure.hint}`);
+  if (failure.expected && failure.expected !== failure.hint) {
+    lines.push(`expected: ${failure.expected}`);
+  }
+  if (failure.details) {
+    lines.push('', failure.details);
+  }
+  return lines.join('\n');
+}
 
 export function boundPreviewInspection(asset: WorkspaceAsset, binding: EngineWorkspaceAssetBinding) {
   const { kind: _kind, ...meta } = binding.meta ?? {};

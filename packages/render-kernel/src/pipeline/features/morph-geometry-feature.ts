@@ -11,4 +11,4 @@ export {
   type MorphGeometrySourceDesc,
   type MorphGeometryStats,
   type MorphGeometryTargetInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-morph-geometry';

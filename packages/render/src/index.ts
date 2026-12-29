@@ -237,6 +237,7 @@ export {
   Lines,
   type LineWidthUnits,
   LineWidthUnitsValue,
+  LOCAL_EXPOSURE_INHERIT,
   LocalExposure,
   type LocalExposureData,
   lineCapFromU32,
@@ -354,7 +355,30 @@ export {
   type RenderFeatureWorkScope,
 } from './features/plan';
 export { glyphTextGeometry } from './glyph-geometry';
-export { renderComponentsPlugin } from './plugin';
+export {
+  type GpuPbrAoOptions,
+  type GpuPbrBlurOptions,
+  type GpuPbrCurvatureOptions,
+  type GpuPbrMaterialBindings,
+  type GpuPbrMaterialBindingsOptions,
+  type GpuPbrParamValue,
+  type GpuPbrSlopeBlurOptions,
+  type GpuPbrTextureSet,
+  type GpuPbrTextureSpec,
+  type GpuStudioEnvironment,
+  type GpuStudioEnvironmentOptions,
+  type GpuStudioEnvironmentPreset,
+  type GpuStudioLightCard,
+  type GpuTexture2DFormat,
+  type GpuTexture2DOptions,
+  type GpuTexture2DResult,
+  type GpuTextureAssetsLike,
+  type GpuTextureGraph,
+  type GpuTextureScalarFormat,
+  type GpuTextureScalarOptions,
+  GpuTextures,
+} from './gpu-textures';
+export { renderComponentsPlugin, renderHostKernelPlugin } from './plugin';
 export type {
   AndroidBackendPolicy,
   DynamicGeometryPrepareInput,
@@ -391,8 +415,44 @@ export {
   type RenderPublicationIdentity,
 } from './resource-scope';
 export { getActiveCamera, setActiveCamera } from './systems/active-camera';
-export type { SubmittedTerrainHeightRequest } from './terrain/submitted';
-export { querySubmittedTerrainHeight } from './terrain/submitted';
+export interface SubmittedTerrainHeightRequest {
+  readonly entity: number;
+  readonly x: number;
+  readonly z: number;
+  readonly view?: string;
+  readonly expectedAsset?: number;
+  readonly expectedVersion?: number;
+}
+export async function querySubmittedTerrainHeight(
+  receipt: import('./render-contract').FrameReceipt,
+  req: SubmittedTerrainHeightRequest,
+): Promise<
+  import('@forgeax/engine-types').Result<
+    number | undefined,
+    import('@forgeax/engine-types').TerrainError
+  >
+> {
+  const { getKernelTerrainHostBridge } = await import(
+    '@forgeax/engine-types/internal/domain-hooks'
+  );
+  const bridge = getKernelTerrainHostBridge();
+  if (bridge === undefined) {
+    const { err } = await import('@forgeax/engine-types');
+    return err({
+      code: 'terrain-query-unavailable',
+      expected:
+        'an installed terrain render plugin (terrainRenderPlugin from @forgeax/engine-terrain/render)',
+      hint: 'mount terrainRenderPlugin() before querying submitted terrain height',
+      detail: { field: 'plugin' },
+    });
+  }
+  return bridge.querySubmittedTerrainHeight(receipt, req) as Promise<
+    import('@forgeax/engine-types').Result<
+      number | undefined,
+      import('@forgeax/engine-types').TerrainError
+    >
+  >;
+}
 export type {
   ExternalTexture,
   ExternalTextureInput,

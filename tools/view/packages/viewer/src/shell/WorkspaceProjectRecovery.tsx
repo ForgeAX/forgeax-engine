@@ -1,6 +1,6 @@
 import type { WorkspaceState } from '@forgeax/view-workspace-core/contract';
 import type { ViewWorkspaceClient } from '@forgeax/view-workspace-core/client';
-import { Button, Dialog, Field, Text, TextInput } from '@forgeax/view-components';
+import { Button, Dialog, Field, Text, TextInput, Tooltip } from '@forgeax/view-components';
 import { RefreshCw, FolderOpen } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 
@@ -12,15 +12,31 @@ import {
 import { createWorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
 
 import { useTranslation } from '../i18n';
+import {
+  clearRendererHealth,
+  extractWorkspaceViewportHealth,
+  getRendererHealth,
+  subscribeRendererHealth,
+} from '@forgeax/view-workspace-core/renderer-health';
 import { HeaderPersistentStatusTooltip } from './header-persistent-status-tooltip';
+import {
+  extractPreparationDiagnostic,
+  isWorkspaceProjectFailed,
+  packDiagnosticTitleKey,
+  resolveEffectiveHostConnection,
+  shouldShowWorkspaceProjectChooser,
+} from './host-connection-detail';
 import {
   HostConnectionAnchoredStatus,
   HostConnectionIndicator,
+  useBrowserOnlineStatus,
   type HostConnection,
 } from './HostConnectionIndicator';
 
 export type WorkspaceSnapshot = WorkspaceState;
-export type WorkspaceRecoveryClient = Pick<ViewWorkspaceClient, 'projectSession' | 'subscribe' | 'getState' | 'reopenProject' | 'openProject' | 'listAssets' | 'listProjects' | 'browseProjects' | 'registerProject'>;
+export type WorkspaceRecoveryClient = Pick<ViewWorkspaceClient, 'projectSession' | 'subscribe' | 'getState' | 'reopenProject' | 'openProject' | 'listAssets' | 'listProjects' | 'browseProjects' | 'registerProject'> & {
+  call?: ViewWorkspaceClient['call'];
+};
 
 const EMPTY_PROJECT_SESSION = { snapshot: {}, busy: false, error: null, restoring: false } as const;
 
@@ -33,11 +49,13 @@ export function useProjectSessionState(client?: WorkspaceRecoveryClient) {
 
 function useWorkspaceRecovery(client?: WorkspaceRecoveryClient) {
   const reader = useMemo(() => createWorkspaceStateReader(client), [client]);
-  const snapshot = (useSyncExternalStore(
+  const rawSnapshot = useSyncExternalStore(
     reader.subscribe,
     reader.getSnapshot,
     reader.getSnapshot,
-  ) ?? {}) as WorkspaceSnapshot;
+  );
+  const hydrated = Boolean(client && rawSnapshot !== null);
+  const snapshot = (rawSnapshot ?? {}) as WorkspaceSnapshot;
   const sessionState = useProjectSessionState(client);
   const [localBusy, setBusy] = useState(false);
   const [localError, setError] = useState<string | null>(null);
@@ -49,9 +67,10 @@ function useWorkspaceRecovery(client?: WorkspaceRecoveryClient) {
 
   useEffect(() => () => reader.dispose(), [reader]);
 
+  const projectFailed = isWorkspaceProjectFailed(snapshot);
   useEffect(() => {
     if (!client || client.projectSession) return;
-    if (snapshot.workspaceTargetLost === true) {
+    if (snapshot.workspaceTargetLost === true || projectFailed) {
       setStaleTarget(false);
       return;
     }
@@ -67,10 +86,21 @@ function useWorkspaceRecovery(client?: WorkspaceRecoveryClient) {
     return () => {
       cancelled = true;
     };
-  }, [client, snapshot.project?.id, snapshot.project?.root, snapshot.workspaceTargetLost]);
+  }, [client, projectFailed, snapshot.project?.id, snapshot.project?.root, snapshot.workspaceTargetLost]);
 
+  useEffect(() => {
+    if (!projectFailed && snapshot.workspaceTargetLost !== true) {
+      setError(null);
+      setStaleTarget(false);
+    }
+  }, [projectFailed, snapshot.workspaceTargetLost]);
+
+  // Renderer and preparation failures retain their diagnostics in the workspace
+  // overlays; header lost-session recovery only applies when the workspace target
+  // itself is lost or mismatched.
   const visible =
     typeof snapshot.project?.root === 'string'
+    && !projectFailed
     && (snapshot.workspaceTargetLost === true || staleTarget || (
       !client?.projectSession && snapshot.projectTarget?.url && globalThis.location
       && snapshot.projectTarget.url.split('#')[0] !== globalThis.location.href.split('#')[0]
@@ -106,6 +136,7 @@ function useWorkspaceRecovery(client?: WorkspaceRecoveryClient) {
 
   return {
     snapshot,
+    hydrated,
     visible,
     busy,
     error,
@@ -125,33 +156,70 @@ export function WorkspaceProjectChooser({ client, connection, launcher, requires
   requiresProject: boolean;
 }) {
   const { t } = useTranslation();
-  const { snapshot, busy: sessionBusy, error: sessionError } = useWorkspaceRecovery(client);
-  const bound = connection.phase === 'connected' && Boolean(snapshot.project?.root);
-  const offline = connection.phase === 'disconnected' || connection.phase === 'unconfigured';
+  const browserOnline = useBrowserOnlineStatus();
+  const hadConnectedRef = useRef(connection.phase === 'connected');
+  if (connection.phase === 'connected') hadConnectedRef.current = true;
+  const effectiveConnection = resolveEffectiveHostConnection(connection, {
+    hadConnected: hadConnectedRef.current,
+    browserOnline,
+    offlineDetail: t('view.hostConnection.browserOffline'),
+  });
+  const { snapshot, hydrated, restoring, busy: sessionBusy, error: sessionError } = useWorkspaceRecovery(client);
+  const rendererHealth = useSyncExternalStore(
+    subscribeRendererHealth,
+    getRendererHealth,
+    getRendererHealth,
+  );
+  const viewportHealth = extractWorkspaceViewportHealth(snapshot, rendererHealth);
+  const bound = effectiveConnection.phase === 'connected' && Boolean(snapshot.project?.root);
+  const offline = effectiveConnection.phase === 'disconnected' || effectiveConnection.phase === 'unconfigured';
   const [opened, setOpened] = useState(false);
   const [path, setPath] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [projects, setProjects] = useState<readonly import('@forgeax/engine/devkit').KnownProjectEntry[]>([]);
+  const [projectsLoading, setProjectsLoading] = useState(false);
   const [listing, setListing] = useState<import('@forgeax/engine/devkit').ProjectDirectoryListing>();
   const [filter, setFilter] = useState('');
   const [scope, setScope] = useState<'recent' | 'all'>('recent');
   const inputRef = useRef<HTMLInputElement>(null);
   const pathId = useId();
-  const show = opened || (requiresProject && ((!bound && connection.phase === 'connected') || (offline && Boolean(launcher))));
+  const show = shouldShowWorkspaceProjectChooser({
+    opened,
+    requiresProject,
+    connectionPhase: effectiveConnection.phase,
+    hydrated,
+    bound,
+    restoring,
+    hasLauncher: Boolean(launcher),
+  });
   const loading = busy || sessionBusy;
   const failure = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
 
   useEffect(() => {
-    if (!show || connection.phase !== 'connected' || !client) return;
+    if (!show || effectiveConnection.phase !== 'connected' || !client) {
+      setProjectsLoading(false);
+      return;
+    }
     const abort = new AbortController();
+    setProjectsLoading(true);
     void client.listProjects({ signal: abort.signal })
-      .then(result => { if (!abort.signal.aborted) setProjects(result); })
-      .catch(cause => { if (!abort.signal.aborted) setError(failure(cause)); });
+      .then(result => {
+        if (!abort.signal.aborted) {
+          setProjects(result);
+          setProjectsLoading(false);
+        }
+      })
+      .catch(cause => {
+        if (!abort.signal.aborted) {
+          setError(failure(cause));
+          setProjectsLoading(false);
+        }
+      });
     return () => abort.abort();
-  }, [show, connection.phase, client]);
+  }, [show, effectiveConnection.phase, client]);
 
-  useEffect(() => { if (bound && !sessionBusy && !sessionError) setOpened(false); }, [snapshot.project?.root]);
+  useEffect(() => { if (bound && !sessionBusy && !sessionError) setOpened(false); }, [bound, sessionBusy, sessionError, snapshot.project?.root]);
 
   const browse = async (directory?: string) => {
     if (!client || loading) return;
@@ -184,11 +252,28 @@ export function WorkspaceProjectChooser({ client, connection, launcher, requires
   const visibleProjects = (scope === 'recent' ? projects.slice(0, 8) : projects)
     .filter(project => `${project.name} ${project.root}`.toLowerCase().includes(filter.toLowerCase()));
   const projectPhase = snapshot.projectStatus?.phase ?? snapshot.projectPhase;
+  const hasProject = Boolean(snapshot.project?.root);
+  const degradedPhaseLabel = !browserOnline || offline
+    ? t('view.hostConnection.disconnectedShort')
+    : viewportHealth?.kind === 'device-lost'
+      ? t('view.deviceLost.short')
+      : viewportHealth?.kind === 'play-failed'
+        ? t('view.playFailed.short')
+        : undefined;
+  const projectPillPhaseLabel = degradedPhaseLabel
+    ?? (projectPhase ? t(`view.projectPhase.${projectPhase}`) : undefined);
+  const projectPillFailed = Boolean(degradedPhaseLabel || projectPhase === 'failed');
 
   return <>
-    {bound && <Button variant="secondary" size="compact" leadingIcon={<FolderOpen className="fx-icon" aria-hidden />}
-      onClick={() => { setOpened(true); setError(null); setPath(snapshot.project?.root ?? ''); }}>
-      {snapshot.project?.name}{projectPhase && <> · {t(`view.projectPhase.${projectPhase}`)}</>}
+    {hasProject && <Button
+      variant="secondary"
+      size="compact"
+      className={projectPillFailed ? 'fx-view-project-pill--degraded' : undefined}
+      data-health={projectPillFailed ? 'failed' : 'ok'}
+      leadingIcon={<FolderOpen className="fx-icon" aria-hidden />}
+      onClick={() => { setOpened(true); setError(null); setPath(snapshot.project?.root ?? ''); }}
+    >
+      {snapshot.project?.name}{projectPillPhaseLabel && <> · {projectPillPhaseLabel}</>}
     </Button>}
     {show && <Dialog open modal={false} dismissible={bound} closeLabel={t('view.close')} onClose={() => { setOpened(false); setListing(undefined); }}
       className="fx-view-project-open" title={offline ? t('view.projectChooser.offlineTitle') : t('view.projectOpen.title')} initialFocusRef={inputRef}>
@@ -206,7 +291,11 @@ export function WorkspaceProjectChooser({ client, connection, launcher, requires
           </div>
           <TextInput aria-label={t('view.projectChooser.search')} placeholder={t('view.projectChooser.search')} value={filter} onChange={event => setFilter(event.target.value)} />
           <div className="fx-view-project-chooser__list" aria-label={t('view.projectChooser.all')}>
-            {visibleProjects.length === 0 && <Text tone="secondary">{t('view.projectChooser.empty')}</Text>}
+            {visibleProjects.length === 0 && (
+              <Text tone="secondary">
+                {projectsLoading ? t('view.projectChooser.loading') : t('view.projectChooser.empty')}
+              </Text>
+            )}
             {visibleProjects.map(project => <button type="button" key={project.root} disabled={loading || project.availability !== 'available'}
               aria-pressed={path === project.root} onClick={() => setPath(project.root)}
               onDoubleClick={() => void submit(project.root)}
@@ -250,10 +339,98 @@ export function HeaderConnectionStatus({
   workspaceClient?: WorkspaceRecoveryClient;
 }) {
   const { t } = useTranslation();
-  const { visible, busy, error, restoring, onReconnect } = useWorkspaceRecovery(workspaceClient);
+  const browserOnline = useBrowserOnlineStatus();
+  const hadConnectedRef = useRef(connection.phase === 'connected');
+  if (connection.phase === 'connected') hadConnectedRef.current = true;
+  const effectiveConnection = resolveEffectiveHostConnection(connection, {
+    hadConnected: hadConnectedRef.current,
+    browserOnline,
+    offlineDetail: t('view.hostConnection.browserOffline'),
+  });
+  const { snapshot, hydrated, visible, busy, error, restoring, onReconnect } = useWorkspaceRecovery(workspaceClient);
+  const rendererHealth = useSyncExternalStore(
+    subscribeRendererHealth,
+    getRendererHealth,
+    getRendererHealth,
+  );
+  const viewportHealth = extractWorkspaceViewportHealth(snapshot, rendererHealth);
+  const preparationDiagnostic = extractPreparationDiagnostic(snapshot);
+  const [recoveringPlay, setRecoveringPlay] = useState(false);
 
-  if (connection.phase === 'disconnected' || connection.phase === 'unconfigured') {
-    return <HostConnectionAnchoredStatus connection={connection} />;
+  const recoverViewportHealth = useCallback(async () => {
+    if (recoveringPlay || busy) return;
+    setRecoveringPlay(true);
+    clearRendererHealth();
+    try {
+      const activePlay = snapshot.play;
+      if (activePlay?.target?.targetId && workspaceClient?.call) {
+        await workspaceClient.call(
+          'play.stop',
+          {
+            targetId: activePlay.target.targetId,
+            ...(activePlay.target.generation === undefined ? {} : { targetGeneration: activePlay.target.generation }),
+          },
+          { reportError: false },
+        ).catch(() => {});
+        const playButton = document.querySelector<HTMLButtonElement>(
+          '[data-forgeax-view-dock-page="scene"].is-active [data-action="scene.play"]',
+        );
+        if (playButton) {
+          playButton.click();
+          return;
+        }
+        if (snapshot.project?.id) {
+          await workspaceClient.call('play.start', { projectId: snapshot.project.id }).catch(() => {});
+          return;
+        }
+      }
+      await onReconnect();
+    } finally {
+      setRecoveringPlay(false);
+    }
+  }, [busy, onReconnect, recoveringPlay, snapshot.play, snapshot.project?.id, workspaceClient]);
+
+  if (effectiveConnection.phase === 'disconnected' || effectiveConnection.phase === 'unconfigured') {
+    return <HostConnectionAnchoredStatus connection={effectiveConnection} />;
+  }
+
+  if (viewportHealth) {
+    const isPlayFailed = viewportHealth.kind === 'play-failed';
+    const retrying = busy || recoveringPlay;
+    const retryButton = (
+      <Button
+        variant="secondary"
+        size="compact"
+        disabled={retrying}
+        leadingIcon={<RefreshCw className="fx-icon" aria-hidden />}
+        onClick={() => void recoverViewportHealth()}
+      >
+        {retrying
+          ? t(isPlayFailed ? 'view.playFailed.retrying' : 'view.deviceLost.retrying')
+          : t(isPlayFailed ? 'view.playFailed.retry' : 'view.deviceLost.retry')}
+      </Button>
+    );
+    const title = isPlayFailed
+      ? `${t('view.playFailed.title')} (${viewportHealth.code})`
+      : t('view.deviceLost.title');
+    const description = viewportHealth.reason
+      || t(isPlayFailed ? 'view.playFailed.description' : 'view.deviceLost.description');
+    return (
+      <HeaderPersistentStatusTooltip
+        resetKey={`${viewportHealth.kind}:${viewportHealth.code}:${viewportHealth.occurredAt}`}
+        defaultOpen={!isPlayFailed}
+        statusAriaLabel={t(isPlayFailed ? 'view.playFailed.short' : 'view.deviceLost.short')}
+        title={title}
+        description={description}
+        action={retryButton}
+      >
+        <span className="fx-view-header__status-dot fx-view-header__status-dot--failed" aria-hidden />
+      </HeaderPersistentStatusTooltip>
+    );
+  }
+
+  if (effectiveConnection.phase === 'connected' && workspaceClient && !hydrated) {
+    return <HostConnectionIndicator connection={{ ...effectiveConnection, phase: 'connecting' }} />;
   }
 
   if (restoring && !error) {
@@ -266,6 +443,37 @@ export function HeaderConnectionStatus({
       >
         <span className="fx-view-header__status-dot fx-view-header__status-dot--connecting" aria-hidden />
       </HeaderPersistentStatusTooltip>
+    );
+  }
+
+  if (
+    preparationDiagnostic?.isPackSource
+    && snapshot.workspaceTargetLost !== true
+    && snapshot.projectStatus?.phase !== 'failed'
+  ) {
+    const summary = [
+      preparationDiagnostic.location,
+      preparationDiagnostic.diagnosticMessage ?? preparationDiagnostic.message,
+    ]
+      .filter(Boolean)
+      .join(' — ');
+    return (
+      <Tooltip
+        placement="bottom"
+        portaled
+        title={`${t(packDiagnosticTitleKey(preparationDiagnostic))} (${preparationDiagnostic.code})`}
+        description={summary}
+      >
+        <span
+          className="fx-view-header__status-slot"
+          role="status"
+          aria-live="polite"
+          aria-label={t(packDiagnosticTitleKey(preparationDiagnostic))}
+          tabIndex={0}
+        >
+          <span className="fx-view-header__status-dot fx-view-header__status-dot--failed" aria-hidden />
+        </span>
+      </Tooltip>
     );
   }
 
@@ -295,5 +503,5 @@ export function HeaderConnectionStatus({
     );
   }
 
-  return <HostConnectionIndicator connection={connection} />;
+  return <HostConnectionIndicator connection={effectiveConnection} />;
 }

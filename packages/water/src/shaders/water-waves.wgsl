@@ -139,7 +139,7 @@ struct WaterWaveEvaluation {
 
 fn readWaterBodyData(bodyIndex: u32) -> WaterBodyData {
   let count = arrayLength(&waterBodyData);
-  if (count == 0u) {
+  if (count == 0u || bodyIndex >= count) {
     return WaterBodyData(
       vec4<i32>(-1, 0, 0, 0),
       vec4<f32>(20.48, 0.0, 5.12, 10.24),
@@ -147,7 +147,7 @@ fn readWaterBodyData(bodyIndex: u32) -> WaterBodyData {
       vec4<f32>(0.0),
     );
   }
-  return waterBodyData[min(bodyIndex, count - 1u)];
+  return waterBodyData[bodyIndex];
 }
 
 // LargeWorldCoordinates:529-530 & GerstnerWaveFunctions:316-317 — absolute world LWC tile offset
@@ -249,8 +249,10 @@ fn waterMeshTileVertex(localPosition: vec3<f32>, instanceIndex: u32) -> WaterMes
   let isFar = (packed & WATER_TILE_FLAG_FAR_MESH) != 0u;
   let lodMorphingActive = !isFar && ((waterMaterialDrawData.drawFlags & WATER_DRAW_FLAG_LOD_MORPHING_ENABLED) != 0u);
   let hasGlobalMorphGrid = waterMaterialDrawData.quadTreeOriginAndValid.z > 0.5;
-  let shouldMorph = lodMorphingActive && (((packed & WATER_TILE_FLAG_SHOULD_MORPH) != 0u) || hasGlobalMorphGrid);
-  let canMorphTwice = !isFar && (((packed & WATER_TILE_FLAG_CAN_MORPH_TWICE) != 0u) || hasGlobalMorphGrid);
+  let tileShouldMorph = (packed & WATER_TILE_FLAG_SHOULD_MORPH) != 0u;
+  let tileCanMorphTwice = (packed & WATER_TILE_FLAG_CAN_MORPH_TWICE) != 0u;
+  let shouldMorph = lodMorphingActive && tileShouldMorph;
+  let canMorphTwice = !isFar && tileCanMorphTwice;
   let explicitWaveBody = packed >> 16u;
   let bodyIndex = select(rawBodyIndex, waterMaterialDrawData.bodyIndex, isFar && rawBodyIndex == 0u);
   let waveBodyIndex = select(bodyIndex, explicitWaveBody, explicitWaveBody != 0u);
@@ -407,7 +409,7 @@ fn waterFarMeshOutsideBounds(bodyIndex: u32, worldPos: vec3<f32>) -> bool {
 }
 
 // Smoothly taper Gerstner WPO & geometric normal only across the outer 15% border of WaterZone
-// so WaterZone converges seamlessly into flat FarMesh while preserving full UE 5.8/5.9 waves
+// so WaterZone converges seamlessly into flat FarMesh while preserving full interior waves
 // and CPU-buoyancy parity across the active zone interior.
 fn waterZoneBorderWaveFade(worldXZ: vec2<f32>) -> f32 {
   if (waterZoneData.heightExtentAndGroundMin.w <= 0.5) {

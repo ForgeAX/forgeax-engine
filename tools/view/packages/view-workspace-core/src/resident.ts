@@ -125,6 +125,11 @@ export async function startViewHostServer({
       response.end('View workspace WebSocket endpoint only');
       return;
     }
+    const setIsolationHeaders = () => {
+      response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+      response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+      response.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    };
     const filePath = resolveViewerFile(
       staticRootPath,
       url.pathname === '/' ? '/index.html' : url.pathname,
@@ -132,13 +137,25 @@ export async function startViewHostServer({
     );
     if (filePath) {
       response.statusCode = 200;
+      setIsolationHeaders();
       response.setHeader('Content-Type', viewerContentType(filePath));
       createReadStream(filePath).pipe(response);
+      return;
+    }
+    if (url.pathname === '/favicon.ico') {
+      response.statusCode = 200;
+      setIsolationHeaders();
+      response.setHeader('Content-Type', 'image/svg+xml');
+      response.setHeader('Cache-Control', 'public, max-age=86400');
+      response.end(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#111214"/><path d="M8 8h16v4H12.5v3.5H21v4h-8.5V24H8V8z" fill="#5aa9ff"/></svg>',
+      );
       return;
     }
     const spa = resolveViewerFile(staticRootPath, '/index.html');
     if (spa) {
       response.statusCode = 200;
+      setIsolationHeaders();
       response.setHeader('Content-Type', 'text/html; charset=utf-8');
       createReadStream(spa).pipe(response);
       return;

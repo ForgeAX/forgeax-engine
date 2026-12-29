@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { decompressZstd } from '@forgeax/engine-codec';
+import { decompressZstd } from '@forgeax/engine-codec/zstd';
 import { ok } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BundleStore } from '../internal/bundle-store';
@@ -10,8 +10,8 @@ import {
   readBundledArtifact,
 } from '../registry/artifact-io';
 
-vi.mock('@forgeax/engine-codec', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@forgeax/engine-codec')>();
+vi.mock('@forgeax/engine-codec/zstd', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@forgeax/engine-codec/zstd')>();
   return {
     ...actual,
     decompressZstd: vi.fn(),

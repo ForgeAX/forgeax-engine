@@ -18,6 +18,9 @@ import {
 } from '@forgeax/engine-shader';
 import {
   buildStandardMaterial4BglWgsl,
+  type StandardMaterialShaderPass,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
   buildVsmAllocatePagesWgsl,
   buildVsmCullClustersEmitWgsl,
   buildVsmCullRegularCastersWgsl,
@@ -30,11 +33,13 @@ import {
   buildVsmRasterMaskedWgsl,
   buildVsmRasterOpaqueWgsl,
   buildVsmVolumeSamplingWgsl,
-  type StandardMaterialShaderPass,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-vsm';
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
+import { physicalMaterialExtensionsPlugin } from '../plugins/physical-material-extensions.js';
 
 describe('Cutover #2A: Rust naga validation of Wave E StandardMaterial passes & #6008 directOutput WGSL', () => {
+  mountRenderPluginsSync(new RenderPluginSlotRegistry(), [physicalMaterialExtensionsPlugin]);
   it('preserves #6008 directOutput toneMapped bypass and non-premul transparent alpha guard across unlit, lit, and uniform fallback WGSL', () => {
     const customUnlit = buildKernel4BglCustomSurfaceWgsl({
       skinned: false,

@@ -1,10 +1,9 @@
-import { createWaterAppCloudCookers } from '../cloud-pack-cookers';
 import { relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AssetGuid } from '@forgeax/engine/pack/source';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine/types';
 import { createParticleCodeNativeCookerFromRoots } from '@forgeax/engine/vfx-compiler';
-import { assetLibrarySourceIdentity, readProjectFacts } from '@forgeax/engine-devkit';
+import { assetLibrarySourceIdentity, createDefaultCloudCookers, readProjectFacts } from '@forgeax/engine-devkit';
 import { imageImporter } from '@forgeax/engine-image/image-importer';
 import { createMaterialPackCooker, createTextureGeneratorPackCooker } from '@forgeax/engine-shader-compiler';
 import { pluginPack } from '@forgeax/engine-vite-plugin-pack';
@@ -43,7 +42,7 @@ export default defineConfig(async ({ command }) => {
         cookers: [
           createMaterialPackCooker(),
           createTextureGeneratorPackCooker(),
-          ...createWaterAppCloudCookers(),
+          ...createDefaultCloudCookers(),
           createParticleCodeNativeCookerFromRoots([resolve(here, 'assets/vfx')], {
             [AssetGuid.format(AssetGuid.derive(WATER_R8_PACKAGE, 'material/water-entry-splash'))]:
               WATER_ENTRY_SPLASH_MATERIAL_PARTICLE_INPUTS,

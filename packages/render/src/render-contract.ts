@@ -40,6 +40,7 @@ export {
   type AndroidBackendPolicy,
   type CameraOutputSnapshot,
   type CloudLayerInspection,
+  type CloudViewInspection,
   type DebugOverlayBatch,
   type DebugOverlayFailureCode,
   type DebugOverlayInspection,

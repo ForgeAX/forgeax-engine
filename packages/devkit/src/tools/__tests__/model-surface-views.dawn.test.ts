@@ -17,7 +17,7 @@ const pack = (
   id: string,
   body: string,
 ) => `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 import { nurbs } from '@forgeax/engine-modeling/surface';
 const patch = (x0, x1, f) => {
   const rows = [0, 1, 2, 3].map((i) => [0, 1, 2, 3].map((j) => {

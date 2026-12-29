@@ -21,3 +21,25 @@ export {
 } from './scene/static-contract';
 export { CubeCamera, PMREMGenerator } from './webgl-environment';
 export { WebGLRenderer, type WebGLRendererParameters } from './webgl-renderer';
+
+import { definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
+
+/** Descriptor plugin for the Three.js compatibility renderer layer. */
+export function threeCompatPlugin(): Plugin {
+  return definePlugin(
+    {
+      id: 'forgeax.three.compat',
+      displayName: 'Three.js Compatibility Layer',
+      realm: 'render',
+      origin: 'engine',
+      summary:
+        'Public Three.js-compatible rendering interface backed by ForgeAX ECS/GPU primitives.',
+    },
+    {
+      name: 'three-compat',
+      apply() {
+        // Compatibility renderers are constructed explicitly via WebGPURenderer / WebGLRenderer.
+      },
+    },
+  );
+}

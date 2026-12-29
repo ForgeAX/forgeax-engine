@@ -1,6 +1,11 @@
 import type { MeshAsset } from '@forgeax/engine-types';
 import { kernelMat4Multiply } from '../../core-index.js';
-import { resolveDirectionalDirection, writeKernelPoseMatrixAt } from '../scene-helpers.js';
+import { readEnvironmentHandle, resolveEnvironmentHandle } from '../environment-handle.js';
+import {
+  isIdentityMat4At,
+  resolveDirectionalDirection,
+  writeKernelPoseMatrixAt,
+} from '../scene-helpers.js';
 import type { FeatureBridgeWorldHooks, RawSceneDepthDraw, RawWorldSdfRow } from './adapter.js';
 
 interface QueryRowsLike {
@@ -22,6 +27,23 @@ interface QueryableWorldLike {
   };
 }
 
+export interface FeatureBridgeWorldRead {
+  getFieldValue(entity: unknown, component: unknown, fieldName: string): number | undefined;
+  getArrayLength(entity: unknown, component: unknown, fieldName: string): number | undefined;
+  getArrayElement(
+    entity: unknown,
+    component: unknown,
+    fieldName: string,
+    index: number,
+  ): number | undefined;
+  copyArray(
+    entity: unknown,
+    component: unknown,
+    fieldName: string,
+    target: Float32Array,
+  ): number | undefined;
+}
+
 export interface FeatureBridgeEcsComponents {
   readonly PostProcessParams: unknown;
   readonly Fog: unknown;
@@ -34,6 +56,7 @@ export interface FeatureBridgeEcsComponents {
   readonly Visibility: unknown;
   readonly Instances: unknown;
   readonly hiddenVisibilityValue: unknown;
+  readonly getWorldRead?: ((world: unknown) => FeatureBridgeWorldRead | undefined) | undefined;
   readonly meshPositionWindow: (mesh: MeshAsset) =>
     | {
         readonly data: ArrayLike<number>;
@@ -81,6 +104,59 @@ function readWorldPostProcessParams(
   return wp;
 }
 
+function arrEl(
+  read: FeatureBridgeWorldRead,
+  entity: unknown,
+  comp: unknown,
+  field: string,
+  index: number,
+  fallback: number,
+): number {
+  return read.getArrayElement(entity, comp, field, index) ?? fallback;
+}
+
+function writePoseMatrixNarrow(
+  read: FeatureBridgeWorldRead,
+  c: FeatureBridgeEcsComponents,
+  entity: unknown,
+  out: Float32Array,
+): boolean {
+  const hasTr = read.getArrayLength(entity, c.Transform, 'pos') !== undefined;
+  if (hasTr) {
+    const tr = c.Transform;
+    const x = arrEl(read, entity, tr, 'quat', 0, 0);
+    const y = arrEl(read, entity, tr, 'quat', 1, 0);
+    const z = arrEl(read, entity, tr, 'quat', 2, 0);
+    const w = arrEl(read, entity, tr, 'quat', 3, 1);
+    const sx = arrEl(read, entity, tr, 'scale', 0, 1);
+    const sy = arrEl(read, entity, tr, 'scale', 1, 1);
+    const sz = arrEl(read, entity, tr, 'scale', 2, 1);
+    const [x2, y2, z2] = [x + x, y + y, z + z];
+    const [xx, xy, xz] = [x * x2, x * y2, x * z2];
+    const [yy, yz, zz] = [y * y2, y * z2, z * z2];
+    const [wx, wy, wz] = [w * x2, w * y2, w * z2];
+    out[0] = (1 - (yy + zz)) * sx;
+    out[1] = (xy + wz) * sx;
+    out[2] = (xz - wy) * sx;
+    out[3] = 0;
+    out[4] = (xy - wz) * sy;
+    out[5] = (1 - (xx + zz)) * sy;
+    out[6] = (yz + wx) * sy;
+    out[7] = 0;
+    out[8] = (xz + wy) * sz;
+    out[9] = (yz - wx) * sz;
+    out[10] = (1 - (xx + yy)) * sz;
+    out[11] = 0;
+    out[12] = arrEl(read, entity, tr, 'pos', 0, 0);
+    out[13] = arrEl(read, entity, tr, 'pos', 1, 0);
+    out[14] = arrEl(read, entity, tr, 'pos', 2, 0);
+    out[15] = 1;
+    if (!isIdentityMat4At(out, 0)) return true;
+  }
+  if (read.copyArray(entity, c.GlobalTransform, 'world', out) === 16) return true;
+  return hasTr;
+}
+
 function readWorldFog(c: FeatureBridgeEcsComponents, w: unknown) {
   let out:
     | {
@@ -90,10 +166,24 @@ function readWorldFog(c: FeatureBridgeEcsComponents, w: unknown) {
         readonly maxOpacity: number;
       }
     | undefined;
+  const read = c.getWorldRead?.(w);
   const q = (w as QueryableWorldLike).query({ read: [c.Fog] });
   if (q.ok && q.value) {
     q.value.forEach((row) => {
       if (out) return;
+      if (read !== undefined) {
+        out = {
+          color: [
+            Number(read.getArrayElement(row.entity, c.Fog, 'color', 0)),
+            Number(read.getArrayElement(row.entity, c.Fog, 'color', 1)),
+            Number(read.getArrayElement(row.entity, c.Fog, 'color', 2)),
+          ],
+          density: read.getFieldValue(row.entity, c.Fog, 'density') ?? 0,
+          heightFalloff: read.getFieldValue(row.entity, c.Fog, 'heightFalloff') ?? 0,
+          maxOpacity: read.getFieldValue(row.entity, c.Fog, 'maxOpacity') ?? 0,
+        };
+        return;
+      }
       const f = row.get<{
         readonly color: ArrayLike<number>;
         readonly density: number;
@@ -113,6 +203,7 @@ function readWorldFog(c: FeatureBridgeEcsComponents, w: unknown) {
 
 function readWorldLighting(c: FeatureBridgeEcsComponents, w: unknown) {
   const world = w as QueryableWorldLike;
+  const read = c.getWorldRead?.(w);
   let directional:
     | {
         readonly direction: readonly [number, number, number];
@@ -121,14 +212,51 @@ function readWorldLighting(c: FeatureBridgeEcsComponents, w: unknown) {
         readonly lightingChannels: number;
       }
     | undefined;
-  const dq = world.query({
-    read: [c.DirectionalLight],
-    optional: [c.Transform, c.GlobalTransform],
-  });
+  const dq =
+    read !== undefined
+      ? world.query({ read: [c.DirectionalLight] })
+      : world.query({
+          read: [c.DirectionalLight],
+          optional: [c.Transform, c.GlobalTransform],
+        });
   if (dq.ok && dq.value) {
-    const dirMat = new Float32Array(16);
+    let dirMat: Float32Array | undefined;
     dq.value.forEach((row) => {
       if (directional) return;
+      if (read !== undefined) {
+        let worldMat: Float32Array | undefined;
+        const hasDir =
+          read.getArrayLength(row.entity, c.DirectionalLight, 'direction') !== undefined;
+        const dx = hasDir
+          ? (read.getArrayElement(row.entity, c.DirectionalLight, 'direction', 0) ?? 0)
+          : 0;
+        const dy = hasDir
+          ? (read.getArrayElement(row.entity, c.DirectionalLight, 'direction', 1) ?? 0)
+          : 0;
+        const dz = hasDir
+          ? (read.getArrayElement(row.entity, c.DirectionalLight, 'direction', 2) ?? 0)
+          : 0;
+        const dl = Math.hypot(dx, dy, dz);
+        let direction: readonly [number, number, number];
+        if (dl > 1e-6) {
+          direction = [dx / dl, dy / dl, dz / dl];
+        } else {
+          dirMat ??= new Float32Array(16);
+          if (writePoseMatrixNarrow(read, c, row.entity, dirMat)) worldMat = dirMat;
+          direction = resolveDirectionalDirection(undefined, worldMat);
+        }
+        directional = {
+          direction,
+          color: [
+            Number(read.getArrayElement(row.entity, c.DirectionalLight, 'color', 0)),
+            Number(read.getArrayElement(row.entity, c.DirectionalLight, 'color', 1)),
+            Number(read.getArrayElement(row.entity, c.DirectionalLight, 'color', 2)),
+          ],
+          intensity: read.getFieldValue(row.entity, c.DirectionalLight, 'intensity') ?? 0,
+          lightingChannels: 0xffff_ffff,
+        };
+        return;
+      }
       const d = row.get<{
         readonly direction: ArrayLike<number>;
         readonly color: ArrayLike<number>;
@@ -142,6 +270,7 @@ function readWorldLighting(c: FeatureBridgeEcsComponents, w: unknown) {
         | undefined;
       let worldMat: Float32Array | undefined;
       if (gt !== undefined || tr !== undefined) {
+        dirMat ??= new Float32Array(16);
         writeKernelPoseMatrixAt(gt, tr, dirMat, 0);
         worldMat = dirMat;
       }
@@ -165,11 +294,39 @@ function readWorldLighting(c: FeatureBridgeEcsComponents, w: unknown) {
   if (sq.ok && sq.value) {
     sq.value.forEach((row) => {
       if (skylight) return;
+      if (read !== undefined) {
+        const hasRot = read.getArrayLength(row.entity, c.Skylight, 'rotation') !== undefined;
+        const rx = hasRot
+          ? Number(read.getArrayElement(row.entity, c.Skylight, 'rotation', 0) ?? 0)
+          : 0;
+        const ry = hasRot
+          ? Number(read.getArrayElement(row.entity, c.Skylight, 'rotation', 1) ?? 0)
+          : 0;
+        const rz = hasRot
+          ? Number(read.getArrayElement(row.entity, c.Skylight, 'rotation', 2) ?? 0)
+          : 0;
+        const rw = hasRot
+          ? Number(read.getArrayElement(row.entity, c.Skylight, 'rotation', 3) ?? 1)
+          : 1;
+        const rl = Math.hypot(rx, ry, rz, rw) || 1;
+        skylight = {
+          color: [
+            Number(read.getArrayElement(row.entity, c.Skylight, 'color', 0)),
+            Number(read.getArrayElement(row.entity, c.Skylight, 'color', 1)),
+            Number(read.getArrayElement(row.entity, c.Skylight, 'color', 2)),
+          ],
+          intensity: read.getFieldValue(row.entity, c.Skylight, 'intensity') ?? 0,
+          rotation: [rx / rl, ry / rl, rz / rl, rw / rl],
+          hasEquirect: readEnvironmentHandle(read, row.entity, c.Skylight) > 0,
+        };
+        return;
+      }
       const s = row.get<{
         readonly color: ArrayLike<number>;
         readonly intensity: number;
         readonly rotation?: ArrayLike<number>;
         readonly equirect?: unknown;
+        readonly generatedEquirect?: unknown;
       }>(c.Skylight);
       const [rx, ry, rz, rw] = [
         Number(s.rotation?.[0] ?? 0),
@@ -182,7 +339,7 @@ function readWorldLighting(c: FeatureBridgeEcsComponents, w: unknown) {
         color: [Number(s.color[0]), Number(s.color[1]), Number(s.color[2])],
         intensity: s.intensity,
         rotation: [rx / rl, ry / rl, rz / rl, rw / rl],
-        hasEquirect: Number(s.equirect) > 0,
+        hasEquirect: resolveEnvironmentHandle(s.equirect, s.generatedEquirect) > 0,
       };
     });
   }

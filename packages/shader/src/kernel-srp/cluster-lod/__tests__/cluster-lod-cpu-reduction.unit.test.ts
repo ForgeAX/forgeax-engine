@@ -141,6 +141,7 @@ describe('ClusterLodController 1B CPU cut reduction (T02 motion history & T03 ti
     ]);
 
     const runStep = (opts: {
+      submit?: boolean;
       overrideScale: number;
       motionMode: 'rigid-transform' | 'cut-signature';
       cpuMode: 'tier-proxy' | 'full-cpu-cut';
@@ -195,6 +196,8 @@ describe('ClusterLodController 1B CPU cut reduction (T02 motion history & T03 ti
         true,
       );
       ctrl.endFrame();
+      if (opts.submit !== false) ctrl.commitSubmittedShadowCuts();
+      else ctrl.discardPreparedCuts();
       return { plan, diag: ctrl.diagnostics };
     };
 
@@ -256,6 +259,7 @@ describe('ClusterLodController 1B CPU cut reduction (T02 motion history & T03 ti
     // Frame 7 (frame gap / object ID reuse after 1 unseen frame): MUST invalidate motion history!
     ctrl.beginFrame(true);
     ctrl.endFrame();
+    ctrl.commitSubmittedShadowCuts();
     const f7Gap = runStep({
       overrideScale: 5.0,
       motionMode: 'rigid-transform',
@@ -279,6 +283,27 @@ describe('ClusterLodController 1B CPU cut reduction (T02 motion history & T03 ti
       meshId: meshB,
     });
     expect(f8b.plan.draws[0]?.cutChanged).toBe(true);
+
+    // Failed recordings and aborted batches must not overwrite the last submitted main-view cut history.
+    const coarse = {
+      overrideScale: 5,
+      motionMode: 'cut-signature',
+      cpuMode: 'full-cpu-cut',
+      meshId: meshB,
+    } as const;
+    const fine = { ...coarse, overrideScale: 0.5 };
+    for (let i = 0; i < 4; i++) {
+      expect(runStep({ ...fine, submit: false }).plan.draws[0]?.cutChanged).toBe(true);
+    }
+    expect(runStep(coarse).plan.draws[0]?.cutChanged).toBe(false);
+    ctrl.beginBatch();
+    expect(runStep(fine).plan.draws[0]?.cutChanged).toBe(true);
+    ctrl.endBatch(false);
+    expect(runStep(fine).plan.draws[0]?.cutChanged).toBe(true);
+    const swap = { ...fine, motionMode: 'rigid-transform', meshId: meshA } as const;
+    expect(runStep({ ...swap, submit: false }).plan.draws[0]?.cutChanged).toBe(true);
+    expect(runStep(swap).plan.draws[0]?.cutChanged).toBe(true);
+    ctrl.dispose();
   });
 
   it('T03: preserves V2 defaults without eager tierProxy build and lazily builds tierProxy only when requested', () => {

@@ -16,6 +16,10 @@ impl<T> StatelessTracker<T> {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.resources.is_empty()
+    }
+
     /// Inserts a single resource into the resource tracker.
     ///
     /// Returns a reference to the newly inserted resource.

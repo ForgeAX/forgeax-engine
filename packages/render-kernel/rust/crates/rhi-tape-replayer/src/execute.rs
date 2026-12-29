@@ -426,11 +426,13 @@ impl ReplayExecutor {
             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
             | wgpu::Features::FLOAT32_FILTERABLE
+            | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
             | wgpu::Features::RG11B10UFLOAT_RENDERABLE
             | wgpu::Features::DEPTH32FLOAT_STENCIL8
             | wgpu::Features::INDIRECT_FIRST_INSTANCE
             | wgpu::Features::PRIMITIVE_INDEX
             | wgpu::Features::TEXTURE_COMPRESSION_BC
+            | wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
             | wgpu::Features::TEXTURE_COMPRESSION_ETC2
             | wgpu::Features::TEXTURE_COMPRESSION_ASTC
             | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
@@ -827,6 +829,7 @@ impl ReplayExecutor {
                 tex_rec.height,
                 tex_rec.depth_or_array_layers,
                 tex_rec.mip_level_count,
+                tex_rec.dimension,
             )
             .ok_or_else(|| {
                 ReplayError::event_failed(

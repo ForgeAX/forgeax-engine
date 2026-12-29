@@ -153,9 +153,10 @@ function createTwinQueuePacer(twin: RawWasmWgpuKernel, isInactive: () => boolean
 }
 
 /**
- * Repeats `primary`'s state changes on `twin`. Both live in `memory`. A twin call that fails or
- * allocates a different id ends the mirroring: the primary keeps rendering and `diverged()`
- * reports why, so a capture can be refused instead of showing another frame.
+ * Repeats `primary`'s state changes on `twin`. `memory` backs `primary`; `twinMemory` backs `twin`
+ * (defaults to `memory` when both share one WASM module). A twin call that fails or allocates a
+ * different id ends the mirroring: the primary keeps rendering and `diverged()` reports why, so a
+ * capture can be refused instead of showing another frame.
  */
 export function mirrorWasmWgpuKernel(
   primary: RawWasmWgpuKernel,
@@ -163,6 +164,7 @@ export function mirrorWasmWgpuKernel(
   memory: () => ArrayBuffer,
   surface: { readonly width: number; readonly height: number },
   onDiverged?: (reason: string) => void,
+  twinMemory: () => ArrayBuffer = memory,
 ): MirroredWasmWgpuKernel {
   const first = primary as unknown as Methods;
   const second = twin as unknown as Methods;
@@ -185,8 +187,13 @@ export function mirrorWasmWgpuKernel(
   };
   /** Copies bytes one kernel staged in linear memory to the other's staging buffer. */
   const copyStaged = (from: number, to: number, byteLength: number): void => {
-    const bytes = new Uint8Array(memory());
-    bytes.copyWithin(to, from, from + byteLength);
+    const src = memory();
+    const dst = twinMemory();
+    if (src === dst) {
+      new Uint8Array(src).copyWithin(to, from, from + byteLength);
+    } else {
+      new Uint8Array(dst).set(new Uint8Array(src, from, byteLength), to);
+    }
   };
   // The twin's stand-in for the primary's canvas, replaced when the surface size changes.
   let target: GPUTexture | undefined;

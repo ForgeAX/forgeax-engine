@@ -4,10 +4,13 @@
 import type { KernelGraphFrameResources, KernelGraphRasterEncoder } from './kernel-interfaces.js';
 import type { BindingSetId, ShaderProgramId } from './kernel-primitives.js';
 import {
+  FALLBACK_EMPTY_SKIN_UNIFORM_BYTES,
   packSkinUniformTaskBytes,
   SKIN_UNIFORM_TASK_BYTE_LENGTH,
+  SKIN_UNIFORM_TASK_MAX_JOINTS,
 } from './standard-fallback-uniforms.js';
 import type { KernelStandardPipelineFrame, KernelUniformFallbackDraw } from './types.js';
+import { fallbackVertexLayoutId, usesSingleWeightVertices } from './uniform-vertex-layout.js';
 
 export const FALLBACK_DEPTH_UBO_FLOATS = 48;
 export const FALLBACK_INSTANCE_PAGE_SIZE = 128;
@@ -18,6 +21,9 @@ export interface UniformSliceRef {
 }
 
 export interface FallbackSkinSliceCache {
+  skinBytes?: Uint8Array;
+  skinF32?: Float32Array;
+  skinU32?: Uint32Array;
   emptySlice: UniformSliceRef | undefined;
   readonly localByJoints: Map<Float32Array, UniformSliceRef>;
   readonly worldByJoints: Map<Float32Array, UniformSliceRef>;
@@ -34,22 +40,37 @@ export function clearFallbackSkinSliceCache(cache: FallbackSkinSliceCache): void
 }
 
 export function resolveFallbackSkinUniformSlice(
-  res: KernelGraphFrameResources,
+  res: Pick<KernelGraphFrameResources, 'writeUniform'>,
   draw: KernelUniformFallbackDraw,
-  skinScratchBytes: Uint8Array,
   cache: FallbackSkinSliceCache,
 ): UniformSliceRef | undefined {
   if (draw.skinned !== true) return undefined;
   const joints = draw.skinJoints;
   if (joints === undefined || joints.length < 16) {
-    cache.emptySlice ??= res.writeUniform(packSkinUniformTaskBytes(skinScratchBytes, undefined));
+    cache.emptySlice ??= res.writeUniform(FALLBACK_EMPTY_SKIN_UNIFORM_BYTES);
     return cache.emptySlice;
   }
   const inLocal = draw.skinInLocalSpace === true;
   const table = inLocal ? cache.localByJoints : cache.worldByJoints;
   const hit = table.get(joints);
   if (hit !== undefined) return hit;
-  const slice = res.writeUniform(packSkinUniformTaskBytes(skinScratchBytes, joints, inLocal));
+  if (cache.skinBytes === undefined) {
+    const bytes = new Uint8Array(SKIN_UNIFORM_TASK_BYTE_LENGTH);
+    cache.skinBytes = bytes;
+    cache.skinF32 = new Float32Array(
+      bytes.buffer,
+      bytes.byteOffset,
+      SKIN_UNIFORM_TASK_MAX_JOINTS * 16,
+    );
+    cache.skinU32 = new Uint32Array(
+      bytes.buffer,
+      bytes.byteOffset + SKIN_UNIFORM_TASK_MAX_JOINTS * 64,
+      4,
+    );
+  }
+  const slice = res.writeUniform(
+    packSkinUniformTaskBytes(cache.skinBytes, joints, inLocal, cache.skinF32, cache.skinU32),
+  );
   table.set(joints, slice);
   return slice;
 }
@@ -101,6 +122,7 @@ export function packFallbackUvTransform(
 }
 
 export interface PreparedFallbackDepthBatch {
+  readonly singleWeightShader?: ShaderProgramId | undefined;
   readonly draw: KernelUniformFallbackDraw;
   readonly binding: BindingSetId;
   readonly instanceCount: number;
@@ -110,8 +132,9 @@ export interface PreparedFallbackDepthBatch {
 export interface FallbackDepthPageScratch {
   f32?: Float32Array;
   bytes?: Uint8Array;
-  skinBytes?: Uint8Array;
   skinCache?: FallbackSkinSliceCache;
+  slice?: KernelUniformFallbackDraw[];
+  visited?: Uint8Array;
 }
 
 function isFallbackDepthInstancingEligible(draw: KernelUniformFallbackDraw): boolean {
@@ -139,22 +162,32 @@ function canBatchFallbackDepthDraws(
   );
 }
 
-function computeShadowCasterOrthoTexelMeta(
-  vp: Float32Array,
-  shadowCasterOnly: boolean,
-  shadowTileDim: number,
-): readonly [number, number] {
-  if (!shadowCasterOnly) return [0, 0];
+function computeShadowCasterOrthoWorldTexel(vp: Float32Array, shadowTileDim: number): number {
   const isOrtho =
     Math.abs(vp[3] ?? 0) < 1e-5 &&
     Math.abs(vp[7] ?? 0) < 1e-5 &&
     Math.abs(vp[11] ?? 0) < 1e-5 &&
     Math.abs((vp[15] ?? 0) - 1) < 1e-3;
-  if (!isOrtho) return [0, 0];
-  const sx = Math.hypot(vp[0] ?? 0, vp[4] ?? 0, vp[8] ?? 0);
-  const sz = Math.hypot(vp[2] ?? 0, vp[6] ?? 0, vp[10] ?? 0);
-  const tileDim = Math.max(1, shadowTileDim);
-  return [sx > 1e-6 ? 2 / sx / tileDim : 0, sz > 1e-6 ? 1 / sz : 0];
+  if (!isOrtho) return 0;
+  const x = vp[0] ?? 0;
+  const y = vp[4] ?? 0;
+  const z = vp[8] ?? 0;
+  const sx = Math.sqrt(x * x + y * y + z * z);
+  return sx > 1e-6 ? 2 / sx / Math.max(1, shadowTileDim) : 0;
+}
+
+function computeShadowCasterOrthoDepthSpan(vp: Float32Array): number {
+  const isOrtho =
+    Math.abs(vp[3] ?? 0) < 1e-5 &&
+    Math.abs(vp[7] ?? 0) < 1e-5 &&
+    Math.abs(vp[11] ?? 0) < 1e-5 &&
+    Math.abs((vp[15] ?? 0) - 1) < 1e-3;
+  if (!isOrtho) return 0;
+  const zx = vp[2] ?? 0;
+  const zy = vp[6] ?? 0;
+  const zz = vp[10] ?? 0;
+  const sz = Math.sqrt(zx * zx + zy * zy + zz * zz);
+  return sz > 1e-6 ? 1 / sz : 0;
 }
 
 function shouldSkipFallbackDepthDraw(
@@ -202,6 +235,7 @@ function packFallbackDepthDrawUniform(
 
 function emitInstancedFallbackDepthGroups(
   slice: readonly KernelUniformFallbackDraw[],
+  sliceLen: number,
   res: KernelGraphFrameResources,
   vp: Float32Array,
   casterWorldTexel: number,
@@ -211,38 +245,40 @@ function emitInstancedFallbackDepthGroups(
   pageScratchRef: FallbackDepthPageScratch,
   outBatches: PreparedFallbackDepthBatch[],
 ): void {
-  const groups: KernelUniformFallbackDraw[][] = [];
-  for (let si = 0; si < slice.length; si++) {
-    const item = slice[si] as KernelUniformFallbackDraw;
-    let placed = false;
-    for (let gi = 0; gi < groups.length; gi++) {
-      const g = groups[gi] as KernelUniformFallbackDraw[];
-      if (canBatchFallbackDepthDraws(g[0] as KernelUniformFallbackDraw, item)) {
-        g.push(item);
-        placed = true;
-        break;
-      }
-    }
-    if (!placed) groups.push([item]);
+  let visited = pageScratchRef.visited;
+  if (visited === undefined) {
+    visited = new Uint8Array(FALLBACK_INSTANCE_PAGE_SIZE);
+    pageScratchRef.visited = visited;
   }
-  for (let gi = 0; gi < groups.length; gi++) {
-    const group = groups[gi] as KernelUniformFallbackDraw[];
-    const rep = group[0] as KernelUniformFallbackDraw;
+  visited.fill(0, 0, sliceLen);
+  for (let si = 0; si < sliceLen; si++) {
+    if (visited[si] !== 0) continue;
+    const rep = slice[si] as KernelUniformFallbackDraw;
+    visited[si] = 1;
+    let groupCount = 1;
+    for (let sj = si + 1; sj < sliceLen; sj++) {
+      if (visited[sj] !== 0) continue;
+      const cand = slice[sj] as KernelUniformFallbackDraw;
+      if (!canBatchFallbackDepthDraws(rep, cand)) continue;
+      if (groupCount === 1) {
+        pageScratchRef.f32 ??= new Float32Array(FALLBACK_INSTANCE_PAGE_SIZE * 16);
+        pageScratchRef.bytes ??= new Uint8Array(pageScratchRef.f32.buffer);
+        pageScratchRef.f32.set(rep.worldMatrix, 0);
+      }
+      pageScratchRef.f32?.set(cand.worldMatrix, groupCount * 16);
+      groupCount += 1;
+      visited[sj] = 1;
+    }
     packFallbackDepthDrawUniform(scratchF32, rep, vp, casterWorldTexel, casterDepthSpan);
     const u = res.writeUniform(scratchBytes);
     const b = res.beginBindingSet().bindUniformSlice(0, u.offset, u.length);
-    if (group.length > 1) {
-      pageScratchRef.f32 ??= new Float32Array(FALLBACK_INSTANCE_PAGE_SIZE * 16);
-      pageScratchRef.bytes ??= new Uint8Array(pageScratchRef.f32.buffer);
-      for (let mi = 0; mi < group.length; mi++) {
-        pageScratchRef.f32.set((group[mi] as KernelUniformFallbackDraw).worldMatrix, mi * 16);
-      }
-      const pageSlice = res.writeUniform(pageScratchRef.bytes);
+    if (groupCount > 1) {
+      const pageSlice = res.writeUniform(pageScratchRef.bytes as Uint8Array);
       b.bindUniformSlice(1, pageSlice.offset, pageSlice.length);
       outBatches.push({
         draw: rep,
         binding: b.finish(),
-        instanceCount: group.length,
+        instanceCount: groupCount,
         instanced: true,
       });
     } else {
@@ -251,7 +287,23 @@ function emitInstancedFallbackDepthGroups(
   }
 }
 
+function singleWeightDepthShader(
+  shaders: KernelStandardPipelineFrame['shaders'],
+  shadow: boolean,
+  masked: boolean,
+) {
+  const id = shadow
+    ? masked
+      ? shaders.fallbackShadowMaskedSingleWeight
+      : shaders.fallbackShadowSingleWeight
+    : masked
+      ? shaders.fallbackPrepassMaskedSingleWeight
+      : shaders.fallbackPrepassSingleWeight;
+  return id ?? (0 as ShaderProgramId);
+}
+
 function buildSingleFallbackDepthBatch(
+  shadow: boolean,
   frame: KernelStandardPipelineFrame,
   res: KernelGraphFrameResources,
   draw: KernelUniformFallbackDraw,
@@ -266,14 +318,8 @@ function buildSingleFallbackDepthBatch(
   const u = res.writeUniform(scratchBytes);
   const b = res.beginBindingSet().bindUniformSlice(0, u.offset, u.length);
   if (draw.skinned === true) {
-    pageScratchRef.skinBytes ??= new Uint8Array(SKIN_UNIFORM_TASK_BYTE_LENGTH);
     pageScratchRef.skinCache ??= createFallbackSkinSliceCache();
-    const skinSlice = resolveFallbackSkinUniformSlice(
-      res,
-      draw,
-      pageScratchRef.skinBytes,
-      pageScratchRef.skinCache,
-    );
+    const skinSlice = resolveFallbackSkinUniformSlice(res, draw, pageScratchRef.skinCache);
     if (skinSlice !== undefined) {
       b.bindUniformSlice(1, skinSlice.offset, skinSlice.length);
     }
@@ -284,7 +330,10 @@ function buildSingleFallbackDepthBatch(
     b.bindSampler(3, draw.samplerId ?? frame.defaultMaterialSampler);
     b.bindTexture(4, draw.occlusionTexId ?? whiteTex);
   }
-  return { draw, binding: b.finish(), instanceCount: 1, instanced: false };
+  const singleWeightShader = usesSingleWeightVertices(draw)
+    ? singleWeightDepthShader(frame.shaders, shadow, draw.masked === true)
+    : undefined;
+  return { draw, binding: b.finish(), instanceCount: 1, instanced: false, singleWeightShader };
 }
 
 export function prepareFallbackDepthDraws(
@@ -303,11 +352,12 @@ export function prepareFallbackDepthDraws(
   if (pageScratchRef.skinCache !== undefined) {
     clearFallbackSkinSliceCache(pageScratchRef.skinCache);
   }
-  const [casterWorldTexel, casterDepthSpan] = computeShadowCasterOrthoTexelMeta(
-    vp,
-    shadowCasterOnly,
-    frame.shadowTileDim,
-  );
+  let casterWorldTexel = 0;
+  let casterDepthSpan = 0;
+  if (shadowCasterOnly) {
+    casterWorldTexel = computeShadowCasterOrthoWorldTexel(vp, frame.shadowTileDim);
+    casterDepthSpan = computeShadowCasterOrthoDepthSpan(vp);
+  }
   const cullMask = shadowCasterOnly ? 0xffff_ffff : (frame.camera?.cullMask ?? 0xffff_ffff);
   const draws = frame.fallbackDraws;
   const total = draws.length;
@@ -319,21 +369,27 @@ export function prepareFallbackDepthDraws(
       continue;
     }
     if (instancedShaderAvailable && isFallbackDepthInstancingEligible(draw)) {
-      const slice: KernelUniformFallbackDraw[] = [];
+      let slice = pageScratchRef.slice;
+      if (slice === undefined) {
+        slice = [];
+        pageScratchRef.slice = slice;
+      }
+      let sliceLen = 0;
       let cursor = di;
-      while (slice.length < FALLBACK_INSTANCE_PAGE_SIZE && cursor < total) {
+      while (sliceLen < FALLBACK_INSTANCE_PAGE_SIZE && cursor < total) {
         const candidate = draws[cursor] as KernelUniformFallbackDraw;
         if (shouldSkipFallbackDepthDraw(candidate, shadowCasterOnly, cullMask)) {
           cursor += 1;
           continue;
         }
         if (!isFallbackDepthInstancingEligible(candidate)) break;
-        slice.push(candidate);
+        slice[sliceLen++] = candidate;
         cursor += 1;
       }
-      if (slice.length > 1) {
+      if (sliceLen > 1) {
         emitInstancedFallbackDepthGroups(
           slice,
+          sliceLen,
           res,
           vp,
           casterWorldTexel,
@@ -343,12 +399,15 @@ export function prepareFallbackDepthDraws(
           pageScratchRef,
           outBatches,
         );
+        slice.length = 0;
         di = cursor;
         continue;
       }
+      slice.length = 0;
     }
     outBatches.push(
       buildSingleFallbackDepthBatch(
+        shadowCasterOnly,
         frame,
         res,
         draw,
@@ -372,6 +431,7 @@ function selectFallbackDepthShader(
   maskedShader?: ShaderProgramId,
   maskedSkinnedShader?: ShaderProgramId,
 ): ShaderProgramId {
+  if (batch.singleWeightShader !== undefined) return batch.singleWeightShader;
   if (batch.instanced) return instancedShader;
   const draw = batch.draw;
   const isMasked = draw.masked === true;
@@ -413,7 +473,7 @@ export function encodeFallbackDepthDraws(
           : 1 << 3;
     const stateBits = 1 | cull;
     if (activeShader !== shader || activeStateBits !== stateBits) {
-      pass.setShaderPipeline(shader, stateBits, 1, draw.skinned === true ? 2 : 1);
+      pass.setShaderPipeline(shader, stateBits, 1, fallbackVertexLayoutId(draw));
       activeShader = shader;
       activeStateBits = stateBits;
     }

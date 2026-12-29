@@ -11,6 +11,7 @@ import {
   isViewportOutputMode,
   type ViewportOutputMode,
 } from '@forgeax/engine-render';
+import type { AssetHandle } from '@forgeax/engine-types';
 import {
   type BrowserFrameCompleted,
   FORGEAX_FRAME_COMPLETED_EVENT,
@@ -38,6 +39,7 @@ import {
   workspaceHintText,
 } from './workspace';
 import type { WorkspaceAssetFieldWrite } from './workspace-asset-authoring';
+import { parseRuntimeAssetGuid } from './workspace-asset-references';
 import { bindWorkspaceCameraEvents } from './workspace-camera-events';
 import type { EngineWorkspaceAssistanceIntent } from './workspace-editor-assistance';
 import type { MaterialPreviewMesh } from './workspace-material-preview';
@@ -57,6 +59,549 @@ import {
   workspacePickRequest,
 } from './workspace-target-tools';
 
+const RUNTIME_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024;
+const RUNTIME_SNAPSHOT_MAX_ASSETS = 64;
+const RUNTIME_PREVIEW_TEXTURE_MAX_DIM = 512;
+const RUNTIME_PREVIEW_TEXTURE_MIN_DIM = 128;
+const RUNTIME_PREVIEW_TEXTURE_BYTES_BUDGET = 6 * 1024 * 1024;
+
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const BASE64_ENCODE_CODES = Uint8Array.from(BASE64_ALPHABET, (ch) => ch.charCodeAt(0));
+const BASE64_DECODE_TABLE = (() => {
+  const table = new Int8Array(128).fill(-1);
+  for (let i = 0; i < BASE64_ALPHABET.length; i++) table[BASE64_ALPHABET.charCodeAt(i)] = i;
+  return table;
+})();
+const ASCII_DECODER = new TextDecoder('ascii');
+
+const UNCOMPRESSED_U8_CHANNELS: Readonly<Record<string, number>> = {
+  r8unorm: 1,
+  rg8unorm: 2,
+  rgba8unorm: 4,
+  'rgba8unorm-srgb': 4,
+  bgra8unorm: 4,
+  'bgra8unorm-srgb': 4,
+};
+
+interface RuntimeAssetSnapshotEntry {
+  readonly handle: number;
+  readonly kind: string;
+  readonly payload: unknown;
+}
+
+interface RuntimeAssetSnapshot {
+  readonly rootHandle: number;
+  readonly entries: readonly RuntimeAssetSnapshotEntry[];
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const len = bytes.length;
+  if (len === 0) return '';
+  const out = new Uint8Array(Math.ceil(len / 3) * 4);
+  const codes = BASE64_ENCODE_CODES;
+  let src = 0;
+  let dst = 0;
+  const fullEnd = len - (len % 3);
+  while (src < fullEnd) {
+    const n =
+      ((bytes[src] as number) << 16) |
+      ((bytes[src + 1] as number) << 8) |
+      (bytes[src + 2] as number);
+    out[dst] = codes[(n >>> 18) & 63] as number;
+    out[dst + 1] = codes[(n >>> 12) & 63] as number;
+    out[dst + 2] = codes[(n >>> 6) & 63] as number;
+    out[dst + 3] = codes[n & 63] as number;
+    src += 3;
+    dst += 4;
+  }
+  const rem = len - fullEnd;
+  if (rem === 1) {
+    const n = (bytes[src] as number) << 16;
+    out[dst] = codes[(n >>> 18) & 63] as number;
+    out[dst + 1] = codes[(n >>> 12) & 63] as number;
+    out[dst + 2] = 61;
+    out[dst + 3] = 61;
+  } else if (rem === 2) {
+    const n = ((bytes[src] as number) << 16) | ((bytes[src + 1] as number) << 8);
+    out[dst] = codes[(n >>> 18) & 63] as number;
+    out[dst + 1] = codes[(n >>> 12) & 63] as number;
+    out[dst + 2] = codes[(n >>> 6) & 63] as number;
+    out[dst + 3] = 61;
+  }
+  return ASCII_DECODER.decode(out);
+}
+
+function base64ToBytes(encoded: string): Uint8Array {
+  const len = encoded.length;
+  if (len === 0) return new Uint8Array(0);
+  const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
+  const out = new Uint8Array(((len * 3) >>> 2) - padding);
+  const table = BASE64_DECODE_TABLE;
+  let dst = 0;
+  for (let i = 0; i < len; i += 4) {
+    const c0 = table[encoded.charCodeAt(i)] ?? 0;
+    const c1 = table[encoded.charCodeAt(i + 1)] ?? 0;
+    const c2 = i + 2 < len ? (table[encoded.charCodeAt(i + 2)] ?? 0) : 0;
+    const c3 = i + 3 < len ? (table[encoded.charCodeAt(i + 3)] ?? 0) : 0;
+    const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+    if (dst < out.length) out[dst++] = (n >>> 16) & 255;
+    if (dst < out.length) out[dst++] = (n >>> 8) & 255;
+    if (dst < out.length) out[dst++] = n & 255;
+  }
+  return out;
+}
+
+interface DownsampleableTexture2D {
+  readonly width: number;
+  readonly height: number;
+  readonly channels: number;
+  readonly data: Uint8Array;
+}
+
+function readDownsampleableTexture2D(raw: Record<string, unknown>): DownsampleableTexture2D | null {
+  if (raw.kind !== 'texture' || raw.encoding !== undefined) return null;
+  if (!(raw.data instanceof Uint8Array)) return null;
+  const format = typeof raw.format === 'string' ? raw.format : '';
+  const channels = UNCOMPRESSED_U8_CHANNELS[format];
+  if (channels === undefined) return null;
+  const shape = raw.shape as
+    | {
+        readonly viewDimension?: unknown;
+        readonly extent?: { readonly width?: unknown; readonly height?: unknown };
+      }
+    | undefined;
+  if (shape?.viewDimension !== '2d') return null;
+  const width = shape.extent?.width;
+  const height = shape.extent?.height;
+  if (
+    typeof width !== 'number' ||
+    typeof height !== 'number' ||
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  if (raw.data.byteLength < width * height * channels) return null;
+  return { width, height, channels, data: raw.data };
+}
+
+function scaledPreviewExtent(
+  width: number,
+  height: number,
+  maxDim: number,
+): { readonly width: number; readonly height: number } {
+  const longest = Math.max(width, height);
+  if (longest <= maxDim) return { width, height };
+  const scale = maxDim / longest;
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
+function boxDownsampleU8(
+  src: Uint8Array,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+  channels: number,
+): Uint8Array {
+  const dst = new Uint8Array(dstW * dstH * channels);
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
+  const rowStride = srcW * channels;
+  for (let y = 0; y < dstH; y++) {
+    const sy0 = Math.min(srcH - 1, Math.floor(y * scaleY));
+    const sy1 = Math.min(srcH - 1, Math.floor((y + 0.5) * scaleY));
+    const row0 = sy0 * rowStride;
+    const row1 = sy1 * rowStride;
+    const dstRow = y * dstW * channels;
+    for (let x = 0; x < dstW; x++) {
+      const sx0 = Math.min(srcW - 1, Math.floor(x * scaleX)) * channels;
+      const sx1 = Math.min(srcW - 1, Math.floor((x + 0.5) * scaleX)) * channels;
+      const i00 = row0 + sx0;
+      const i10 = row0 + sx1;
+      const i01 = row1 + sx0;
+      const i11 = row1 + sx1;
+      const outIdx = dstRow + x * channels;
+      for (let c = 0; c < channels; c++) {
+        dst[outIdx + c] =
+          ((src[i00 + c] as number) +
+            (src[i10 + c] as number) +
+            (src[i01 + c] as number) +
+            (src[i11 + c] as number) +
+            2) >>>
+          2;
+      }
+    }
+  }
+  return dst;
+}
+
+function choosePreviewTextureMaxDim(
+  rawEntries: readonly { readonly kind: string; readonly raw: Record<string, unknown> }[],
+): number {
+  let maxDim = RUNTIME_PREVIEW_TEXTURE_MAX_DIM;
+  while (maxDim > RUNTIME_PREVIEW_TEXTURE_MIN_DIM) {
+    let estimatedBytes = 0;
+    for (const entry of rawEntries) {
+      if (entry.kind !== 'texture') continue;
+      const tex = readDownsampleableTexture2D(entry.raw);
+      if (tex === null) continue;
+      const extent = scaledPreviewExtent(tex.width, tex.height, maxDim);
+      estimatedBytes += extent.width * extent.height * tex.channels;
+    }
+    if (estimatedBytes <= RUNTIME_PREVIEW_TEXTURE_BYTES_BUDGET) return maxDim;
+    maxDim = Math.max(RUNTIME_PREVIEW_TEXTURE_MIN_DIM, maxDim >>> 1);
+  }
+  return maxDim;
+}
+
+function prepareRuntimeAssetForPreview(
+  kind: string,
+  raw: Record<string, unknown>,
+  maxTextureDim: number,
+): Record<string, unknown> {
+  if (kind !== 'texture') return raw;
+  const tex = readDownsampleableTexture2D(raw);
+  if (tex === null) return raw;
+  const next = scaledPreviewExtent(tex.width, tex.height, maxTextureDim);
+  if (next.width === tex.width && next.height === tex.height) return raw;
+  const downsampled = boxDownsampleU8(
+    tex.data,
+    tex.width,
+    tex.height,
+    next.width,
+    next.height,
+    tex.channels,
+  );
+  const mips = raw.mips as { readonly kind?: unknown } | undefined;
+  return {
+    ...raw,
+    shape: {
+      viewDimension: '2d',
+      extent: { width: next.width, height: next.height },
+    },
+    ...(mips?.kind === 'packed' ? { mips: { kind: 'generate' } } : {}),
+    data: downsampled,
+  };
+}
+
+function decodeRuntimeSnapshotPayload(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(decodeRuntimeSnapshotPayload);
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.__fxTypedArray === 'string' && typeof obj.base64 === 'string') {
+    const bytes = base64ToBytes(obj.base64);
+    const ctor = (globalThis as Record<string, unknown>)[obj.__fxTypedArray];
+    if (typeof ctor === 'function' && ctor !== Uint8Array) {
+      return new (ctor as new (buffer: ArrayBuffer, offset: number, length: number) => unknown)(
+        bytes.buffer as ArrayBuffer,
+        bytes.byteOffset,
+        bytes.byteLength / ((ctor as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1),
+      );
+    }
+    return bytes;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) out[k] = decodeRuntimeSnapshotPayload(v);
+  return out;
+}
+
+function remapMaterialBindingValue(v: unknown, handleMap: ReadonlyMap<number, number>): unknown {
+  if (typeof v === 'number') return handleMap.get(v) ?? v;
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return v;
+  const binding = v as Record<string, unknown>;
+  const hasTex = typeof binding.texture === 'number' && handleMap.has(binding.texture);
+  const hasSmp = typeof binding.sampler === 'number' && handleMap.has(binding.sampler);
+  if (!hasTex && !hasSmp) return v;
+  return {
+    ...binding,
+    ...(hasTex ? { texture: handleMap.get(binding.texture as number) } : {}),
+    ...(hasSmp ? { sampler: handleMap.get(binding.sampler as number) } : {}),
+  };
+}
+
+function remapMaterialPayloadHandles(
+  raw: Record<string, unknown>,
+  out: Record<string, unknown>,
+  handleMap: ReadonlyMap<number, number>,
+): void {
+  if (typeof raw.parent === 'number' && handleMap.has(raw.parent)) {
+    out.parent = handleMap.get(raw.parent);
+  }
+  if (typeof raw.subsurfaceProfile === 'number' && handleMap.has(raw.subsurfaceProfile)) {
+    out.subsurfaceProfile = handleMap.get(raw.subsurfaceProfile);
+  }
+  if (!raw.values || typeof raw.values !== 'object' || Array.isArray(raw.values)) return;
+  const remappedValues: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw.values as Record<string, unknown>)) {
+    remappedValues[k] = remapMaterialBindingValue(v, handleMap);
+  }
+  out.values = remappedValues;
+}
+
+function remapRuntimeAssetPayload(
+  kind: string,
+  payload: unknown,
+  handleMap: ReadonlyMap<number, number>,
+): unknown {
+  if (handleMap.size === 0 || payload === null || typeof payload !== 'object') return payload;
+  const raw = payload as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...raw };
+  if (kind === 'mesh' && Array.isArray(raw.materialSlots)) {
+    out.materialSlots = (raw.materialSlots as readonly unknown[]).map((slot) => {
+      if (slot === null || typeof slot !== 'object') return slot;
+      const slotRecord = slot as Record<string, unknown>;
+      return typeof slotRecord.defaultMaterial === 'number' &&
+        handleMap.has(slotRecord.defaultMaterial)
+        ? { ...slotRecord, defaultMaterial: handleMap.get(slotRecord.defaultMaterial) }
+        : slotRecord;
+    });
+  } else if (kind === 'material') {
+    remapMaterialPayloadHandles(raw, out, handleMap);
+  }
+  return out;
+}
+
+function isRuntimeAssetSnapshot(value: unknown): value is RuntimeAssetSnapshot {
+  if (value === null || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.rootHandle === 'number' &&
+    Array.isArray(candidate.entries) &&
+    candidate.entries.every(
+      (entry) =>
+        entry !== null &&
+        typeof entry === 'object' &&
+        typeof (entry as Record<string, unknown>).handle === 'number' &&
+        typeof (entry as Record<string, unknown>).kind === 'string',
+    )
+  );
+}
+
+/**
+ * Adopt every transitive dependency (textures, samplers, parent materials, subsurface profiles)
+ * into the preview World's AssetRegistry and rewrite the root entry's handles before handing a
+ * single-entry snapshot to the resource preview owner.
+ */
+function adoptRuntimeSnapshotDependencies(
+  assets: NonNullable<App['assets']>,
+  rawSnapshot: unknown,
+): { readonly snapshot: unknown; readonly release: () => void } {
+  if (!isRuntimeAssetSnapshot(rawSnapshot) || rawSnapshot.entries.length <= 1) {
+    return { snapshot: rawSnapshot, release: () => {} };
+  }
+  const adoptedHandles: AssetHandle[] = [];
+  const handleMap = new Map<number, number>();
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    for (let i = adoptedHandles.length - 1; i >= 0; i--) {
+      const handle = adoptedHandles[i];
+      if (handle !== undefined) assets.release(handle);
+    }
+    adoptedHandles.length = 0;
+  };
+  try {
+    let rootEntry: RuntimeAssetSnapshotEntry | undefined;
+    for (const entry of rawSnapshot.entries) {
+      if (entry.handle === rawSnapshot.rootHandle) {
+        rootEntry = entry;
+        continue;
+      }
+      const decoded = decodeRuntimeSnapshotPayload(entry.payload);
+      const remapped = remapRuntimeAssetPayload(entry.kind, decoded, handleMap);
+      const created = assets.create(remapped as Parameters<typeof assets.create>[0]);
+      if (!created.ok) throw created.error;
+      adoptedHandles.push(created.value);
+      handleMap.set(entry.handle, Number(created.value));
+    }
+    if (rootEntry === undefined) {
+      release();
+      return { snapshot: rawSnapshot, release: () => {} };
+    }
+    const remappedRoot: RuntimeAssetSnapshotEntry = {
+      ...rootEntry,
+      payload: remapRuntimeAssetPayload(rootEntry.kind, rootEntry.payload, handleMap),
+    };
+    return {
+      snapshot: {
+        rootHandle: rawSnapshot.rootHandle,
+        entries: [remappedRoot],
+      } satisfies RuntimeAssetSnapshot,
+      release,
+    };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+function serializeRuntimePayload(
+  value: unknown,
+  budget: { bytes: number },
+  seen = new WeakSet<object>(),
+): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return typeof value === 'bigint' ? Number(value) : value;
+  }
+  if (ArrayBuffer.isView(value)) {
+    const view = value as ArrayBufferView;
+    budget.bytes += view.byteLength;
+    if (budget.bytes > RUNTIME_SNAPSHOT_MAX_BYTES) {
+      throw new Error('Runtime asset snapshot exceeds 64 MiB transport budget');
+    }
+    const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    return {
+      __fxTypedArray: view.constructor.name,
+      base64: bytesToBase64(bytes),
+    };
+  }
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((entry) => serializeRuntimePayload(entry, budget, seen));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof entry === 'function' || entry === undefined) continue;
+    out[key] = serializeRuntimePayload(entry, budget, seen);
+  }
+  return out;
+}
+
+function collectMaterialParamKindSets(raw: Record<string, unknown>): {
+  readonly textures: ReadonlySet<string>;
+  readonly samplers: ReadonlySet<string>;
+} {
+  const textures = new Set<string>();
+  const samplers = new Set<string>();
+  if (!Array.isArray(raw.parameters)) return { textures, samplers };
+  for (const p of raw.parameters as readonly Record<string, unknown>[]) {
+    if (typeof p?.name !== 'string' || typeof p?.type !== 'string') continue;
+    if (p.type.startsWith('texture')) textures.add(p.name);
+    else if (p.type === 'sampler') samplers.add(p.name);
+  }
+  return { textures, samplers };
+}
+
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+function visitMaterialValueEntry(
+  assets: NonNullable<App['assets']>,
+  key: string,
+  val: unknown,
+  textures: ReadonlySet<string>,
+  samplers: ReadonlySet<string>,
+  visit: (handle: number, expectedKind?: string) => void,
+): void {
+  const visitTexture = (candidate: number): void => {
+    for (const texKind of ['texture', 'equirect', 'gpu-texture'] as const) {
+      if (assets.validate(candidate as AssetHandle, texKind).ok) {
+        visit(candidate, texKind);
+        break;
+      }
+    }
+  };
+  if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
+    const binding = val as Record<string, unknown>;
+    if (isPositiveInt(binding.texture)) visitTexture(binding.texture);
+    if (
+      isPositiveInt(binding.sampler) &&
+      assets.validate(binding.sampler as AssetHandle, 'sampler').ok
+    ) {
+      visit(binding.sampler, 'sampler');
+    }
+    return;
+  }
+  if (!isPositiveInt(val)) return;
+  if (textures.has(key) || /(?:Map|Texture|Tex|Cube|Volume)$/i.test(key)) {
+    visitTexture(val);
+  } else if (
+    (samplers.has(key) || /Sampler$/i.test(key)) &&
+    assets.validate(val as AssetHandle, 'sampler').ok
+  ) {
+    visit(val, 'sampler');
+  }
+}
+
+function visitMaterialRuntimeDependencies(
+  assets: NonNullable<App['assets']>,
+  raw: Record<string, unknown>,
+  visit: (handle: number, expectedKind?: string) => void,
+): void {
+  if (typeof raw.parent === 'number' && raw.parent > 0) visit(raw.parent, 'material');
+  if (typeof raw.subsurfaceProfile === 'number' && raw.subsurfaceProfile > 0) {
+    visit(raw.subsurfaceProfile, 'subsurface-profile');
+  }
+  if (!raw.values || typeof raw.values !== 'object' || Array.isArray(raw.values)) return;
+  const { textures, samplers } = collectMaterialParamKindSets(raw);
+  for (const [key, val] of Object.entries(raw.values as Record<string, unknown>)) {
+    visitMaterialValueEntry(assets, key, val, textures, samplers, visit);
+  }
+}
+
+function exportRuntimeAssetSnapshot(
+  assets: NonNullable<App['assets']>,
+  guid: string,
+): {
+  readonly rootHandle: number;
+  readonly entries: readonly {
+    readonly handle: number;
+    readonly kind: string;
+    readonly payload: unknown;
+  }[];
+} {
+  const parsed = parseRuntimeAssetGuid(guid);
+  if (!parsed) throw new EngineWorkspaceError('asset-not-found', 'A valid runtime asset GUID');
+  const rawEntries: {
+    readonly handle: number;
+    readonly kind: string;
+    readonly raw: Record<string, unknown>;
+  }[] = [];
+  const visited = new Set<number>();
+  const visit = (handle: number, expectedKind?: string): void => {
+    if (visited.has(handle) || visited.size >= RUNTIME_SNAPSHOT_MAX_ASSETS) return;
+    if (!assets.validate(handle as AssetHandle, expectedKind).ok) return;
+    visited.add(handle);
+    const readResult = assets.read(handle as AssetHandle);
+    if (!readResult.ok) return;
+    const raw = readResult.value as Record<string, unknown>;
+    const kind = typeof raw.kind === 'string' ? raw.kind : (expectedKind ?? 'mesh');
+    // Visit transitive runtime dependencies before emitting this asset so adoption order is topological.
+    if (kind === 'mesh' && Array.isArray(raw.materialSlots)) {
+      for (const slot of raw.materialSlots as readonly Record<string, unknown>[]) {
+        if (typeof slot?.defaultMaterial === 'number') visit(slot.defaultMaterial, 'material');
+      }
+    } else if (kind === 'material') {
+      visitMaterialRuntimeDependencies(assets, raw, visit);
+    }
+    rawEntries.push({ handle, kind, raw });
+  };
+  visit(parsed.handle, parsed.kind);
+  if (!rawEntries.some((entry) => entry.handle === parsed.handle)) {
+    throw new EngineWorkspaceError('asset-not-found', 'The live runtime asset in this World');
+  }
+  const maxTextureDim = choosePreviewTextureMaxDim(rawEntries);
+  const budget = { bytes: 0 };
+  const entries = rawEntries.map(({ handle, kind, raw }) => ({
+    handle,
+    kind,
+    payload: serializeRuntimePayload(
+      prepareRuntimeAssetForPreview(kind, raw, maxTextureDim),
+      budget,
+    ),
+  }));
+  return { rootHandle: parsed.handle, entries };
+}
+
 export interface EngineWorkspaceBrowserOptions {
   readonly input?: CanvasInputBoundary;
   /** Registered game reads from this native Play generation. */
@@ -64,6 +609,7 @@ export interface EngineWorkspaceBrowserOptions {
   readonly app: App;
   readonly surface?: HTMLElement;
   readonly initialAsset?: EngineWorkspaceAsset;
+  readonly initialRuntimeSnapshot?: unknown;
   readonly createPreviewApp?: (input: {
     context: Context;
     canvas: HTMLCanvasElement;
@@ -81,7 +627,7 @@ export interface EngineWorkspaceBrowserOptions {
   readonly openResourcePreview?: (
     input: Parameters<
       NonNullable<Parameters<typeof createEngineWorkspaceAppPreview>[0]['openResourcePreview']>
-    >[0] & { canvas: HTMLCanvasElement },
+    >[0] & { canvas: HTMLCanvasElement; runtimeSnapshot?: unknown },
   ) => Promise<EngineWorkspaceResourcePreviewOwner>;
   readonly openScenePreview?: OpenWorkspaceScenePreview;
 }
@@ -93,6 +639,7 @@ type CommandInput = EngineWorkspaceCameraInput & {
   readonly viewIdentity?: string;
   readonly preparation?: number;
   readonly fields?: readonly WorkspaceAssetFieldWrite[];
+  readonly runtimeSnapshot?: unknown;
   readonly fieldWrite?: WorkspaceAssetFieldWrite;
   readonly content?: RuntimePackContent;
   readonly guid?: string;
@@ -145,6 +692,7 @@ const ISOLATED_CHILD_SERVICES = [
 
 const READ_ONLY_OPERATIONS = new Set([
   'describe',
+  'exportRuntimeAsset',
   'scene.tree.get',
   'entity.inspect',
   'preview.texture.get',
@@ -155,6 +703,50 @@ const READ_ONLY_OPERATIONS = new Set([
   'target.pick',
   'viewport.output.get',
 ]);
+
+function copyErrorCauseFields(
+  value: object,
+  record: Record<string, unknown>,
+  depth: number,
+  seen: Set<object>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (value instanceof Error || typeof record.name === 'string') {
+    if (typeof record.name === 'string') out.name = record.name;
+    if (typeof record.message === 'string') out.message = record.message;
+    if (typeof record.stack === 'string') out.stack = record.stack;
+  }
+  for (const key of ['code', 'expected', 'hint', 'message', 'reason']) {
+    if (typeof record[key] === 'string' && !(key in out)) out[key] = record[key];
+  }
+  if (record.detail !== null && typeof record.detail === 'object') {
+    out.detail = serializeErrorCause(record.detail, depth + 1, seen);
+  }
+  const nestedCause = record.cause ?? record.rootCause;
+  if (nestedCause !== undefined) {
+    out.cause = serializeErrorCause(nestedCause, depth + 1, seen);
+  }
+  return out;
+}
+
+function serializeErrorCause(value: unknown, depth = 0, seen = new Set<object>()): unknown {
+  if (value === null || value === undefined || depth > 6) return undefined;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean')
+    return value;
+  if (typeof value !== 'object' || seen.has(value)) return undefined;
+  seen.add(value);
+  if (Array.isArray(value))
+    return value.slice(0, 16).map((v) => serializeErrorCause(v, depth + 1, seen));
+  const record = value as Record<string, unknown>;
+  const out = copyErrorCauseFields(value, record, depth, seen);
+  if (Object.keys(out).length === 0) {
+    for (const [k, v] of Object.entries(record)) {
+      const next = serializeErrorCause(v, depth + 1, seen);
+      if (next !== undefined) out[k] = next;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 function workspaceCommandFailure(cause: unknown): EngineWorkspaceError {
   if (cause instanceof EngineWorkspaceError) return cause;
@@ -173,7 +765,9 @@ function workspaceCommandFailure(cause: unknown): EngineWorkspaceError {
       value.detail !== null && typeof value.detail === 'object'
         ? (value.detail as Readonly<Record<string, unknown>>)
         : {};
-    return new EngineWorkspaceError(code, expected, hint, detail);
+    const nestedCause =
+      value.cause ?? value.rootCause ?? (cause instanceof Error ? cause.cause : undefined);
+    return new EngineWorkspaceError(code, expected, hint, detail, nestedCause);
   }
   return new EngineWorkspaceError(
     'engine-workspace-browser-failure',
@@ -376,6 +970,18 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
           .request(engineWorkspaceResultService(target.targetId), payload)
           .catch(() => {});
     };
+    function isFatalPreviewRenderError(error: { readonly code: string }): boolean {
+      const code = error.code;
+      return (
+        code === 'render-backend-error' ||
+        code === 'device-operation-failed' ||
+        code === 'graph-build-failed' ||
+        code === 'material-program-not-cooked' ||
+        code === 'material-specialization-not-cooked' ||
+        code.startsWith('shader-')
+      );
+    }
+
     const removeErrors = app.onError((error) => {
       if (errors.length === 32) errors.shift();
       errors.push({
@@ -383,7 +989,12 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         hint: error.hint,
         ...('detail' in error ? { detail: error.detail } : {}),
       });
-      if (failure || disposed || app.world.execution.health !== 'poisoned') return;
+      const fatalPreviewRender =
+        isFatalPreviewRenderError(error) &&
+        (options.initialAsset !== undefined ||
+          (preview !== undefined && readyCompleted === undefined));
+      if (failure || disposed || (app.world.execution.health !== 'poisoned' && !fatalPreviewRender))
+        return;
       const hint = workspaceHintText(error.hint, error.expected);
       failure = new EngineWorkspaceError(
         error.code,
@@ -450,7 +1061,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
       return result;
     };
 
-    const captureTimeoutMs = () => (readyCompleted === undefined ? 30_000 : 10_000);
+    const captureTimeoutMs = () => (readyCompleted === undefined || !presented ? 30_000 : 10_000);
 
     const capture: NonNullable<EngineWorkspacePreview['capture']> = async (input) => {
       assertAvailable();
@@ -536,9 +1147,16 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
     };
 
     const resize: NonNullable<EngineWorkspaceAppTargetOptions['resize']> = ({ width, height }) => {
-      const dpr = Math.max(1, canvas.ownerDocument.defaultView?.devicePixelRatio ?? 1);
-      canvas.style.width = `${width / dpr}px`;
-      canvas.style.height = `${height / dpr}px`;
+      if (options.input) {
+        // Play fills its dedicated iframe via CSS 100%; avoid pinning pixel CSS sizes
+        // that clip the canvas inside a wider iframe during host layout transitions.
+        canvas.style.width = '100%';
+        canvas.style.height = '100%';
+      } else {
+        const dpr = Math.max(1, canvas.ownerDocument.defaultView?.devicePixelRatio ?? 1);
+        canvas.style.width = `${width / dpr}px`;
+        canvas.style.height = `${height / dpr}px`;
+      }
       syncCanvasDrawingBuffer(canvas, { width, height });
       frameFloor = submittedFrame;
     };
@@ -574,50 +1192,57 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
       const childPlugin: Plugin = {
         name: 'forgeax:workspace-inline-preview',
         async apply(childContext) {
-          const parking = canvas.ownerDocument.createElement('div');
-          parking.hidden = true;
-          parking.append(surface);
-          canvas.ownerDocument.body.append(parking);
-          childContext.effect(() => () => {
-            surface.remove();
-            parking.remove();
-          });
-          childApp = await create({
-            context: childContext,
-            canvas: childCanvas,
-            asset,
-            targetId: childId,
-          });
-          childBrowser = await childContext.plugin(engineWorkspaceBrowserPlugin, {
-            app: childApp,
-            canvas: childCanvas,
-            surface,
-            target: { ...childTarget, worldId: childApp.world.identity },
-            project,
-            initialAsset: asset,
-            ...(openResourcePreview ? { openResourcePreview } : {}),
-            transport: {
-              async request(_service: string, payload: unknown) {
-                const value = payload as Record<string, unknown>;
-                if (value.kind === 'ready') {
-                  opened = value.preview;
-                  return {};
-                }
-                return transport.request(engineWorkspaceResultService(target.targetId), value);
+          try {
+            const parking = canvas.ownerDocument.createElement('div');
+            parking.hidden = true;
+            parking.append(surface);
+            canvas.ownerDocument.body.append(parking);
+            childContext.effect(() => () => {
+              surface.remove();
+              parking.remove();
+            });
+            childApp = await create({
+              context: childContext,
+              canvas: childCanvas,
+              asset,
+              targetId: childId,
+            });
+            childBrowser = await childContext.plugin(engineWorkspaceBrowserPlugin, {
+              app: childApp,
+              canvas: childCanvas,
+              surface,
+              target: { ...childTarget, worldId: childApp.world.identity },
+              project,
+              initialAsset: asset,
+              ...(input.runtimeSnapshot === undefined
+                ? {}
+                : { initialRuntimeSnapshot: input.runtimeSnapshot }),
+              ...(openResourcePreview ? { openResourcePreview } : {}),
+              transport: {
+                async request(_service: string, payload: unknown) {
+                  const value = payload as Record<string, unknown>;
+                  if (value.kind === 'ready') {
+                    opened = value.preview;
+                    return {};
+                  }
+                  return transport.request(engineWorkspaceResultService(target.targetId), value);
+                },
+                subscribe(topic: string, listener: (value: unknown) => void) {
+                  return transport.subscribe(topic, (value) => {
+                    const command = value as Command;
+                    if (
+                      command?.kind === 'cancel' ||
+                      (command?.input?.targetId === childId && command.operation !== 'closePreview')
+                    )
+                      listener(value);
+                  });
+                },
               },
-              subscribe(topic: string, listener: (value: unknown) => void) {
-                return transport.subscribe(topic, (value) => {
-                  const command = value as Command;
-                  if (
-                    command?.kind === 'cancel' ||
-                    (command?.input?.targetId === childId && command.operation !== 'closePreview')
-                  )
-                    listener(value);
-                });
-              },
-            },
-          });
-          await childBrowser.await();
+            });
+            await childBrowser.await();
+          } catch (cause) {
+            throw workspaceCommandFailure(cause);
+          }
         },
       };
       const scope = ISOLATED_CHILD_SERVICES.reduce((s, name) => s.isolate(name), ctx);
@@ -655,6 +1280,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         throw new TypeError('Invalid target extent');
       await closePreview();
       signal.throwIfAborted();
+      if (app.world.execution.health !== 'poisoned') failure = undefined;
       errors.length = 0;
       await resize({ targetId: target.targetId, width, height });
       const next = await createEngineWorkspaceAppPreview({
@@ -669,7 +1295,36 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         ...(options.openScenePreview ? { openScenePreview: options.openScenePreview } : {}),
         ...(openResourcePreview === undefined
           ? {}
-          : { openResourcePreview: (req) => openResourcePreview({ ...req, canvas }) }),
+          : {
+              openResourcePreview: async (req) => {
+                const targetAssets = app.assets;
+                const adoptedDeps =
+                  input.runtimeSnapshot === undefined || targetAssets === undefined
+                    ? undefined
+                    : adoptRuntimeSnapshotDependencies(targetAssets, input.runtimeSnapshot);
+                try {
+                  const owner = await openResourcePreview({
+                    ...req,
+                    canvas,
+                    ...(adoptedDeps === undefined ? {} : { runtimeSnapshot: adoptedDeps.snapshot }),
+                  });
+                  if (adoptedDeps === undefined) return owner;
+                  return {
+                    ...owner,
+                    async close() {
+                      try {
+                        await owner.close?.();
+                      } finally {
+                        adoptedDeps.release();
+                      }
+                    },
+                  };
+                } catch (error) {
+                  adoptedDeps?.release();
+                  throw error;
+                }
+              },
+            }),
       });
       try {
         assertAvailable();
@@ -721,6 +1376,11 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         if (!app.assets || !input.guid)
           throw new Error('Asset inspection requires an AssetRegistry and GUID');
         return inspectEngineWorkspaceAsset(app.assets, input.guid, input.signal);
+      },
+      exportRuntimeAsset: (input) => {
+        if (!app.assets || !input.guid)
+          throw new Error('Runtime asset export requires an AssetRegistry and GUID');
+        return exportRuntimeAssetSnapshot(app.assets, input.guid);
       },
       async runtimePack(input, _cmd, onInstalled) {
         if (input.targetId !== target.targetId || input.worldId !== app.world.identity)
@@ -978,7 +1638,9 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
               code: error.code,
               expected: error.expected,
               hint: error.hint,
+              message: error.message,
               ...('detail' in error ? { detail: error.detail } : {}),
+              ...(error.cause === undefined ? {} : { cause: serializeErrorCause(error.cause) }),
             },
           });
         } finally {
@@ -993,21 +1655,28 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
 
     let opened: unknown;
     if (options.initialAsset)
-      opened = await execute(
-        {
-          kind: 'command',
-          id: target.targetId,
-          sessionId: target.sessionId,
-          operation: 'openPreview',
-          input: {
-            targetId: target.targetId,
-            asset: options.initialAsset,
-            width: target.width,
-            height: target.height,
+      try {
+        opened = await execute(
+          {
+            kind: 'command',
+            id: target.targetId,
+            sessionId: target.sessionId,
+            operation: 'openPreview',
+            input: {
+              targetId: target.targetId,
+              asset: options.initialAsset,
+              ...(options.initialRuntimeSnapshot === undefined
+                ? {}
+                : { runtimeSnapshot: options.initialRuntimeSnapshot }),
+              width: target.width,
+              height: target.height,
+            },
           },
-        },
-        new AbortController().signal,
-      );
+          new AbortController().signal,
+        );
+      } catch (cause) {
+        throw workspaceCommandFailure(cause);
+      }
     canvas.ownerDocument.documentElement.dataset.forgeaxWorkspaceReady = 'true';
     await send({
       kind: 'ready',

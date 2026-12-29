@@ -2,7 +2,6 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  createLumenHwrtKernelFeature,
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
@@ -22,6 +21,7 @@ import {
   type Tape,
   usesAccelerationStructures,
 } from '@forgeax/engine-rhi-debug';
+import { createLumenHwrtKernelFeature } from '@forgeax/engine-shader/srp-lumen-hwrt';
 import { describe, expect, it } from 'vitest';
 import { runCliRhiDebugOperation } from '../rhi-debug/cli-context';
 

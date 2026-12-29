@@ -2,7 +2,7 @@ import {
   WGSL_FORWARD_CONTACT_SHADOW,
   WGSL_FORWARD_SCREEN_COMPOSE,
   WGSL_FORWARD_SCREEN_DATA_BASEPASS_HELPERS,
-} from '../kernel/index.js';
+} from '../kernel/shared-pbr-wgsl.js';
 
 export {
   WGSL_FORWARD_CONTACT_SHADOW,

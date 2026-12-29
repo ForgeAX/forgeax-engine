@@ -96,6 +96,7 @@ export interface MeshByteRange {
 }
 
 export interface TrackedMeshLayoutSignature {
+  readonly vertexStrideFloats?: number | undefined;
   readonly vertexCount: number;
   readonly indexCount: number;
   readonly indexIsUint32: boolean;
@@ -231,6 +232,7 @@ export function buildTrackedMeshSignature(
   mesh: MeshAsset,
   hooks: MeshRangeLayoutHooks,
   options: {
+    readonly vertexStrideFloats?: number | undefined;
     readonly skinned: boolean;
     readonly hasVertexColors: boolean;
     readonly topology: MeshRangeTopology | undefined;
@@ -249,6 +251,7 @@ export function buildTrackedMeshSignature(
     indexCount: mesh.indices?.length ?? 0,
     indexIsUint32: mesh.indices instanceof Uint32Array,
     skinned: options.skinned,
+    vertexStrideFloats: options.vertexStrideFloats,
     hasVertexColors: options.hasVertexColors,
     hasTangentFrame: hooks.getAttributeWindow(mesh, 'tangentFrame') !== undefined,
     hasUv1: mesh.attributes.uv1 !== undefined,
@@ -481,6 +484,13 @@ export function classifyMeshDelta(
     if (bad) return { ok: false, reason: bad };
   }
 
+  // Repack the resource before writing any range when its one-hot proof can change.
+  if (
+    sig.vertexStrideFloats !== undefined &&
+    (rawAttrMap.has('skinWeight') || rawAttrMap.has('skinIndex'))
+  ) {
+    return { ok: false, reason: 'topology-or-layout-change' };
+  }
   const attributeIntervals = new Map<MeshAttributeKey, readonly MeshVertexInterval[]>();
   for (const [key, list] of rawAttrMap) {
     attributeIntervals.set(key, coalesceVertexIntervals(list));
@@ -922,7 +932,7 @@ function patchInterleavedVerticesInPlace(
 ): PatchedMeshVertexResult {
   const target = state.uploadVertices;
   const skinned = state.signature.skinned;
-  const rowStride = skinned ? 20 : 12;
+  const rowStride = state.signature.vertexStrideFloats ?? (skinned ? 20 : 12);
   const rowBytes = rowStride * 4;
   let packedBytes = 0;
 
@@ -935,7 +945,7 @@ function patchInterleavedVerticesInPlace(
       attributeIntervals,
       hooks,
     );
-    if (skinned)
+    if (skinned && rowStride === 20)
       packedBytes += patchSkinnedJointsAndWeights(target, mesh, attributeIntervals, hooks);
   }
   const rowIntervals = mergeAllAttributeIntervals(attributeIntervals);

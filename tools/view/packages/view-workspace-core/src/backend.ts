@@ -7,10 +7,13 @@ import { ViewWorkspaceBroker } from './broker.ts';
 import { registerTools } from '@forgeax/engine-plugin';
 import { defineTool, toolJsonSchema } from '@forgeax/engine-tool-runtime';
 import { VIEW_WORKSPACE_OPERATIONS, createWorkspaceRequest } from './contract.ts';
-import { createWorkspaceToolContributions, defineWorkspaceOperations, workspaceToolValue } from './tool-runtime.ts';
+import { resolveWorkspaceOperation } from './api.ts';
+import { createWorkspaceToolContributions, defineWorkspaceOperations, workspaceOperationResult } from './tool-runtime.ts';
 
 export const VIEW_WORKSPACE_CORE_PLUGIN_ID = 'forgeax.view.service.workspace.backend';
 export const VIEW_WORKSPACE_CORE_MODULE = '@forgeax/view-workspace-core/backend';
+
+const OWNER_PREFIXED_OPERATIONS = new Set(['display.bind', 'display.status']);
 
 export const viewWorkspaceCoreBackendPlugin = {
   name: VIEW_WORKSPACE_CORE_PLUGIN_ID,
@@ -27,22 +30,34 @@ export const viewWorkspaceCoreBackendPlugin = {
       packSources: config.packSources,
     });
     const toolApi = ctx.get?.('toolApi', false);
-    const operations = defineWorkspaceOperations(VIEW_WORKSPACE_OPERATIONS.map(operation => ({
-      id: `view.workspace.${operation}`,
-      operation,
-    })));
+    const operations = defineWorkspaceOperations(
+      VIEW_WORKSPACE_OPERATIONS
+        .filter(operation => !OWNER_PREFIXED_OPERATIONS.has(operation))
+        .map(operation => resolveWorkspaceOperation(operation, toolApi)),
+    );
     const tools: ToolContribution[] = createWorkspaceToolContributions(workspace, operations);
+    const callInputSchema = {
+      type: 'object',
+      properties: {
+        operation: { type: 'string', minLength: 1, description: 'Relative workspace operation ID, e.g. tabs.get, pack.reveal, asset.open.' },
+        args: { type: 'object', description: 'Typed argument object for the operation.' },
+        root: { type: 'string', minLength: 1 },
+      },
+      required: ['operation'],
+      additionalProperties: false,
+    } as const;
     tools.push(defineTool({
       id: 'view.workspace.call', path: ['view', 'workspace', 'call'],
       title: 'Call View workspace API', summary: 'Call an operation on the running View workspace.',
       realm: 'host',
-      argsSchema: toolJsonSchema({ type: 'object', properties: { operation: { type: 'string' }, args: { type: 'object' }, root: { type: 'string' } }, required: ['operation'], additionalProperties: false }),
-      resultSchema: toolJsonSchema({}), inputSchema: { type: 'object' }, outputSchema: {}, evidence: [],
+      argsSchema: toolJsonSchema(callInputSchema),
+      resultSchema: toolJsonSchema({}), inputSchema: callInputSchema, outputSchema: {}, evidence: [],
     }, async (input, context) => {
-      const result = await workspace.call(createWorkspaceRequest((input as { operation: string }).operation, (input as { args?: Record<string, unknown> }).args ?? {}, {
+      const op = (input as { operation: string }).operation;
+      const result = await workspace.call(createWorkspaceRequest(op, (input as { args?: Record<string, unknown> }).args ?? {}, {
         clientId: 'view-cli', token: workspace.accessToken,
       }), { signal: context.signal, caller: context.caller });
-      return workspaceToolValue(result);
+      return workspaceOperationResult(op, result);
     }));
     const revokeTools = toolApi ? registerTools(ctx, tools, {
       sourceId: 'view-workspace', module: '@forgeax/view-workspace-core/backend', realm: 'host',

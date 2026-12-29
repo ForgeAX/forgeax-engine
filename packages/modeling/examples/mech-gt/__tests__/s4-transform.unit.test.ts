@@ -1,5 +1,5 @@
 import { decodeSnapshot } from '@forgeax/engine-modeling/recipes';
-import { model } from '@forgeax/engine-modeling';
+import { model } from '@forgeax/engine-modeling/edit';
 import { describe, expect, it } from 'vitest';
 import parts from '../parts.json' with { type: 'json' };
 import { TRANSFORM } from '../pose';

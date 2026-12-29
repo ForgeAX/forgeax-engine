@@ -5,9 +5,8 @@
 //   2. Histogram Eye Adaptation (`auto`) dark -> bright -> dark convergence.
 
 import { describe, expect, it } from 'vitest';
+import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {
-  createAutoExposureKernelFeature,
-  createSceneVelocityKernelFeature,
   type KernelAssetApi,
   type KernelOwnedAssetApi,
   KernelStandardSceneRenderer,
@@ -17,6 +16,9 @@ import {
   packKernelMeshVertices,
   type SceneVelocityDrawItem,
 } from '../index.js';
+import { createAutoExposureKernelFeature } from '../pipeline/features/auto-exposure-feature.js';
+import { createSceneVelocityKernelFeature } from '../pipeline/features/scene-velocity-feature.js';
+import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 function makeQuadMesh(halfW: number, halfH: number) {
@@ -108,6 +110,7 @@ describe('render-kernel lighting & masked velocity Dawn invariants', () => {
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const vel = createSceneVelocityKernelFeature(assets).unwrap();
     const quad = makeQuadMesh(1.1, 1.1);
     const posBuf = assets
@@ -293,6 +296,7 @@ describe('render-kernel lighting & masked velocity Dawn invariants', () => {
       outputFormat: 'rgba8unorm',
       hdrFormat: 'rgba16float',
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const autoExp = createAutoExposureKernelFeature(assets, {
       hdrFormat: 'rgba16float',
       mode: 'auto',
@@ -395,6 +399,7 @@ describe('render-kernel lighting & masked velocity Dawn invariants', () => {
       hdrFormat: 'rgba16float',
       defaultClearColor: [0, 0, 0, 1],
     }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
     const autoExp = createAutoExposureKernelFeature(assets, {
       hdrFormat: 'rgba16float',
       mode: 'auto',

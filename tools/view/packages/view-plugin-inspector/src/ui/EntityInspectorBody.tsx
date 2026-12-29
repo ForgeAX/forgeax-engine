@@ -1,11 +1,11 @@
 import {
   CollapsibleSection, EmptyState, FloatingMenu, IconButton, Menu,
-  MaterialSlot, PanelHeader, PropertyRow, SearchField, Text, Toolbar, useClipboardAction, type AnchorRect,
+  MaterialSlot, PanelHeader, PropertyRow, SearchField, Text, Toolbar, Tooltip, useClipboardAction, type AnchorRect,
 } from '@forgeax/view-components';
-import { Box, Copy, Crosshair, Layers, Maximize2, Minimize2, Move3d, SlidersHorizontal } from 'lucide-react';
+import { Box, Check, Copy, Crosshair, Layers, Maximize2, Minimize2, Move3d, SlidersHorizontal } from 'lucide-react';
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import {
-  compactInspectorDisplay, inspectorComponentDisplayName,
+  compactInspectorDisplay, inspectorComponentDisplayName, inspectorEntityHasTransform,
   inspectorFieldMatches, inspectorGroups, inspectorSectionMatches, inspectorSections,
   type InspectorEntity, type InspectorField, type InspectorGroup, type InspectorResourceReference,
 } from '../inspection.ts';
@@ -55,6 +55,8 @@ export function EntityInspectorBody({ source, selectionCount = 1, focus, openAss
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState(() => new Set(inspectorSections(source, 'all').filter(section => section.defaultCollapsed).map(section => section.key)));
   const [menu, setMenu] = useState<{ anchor: AnchorRect; value?: unknown; settings?: boolean } | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const detailScroll = useRef<HTMLDivElement | null>(null);
   const sectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const queryText = query.trim().toLowerCase();
@@ -104,12 +106,28 @@ export function EntityInspectorBody({ source, selectionCount = 1, focus, openAss
     setComponentNavigation(null);
     setGroup(next);
   };
-  const copy = (value: unknown) => { if (value !== undefined) void writeClipboard(JSON.stringify(value, null, 2)); };
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+  }, []);
+  const copy = (value: unknown, id = 'entity') => {
+    if (value === undefined) return;
+    void Promise.resolve(writeClipboard(JSON.stringify(value, null, 2))).then(() => {
+      setCopiedId(id);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedId(null);
+      }, 2000);
+    }).catch(() => {});
+  };
   const showContext = (event: MouseEvent, value: unknown) => {
     event.preventDefault();
     event.stopPropagation();
     setMenu({ anchor: { left: event.clientX, right: event.clientX, top: event.clientY, bottom: event.clientY, width: 0, height: 0 }, value });
   };
+  const hasTransform = inspectorEntityHasTransform(source);
+  const canFocus = Boolean(focus) && hasTransform;
+  const focusLabel = hasTransform ? t('inspector.focusObject') : t('inspector.focusNoTransform');
   return <div className="fx-inspector__body insp-entity-body" data-testid="insp-entity-body" data-group={group} data-entity-kind={source.kind}>
     <div className="insp-components-card" data-testid="insp-components-card">
     <PanelHeader className="insp-header" onContextMenu={event => showContext(event, source.raw)} start={
@@ -119,9 +137,19 @@ export function EntityInspectorBody({ source, selectionCount = 1, focus, openAss
         </span></span>
     } end={<span className="insp-header-end">
       <span className="badge" title={t(`inspector.types.${source.kind}`)}>{t(`inspector.types.${source.kind}`)}</span>
-      <IconButton variant="quiet" size="compact" icon={<Crosshair size={15} />} label={t('inspector.focusObject')} data-action={INSPECTOR_ACTIONS.focus} disabled={!focus} onClick={focus} />
-      <IconButton variant="quiet" size="compact" icon={<Copy size={15} />} label={t('inspector.copyJson')} data-action={INSPECTOR_ACTIONS.copyEntity} onClick={() => copy(source.raw)} />
+      <Tooltip content={focusLabel} portaled>
+        <span className="insp-focus-btn-wrap" data-disabled={!canFocus ? 'true' : undefined}>
+          <IconButton variant="quiet" size="compact" icon={<Crosshair size={15} />} label={focusLabel} title="" data-action={INSPECTOR_ACTIONS.focus} disabled={!canFocus} onClick={canFocus ? focus : undefined} />
+        </span>
+      </Tooltip>
+      <IconButton variant="quiet" size="compact" icon={copiedId === 'entity' ? <Check size={15} /> : <Copy size={15} />} label={copiedId === 'entity' ? t('inspector.copied') : t('inspector.copyJson')} data-action={INSPECTOR_ACTIONS.copyEntity} onClick={() => copy(source.raw, 'entity')} />
     </span>} />
+    {copiedId ? (
+      <div className="insp-copy-feedback" role="status" aria-live="polite" data-testid="insp-copy-toast">
+        <Check size={13} aria-hidden />
+        <span>{t('inspector.copied')}</span>
+      </div>
+    ) : null}
     <nav className="insp-component-browser" data-testid="insp-component-list" aria-label={t('inspector.components')}>
       <Text as="div" variant="caption" tone="muted" className="insp-component-browser-heading">{t('inspector.components')}</Text>
       <ul>{source.components.map(component => <li key={component.name}>
@@ -160,8 +188,8 @@ export function EntityInspectorBody({ source, selectionCount = 1, focus, openAss
           })} triggerProps={{ 'data-action': INSPECTOR_ACTIONS.toggleComponent }}
             title={<span className="cat-title">{section.key === 'Transform' ? <Move3d size={13} />
               : section.kind === 'materials' ? <Layers size={13} /> : <Box size={13} />}{title(section)}</span>}
-            trailing={<IconButton className="insp-component-copy" variant="quiet" size="compact" icon={<Copy size={13} />} label={t('inspector.menu.copyComponentJson')}
-              data-action={INSPECTOR_ACTIONS.copyComponent} onClick={() => copy(source.raw.components.find(component => component.name === section.component))} />}>
+            trailing={<IconButton className="insp-component-copy" variant="quiet" size="compact" icon={copiedId === `component:${section.key}` ? <Check size={13} /> : <Copy size={13} />} label={copiedId === `component:${section.key}` ? t('inspector.copied') : t('inspector.menu.copyComponentJson')}
+              data-action={INSPECTOR_ACTIONS.copyComponent} onClick={() => copy(source.raw.components.find(component => component.name === section.component), `component:${section.key}`)} />}>
             {section.kind === 'mesh' ? <InspectorAssetReference reference={source.meshReference} openAsset={openAsset} browseAsset={browseAsset} />
               : section.kind === 'materials' ? <InspectorMaterials references={source.materialOverrides}
                 truncated={source.materialOverridesTruncated} openAsset={openAsset} browseAsset={browseAsset} query={sectionMatches(section) ? '' : queryText} />
@@ -177,8 +205,8 @@ export function EntityInspectorBody({ source, selectionCount = 1, focus, openAss
                             openAsset={openAsset} browseAsset={browseAsset} query={sectionMatches(section) || inspectorFieldMatches(field, query, labelFor(section.component, field)) ? '' : queryText} />
                           : renderAuthorField ? renderAuthorField(section.component, field, <InspectorFieldView field={compactInspectorDisplay(field)} openAsset={openAsset} browseAsset={browseAsset} />) : <InspectorFieldView field={compactInspectorDisplay(field)} openAsset={openAsset} browseAsset={browseAsset} />}</span>
                       </PropertyRow>
-                      <IconButton className="insp-field-copy" variant="quiet" size="compact" icon={<Copy size={12} />} label={t('inspector.menu.copyValue')}
-                        data-action={INSPECTOR_ACTIONS.copyField} disabled={field.rawValue === undefined} onClick={() => copy(field.rawValue)} />
+                      <IconButton className="insp-field-copy" variant="quiet" size="compact" icon={copiedId === `field:${section.component}:${field.key}` ? <Check size={12} /> : <Copy size={12} />} label={copiedId === `field:${section.component}:${field.key}` ? t('inspector.copied') : t('inspector.menu.copyValue')}
+                        data-action={INSPECTOR_ACTIONS.copyField} disabled={field.rawValue === undefined} onClick={() => copy(field.rawValue, `field:${section.component}:${field.key}`)} />
                     </div>)}
           </CollapsibleSection>
         </div>)}

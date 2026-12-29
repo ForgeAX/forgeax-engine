@@ -1,4 +1,3 @@
-import { PIPELINE_WGSL_ASSETS, RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
 import {
   kernelMat4Invert,
@@ -7,7 +6,9 @@ import {
   kernelMat4Perspective,
   packKernelMeshChannels,
 } from '@forgeax/engine-shader/kernel-srp';
+import { SC_CARDS_3D_VIS_WGSL } from '@forgeax/engine-shader/srp-lumen-hwrt';
 import { describe, expect, it } from 'vitest';
+import { PIPELINE_WGSL_ASSETS } from '../../../shader/src/kernel/pipeline-wgsl-assets.js';
 import {
   createNativeStandardSceneRenderer,
   isNativeRenderKernelAvailable,
@@ -179,7 +180,7 @@ function makeCamera(
   kernelMat4LookAt(eye, target, [0, 1, 0], view);
   kernelMat4Perspective(Math.PI / 3, width / height, 0.1, 120, proj);
   kernelMat4Multiply(proj, view, viewProj);
-  return { view, proj, viewProj, position: eye };
+  return { view, proj, viewProj, position: eye, tonemap: 'none' as const };
 }
 
 function sampleRegionRgb(
@@ -404,7 +405,7 @@ function createResidencyDiagFeature(
   outcomeOrigin: readonly [number, number, number],
   heroZThreshold: number,
 ): { feature: KernelRenderFeature<KernelStandardPipelineFrame>; dispose: () => void } {
-  const sc3dCode = RENDER_WGSL_ASSETS['viewport-output/sc-cards-3d-vis'].replaceAll(
+  const sc3dCode = SC_CARDS_3D_VIS_WGSL.replaceAll(
     '__FX_RTPL_SC_COMMON__',
     PIPELINE_WGSL_ASSETS['lumen/surface-cache/common'],
   );

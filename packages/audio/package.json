@@ -15,6 +15,18 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.mjs"
+    },
+    "./spatial": {
+      "types": "./dist/spatial.d.ts",
+      "import": "./dist/spatial.mjs"
+    },
+    "./sound-cue": {
+      "types": "./dist/sound-cue-plugin.d.ts",
+      "import": "./dist/sound-cue-plugin.mjs"
+    },
     "./decoder": {
       "types": "./dist/assets/audio-decoder.d.ts",
       "import": "./dist/assets/audio-decoder.mjs"

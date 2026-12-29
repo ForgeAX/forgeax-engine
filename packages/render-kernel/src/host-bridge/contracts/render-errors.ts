@@ -955,12 +955,10 @@ interface RetiredRenderErrorDetailByCode {
   >;
   readonly 'camera-view-invalid': Readonly<Record<'field' | 'value', unknown>>;
   readonly 'cleanup-failed': Readonly<Record<'causes' | 'operation', unknown>>;
-  readonly 'cloud-layer-cache-invalid': Readonly<Record<'reason' | 'sourceKey', unknown>>;
   readonly 'cloud-layer-capability-missing': Readonly<Record<'capability', unknown>>;
   readonly 'cloud-layer-invalid-parameter': Readonly<
     Record<'expected' | 'field' | 'value', unknown>
   >;
-  readonly 'cloud-layer-owner-conflict': Readonly<Record<'count', unknown>>;
   readonly 'cloud-layer-resource-failed': Readonly<
     Record<'cause' | 'generation' | 'stage', unknown>
   >;

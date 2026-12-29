@@ -3,6 +3,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { gzip, ungzip } from '#tape-gzip';
 import { type createRhiDebugError, debugFailure, invalidTape } from '../errors';
+import { digestBytesAsync } from './digest-async';
 import {
   type RhiCallEvent,
   TAPE_MAGIC,
@@ -78,6 +79,118 @@ export function encodeTapeParts(
       digest: known ? blob.hash : digestBytes(payload),
     });
     offset += payload.byteLength;
+  }
+  const json = canonicalJson({
+    header: { ...tape.header, blobCount: blobs.length },
+    bootstrap: tape.bootstrap,
+    events: tape.events,
+    blobs,
+  });
+  const jsonBytes = new TextEncoder().encode(json);
+  const head = new Uint8Array(TAPE_PREAMBLE_BYTES + jsonBytes.byteLength);
+  head.set(MAGIC_BYTES, 0);
+  const view = new DataView(head.buffer);
+  view.setUint32(MAGIC_BYTES.byteLength, jsonBytes.byteLength, true);
+  view.setUint32(MAGIC_BYTES.byteLength + 4, offset, true);
+  head.set(jsonBytes, TAPE_PREAMBLE_BYTES);
+  return ok({ parts: [head, ...payloads], byteLength: head.byteLength + offset });
+}
+
+const ASYNC_GZIP_MIN_BYTES = 4096;
+const ASYNC_ENCODE_CONCURRENCY = 8;
+
+async function gzipAsync(bytes: Uint8Array): Promise<Uint8Array> {
+  if (bytes.byteLength < ASYNC_GZIP_MIN_BYTES || typeof CompressionStream !== 'function') {
+    return gzip(bytes);
+  }
+  try {
+    const stream = new CompressionStream('gzip');
+    const writer = stream.writable.getWriter();
+    const view =
+      bytes.buffer instanceof ArrayBuffer
+        ? (bytes as Uint8Array<ArrayBuffer>)
+        : new Uint8Array(bytes);
+    const writePromise = writer.write(view).then(() => writer.close());
+    const reader = stream.readable.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value !== undefined && value.byteLength > 0) {
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+    await writePromise;
+    return concatParts(chunks, total);
+  } catch {
+    return gzip(bytes);
+  }
+}
+
+/**
+ * Async container encoder that uses native `CompressionStream('gzip')` and
+ * WebCrypto SHA-256 across bounded concurrent workers so large GPU resource
+ * snapshots do not block the Render Worker thread in pure-JS deflate/hashing.
+ */
+export async function encodeTapePartsAsync(
+  tape: Tape,
+  options: EncodePartsOptions = {},
+): Promise<Result<EncodedTapeParts, TapeInvalid>> {
+  const validation = validateTape(tape);
+  if (!validation.ok) return validation;
+  const count = tape.blobs.length;
+  const processed = new Array<{
+    readonly hash: string;
+    readonly payload: Uint8Array;
+    readonly compression: TapeBlobCompression;
+    readonly digest: string;
+  }>(count);
+
+  let nextIndex = 0;
+  const workerCount = Math.min(ASYNC_ENCODE_CONCURRENCY, Math.max(1, count));
+  const runWorker = async () => {
+    for (;;) {
+      const index = nextIndex++;
+      if (index >= count) return;
+      const blob = tape.blobs[index];
+      if (blob === undefined) return;
+      const raw = blob.bytes;
+      const requested = options.compression ?? blob.compression;
+      const compressed = requested === 'none' ? raw : await gzipAsync(raw);
+      const worthwhile =
+        compressed.byteLength + Math.max(32, Math.ceil(raw.byteLength / 100)) < raw.byteLength;
+      const compression: TapeBlobCompression =
+        requested === 'auto' ? (worthwhile ? 'gzip' : 'none') : requested;
+      const payload = compression === 'gzip' ? compressed : raw;
+      const known = options.contentHashes === true && compression === 'none';
+      let digest: string;
+      if (known) {
+        digest = blob.hash;
+      } else if (payload.buffer instanceof ArrayBuffer) {
+        digest = await digestBytesAsync(payload as Uint8Array<ArrayBuffer>);
+      } else {
+        digest = digestBytes(payload);
+      }
+      processed[index] = { hash: blob.hash, payload, compression, digest };
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  const payloads: Uint8Array[] = [];
+  const blobs: TapeBlobEntry[] = [];
+  let offset = 0;
+  for (const item of processed) {
+    payloads.push(item.payload);
+    blobs.push({
+      hash: item.hash,
+      offset,
+      length: item.payload.byteLength,
+      compression: item.compression,
+      digest: item.digest,
+    });
+    offset += item.payload.byteLength;
   }
   const json = canonicalJson({
     header: { ...tape.header, blobCount: blobs.length },

@@ -43,6 +43,9 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { readShaderManifestText } from '../../../../scripts/lib/shader-manifest.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 
 
 const FALSIFY = process.env.FALSIFY ?? '';
@@ -274,7 +277,7 @@ const MANIFEST_URL = `data:application/json,${encodeURIComponent(
   readShaderManifestText(resolve(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'shaders', 'manifest.json')),
 )}`;
 
-const created = await createKernelCompatRenderer(mockCanvas, { bundler: { shaderManifestUrl: MANIFEST_URL } });
+const created = await createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()], bundler: { shaderManifestUrl: MANIFEST_URL } });
 if (!created.ok) throw created.error;
 const renderer = created.value.renderer;
 const inspection = renderer.inspect();

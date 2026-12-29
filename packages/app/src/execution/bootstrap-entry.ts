@@ -36,6 +36,12 @@ export interface PreparedExecutionBootstrap {
   readonly root?: { readonly guid: string };
   /** Render features constructed in the realm that will own the Renderer. */
   readonly features?: readonly RenderFeature<unknown>[];
+  /** Demand-driven pure-ESM Cordis render plugins for this realm's renderer slot host. */
+  readonly renderPlugins?: NonNullable<
+    import('@forgeax/engine-runtime').CreateKernelCompatRendererOptions['renderPlugins']
+  >;
+  /** Target capability set used to prune unsupported render plugins. */
+  readonly targetCapabilities?: readonly import('@forgeax/engine-plugin/core').TargetCapability[];
   /** Caller-provided source/build identity; App transports it without deriving provenance. */
   readonly ssrIdentity?: SsrAdmissionIdentity;
   /** @deprecated Removed in 0.7. Managed Apps require constructor configuration instead. */
@@ -46,12 +52,26 @@ export interface PreparedExecutionBootstrap {
   readonly water?: AppWater;
   /** Composition preset for this realm: `'full'` (default 3D preset) or `'core'` (narrow core). */
   readonly profile?: 'full' | 'core';
+  /** Explicitly enable or omit optional runtime plugins in this realm. */
+  readonly optionalPlugins?: import('../types').AppOptionalPlugins;
   /** Explicit owner decoder contributions for this realm. */
   readonly assetDecoders?: readonly AssetDecoderContributionRef[];
   /** `'extend'` (default) or `'explicit'` decoder selection for this realm. */
   readonly assetDecoderMode?: AssetDecoderSelectionMode;
   /** Asset kinds required before replacing a live catalog publication in this realm. */
   readonly requiredAssetDecoderKinds?: readonly string[];
+  /** Optional animation plugins injected by DevKit/host when `animation` is enabled. */
+  readonly animationPlugins?: readonly Plugin[];
+  /** Optional audio backend plugin factory injected when `audio` is enabled. */
+  readonly createAudioBackend?: (options: unknown) => unknown;
+  /** Optional profiler factory injected in dev/profiling builds. */
+  readonly createProfiler?: (
+    options?: Parameters<typeof import('@forgeax/engine-profiler').createProfiler>[0],
+  ) => import('@forgeax/engine-profiler').Profiler;
+  /** Optional RHI Debug host hook installer injected in dev/capture builds. */
+  readonly installRhiDebug?: () => void;
+  /** Optional Terrain render-world bridge installer run in both Engine and Render realms. */
+  readonly installTerrainRender?: () => void;
 }
 
 /** Realm-local Host bridge available to execution bootstrap plugins. */

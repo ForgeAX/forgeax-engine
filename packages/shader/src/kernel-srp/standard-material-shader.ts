@@ -2,10 +2,12 @@ import { linkForwardPass, type SceneShaderSource } from '../kernel/forward-pass-
 import {
   type AnalyzedSurfaceV1Module,
   analyzeSurfaceV1Module,
+} from '../kernel/standard-material-lobes-wgsl.js';
+import {
   buildWaveEVertexBufferLayouts,
   resolveStandardMaterialPassEntryPoints,
   synthesizeStandardMaterialPass,
-} from '../kernel/index.js';
+} from '../kernel/standard-material-wgsl.js';
 import type { StandardMaterialProgramKey } from './standard-material-contract.js';
 import {
   collectExtendedMapSlotsFromMaterialInput,

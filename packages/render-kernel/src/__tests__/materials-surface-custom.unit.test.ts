@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { ensureReady } from '@forgeax/engine-render-wasm';
 import {
   hasAnyFullDeferredContextYMaterial,
   isNonOpaqueVelocityMaterial,
@@ -5,12 +8,15 @@ import {
   type KernelSceneSource,
   type KernelStandardCustomShaderOptions,
   type KernelStandardMaterialInput,
+  linkForwardPass,
   materialCanDiscard,
   needsForwardInDeferred,
   OBJ_FLAG_MASKED,
   packMaterialParams,
+  type SceneShaderSource,
   sceneObjectFlags,
 } from '@forgeax/engine-shader/kernel-srp';
+import type { MaterialParameter, MaterialValue } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { ok as success } from '../errors.js';
 import { KernelAssetBridgeCore } from '../host-bridge/asset-bridge-core.js';
@@ -699,6 +705,88 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
       }
       const { code } = program(input.customShadowShaderKey);
       expect(code.slice(code.indexOf('@fragment'))).toContain('textureSample(t_albedo');
+    }
+  });
+});
+
+describe('Doc-WGSL compile regression gate (custom-surface-shaders.md)', () => {
+  function extractDocSurfaceSnippets(doc: string) {
+    const blocks: Array<{
+      readonly label: string;
+      readonly parameters: MaterialParameter[];
+      readonly values: Record<string, MaterialValue>;
+      readonly surfaceWgsl: string;
+    }> = [];
+    const callRe = /const\s+(\w+)\s*=\s*Materials\.(?:standard|surface)\s*\(\{([\s\S]*?)\n\}\);/g;
+    for (const match of doc.matchAll(callRe)) {
+      const label = match[1] as string;
+      const body = match[2] ?? '';
+      const wgsl = /surfaceWgsl\s*:\s*(?:\/\*\s*wgsl\s*\*\/\s*)?`([\s\S]*?)`/.exec(body)?.[1];
+      if (!wgsl) continue;
+      const parameters: MaterialParameter[] = [];
+      const values: Record<string, MaterialValue> = {};
+      const paramsSection = /parameters\s*:\s*\[([\s\S]*?)\]/.exec(body)?.[1] ?? '';
+      for (const p of paramsSection.matchAll(
+        /\{\s*name\s*:\s*'([^']+)'\s*,\s*type\s*:\s*'([^']+)'/g,
+      )) {
+        const name = p[1] as string;
+        const type = p[2] as MaterialParameter['type'];
+        parameters.push({ name, type });
+        values[name] = type === 'texture' ? { texture: 42 as never } : 0.5;
+      }
+      blocks.push({ label, parameters, values, surfaceWgsl: wgsl });
+    }
+    return blocks;
+  }
+
+  it('compiles and Naga-validates every inline surfaceWgsl example in custom-surface-shaders.md', async () => {
+    const doc = readFileSync(
+      fileURLToPath(new URL('../../../shader/features/custom-surface-shaders.md', import.meta.url)),
+      'utf8',
+    );
+    const snippets = extractDocSurfaceSnippets(doc);
+    expect(snippets.map((s) => s.label)).toContain('mossyStone');
+    expect(snippets.length).toBeGreaterThanOrEqual(3);
+
+    const wasm = await ensureReady();
+    for (const snippet of snippets) {
+      const registeredShaders: Array<{ readonly key: string; readonly code: string }> = [];
+      const source = {
+        supportsScene4Bgl: true,
+        registerCustomShader: (key: string, shaderSource: SceneShaderSource) => {
+          registeredShaders.push({ key, code: linkForwardPass(shaderSource, false).code });
+          return { ok: true, value: registeredShaders.length };
+        },
+      } as unknown as KernelSceneSource;
+      const mat = Materials.standard({
+        parameters: snippet.parameters,
+        values: snippet.values,
+        surfaceWgsl: snippet.surfaceWgsl,
+      });
+      const resolved = new KernelCustomSurfaceSync().resolveSurface(
+        source,
+        mat,
+        undefined,
+        undefined,
+        undefined,
+      );
+      expect(resolved?.compiledWgsl, `resolveSurface failed for ${snippet.label}`).toBeDefined();
+      expect(
+        registeredShaders.length,
+        `expected custom shaders for ${snippet.label}`,
+      ).toBeGreaterThan(0);
+
+      for (const { key, code } of registeredShaders) {
+        try {
+          const parsed = wasm.parse(code);
+          const validated = (wasm.validate as unknown as (m: unknown) => { free(): void })(parsed);
+          validated.free();
+        } catch (e) {
+          throw new Error(
+            `Naga validation failed for custom-surface-shaders.md (${snippet.label} / ${key}): ${e instanceof Error ? e.message : String(e)}`,
+          );
+        }
+      }
     }
   });
 });

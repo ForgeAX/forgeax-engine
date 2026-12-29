@@ -1,5 +1,6 @@
 import { Disabled, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { createStateProjection } from '@forgeax/engine-ecs/projection';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { Terrain, terrainTranslationValid } from '@forgeax/engine-terrain';
 import type { TerrainAsset, TerrainError } from '@forgeax/engine-types';
@@ -30,9 +31,16 @@ export function createTerrainHeightfieldSync(
       world.components.resolve('Terrain') !== undefined &&
       world.components.resolve('Transform') !== undefined &&
       world.components.resolve('GlobalTransform') !== undefined;
+    if (accepted.size === 0) {
+      if (!registered) return;
+      const reader = world[worldRead];
+      if (reader !== undefined && reader.getComponentEpoch(Terrain) === 0) return;
+    }
     if (registered && query === undefined) query = createQuery();
     const batch = projection.read();
-    for (const index of batch.indices) {
+    const indices = batch.indices;
+    for (let i = 0; i < indices.length; i++) {
+      const index = indices[i] as number;
       const entity = projection.entity(index);
       const previous = accepted.get(index);
       const row = entity === undefined || !registered ? undefined : query?.at(entity);

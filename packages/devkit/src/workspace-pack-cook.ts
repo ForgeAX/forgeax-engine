@@ -31,6 +31,71 @@ export type WorkspacePackCookPlugin = Plugin & {
   prepareContent(input: WorkspacePackCookInput): Promise<RuntimePackContent>;
 };
 
+const GENERIC_COOK_WRAPPER_CODES = new Set(['native-cook-failed', 'produce-failed']);
+
+function asErrorRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function nonEmptyCookString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function parseProducerError(producer: unknown): unknown {
+  if (typeof producer !== 'string') return producer;
+  const trimmed = producer.trim();
+  if (!trimmed.startsWith('{')) return trimmed.length > 0 ? trimmed : undefined;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return trimmed;
+  }
+}
+
+function mergeCookCauseRecord(
+  outer: Record<string, unknown>,
+  outerDetail: Record<string, unknown> | undefined,
+  rawCause: unknown,
+  causeRec: Record<string, unknown>,
+  sourcePath: string,
+): Record<string, unknown> {
+  const innerCode = nonEmptyCookString(causeRec.code) ?? outer.code;
+  const innerExpected = nonEmptyCookString(causeRec.expected) ?? outer.expected;
+  const innerHint =
+    nonEmptyCookString(causeRec.hint) ?? nonEmptyCookString(causeRec.message) ?? outer.hint;
+  const innerDetail = asErrorRecord(causeRec.detail);
+  return {
+    ...outer,
+    code: innerCode,
+    ...(innerExpected === undefined ? {} : { expected: innerExpected }),
+    ...(innerHint === undefined ? {} : { hint: innerHint }),
+    detail: { ...(outerDetail ?? {}), ...(innerDetail ?? {}), sourcePath },
+    cause: rawCause,
+  };
+}
+
+function unwrapCookFailure(error: unknown, sourcePath: string): unknown {
+  const outer = asErrorRecord(error);
+  if (!outer || !GENERIC_COOK_WRAPPER_CODES.has(String(outer.code ?? ''))) return error;
+  const outerDetail = asErrorRecord(outer.detail);
+  const rawCause = outer.cause ?? outerDetail?.cause ?? parseProducerError(outerDetail?.producer);
+  const causeRec = asErrorRecord(rawCause);
+  if (causeRec !== undefined) {
+    return mergeCookCauseRecord(outer, outerDetail, rawCause, causeRec, sourcePath);
+  }
+  const causeText = nonEmptyCookString(rawCause);
+  if (causeText !== undefined) {
+    return {
+      ...outer,
+      hint: causeText,
+      detail: { ...(outerDetail ?? {}), sourcePath, reason: causeText },
+    };
+  }
+  return error;
+}
+
 /** The serving project's cooker session also prepares unsaved authoring candidates. */
 export function workspacePackCookPlugin(cookers: readonly NativeCooker[]): WorkspacePackCookPlugin {
   return {
@@ -46,21 +111,21 @@ export function workspacePackCookPlugin(cookers: readonly NativeCooker[]): Works
             detail: { sourcePath: input.sourcePath, sourceKey },
           };
       }
-      const product = (
-        await buildScriptablePack({
-          definition: {
-            schemaVersion: '2.0.0',
-            packageId: definePackageId(input.packageId),
-            ...(input.sceneComponents ? { sceneComponents: input.sceneComponents } : {}),
-            build: () => ok(input.outputs),
-          },
-          sourcePath: input.sourcePath,
-          outputs: createStandardAssetOutputProducerRegistry(
-            projectScriptablePackSceneComponents(input.sceneComponents),
-          ),
-          cookers,
-        })
-      ).unwrap();
+      const buildResult = await buildScriptablePack({
+        definition: {
+          schemaVersion: '2.0.0',
+          packageId: definePackageId(input.packageId),
+          ...(input.sceneComponents ? { sceneComponents: input.sceneComponents } : {}),
+          build: () => ok(input.outputs),
+        },
+        sourcePath: input.sourcePath,
+        outputs: createStandardAssetOutputProducerRegistry(
+          projectScriptablePackSceneComponents(input.sceneComponents),
+        ),
+        cookers,
+      });
+      if (!buildResult.ok) throw unwrapCookFailure(buildResult.error, input.sourcePath);
+      const product = buildResult.value;
       input.signal.throwIfAborted();
       const keys = new Map(
         product.stagedOutputs.map((output) => [AssetGuid.format(output.guid), output.sourceKey]),

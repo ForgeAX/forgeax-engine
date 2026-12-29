@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "ForgeaX View product plugin: scene hierarchy (read-only).",
+  "description": "ForgeAX View product plugin: scene hierarchy (read-only).",
   "exports": {
     ".": "./src/index.ts",
     "./frontend": "./src/frontend.ts",

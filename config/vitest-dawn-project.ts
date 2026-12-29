@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineProject } from 'vitest/config';
 import { coreDeferredFiles } from '../scripts/ci/core-validation.mjs';
 import { DAWN_COMPACT_TEST_FILES } from '../scripts/ci/dawn-compact-roster.mjs';
@@ -9,6 +11,8 @@ import {
 } from '../scripts/ci/dawn-gate-roster.mjs';
 import { dawnOrdinaryWorkers } from '../scripts/lib/runner-resources.mjs';
 
+const rootDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
+
 // Every exclusion is derived from the same roster used by local, PR and nightly.
 const RUNNING_DIRECT_LIGHT_PARTITION = process.env.FORGEAX_DAWN_PARTITION !== undefined;
 const RUNNING_DAWN_COMPACT = process.env.FORGEAX_DAWN_COMPACT === '1';
@@ -17,6 +21,14 @@ const RUNNING_DAWN_SERIAL_ORDINARY = process.env.FORGEAX_DAWN_SERIAL_ORDINARY !=
 
 /** The sole Dawn project policy for root and native-only entrypoints. */
 export const dawnProject = defineProject({
+  resolve: {
+    alias: [
+      {
+        find: /^@forgeax\/engine-render-kernel\/plugins\/(.+)$/,
+        replacement: resolve(rootDir, 'packages/render-kernel/dist/plugins/$1.mjs'),
+      },
+    ],
+  },
   test: {
     name: 'dawn',
     environment: 'node',

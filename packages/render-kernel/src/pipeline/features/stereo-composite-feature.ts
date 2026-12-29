@@ -5,4 +5,4 @@ export {
   type StereoCompositeKernelFeatureOptions,
   type StereoCompositeRuntimeParams,
   type StereoEyeRect,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/srp-stereo-xr';

@@ -1,4 +1,4 @@
-import { deriveGroup0LayoutFromWgsl } from '../../kernel/index.js';
+import { deriveGroup0LayoutFromWgsl } from '../../kernel/features-wgsl/tsr.js';
 import { getRegisteredSceneVelocitySource } from './scene-velocity-feature';
 // Multi-pass Temporal Super Resolution (TSR) KernelRenderFeature for
 // `@forgeax/engine-render-kernel`. Consumes the single-authority WGSL stages
@@ -94,7 +94,7 @@ import {
   TEXTURE_FORMAT_RGBA8_UNORM,
   TEXTURE_FORMAT_RGBA16_FLOAT,
 } from '../kernel-primitives.js';
-import { kernelMat4Invert, resolveRenderScaledExtent } from '../math.js';
+import { kernelMat4Invert, projectionFar, resolveRenderScaledExtent } from '../math.js';
 import { TemporalHistoryPool, type TemporalHistorySlot } from '../temporal-history.js';
 import type { KernelStandardCameraInput, KernelStandardPipelineFrame } from '../types.js';
 import {
@@ -128,7 +128,7 @@ import {
 } from './tsr-feature-diagnostics.js';
 import {
   TSR_ANALYSIS_TARGETS,
-  type TsrAnalysisTarget,
+  TSR_MOIRE_TARGETS,
   tsrHistoryDescriptors,
   tsrInputSize,
 } from './tsr-graph-targets.js';
@@ -269,20 +269,15 @@ export function supportsTsrCapabilities(caps: TsrCapabilityInput): boolean {
   return usesTsrCompute(caps) || supportsTsrRaster(caps);
 }
 
-/**
- * Automatic view material texture mip bias (`9f09ae2490~1:temporal/view.ts:53-58`,
- * UE 5.8.1 SceneVisibility.cpp:5336-5351 with Offset=-0.3, Min=-2, Quantization=1024):
- * `-0.296875` at 100%, `-1.296875` at 50% DRS.
- */
-export function temporalMaterialTextureMipBias(renderScale: number): number {
-  const resolutionFraction = Math.max(1e-4, renderScale);
-  const bias = -Math.max(-Math.log2(resolutionFraction), 0) - 0.3;
-  const clamped = Math.min(Math.max(Math.max(bias, -2), -4), 4);
-  const step = 8 / 1024;
-  return Math.ceil(clamped / step) * step;
-}
-
-const FIRST_PRIMES = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61] as const;
+export {
+  applyTsrJitterToCamera,
+  computeTsrJitter,
+  createTsrCameraJitterScratch,
+  type TsrCameraJitterScratch,
+  temporalMaterialTextureMipBias,
+  tsrHalton,
+  tsrJitterSampleCount,
+} from './tsr-jitter-math.js';
 
 const TSR_PARAMS_BYTES = 336;
 const TSR_RESURRECTION_INTERVAL = 31;
@@ -345,149 +340,7 @@ function resolveFrameOneOverPreExposure(frame: KernelStandardPipelineFrame): num
   return 1.0 / resolveFramePreExposure(frame);
 }
 
-export function tsrHalton(index: number, base: number): number {
-  let result = 0;
-  let f = 1 / base;
-  let i = Math.max(1, index | 0);
-  while (i > 0) {
-    result += f * (i % base);
-    i = Math.floor(i / base);
-    f /= base;
-  }
-  return result;
-}
-
 export { resolveRenderScaledExtent };
-
-/** Matches `packages/render/src/temporal/view.ts::temporalJitterSampleCount('tsr', scale)`. */
-export function tsrJitterSampleCount(renderScale: number): number {
-  const frac = Math.max(0.5, Math.min(1.0, renderScale));
-  const target = Math.round(8 * Math.max(1, 1 / (frac * frac)));
-  for (const p of FIRST_PRIMES) {
-    if (p >= target) return p;
-  }
-  return 61;
-}
-
-/** Computes Halton(2, 3) subpixel jitter in input pixels `[-0.5, +0.5]` and NDC `[-1/W, +1/W]`. */
-export function computeTsrJitter(
-  frameIndex: number,
-  renderWidth: number,
-  renderHeight: number,
-  renderScale: number,
-  outNdc: [number, number],
-  outPixels?: [number, number],
-  usePrimePeriod = true,
-): void {
-  const frac = Math.max(0.5, Math.min(1.0, renderScale));
-  const period = usePrimePeriod
-    ? tsrJitterSampleCount(frac)
-    : Math.round(8 * Math.max(1, 1 / (frac * frac)));
-  const sampleIdx = (frameIndex % period) + 1;
-  const jxPx = tsrHalton(sampleIdx, 2) - 0.5;
-  const jyPx = tsrHalton(sampleIdx, 3) - 0.5;
-  if (outPixels !== undefined) {
-    outPixels[0] = jxPx;
-    outPixels[1] = jyPx;
-  }
-  // WebGPU NDC: +X right, +Y up (inverse of pixel +Y down)
-  outNdc[0] = (jxPx * 2) / Math.max(1, renderWidth);
-  outNdc[1] = (-jyPx * 2) / Math.max(1, renderHeight);
-}
-
-/** Reusable zero-allocation scratch state for `applyTsrJitterToCamera`. */
-export interface TsrCameraJitterScratch {
-  readonly unjitteredViewProj: Float32Array;
-  readonly jitteredViewProj: Float32Array;
-  readonly jitteredProj: Float32Array;
-  readonly jitterNdc: [number, number];
-  readonly cameraOut: Record<string, unknown>;
-}
-
-export function createTsrCameraJitterScratch(): TsrCameraJitterScratch {
-  return {
-    unjitteredViewProj: new Float32Array(16),
-    jitteredViewProj: new Float32Array(16),
-    jitteredProj: new Float32Array(16),
-    jitterNdc: [0, 0],
-    cameraOut: {},
-  };
-}
-
-const defaultTsrCameraJitterScratch = createTsrCameraJitterScratch();
-
-function applyJitterToClipMat4(
-  src: ArrayLike<number>,
-  dst: Float32Array,
-  jx: number,
-  jy: number,
-): void {
-  dst.set(src, 0);
-  for (let col = 0; col < 4; col++) {
-    const base = col * 4;
-    const wRow = dst[base + 3] ?? 0;
-    dst[base] = (dst[base] ?? 0) + jx * wRow;
-    dst[base + 1] = (dst[base + 1] ?? 0) + jy * wRow;
-  }
-}
-
-/**
- * Applies subpixel Halton(2,3) jitter to a camera's projection & viewProj matrices
- * (preserving `unjitteredViewProj` and `jitterNdc` for TAA, TSR & Lumen HWRT reprojection).
- * Zero per-frame heap allocations: reuses `out` or the module scratch buffer and result record.
- */
-export function applyTsrJitterToCamera(
-  camera: KernelStandardCameraInput,
-  frameIndex: number,
-  renderWidth: number,
-  renderHeight: number,
-  renderScale: number,
-  usePrimePeriod = true,
-  out?: TsrCameraJitterScratch,
-): KernelStandardCameraInput {
-  const scratch = out ?? defaultTsrCameraJitterScratch;
-  const ndc = scratch.jitterNdc;
-  computeTsrJitter(
-    frameIndex,
-    renderWidth,
-    renderHeight,
-    renderScale,
-    ndc,
-    undefined,
-    usePrimePeriod,
-  );
-  const jx = ndc[0];
-  const jy = ndc[1];
-  scratch.unjitteredViewProj.set(camera.viewProj, 0);
-  applyJitterToClipMat4(camera.viewProj, scratch.jitteredViewProj, jx, jy);
-
-  const hasProj = camera.proj !== undefined && camera.proj.length >= 16;
-  if (hasProj && camera.proj !== undefined) {
-    applyJitterToClipMat4(camera.proj, scratch.jitteredProj, jx, jy);
-  }
-
-  const target = scratch.cameraOut;
-  for (const key in target) {
-    if (Object.hasOwn(target, key) && !Object.hasOwn(camera, key)) {
-      delete target[key];
-    }
-  }
-  const srcRecord = camera as unknown as Record<string, unknown>;
-  for (const key in srcRecord) {
-    if (Object.hasOwn(srcRecord, key)) {
-      target[key] = srcRecord[key];
-    }
-  }
-  target.viewProj = scratch.jitteredViewProj;
-  target.unjitteredViewProj = scratch.unjitteredViewProj;
-  target.jitterNdc = ndc;
-  if (hasProj) {
-    target.proj = scratch.jitteredProj;
-  } else if (camera.proj === undefined) {
-    delete target.proj;
-  }
-  return target as unknown as KernelStandardCameraInput;
-}
 
 function mat4Identity(out: Float32Array): Float32Array {
   out.fill(0);
@@ -600,6 +453,8 @@ export interface TsrKernelFeatureOptions extends TsrThinGeometryConfigOptions {
   readonly exposureHint?: number | undefined;
   /** Whether persistent resurrection snapshots are enabled (default `true`). */
   readonly resurrection?: boolean | undefined;
+  /** Detect periodic luma variation before rejecting shading history. */
+  readonly flickering?: boolean | undefined;
   /** Committed frames between persistent resurrection snapshots (UE5 prime default `31`). */
   readonly resurrectionInterval?: number | undefined;
   /** Optional provider returning the GPU Auto-Exposure candidate buffer (`vec4<f32>`). */
@@ -658,6 +513,9 @@ export interface TsrKernelFeatureHandle {
   setSceneVelocityProvider(provider: (() => TaaSceneVelocitySource | undefined) | undefined): void;
   setEmitHalfOutput(emit: boolean): boolean;
   setActiveViewKey(viewKey: string): void;
+  /** A camera preset overrides the host until a camera requests inheritance. */
+  setCameraQuality(preset: TsrQualityPreset | undefined): void;
+  getFlickering(): boolean;
   setReprojectionField(enabled: boolean): void;
   getReprojectionField(): boolean;
   setThinGeometryDetection(enabled: boolean): void;
@@ -702,6 +560,9 @@ export interface TsrKernelFeatureHandle {
   inspectResidentTextureLifecycle(): TsrResidentTextureLifecycleInspection;
   /** Counts resident per-view uniform/exposure buffers, transient atomics, and fallback/dummy auxiliary resources. */
   getResidentAuxiliaryResourceCount(): number;
+  /** UE 5.9.0 `PrevViewInfo.TemporalAAHistory.RT[0]`: returns the previous committed unjittered
+   * linear-HDR TSR history texture when valid for `frame`, or `undefined` when unavailable/reset. */
+  getPrevSceneColorTexture(frame: KernelStandardPipelineFrame): TextureId | undefined;
   /** Releases all persistent TSR history, resurrection, and diagnostic textures while keeping shaders ready for re-enable. */
   releaseHistory(viewKey?: string): number;
   resetHistory(): void;
@@ -1196,6 +1057,7 @@ function packTsrFrameParamsCore(
   hasCoverage: boolean,
   fallbackExp: number,
   flagsMask: number,
+  flickering: boolean,
   hasTransparent = false,
   secondaryQualityWord?: number,
 ): void {
@@ -1226,7 +1088,7 @@ function packTsrFrameParamsCore(
   paramsF32[15] = frameOutH;
 
   const flicker = computeFlickerTerms(deltaSeconds, frameInW);
-  paramsF32[20] = flicker.invThreshold;
+  paramsF32[20] = flickering ? flicker.invThreshold : 0;
   paramsF32[21] = flicker.invMaxParallax;
   paramsF32[22] = fallbackExp;
   paramsF32[23] = historyValid ? vs.prevGuideExposure : fallbackExp;
@@ -1425,8 +1287,7 @@ export function createTsrKernelFeature(
 ): Result<TsrKernelFeatureHandle, KernelError> {
   const useCompute = options.supportsCompute !== false;
   const initCfg = resolveTsrInitialRuntimeConfig(options, useCompute, TSR_RESURRECTION_INTERVAL);
-  const { name, stage, hdrFormat, resolvedColorFormat, resurrection, resurrectionInterval } =
-    initCfg;
+  const { name, stage, hdrFormat, resolvedColorFormat, resurrectionInterval } = initCfg;
   if (!useCompute) {
     const rasterCheck = checkTsrRasterSupport(options, hdrFormat);
     if (!rasterCheck.ok) return rasterCheck;
@@ -1488,6 +1349,10 @@ export function createTsrKernelFeature(
   let emitHalfOutput = Boolean(options.emitHalfOutput);
   let renderScale = initCfg.renderScale;
   let exposureHint = initCfg.exposureHint;
+  let cameraPreset: TsrQualityPreset | undefined;
+  let hostQuality = initCfg;
+  let resurrection = initCfg.resurrection;
+  let flickering = initCfg.flickering;
   let reprojectionFieldEnabled = initCfg.reprojectionField;
   let thinGeometryEnabled = initCfg.thinGeometry;
   let pixelAnimationClampEnabled = initCfg.pixelAnimationClamp;
@@ -1598,6 +1463,18 @@ export function createTsrKernelFeature(
     if (ctx.unscoped) pendingOwnedAutoEpochs.clear();
     for (const vs of viewStates.values()) {
       resurrectionCaptures += commitPendingTsrViewState(assets, vs, ctx, (commit) => {
+        // Retire optional state only for this view and only after successful submission.
+        if (!commit.flickering && historyPool.peek(vs.moireKey, vs.scopeViewKey)) {
+          historyPool.release(vs.moireKey, vs.scopeViewKey);
+        }
+        if (
+          !commit.resurrection &&
+          vs.resurrectionSlots.some((slot) => slot.colorTex !== undefined)
+        ) {
+          destroyTsrResurrectionSlot(assets, vs.resurrectionSlots[0]);
+          destroyTsrResurrectionSlot(assets, vs.resurrectionSlots[1]);
+          vs.lastCommittedStoreSlot = null;
+        }
         hasMeasuredOutputSize = true;
         lastOutW = commit.outW;
         lastOutH = commit.outH;
@@ -1990,7 +1867,8 @@ export function createTsrKernelFeature(
     ],
     enabled: options.enabled ?? true,
     install(builder, targets) {
-      if (targets.sceneDepth === undefined) return ok(undefined);
+      if (targets.sceneDepth === undefined || (!flickering && !thinGeometryController.isActive()))
+        return ok(undefined);
       const srcColor = targets.currentColor ?? targets.sceneColor;
       const opaqueGuideRes = builder.createTexture('tsr-opaque-guide', {
         format: 'rgba8unorm',
@@ -2066,6 +1944,7 @@ export function createTsrKernelFeature(
         useCompute,
         hdrBpp: hdrFormat === 'rg11b10ufloat' ? 4 : 8,
         resurrection,
+        flickering: flickering || thinGeometryController.isActive(),
         spatialActive:
           resolveEffectiveSpatialAaQuality(historyUpdateQuality, rejectionAntiAliasingQuality) > 0,
         thinGeometryActive: thinGeometryController.isActive(),
@@ -2119,6 +1998,8 @@ export function createTsrKernelFeature(
       }
       const hdrBpp = hdrFormat === 'rg11b10ufloat' ? 4 : 8;
       const graphThinGeometryActive = thinGeometryController.isActive();
+      // Thin-geometry relaxation shares the moire stages even when the flicker period is zero.
+      const graphMoireActive = flickering || graphThinGeometryActive;
       const graphSpatialActive =
         resolveEffectiveSpatialAaQuality(historyUpdateQuality, rejectionAntiAliasingQuality) > 0;
       const resolveInstalledHistoryPlan = (): Result<
@@ -2155,6 +2036,7 @@ export function createTsrKernelFeature(
                 leanTemporal,
                 hasTranslucentResponse: hasInPlaceTransparentResponse,
                 resurrection,
+                flickering: graphMoireActive,
                 thinGeometryActive: graphThinGeometryActive,
                 maxTextureDimension2D,
                 maxHistoryPersistentBytes,
@@ -2365,13 +2247,15 @@ export function createTsrKernelFeature(
           leanTemporal ? inH : histH,
         );
         guideSlot = acquireAnalysisSlot(vs, vs.guideKey, 'tsr-guide-', outW, outH);
-        moireSlot = acquireAnalysisSlot(
-          vs,
-          vs.moireKey,
-          'tsr-moire-',
-          leanTemporal ? inW : outW,
-          leanTemporal ? inH : outH,
-        );
+        moireSlot = graphMoireActive
+          ? acquireAnalysisSlot(
+              vs,
+              vs.moireKey,
+              'tsr-moire-',
+              leanTemporal ? inW : outW,
+              leanTemporal ? inH : outH,
+            )
+          : undefined;
         coverageSlot = graphThinGeometryActive
           ? thinGeometryController.acquireCoverageSlot(
               historyPool,
@@ -2407,6 +2291,7 @@ export function createTsrKernelFeature(
           leanTemporal,
           hasTranslucentResponse: hasInPlaceTransparentResponse,
           resurrection,
+          flickering: graphMoireActive,
           thinGeometryActive: graphThinGeometryActive,
           maxTextureDimension2D,
           maxHistoryPersistentBytes,
@@ -2448,6 +2333,7 @@ export function createTsrKernelFeature(
           leanTemporal,
           hasTranslucentResponse: hasInPlaceTransparentResponse,
           resurrection,
+          flickering: graphMoireActive,
           thinGeometryActive: graphThinGeometryActive,
           emitHalfOutput,
           spatialActive: graphSpatialActive,
@@ -2500,12 +2386,11 @@ export function createTsrKernelFeature(
       };
 
       const inputSize = tsrInputSize(targets);
-      const createTransientBatch = (): Result<
-        Record<TsrAnalysisTarget, KernelGraphTextureHandle>,
-        KernelError
-      > => {
-        const out = {} as Record<TsrAnalysisTarget, KernelGraphTextureHandle>;
-        for (const [key, label, format, rasterHistoryPeer] of TSR_ANALYSIS_TARGETS) {
+      const createTransientBatch = <K extends string>(
+        specs: ReadonlyArray<readonly [K, string, GPUTextureFormat, boolean?]>,
+      ): Result<Record<K, KernelGraphTextureHandle>, KernelError> => {
+        const out = {} as Record<K, KernelGraphTextureHandle>;
+        for (const [key, label, format, rasterHistoryPeer] of specs) {
           const r = builder.createTexture(label, {
             format,
             ...(useCompute || !rasterHistoryPeer ? inputSize : {}),
@@ -2570,8 +2455,6 @@ export function createTsrKernelFeature(
         ],
         ['guideRead', `${name}.guide-read`, guideHistory, () => guideSlot?.read ?? (0 as never)],
         ['guideWrite', `${name}.guide-write`, guideHistory, () => guideSlot?.write ?? (0 as never)],
-        ['moireRead', `${name}.moire-read`, moireHistory, () => moireSlot?.read ?? (0 as never)],
-        ['moireWrite', `${name}.moire-write`, moireHistory, () => moireSlot?.write ?? (0 as never)],
         [
           'resGuideSrc',
           `${name}.res-source-guide`,
@@ -2637,8 +2520,6 @@ export function createTsrKernelFeature(
         dilatedWrite,
         guideRead,
         guideWrite,
-        moireRead,
-        moireWrite,
         resGuideSrc,
         resColorSrc,
         resStabSrc,
@@ -2646,15 +2527,37 @@ export function createTsrKernelFeature(
         resColorDst,
         resStabDst,
       } = importedRes.value;
-      const importOptionalCoverageHistoryHandles = (): Result<
+      const importOptionalHistoryHandles = (): Result<
         {
+          readonly moire: Record<'moireRead' | 'moireWrite', KernelGraphTextureHandle> | undefined;
           readonly coverageReadHandle: KernelGraphTextureHandle | undefined;
           readonly coverageWriteHandle: KernelGraphTextureHandle | undefined;
         },
         KernelError
       > => {
+        const moire = graphMoireActive
+          ? importBatch([
+              [
+                'moireRead',
+                `${name}.moire-read`,
+                moireHistory,
+                () => moireSlot?.read ?? (0 as never),
+              ],
+              [
+                'moireWrite',
+                `${name}.moire-write`,
+                moireHistory,
+                () => moireSlot?.write ?? (0 as never),
+              ],
+            ])
+          : undefined;
+        if (moire !== undefined && !moire.ok) return moire;
         if (!graphThinGeometryActive) {
-          return ok({ coverageReadHandle: undefined, coverageWriteHandle: undefined });
+          return ok({
+            moire: moire?.value,
+            coverageReadHandle: undefined,
+            coverageWriteHandle: undefined,
+          });
         }
         const cr = importTex(
           `${name}.coverage-read`,
@@ -2668,16 +2571,20 @@ export function createTsrKernelFeature(
           () => coverageSlot?.write ?? (0 as never),
         );
         if (!cw.ok) return cw;
-        return ok({ coverageReadHandle: cr.value, coverageWriteHandle: cw.value });
+        return ok({
+          moire: moire?.value,
+          coverageReadHandle: cr.value,
+          coverageWriteHandle: cw.value,
+        });
       };
-      const covHistRes = importOptionalCoverageHistoryHandles();
-      if (!covHistRes.ok) return covHistRes;
-      const { coverageReadHandle, coverageWriteHandle } = covHistRes.value;
+      const optionalHistory = importOptionalHistoryHandles();
+      if (!optionalHistory.ok) return optionalHistory;
+      const { moire, coverageReadHandle, coverageWriteHandle } = optionalHistory.value;
 
       const resolveVelAndOpaqueGuide = (): Result<
         {
           readonly velInputHandle: KernelGraphTextureHandle;
-          readonly opaqueGuide: KernelGraphTextureHandle;
+          readonly opaqueGuide: KernelGraphTextureHandle | undefined;
           readonly halfColorTex?: KernelGraphTextureHandle | undefined;
           readonly dilatedCurrent: KernelGraphTextureHandle;
         },
@@ -2695,11 +2602,11 @@ export function createTsrKernelFeature(
           if (!fbRes.ok) return fbRes;
           velHandle = fbRes.value;
         }
-        let opGuide: KernelGraphTextureHandle;
+        let opGuide: KernelGraphTextureHandle | undefined;
         const preOpaqueGuide = targets.extras?.[TSR_OPAQUE_GUIDE_EXTRA_SLOT];
         if (preOpaqueGuide !== undefined) {
           opGuide = preOpaqueGuide;
-        } else {
+        } else if (graphMoireActive) {
           const opaqueGuideRes = builder.createTexture('tsr-opaque-guide', {
             format: 'rgba8unorm',
             ...tsrInputSize(targets),
@@ -2746,7 +2653,7 @@ export function createTsrKernelFeature(
       if (!auxRes.ok) return auxRes;
       const { velInputHandle, opaqueGuide, halfColorTex, dilatedCurrent } = auxRes.value;
 
-      const transientRes = createTransientBatch();
+      const transientRes = createTransientBatch(TSR_ANALYSIS_TARGETS);
       if (!transientRes.ok) return transientRes;
       const {
         dilateEdge,
@@ -2757,10 +2664,6 @@ export function createTsrKernelFeature(
         historyGcs,
         resurrected,
         reprojectedMoire,
-        moireField,
-        moireRaw,
-        moireUpdate,
-        moireError,
         clampedInput,
         clampedHistory,
         clampEnergy,
@@ -2909,6 +2812,7 @@ export function createTsrKernelFeature(
           hasCoverage,
           fallbackExp,
           flagsMask,
+          flickering,
           hasTransparent,
           packTsrSecondaryAndQualityWord(
             hasSecondary,
@@ -2970,7 +2874,7 @@ export function createTsrKernelFeature(
         const isOrtho =
           cam.projection === 'orthographic' || (proj !== undefined && (proj[15] ?? 0) > 0.5);
         const near = cam.near ?? 0.1;
-        const far = cam.far ?? 100;
+        const far = projectionFar(cam) ?? 100;
         const prevVpRef = historyValid ? vs.prevUnjitteredVp : frameCurrUnjitteredVpScratch;
 
         const velSource = sceneVelocityProvider?.() ?? getRegisteredSceneVelocitySource(targets);
@@ -3162,9 +3066,30 @@ export function createTsrKernelFeature(
       };
 
       const resurrects = () => frameResSource !== undefined;
+      const composePreRejection = hasSeparateTranslucency || pixelAnimationClampEnabled;
+      const effectiveSceneColor = hasSeparateTranslucency ? composedSceneColor : srcColor;
+      const moireSceneSource = hasSeparateTranslucency ? inputGcs : srcColor;
+
       const resolveReconstructVariant = () => {
+        const reconstructWgX = leanTemporal ? 16 : 8;
+        const reconstructReads: readonly KernelGraphTextureRef[] = [
+          effectiveSceneColor,
+          dilatedCurrent,
+          histColorRead,
+          dilatedRead,
+          histStabRead,
+          decision,
+          secondaryHandle ?? dilatedRead,
+          coverageHandle ?? dilatedRead,
+          reconstructSpatialInput,
+          resColorSrc,
+          resStabSrc,
+          dilateEdge,
+        ];
         if (!useCompute) {
           return {
+            reconstructWgX,
+            reconstructReads,
             reconstructShader: shaders.reconstruct,
             reconstructNoAtomicsShader: shaders.reconstruct,
             reconstructWrites: [histColorWrite, dilatedWrite, histStabWrite],
@@ -3189,10 +3114,21 @@ export function createTsrKernelFeature(
           ? [histColorWrite, histStabWrite]
           : [histColorWrite, dilatedWrite, histStabWrite];
         const reconstructWrites = hasHalf ? [...baseWrites, halfColorTex] : baseWrites;
-        return { reconstructShader, reconstructNoAtomicsShader, reconstructWrites };
+        return {
+          reconstructWgX,
+          reconstructReads,
+          reconstructShader,
+          reconstructNoAtomicsShader,
+          reconstructWrites,
+        };
       };
-      const { reconstructShader, reconstructNoAtomicsShader, reconstructWrites } =
-        resolveReconstructVariant();
+      const {
+        reconstructWgX,
+        reconstructReads,
+        reconstructShader,
+        reconstructNoAtomicsShader,
+        reconstructWrites,
+      } = resolveReconstructVariant();
 
       const installClearPrevPass = (): Result<void, KernelError> => {
         if (!useCompute || !computeAtomicInitCap.supported || prevAtomicsBufHandle === undefined) {
@@ -3231,10 +3167,6 @@ export function createTsrKernelFeature(
         });
       };
 
-      const composePreRejection = hasSeparateTranslucency || pixelAnimationClampEnabled;
-      const effectiveSceneColor = hasSeparateTranslucency ? composedSceneColor : srcColor;
-      const moireSceneSource = hasSeparateTranslucency ? inputGcs : srcColor;
-
       const buildAnalyzeAndComposeStages = (): Result<void, KernelError>[] => {
         const opaqueIn = separateOpaqueHandle ?? srcColor;
         const decTarget = decimate;
@@ -3247,7 +3179,7 @@ export function createTsrKernelFeature(
               opaqueIn,
               dilatedCurrent,
               guideRead,
-              moireRead,
+              moire?.moireRead ?? guideRead,
               dilatedRead,
               coverageHandle ?? dilatedRead,
               dilateEdge,
@@ -3355,77 +3287,88 @@ export function createTsrKernelFeature(
         for (const r of preStages) {
           if (!r.ok) return r;
         }
-        let moireEdgeInput: KernelGraphTextureHandle = dilateEdge;
-        let moireMeasureProgram: ShaderProgramId = shaders.moireMeasure;
-        let moireMeasureReads: readonly KernelGraphTextureRef[] = [moireField];
-        if (
-          graphThinGeometryActive &&
-          coverageReadHandle !== undefined &&
-          coverageWriteHandle !== undefined
-        ) {
-          const thinRes = thinGeometryController.installGraphPasses({
-            builder,
-            targets,
-            linearSampler,
-            tsrParamsBufHandle,
-            opaqueIn: separateOpaqueHandle ?? srcColor,
-            separateTransHandle,
-            dilatedCurrent,
-            dilateEdge,
-            decimate,
-            opaqueGuide,
-            depthView,
-            coverageRead: coverageReadHandle,
-            coverageWrite: coverageWriteHandle,
-            getFrameExtent: () => [frameInW, frameInH],
-            getTsrParamsBufId: (f) => {
-              prepareFrameParamsBuffer(f);
-              return ensureViewGpuBuffers(frameViewState).tsrParamsBuf;
-            },
-            prepareFrameThinParams,
-          });
-          if (!thinRes.ok) return thinRes;
-          moireEdgeInput = thinRes.value.thinGeometryRelaxed;
-          moireMeasureProgram = thinRes.value.moireMeasureThinShader;
-          moireMeasureReads = [moireField, thinRes.value.thinGeometryRelaxed];
+        // With a zero period Analyze writes zero error into its existing MRT.
+        let moireError = reprojectedMoire;
+        if (moire !== undefined && opaqueGuide !== undefined) {
+          const transientMoire = createTransientBatch(TSR_MOIRE_TARGETS);
+          if (!transientMoire.ok) return transientMoire;
+          const { moireField, moireRaw, moireUpdate } = transientMoire.value;
+          moireError = transientMoire.value.moireError;
+          let moireEdgeInput: KernelGraphTextureHandle = dilateEdge;
+          let moireMeasureProgram: ShaderProgramId = shaders.moireMeasure;
+          let moireMeasureReads: readonly KernelGraphTextureRef[] = [moireField];
+          if (
+            graphThinGeometryActive &&
+            coverageReadHandle !== undefined &&
+            coverageWriteHandle !== undefined
+          ) {
+            const thinRes = thinGeometryController.installGraphPasses({
+              builder,
+              targets,
+              linearSampler,
+              tsrParamsBufHandle,
+              opaqueIn: separateOpaqueHandle ?? srcColor,
+              separateTransHandle,
+              dilatedCurrent,
+              dilateEdge,
+              decimate,
+              opaqueGuide,
+              depthView,
+              coverageRead: coverageReadHandle,
+              coverageWrite: coverageWriteHandle,
+              getFrameExtent: () => [frameInW, frameInH],
+              getTsrParamsBufId: (f) => {
+                prepareFrameParamsBuffer(f);
+                return ensureViewGpuBuffers(frameViewState).tsrParamsBuf;
+              },
+              prepareFrameThinParams,
+            });
+            if (!thinRes.ok) return thinRes;
+            moireEdgeInput = thinRes.value.thinGeometryRelaxed;
+            moireMeasureProgram = thinRes.value.moireMeasureThinShader;
+            moireMeasureReads = [moireField, thinRes.value.thinGeometryRelaxed];
+          }
+          const moireStages = [
+            // Pass 5: tsr-moire-clamp
+            addStage({
+              passName: 'tsr-moire-clamp',
+              shader: shaders.moireClamp,
+              reads: [opaqueGuide, reprojectedMoire, moireSceneSource],
+              writes: [moireField],
+              wgX: 16,
+              wgY: 16,
+            }),
+            // Pass 6: tsr-moire-measure
+            addStage({
+              passName: 'tsr-moire-measure',
+              shader: moireMeasureProgram,
+              reads: moireMeasureReads,
+              writes: [moireRaw],
+              wgX: 16,
+              wgY: 16,
+            }),
+            // Pass 7: tsr-moire-update
+            addStage({
+              passName: 'tsr-moire-update',
+              shader: shaders.moireUpdate,
+              reads: [moireRaw, moireField, reprojectedMoire],
+              writes: [moireUpdate],
+              wgX: 16,
+              wgY: 16,
+            }),
+            // Pass 8: tsr-moire-history
+            addStage({
+              passName: 'tsr-moire-history',
+              shader: shaders.moireHistory,
+              reads: [moireUpdate, moireField, reprojectedMoire, historyGcs, moireEdgeInput],
+              writes: [moire.moireWrite, moireError],
+              wgX: 16,
+              wgY: 16,
+            }),
+          ];
+          for (const stage of moireStages) if (!stage.ok) return stage;
         }
         const stageResults = [
-          // Pass 5: tsr-moire-clamp
-          addStage({
-            passName: 'tsr-moire-clamp',
-            shader: shaders.moireClamp,
-            reads: [opaqueGuide, reprojectedMoire, moireSceneSource],
-            writes: [moireField],
-            wgX: 16,
-            wgY: 16,
-          }),
-          // Pass 6: tsr-moire-measure
-          addStage({
-            passName: 'tsr-moire-measure',
-            shader: moireMeasureProgram,
-            reads: moireMeasureReads,
-            writes: [moireRaw],
-            wgX: 16,
-            wgY: 16,
-          }),
-          // Pass 7: tsr-moire-update
-          addStage({
-            passName: 'tsr-moire-update',
-            shader: shaders.moireUpdate,
-            reads: [moireRaw, moireField, reprojectedMoire],
-            writes: [moireUpdate],
-            wgX: 16,
-            wgY: 16,
-          }),
-          // Pass 8: tsr-moire-history
-          addStage({
-            passName: 'tsr-moire-history',
-            shader: shaders.moireHistory,
-            reads: [moireUpdate, moireField, reprojectedMoire, historyGcs, moireEdgeInput],
-            writes: [moireWrite, moireError],
-            wgX: 16,
-            wgY: 16,
-          }),
           // Pass 9: tsr-clamp
           addStage({
             passName: 'tsr-clamp',
@@ -3503,22 +3446,9 @@ export function createTsrKernelFeature(
             shader: reconstructShader,
             noAtomicsShader: reconstructNoAtomicsShader,
             reprojectionFieldAccess: 'read',
-            reads: [
-              effectiveSceneColor,
-              dilatedCurrent,
-              histColorRead,
-              dilatedRead,
-              histStabRead,
-              decision,
-              secondaryHandle ?? dilatedRead,
-              coverageHandle ?? dilatedRead,
-              reconstructSpatialInput,
-              resColorSrc,
-              resStabSrc,
-              dilateEdge,
-            ],
+            reads: reconstructReads,
             writes: reconstructWrites,
-            wgX: leanTemporal ? 16 : 8,
+            wgX: reconstructWgX,
             wgY: 8,
             historyDomain: true,
             onEncoded(frame) {
@@ -3590,6 +3520,8 @@ export function createTsrKernelFeature(
                 currPreExposure: currPreExp,
                 useEyeAdapt: frameUseEyeAdapt,
                 leanTemporal,
+                resurrection,
+                flickering: graphMoireActive,
                 thinCoverageCommitted: graphThinGeometryActive && coverageSlot !== undefined,
                 thinUseLine: thinGeometryController.usesIntensityLineBit(),
                 thinUseTrans: thinGeometryController.usesTranslucencyBit(),
@@ -3604,6 +3536,7 @@ export function createTsrKernelFeature(
         for (const r of stageResults) {
           if (!r.ok) return r;
         }
+        if (!resurrection) return ok(undefined);
         const copyGuide = builder.addCopyTexturePass('tsr-resurrection-store-guide', {
           source: guideWrite,
           destination: resGuideDst,
@@ -3651,20 +3584,7 @@ export function createTsrKernelFeature(
           if (!resolvePassRes.ok) return resolvePassRes;
         }
         const diagRes = diagnosticController.installPasses(builder, {
-          reads: [
-            effectiveSceneColor,
-            dilatedCurrent,
-            histColorRead,
-            dilatedRead,
-            histStabRead,
-            decision,
-            secondaryHandle ?? dilatedRead,
-            coverageHandle ?? dilatedRead,
-            reconstructSpatialInput,
-            resColorSrc,
-            resStabSrc,
-            dilateEdge,
-          ],
+          reads: reconstructReads,
           finalColor: histColorWrite,
           linearSampler,
           getParamsBuf: () => ensureViewGpuBuffers(frameViewState).tsrParamsBuf,
@@ -3725,8 +3645,72 @@ export function createTsrKernelFeature(
       emitHalfOutput = emit;
       return true;
     },
+    getPrevSceneColorTexture(frame: KernelStandardPipelineFrame): TextureId | undefined {
+      if (feature.enabled === false || frame.camera.skipTemporal === true) return undefined;
+      if (diagnosticController.shouldStripHistory()) return undefined;
+      const frameViewKey = frame.camera.viewHistoryKey;
+      const hasFrameKey = frameViewKey !== undefined && frameViewKey.length > 0;
+      let vs: TsrViewState | undefined;
+      if (hasFrameKey && viewStates.has(frameViewKey)) {
+        vs = viewStates.get(frameViewKey);
+      } else if (hasFrameKey && activeViewKey.length > 0 && activeViewKey !== frameViewKey) {
+        return undefined;
+      } else {
+        vs =
+          viewStates.get(activeViewKey) ??
+          viewStates.get('default') ??
+          viewStates.values().next().value;
+      }
+      if (vs === undefined || !vs.hasPrevVp || vs.accumulatedFrameCount < 1) return undefined;
+      const outW = Math.max(1, frame.width | 0);
+      const outH = Math.max(1, frame.height | 0);
+      const viewId = hasFrameKey
+        ? frameViewKey
+        : activeViewKey.length > 0
+          ? activeViewKey
+          : 'default';
+      const evalInput = deriveTemporalViewEvaluationInput(frame, outW, outH, viewId);
+      if (evaluateTemporalViewResetReason(evalInput, vs.temporalHistory) !== undefined) {
+        return undefined;
+      }
+      const slot = historyPool.peek(vs.colorKey, vs.scopeViewKey);
+      return slot?.historyValid === true ? slot.read : undefined;
+    },
     setActiveViewKey(viewKey: string) {
       activeViewKey = viewKey;
+    },
+    setCameraQuality(preset) {
+      if (cameraPreset === preset) return;
+      if (cameraPreset === undefined) {
+        hostQuality = {
+          ...initCfg,
+          historyScale,
+          historyUpdateQuality,
+          rejectionAntiAliasingQuality,
+          reprojectionField: reprojectionFieldEnabled,
+          resurrection,
+          flickering,
+        };
+      }
+      cameraPreset = preset;
+      const settings =
+        preset === undefined
+          ? hostQuality
+          : resolveTsrInitialRuntimeConfig(
+              { qualityPreset: preset },
+              useCompute,
+              resurrectionInterval,
+            );
+      historyScale = settings.historyScale;
+      historyUpdateQuality = settings.historyUpdateQuality;
+      rejectionAntiAliasingQuality = settings.rejectionAntiAliasingQuality;
+      reprojectionFieldEnabled = settings.reprojectionField;
+      resurrection = settings.resurrection;
+      flickering = settings.flickering;
+      options.onGraphInvalidate?.();
+    },
+    getFlickering() {
+      return flickering;
     },
     setReprojectionField(enabled: boolean) {
       reprojectionFieldEnabled = enabled;
@@ -3784,6 +3768,7 @@ export function createTsrKernelFeature(
         leanTemporal: lastLeanTemporal,
         hasTranslucentResponse: lastHasTranslucentResponse,
         resurrection,
+        flickering: flickering || thinGeometryController.isActive(),
         diagnosticAllocatedBytes: diagnosticController.getAllocatedBytes(),
         maxTextureDimension2D,
         maxHistoryPersistentBytes,
@@ -3865,6 +3850,7 @@ export function createTsrKernelFeature(
           hasTranslucentResponse:
             committedVs?.committedHasTranslucentResponse ?? lastHasTranslucentResponse,
           resurrection,
+          flickering: flickering || thinGeometryController.isActive(),
           thinGeometryActive: thinGeometryController.isActive(),
           emitHalfOutput,
           spatialActive:

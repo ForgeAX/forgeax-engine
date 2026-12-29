@@ -33,6 +33,7 @@ import {
 } from './build/plugin-assets.js';
 import { compileNodePluginPrograms, openNodePluginStage } from './build/plugin-programs-node.js';
 import { readProjectFacts } from './project.js';
+import { VIEW_HISTORY_ARTIFACT_READ_SCHEMA } from './tools/history-artifact-tool.js';
 import type { ProjectFacts } from './types.js';
 import { devKitWorkspacePlugin } from './workspace-plugin.js';
 
@@ -311,20 +312,24 @@ export const devKitBackendServerPlugin = {
       return defineToolCommandContract(
         records
           .filter(({ descriptor }) => !ambiguous.has(descriptor.id))
-          .map(({ descriptor }) => ({
-            id: descriptor.id,
-            path: operationCommandPath(descriptor.id),
-            title: descriptor.title,
-            summary: descriptor.summary,
-            realm: descriptor.realm,
-            ...(descriptor.inputSchema === undefined
-              ? {}
-              : { argsSchema: JSON.stringify(descriptor.inputSchema) }),
-            ...(descriptor.outputSchema === undefined
-              ? {}
-              : { resultSchema: JSON.stringify(descriptor.outputSchema) }),
-            evidence: descriptor.evidence,
-          })),
+          .map(({ descriptor }) => {
+            const inputSchema =
+              descriptor.id === 'view.workspace.history.artifact.read'
+                ? VIEW_HISTORY_ARTIFACT_READ_SCHEMA
+                : descriptor.inputSchema;
+            return {
+              id: descriptor.id,
+              path: operationCommandPath(descriptor.id),
+              title: descriptor.title,
+              summary: descriptor.summary,
+              realm: descriptor.realm,
+              ...(inputSchema === undefined ? {} : { argsSchema: JSON.stringify(inputSchema) }),
+              ...(descriptor.outputSchema === undefined
+                ? {}
+                : { resultSchema: JSON.stringify(descriptor.outputSchema) }),
+              evidence: descriptor.evidence,
+            };
+          }),
       );
     });
     const call = host.transport.register(

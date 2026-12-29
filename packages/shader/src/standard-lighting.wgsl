@@ -28,27 +28,31 @@
 struct StandardRefraction {
   direction : vec3<f32>,
   lengthSquared : f32,
-  energy : f32,
+  energy : vec3<f32>,
 }
 
-fn standardRefraction(n : vec3<f32>, v : vec3<f32>, viewDot : f32, ior : f32,
-    dielectricF0 : f32, roughness : f32, factor : f32, metallic : f32,
+fn standardRefraction(n : vec3<f32>, v : vec3<f32>, ior : f32,
+    dielectricF0 : vec3<f32>, specF90 : f32, roughness : f32, factor : f32, metallic : f32,
 #ifdef ENV_BRDF_LUT
     brdfLut : texture_2d<f32>, brdfSampler : sampler,
 #endif
 ) -> StandardRefraction {
-  let inside = viewDot < 0.0;
-  let direction = refract(-v, select(n, -n, inside), select(1.0 / ior, ior, inside));
+  let nLen2 = dot(n, n);
+  let nSafe = select(vec3<f32>(0.0, 1.0, 0.0), n * inverseSqrt(nLen2), nLen2 > 1e-12);
+  let viewDot = max(dot(nSafe, v), 0.001);
+  let eta = 1.0 / max(ior, 1.0);
+  let direction = refract(-v, nSafe, eta);
   let lengthSquared = dot(direction, direction);
-  let ab = environmentDfg(max(abs(viewDot), 0.001), roughness,
+  let ab = environmentDfg(viewDot, roughness,
 #ifdef ENV_BRDF_LUT
     brdfLut, brdfSampler,
 #endif
   );
-  let dielectric = environmentScatteringFromDfg(ab, vec3<f32>(dielectricF0), 1.0);
-  let fresnel = saturate(dielectric.single.x + dielectric.multi.x);
+  let effF90 = min(specF90, saturate(50.0 * max(dielectricF0.r, max(dielectricF0.g, dielectricF0.b))));
+  let dielectric = environmentScatteringFromDfg(ab, dielectricF0, effF90);
+  let fresnel = saturate(dielectric.single + dielectric.multi);
   // Total internal reflection has no transmitted energy.
-  let energy = select(0.0, factor * (1.0 - metallic) * (1.0 - fresnel), lengthSquared > 1e-6);
+  let energy = select(vec3<f32>(0.0), factor * (1.0 - metallic) * (vec3<f32>(1.0) - fresnel), lengthSquared > 1e-6);
   return StandardRefraction(direction, lengthSquared, energy);
 }
 
@@ -62,11 +66,11 @@ fn standardTransmissionThickness(objectToWorld : mat3x3<f32>, refracted : vec3<f
   let determinant = dot(objectToWorld[0], cofactors[0]);
   let divisor = select(1.0, determinant, abs(determinant) >= 1e-6);
   let adjugate = transpose(cofactors);
-  let refractedLocal = normalize(
+  let rawLocal =
     (adjugate[0] / divisor) * refracted.x +
       (adjugate[1] / divisor) * refracted.y +
-      (adjugate[2] / divisor) * refracted.z,
-  );
+      (adjugate[2] / divisor) * refracted.z;
+  let refractedLocal = rawLocal * inverseSqrt(max(dot(rawLocal, rawLocal), 1e-12));
   let worldRefractedDirection =
     objectToWorld[0] * refractedLocal.x +
       objectToWorld[1] * refractedLocal.y +
@@ -76,12 +80,12 @@ fn standardTransmissionThickness(objectToWorld : mat3x3<f32>, refracted : vec3<f
 
 fn standardBeerAttenuation(color : vec3<f32>, distance : f32, worldThickness : f32) -> vec3<f32> {
   let exponent = worldThickness / max(distance, 1e-6);
-  return select(vec3<f32>(1.0), pow(color, vec3<f32>(exponent)), distance > 1e-6 && worldThickness > 0.0);
+  return select(vec3<f32>(1.0), pow(max(color, vec3<f32>(1e-6)), vec3<f32>(exponent)), distance > 1e-6 && worldThickness > 0.0);
 }
 
 fn sampleStandardTransmissionBackdrop(backdrop : texture_2d<f32>, backdropSampler : sampler,
     screenUv : vec2<f32>, worldPosition : vec3<f32>, worldViewProj : mat4x4<f32>,
-    ray : StandardRefraction, worldThickness : f32, roughness : f32, maxLod : f32) -> vec3<f32> {
+    ray : StandardRefraction, worldThickness : f32, roughness : f32, ior : f32, maxLod : f32) -> vec3<f32> {
   let startClip = worldViewProj * vec4<f32>(worldPosition, 1.0);
   let minW = max(startClip.w * 0.25, 1e-4);
   let rawExitClip = worldViewProj * vec4<f32>(
@@ -96,18 +100,61 @@ fn sampleStandardTransmissionBackdrop(backdrop : texture_2d<f32>, backdropSample
   let exitClip = mix(startClip, rawExitClip, wFrac);
   let exitUv = exitClip.xy / max(exitClip.w, 1e-6) * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
   let rawDelta = select(vec2<f32>(0.0), exitUv - screenUv, ray.lengthSquared > 1e-6 && exitClip.w > 1e-6);
-  // Smoothly and strictly monotonically compress the refraction offset into the
-  // remaining viewport margin (d * room / sqrt(room^2 + d^2)). Unlike a binary
-  // guard-band snap back to screenUv (which tears refractive water/glass across
-  // a sharp horizontal/vertical seam) or hard UV clamping (which smears the
-  // border row), du/ds = 1 - (x^2 / (1 + x^2))^1.5 stays strictly positive on
-  // [0, 1) with zero division by zero at the viewport edge.
+  // Keep interior refraction 100% linear whenever safeScreenUv + rawDelta stays inside
+  // [margin, 1 - margin], and asymptotically soft-clamp only the excess into the edge
+  // margin so viewport boundaries stay C1-continuous and strictly monotonic with zero seam.
   let safeScreenUv = saturate(screenUv);
+  let margin = vec2<f32>(0.08);
   let room = select(safeScreenUv, vec2<f32>(1.0) - safeScreenUv, rawDelta > vec2<f32>(0.0));
-  let smoothDelta = rawDelta * room * inverseSqrt(max(room * room + rawDelta * rawDelta, vec2<f32>(1e-12)));
+  let linearRoom = max(room - margin, vec2<f32>(0.0));
+  let softRoom = min(room, margin);
+  let absDelta = abs(rawDelta);
+  let excess = max(absDelta - linearRoom, vec2<f32>(0.0));
+  let softExcess = excess * softRoom * inverseSqrt(max(softRoom * softRoom + excess * excess, vec2<f32>(1e-12)));
+  let smoothMag = min(absDelta, linearRoom) + softExcess;
+  let smoothDelta = select(-smoothMag, smoothMag, rawDelta >= vec2<f32>(0.0));
   let uv = saturate(safeScreenUv + smoothDelta);
-  let lod = clamp(roughness * roughness * maxLod, 0.0, maxLod);
+  let iorRoughness = clamp(roughness, 0.0, 1.0) * clamp(ior * 2.0 - 2.0, 0.0, 1.0);
+  let lod = clamp(iorRoughness * maxLod, 0.0, maxLod);
   return textureSampleLevel(backdrop, backdropSampler, uv, lod).rgb;
+}
+
+fn sampleStandardTransmissionDispersive(
+    backdrop : texture_2d<f32>, backdropSampler : sampler,
+    screenUv : vec2<f32>, worldPosition : vec3<f32>, worldViewProj : mat4x4<f32>,
+    objectToWorld : mat3x3<f32>, n : vec3<f32>, v : vec3<f32>,
+    ray : StandardRefraction, thickness : f32, thicknessSample : f32, worldThickness : f32,
+    roughness : f32, ior : f32, dispersion : f32, maxLod : f32) -> vec3<f32> {
+  if (dispersion <= 1e-4) {
+    return sampleStandardTransmissionBackdrop(
+      backdrop, backdropSampler, screenUv, worldPosition, worldViewProj,
+      ray, worldThickness, roughness, ior, maxLod,
+    );
+  }
+  let nLen2 = dot(n, n);
+  let nSafe = select(vec3<f32>(0.0, 1.0, 0.0), n * inverseSqrt(nLen2), nLen2 > 1e-12);
+  let halfSpread = (ior - 1.0) * 0.025 * dispersion;
+  let iorR = max(ior - halfSpread, 1.0);
+  let iorB = ior + halfSpread;
+  let dirR = refract(-v, nSafe, 1.0 / iorR);
+  let dirB = refract(-v, nSafe, 1.0 / iorB);
+  let rayR = StandardRefraction(dirR, dot(dirR, dirR), ray.energy);
+  let rayB = StandardRefraction(dirB, dot(dirB, dirB), ray.energy);
+  let thickR = standardTransmissionThickness(objectToWorld, dirR, thickness, thicknessSample);
+  let thickB = standardTransmissionThickness(objectToWorld, dirB, thickness, thicknessSample);
+  let sampleR = sampleStandardTransmissionBackdrop(
+    backdrop, backdropSampler, screenUv, worldPosition, worldViewProj,
+    rayR, thickR, roughness, iorR, maxLod,
+  ).r;
+  let sampleG = sampleStandardTransmissionBackdrop(
+    backdrop, backdropSampler, screenUv, worldPosition, worldViewProj,
+    ray, worldThickness, roughness, ior, maxLod,
+  ).g;
+  let sampleB = sampleStandardTransmissionBackdrop(
+    backdrop, backdropSampler, screenUv, worldPosition, worldViewProj,
+    rayB, thickB, roughness, iorB, maxLod,
+  ).b;
+  return vec3<f32>(sampleR, sampleG, sampleB);
 }
 #endif
 
@@ -264,7 +311,10 @@ fn evaluateStandardEnvironmentFromRadiance(
   let kD = max(vec3<f32>(0.0), vec3<f32>(1.0) - dielectric.single - dielectric.multi) * (1.0 - metallic);
   // Broad multiple scattering follows the same low-frequency irradiance as
   // diffuse and remains independent of the directional reflection signal.
-  let skyAlbedo = select(albedo + subsurfaceMaterial.color, albedo, subsurfaceMaterial.preintegrated);
+  // Keep subsurface IBL energy-conserving (bounded <= 1 in a white furnace and
+  // reducing smoothly to base albedo as opacity -> 1).
+  let sssSkyScatter = (vec3<f32>(1.0) - albedo) * subsurfaceMaterial.color * (0.5 * (1.0 - subsurfaceMaterial.opacity));
+  let skyAlbedo = select(albedo + sssSkyScatter, albedo, subsurfaceMaterial.preintegrated);
   let diffuseWeight = kD * skyAlbedo + select(multi, vec3<f32>(0.0), view.fogSky.w >= 2097152.0);
   let lowFrequency = diffuseWeight * irradiance.front;
   var diffuse = lowFrequency;

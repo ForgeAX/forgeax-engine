@@ -34,6 +34,13 @@ const RT_MAT_FLAG_USE_VERTEX_COLOR: u32 = 1u << 20u;
 const RT_MASK_OPAQUE_GI: u32 = 0x03u;
 const RT_MASK_OPAQUE_REFLECTION: u32 = 0x03u;
 const RT_MASK_OPAQUE_SHADOW: u32 = 0x08u;
+const LUMEN_REFL_FLAG_RC_REFL: u32 = 1u << 0u;
+const LUMEN_REFL_FLAG_SECONDARY: u32 = 1u << 1u;
+const LUMEN_REFL_FLAG_SKIP_DENOISE: u32 = 1u << 2u;
+const LUMEN_REFL_FLAG_STOCHASTIC_INTERPOLATION: u32 = 1u << 3u;
+const LUMEN_REFL_FLAG_SAMPLE_SCENE_COLOR_AT_HIT: u32 = 1u << 4u;
+const LUMEN_REFL_FLAG_DISTANT_SCREEN_TRACES: u32 = 1u << 5u;
+const LUMEN_REFL_FLAG_USE_FULL_RES_HZB: u32 = 1u << 6u;
 
 struct SceneRtInstance {
   world: mat4x4<f32>,
@@ -71,6 +78,32 @@ struct LightTreeNode {
   light: u32,
 };
 
+fn lumen_safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+  let len2 = dot(v, v);
+  if (len2 > 1e-12 && len2 <= 1e30) {
+    return v * inverseSqrt(len2);
+  }
+  return fallback;
+}
+
+fn lumen_sanitize_f32(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+  let ok = (v >= -1e30) && (v <= 1e30);
+  let safe = select(fallback, v, ok);
+  return select(fallback, clamp(safe, lo, hi), ok);
+}
+
+fn lumen_sanitize_rgb(v: vec3<f32>) -> vec3<f32> {
+  let ok = (v >= vec3<f32>(-1e30)) & (v <= vec3<f32>(1e30));
+  let finite = select(vec3<f32>(0.0), v, ok);
+  return clamp(finite, vec3<f32>(0.0), vec3<f32>(65000.0));
+}
+
+fn lumen_sanitize_signed_rgb(v: vec3<f32>) -> vec3<f32> {
+  let ok = (v >= vec3<f32>(-1e30)) & (v <= vec3<f32>(1e30));
+  let finite = select(vec3<f32>(0.0), v, ok);
+  return clamp(finite, vec3<f32>(-65000.0), vec3<f32>(65000.0));
+}
+
 fn oct_unpack_snorm2x16(packed: u32) -> vec3<f32> {
   let e = unpack2x16snorm(packed);
   var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
@@ -82,7 +115,7 @@ fn oct_unpack_snorm2x16(packed: u32) -> vec3<f32> {
     n.x = ox;
     n.y = oy;
   }
-  return normalize(n);
+  return lumen_safe_normalize(n, vec3<f32>(0.0, 1.0, 0.0));
 }
 
 struct LumenUniforms {
@@ -114,9 +147,13 @@ struct LumenUniforms {
   fog_params1: vec4<f32>,          // 688..704: x = density * pvtShift, y = heightFalloff, z = near, w = far
   fog_params2: vec4<f32>,          // 704..720: x = maxOpacity, y = skyOpacity, z = sampleHeightFog (r.Lumen.HeightFog), w = sampleHeightFogOnGI
   atmo_aerial: array<vec4<f32>, 7>,// 720..832: authoritative packAtmosphereAerialUniform layout (matches ViewUniform.atmo_aerial)
-  refl_extra: vec4<f32>,           // 832..848: x = reflDownsampleFactor (1=full, 2=half), y = maxReflRays, z = reflMaxRoughnessForFoliage, w = reflFlags (bit0=rcRefl, bit1=secondary, bit2=skipDenoise)
+  refl_extra: vec4<f32>,           // 832..848: x = reflDownsampleFactor (1=full, 2=half), y = maxReflRays, z = reflMaxRoughnessForFoliage, w = reflFlags (bit0=rcRefl, bit1=secondary, bit2=skipDenoise, bit3=stochasticInterpolation, bit4=sampleSceneColorAtHit, bit5=distantScreenTraces, bit6=useFullResHzb)
   sp_scalability: vec4<f32>,       // 848..864: x = spDownsampleFactor (8/16/32), y = spTracingOctRes (8/16), z = spNumAdaptiveProbes (4/8/16), w = spIrradianceFormat (0=SH3, 1=Oct6x6+2)
   ao_scalability: vec4<f32>,       // 864..880: x = shortRangeAoDownsampleFactor (1/2), y = shortRangeAoSliceCount (1/2), z = shortRangeAoBentNormal (0/1), w = hzbMipCount
+  cloud_shadow_origin: vec4<f32>,  // 880..896: xyz = light-plane origin (translated world), w = extentMeters
+  cloud_shadow_dir: vec4<f32>,     // 896..912: xyz = unit directionToLight, w = depthMeters
+  cloud_shadow_right: vec4<f32>,   // 912..928: xyz = right axis, w = strength (<= 0 disables cloud shadow)
+  cloud_shadow_up: vec4<f32>,      // 928..944: xyz = up axis, w = reserved (0)
 };
 
 fn lumen_has_backface_diffuse(shading_model: u32) -> bool {
@@ -138,7 +175,7 @@ fn lumen_prev_pre_exp_corr(u: LumenUniforms) -> f32 {
 
 // UE 5.9.0 Quantization.ush:14-23 stochastic FP16 mantissa rounding (eliminates systematic truncation bias in rgba16float).
 fn lumen_quantize_fp16(c: vec3<f32>, rnd: f32) -> vec3<f32> {
-  let safe = clamp(max(c, vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(65000.0));
+  let safe = lumen_sanitize_rgb(c);
   let u = bitcast<vec3<u32>>(safe);
   let frac = vec3<u32>(u32(clamp(rnd, 0.0, 0.999) * 8192.0));
   return bitcast<vec3<f32>>((u + frac) & vec3<u32>(0xffffe000u));
@@ -298,7 +335,7 @@ fn lumen_refl_sample_3d(px: vec2<i32>, frame_u: u32) -> vec3<f32> {
 }
 
 fn lumen_clamp_ray_intensity(rad: vec3<f32>, max_int: f32) -> vec3<f32> {
-  let c = max(rad, vec3<f32>(0.0));
+  let c = lumen_sanitize_rgb(rad);
   let m = max(c.r, max(c.g, c.b));
   return select(c, c * (max_int / max(m, 1e-5)), m > max_int);
 }
@@ -379,6 +416,30 @@ fn lumen_reproject_pixel(
   return LumenReprojResult(prev_uv, in_b, false);
 }
 
+// UE 5.9.0 LumenScreenTracing: reproject a true unjittered 3D hit point into previous-frame
+// unjittered clip space (matching TemporalAAHistory / PrevSceneColor without TAA jitter error),
+// while preserving dynamic object motion vectors from `t_scene_velocity`.
+fn lumen_reproject_world_hit(
+  hit_pos: vec3<f32>,
+  hit_uv: vec2<f32>,
+  hit_dev_z: f32,
+  t_vel: texture_2d<u32>,
+  u: LumenUniforms,
+) -> LumenReprojResult {
+  let r = lumen_reproject_pixel(hit_uv, hit_dev_z, t_vel, u);
+  if (r.has_obj_vel) {
+    return r;
+  }
+  let prev_clip = u.prev_view_proj * vec4<f32>(hit_pos, 1.0);
+  if (prev_clip.w <= 1e-4) {
+    return LumenReprojResult(vec2<f32>(-1.0), false, false);
+  }
+  let prev_ndc = prev_clip.xyz / prev_clip.w;
+  let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+  let in_b = prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0;
+  return LumenReprojResult(prev_uv, in_b, false);
+}
+
 fn lumen_pack_gi_frames_fast(num_frames: f32, fast_update: f32) -> f32 {
   let nf_q = floor(clamp(num_frames, 0.0, 15.0) * 4.0 + 0.5);
   let fu_q = floor(saturate(fast_update) * 31.0 + 0.5);
@@ -412,10 +473,11 @@ fn lumen_reconstruct_world(uv: vec2<f32>, depth: f32, inv_vp: mat4x4<f32>) -> ve
 }
 
 fn lumen_onb(n: vec3<f32>) -> mat3x3<f32> {
-  let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.99);
-  let t = normalize(cross(up, n));
-  let b = cross(n, t);
-  return mat3x3<f32>(t, b, n);
+  let nn = lumen_safe_normalize(n, vec3<f32>(0.0, 1.0, 0.0));
+  let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(nn.y) < 0.99);
+  let t = lumen_safe_normalize(cross(up, nn), vec3<f32>(1.0, 0.0, 0.0));
+  let b = cross(nn, t);
+  return mat3x3<f32>(t, b, nn);
 }
 
 fn oct_decode(e_in: vec2<f32>) -> vec3<f32> {
@@ -426,7 +488,7 @@ fn oct_decode(e_in: vec2<f32>) -> vec3<f32> {
     v.x = ox;
     v.y = oy;
   }
-  return normalize(v);
+  return lumen_safe_normalize(v, vec3<f32>(0.0, 1.0, 0.0));
 }
 
 fn oct_encode(n_in: vec3<f32>) -> vec2<f32> {
@@ -452,11 +514,14 @@ fn rc_equi_area_decode(uv_in: vec2<f32>) -> vec3<f32> {
   let sx = select(-1.0, 1.0, uv.x >= 0.0);
   let sy = select(-1.0, 1.0, uv.y >= 0.0);
   let sd = select(-1.0, 1.0, d >= 0.0);
-  return normalize(vec3<f32>(f * sx * abs(cos(phi)), f * sy * abs(sin(phi)), sd * (1.0 - r * r)));
+  return lumen_safe_normalize(
+    vec3<f32>(f * sx * abs(cos(phi)), f * sy * abs(sin(phi)), sd * (1.0 - r * r)),
+    vec3<f32>(0.0, 1.0, 0.0),
+  );
 }
 
 fn rc_equi_area_encode(dir_in: vec3<f32>) -> vec2<f32> {
-  let dir = normalize(dir_in);
+  let dir = lumen_safe_normalize(dir_in, vec3<f32>(0.0, 1.0, 0.0));
   let ad = abs(dir);
   let r = sqrt(max(1.0 - ad.z, 0.0));
   let x = min(ad.x, ad.y) / (max(ad.x, ad.y) + 1e-20);
@@ -582,7 +647,7 @@ fn lumen_sample_sky(
     dir,
     u.sky_color_intensity.rgb,
     u.sky_color_intensity.w,
-    normalize(u.sun_dir_intensity.xyz),
+    lumen_safe_normalize(u.sun_dir_intensity.xyz, vec3<f32>(0.0, 1.0, 0.0)),
     u.sun_color_bounce.rgb,
   );
 }
@@ -716,26 +781,33 @@ fn refl_d_ggx(a2: f32, ndh: f32) -> f32 {
   return a2 / max(PI * d * d, 1e-6);
 }
 
-// UE 5.8.1 ImportanceSampleVisibleGGX: returns (H_local.xyz, ray_pdf).
+// UE 5.9.0 LumenReflectionsCombine.ush:27-31 (GLumenReflectionRoughnessFadeLength = 0.1):
+// Smooth weight in [0, 1] for dedicated reflection rays approaching MaxRoughnessToTrace.
+fn lumen_combine_reflections_alpha(roughness: f32, max_roughness_to_trace: f32) -> f32 {
+  return saturate((max_roughness_to_trace - roughness) * 10.0);
+}
+
+// UE 5.9.0 MonteCarlo.ush:410-480: Dupuy-Benyoub (2023) Spherical Cap + Eto-Tokuyoshi (2023)
+// Bounded GGX VNDF importance sampling for reflections.
+// Returns (H_local.xyz, ray_pdf) with exact bounded ray PDF = D_GGX / (2 * (k * V.z + |a * V.xy, V.z|)).
+// Convention: u.x = polar/elevation (biased by 1 - GGXSamplingBias in callers), u.y = azimuth [0, 1).
 fn refl_sample_ggx_vndf_pdf(ve: vec3<f32>, alpha: f32, u: vec2<f32>) -> vec4<f32> {
   let a = clamp(alpha, 0.001, 1.0);
-  let vh = normalize(vec3<f32>(a * ve.x, a * ve.y, max(ve.z, 1e-4)));
-  let lensq = vh.x * vh.x + vh.y * vh.y;
-  let t1 = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-vh.y, vh.x, 0.0) * inverseSqrt(lensq), lensq > 1e-6);
-  let t2 = cross(vh, t1);
-  let r = sqrt(clamp(u.x, 0.0, 0.9999));
-  let phi = 2.0 * PI * u.y;
-  let px = r * cos(phi);
-  var py = r * sin(phi);
-  let s = 0.5 * (1.0 + vh.z);
-  py = (1.0 - s) * sqrt(max(1.0 - px * px, 0.0)) + s * py;
-  let nh = px * t1 + py * t2 + sqrt(max(0.0, 1.0 - px * px - py * py)) * vh;
-  let h = normalize(vec3<f32>(a * nh.x, a * nh.y, max(0.0, nh.z)));
+  let v = lumen_safe_normalize(vec3<f32>(ve.x, ve.y, max(ve.z, 1e-4)), vec3<f32>(0.0, 0.0, 1.0));
+  let v_stretch = vec3<f32>(a * v.x, a * v.y, v.z);
+  let len_v = max(length(v_stretch), 1e-4);
+  let vh = v_stretch / len_v;
+  let s = 1.0 + length(v.xy);
   let a2 = a * a;
-  let vz = max(ve.z, 1e-4);
-  let g1 = (2.0 * vz) / (vz + sqrt(a2 + (1.0 - a2) * vz * vz));
+  let s2 = s * s;
+  let k = (s2 - a2 * s2) / (s2 + a2 * v.z * v.z);
+  let phi = 2.0 * PI * u.y;
+  let z = mix(1.0, -k * vh.z, clamp(u.x, 0.0, 0.999999));
+  let sin_theta = sqrt(saturate(1.0 - z * z));
+  let nh = vec3<f32>(sin_theta * cos(phi), sin_theta * sin(phi), z) + vh;
+  let h = lumen_safe_normalize(vec3<f32>(a * nh.x, a * nh.y, max(nh.z, 1e-6)), vec3<f32>(0.0, 0.0, 1.0));
   let d_h = refl_d_ggx(a2, max(h.z, 0.0));
-  let ray_pdf = max((g1 * d_h) / (4.0 * vz), 1e-4);
+  let ray_pdf = max(d_h / max(2.0 * (k * v.z + len_v), 1e-6), 1e-4);
   return vec4<f32>(h, ray_pdf);
 }
 
@@ -871,7 +943,7 @@ fn lumen_ray_aerial_perspective(
     origin = select(vec3<f32>(0.0, bottom_r + 0.001, 0.0), origin * ((bottom_r + 0.001) / orig_len), orig_len > 1e-4);
   }
   let sun_raw = u.atmo_aerial[0].xyz;
-  let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), normalize(sun_raw), dot(sun_raw, sun_raw) > 1e-8);
+  let sun_dir = lumen_safe_normalize(sun_raw, vec3<f32>(0.0, 1.0, 0.0));
   let sky_irradiance = u.atmo_aerial[1].rgb * max(u.atmo_aerial[0].w, 0.0);
   let mu = dot(ray_dir, sun_dir);
   let pr = 3.0 * (1.0 + mu * mu) / (16.0 * PI);

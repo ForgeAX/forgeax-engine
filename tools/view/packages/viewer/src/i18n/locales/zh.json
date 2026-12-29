@@ -29,18 +29,23 @@
       "publish": "正在发布资产目录",
       "connecting": "资产已就绪，正在连接场景",
       "failed": "项目准备失败",
+      "packSyntaxError": "Pack 源码编译错误",
+      "packGuidCollision": "Pack GUID 冲突",
+      "copyDiagnostics": "复制诊断信息",
+      "copiedDiagnostics": "已复制",
       "offline": "Host 已断开，进度暂停更新",
       "elapsed": "{{seconds}} 秒",
       "active": "{{count}} 个源文件处理中",
       "expand": "展开准备详情",
       "collapse": "收起准备详情",
+      "reopen": "重新打开项目",
       "cached": "缓存命中",
       "task": { "cache": "检查缓存", "cook": "编译", "persist": "写入", "import": "导入", "shader": "编译 Shader" }
     },
     "dismissClipboardError": "关闭剪贴板错误",
     "resourceOpening": "正在打开资产…",
     "resourceFailed": "资产预览不可用",
-    "appTitle": "ForgeaX View",
+    "appTitle": "ForgeAX View",
     "language": "语言",
     "theme": "主题",
     "themeLight": "白天",
@@ -62,17 +67,28 @@
       "pinTab": "固定标签页",
       "unpinTab": "取消固定"
     },
+    "layoutMenu": {
+      "label": "面板与布局",
+      "panels": "面板",
+      "resetLayout": "重置默认布局"
+    },
+    "sceneEmpty": {
+      "title": "尚未打开静态场景",
+      "description": "若是代码驱动场景，请点击“运行游戏”；或打开内容浏览器选择场景资产。",
+      "play": "运行游戏",
+      "openContentBrowser": "打开内容浏览器"
+    },
     "connection": {
-      "ariaLabel": "ForgeaX Host 连接状态",
-      "connectingTitle": "正在连接 ForgeaX Host",
+      "ariaLabel": "ForgeAX Host 连接状态",
+      "connectingTitle": "正在连接 ForgeAX Host",
       "connectingDescription": "正在连接已有的 Engine 后端…",
-      "failedTitle": "ForgeaX Host 未连接",
-      "failedLeadPre": "ForgeaX Host 是由 ",
+      "failedTitle": "ForgeAX Host 未连接",
+      "failedLeadPre": "ForgeAX Host 是由 ",
       "failedLeadPost": " 启动的本地常驻进程，负责连接 Engine、装载插件并向 View 提供工作区服务。",
       "failedHint": "请在工作区目录依次运行 forgeax backend start 和 forgeax view start，再打开返回的 URL。",
       "retry": "重新连接",
       "retryBusy": "正在重新连接…",
-      "unconfigured": "ForgeaX Host 尚未配置 Viewer 前端连接。",
+      "unconfigured": "ForgeAX Host 尚未配置 Viewer 前端连接。",
       "errors": {
         "invalidBootstrap": "连接地址未返回 Host 配置，通常表示本地 Host 尚未启动。",
         "network": "无法访问本地 Host 服务。"
@@ -96,16 +112,17 @@
       "busy": "正在打开…"
     },
     "hostConnection": {
-      "connecting": "正在连接 ForgeaX Host",
+      "connecting": "正在连接 ForgeAX Host",
       "connectingHint": "正在连接已有的 Engine 后端，请稍候。",
-      "connected": "ForgeaX Host 已连接",
+      "connected": "ForgeAX Host 已连接",
       "connectedHint": "工作区、插件与 Engine 服务已通过本地 Host 就绪。",
-      "failed": "ForgeaX Host 未连接",
-      "notConnected": "未连接 ForgeaX Host",
-      "unconfiguredTitle": "未配置 ForgeaX Host",
+      "failed": "ForgeAX Host 未连接",
+      "notConnected": "未连接 ForgeAX Host",
+      "unconfiguredTitle": "未配置 ForgeAX Host",
       "disconnectedShort": "Host 未连接",
+      "browserOffline": "浏览器网络已断开，网络恢复后可重新连接。",
       "failedHint": "请在工作区目录依次运行 forgeax backend start 和 forgeax view start，再打开返回的 URL。",
-      "wsClosed": "与 ForgeaX Host 的 WebSocket 连接已断开。"
+      "wsClosed": "与 ForgeAX Host 的 WebSocket 连接已断开。"
     },
     "pageTabs": {
       "openPages": "已打开的页面",
@@ -126,11 +143,16 @@
       "profiler": "CPU 性能分析器",
       "modeling": "建模",
       "rhiDebug": "RHI 调试",
+      "modularityMri": "模块化核磁分析",
       "display": "运行观察",
-      "plugins": "插件",
       "material": "材质",
+      "cloud-material": "云材质",
+      "cloud-material-instance": "云材质实例",
       "mesh": "网格",
       "texture": "纹理",
+      "gpu-texture": "GPU 纹理",
+      "texture-generator": "纹理生成器",
+      "cube-texture": "立方体纹理",
       "image": "图片",
       "equirect": "环境贴图",
       "audio": "音频",
@@ -141,7 +163,6 @@
       "history": "操作历史"
     },
     "slots": {
-      "plugins": "插件",
       "display": "显示",
       "viewport": "视口",
       "contentBrowser": "内容浏览器",
@@ -159,13 +180,6 @@
       "parameters": "运行时参数设置",
       "htmlPreview": "HTML 预览",
       "htmlInspector": "HTML 源码"
-    },
-    "plugins": {
-      "title": "Host 插件",
-      "filter": "筛选插件、模块、条目或服务",
-      "stateAll": "全部状态",
-      "empty": "无插件来源",
-      "unavailable": "插件检查不可用"
     },
     "inspector": {
       "title": "检查器",
@@ -221,10 +235,32 @@
     "commandError": {
       "title": "工作区命令失败",
       "titleWithOperation": "工作区命令失败（{{operation}}）",
+      "focusNoTransform": "该对象无空间变换，无法聚焦。",
       "close": "关闭错误提示",
       "details": "详细信息",
       "copy": "复制详细信息",
       "copied": "已复制"
+    },
+    "deviceLost": {
+      "title": "WebGPU 设备已丢失",
+      "short": "GPU 设备已丢失",
+      "description": "WebGPU 图形设备已丢失导致渲染中止，点击下方按钮即可尝试恢复。",
+      "retry": "重新启动渲染",
+      "retryPlay": "重新运行游戏",
+      "retrying": "正在恢复…"
+    },
+    "playFailed": {
+      "title": "游戏运行启动失败",
+      "short": "运行失败",
+      "description": "Play 运行时启动失败或意外中断，请查看下方错误原因并点击重试恢复。",
+      "retry": "重新启动 Play",
+      "retrying": "正在重启…"
+    },
+    "offlineOverlay": {
+      "title": "网络连接已中断",
+      "description": "浏览器网络或本地 Host 连接已断开，点击下方按钮可立即尝试重新连接恢复。",
+      "retry": "重新连接恢复",
+      "retrying": "正在重连…"
     },
     "themeSystem": "跟随系统（默认）",
     "projectChooser": {
@@ -234,6 +270,7 @@
       "recent": "最近项目",
       "all": "全部已知项目",
       "search": "搜索项目",
+      "loading": "正在读取已知项目…",
       "empty": "暂无已知项目。请选择目录或输入项目路径。",
       "unavailable": "不可用",
       "optionalPath": "项目路径（可选）",
@@ -242,7 +279,7 @@
       "chooseFolder": "选择此目录",
       "cancel": "取消",
       "start": "启动后端",
-      "next": "下一步"
+      "next": "打开项目"
     }
   }
 }

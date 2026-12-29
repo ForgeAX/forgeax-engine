@@ -6,16 +6,23 @@
 // WebGL2 / non-compute fragment fallback with odd-mip scratch+copy alternation (zero feedback loops).
 
 import {
-  DEPTH_PYRAMID_REDUCE_BATCH_COMPUTE_WGSL,
+  DEPTH_PYRAMID_REDUCE_BATCH4_COMPUTE_WGSL,
   DEPTH_PYRAMID_REDUCE_COMPUTE_WGSL,
   DEPTH_PYRAMID_REDUCE_FRAGMENT_WGSL,
+  DEPTH_PYRAMID_SEED_BATCH_COMPUTE_WGSL,
   DEPTH_PYRAMID_SEED_COMPUTE_WGSL,
   DEPTH_PYRAMID_SEED_FRAGMENT_WGSL,
-} from '../hzb-ssr-ssao-wgsl.js';
+} from '../hzb-wgsl.js';
 import {
   DEPTH_PYRAMID_SEED_MSAA_BINDING,
   DEPTH_PYRAMID_SEED_MSAA_BINDING3_WGSL,
-} from '../kernel/index.js';
+} from '../kernel/features-wgsl/hzb.js';
+import {
+  FORWARD_INLINE_SSR_HZB_MIPS,
+  invertKernelProjectionMat4,
+  SHARED_VIEW_HZB_EXTRA_KEY,
+  SHARED_VIEW_HZB_EXTRA_KEY as SHARED_VIEW_HZB_EXTRA_SLOT,
+} from './feature-keys.js';
 import type {
   KernelAssetApi,
   KernelGraphTextureHandle,
@@ -27,6 +34,7 @@ import type {
 } from './kernel-interfaces.js';
 import type { BindingSetId, ShaderProgramId } from './kernel-primitives.js';
 import { type KernelError, ok, type Result } from './kernel-primitives.js';
+import { projectionFar } from './math.js';
 import type { KernelStandardPipelineFrame } from './types.js';
 
 /** Storage/sampled texture format used by every per-view HZB depth pyramid. */
@@ -41,14 +49,14 @@ export const DEPTH_PYRAMID_EMPTY_DEPTH = 3.402823e38;
 export const KERNEL_INFINITE_REVERSE_Z_FAR = 1e16;
 /** Authoritative `binding(3)` slot for `texture_depth_multisampled_2d` in MSAA HZB compute seed. */
 export { DEPTH_PYRAMID_SEED_MSAA_BINDING };
+/** UE 5.9 `FHZBBuildCS::kMaxMipBatchSize` / `HZB.usf` `MAX_MIP_BATCH_SIZE`: up to 4 mips per LDS dispatch. */
+export const HZB_MAX_MIP_BATCH_SIZE = 4;
+/** UE 5.9 `HZB.usf` `GROUP_TILE_SIZE`: 8x8 workgroup covering 8x8 -> 4x4 -> 2x2 -> 1x1 mips. */
+export const HZB_GROUP_TILE_SIZE = 8;
 /** Multi-mip HZB budget for screen-space SSAO (`mip 0..3`, driven by `ambientOcclusionMipLevelFactor`). */
 export const FORWARD_AO_ONLY_HZB_MIPS = 4;
 /** Forward Inline SSR HZB budget: 6 mips (`traceSsrRay` reads up to mip 5). */
-export const FORWARD_INLINE_SSR_HZB_MIPS = 6;
-/** Targets extra key for the shared per-view furthest HZB texture. */
-const SHARED_VIEW_HZB_EXTRA_SLOT = 'hzb' as const;
-
-export { SHARED_VIEW_HZB_EXTRA_SLOT as SHARED_VIEW_HZB_EXTRA_KEY };
+export { FORWARD_INLINE_SSR_HZB_MIPS, invertKernelProjectionMat4, SHARED_VIEW_HZB_EXTRA_KEY };
 
 /** Targets extra key for the authoritative `KernelDepthPyramidPlan` paired with `hzb`. */
 const SHARED_VIEW_HZB_PLAN_EXTRA_SLOT = 'hzbPlan' as const;
@@ -145,75 +153,6 @@ function extractOrthoRange(
   return { near, far };
 }
 
-function mat4At(m: Float32Array, index: number, fallback = 0): number {
-  return m[index] ?? fallback;
-}
-
-function safeReciprocal(value: number, fallback: number): number {
-  return Math.abs(value) > 1e-6 ? 1 / value : fallback;
-}
-
-function invertPerspectiveProjectionMat4(proj: Float32Array, out: Float32Array): void {
-  const a = mat4At(proj, 0, 1);
-  const b = mat4At(proj, 5, 1);
-  const g = mat4At(proj, 8, 0);
-  const h = mat4At(proj, 9, 0);
-  const c = mat4At(proj, 10, -1);
-  const e = mat4At(proj, 11, -1);
-  const d = mat4At(proj, 14, -0.1);
-  const invA = safeReciprocal(a, 1);
-  const invB = safeReciprocal(b, 1);
-  const invE = 1 / e;
-  out[0] = invA;
-  out[5] = invB;
-  out[11] = safeReciprocal(d, -10);
-  out[12] = -g * invA * invE;
-  out[13] = -h * invB * invE;
-  out[14] = invE;
-  // Infinite Reverse-Z has c == 0 -> out[15] == 0 (exact -near/depth without NaN).
-  out[15] = Math.abs(d) > 1e-6 ? -c / (d * e) : 10;
-}
-
-function invertOrthoProjectionMat4(proj: Float32Array, out: Float32Array): void {
-  const invA = safeReciprocal(mat4At(proj, 0, 1), 1);
-  const invB = safeReciprocal(mat4At(proj, 5, 1), 1);
-  const invC = safeReciprocal(mat4At(proj, 10, -1), -1);
-  out[0] = invA;
-  out[5] = invB;
-  out[10] = invC;
-  out[12] = -mat4At(proj, 12, 0) * invA;
-  out[13] = -mat4At(proj, 13, 0) * invB;
-  out[14] = -mat4At(proj, 14, 0) * invC;
-  out[15] = 1;
-}
-
-/**
- * Computes the inverse of a column-major 4x4 projection matrix (finite/infinite Reverse-Z,
- * Standard-Z, asymmetric/jittered perspective, or orthographic) into `out` (`DTL-P0-6`).
- */
-export function invertKernelProjectionMat4(
-  proj: Float32Array | undefined,
-  out: Float32Array,
-): void {
-  out.fill(0);
-  if (proj === undefined || proj.length < 16) {
-    out[0] = 0.52;
-    out[5] = 0.52;
-    out[10] = 0;
-    out[11] = -10.0;
-    out[14] = -1;
-    out[15] = 10.0;
-    return;
-  }
-  const isPerspective =
-    Math.abs(mat4At(proj, 11, -1)) > 1e-6 && Math.abs(mat4At(proj, 15, 0)) < 1e-6;
-  if (isPerspective) {
-    invertPerspectiveProjectionMat4(proj, out);
-  } else {
-    invertOrthoProjectionMat4(proj, out);
-  }
-}
-
 /**
  * Extracts finite, infinite-Reverse-Z-safe `[near, far, isOrtho]` camera projection parameters
  * for `depth-pyramid-sample.wgsl:linearizeViewDepth` (`DTL-P0-6`).
@@ -231,7 +170,7 @@ export function extractProjectionNearFar(camera: {
   const proj = camera.proj;
   const isOrtho = proj !== undefined && Math.abs(proj[15] ?? 0) > 0.5 ? 1 : 0;
   let near = camera.near;
-  let far = camera.far;
+  let far = projectionFar(camera);
   let isInfiniteFar = far === Number.POSITIVE_INFINITY;
 
   if ((near === undefined || far === undefined) && proj !== undefined && proj.length >= 16) {
@@ -405,14 +344,95 @@ export function resolveKernelViewHzbMipLimit(input: KernelHzbMipBudgetInput): nu
   return required > 0 ? required : undefined;
 }
 
+export interface KernelDepthPyramidBatchPass {
+  readonly kind: 'seed' | 'reduce';
+  readonly firstMip: number;
+  readonly mipCount: 1 | 2 | 3 | 4;
+  readonly mips: readonly number[];
+  readonly sourceMip?: number | undefined;
+}
+
+/**
+ * True when `coarse` can be computed from `fine` inside an 8x8 workgroup LDS 2x2 step
+ * without cross-workgroup halo reads: every axis is either an exact `/2` halving or already
+ * clamped at `1 -> 1` (covering rectangular power-of-2 tails such as `2x1 -> 1x1`).
+ */
+export function canReduceDepthPyramidLdsStep(
+  fine: KernelDepthPyramidLevelPlan | undefined,
+  coarse: KernelDepthPyramidLevelPlan | undefined,
+): boolean {
+  if (fine === undefined || coarse === undefined) return false;
+  const widthExact = fine.width === coarse.width * 2 || (fine.width === 1 && coarse.width === 1);
+  const heightExact =
+    fine.height === coarse.height * 2 || (fine.height === 1 && coarse.height === 1);
+  return widthExact && heightExact;
+}
+
+/**
+ * Plans the UE 5.9 `FHZBBuildCS` compute dispatch schedule (up to `HZB_MAX_MIP_BATCH_SIZE = 4`
+ * mips per LDS pass, cleanly truncating tail batches to 1..3 mips and breaking before any odd
+ * unpadded step that requires a 3-texel overlapping footprint).
+ */
+export function planKernelDepthPyramidComputeBatches(
+  plan: KernelDepthPyramidPlan,
+  options: {
+    readonly maxBatchSize?: number | undefined;
+    readonly allowSeedBatching?: boolean | undefined;
+    readonly allowReduceBatching?: boolean | undefined;
+  } = {},
+): readonly KernelDepthPyramidBatchPass[] {
+  const cap = Math.max(
+    1,
+    Math.min(HZB_MAX_MIP_BATCH_SIZE, (options.maxBatchSize ?? HZB_MAX_MIP_BATCH_SIZE) | 0),
+  );
+  const allowSeedBatching = options.allowSeedBatching !== false;
+  const allowReduceBatching = options.allowReduceBatching !== false;
+  const batches: KernelDepthPyramidBatchPass[] = [];
+  let cursor = 0;
+  while (cursor < plan.mipLevelCount) {
+    const kind: 'seed' | 'reduce' = cursor === 0 ? 'seed' : 'reduce';
+    const maxForPass = (kind === 'seed' ? allowSeedBatching : allowReduceBatching) ? cap : 1;
+    const mips: number[] = [cursor];
+    while (
+      mips.length < maxForPass &&
+      cursor + mips.length < plan.mipLevelCount &&
+      canReduceDepthPyramidLdsStep(
+        plan.levels[cursor + mips.length - 1],
+        plan.levels[cursor + mips.length],
+      )
+    ) {
+      mips.push(cursor + mips.length);
+    }
+    batches.push({
+      kind,
+      firstMip: cursor,
+      mipCount: mips.length as 1 | 2 | 3 | 4,
+      mips,
+      ...(kind === 'reduce' ? { sourceMip: cursor - 1 } : {}),
+    });
+    cursor += mips.length;
+  }
+  return batches;
+}
+
+export interface KernelDepthPyramidBatchShaderSet {
+  readonly batch2: ShaderProgramId;
+  readonly batch3: ShaderProgramId;
+  readonly batch4: ShaderProgramId;
+}
+
 export interface KernelDepthPyramidShaders {
   readonly seedFurthestCompute: ShaderProgramId;
   readonly seedFurthestMsaaCompute: ShaderProgramId;
   readonly seedFurthestMsaaAllSamplesCompute?: ShaderProgramId | undefined;
   readonly seedClosestCompute?: ShaderProgramId | undefined;
+  readonly seedFurthestBatchCompute?: KernelDepthPyramidBatchShaderSet | undefined;
+  readonly seedClosestBatchCompute?: KernelDepthPyramidBatchShaderSet | undefined;
   readonly reduceFurthestCompute: ShaderProgramId;
   readonly reduceClosestCompute?: ShaderProgramId | undefined;
   readonly reduceFurthestBatchCompute?: ShaderProgramId | undefined;
+  readonly reduceFurthestBatch4Compute?: KernelDepthPyramidBatchShaderSet | undefined;
+  readonly reduceClosestBatch4Compute?: KernelDepthPyramidBatchShaderSet | undefined;
   readonly seedFurthestFragment: ShaderProgramId;
   readonly seedFurthestPaddedFragment: ShaderProgramId;
   readonly seedClosestFragment?: ShaderProgramId | undefined;
@@ -422,12 +442,20 @@ export interface KernelDepthPyramidShaders {
   dispose?(): void;
 }
 
+function appendBatchShaderIds(
+  out: (ShaderProgramId | undefined)[],
+  set: KernelDepthPyramidBatchShaderSet | undefined,
+): void {
+  if (set === undefined) return;
+  out.push(set.batch2, set.batch3, set.batch4);
+}
+
 /** Destroys every non-zero shader program owned by a `KernelDepthPyramidShaders` set. */
 export function destroyKernelDepthPyramidShaders(
   assets: KernelAssetApi,
   shaders: KernelDepthPyramidShaders,
 ): void {
-  const ids: readonly (ShaderProgramId | undefined)[] = [
+  const ids: (ShaderProgramId | undefined)[] = [
     shaders.seedFurthestCompute,
     shaders.seedFurthestMsaaCompute,
     shaders.seedFurthestMsaaAllSamplesCompute,
@@ -442,8 +470,14 @@ export function destroyKernelDepthPyramidShaders(
     shaders.reduceFurthestFragment,
     shaders.reduceClosestFragment,
   ];
+  appendBatchShaderIds(ids, shaders.seedFurthestBatchCompute);
+  appendBatchShaderIds(ids, shaders.seedClosestBatchCompute);
+  appendBatchShaderIds(ids, shaders.reduceFurthestBatch4Compute);
+  appendBatchShaderIds(ids, shaders.reduceClosestBatch4Compute);
+  const seen = new Set<ShaderProgramId>();
   for (const id of ids) {
-    if (id !== undefined && id !== 0) {
+    if (id !== undefined && id !== 0 && !seen.has(id)) {
+      seen.add(id);
       assets.destroyShaderProgram(id);
     }
   }
@@ -500,9 +534,43 @@ interface ComputeDepthPyramidShaderSet {
   readonly seedFurthestMsaaCompute: ShaderProgramId;
   readonly seedFurthestMsaaAllSamplesCompute: ShaderProgramId;
   readonly seedClosestCompute: ShaderProgramId;
+  readonly seedFurthestBatchCompute?: KernelDepthPyramidBatchShaderSet | undefined;
+  readonly seedClosestBatchCompute?: KernelDepthPyramidBatchShaderSet | undefined;
   readonly reduceFurthestCompute: ShaderProgramId;
   readonly reduceClosestCompute: ShaderProgramId;
   readonly reduceFurthestBatchCompute: ShaderProgramId;
+  readonly reduceFurthestBatch4Compute?: KernelDepthPyramidBatchShaderSet | undefined;
+  readonly reduceClosestBatch4Compute?: KernelDepthPyramidBatchShaderSet | undefined;
+}
+
+function registerBatchShaderSet(
+  assets: KernelAssetApi,
+  code: string,
+  entryPrefix: string,
+  labelPrefix: string,
+): Result<KernelDepthPyramidBatchShaderSet, KernelError> {
+  const b2 = assets.registerShaderProgram({
+    code,
+    computeEntryPoint: `${entryPrefix}2`,
+    layoutFamilyId: 0,
+    label: `${labelPrefix}2`,
+  });
+  if (!b2.ok) return b2;
+  const b3 = assets.registerShaderProgram({
+    code,
+    computeEntryPoint: `${entryPrefix}3`,
+    layoutFamilyId: 0,
+    label: `${labelPrefix}3`,
+  });
+  if (!b3.ok) return b3;
+  const b4 = assets.registerShaderProgram({
+    code,
+    computeEntryPoint: `${entryPrefix}4`,
+    layoutFamilyId: 0,
+    label: `${labelPrefix}4`,
+  });
+  if (!b4.ok) return b4;
+  return ok({ batch2: b2.value, batch3: b3.value, batch4: b4.value });
 }
 
 function registerComputeDepthPyramidShaders(
@@ -564,22 +632,50 @@ function registerComputeDepthPyramidShaders(
   });
   if (!rc.ok) return rc;
 
-  const rb = assets.registerShaderProgram({
-    code: DEPTH_PYRAMID_REDUCE_BATCH_COMPUTE_WGSL,
-    computeEntryPoint: 'depth_pyramid_reduce_furthest_batch',
-    layoutFamilyId: 0,
-    label: 'standard.hzb-reduce-furthest-batch',
-  });
-  if (!rb.ok) return rb;
+  const seedFurthestBatch = registerBatchShaderSet(
+    assets,
+    DEPTH_PYRAMID_SEED_BATCH_COMPUTE_WGSL,
+    'depth_pyramid_seed_furthest_batch',
+    'standard.hzb-seed-furthest-batch',
+  );
+  if (!seedFurthestBatch.ok) return seedFurthestBatch;
+
+  const seedClosestBatch = registerBatchShaderSet(
+    assets,
+    DEPTH_PYRAMID_SEED_BATCH_COMPUTE_WGSL,
+    'depth_pyramid_seed_closest_batch',
+    'standard.hzb-seed-closest-batch',
+  );
+  if (!seedClosestBatch.ok) return seedClosestBatch;
+
+  const reduceFurthestBatch = registerBatchShaderSet(
+    assets,
+    DEPTH_PYRAMID_REDUCE_BATCH4_COMPUTE_WGSL,
+    'depth_pyramid_reduce_furthest_batch',
+    'standard.hzb-reduce-furthest-batch',
+  );
+  if (!reduceFurthestBatch.ok) return reduceFurthestBatch;
+
+  const reduceClosestBatch = registerBatchShaderSet(
+    assets,
+    DEPTH_PYRAMID_REDUCE_BATCH4_COMPUTE_WGSL,
+    'depth_pyramid_reduce_closest_batch',
+    'standard.hzb-reduce-closest-batch',
+  );
+  if (!reduceClosestBatch.ok) return reduceClosestBatch;
 
   return ok({
     seedFurthestCompute: s1.value,
     seedFurthestMsaaCompute: msaaResolve,
     seedFurthestMsaaAllSamplesCompute: msaaAll,
     seedClosestCompute: sc.value,
+    seedFurthestBatchCompute: seedFurthestBatch.value,
+    seedClosestBatchCompute: seedClosestBatch.value,
     reduceFurthestCompute: r1.value,
     reduceClosestCompute: rc.value,
-    reduceFurthestBatchCompute: rb.value,
+    reduceFurthestBatchCompute: reduceFurthestBatch.value.batch3,
+    reduceFurthestBatch4Compute: reduceFurthestBatch.value,
+    reduceClosestBatch4Compute: reduceClosestBatch.value,
   });
 }
 
@@ -710,6 +806,8 @@ export interface AddKernelDepthPyramidOptions {
   readonly shaders: KernelDepthPyramidShaders;
   /** Optional targets carrier to publish `hzb` / `hzb-closest` extra handles. */
   readonly targets?: MutableKernelPipelineTargets | undefined;
+  /** Optional dynamic predicate to skip HZB pyramid execution when no consumer is active. */
+  readonly when?: ((frame: KernelStandardPipelineFrame) => boolean) | undefined;
 }
 
 interface DepthPyramidLaneContext {
@@ -797,19 +895,98 @@ function selectFragmentReduceShader(ctx: DepthPyramidLaneContext): ShaderProgram
   return shaders.reduceFurthestFragment;
 }
 
-function addComputeDepthPyramidPasses(
+function selectBatchShaderForCount(
+  set: KernelDepthPyramidBatchShaderSet | undefined,
+  mipCount: 1 | 2 | 3 | 4,
+): ShaderProgramId {
+  if (set === undefined || mipCount < 2) return 0 as ShaderProgramId;
+  if (mipCount === 4) return set.batch4;
+  if (mipCount === 3) return set.batch3;
+  return set.batch2;
+}
+
+function selectComputeSeedBatchShaderSet(
+  ctx: DepthPyramidLaneContext,
+): KernelDepthPyramidBatchShaderSet | undefined {
+  const { shaders } = ctx.options;
+  return ctx.reduction === 'closest'
+    ? shaders.seedClosestBatchCompute
+    : shaders.seedFurthestBatchCompute;
+}
+
+function selectComputeReduceBatchShaderSet(
+  ctx: DepthPyramidLaneContext,
+): KernelDepthPyramidBatchShaderSet | undefined {
+  const { shaders } = ctx.options;
+  return ctx.reduction === 'closest'
+    ? shaders.reduceClosestBatch4Compute
+    : shaders.reduceFurthestBatch4Compute;
+}
+
+function isStaticallySingleSampleSeed(ctx: DepthPyramidLaneContext): boolean {
+  return (
+    ctx.reduction === 'closest' ||
+    ctx.options.shaders.seedFurthestMsaaCompute === 0 ||
+    ctx.options.multisampled === false ||
+    ctx.options.depthSampleCount === 1
+  );
+}
+
+function addComputeSeedBatchPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   ctx: DepthPyramidLaneContext,
+  batch: KernelDepthPyramidBatchPass,
+  shader: ShaderProgramId,
+  isActive: (frame: KernelStandardPipelineFrame) => boolean,
+): Result<void, KernelError> {
+  const { prefix, plan, levelViews, depthView, viewUboBytes, writeProjectionUbo } = ctx;
+  const dstViews = batch.mips.map((m) => levelViews[m] as KernelGraphTextureViewHandle);
+  const mip0Plan = plan.levels[0] as KernelDepthPyramidLevelPlan;
+  let seedBg: BindingSetId = 0 as BindingSetId;
+  return builder.addComputePass(`${prefix}-seed`, {
+    when: isActive,
+    textureReads: [depthView],
+    textureWrites: dstViews,
+    prepare(frame, res) {
+      writeProjectionUbo(frame);
+      const u = res.writeUniform(viewUboBytes);
+      const b = res.beginBindingSet();
+      res.bindTexture(b, 0, depthView);
+      res.bindTexture(b, 1, dstViews[0] as KernelGraphTextureViewHandle);
+      b.bindUniformSlice(2, u.offset, u.length);
+      for (let i = 1; i < dstViews.length; i++) {
+        res.bindTexture(b, 2 + i, dstViews[i] as KernelGraphTextureViewHandle);
+      }
+      seedBg = b.finish();
+    },
+    encode(pass) {
+      if (seedBg === 0) return;
+      pass.dispatch(
+        shader,
+        seedBg,
+        0,
+        0,
+        Math.ceil(mip0Plan.width / HZB_GROUP_TILE_SIZE),
+        Math.ceil(mip0Plan.height / HZB_GROUP_TILE_SIZE),
+        1,
+      );
+    },
+  });
+}
+
+function addComputeSingleSeedPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: DepthPyramidLaneContext,
+  isActive: (frame: KernelStandardPipelineFrame) => boolean,
 ): Result<void, KernelError> {
   const { prefix, plan, levelViews, depthView, hasExplicitSize, viewUboBytes, writeProjectionUbo } =
     ctx;
   const mip0 = levelViews[0] as KernelGraphTextureViewHandle;
   const mip0Plan = plan.levels[0] as KernelDepthPyramidLevelPlan;
-
   let seedBg: BindingSetId = 0 as BindingSetId;
   let seedMsaaActive = false;
-  const seedRes = builder.addComputePass(`${prefix}-seed`, {
-    when: (frame) => !frame.compositeOnly,
+  return builder.addComputePass(`${prefix}-seed`, {
+    when: isActive,
     textureReads: [depthView],
     textureWrites: [mip0],
     prepare(frame, res) {
@@ -827,40 +1004,110 @@ function addComputeDepthPyramidPasses(
       const shader = selectComputeSeedShader(ctx, seedMsaaActive);
       const dw = hasExplicitSize ? mip0Plan.width : Math.max(1, Math.round(frame.width * 0.5));
       const dh = hasExplicitSize ? mip0Plan.height : Math.max(1, Math.round(frame.height * 0.5));
-      pass.dispatch(shader, seedBg, 0, 0, Math.ceil(dw / 8), Math.ceil(dh / 8), 1);
+      pass.dispatch(
+        shader,
+        seedBg,
+        0,
+        0,
+        Math.ceil(dw / HZB_GROUP_TILE_SIZE),
+        Math.ceil(dh / HZB_GROUP_TILE_SIZE),
+        1,
+      );
     },
   });
-  if (!seedRes.ok) return seedRes;
+}
 
-  const reduceShader = selectComputeReduceShader(ctx);
-  for (let m = 1; m < plan.mipLevelCount; m++) {
-    const srcView = levelViews[m - 1] as KernelGraphTextureViewHandle;
-    const dstView = levelViews[m] as KernelGraphTextureViewHandle;
-    const dstPlan = plan.levels[m] as KernelDepthPyramidLevelPlan;
-    const mipLevel = m;
-    let reduceBg: BindingSetId = 0 as BindingSetId;
-    const reduceRes = builder.addComputePass(`${prefix}-reduce-${m}`, {
-      when: (frame) => !frame.compositeOnly,
-      textureReads: [srcView],
-      textureWrites: [dstView],
-      prepare(_frame, res) {
-        const b = res.beginBindingSet();
-        res.bindTexture(b, 0, srcView);
-        res.bindTexture(b, 1, dstView);
-        reduceBg = b.finish();
-      },
-      encode(pass, frame) {
-        if (reduceBg === 0) return;
-        const dw = hasExplicitSize
-          ? dstPlan.width
-          : Math.max(1, Math.round(frame.width * 0.5) >> mipLevel);
-        const dh = hasExplicitSize
-          ? dstPlan.height
-          : Math.max(1, Math.round(frame.height * 0.5) >> mipLevel);
-        pass.dispatch(reduceShader, reduceBg, 0, 0, Math.ceil(dw / 8), Math.ceil(dh / 8), 1);
-      },
-    });
-    if (!reduceRes.ok) return reduceRes;
+function addComputeReduceBatchPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: DepthPyramidLaneContext,
+  batch: KernelDepthPyramidBatchPass,
+  shader: ShaderProgramId,
+  isActive: (frame: KernelStandardPipelineFrame) => boolean,
+): Result<void, KernelError> {
+  const { prefix, plan, levelViews, hasExplicitSize } = ctx;
+  const srcView = levelViews[
+    (batch.sourceMip ?? batch.firstMip - 1) as number
+  ] as KernelGraphTextureViewHandle;
+  const dstViews = batch.mips.map((m) => levelViews[m] as KernelGraphTextureViewHandle);
+  const dstPlan = plan.levels[batch.firstMip] as KernelDepthPyramidLevelPlan;
+  const mipLevel = batch.firstMip;
+  let reduceBg: BindingSetId = 0 as BindingSetId;
+  return builder.addComputePass(`${prefix}-reduce-${batch.firstMip}`, {
+    when: isActive,
+    textureReads: [srcView],
+    textureWrites: dstViews,
+    prepare(_frame, res) {
+      const b = res.beginBindingSet();
+      res.bindTexture(b, 0, srcView);
+      for (let i = 0; i < dstViews.length; i++) {
+        res.bindTexture(b, 1 + i, dstViews[i] as KernelGraphTextureViewHandle);
+      }
+      reduceBg = b.finish();
+    },
+    encode(pass, frame) {
+      if (reduceBg === 0) return;
+      const dw = hasExplicitSize
+        ? dstPlan.width
+        : Math.max(1, Math.round(frame.width * 0.5) >> mipLevel);
+      const dh = hasExplicitSize
+        ? dstPlan.height
+        : Math.max(1, Math.round(frame.height * 0.5) >> mipLevel);
+      pass.dispatch(
+        shader,
+        reduceBg,
+        0,
+        0,
+        Math.ceil(dw / HZB_GROUP_TILE_SIZE),
+        Math.ceil(dh / HZB_GROUP_TILE_SIZE),
+        1,
+      );
+    },
+  });
+}
+
+function hasBatchShaderSet(set: KernelDepthPyramidBatchShaderSet | undefined): boolean {
+  return set !== undefined && set.batch2 !== 0 && set.batch3 !== 0 && set.batch4 !== 0;
+}
+
+function addComputeDepthPyramidPasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: DepthPyramidLaneContext,
+): Result<void, KernelError> {
+  const { plan, hasExplicitSize } = ctx;
+  const isActive = (frame: KernelStandardPipelineFrame): boolean =>
+    !frame.compositeOnly && (ctx.options.when === undefined || ctx.options.when(frame));
+  const seedBatchSet = selectComputeSeedBatchShaderSet(ctx);
+  const reduceBatchSet = selectComputeReduceBatchShaderSet(ctx);
+  const allowSeedBatching =
+    hasExplicitSize && isStaticallySingleSampleSeed(ctx) && hasBatchShaderSet(seedBatchSet);
+  const allowReduceBatching = hasExplicitSize && hasBatchShaderSet(reduceBatchSet);
+  const batches = planKernelDepthPyramidComputeBatches(plan, {
+    maxBatchSize: HZB_MAX_MIP_BATCH_SIZE,
+    allowSeedBatching,
+    allowReduceBatching,
+  });
+  const singleReduceShader = selectComputeReduceShader(ctx);
+
+  for (let i = 0; i < batches.length; i++) {
+    const batch = batches[i] as KernelDepthPyramidBatchPass;
+    if (batch.kind === 'seed') {
+      const batchShader = selectBatchShaderForCount(seedBatchSet, batch.mipCount);
+      const res =
+        batchShader !== 0
+          ? addComputeSeedBatchPass(builder, ctx, batch, batchShader, isActive)
+          : addComputeSingleSeedPass(builder, ctx, isActive);
+      if (!res.ok) return res;
+      continue;
+    }
+    const batchShader = selectBatchShaderForCount(reduceBatchSet, batch.mipCount);
+    const res = addComputeReduceBatchPass(
+      builder,
+      ctx,
+      batch,
+      batchShader !== 0 ? batchShader : singleReduceShader,
+      isActive,
+    );
+    if (!res.ok) return res;
   }
   return ok(undefined);
 }
@@ -875,11 +1122,13 @@ function addFragmentDepthPyramidPasses(
   const seedShader = selectFragmentSeedShader(ctx);
   const reduceShader = selectFragmentReduceShader(ctx);
 
+  const isActive = (frame: KernelStandardPipelineFrame): boolean =>
+    !frame.compositeOnly && (ctx.options.when === undefined || ctx.options.when(frame));
   // Portable fragment Hi-Z fallback (WebGL2 / no compute / no storage textures):
   // Level 0 (even) renders directly into `pyramid.texture` mip 0.
   let seedBg: BindingSetId = 0 as BindingSetId;
   const seedRes = builder.addRasterPass(`${prefix}-seed`, {
-    when: (frame) => !frame.compositeOnly,
+    when: isActive,
     reads: [depthView],
     colorAttachments: [
       { target: mip0, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
@@ -930,7 +1179,7 @@ function addFragmentDepthPyramidPasses(
     }
     let reduceBg: BindingSetId = 0 as BindingSetId;
     const reduceRes = builder.addRasterPass(passName, {
-      when: (frame) => !frame.compositeOnly,
+      when: isActive,
       reads: [srcRef],
       colorAttachments: [{ target, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] }],
       prepare(_frame, res) {
@@ -953,7 +1202,7 @@ function addFragmentDepthPyramidPasses(
     previous = target;
     if (scratchTex !== undefined) {
       const copyRes = builder.addCopyTexturePass(`${passName}-publish`, {
-        when: (frame) => !frame.compositeOnly,
+        when: isActive,
         source: scratchTex,
         destination: dstView,
         width: hasExplicitSize

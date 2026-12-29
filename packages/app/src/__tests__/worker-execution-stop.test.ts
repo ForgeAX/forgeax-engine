@@ -3,6 +3,7 @@ import { attachBrowserInputBackend } from '@forgeax/engine-input';
 import { platformError as nativePlatformError } from '@forgeax/engine-platform';
 import { createBrowserPlatform } from '@forgeax/engine-platform/browser';
 import { err, ok } from '@forgeax/engine-types';
+import { registerAudioHostHooks } from '@forgeax/engine-types/internal/domain-hooks';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveEngineStartup } from '../configuration';
 import type { ConfiguredExecutionControl } from '../configuration-apply';
@@ -119,6 +120,9 @@ const capabilities = {
 describe('Worker ExecutionApp terminal stop', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    registerAudioHostHooks({
+      createHostAudioConsumer: createHostAudioConsumer as never,
+    });
     probes.sessionListeners.length = 0;
     probes.sessionDispose.mockResolvedValue(ok(undefined));
   });

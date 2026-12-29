@@ -7,8 +7,10 @@ import type {
 import type { SceneRosterObservation } from '@forgeax/engine-scene/internal';
 import type { Result } from '@forgeax/engine-types';
 
-/** Members one Level preparation step makes resident, so a step stays a bounded share of a frame. */
-export const PREPARED_MEMBERS_PER_STEP = 16;
+export {
+  LevelViewObsoleteError,
+  PREPARED_MEMBERS_PER_STEP,
+} from '../execution/level-work-constants';
 
 export interface LevelRenderSelection {
   readonly active: boolean;
@@ -32,10 +34,4 @@ export interface CandidateRenderHost {
     observation: SceneRosterObservation,
     content: AssetContentLease,
   ): Result<CandidateRenderPreparation, StagedMeshSourceError>;
-}
-
-export class LevelViewObsoleteError extends Error {
-  constructor(cause: unknown) {
-    super('The current Renderer Views require Level preparation', { cause });
-  }
 }

@@ -89,34 +89,34 @@ export function computePssmSplits(
   }
 }
 
-function extractCameraBasis(
+const ORIGIN3: readonly [number, number, number] = Object.freeze([0, 0, 0]);
+const UP_Y: readonly [number, number, number] = Object.freeze([0, 1, 0]);
+const UP_Z: readonly [number, number, number] = Object.freeze([0, 0, 1]);
+
+function extractCameraBasisInto(
   camera: KernelStandardCameraInput,
-  invViewScratch: Float32Array,
-): {
-  readonly ox: number;
-  readonly oy: number;
-  readonly oz: number;
-  readonly fx: number;
-  readonly fy: number;
-  readonly fz: number;
-} | null {
+  scratch: TexelSnappedCsmScratch,
+): boolean {
   if (camera.view === undefined || camera.view.length < 16) {
-    return null;
+    return false;
   }
+  const invViewScratch = scratch.invView;
   kernelMat4Invert(camera.view, invViewScratch);
   const fx = -(invViewScratch[8] ?? 0);
   const fy = -(invViewScratch[9] ?? 0);
   const fz = -(invViewScratch[10] ?? -1);
-  const fl = Math.hypot(fx, fy, fz);
-  if (fl < 1e-5) return null;
-  return {
-    ox: invViewScratch[12] ?? camera.position[0],
-    oy: invViewScratch[13] ?? camera.position[1],
-    oz: invViewScratch[14] ?? camera.position[2],
-    fx: fx / fl,
-    fy: fy / fl,
-    fz: fz / fl,
-  };
+  const fl = vec3Len(fx, fy, fz);
+  if (fl < 1e-5) return false;
+  const basis = scratch.cameraBasis;
+  if (basis !== undefined) {
+    basis[0] = invViewScratch[12] ?? camera.position[0];
+    basis[1] = invViewScratch[13] ?? camera.position[1];
+    basis[2] = invViewScratch[14] ?? camera.position[2];
+    basis[3] = fx / fl;
+    basis[4] = fy / fl;
+    basis[5] = fz / fl;
+  }
+  return true;
 }
 
 function computeSliceSphere(
@@ -138,7 +138,7 @@ function computeSliceSphere(
     out.cx = ox + fx * depth;
     out.cy = oy + fy * depth;
     out.cz = oz + fz * depth;
-    out.radius = Math.hypot(halfW, halfH, 0.5 * (far - near));
+    out.radius = vec3Len(halfW, halfH, 0.5 * (far - near));
     return;
   }
   const fov = camera.fov !== undefined && camera.fov > 0.05 ? camera.fov : (60 * Math.PI) / 180;
@@ -175,6 +175,14 @@ function linearRowsMatch(a: Float32Array, b: Float32Array): boolean {
   return true;
 }
 
+function vec3Len(x: number, y: number, z: number): number {
+  return Math.sqrt(x * x + y * y + z * z);
+}
+
+function copyMat4Into(dst: Float32Array, src: ArrayLike<number>): void {
+  for (let i = 0; i < 16; i++) dst[i] = src[i] as number;
+}
+
 function retainedCascadeCovers(
   prevVp: Float32Array,
   candVp: Float32Array,
@@ -185,9 +193,9 @@ function retainedCascadeCovers(
   if (!linearRowsMatch(prevVp, candVp)) {
     return false;
   }
-  const sx = Math.hypot(readMat(prevVp, 0), readMat(prevVp, 4), readMat(prevVp, 8));
-  const sy = Math.hypot(readMat(prevVp, 1), readMat(prevVp, 5), readMat(prevVp, 9));
-  const sz = Math.hypot(readMat(prevVp, 2), readMat(prevVp, 6), readMat(prevVp, 10));
+  const sx = vec3Len(readMat(prevVp, 0), readMat(prevVp, 4), readMat(prevVp, 8));
+  const sy = vec3Len(readMat(prevVp, 1), readMat(prevVp, 5), readMat(prevVp, 9));
+  const sz = vec3Len(readMat(prevVp, 2), readMat(prevVp, 6), readMat(prevVp, 10));
   const cx =
     readMat(prevVp, 0) * sphere.cx +
     readMat(prevVp, 4) * sphere.cy +
@@ -217,27 +225,22 @@ function retainedCascadeCovers(
   );
 }
 
-interface CascadeFitContext {
-  readonly lv: Float32Array;
-  readonly dx: number;
-  readonly dy: number;
-  readonly dz: number;
-  readonly mapSize: number;
-  readonly pageTexels: number;
-  readonly usableTexels: number;
-  readonly sameLight: boolean;
-  readonly retained: CsmRetainedState;
-  readonly scratch: TexelSnappedCsmScratch;
-}
-
 function fitSnappedCascadeMatrix(
   c: number,
-  ctx: CascadeFitContext,
+  lv: Float32Array,
+  dx: number,
+  dy: number,
+  dz: number,
+  mapSize: number,
+  pageTexels: number,
+  usableTexels: number,
+  sameLight: boolean,
+  retained: CsmRetainedState,
+  scratch: TexelSnappedCsmScratch,
   vpOut: Float32Array,
   cullVpOut: Float32Array,
   camPos: [number, number, number],
 ): void {
-  const { lv, dx, dy, dz, mapSize, pageTexels, usableTexels, sameLight, retained, scratch } = ctx;
   const sp = scratch.sliceSphere;
   const lx = readMat(lv, 0, 1) * sp.cx + readMat(lv, 4) * sp.cy + readMat(lv, 8) * sp.cz;
   const ly = readMat(lv, 1) * sp.cx + readMat(lv, 5, 1) * sp.cy + readMat(lv, 9) * sp.cz;
@@ -283,9 +286,9 @@ function fitSnappedCascadeMatrix(
   const upstreamPad = Math.max(1e5, 1000 * scratch.fullSphere.radius);
   if (useRetained) {
     // Recompute light-view bounds from retained Reverse-Z matrix (m10 = 1/dSpan, m14 = farV/dSpan).
-    const sx = Math.hypot(readMat(vpOut, 0), readMat(vpOut, 4), readMat(vpOut, 8));
-    const sy = Math.hypot(readMat(vpOut, 1), readMat(vpOut, 5), readMat(vpOut, 9));
-    const sz = Math.hypot(readMat(vpOut, 2), readMat(vpOut, 6), readMat(vpOut, 10));
+    const sx = vec3Len(readMat(vpOut, 0), readMat(vpOut, 4), readMat(vpOut, 8));
+    const sy = vec3Len(readMat(vpOut, 1), readMat(vpOut, 5), readMat(vpOut, 9));
+    const sz = vec3Len(readMat(vpOut, 2), readMat(vpOut, 6), readMat(vpOut, 10));
     const hW = sx > 1e-6 ? 1 / sx : half;
     const hH = sy > 1e-6 ? 1 / sy : half;
     const cX = -readMat(vpOut, 12) * hW;
@@ -345,6 +348,8 @@ export interface TexelSnappedCsmScratch {
   readonly splits: Float32Array;
   readonly sliceSphere: CsmSliceSphere;
   readonly fullSphere: CsmSliceSphere;
+  readonly cameraBasis?: Float64Array;
+  readonly lightTarget?: [number, number, number];
 }
 
 export function createTexelSnappedCsmScratch(): TexelSnappedCsmScratch {
@@ -356,6 +361,8 @@ export function createTexelSnappedCsmScratch(): TexelSnappedCsmScratch {
     splits: new Float32Array(4),
     sliceSphere: { cx: 0, cy: 0, cz: 0, radius: 1 },
     fullSphere: { cx: 0, cy: 0, cz: 0, radius: 1 },
+    cameraBasis: new Float64Array(6),
+    lightTarget: [0, 0, 0],
   };
 }
 
@@ -364,6 +371,50 @@ export function createTexelSnappedCsmScratch(): TexelSnappedCsmScratch {
  * Returns `true` when camera-fitted texel-snapped cascades were written, or `false` if the
  * caller should fall back to target-centered orthographic cascades (no camera view matrix).
  */
+function resolveCameraBasis(
+  camera: KernelStandardCameraInput,
+  scratch: TexelSnappedCsmScratch,
+): Float64Array | null {
+  if (!extractCameraBasisInto(camera, scratch)) return null;
+  const basis = scratch.cameraBasis;
+  if (basis !== undefined) return basis;
+  const inv = scratch.invView;
+  let fx = -(inv[8] ?? 0);
+  let fy = -(inv[9] ?? 0);
+  let fz = -(inv[10] ?? -1);
+  const fl = vec3Len(fx, fy, fz);
+  fx /= fl;
+  fy /= fl;
+  fz /= fl;
+  return new Float64Array([
+    inv[12] ?? camera.position[0],
+    inv[13] ?? camera.position[1],
+    inv[14] ?? camera.position[2],
+    fx,
+    fy,
+    fz,
+  ]);
+}
+
+function updateCascadeLightView(
+  dx: number,
+  dy: number,
+  dz: number,
+  scratch: TexelSnappedCsmScratch,
+): Float32Array {
+  const up = Math.abs(dy) > 0.95 ? UP_Z : UP_Y;
+  const target = scratch.lightTarget;
+  if (target !== undefined) {
+    target[0] = dx;
+    target[1] = dy;
+    target[2] = dz;
+    kernelMat4LookAt(ORIGIN3, target, up, scratch.lightView);
+  } else {
+    kernelMat4LookAt(ORIGIN3, [dx, dy, dz], up, scratch.lightView);
+  }
+  return scratch.lightView;
+}
+
 export function computeTexelSnappedCascades(
   camera: KernelStandardCameraInput,
   light: KernelStandardLightInput,
@@ -380,8 +431,14 @@ export function computeTexelSnappedCascades(
   retained: CsmRetainedState,
   scratch: TexelSnappedCsmScratch,
 ): boolean {
-  const basis = extractCameraBasis(camera, scratch.invView);
+  const basis = resolveCameraBasis(camera, scratch);
   if (basis === null) return false;
+  const ox = basis[0] as number;
+  const oy = basis[1] as number;
+  const oz = basis[2] as number;
+  const fx = basis[3] as number;
+  const fy = basis[4] as number;
+  const fz = basis[5] as number;
 
   const camNear = Math.max(1e-5, camera.near ?? 0.05);
   const camFar = Math.max(camNear * 1.01, camera.far ?? 1000);
@@ -391,22 +448,9 @@ export function computeTexelSnappedCascades(
   const cascadeBlend = Math.max(0, Math.min(0.5, light.cascadeBlend ?? 0.2));
 
   computePssmSplits(sNear, sFar, splitLambda, cascadeCount, scratch.splits);
-  computeSliceSphere(
-    basis.ox,
-    basis.oy,
-    basis.oz,
-    basis.fx,
-    basis.fy,
-    basis.fz,
-    camera,
-    sNear,
-    sFar,
-    scratch.fullSphere,
-  );
+  computeSliceSphere(ox, oy, oz, fx, fy, fz, camera, sNear, sFar, scratch.fullSphere);
 
-  const up: readonly [number, number, number] = Math.abs(dy) > 0.95 ? [0, 0, 1] : [0, 1, 0];
-  kernelMat4LookAt([0, 0, 0], [dx, dy, dz], up, scratch.lightView);
-  const lv = scratch.lightView;
+  const lv = updateCascadeLightView(dx, dy, dz, scratch);
 
   const mapSize = Math.max(64, tileDim | 0);
   const pageTexels =
@@ -416,18 +460,6 @@ export function computeTexelSnappedCascades(
   const usableTexels = Math.max(1, mapSize - 2 * pageTexels);
 
   const sameLight = isSameRetainedLight(retained, cascadeCount, mapSize, dx, dy, dz);
-  const fitCtx: CascadeFitContext = {
-    lv,
-    dx,
-    dy,
-    dz,
-    mapSize,
-    pageTexels,
-    usableTexels,
-    sameLight,
-    retained,
-    scratch,
-  };
   const layerMask = (light.shadowLayerMask ?? 0xffff_ffff) >>> 0;
 
   for (let c = 0; c < cascadeCount; c++) {
@@ -435,27 +467,25 @@ export function computeTexelSnappedCascades(
     const vpOut = cascadeVps[c] as Float32Array;
     const cullVpOut = cascadeCullVps[c] as Float32Array;
     if (c === 0 && light.shadowViewProj !== undefined) {
-      vpOut.set(light.shadowViewProj.subarray(0, 16), 0);
+      copyMat4Into(vpOut, light.shadowViewProj);
       cullVpOut.set(vpOut, 0);
     } else {
       const prevSplit = readMat(scratch.splits, c - 1, sNear);
       const cNear = c === 0 ? sNear : Math.max(sNear, prevSplit * (1 - cascadeBlend));
       const cFar = readMat(scratch.splits, c, sFar);
-      computeSliceSphere(
-        basis.ox,
-        basis.oy,
-        basis.oz,
-        basis.fx,
-        basis.fy,
-        basis.fz,
-        camera,
-        cNear,
-        cFar,
-        scratch.sliceSphere,
-      );
+      computeSliceSphere(ox, oy, oz, fx, fy, fz, camera, cNear, cFar, scratch.sliceSphere);
       fitSnappedCascadeMatrix(
         c,
-        fitCtx,
+        lv,
+        dx,
+        dy,
+        dz,
+        mapSize,
+        pageTexels,
+        usableTexels,
+        sameLight,
+        retained,
+        scratch,
         vpOut,
         cullVpOut,
         cascadeCamPositions[c] as [number, number, number],
@@ -512,7 +542,7 @@ export function computeFallbackTargetCascades(
     let worldUnitsPerTexel = 0;
     let lightDepthSpan = 1;
     if (isExplicitVp) {
-      vpOut.set((light.shadowViewProj as Float32Array).subarray(0, 16), 0);
+      copyMat4Into(vpOut, light.shadowViewProj as Float32Array);
     } else {
       const scale = (c + 1) / Math.max(1, cascadeCount);
       const halfExtent = baseDist * 0.5 * scale;
@@ -560,7 +590,7 @@ function writeNormalizedPlane(
   c: number,
   d: number,
 ): void {
-  const len = Math.hypot(a, b, c);
+  const len = vec3Len(a, b, c);
   if (len > 1e-12) {
     const inv = 1 / len;
     out[off] = a * inv;
@@ -634,7 +664,7 @@ export function computeSpotShadowMatrixReverseZ(
   viewScratch: Float32Array = new Float32Array(16),
   projScratch: Float32Array = new Float32Array(16),
 ): Float32Array {
-  const len = Math.hypot(direction[0], direction[1], direction[2]);
+  const len = vec3Len(direction[0], direction[1], direction[2]);
   const dx = len > 1e-6 ? direction[0] / len : 0;
   const dy = len > 1e-6 ? direction[1] / len : -1;
   const dz = len > 1e-6 ? direction[2] / len : 0;
@@ -681,7 +711,7 @@ export function computeRectShadowMatrixReverseZ(
   const nx = uy * rz - uz * ry;
   const ny = uz * rx - ux * rz;
   const nz = ux * ry - uy * rx;
-  const nLen = Math.hypot(nx, ny, nz);
+  const nLen = vec3Len(nx, ny, nz);
   const dx = nLen > 1e-6 ? nx / nLen : 0;
   const dy = nLen > 1e-6 ? ny / nLen : -1;
   const dz = nLen > 1e-6 ? nz / nLen : 0;

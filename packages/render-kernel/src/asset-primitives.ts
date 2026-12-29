@@ -33,7 +33,6 @@ import {
   float32ToHalf,
   halfToFloat32,
   type KernelShadingModel,
-  prefilterEnvironmentCubemapRgb32f,
   STANDARD_VERTEX_LOCATIONS,
 } from '@forgeax/engine-shader/kernel-srp';
 import {
@@ -1469,6 +1468,10 @@ export function bakeEquirectCubemapPayload(
   flipY: boolean,
   srgb: boolean,
   nativePrefilter = false,
+  prefilter?: (
+    baseRgb32f: Float32Array,
+    faceSize: number,
+  ) => { readonly faceSize: number; readonly mipCount: number; readonly data: Uint8Array },
 ):
   | {
       readonly faceSize: number;
@@ -1515,8 +1518,8 @@ export function bakeEquirectCubemapPayload(
       }
     }
   }
-  if (!nativePrefilter) {
-    const pmrem = prefilterEnvironmentCubemapRgb32f(rgb, faceSize);
+  if (!nativePrefilter && prefilter !== undefined) {
+    const pmrem = prefilter(rgb, faceSize);
     return {
       faceSize: pmrem.faceSize,
       mipCount: pmrem.mipCount,
@@ -1831,7 +1834,7 @@ export function isTwoPassDoubleSideTransparent(material: GenericMaterialBlendLik
 }
 
 export const NORMAL_MATERIAL_SURFACE_WGSL =
-  'let norm_vn = normalize((u_view.view_mat * vec4<f32>(n, 0.0)).xyz); let norm_srgb = saturate(norm_vn * 0.5 + vec3<f32>(0.5)); base = pow((norm_srgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)) / max(u_view.camera_pos_exposure.w, 1e-4); alpha = saturate(u_mat.albedo.a * in.tint.a);';
+  'let norm_vn = normalize((u_view.view_mat * vec4<f32>(n, 0.0)).xyz); let norm_srgb = saturate(norm_vn * 0.5 + vec3<f32>(0.5)); base = pow((norm_srgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)) / select(1.0, u_view.camera_pos_exposure.w, u_view.camera_pos_exposure.w > 0.0); alpha = saturate(u_mat.albedo.a * in.tint.a);';
 
 export const SHADOW_DEPTH_STENCIL_DESC: KernelDepthStencilDesc = {
   format: 'depth32float',
@@ -1988,6 +1991,8 @@ function applyPhysicalMaterialScalars(
     target.transmission = Math.max(rawTransmission, 0.001);
     target.thickness = finiteNumberOrUndefined(source.thickness) ?? 0;
     target.attenuationDistance = finiteNumberOrUndefined(source.attenuationDistance);
+    const dispersion = finiteNumberOrUndefined(source.dispersion);
+    if (dispersion !== undefined && dispersion > 0) target.dispersion = dispersion;
     if (source.attenuationColor) target.attenuationColor = extractColorRgb(source.attenuationColor);
   }
 }
@@ -2192,7 +2197,7 @@ export function computeStandardMaterialSignature(
     [0, 0, 0],
   ).join(',');
   const texGenPart = textureGenerations.map((entry) => `${entry.tex.id}@${entry.gen}`).join(';');
-  return `${material.version}|${variantKey}|${blend.blendKey}|${stencil.stencilKey}:${stencil.stencilRef}|${flags.cullMode}:${shadowCull}|${flags.shadingModel}|${extractColorRgb(record.color).join(',')}:${material.opacity}|${record.roughness}:${record.metalness}:${record.clearcoat}:${record.clearcoatRoughness}:${record.transmission}:${record.thickness}|${numPart}|${posPart}|${rgbPart}|${emissivePart}|${envMapIntensity.toFixed(4)}|${flags.alphaCutoff}|${material.depthWrite}:${material.depthTest}:${depthCompare}:${material.polygonOffset}:${material.polygonOffsetUnits}:${material.polygonOffsetFactor}|${material.toneMapped}:${material.vertexColors}:${record.flatShading}:${record.fog}:${material.colorWrite !== false}|${extendedSig ?? ''}|${tslKey ?? ''}|${opaqueDepthId ?? 0}|${texGenPart}`;
+  return `${material.version}|${variantKey}|${blend.blendKey}|${stencil.stencilKey}:${stencil.stencilRef}|${flags.cullMode}:${shadowCull}|${flags.shadingModel}|${extractColorRgb(record.color).join(',')}:${material.opacity}|${record.roughness}:${record.metalness}:${record.clearcoat}:${record.clearcoatRoughness}:${record.transmission}:${record.thickness}:${record.dispersion}|${numPart}|${posPart}|${rgbPart}|${emissivePart}|${envMapIntensity.toFixed(4)}|${flags.alphaCutoff}|${material.depthWrite}:${material.depthTest}:${depthCompare}:${material.polygonOffset}:${material.polygonOffsetUnits}:${material.polygonOffsetFactor}|${material.toneMapped}:${material.vertexColors}:${record.flatShading}:${record.fog}:${material.colorWrite !== false}|${extendedSig ?? ''}|${tslKey ?? ''}|${opaqueDepthId ?? 0}|${texGenPart}`;
 }
 
 export const MATERIAL_PROP_SNAPSHOT_LENGTH = 84;
@@ -2244,6 +2249,7 @@ function writePhysicalSnapshotScalars(
   for (const [prop] of MATERIAL_RGB_SCALARS) {
     idx = writeRgbToSnapshot(record[prop], -1, out, idx);
   }
+  out[idx++] = Number(record.dispersion ?? 0);
   return idx;
 }
 
@@ -2943,22 +2949,25 @@ function doCoreStandardScalarsMatch(
   );
 }
 
-function doPhysicalCoatAndTransMatchSnap(
-  record: Record<string, unknown>,
-  snap: Float64Array,
-): boolean {
+function doPhysicalCoatMatchSnap(record: Record<string, unknown>, snap: Float64Array): boolean {
   const cns = record.clearcoatNormalScale as { x?: number; y?: number } | null | undefined;
   return (
     (record.clearcoat ?? 0) === snap[35] &&
     (record.clearcoatRoughness ?? 0) === snap[36] &&
-    (record.transmission ?? 0) === snap[37] &&
-    (record.thickness ?? 0) === snap[38] &&
-    (record.attenuationDistance ?? -1) === snap[39] &&
-    rgbMatchesSnapshot(record.attenuationColor, 1, snap, 40) &&
     (readIridescenceMin(record) ?? 0) === snap[43] &&
     (readIridescenceMax(record) ?? 0) === snap[44] &&
     (cns?.x ?? 1) === snap[45] &&
     (cns?.y ?? 1) === snap[46]
+  );
+}
+
+function doPhysicalTransMatchSnap(record: Record<string, unknown>, snap: Float64Array): boolean {
+  return (
+    (record.transmission ?? 0) === snap[37] &&
+    (record.thickness ?? 0) === snap[38] &&
+    (record.attenuationDistance ?? -1) === snap[39] &&
+    rgbMatchesSnapshot(record.attenuationColor, 1, snap, 40) &&
+    (record.dispersion ?? 0) === snap[75]
   );
 }
 
@@ -3062,7 +3071,8 @@ export function doesMaterialPropertySnapshotMatchFast(
   }
   if (isSimpleStandardOrBasicRecord(record, snap)) return true;
   return (
-    doPhysicalCoatAndTransMatchSnap(record, snap) &&
+    doPhysicalCoatMatchSnap(record, snap) &&
+    doPhysicalTransMatchSnap(record, snap) &&
     doPhysicalLobeScalarsMatchSnap(record, snap) &&
     doPhysicalLobeColorsMatchSnap(record, snap)
   );

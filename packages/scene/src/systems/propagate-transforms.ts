@@ -117,10 +117,11 @@ class VisitOrder {
 
   constructor(
     readonly structure: number,
-    roots: readonly number[],
+    roots: Float64Array,
+    rootRowLength: number,
     members: number,
   ) {
-    this.count = roots.length / 3;
+    this.count = rootRowLength / 3;
     this.roots = new Float64Array(this.count);
     const capacity = Math.max(this.count, members);
     this.rows = new Int32Array(capacity * 3);
@@ -134,8 +135,8 @@ class VisitOrder {
     }
   }
 
-  matches(structure: number, roots: readonly number[]): boolean {
-    if (structure !== this.structure || roots.length !== this.roots.length * 3) return false;
+  matches(structure: number, roots: Float64Array, rootRowLength: number): boolean {
+    if (structure !== this.structure || rootRowLength !== this.roots.length * 3) return false;
     for (let at = 0; at < this.roots.length; at++) {
       const base = at * 3;
       if (
@@ -182,7 +183,10 @@ interface Scratch {
   detachedSlots: number[];
   roots: EntityHandle[];
   /** (entity, bindingIndex, row) of each root written this run. */
-  rootRows: number[];
+  rootRows: Float64Array;
+  rootRowCount: number;
+  /** Whether each entry in `rootRows` changed this run, indexed by root slot. */
+  rootChanged: Uint8Array;
   /** Mutation epoch when the previous run finished; later epochs are "changed". */
   lastRun: number;
   /** TransformTreeChanged and ChildOf.parent by entity. */
@@ -198,6 +202,7 @@ interface Scratch {
   removedDisabled: RemovedComponentsCursor;
   reenabled: EntityHandle[];
   reenabledEpoch: number;
+  reenabledNext: number;
   /** Last walk that flagged each slot; a walk meeting its own stamp has cycled. */
   walkStamp: Int32Array;
   walkId: number;
@@ -217,13 +222,17 @@ interface Scratch {
   allRoots?: Query<readonly []>;
   /** Entities whose Transform or GlobalTransform was removed since the previous run. */
   lostPairs: EntityHandle[];
-  transformSpans: SpanItem[];
+  transformSpans: (SpanItem | undefined)[];
+  transformSpanCount: number;
   /** Tables holding a hierarchy member, for the dense check. */
-  treeTables: number[];
+  treeTables: Int32Array;
+  treeTableCount: number;
   /** Hierarchy rows counted by the last dense check; 0 when unknown. */
   treeRows: number;
-  parentSpans: SpanItem[];
-  addedSpans: SpanItem[];
+  parentSpans: (SpanItem | undefined)[];
+  parentSpanCount: number;
+  addedSpans: (SpanItem | undefined)[];
+  addedSpanCount: number;
   /** This run flagged only the roots; every listed child is entered. */
   dense: boolean;
   order: VisitOrder | undefined;
@@ -231,8 +240,6 @@ interface Scratch {
   lastStructure: number;
   /** A hierarchy error was reported; the cheap replay path could hide its repeats. */
   broken: boolean;
-  flatQuery?: FlatQuery;
-  flatAddedQuery?: FlatQuery;
   hierarchyQuery?: HierarchyQuery;
   transformQuery?: TransformQuery;
   hierarchyWriter?: HierarchyWriter;
@@ -241,7 +248,6 @@ interface Scratch {
   missingTransformQuery?: MissingTransformQuery;
 }
 
-type FlatQuery = Query<readonly [typeof Transform], readonly [typeof GlobalTransform]>;
 type HierarchyQuery = Query<
   readonly [typeof Transform, typeof ChildOf],
   readonly [typeof GlobalTransform]
@@ -267,6 +273,9 @@ interface RegistrationLease {
 
 const SCRATCH = new WeakMap<World, Scratch>();
 const REGISTRATION_LEASES = new WeakMap<World, RegistrationLease>();
+const EMPTY_F64 = new Float64Array(0);
+const EMPTY_I32 = new Int32Array(0);
+const EMPTY_U8 = new Uint8Array(0);
 
 function pairError<T = void>(entity: EntityHandle, expected: string): Result<T, SceneError> {
   return err(
@@ -281,8 +290,6 @@ function pairError<T = void>(entity: EntityHandle, expected: string): Result<T, 
 
 function queriesReady(scratch: Scratch): boolean {
   return (
-    scratch.flatQuery !== undefined &&
-    scratch.flatAddedQuery !== undefined &&
     scratch.hierarchyQuery !== undefined &&
     scratch.transformQuery !== undefined &&
     scratch.hierarchyWriter !== undefined &&
@@ -294,18 +301,6 @@ function queriesReady(scratch: Scratch): boolean {
 
 function ensureQueries(world: World, scratch: Scratch): Result<void, SceneError> {
   if (queriesReady(scratch)) return ok(undefined);
-  const flatOutput = world.query({
-    read: [Transform],
-    write: [GlobalTransform],
-    without: [ChildOf, Children],
-    changed: [Transform],
-  });
-  const flatAdded = world.query({
-    read: [Transform],
-    write: [GlobalTransform],
-    without: [ChildOf, Children],
-    added: [GlobalTransform],
-  });
   scratch.dirtyTransforms ??= world.query({ changed: [Transform] }).unwrap();
   scratch.dirtyParents ??= world.query({ changed: [ChildOf] }).unwrap();
   scratch.addedGlobals ??= world.query({ added: [GlobalTransform] }).unwrap();
@@ -330,14 +325,7 @@ function ensureQueries(world: World, scratch: Scratch): Result<void, SceneError>
     with: [GlobalTransform],
     without: [Transform],
   });
-  if (
-    !flatOutput.ok ||
-    !flatAdded.ok ||
-    !hierarchy.ok ||
-    !transform.ok ||
-    !missingGlobal.ok ||
-    !missingTransform.ok
-  ) {
+  if (!hierarchy.ok || !transform.ok || !missingGlobal.ok || !missingTransform.ok) {
     return pairError(0 as EntityHandle, 'valid Transform and GlobalTransform pair queries');
   }
   const hierarchyWriter = getDerivedWriter(hierarchy.value, GlobalTransform);
@@ -345,8 +333,6 @@ function ensureQueries(world: World, scratch: Scratch): Result<void, SceneError>
   if (!hierarchyWriter.ok || !transformWriter.ok) {
     return pairError(0 as EntityHandle, 'dense Transform and ChildOf derived bindings');
   }
-  scratch.flatQuery = flatOutput.value as FlatQuery;
-  scratch.flatAddedQuery = flatAdded.value as FlatQuery;
   scratch.hierarchyQuery = hierarchy.value as HierarchyQuery;
   scratch.transformQuery = transform.value as TransformQuery;
   scratch.hierarchyWriter = hierarchyWriter.value as HierarchyWriter;
@@ -356,11 +342,12 @@ function ensureQueries(world: World, scratch: Scratch): Result<void, SceneError>
   return ok(undefined);
 }
 
-function firstSpanEntity(query: MissingGlobalQuery): EntityHandle | undefined {
-  for (const span of query.spans().unwrap()) {
-    if (span.length > 0) return span.entities[0] as EntityHandle;
-  }
-  return undefined;
+function firstMatchingEntity(query: MissingGlobalQuery): EntityHandle | undefined {
+  let first: EntityHandle | undefined;
+  query.forEach((row) => {
+    if (first === undefined) first = row.entity;
+  });
+  return first;
 }
 
 function validateTransformPairs(world: World, scratch: Scratch): Result<void, SceneError> {
@@ -370,10 +357,10 @@ function validateTransformPairs(world: World, scratch: Scratch): Result<void, Sc
   if (missingGlobalQuery === undefined || missingTransformQuery === undefined) {
     return pairError(0 as EntityHandle, 'valid Transform and GlobalTransform pair queries');
   }
-  const noGlobal = firstSpanEntity(missingGlobalQuery);
+  const noGlobal = firstMatchingEntity(missingGlobalQuery);
   if (noGlobal !== undefined)
     return pairError(noGlobal, 'each Transform entity to carry a GlobalTransform pair');
-  const noTransform = firstSpanEntity(missingTransformQuery);
+  const noTransform = firstMatchingEntity(missingTransformQuery);
   if (noTransform !== undefined)
     return pairError(noTransform, 'each GlobalTransform entity to carry a Transform pair');
   return ok(undefined);
@@ -397,7 +384,9 @@ function scratchFor(world: World): Scratch {
     detachedFlags: new Uint8Array(1024),
     detachedSlots: [],
     roots: [],
-    rootRows: [],
+    rootRows: EMPTY_F64,
+    rootRowCount: 0,
+    rootChanged: EMPTY_U8,
     lastRun: 0,
     treeLookup: createEntityLookup(
       world,
@@ -410,10 +399,14 @@ function scratchFor(world: World): Scratch {
     editedGlobals: [],
     lostPairs: [],
     transformSpans: [],
-    treeTables: [],
+    transformSpanCount: 0,
+    treeTables: EMPTY_I32,
+    treeTableCount: 0,
     treeRows: 0,
     parentSpans: [],
+    parentSpanCount: 0,
     addedSpans: [],
+    addedSpanCount: 0,
     dense: false,
     order: undefined,
     lastStructure: -1,
@@ -424,6 +417,7 @@ function scratchFor(world: World): Scratch {
     removedDisabled: { value: 0 },
     reenabled: [],
     reenabledEpoch: 0,
+    reenabledNext: 0,
     walkStamp: new Int32Array(1024),
     walkId: 0,
     fallbackRoots: [],
@@ -452,6 +446,28 @@ function composeFlatColumns(
     const y = rotations[rotation + 1] ?? 0;
     const z = rotations[rotation + 2] ?? 0;
     const w = rotations[rotation + 3] ?? 1;
+    const sx = scales[position] ?? 1;
+    const sy = scales[position + 1] ?? 1;
+    const sz = scales[position + 2] ?? 1;
+    if (x === 0 && y === 0 && z === 0 && (w === 1 || w === -1)) {
+      worlds[world] = sx;
+      worlds[world + 1] = 0;
+      worlds[world + 2] = 0;
+      worlds[world + 3] = 0;
+      worlds[world + 4] = 0;
+      worlds[world + 5] = sy;
+      worlds[world + 6] = 0;
+      worlds[world + 7] = 0;
+      worlds[world + 8] = 0;
+      worlds[world + 9] = 0;
+      worlds[world + 10] = sz;
+      worlds[world + 11] = 0;
+      worlds[world + 12] = positions[position] ?? 0;
+      worlds[world + 13] = positions[position + 1] ?? 0;
+      worlds[world + 14] = positions[position + 2] ?? 0;
+      worlds[world + 15] = 1;
+      continue;
+    }
     const x2 = x + x;
     const y2 = y + y;
     const z2 = z + z;
@@ -464,9 +480,6 @@ function composeFlatColumns(
     const wx = w * x2;
     const wy = w * y2;
     const wz = w * z2;
-    const sx = scales[position] ?? 1;
-    const sy = scales[position + 1] ?? 1;
-    const sz = scales[position + 2] ?? 1;
 
     worlds[world] = (1 - (yy + zz)) * sx;
     worlds[world + 1] = (xy + wz) * sx;
@@ -495,7 +508,8 @@ function composeFlatRange(
   context: unknown,
 ): void {
   const local = context as TransformColumnShape;
-  composeFlatColumns(local.pos, local.quat, local.scale, worldColumn(binding), count, base + start);
+  const row = base + start;
+  composeFlatColumns(local.pos, local.quat, local.scale, worldColumn(binding), count, row, row);
 }
 
 interface TransformColumnShape {
@@ -531,15 +545,124 @@ function countHierarchyEvaluation(local: TransformColumnShape): void {
     propagationTrace.hierarchyRowsEvaluated++;
 }
 
+function worldRowEquals(
+  worlds: Float32Array,
+  o: number,
+  m0: number,
+  m1: number,
+  m2: number,
+  m4: number,
+  m5: number,
+  m6: number,
+  m8: number,
+  m9: number,
+  m10: number,
+  m12: number,
+  m13: number,
+  m14: number,
+): boolean {
+  return (
+    worlds[o] === Math.fround(m0) &&
+    worlds[o + 1] === Math.fround(m1) &&
+    worlds[o + 2] === Math.fround(m2) &&
+    worlds[o + 3] === 0 &&
+    worlds[o + 4] === Math.fround(m4) &&
+    worlds[o + 5] === Math.fround(m5) &&
+    worlds[o + 6] === Math.fround(m6) &&
+    worlds[o + 7] === 0 &&
+    worlds[o + 8] === Math.fround(m8) &&
+    worlds[o + 9] === Math.fround(m9) &&
+    worlds[o + 10] === Math.fround(m10) &&
+    worlds[o + 11] === 0 &&
+    worlds[o + 12] === Math.fround(m12) &&
+    worlds[o + 13] === Math.fround(m13) &&
+    worlds[o + 14] === Math.fround(m14) &&
+    worlds[o + 15] === 1
+  );
+}
+
+function pushPair(out: number[], count: number, bindingIndex: number, row: number): number {
+  if (count + 1 < out.length) {
+    out[count] = bindingIndex;
+    out[count + 1] = row;
+  } else if (count < out.length) {
+    out[count] = bindingIndex;
+    out.push(row);
+  } else {
+    out.push(bindingIndex, row);
+  }
+  return count + 2;
+}
+
+function pushRootRow(
+  scratch: Scratch,
+  entity: EntityHandle,
+  bindingIndex: number,
+  row: number,
+  changed: boolean,
+): void {
+  const base = scratch.rootRowCount;
+  if (base + 3 > scratch.rootRows.length) {
+    scratch.rootRows = growTypedArray(
+      Float64Array,
+      scratch.rootRows,
+      scratch.rootRows.length === 0 ? 12 : Math.max(base + 3, scratch.rootRows.length * 2),
+    );
+  }
+  const rootIndex = base / 3;
+  if (rootIndex >= scratch.rootChanged.length) {
+    scratch.rootChanged = growTypedArray(
+      Uint8Array,
+      scratch.rootChanged,
+      scratch.rootChanged.length === 0
+        ? 4
+        : Math.max(rootIndex + 1, scratch.rootChanged.length * 2),
+    );
+  }
+  scratch.rootRows[base] = entity;
+  scratch.rootRows[base + 1] = bindingIndex;
+  scratch.rootRows[base + 2] = row;
+  scratch.rootChanged[rootIndex] = Number(changed);
+  scratch.rootRowCount = base + 3;
+}
+
+function reserveRootRows(scratch: Scratch, rootCount: number): void {
+  if (scratch.rootChanged.length > 64 && rootCount * 4 < scratch.rootChanged.length) {
+    scratch.rootRows = rootCount === 0 ? EMPTY_F64 : new Float64Array(rootCount * 3);
+    scratch.rootChanged = rootCount === 0 ? EMPTY_U8 : new Uint8Array(rootCount);
+    return;
+  }
+  if (rootCount === 0) return;
+  if (rootCount * 3 > scratch.rootRows.length) {
+    scratch.rootRows = growTypedArray(
+      Float64Array,
+      scratch.rootRows,
+      scratch.rootRows.length === 0
+        ? rootCount * 3
+        : Math.max(rootCount * 3, scratch.rootRows.length * 2),
+    );
+  }
+  if (rootCount > scratch.rootChanged.length) {
+    scratch.rootChanged = growTypedArray(
+      Uint8Array,
+      scratch.rootChanged,
+      scratch.rootChanged.length === 0
+        ? rootCount
+        : Math.max(rootCount, scratch.rootChanged.length * 2),
+    );
+  }
+}
+
 function composeBindingRow(
   binding: TransformBinding | HierarchyBinding,
   row: number,
   parentWorld: Float32Array | undefined,
   parentRow: number,
   touched: number[],
+  touchedCount: number,
   bindingIndex: number,
   compareExisting = false,
-): void {
+): number {
   // Hierarchy bindings carry the parent column; flat structural-root repair
   // uses the same numeric kernel but is intentionally counted separately.
   const local = transformColumns(binding);
@@ -548,126 +671,174 @@ function composeBindingRow(
   const rotations = local.quat;
   const scales = local.scale;
   const worlds = worldColumn(binding);
-  // One fused pass: compose Local, multiply by the parent's world matrix and
-  // compare in registers. Each step rounds to f32 where the matrix path stored
-  // to a Float32Array, so the result matches it bit for bit.
-  const fround = Math.fround;
+  if (parentWorld === undefined && !compareExisting) {
+    composeFlatColumns(positions, rotations, scales, worlds, 1, row, row);
+    return pushPair(touched, touchedCount, bindingIndex, row);
+  }
+  // Round intermediate local matrix entries via Math.fround (matching the
+  // matrix path's Float32 local buffer); positions already come from Float32Array.
   const position = row * 3;
   const rotation = row * 4;
   const x = rotations[rotation] as number;
   const y = rotations[rotation + 1] as number;
   const z = rotations[rotation + 2] as number;
   const w = rotations[rotation + 3] as number;
-  const x2 = x + x;
-  const y2 = y + y;
-  const z2 = z + z;
-  const xx = x * x2;
-  const xy = x * y2;
-  const xz = x * z2;
-  const yy = y * y2;
-  const yz = y * z2;
-  const zz = z * z2;
-  const wx = w * x2;
-  const wy = w * y2;
-  const wz = w * z2;
   const sx = scales[position] as number;
   const sy = scales[position + 1] as number;
   const sz = scales[position + 2] as number;
-  const b00 = fround((1 - (yy + zz)) * sx);
-  const b01 = fround((xy + wz) * sx);
-  const b02 = fround((xz - wy) * sx);
-  const b10 = fround((xy - wz) * sy);
-  const b11 = fround((1 - (xx + zz)) * sy);
-  const b12 = fround((yz + wx) * sy);
-  const b20 = fround((xz + wy) * sz);
-  const b21 = fround((yz - wx) * sz);
-  const b22 = fround((1 - (xx + yy)) * sz);
-  const b30 = fround(positions[position] as number);
-  const b31 = fround(positions[position + 1] as number);
-  const b32 = fround(positions[position + 2] as number);
-  let m0 = b00;
-  let m1 = b01;
-  let m2 = b02;
-  const m3 = 0;
-  let m4 = b10;
-  let m5 = b11;
-  let m6 = b12;
-  const m7 = 0;
-  let m8 = b20;
-  let m9 = b21;
-  let m10 = b22;
-  const m11 = 0;
-  let m12 = b30;
-  let m13 = b31;
-  let m14 = b32;
-  const m15 = 1;
-  if (parentWorld !== undefined) {
-    // Global = Parent * Local for affine matrices (last column 0, 0, 0, 1),
-    // column-major, in mat4.multiply's term order.
-    const p = parentRow * 16;
-    const a00 = parentWorld[p] as number;
-    const a01 = parentWorld[p + 1] as number;
-    const a02 = parentWorld[p + 2] as number;
-    const a10 = parentWorld[p + 4] as number;
-    const a11 = parentWorld[p + 5] as number;
-    const a12 = parentWorld[p + 6] as number;
-    const a20 = parentWorld[p + 8] as number;
-    const a21 = parentWorld[p + 9] as number;
-    const a22 = parentWorld[p + 10] as number;
-    const a30 = parentWorld[p + 12] as number;
-    const a31 = parentWorld[p + 13] as number;
-    const a32 = parentWorld[p + 14] as number;
-    m0 = fround(a00 * b00 + a10 * b01 + a20 * b02);
-    m1 = fround(a01 * b00 + a11 * b01 + a21 * b02);
-    m2 = fround(a02 * b00 + a12 * b01 + a22 * b02);
-    m4 = fround(a00 * b10 + a10 * b11 + a20 * b12);
-    m5 = fround(a01 * b10 + a11 * b11 + a21 * b12);
-    m6 = fround(a02 * b10 + a12 * b11 + a22 * b12);
-    m8 = fround(a00 * b20 + a10 * b21 + a20 * b22);
-    m9 = fround(a01 * b20 + a11 * b21 + a21 * b22);
-    m10 = fround(a02 * b20 + a12 * b21 + a22 * b22);
-    m12 = fround(a00 * b30 + a10 * b31 + a20 * b32 + a30);
-    m13 = fround(a01 * b30 + a11 * b31 + a21 * b32 + a31);
-    m14 = fround(a02 * b30 + a12 * b31 + a22 * b32 + a32);
+  const b30 = positions[position] as number;
+  const b31 = positions[position + 1] as number;
+  const b32 = positions[position + 2] as number;
+  let m0: number;
+  let m1: number;
+  let m2: number;
+  let m4: number;
+  let m5: number;
+  let m6: number;
+  let m8: number;
+  let m9: number;
+  let m10: number;
+  let m12: number;
+  let m13: number;
+  let m14: number;
+  if (x === 0 && y === 0 && z === 0 && (w === 1 || w === -1)) {
+    if (parentWorld !== undefined) {
+      const p = parentRow * 16;
+      const a00 = parentWorld[p] as number;
+      const a01 = parentWorld[p + 1] as number;
+      const a02 = parentWorld[p + 2] as number;
+      const a10 = parentWorld[p + 4] as number;
+      const a11 = parentWorld[p + 5] as number;
+      const a12 = parentWorld[p + 6] as number;
+      const a20 = parentWorld[p + 8] as number;
+      const a21 = parentWorld[p + 9] as number;
+      const a22 = parentWorld[p + 10] as number;
+      if (sx === 1 && sy === 1 && sz === 1) {
+        m0 = a00;
+        m1 = a01;
+        m2 = a02;
+        m4 = a10;
+        m5 = a11;
+        m6 = a12;
+        m8 = a20;
+        m9 = a21;
+        m10 = a22;
+      } else {
+        m0 = a00 * sx;
+        m1 = a01 * sx;
+        m2 = a02 * sx;
+        m4 = a10 * sy;
+        m5 = a11 * sy;
+        m6 = a12 * sy;
+        m8 = a20 * sz;
+        m9 = a21 * sz;
+        m10 = a22 * sz;
+      }
+      m12 = a00 * b30 + a10 * b31 + a20 * b32 + (parentWorld[p + 12] as number);
+      m13 = a01 * b30 + a11 * b31 + a21 * b32 + (parentWorld[p + 13] as number);
+      m14 = a02 * b30 + a12 * b31 + a22 * b32 + (parentWorld[p + 14] as number);
+    } else {
+      m0 = sx;
+      m1 = 0;
+      m2 = 0;
+      m4 = 0;
+      m5 = sy;
+      m6 = 0;
+      m8 = 0;
+      m9 = 0;
+      m10 = sz;
+      m12 = b30;
+      m13 = b31;
+      m14 = b32;
+    }
+  } else {
+    const x2 = x + x;
+    const y2 = y + y;
+    const z2 = z + z;
+    const xx = x * x2;
+    const xy = x * y2;
+    const xz = x * z2;
+    const yy = y * y2;
+    const yz = y * z2;
+    const zz = z * z2;
+    const wx = w * x2;
+    const wy = w * y2;
+    const wz = w * z2;
+    const b00 = Math.fround((1 - (yy + zz)) * sx);
+    const b01 = Math.fround((xy + wz) * sx);
+    const b02 = Math.fround((xz - wy) * sx);
+    const b10 = Math.fround((xy - wz) * sy);
+    const b11 = Math.fround((1 - (xx + zz)) * sy);
+    const b12 = Math.fround((yz + wx) * sy);
+    const b20 = Math.fround((xz + wy) * sz);
+    const b21 = Math.fround((yz - wx) * sz);
+    const b22 = Math.fround((1 - (xx + yy)) * sz);
+    if (parentWorld !== undefined) {
+      // Global = Parent * Local for affine matrices (last column 0, 0, 0, 1),
+      // column-major, in mat4.multiply's term order.
+      const p = parentRow * 16;
+      const a00 = parentWorld[p] as number;
+      const a01 = parentWorld[p + 1] as number;
+      const a02 = parentWorld[p + 2] as number;
+      const a10 = parentWorld[p + 4] as number;
+      const a11 = parentWorld[p + 5] as number;
+      const a12 = parentWorld[p + 6] as number;
+      const a20 = parentWorld[p + 8] as number;
+      const a21 = parentWorld[p + 9] as number;
+      const a22 = parentWorld[p + 10] as number;
+      const a30 = parentWorld[p + 12] as number;
+      const a31 = parentWorld[p + 13] as number;
+      const a32 = parentWorld[p + 14] as number;
+      m0 = a00 * b00 + a10 * b01 + a20 * b02;
+      m1 = a01 * b00 + a11 * b01 + a21 * b02;
+      m2 = a02 * b00 + a12 * b01 + a22 * b02;
+      m4 = a00 * b10 + a10 * b11 + a20 * b12;
+      m5 = a01 * b10 + a11 * b11 + a21 * b12;
+      m6 = a02 * b10 + a12 * b11 + a22 * b12;
+      m8 = a00 * b20 + a10 * b21 + a20 * b22;
+      m9 = a01 * b20 + a11 * b21 + a21 * b22;
+      m10 = a02 * b20 + a12 * b21 + a22 * b22;
+      m12 = a00 * b30 + a10 * b31 + a20 * b32 + a30;
+      m13 = a01 * b30 + a11 * b31 + a21 * b32 + a31;
+      m14 = a02 * b30 + a12 * b31 + a22 * b32 + a32;
+    } else {
+      m0 = b00;
+      m1 = b01;
+      m2 = b02;
+      m4 = b10;
+      m5 = b11;
+      m6 = b12;
+      m8 = b20;
+      m9 = b21;
+      m10 = b22;
+      m12 = b30;
+      m13 = b31;
+      m14 = b32;
+    }
   }
   const o = row * 16;
   if (
     compareExisting &&
-    worlds[o] === m0 &&
-    worlds[o + 1] === m1 &&
-    worlds[o + 2] === m2 &&
-    worlds[o + 3] === m3 &&
-    worlds[o + 4] === m4 &&
-    worlds[o + 5] === m5 &&
-    worlds[o + 6] === m6 &&
-    worlds[o + 7] === m7 &&
-    worlds[o + 8] === m8 &&
-    worlds[o + 9] === m9 &&
-    worlds[o + 10] === m10 &&
-    worlds[o + 11] === m11 &&
-    worlds[o + 12] === m12 &&
-    worlds[o + 13] === m13 &&
-    worlds[o + 14] === m14 &&
-    worlds[o + 15] === m15
+    worldRowEquals(worlds, o, m0, m1, m2, m4, m5, m6, m8, m9, m10, m12, m13, m14)
   )
-    return;
-  touched.push(bindingIndex, row);
+    return touchedCount;
   worlds[o] = m0;
   worlds[o + 1] = m1;
   worlds[o + 2] = m2;
-  worlds[o + 3] = m3;
+  worlds[o + 3] = 0;
   worlds[o + 4] = m4;
   worlds[o + 5] = m5;
   worlds[o + 6] = m6;
-  worlds[o + 7] = m7;
+  worlds[o + 7] = 0;
   worlds[o + 8] = m8;
   worlds[o + 9] = m9;
   worlds[o + 10] = m10;
-  worlds[o + 11] = m11;
+  worlds[o + 11] = 0;
   worlds[o + 12] = m12;
   worlds[o + 13] = m13;
   worlds[o + 14] = m14;
-  worlds[o + 15] = m15;
+  worlds[o + 15] = 1;
+  return pushPair(touched, touchedCount, bindingIndex, row);
 }
 
 function releaseScratch(world: World): void {
@@ -755,37 +926,48 @@ function noteHierarchyError(current: SceneError | undefined, next: SceneError): 
 }
 
 /**
- * Flat rows (no ChildOf, no Children) whose Transform changed or whose
- * GlobalTransform was just added: GlobalTransform = Transform.
+ * Flat rows (no ChildOf, no Children) from already-collected Transform-changed
+ * or GlobalTransform-added spans: GlobalTransform = Transform.
  */
-function syncFlatQuery(scratch: Scratch, query: FlatQuery | undefined): Result<void, SceneError> {
-  if (query === undefined)
-    return pairError(0 as EntityHandle, 'a valid flat Transform write query');
-  const spans = query.spans();
-  if (!spans.ok) return pairError(0 as EntityHandle, 'dense numeric Transform spans');
+function syncFlatFromSpans(
+  scratch: Scratch,
+  spans: SpanList,
+  spanCount: number,
+): Result<void, SceneError> {
+  if (spanCount === 0) return ok(undefined);
   const writer = scratch.transformWriter;
+  if (writer === undefined)
+    return pairError(0 as EntityHandle, 'a valid flat Transform write query');
+  const bindings = writer.bindings as readonly TransformBinding[];
+  const lookup = scratch.treeLookup;
   let bindingIndex = 0;
   try {
-    for (const span of spans.value) {
-      const local = span.get(Transform);
-      const first = span.entities[0];
+    for (let index = 0; index < spanCount; index++) {
+      const span = spans[index];
+      if (span === undefined || span.length === 0) continue;
+      if (!lookup.at(span.tableId, span.rowStart)) continue;
+      const changedCols = lookup.columns.changed;
       if (
-        first === undefined ||
-        writer === undefined ||
-        !writer.locateEntity(first as EntityHandle, scratch.flatCursor)
+        changedCols[1] !== undefined ||
+        changedCols[2] !== undefined ||
+        changedCols[3] === undefined ||
+        changedCols[4] === undefined ||
+        changedCols[5] !== undefined
       )
-        return pairError(first as EntityHandle, 'a live dense Transform range');
-      const cursor = scratch.flatCursor;
+        continue;
+      bindingIndex = writer.bindingOfTable(span.tableId);
+      const binding = bindings[bindingIndex];
+      if (binding === undefined)
+        return pairError(span.entities[0] as EntityHandle, 'a live dense Transform range');
       const written = writer.writeRange(
-        cursor.bindingIndex,
-        cursor.row,
+        bindingIndex,
+        span.rowStart,
         0,
         span.length,
         composeFlatRange,
-        local,
+        binding.read,
       );
-      if (!written.ok) return err(derivedWriteError(written.error, cursor.bindingIndex));
-      bindingIndex += 1;
+      if (!written.ok) return err(derivedWriteError(written.error, bindingIndex));
     }
   } catch (cause) {
     return err(derivedWriteError(cause as EcsError, bindingIndex));
@@ -800,9 +982,9 @@ function syncFlatQuery(scratch: Scratch, query: FlatQuery | undefined): Result<v
 function writeLocalRows(
   scratch: Scratch,
   entities: readonly EntityHandle[],
-  accept: (entity: EntityHandle) => boolean,
-  located: number[] | undefined,
-  write: (entity: EntityHandle) => boolean = () => true,
+  accept: ((entity: EntityHandle) => boolean) | undefined,
+  recordRoots: boolean,
+  since = 0,
 ): Result<void, SceneError> {
   const writer = scratch.transformWriter;
   if (writer === undefined)
@@ -810,32 +992,52 @@ function writeLocalRows(
   const bindings = writer.bindings as readonly TransformBinding[];
   const cursor = scratch.flatCursor;
   const touched = scratch.flatTouched;
-  touched.length = 0;
+  const read = scratch.world[worldRead];
+  let touchedCount = 0;
   const published = writer.writeRows(touched, () => {
-    for (const entity of entities) {
-      if (!writer.locateEntity(entity, cursor) || !accept(entity)) continue;
+    for (let index = 0; index < entities.length; index++) {
+      const entity = entities[index] as EntityHandle;
+      if (!writer.locateEntity(entity, cursor) || (accept !== undefined && !accept(entity)))
+        continue;
       const binding = bindings[cursor.bindingIndex];
       if (binding === undefined) continue;
-      if (write(entity))
-        composeBindingRow(
+      if (!recordRoots) {
+        touchedCount = composeBindingRow(
           binding,
           cursor.row,
           undefined,
           0,
           touched,
+          touchedCount,
           cursor.bindingIndex,
           reenabledRow(scratch, entity) && reuseReenabledPose(scratch),
         );
-      located?.push(entity, cursor.bindingIndex, cursor.row);
+      } else {
+        const changed = isRootChanged(scratch, read, since, entity);
+        if (changed) {
+          touchedCount = composeBindingRow(
+            binding,
+            cursor.row,
+            undefined,
+            0,
+            touched,
+            touchedCount,
+            cursor.bindingIndex,
+            reenabledRow(scratch, entity) && reuseReenabledPose(scratch),
+          );
+        }
+        pushRootRow(scratch, entity, cursor.bindingIndex, cursor.row, changed);
+      }
     }
+    touched.length = touchedCount;
   });
-  touched.length = 0;
   return published.ok ? ok(undefined) : err(derivedWriteError(published.error, -1));
 }
 
 function collectEntities(query: Query<readonly []> | undefined, out: EntityHandle[]): void {
-  for (const span of query?.spans().unwrap() ?? [])
-    for (let row = 0; row < span.length; row++) out.push(span.entities[row] as EntityHandle);
+  query?.forEach((row) => {
+    out.push(row.entity);
+  });
 }
 
 function readOrphans(world: World, cursor: RemovedComponentsCursor, out: EntityHandle[]): void {
@@ -879,19 +1081,68 @@ type SpanItem =
   ReturnType<ReturnType<Query<readonly []>['spans']>['unwrap']> extends Iterable<infer Item>
     ? Item
     : never;
-type SpanList = readonly SpanItem[];
+type SpanList = readonly (SpanItem | undefined)[];
 
-/** A change-filtered query lists each window once, so its spans are kept. */
-function collectSpans(query: Query<readonly []> | undefined, out: SpanItem[]): SpanItem[] {
-  out.length = 0;
-  for (const span of query?.spans().unwrap() ?? []) out.push(span);
-  return out;
+function clearSpans(out: (SpanItem | undefined)[], count: number): void {
+  for (let index = 0; index < count; index++) out[index] = undefined;
 }
 
-function listRows(spans: SpanList): number {
+/** A change-filtered query lists each window once, so its spans are kept. */
+function collectSpans(
+  query: Query<readonly []> | undefined,
+  out: (SpanItem | undefined)[],
+): number {
+  let count = 0;
+  for (const span of query?.spans().unwrap() ?? []) {
+    if (count < out.length) out[count] = span;
+    else out.push(span);
+    count += 1;
+  }
+  return count;
+}
+
+function listRows(spans: SpanList, count: number): number {
   let rows = 0;
-  for (const span of spans) rows += span.length;
+  for (let index = 0; index < count; index++) rows += (spans[index] as SpanItem).length;
   return rows;
+}
+
+function pushTreeTable(scratch: Scratch, tableId: number): void {
+  const count = scratch.treeTableCount;
+  if (count === scratch.treeTables.length) {
+    scratch.treeTables = growTypedArray(
+      Int32Array,
+      scratch.treeTables,
+      scratch.treeTables.length === 0 ? 4 : count * 2,
+    );
+  }
+  scratch.treeTables[count] = tableId;
+  scratch.treeTableCount = count + 1;
+}
+
+function hasTreeTable(tables: Int32Array, count: number, tableId: number): boolean {
+  for (let index = 0; index < count; index++) if (tables[index] === tableId) return true;
+  return false;
+}
+
+function countTreeMembers(scratch: Scratch): number {
+  scratch.treeTableCount = 0;
+  let members = 0;
+  const bindings = scratch.hierarchyWriter?.bindings;
+  if (bindings !== undefined) {
+    for (let index = 0; index < bindings.length; index++) {
+      const binding = bindings[index] as HierarchyBinding;
+      const size = binding.rowCapacity;
+      if (size === 0) continue;
+      pushTreeTable(scratch, binding.tableId);
+      members += size;
+    }
+  }
+  for (const span of scratch.allRoots?.spans().unwrap() ?? []) {
+    pushTreeTable(scratch, span.tableId);
+    members += span.length;
+  }
+  return members;
 }
 
 /**
@@ -904,8 +1155,9 @@ function listRows(spans: SpanList): number {
 function denseRun(
   scratch: Scratch,
   transformSpans: SpanList,
-  parentSpans: SpanList,
-  addedSpans: SpanList,
+  transformSpanCount: number,
+  parentSpanCount: number,
+  addedSpanCount: number,
 ): boolean {
   // Any of these can move a row under another parent without advancing the
   // structure epoch, so the recorded order no longer describes the tree.
@@ -914,8 +1166,8 @@ function denseRun(
     scratch.lostPairs.length > 0 ||
     scratch.editedGlobals.length > 0 ||
     scratch.seeds.length > 0 ||
-    listRows(parentSpans) > 0 ||
-    listRows(addedSpans) > 0;
+    listRows(scratch.parentSpans, parentSpanCount) > 0 ||
+    listRows(scratch.addedSpans, addedSpanCount) > 0;
   if (reshaped) {
     scratch.order = undefined;
     scratch.treeRows = 0;
@@ -929,21 +1181,20 @@ function denseRun(
   if (scratch.order?.structure !== structure) scratch.order = undefined;
   const cached = scratch.order !== undefined;
   const share = (cached || stable) && !scratch.broken ? REPLAY_DENOMINATOR : DENSE_DENOMINATOR;
-  if (scratch.treeRows > 0 && listRows(transformSpans) * share < scratch.treeRows) return false;
-  const tables = scratch.treeTables;
-  tables.length = 0;
-  let members = 0;
-  for (const span of scratch.hierarchyQuery?.spans().unwrap() ?? []) {
-    tables.push(span.tableId);
-    members += span.length;
-  }
-  for (const span of scratch.allRoots?.spans().unwrap() ?? []) {
-    tables.push(span.tableId);
-    members += span.length;
-  }
+  if (
+    scratch.treeRows > 0 &&
+    listRows(transformSpans, transformSpanCount) * share < scratch.treeRows
+  )
+    return false;
+  const members = countTreeMembers(scratch);
   scratch.treeRows = members;
+  const tables = scratch.treeTables;
+  const tableCount = scratch.treeTableCount;
   let dirty = 0;
-  for (const span of transformSpans) if (tables.includes(span.tableId)) dirty += span.length;
+  for (let index = 0; index < transformSpanCount; index++) {
+    const span = transformSpans[index] as SpanItem;
+    if (hasTreeTable(tables, tableCount, span.tableId)) dirty += span.length;
+  }
   if (dirty === 0) return false;
   return dirty * share >= members * DENSE_NUMERATOR;
 }
@@ -953,8 +1204,14 @@ function denseRun(
  * span lists. Returns the run's result when it was dense and is already done,
  * and undefined when the per-seed walks must follow.
  */
-function readRunInputs(world: World, scratch: Scratch): Result<void, SceneError> | undefined {
+function readRunInputs(
+  world: World,
+  scratch: Scratch,
+  since: number,
+  globalsTouched: boolean,
+): Result<void, SceneError> | undefined {
   // Removals are read before any walk, so the dense check sees every change.
+  const read = world[worldRead];
   const orphans = scratch.seeds;
   orphans.length = 0;
   readOrphans(world, scratch.markOrphans, orphans);
@@ -963,12 +1220,32 @@ function readRunInputs(world: World, scratch: Scratch): Result<void, SceneError>
   const readLost = (entity: EntityHandle): void => {
     lost.push(entity);
   };
-  world[worldRead].readRemoved(Transform, scratch.removedTransforms, readLost);
-  world[worldRead].readRemoved(GlobalTransform, scratch.removedGlobals, readLost);
-  const transformSpans = collectSpans(scratch.dirtyTransforms, scratch.transformSpans);
-  const parentSpans = collectSpans(scratch.dirtyParents, scratch.parentSpans);
-  const addedSpans = collectSpans(scratch.addedGlobals, scratch.addedSpans);
-  if (!denseRun(scratch, transformSpans, parentSpans, addedSpans)) return undefined;
+  read.readRemoved(Transform, scratch.removedTransforms, readLost);
+  read.readRemoved(GlobalTransform, scratch.removedGlobals, readLost);
+  clearSpans(scratch.transformSpans, scratch.transformSpanCount);
+  scratch.transformSpanCount =
+    read.getComponentEpoch(Transform) > since
+      ? collectSpans(scratch.dirtyTransforms, scratch.transformSpans)
+      : 0;
+  clearSpans(scratch.parentSpans, scratch.parentSpanCount);
+  scratch.parentSpanCount =
+    read.getComponentEpoch(ChildOf) > since
+      ? collectSpans(scratch.dirtyParents, scratch.parentSpans)
+      : 0;
+  clearSpans(scratch.addedSpans, scratch.addedSpanCount);
+  scratch.addedSpanCount = globalsTouched
+    ? collectSpans(scratch.addedGlobals, scratch.addedSpans)
+    : 0;
+  if (
+    !denseRun(
+      scratch,
+      scratch.transformSpans,
+      scratch.transformSpanCount,
+      scratch.parentSpanCount,
+      scratch.addedSpanCount,
+    )
+  )
+    return undefined;
   scratch.dense = true;
   const flagged = flagAllRoots(scratch);
   return flagged === undefined ? ok(undefined) : err(flagged);
@@ -998,20 +1275,108 @@ function reserveTreeEpoch(
 
 /** Flag every root once; the walk then enters each listed child. */
 function flagAllRoots(scratch: Scratch): SceneError | undefined {
+  const allRoots = scratch.allRoots;
+  if (allRoots === undefined) return undefined;
   const lookup = scratch.treeLookup;
   let epoch = 0;
-  for (const span of scratch.allRoots?.spans().unwrap() ?? []) {
-    for (let row = 0; row < span.length; row++) {
-      if (!lookup.get(span.entities[row] as EntityHandle)) continue;
-      if (lookup.columns.changed[0] === undefined || lookup.columns.changed[3] === undefined)
-        continue;
-      const reserved = reserveTreeEpoch(lookup, epoch, -1);
-      if (!reserved.ok) return reserved.error;
+  let failure: SceneError | undefined;
+  allRoots.forEach((row) => {
+    if (failure !== undefined) return;
+    if (!lookup.get(row.entity)) return;
+    if (lookup.columns.changed[0] === undefined || lookup.columns.changed[3] === undefined) return;
+    if (epoch === 0) {
+      const reserved = reserveTreeEpoch(lookup, 0, -1);
+      if (!reserved.ok) {
+        failure = reserved.error;
+        return;
+      }
       epoch = reserved.value;
-      lookup.markChanged(0, epoch);
+    }
+    lookup.markChanged(0, epoch);
+  });
+  return failure;
+}
+
+function hasDirtyTreeInputs(scratch: Scratch, edited: readonly EntityHandle[]): boolean {
+  return (
+    edited.length > 0 ||
+    scratch.transformSpanCount > 0 ||
+    scratch.parentSpanCount > 0 ||
+    scratch.addedSpanCount > 0 ||
+    scratch.seeds.length > 0 ||
+    scratch.detachedSlots.length > 0 ||
+    scratch.lostPairs.length > 0
+  );
+}
+
+function cutLostPairs(
+  world: World,
+  scratch: Scratch,
+  cut: (
+    code: 'hierarchy-broken' | 'hierarchy-cycle',
+    child: EntityHandle,
+    parent: EntityHandle,
+  ) => void,
+): void {
+  const read = world[worldRead];
+  const tree = scratch.treeLookup;
+  for (let i = 0; i < scratch.lostPairs.length; i++) {
+    const entity = scratch.lostPairs[i] as EntityHandle;
+    if (
+      tree.get(entity) &&
+      tree.columns.changed[3] !== undefined &&
+      tree.columns.changed[4] !== undefined
+    )
+      continue;
+    if (!scratch.childrenLookup.get(entity)) continue;
+    const count = readChildren(scratch, scratch.childrenLookup.tableId, scratch.childrenLookup.row);
+    for (let index = 0; index < count; index++) {
+      const child = scratch.childrenWords[scratch.childrenBase + index] as EntityHandle;
+      if (read.getFieldValue(child, ChildOf, 'parent') === entity)
+        cut('hierarchy-broken', child, entity);
     }
   }
-  return undefined;
+  scratch.lostPairs.length = 0;
+}
+
+function markCutMembers(scratch: Scratch): void {
+  const { fallbackRoots, cutMembers, treeLookup } = scratch;
+  for (let i = 0; i < fallbackRoots.length; i++) cutMembers.push(fallbackRoots[i] as EntityHandle);
+  for (let i = 0; i < cutMembers.length; i++) {
+    if (!treeLookup.get(cutMembers[i] as EntityHandle)) continue;
+    // 2 marks a cut row: its own error already names the edge.
+    setDetachedFlag(scratch, treeLookup.slot, 2);
+  }
+  cutMembers.length = 0;
+}
+
+function clearDetachedSlots(scratch: Scratch): void {
+  const { detachedSlots, detachedFlags } = scratch;
+  for (let i = 0; i < detachedSlots.length; i++) detachedFlags[detachedSlots[i] as number] = 0;
+  detachedSlots.length = 0;
+}
+
+function collectEditedGlobals(world: World, scratch: Scratch, since: number): boolean {
+  const edited = scratch.editedGlobals;
+  edited.length = 0;
+  const globalsTouched = world[worldRead].getComponentEpoch(GlobalTransform) > since;
+  if (globalsTouched) collectEntities(scratch.dirtyGlobals, edited);
+  for (let index = 0; index < scratch.reenabled.length; index++)
+    edited.push(scratch.reenabled[index] as EntityHandle);
+  return globalsTouched;
+}
+
+function isFlatOnlySpan(
+  group: number,
+  locatedTable: boolean,
+  columns: EntityLookup['columns'],
+): boolean {
+  return (
+    group !== 1 &&
+    locatedTable &&
+    columns.changed[1] === undefined &&
+    columns.changed[2] === undefined
+  );
 }
 
 /**
@@ -1033,13 +1398,20 @@ function markDirtyTrees(
   // would stop its own walk at once.
   let walkedParent: EntityHandle | undefined;
   let failure: SceneError | undefined;
-  // `tableId` >= 0 names the seed's already-known table row.
   const fallbackRoots = scratch.fallbackRoots;
   fallbackRoots.length = 0;
   const cutMembers = scratch.cutMembers;
   cutMembers.length = 0;
   scratch.walkError = undefined;
   scratch.dense = false;
+  // Edited globals are read before this run writes any, so the list holds
+  // only outside writes.
+  const globalsTouched = collectEditedGlobals(world, scratch, since);
+  const edited = scratch.editedGlobals;
+  const dense = readRunInputs(world, scratch, since, globalsTouched);
+  if (dense !== undefined) return dense;
+  const orphans = scratch.seeds;
+  if (!hasDirtyTreeInputs(scratch, edited)) return ok(undefined);
   // A cut row keeps its subtree finite: it is re-derived as a local root.
   const cut = (
     code: 'hierarchy-broken' | 'hierarchy-cycle',
@@ -1159,28 +1531,29 @@ function markDirtyTrees(
     }
     return true;
   };
-  // Edited globals are read before this run writes any, so the list holds
-  // only outside writes.
-  const edited = scratch.editedGlobals;
-  edited.length = 0;
-  collectEntities(scratch.dirtyGlobals, edited);
-  for (const entity of scratch.reenabled) edited.push(entity);
-  const dense = readRunInputs(world, scratch);
-  if (dense !== undefined) return dense;
-  const orphans = scratch.seeds;
   const transformSpans = scratch.transformSpans;
   const parentSpans = scratch.parentSpans;
   const addedSpans = scratch.addedSpans;
   for (const entity of edited) if (!walkUp(entity, -1, 0)) return err(failure as SceneError);
   // Seeds are walked straight from their query spans; no seed array is built.
-  for (const spans of [transformSpans, parentSpans, addedSpans]) {
-    for (const span of spans) {
+  for (let group = 0; group < 3; group++) {
+    const spans = group === 0 ? transformSpans : group === 1 ? parentSpans : addedSpans;
+    const spanCount =
+      group === 0
+        ? scratch.transformSpanCount
+        : group === 1
+          ? scratch.parentSpanCount
+          : scratch.addedSpanCount;
+    for (let spanIndex = 0; spanIndex < spanCount; spanIndex++) {
+      const span = spans[spanIndex] as SpanItem;
       const entities = span.entities;
       const tableId = span.tableId;
       const rowStart = span.rowStart;
-      // One location per span: a seed whose ChildOf parent was just walked
-      // would stop at its first step, so it is skipped from the column.
-      const parents = lookup.at(tableId, rowStart) ? lookup.columns.fields[0]?.view : undefined;
+      // One location per span: flat rows have no parent or children to flag,
+      // and a seed whose ChildOf parent was just walked stops at its first step.
+      const locatedTable = lookup.at(tableId, rowStart);
+      if (isFlatOnlySpan(group, locatedTable, lookup.columns)) continue;
+      const parents = locatedTable ? lookup.columns.fields[0]?.view : undefined;
       for (let row = 0; row < span.length; row++) {
         if (parents !== undefined && parents[rowStart + row] === walkedParent) continue;
         if (!walkUp(entities[row] as EntityHandle, tableId, rowStart + row))
@@ -1188,8 +1561,7 @@ function markDirtyTrees(
       }
     }
   }
-  for (const slot of scratch.detachedSlots) scratch.detachedFlags[slot] = 0;
-  scratch.detachedSlots.length = 0;
+  clearDetachedSlots(scratch);
   for (const entity of orphans) {
     if (scratch.treeLookup.get(entity)) {
       setDetachedFlag(scratch, scratch.treeLookup.slot, 1);
@@ -1202,32 +1574,8 @@ function markDirtyTrees(
   orphans.length = 0;
   // A parent that lost its transform pair leaves its children without a
   // parent GlobalTransform; they are cut like a stale parent.
-  const read = world[worldRead];
-  const lostPair = (entity: EntityHandle): void => {
-    const tree = scratch.treeLookup;
-    if (
-      tree.get(entity) &&
-      tree.columns.changed[3] !== undefined &&
-      tree.columns.changed[4] !== undefined
-    )
-      return;
-    if (!scratch.childrenLookup.get(entity)) return;
-    const count = readChildren(scratch, scratch.childrenLookup.tableId, scratch.childrenLookup.row);
-    for (let index = 0; index < count; index++) {
-      const child = scratch.childrenWords[scratch.childrenBase + index] as EntityHandle;
-      if (read.getFieldValue(child, ChildOf, 'parent') === entity)
-        cut('hierarchy-broken', child, entity);
-    }
-  };
-  for (const entity of scratch.lostPairs) lostPair(entity);
-  scratch.lostPairs.length = 0;
-  for (const entity of fallbackRoots) cutMembers.push(entity);
-  for (const entity of cutMembers) {
-    if (!scratch.treeLookup.get(entity)) continue;
-    // 2 marks a cut row: its own error already names the edge.
-    setDetachedFlag(scratch, scratch.treeLookup.slot, 2);
-  }
-  cutMembers.length = 0;
+  cutLostPairs(world, scratch, cut);
+  markCutMembers(scratch);
   return ok(undefined);
 }
 
@@ -1286,19 +1634,36 @@ function reenabledRow(scratch: Scratch, entity: EntityHandle): boolean {
   return scratch.reenabledEpoch !== 0 && scratch.treeLookup.get(entity) && reenabledAt(scratch);
 }
 
+function isRootChanged(
+  scratch: Scratch,
+  read: World[typeof worldRead],
+  since: number,
+  entity: EntityHandle,
+): boolean {
+  return (
+    (scratch.treeLookup.get(entity) &&
+      (scratch.detachedFlags[scratch.treeLookup.slot] ?? 0) !== 0) ||
+    reenabledRow(scratch, entity) ||
+    read.getChangedEpoch(entity, Transform) > since ||
+    read.getChangedEpoch(entity, GlobalTransform) > since ||
+    read.getAddedEpoch(entity, GlobalTransform) > since
+  );
+}
+
 /** Re-derive every cached row in parent-first order; the walk is not repeated. */
 function replayOrder(
   order: VisitOrder,
-  lookup: EntityLookup,
+  scratch: Scratch,
   bindings: readonly HierarchyBinding[],
   transformBindings: readonly TransformBinding[],
   touched: number[],
+  touchedCount: number,
   since: number,
-  rootChanged: (entity: EntityHandle) => boolean,
-): void {
+): number {
+  const lookup = scratch.treeLookup;
   const { rows, roots, changed } = order;
-  for (let at = 0; at < roots.length; at++)
-    changed[at] = Number(rootChanged(roots[at] as EntityHandle));
+  const rootChanged = scratch.rootChanged;
+  for (let at = 0; at < roots.length; at++) changed[at] = rootChanged[at] as number;
   for (let at = roots.length; at < order.count; at++) {
     const base = at * 3;
     const bindingIndex = rows[base] as number;
@@ -1314,15 +1679,17 @@ function replayOrder(
     const parentBase = parent * 3;
     const encoded = rows[parentBase] as number;
     const parentBinding = encoded >= 0 ? bindings[encoded] : transformBindings[-1 - encoded];
-    composeBindingRow(
+    touchedCount = composeBindingRow(
       binding,
       row,
       worldColumn(parentBinding as TransformBinding | HierarchyBinding),
       rows[parentBase + 1] as number,
       touched,
+      touchedCount,
       bindingIndex,
     );
   }
+  return touchedCount;
 }
 
 /**
@@ -1330,6 +1697,26 @@ function replayOrder(
  * its own marker nor its parent's GlobalTransform changed; a child whose
  * ChildOf does not name the parent that lists it is reported and not entered.
  */
+function pushHierarchyChild(
+  scratch: Scratch,
+  depth: number,
+  child: EntityHandle,
+  bindingIndex: number,
+  row: number,
+  recompute: boolean,
+  recorded: VisitOrder | undefined,
+  parentOrder: number,
+): number {
+  if (recorded !== undefined)
+    scratch.hierarchyStackOrder[depth] = recorded.append(bindingIndex, row, parentOrder);
+  if (scratch.treeLookup.columns.changed[2] === undefined) return depth;
+  scratch.hierarchyStackEntities[depth] = child;
+  scratch.hierarchyStackBindings[depth] = bindingIndex;
+  scratch.hierarchyStackRows[depth] = row;
+  scratch.hierarchyStackChanged[depth] = Number(recompute);
+  return depth + 1;
+}
+
 function propagateParentTransforms(
   world: World,
   scratch: Scratch,
@@ -1348,47 +1735,49 @@ function propagateParentTransforms(
   }
   const roots = scratch.roots;
   roots.length = 0;
-  collectEntities(scratch.dirtyRoots, roots);
+  const read = world[worldRead];
+  if (read.getComponentEpoch(TransformTreeChanged) > since)
+    collectEntities(scratch.dirtyRoots, roots);
   for (const entity of scratch.fallbackRoots) roots.push(entity);
   scratch.fallbackRoots.length = 0;
-  if (roots.length === 0) return ok(undefined);
-  const rootRows = scratch.rootRows;
-  rootRows.length = 0;
-  const read = world[worldRead];
-  const rootChanged = (entity: EntityHandle): boolean =>
-    (scratch.treeLookup.get(entity) &&
-      (scratch.detachedFlags[scratch.treeLookup.slot] ?? 0) !== 0) ||
-    reenabledRow(scratch, entity) ||
-    read.getChangedEpoch(entity, Transform) > since ||
-    read.getChangedEpoch(entity, GlobalTransform) > since ||
-    read.getAddedEpoch(entity, GlobalTransform) > since;
-  const rootWrite = writeLocalRows(scratch, roots, () => true, rootRows, rootChanged);
+  if (roots.length === 0) {
+    reserveRootRows(scratch, 0);
+    return ok(undefined);
+  }
+  reserveRootRows(scratch, roots.length);
+  scratch.rootRowCount = 0;
+  const rootWrite = writeLocalRows(scratch, roots, undefined, true, since);
   if (!rootWrite.ok) return rootWrite;
+  const rootRows = scratch.rootRows;
+  const rootRowCount = scratch.rootRowCount;
+  const rootChanged = scratch.rootChanged;
   const bindings = hierarchyWriter.bindings as readonly HierarchyBinding[];
   const transformBindings = transformWriter.bindings as readonly TransformBinding[];
   const cursor = scratch.hierarchyChildCursor;
   const touched = scratch.hierarchyTouched;
-  touched.length = 0;
+  let touchedCount = 0;
   let firstError: SceneError | undefined;
   let recorded: VisitOrder | undefined;
   const structure = world.getStructureEpoch();
   const recording = scratch.dense;
   const published = hierarchyWriter.writeRows(touched, () => {
-    if (recording && scratch.order?.matches(structure, rootRows)) {
-      replayOrder(
+    if (recording && scratch.order?.matches(structure, rootRows, rootRowCount)) {
+      touchedCount = replayOrder(
         scratch.order,
-        scratch.treeLookup,
+        scratch,
         bindings,
         transformBindings,
         touched,
+        touchedCount,
         since,
-        rootChanged,
       );
+      touched.length = touchedCount;
       return;
     }
     scratch.order = undefined;
-    if (recording) recorded = new VisitOrder(structure, rootRows, scratch.treeRows);
-    for (let located = 0; located < rootRows.length; located += 3) {
+    if (recording) recorded = new VisitOrder(structure, rootRows, rootRowCount, scratch.treeRows);
+    for (let located = 0; located < rootRowCount; located += 3) {
+      const rootIndex = located / 3;
       const root = rootRows[located] as EntityHandle;
       const rootBinding = transformBindings[rootRows[located + 1] as number];
       const rootRow = rootRows[located + 2] as number;
@@ -1398,8 +1787,8 @@ function propagateParentTransforms(
       scratch.hierarchyStackEntities[0] = root;
       scratch.hierarchyStackBindings[0] = -1 - (rootRows[located + 1] as number);
       scratch.hierarchyStackRows[0] = rootRow;
-      scratch.hierarchyStackChanged[0] = Number(rootChanged(root));
-      scratch.hierarchyStackOrder[0] = located / 3;
+      scratch.hierarchyStackChanged[0] = rootChanged[rootIndex] as number;
+      scratch.hierarchyStackOrder[0] = rootIndex;
       let depth = 1;
       while (depth > 0) {
         depth -= 1;
@@ -1416,11 +1805,6 @@ function propagateParentTransforms(
         const parentWorld = worldColumn(parentBinding);
         const parentGlobalChanged = scratch.childrenLookup.columns.changed[1];
         growHierarchyStack(scratch, depth + count);
-        const stackEntities = scratch.hierarchyStackEntities;
-        const stackBindings = scratch.hierarchyStackBindings;
-        const stackRows = scratch.hierarchyStackRows;
-        const stackChanged = scratch.hierarchyStackChanged;
-        const stackOrder = scratch.hierarchyStackOrder;
         const parentChanged =
           ownChanged || (parentGlobalChanged?.epochs[scratch.childrenLookup.row] as number) > since;
         const children = scratch.childrenWords;
@@ -1437,7 +1821,6 @@ function propagateParentTransforms(
           }
           const row = cursor.row;
           const bindingIndex = cursor.bindingIndex;
-          const columns = scratch.treeLookup.columns;
           // A changed parent recomputes every child, so the child's own
           // epochs matter only when the parent did not change.
           let ownChange = false;
@@ -1451,32 +1834,35 @@ function propagateParentTransforms(
           }
           const recompute = parentChanged || ownChange;
           if (recompute)
-            composeBindingRow(
+            touchedCount = composeBindingRow(
               binding,
               row,
               parentWorld,
               parentRow,
               touched,
+              touchedCount,
               bindingIndex,
               reuseReenabledPose(scratch),
             );
-          if (recorded !== undefined)
-            stackOrder[depth] = recorded.append(bindingIndex, row, parentOrder);
-          if (columns.changed[2] === undefined) continue;
-          stackEntities[depth] = child;
-          stackBindings[depth] = bindingIndex;
-          stackRows[depth] = row;
-          stackChanged[depth] = Number(recompute);
-          depth += 1;
+          depth = pushHierarchyChild(
+            scratch,
+            depth,
+            child,
+            bindingIndex,
+            row,
+            recompute,
+            recorded,
+            parentOrder,
+          );
         }
       }
     }
+    touched.length = touchedCount;
   });
   if (!published.ok)
     firstError = noteHierarchyError(firstError, derivedWriteError(published.error, -1));
   else countPublishedRows(touched, published.value);
   if (recorded !== undefined && firstError === undefined) scratch.order = recorded;
-  touched.length = 0;
   return firstError === undefined ? ok(undefined) : err(firstError);
 }
 
@@ -1486,9 +1872,9 @@ function syncSimpleTransforms(
   scratch: Scratch,
   since: number,
 ): Result<void, SceneError> {
-  const changed = syncFlatQuery(scratch, scratch.flatQuery);
+  const changed = syncFlatFromSpans(scratch, scratch.transformSpans, scratch.transformSpanCount);
   if (!changed.ok) return changed;
-  const added = syncFlatQuery(scratch, scratch.flatAddedQuery);
+  const added = syncFlatFromSpans(scratch, scratch.addedSpans, scratch.addedSpanCount);
   if (!added.ok) return added;
   const orphans = scratch.seeds;
   orphans.length = 0;
@@ -1512,7 +1898,7 @@ function syncSimpleTransforms(
       countPropagation('flatStructuralRootRows');
       return true;
     },
-    undefined,
+    false,
   );
   orphans.length = 0;
   return result;
@@ -1526,8 +1912,6 @@ function finishRun(world: World, scratch: Scratch): void {
   scratch.addedGlobals?.markObserved();
   scratch.dirtyGlobals?.markObserved();
   scratch.dirtyRoots?.markObserved();
-  scratch.flatQuery?.markObserved();
-  scratch.flatAddedQuery?.markObserved();
   scratch.lastRun = world[worldRead].getMutationEpoch();
 }
 
@@ -1536,31 +1920,41 @@ export function propagateTransforms(world: World): Result<void, SceneError> {
   const pairs = validateTransformPairs(world, scratch);
   if (!pairs.ok) return pairs;
   const since = scratch.lastRun;
-  const enabled = markReenabledTransforms(world, scratch);
-  if (!enabled.ok) return enabled;
+  const enabledError = markReenabledTransforms(world, scratch);
+  if (enabledError !== undefined) return err(enabledError);
   const runStart = world[worldRead].getMutationEpoch();
-  const marked = markDirtyTrees(world, scratch, since, runStart);
-  if (!marked.ok) return marked;
-  const hierarchy = propagateParentTransforms(world, scratch, since);
-  const simple = syncSimpleTransforms(world, scratch, since);
-  finishRun(world, scratch);
-  const walked = scratch.walkError;
-  scratch.walkError = undefined;
-  if (walked !== undefined || !hierarchy.ok) {
-    scratch.broken = true;
-    scratch.order = undefined;
+  try {
+    const marked = markDirtyTrees(world, scratch, since, runStart);
+    if (!marked.ok) return marked;
+    const hierarchy = propagateParentTransforms(world, scratch, since);
+    const simple = syncSimpleTransforms(world, scratch, since);
+    finishRun(world, scratch);
+    const walked = scratch.walkError;
+    scratch.walkError = undefined;
+    if (walked !== undefined || !hierarchy.ok) {
+      scratch.broken = true;
+      scratch.order = undefined;
+    }
+    if (!hierarchy.ok)
+      return err(
+        walked === undefined ? hierarchy.error : noteHierarchyError(walked, hierarchy.error),
+      );
+    if (walked !== undefined) return err(walked);
+    if (simple.ok) scratch.removedDisabled.value = scratch.reenabledNext;
+    return simple;
+  } finally {
+    clearSpans(scratch.transformSpans, scratch.transformSpanCount);
+    scratch.transformSpanCount = 0;
+    clearSpans(scratch.parentSpans, scratch.parentSpanCount);
+    scratch.parentSpanCount = 0;
+    clearSpans(scratch.addedSpans, scratch.addedSpanCount);
+    scratch.addedSpanCount = 0;
   }
-  if (!hierarchy.ok)
-    return err(
-      walked === undefined ? hierarchy.error : noteHierarchyError(walked, hierarchy.error),
-    );
-  if (walked !== undefined) return err(walked);
-  if (simple.ok) scratch.removedDisabled.value = enabled.value;
-  return simple;
 }
 
 export const PropagateTransforms: System<readonly []> = defineSystem({
   name: 'propagateTransforms',
+  commands: 'none',
   after: [FixedUpdate],
   queries: [],
   fn: (world) => {
@@ -1574,6 +1968,7 @@ export const PropagateTransforms: System<readonly []> = defineSystem({
 
 export const PropagateTransformsFixed: System<readonly []> = defineSystem({
   name: 'propagateTransformsFixed',
+  commands: 'none',
   queries: [],
   fn: (world) => {
     const result = propagateTransforms(world);
@@ -1624,32 +2019,39 @@ export function registerPropagateTransforms(
 }
 
 /** Schedule pose rechecks for reenabled rows without publishing GlobalTransform writes. */
-function markReenabledTransforms(world: World, scratch: Scratch): Result<number, SceneError> {
+function markReenabledTransforms(world: World, scratch: Scratch): SceneError | undefined {
   const lookup = scratch.treeLookup;
   scratch.reenabled.length = 0;
   scratch.reenabledEpoch = 0;
   let failure: SceneError | undefined;
   let epoch = 0;
-  const cursor = { value: scratch.removedDisabled.value };
-  world[worldRead].readRemoved(Disabled, cursor, (entity) => {
-    if (
-      !lookup.get(entity) ||
-      lookup.columns.changed[4] === undefined ||
-      lookup.columns.changed[5] !== undefined
-    )
-      return;
-    const reserved = reserveTreeEpoch(lookup, epoch, entity);
-    if (!reserved.ok) {
-      failure = reserved.error;
-      return;
-    }
-    epoch = reserved.value;
-    lookup.markChanged(0, epoch);
-    scratch.reenabled.push(entity);
-  });
-  if (failure !== undefined) return err(failure);
+  const previous = scratch.removedDisabled.value;
+  let next: number;
+  try {
+    world[worldRead].readRemoved(Disabled, scratch.removedDisabled, (entity) => {
+      if (
+        !lookup.get(entity) ||
+        lookup.columns.changed[4] === undefined ||
+        lookup.columns.changed[5] !== undefined
+      )
+        return;
+      const reserved = reserveTreeEpoch(lookup, epoch, entity);
+      if (!reserved.ok) {
+        failure = reserved.error;
+        return;
+      }
+      epoch = reserved.value;
+      lookup.markChanged(0, epoch);
+      scratch.reenabled.push(entity);
+    });
+    next = scratch.removedDisabled.value;
+  } finally {
+    scratch.removedDisabled.value = previous;
+  }
+  if (failure !== undefined) return failure;
   scratch.reenabledEpoch = epoch;
-  return ok(cursor.value);
+  scratch.reenabledNext = next;
+  return undefined;
 }
 
 /** A wholly disabled valid edge is outside propagation; malformed children remain errors. */

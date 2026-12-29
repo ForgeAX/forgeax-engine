@@ -76,7 +76,15 @@ export type SrgbHexLinearReturn<S extends string> = string extends S
       ? [number, number, number, number]
       : [number, number, number] | [number, number, number, number];
 
-/** Parse a `#rgb`, `#rrggbb`, or `#rrggbbaa` sRGB hex string or sRGB `[0..1]` tuple into linear RGB/RGBA. */
+/**
+ * Parse a `#rgb`, `#rrggbb`, or `#rrggbbaa` sRGB hex string or sRGB `[0..1]` tuple into linear RGB/RGBA.
+ * Pass an explicit `alpha` (e.g. `srgbToLinear(hex, 1)`) to always return a 4-element linear RGBA tuple
+ * even when `input` is a non-literal `string`.
+ */
+export function srgbToLinear(
+  input: string | readonly [number, number, number] | readonly [number, number, number, number],
+  alpha: number,
+): [number, number, number, number];
 export function srgbToLinear(input: readonly [number, number, number]): [number, number, number];
 export function srgbToLinear(
   input: readonly [number, number, number, number],
@@ -84,6 +92,7 @@ export function srgbToLinear(
 export function srgbToLinear<S extends string>(input: S): SrgbHexLinearReturn<S>;
 export function srgbToLinear(
   input: string | readonly [number, number, number] | readonly [number, number, number, number],
+  alpha?: number,
 ): [number, number, number] | [number, number, number, number] {
   if (typeof input === 'string') {
     const hex = input.trim().replace(/^#/, '');
@@ -91,23 +100,31 @@ export function srgbToLinear(
       const r = Number.parseInt(hex.slice(0, 1).repeat(2), 16) / 255;
       const g = Number.parseInt(hex.slice(1, 2).repeat(2), 16) / 255;
       const b = Number.parseInt(hex.slice(2, 3).repeat(2), 16) / 255;
-      return [srgbChannelToLinear(r), srgbChannelToLinear(g), srgbChannelToLinear(b)];
+      const lr = srgbChannelToLinear(r);
+      const lg = srgbChannelToLinear(g);
+      const lb = srgbChannelToLinear(b);
+      return alpha !== undefined ? [lr, lg, lb, alpha] : [lr, lg, lb];
     }
     if (hex.length === 6 || hex.length === 8) {
       const r = Number.parseInt(hex.slice(0, 2), 16) / 255;
       const g = Number.parseInt(hex.slice(2, 4), 16) / 255;
       const b = Number.parseInt(hex.slice(4, 6), 16) / 255;
+      const lr = srgbChannelToLinear(r);
+      const lg = srgbChannelToLinear(g);
+      const lb = srgbChannelToLinear(b);
+      if (alpha !== undefined) return [lr, lg, lb, alpha];
       if (hex.length === 8) {
         const a = Number.parseInt(hex.slice(6, 8), 16) / 255;
-        return [srgbChannelToLinear(r), srgbChannelToLinear(g), srgbChannelToLinear(b), a];
+        return [lr, lg, lb, a];
       }
-      return [srgbChannelToLinear(r), srgbChannelToLinear(g), srgbChannelToLinear(b)];
+      return [lr, lg, lb];
     }
     throw new RangeError(`Invalid sRGB hex color: "${input}"`);
   }
   const r = srgbChannelToLinear(input[0]);
   const g = srgbChannelToLinear(input[1]);
   const b = srgbChannelToLinear(input[2]);
+  if (alpha !== undefined) return [r, g, b, alpha];
   return input.length === 4 ? [r, g, b, input[3]] : [r, g, b];
 }
 

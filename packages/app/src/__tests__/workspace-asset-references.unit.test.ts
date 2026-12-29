@@ -220,16 +220,17 @@ it('preserves old held publication identity and prefers a nonzero instance mater
 it('reports unbound and runtime handles and rejects stale bindings', async () => {
   const f = await fixture();
   const handle = f.allocate(createBoxGeometry(1, 1, 1).unwrap());
-  for (const [value, status] of [
-    [0, 'unbound'],
-    [handle, 'unregistered'],
-  ] as const) {
-    const entity = f.spawn({ component: MeshFilter, data: { assetHandle: value } });
-    assert.equal(
-      (await f.query(entity)).references.find((ref) => ref.component === 'MeshFilter')?.status,
-      status,
-    );
-  }
+  const unboundEntity = f.spawn({ component: MeshFilter, data: { assetHandle: 0 } });
+  assert.equal(
+    (await f.query(unboundEntity)).references.find((ref) => ref.component === 'MeshFilter')?.status,
+    'unbound',
+  );
+  const runtimeEntity = f.spawn({ component: MeshFilter, data: { assetHandle: handle } });
+  const runtimeRef = (await f.query(runtimeEntity)).references.find(
+    (ref) => ref.component === 'MeshFilter',
+  );
+  assert.equal(runtimeRef?.status, 'resolved');
+  assert.equal(runtimeRef?.guid, `runtime:${f.world.identity}:mesh:${handle}`);
   const expired = f.assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
   f.assets.release(expired).unwrap();
   assert.throws(() => f.spawn({ component: MeshFilter, data: { assetHandle: expired } }));

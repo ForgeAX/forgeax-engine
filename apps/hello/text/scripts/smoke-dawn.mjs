@@ -12,6 +12,9 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { readShaderManifestText } from '../../../../scripts/lib/shader-manifest.mjs';
+const { standard3dBrowserPlugin } = await import(
+  new URL('../../../../packages/render-kernel/dist/plugins/standard-3d-browser.mjs', import.meta.url).href
+);
 const BUILTIN_CUBE = createPrimitiveMesh('cube').unwrap();
 
 
@@ -144,7 +147,7 @@ const MANIFEST_URL = URL.createObjectURL(
 );
 process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
-const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: { shaderManifestUrl: MANIFEST_URL } });
+const constructed = await createKernelCompatRenderer(mockCanvas, { renderPlugins: [standard3dBrowserPlugin()], bundler: { shaderManifestUrl: MANIFEST_URL } });
 if (!constructed.ok) throw constructed.error;
 const { renderer, assets } = constructed.value;
 globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;

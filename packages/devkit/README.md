@@ -2,6 +2,8 @@
 
 ForgeAX CLI (`forgeax`) and developer backend powering project scaffolding, Pack checking/building, persistent headless dev server, batched multi-camera `dev look`, live `dev eval`, `rhi` frame debug, and cross-platform delivery.
 
+Custom Node build hosts can register `...createDefaultCloudCookers(undefined, assetRoots)` from `@forgeax/engine-devkit` with their Pack plugin. DevKit projects already install both Volume cookers.
+
 ## Feature Documentation
 
 - [ForgeAX DevKit CLI & Live Observation](features/devkit-cli-workflow.md) (`tooling.devkit`)

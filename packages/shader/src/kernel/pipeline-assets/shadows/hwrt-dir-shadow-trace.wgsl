@@ -251,14 +251,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (steps > 16u) {
       rayQueryConfirmIntersection(&rq);
       rayQueryTerminate(&rq);
-      break;
+      if (steps > 17u) {
+        break;
+      }
+      continue;
     }
     let cand = rayQueryGetCandidateIntersection(&rq);
     if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
       if (hwsh_eval_alpha_candidate(cand.instance_custom_data, cand.primitive_index, cand.barycentrics, tri_len)) {
         rayQueryConfirmIntersection(&rq);
         rayQueryTerminate(&rq);
-        break;
       }
     }
   }

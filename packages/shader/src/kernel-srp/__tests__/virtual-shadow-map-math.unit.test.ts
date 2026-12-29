@@ -5,16 +5,12 @@ import {
   CLUSTER_LOD_CLUSTER_STRIDE_BYTES,
   CLUSTER_LOD_GROUP_FLAG_DISABLED,
   CLUSTER_LOD_GROUP_STRIDE_BYTES,
-  CLUSTER_LOD_OPAQUE_QUEUE,
   type ClusterLodAssetTables,
   ClusterLodController,
   resolveClusterLodConfig,
 } from '../cluster-lod/index.js';
-import type {
-  DirectRowIndirectMaterialMeta,
-  DirectRowIndirectObjectInfo,
-} from '../direct-row-indirect.js';
-import type { KernelAssetApi, RenderKernelExecutionTarget } from '../kernel-interfaces.js';
+import type { DirectRowIndirectMaterialMeta } from '../direct-row-indirect.js';
+import type { KernelAssetApi } from '../kernel-interfaces.js';
 import type {
   BufferId,
   MaterialId,
@@ -24,10 +20,14 @@ import type {
   TextureId,
 } from '../kernel-primitives.js';
 import { kernelErr } from '../kernel-primitives.js';
-import { OBJ_FLAG_CAST_SHADOW, OBJ_FLAG_MASKED, OBJ_FLAG_VISIBLE } from '../scene-delta.js';
+import {
+  OBJ_FLAG_CAST_SHADOW,
+  OBJ_FLAG_MASKED,
+  OBJ_FLAG_STATIC,
+  OBJ_FLAG_VISIBLE,
+} from '../scene-delta.js';
 import { KernelSceneObjects } from '../scene-objects.js';
 import { resolveStandardShadowBiases } from '../standard-renderer-helpers.js';
-import type { CachedMaterialRecord, CachedMeshRecord } from '../standard-renderer-resources.js';
 import {
   buildVsmAllocatePagesWgsl,
   buildVsmClearDirtySlotsWgsl,
@@ -101,134 +101,11 @@ import {
   validateVirtualShadowMapProfile,
 } from '../virtual-shadow-map/index.js';
 
-function createMockVsmAssetEnv(
-  maxStorageBindingBytes = 134_217_728,
-  maxBufferBytes = maxStorageBindingBytes * 2,
-) {
-  let nextBuf = 1;
-  let nextProg = 1;
-  const liveBuffers = new Map<number, { readonly size: number; readonly label: string }>();
-  const writes = new Map<number, Uint8Array>();
-  const lastWriteBytes = new Map<number, number>();
-  const destroyed: number[] = [];
-  const kernel: RenderKernelExecutionTarget = {
-    supportsCompute: () => true,
-    supportsStorageTexture: () => true,
-    deviceLimits: () => ({
-      maxStorageBuffersPerShaderStage: 8,
-      maxStorageBufferBindingSize: maxStorageBindingBytes,
-      maxBufferSize: maxBufferBytes,
-    }),
-  } as unknown as RenderKernelExecutionTarget;
-  const assets: KernelAssetApi = {
-    createBuffer(desc: Parameters<KernelAssetApi['createBuffer']>[0]) {
-      const id = nextBuf++ as BufferId;
-      liveBuffers.set(id, { size: desc.size, label: desc.label ?? '' });
-      return { ok: true as const, value: id };
-    },
-    writeBuffer(id: BufferId, offset: number, data: Uint8Array) {
-      const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-      let dst = writes.get(id);
-      if (!dst || dst.byteLength < offset + bytes.byteLength) {
-        const next = new Uint8Array(
-          Math.max(liveBuffers.get(id)?.size ?? 0, offset + bytes.byteLength),
-        );
-        if (dst) next.set(dst);
-        dst = next;
-        writes.set(id, dst);
-      }
-      dst.set(bytes, offset);
-      lastWriteBytes.set(id, bytes.byteLength);
-      return { ok: true as const, value: undefined };
-    },
-    destroyBuffer(id: BufferId) {
-      liveBuffers.delete(id);
-      destroyed.push(id);
-    },
-    registerShaderProgram() {
-      return { ok: true as const, value: nextProg++ as unknown as ShaderProgramId };
-    },
-    destroyShaderProgram() {},
-  } as unknown as KernelAssetApi;
-  return { kernel, assets, liveBuffers, writes, lastWriteBytes, destroyed };
-}
-
-function makeMockCamera() {
-  return {
-    position: [0, 4, 6] as const,
-    forward: [0, -0.4, -0.9165] as const,
-    up: [0, 1, 0] as const,
-    near: 0.1,
-    far: 100,
-    fovYRadians: Math.PI / 3,
-    aspect: 1,
-    view: new Float32Array(16),
-    proj: new Float32Array(16),
-    viewProj: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
-  };
-}
-
-function makeMockCasterFixtures(regularCount: number) {
-  const meshId = 10 as MeshId;
-  const matId = 20 as MaterialId;
-  const meshesById = new Map<MeshId, CachedMeshRecord>([
-    [
-      meshId,
-      {
-        meshId,
-        indexCount: 36,
-        vertexCount: 24,
-        isUint32Index: false,
-        vertexStrideBytes: 48,
-        boundsMin: [-0.5, -0.5, -0.5],
-        boundsMax: [0.5, 0.5, 0.5],
-        submeshes: [
-          { firstIndex: 0, indexCount: 36, baseVertex: 0, firstVertex: 0, vertexCount: 24 },
-        ],
-      } as unknown as CachedMeshRecord,
-    ],
-  ]);
-  const matRec = {
-    materialId: matId,
-    input: { key: 'm0', baseColor: [1, 1, 1, 1] as const },
-    baseColor: [1, 1, 1, 1] as const,
-    params: new Float32Array(16),
-    masked: false,
-    transparent: false,
-    canDiscard: false,
-  } as unknown as CachedMaterialRecord;
-  const materialsByKey = new Map([['m0', matRec]]);
-  const materialsById = new Map([[matId, matRec]]);
-  const materialMetaById = new Map<MaterialId, DirectRowIndirectMaterialMeta>([
-    [matId, { renderStateBits: 0 } as DirectRowIndirectMaterialMeta],
-  ]);
-  const world = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, -2, 1]);
-  const objects = new Map<number, DirectRowIndirectObjectInfo>();
-  const rowToObjectId = new Uint32Array(regularCount);
-  for (let i = 0; i < regularCount; i++) {
-    const objId = i + 1;
-    rowToObjectId[i] = objId;
-    objects.set(objId, {
-      objectId: objId,
-      meshKey: 'mesh0',
-      materialKey: 'm0',
-      meshId,
-      materialId: matId,
-      submeshStart: 0,
-      layerMask: 0xffff_ffff,
-      objFlags: OBJ_FLAG_VISIBLE | OBJ_FLAG_CAST_SHADOW,
-      queue: CLUSTER_LOD_OPAQUE_QUEUE,
-      baseQueue: 2000,
-      skinned: false,
-      skinSlot: 0,
-      localBoundsMin: [-0.5, -0.5, -0.5],
-      localBoundsMax: [0.5, 0.5, 0.5],
-      world,
-      offset: 0,
-    } as unknown as DirectRowIndirectObjectInfo);
-  }
-  return { meshesById, materialsByKey, materialsById, materialMetaById, rowToObjectId, objects };
-}
+import {
+  createMockVsmAssetEnv,
+  makeMockCamera,
+  makeMockCasterFixtures,
+} from './virtual-shadow-map-fixtures.js';
 
 function makeMinimalSingleClusterAsset(): ClusterLodAssetTables {
   const clustersBytes = new Uint8Array(CLUSTER_LOD_CLUSTER_STRIDE_BYTES);
@@ -933,6 +810,44 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
     }
   });
 
+  it.each([
+    'replace',
+    'disable',
+    'discard',
+  ] as const)('retires an aborted pool according to submitted views (%s)', async (mode) => {
+    const { env, vsm, fix, input, clusterController } = makeClusterWindowFixture(2);
+    const completions: (() => void)[] = [];
+    env.kernel.onSubmittedWorkDone = () => new Promise<void>((done) => completions.push(done));
+    try {
+      const row = fix.objects.get(1);
+      if (!row) throw new Error('Missing static caster');
+      fix.objects.set(1, { ...row, objFlags: row.objFlags | OBJ_FLAG_STATIC });
+      const regular = { ...input, clusterConfig: resolveClusterLodConfig(false) };
+      vsm.beginFrameBatch();
+      const view = vsm.prepareFrame(regular);
+      if (!view?.staticDepthPoolBuffer) throw new Error('Expected separate static depth');
+      const buffers = [view.depthPoolBuffer, view.staticDepthPoolBuffer, view.windowsBuffer];
+      if (mode === 'discard') vsm.discardPreparedFrame();
+      else vsm.commitPreparedFrame();
+      vsm.abortFrameBatch();
+      expect(vsm.diagnostics?.committedSubmissionSerial).toBe(0);
+
+      const next = vsm.prepareFrame({
+        ...regular,
+        options: { enabled: mode !== 'disable', maxPhysicalPages: 128 },
+      });
+      expect(!!next).toBe(mode !== 'disable');
+      for (const id of buffers) expect(env.liveBuffers.has(id)).toBe(mode !== 'discard');
+      for (const done of completions) done();
+      await Promise.resolve();
+      for (const id of buffers) expect(env.destroyed.filter((b) => b === id)).toHaveLength(1);
+      if (next) expect(env.liveBuffers.has(next.depthPoolBuffer)).toBe(true);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
   it('invalidates both sides of mixed cluster admission without losing unrelated pages', () => {
     const { input, fix, vsm, clusterController } = makeClusterWindowFixture(5);
     const prepare = (ids: number[], target = 3) => {
@@ -961,15 +876,29 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
     expect(next.invalidationReasons).toEqual(['bounds-update']);
     expect(next.invalidRectCount).toBe(6);
     vsm.discardPreparedFrame();
+    // A rejected first view leaves both footprints dirty without changing the pool.
+    vsm.beginFrameBatch();
+    expect(prepare(swapped).invalidRectCount).toBe(6);
+    vsm.discardPreparedFrame();
+    vsm.abortFrameBatch();
     vsm.beginFrameBatch();
     expect(prepare(swapped).invalidRectCount).toBe(6);
     vsm.commitPreparedFrame();
     expect(prepare(swapped).invalidRectCount).toBe(0);
     vsm.commitPreparedFrame();
     vsm.abortFrameBatch();
-    expect(prepare(swapped).invalidRectCount).toBe(6);
+    // Both submitted views may have changed the pages. Rebuild once, then keep local updates.
+    const retry = prepare(swapped);
+    expect(retry.fullLayerInvalidated).toBe(true);
+    expect(retry.resetReason).toBe('manual-invalidation');
+    expect(retry.invalidRectCount).toBe(0);
     vsm.commitPreparedFrame();
-    expect(prepare(swapped).invalidRectCount).toBe(0);
+    expect(prepare(swapped)).toMatchObject({ cacheMode: 'cached', invalidRectCount: 0 });
+    vsm.commitPreparedFrame();
+
+    expect(prepare([1, 2, 3, 4]).invalidRectCount).toBe(6);
+    vsm.commitPreparedFrame();
+    expect(prepare(swapped).invalidRectCount).toBe(6);
     vsm.commitPreparedFrame();
 
     // A missing outgoing row has no safe footprint. A changed projection
@@ -1197,7 +1126,61 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
     expect(prepare()).toEqual(full);
   });
 
-  it('retries a failed caster upload even if the caller commits the frame', () => {
+  it('keeps submitted work slices alive across a discarded partial replacement', async () => {
+    const { env, vsm, input, fix, clusterController } = makeClusterWindowFixture(33);
+    const completions: (() => void)[] = [];
+    env.kernel.onSubmittedWorkDone = () => new Promise<void>((done) => completions.push(done));
+    const prepare = (count: number) => {
+      const plan = vsm.prepareFrame({
+        ...input,
+        options: {
+          enabled: true,
+          firstLevelExtent: 32,
+          maxPhysicalPages: 256,
+          maxRasterWindows: 4,
+        },
+        clusterConfig: resolveClusterLodConfig(false),
+        rowToObjectId: fix.rowToObjectId.subarray(0, count),
+      });
+      if (!plan) throw new Error('Missing shadow plan');
+      return plan;
+    };
+    try {
+      const first = prepare(4);
+      vsm.commitPreparedFrame();
+      const partial = prepare(17);
+      expect(partial.regularCastersBuffer).not.toBe(first.regularCastersBuffer);
+      expect(partial.rasterDrawsBuffer).toBe(first.rasterDrawsBuffer);
+      vsm.discardPreparedFrame();
+      // A resize replaces both the unsubmitted caster slice and the inherited raster slice.
+      const before = new Set(env.liveBuffers.keys());
+      const wait = env.kernel.onSubmittedWorkDone;
+      const unavailable = new Error('Completion unavailable');
+      env.kernel.onSubmittedWorkDone = () => {
+        throw unavailable;
+      };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        expect(() => prepare(33)).toThrow(unavailable);
+        expect(new Set(env.liveBuffers.keys())).toEqual(before);
+      }
+      env.kernel.onSubmittedWorkDone = wait;
+      const retry = prepare(33);
+      expect(retry.rasterDrawsBuffer).not.toBe(first.rasterDrawsBuffer);
+      expect(env.liveBuffers.has(partial.regularCastersBuffer)).toBe(false);
+      expect(env.liveBuffers.has(first.regularCastersBuffer)).toBe(true);
+      expect(env.liveBuffers.has(first.rasterDrawsBuffer)).toBe(true);
+      for (const done of completions) done();
+      await Promise.resolve();
+      expect(env.liveBuffers.has(first.regularCastersBuffer)).toBe(false);
+      expect(env.liveBuffers.has(first.rasterDrawsBuffer)).toBe(false);
+      expect(env.liveBuffers.has(retry.rasterDrawsBuffer)).toBe(true);
+    } finally {
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  it('rejects a failed caster upload and retries even after an erroneous commit', () => {
     const { env, input, fix, vsm } = makeClusterWindowFixture(1);
     const regular = { ...input, clusterConfig: resolveClusterLodConfig(undefined) };
     const first = vsm.prepareFrame(regular);
@@ -1215,11 +1198,21 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
       }
       return write(id, offset, data);
     };
-    for (let i = 0; i < 3; i++) {
+    expect(vsm.prepareFrame(regular)).toBeUndefined();
+    expect(vsm.currentPlan).toBeUndefined();
+    expect(vsm.diagnostics?.fallbackReason).toBe('resource-allocation-failed');
+    vsm.commitPreparedFrame();
+    expect(vsm.diagnostics?.committedSubmissionSerial).toBe(1);
+    // A retry must repack the current bounds even if the caller moves the same object again.
+    world[12] = 2;
+    for (let i = 0; i < 2; i++) {
       expect(vsm.prepareFrame(regular)?.active).toBe(true);
       vsm.commitPreparedFrame();
     }
     expect(attempts).toBe(2);
+    const bytes = env.writes.get(first.regularCastersBuffer);
+    if (!bytes) throw new Error('Missing uploaded bounds');
+    expect(new Float32Array(bytes.buffer, bytes.byteOffset, 1)[0]).toBe(1.5);
   });
 
   it('filters non-shadow material edits, isolates CSM shadow trackers, and hooks clear + masked objAlphaMul', () => {

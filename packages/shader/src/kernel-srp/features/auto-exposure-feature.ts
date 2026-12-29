@@ -31,12 +31,19 @@ const GPU_TEX_TEXTURE_BINDING = 0x04;
 const GPU_TEX_RENDER_ATTACHMENT = 0x10;
 
 export const AUTO_EXPOSURE_STATE_BUFFER_BYTES = 256;
-export const AUTO_EXPOSURE_HISTOGRAM_BYTES = 256 * 4;
+// Atomic compute stores the low and carry words. Raster packs four u32 bins per texel.
+const HISTOGRAM_BINS = 64;
+const RASTER_HISTOGRAM_WIDTH = HISTOGRAM_BINS / 4;
+export const AUTO_EXPOSURE_HISTOGRAM_BYTES = HISTOGRAM_BINS * 2 * Uint32Array.BYTES_PER_ELEMENT;
+export const AUTO_EXPOSURE_RASTER_HISTOGRAM_BYTES = HISTOGRAM_BINS * Uint32Array.BYTES_PER_ELEMENT;
 export const AUTO_EXPOSURE_PARAMS_BYTES = 48;
+
 /** Standard 18% middle-grey anchor (aligned with UE 5.9.0 `PostProcessEyeAdaptation.cpp` `kMiddleGrey = 0.18f`). */
-export const AUTO_EXPOSURE_MIDDLE_GREY = 0.18;
 /** Default exposure compensation bias in EV (aligned with UE 5.9.0 `r.DefaultFeature.AutoExposure.Bias = 1.0f`). */
-export const AUTO_EXPOSURE_DEFAULT_BIAS_EV = 1.0;
+import { AUTO_EXPOSURE_DEFAULT_BIAS_EV, AUTO_EXPOSURE_MIDDLE_GREY } from '../feature-keys.js';
+
+export { AUTO_EXPOSURE_DEFAULT_BIAS_EV, AUTO_EXPOSURE_MIDDLE_GREY };
+
 const AUTO_EXPOSURE_CANDIDATE_EXTRA_SLOT = 'auto-exposure-candidate';
 
 export { AUTO_EXPOSURE_CANDIDATE_EXTRA_SLOT as AUTO_EXPOSURE_CANDIDATE_EXTRA_KEY };
@@ -140,6 +147,7 @@ interface AutoExposureMutableState {
   activeCandidateBuf: BufferId;
   generation: number;
   lastViewKey: string;
+  pendingViewKey: string;
   hasCommitted: boolean;
   lastMode: KernelStandardAutoExposureMode;
   lastCompEv: number;
@@ -335,6 +343,7 @@ function resolveAutoConfig(
   const mode: KernelStandardAutoExposureMode = cfg.mode ?? camAe?.mode ?? 'manual';
   const defaultCompEv = mode === 'auto' ? AUTO_EXPOSURE_DEFAULT_BIAS_EV : 0;
   const range = cfg.rangeEv ?? camAe?.rangeEv ?? [-8, 8];
+  const fallback = cfg.fallback ?? camAe?.fallback ?? 1;
   const rates = cfg.rates ?? camAe?.rates ?? [3, 1];
   return {
     mode,
@@ -343,7 +352,7 @@ function resolveAutoConfig(
     rangeMax: range[1],
     upRate: rates[0],
     downRate: rates[1],
-    fallback: Math.max(1e-4, cfg.fallback ?? camAe?.fallback ?? 1.0),
+    fallback: Number.isFinite(fallback) && fallback > 0 ? fallback : 1,
   };
 }
 
@@ -352,11 +361,8 @@ function writeMeterUniforms(
   frame: KernelStandardPipelineFrame,
   resolved: ResolvedAutoExposureConfig,
 ): void {
-  const viewKey = `${frame.width}x${frame.height}:${resolved.fallback}:1`;
-  if (viewKey !== state.lastViewKey) {
-    state.lastViewKey = viewKey;
-    state.generation += 1;
-  }
+  const viewKey = `${frame.camera.viewHistoryKey ?? 'default'}:${frame.camera.historyVersion ?? 0}:${frame.width}x${frame.height}:${resolved.fallback}`;
+  state.pendingViewKey = viewKey;
   const f = state.meterF32;
   f[0] = resolved.compEv;
   f[1] = resolved.rangeMin;
@@ -365,7 +371,7 @@ function writeMeterUniforms(
   f[4] = resolved.downRate;
   f[5] = Math.max(0, frame.deltaSeconds ?? 1 / 60);
   f[6] = resolved.fallback;
-  f[7] = state.generation;
+  f[7] = state.generation + Number(viewKey !== state.lastViewKey);
   f[8] = 1;
   f[9] =
     frame.oneOverPreExposure !== undefined &&
@@ -373,7 +379,7 @@ function writeMeterUniforms(
     frame.oneOverPreExposure > 0
       ? frame.oneOverPreExposure
       : 1.0;
-  f[10] = 0;
+  f[10] = frame.camera.skipTemporal === true ? 1 : 0;
   f[11] = 0;
 }
 
@@ -385,13 +391,6 @@ function recordResolvedInspection(
   state.lastCompEv = resolved.compEv;
   state.lastRangeEv = [resolved.rangeMin, resolved.rangeMax];
   state.lastRates = [resolved.upRate, resolved.downRate];
-}
-
-function syncParity(state: AutoExposureMutableState): void {
-  if (state.pendingFlip) {
-    state.parity = state.parity === 0 ? 1 : 0;
-    state.pendingFlip = false;
-  }
 }
 
 function importStateHandles(
@@ -408,12 +407,10 @@ function importStateHandles(
   KernelError
 > {
   const readRes = builder.importBuffer(`${name}.state-read`, () => {
-    syncParity(state);
     return stateBufs[state.parity];
   });
   if (!readRes.ok) return readRes;
   const writeRes = builder.importBuffer(`${name}.state-write`, (frame) => {
-    syncParity(state);
     const isAuto = resolveAutoConfig(state.cfg, frame).mode !== 'manual';
     return isAuto ? stateBufs[state.parity === 0 ? 1 : 0] : neutralBuf;
   });
@@ -473,7 +470,6 @@ function installComputePath(
     bufferReads: [stateReadHandle],
     bufferWrites: [histBufHandleRes.value, stateWriteHandle],
     prepare(frame, res) {
-      syncParity(state);
       const resolved = resolveAutoConfig(state.cfg, frame);
       recordResolvedInspection(state, resolved);
       isAutoThisFrame = resolved.mode !== 'manual';
@@ -493,7 +489,6 @@ function installComputePath(
       const writeState = compute.stateBufs[state.parity === 0 ? 1 : 0];
       state.activeCandidateBuf = writeState;
       state.pendingFlip = true;
-      state.hasCommitted = true;
 
       clearBg = res.beginBindingSet().bindBuffer(1, compute.histBuf).finish();
 
@@ -511,7 +506,7 @@ function installComputePath(
         .bindBuffer(4, compute.paramBuf)
         .finish();
     },
-    encode(pass) {
+    encode(pass, frame) {
       if (!isAutoThisFrame || clearBg === 0 || histBg === 0 || adaptBg === 0) return;
       pass.dispatch(compute.clearShader, clearBg, 0, 0, 1, 1, 1);
       pass.dispatch(
@@ -519,8 +514,9 @@ function installComputePath(
         histBg,
         0,
         0,
-        4,
-        8,
+        // 16x16 lanes, each owning 2x2 half-res samples (4x4 source pixels).
+        Math.ceil(frame.width / 64),
+        Math.ceil(frame.height / 64),
         1,
       );
       pass.dispatch(compute.adaptShader, adaptBg, 0, 0, 1, 1, 1);
@@ -553,7 +549,7 @@ function installRasterReductionPasses(
     const rowCount = rows[level] ?? 1;
     const levelTexRes = builder.createTexture(`${name}.hist-l${level}`, {
       format: 'rgba32uint',
-      width: 64,
+      width: RASTER_HISTOGRAM_WIDTH,
       height: rowCount,
     });
     if (!levelTexRes.ok) return levelTexRes;
@@ -585,8 +581,8 @@ function installRasterReductionPasses(
       },
       encode(pass) {
         if (!getActiveState().isAuto || levelBg === 0) return;
-        pass.setViewport(0, 0, 64, rowCount, 0, 1);
-        pass.setScissor(0, 0, 64, rowCount);
+        pass.setViewport(0, 0, RASTER_HISTOGRAM_WIDTH, rowCount, 0, 1);
+        pass.setScissor(0, 0, RASTER_HISTOGRAM_WIDTH, rowCount);
         pass.drawFullscreen(shader, levelBg);
       },
     });
@@ -642,7 +638,6 @@ function installRasterPath(
       { target: classifiedRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
     ],
     prepare(frame, res) {
-      syncParity(state);
       const resolved = resolveAutoConfig(state.cfg, frame);
       recordResolvedInspection(state, resolved);
       isAutoThisFrame = resolved.mode !== 'manual';
@@ -658,7 +653,6 @@ function installRasterPath(
 
       state.activeCandidateBuf = raster.stateBufs[state.parity === 0 ? 1 : 0];
       state.pendingFlip = true;
-      state.hasCommitted = true;
 
       const b = res.beginBindingSet();
       res.bindTexture(b, 0, activeSource);
@@ -767,6 +761,16 @@ function disposeAutoExposureResources(
   }
 }
 
+function resolveAutoExposureExecutionPath(
+  options: AutoExposureKernelFeatureOptions,
+): AutoExposureExecutionPath {
+  const useCompute =
+    options.supportsCompute !== false &&
+    (options.storageBuffersPerShaderStage ?? 8) >= MIN_COMPUTE_STORAGE_BUFFERS;
+  const rgba32floatRenderable = options.rgba32floatRenderable !== false;
+  return useCompute ? 'compute' : rgba32floatRenderable ? 'raster' : 'degraded';
+}
+
 export function createAutoExposureKernelFeature(
   assets: KernelOwnedAssetApi,
   options: AutoExposureKernelFeatureOptions = {},
@@ -774,16 +778,11 @@ export function createAutoExposureKernelFeature(
   const name = options.name ?? 'kernel.auto-exposure';
   const passPrefix = name === 'kernel.auto-exposure' ? 'auto-exposure-' : `${name}.`;
   const stage: KernelRenderFeatureStage = options.stage ?? 'after-motion-blur';
-  const useCompute =
-    options.supportsCompute !== false &&
-    (options.storageBuffersPerShaderStage ?? 8) >= MIN_COMPUTE_STORAGE_BUFFERS;
-  const rgba32floatRenderable = options.rgba32floatRenderable !== false;
-  const executionPath: AutoExposureExecutionPath = useCompute
-    ? 'compute'
-    : rgba32floatRenderable
-      ? 'raster'
-      : 'degraded';
-  const initialFallback = Math.max(1e-4, options.fallback ?? 1.0);
+  const executionPath = resolveAutoExposureExecutionPath(options);
+  const initialFallback =
+    options.fallback !== undefined && Number.isFinite(options.fallback) && options.fallback > 0
+      ? options.fallback
+      : 1;
 
   const neutralBufRes = assets.createBuffer(
     {
@@ -834,6 +833,7 @@ export function createAutoExposureKernelFeature(
     activeCandidateBuf: 0 as BufferId,
     generation: 1,
     lastViewKey: '',
+    pendingViewKey: '',
     hasCommitted: false,
     lastMode: options.mode ?? 'manual',
     lastCompEv:
@@ -872,6 +872,24 @@ export function createAutoExposureKernelFeature(
       'kernel.camera-post-effects',
       'kernel.post-scene-color-half',
     ],
+    // Resource resolution can run several times while recording one frame. Only
+    // an accepted submission makes its candidate available as adaptation history.
+    onFrameSubmitted() {
+      if (!state.pendingFlip) return;
+      state.parity = state.parity === 0 ? 1 : 0;
+      state.pendingFlip = false;
+      state.hasCommitted = true;
+      if (state.lastViewKey !== state.pendingViewKey) {
+        state.lastViewKey = state.pendingViewKey;
+        state.generation += 1;
+      }
+    },
+    onFrameDiscarded() {
+      if (!state.pendingFlip) return;
+      state.pendingFlip = false;
+      state.activeCandidateBuf =
+        state.hasCommitted && stateBufs !== undefined ? stateBufs[state.parity] : neutralBuf;
+    },
     autoExposureSource: {
       getReadStateBuffer,
       getMode: (cameraAutoMode?: string): string => state.cfg.mode ?? cameraAutoMode ?? 'manual',

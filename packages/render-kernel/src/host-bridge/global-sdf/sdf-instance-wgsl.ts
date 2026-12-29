@@ -1,4 +1,4 @@
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
+import { RENDER_SDF_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-sdf';
 
 /** The storage ABI stays 144 bytes for geometric collision scene-SDF composition. */
 export const SDF_INSTANCE_WORD_ACCESS_WGSL = `

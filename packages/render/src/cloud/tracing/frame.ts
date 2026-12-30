@@ -1,5 +1,5 @@
 import { type KernelStandardPipelineFrame, kernelMat4Invert } from '@forgeax/engine-render-kernel';
-import { isStandardCameraOrtho } from '@forgeax/engine-shader/kernel-srp';
+import { isStandardCameraOrtho } from '@forgeax/engine-shader/kernel-frame';
 import type { CloudKernelLayer } from '../kernel-types';
 import { cloudRayBudget, cloudTraceControls } from './policy';
 import type { CloudExtent, CloudViewLayout } from './view';
@@ -238,7 +238,7 @@ export class CloudFrameUniform {
       +reflection,
     );
 
-    // VolumetricRenderTarget.cpp:688-695 uses the *reconstruction* downsample
+    // uses the *reconstruction* downsample
     // factor for the projection center, including the 4x4 pattern in mode 2.
     const center = mode === 0 ? 1 : 0.5;
     this.row(

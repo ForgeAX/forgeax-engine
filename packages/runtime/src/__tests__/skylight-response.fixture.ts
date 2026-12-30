@@ -94,7 +94,7 @@ export function responseWorld(source: EnvironmentSource, rotation = 0) {
         component: Skylight,
         data: {
           intensity: 1,
-          rotation: [0, Math.sin(rotation / 2), 0, Math.cos(rotation / 2)],
+          sourceCubemapAngle: (rotation * 180) / Math.PI,
           ...(source === 'panorama' || source === 'studio'
             ? {
                 equirect: testAssets(world)

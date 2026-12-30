@@ -134,7 +134,7 @@ export async function verifyAdaptiveDrs(
           (shader) =>
             shader.stage === 'fragment' &&
             (shader.source?.includes('struct TaaUniform') === true ||
-              shader.source?.includes('struct TsrUniform') === true),
+              shader.source?.includes('struct TemporalUpscalerUniform') === true),
         ),
       );
     const taa = kernelTaa;

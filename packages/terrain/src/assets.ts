@@ -23,7 +23,7 @@ import { terrainDerivedClosureFailure } from './closure.js';
 import { buildTerrainAssets } from './cook.js';
 import { encodeTerrainHeight, terrainHeightAtlas, terrainHeightMipOffset } from './height-atlas.js';
 import { terrainHeightBounds } from './height-bounds.js';
-import { terrainSampleHeight } from './query.js';
+import { terrainHeightfield, terrainSampleHeight } from './query.js';
 import { terrainDerivedLayoutValid, validateTerrain } from './validation.js';
 
 /** Author data can create a Terrain directly; the runtime owns its derived closure. */
@@ -737,6 +737,7 @@ export function installTerrainAssetHooks(): void {
       ),
     getRuntimeBuilder: (decoder) => getTerrainRuntimeBuilder(decoder),
     validatePublicationClosure: validateTerrainPublicationClosure,
+    buildHeightfield: (asset) => terrainHeightfield(asset as TerrainAsset),
   });
 }
 
@@ -748,10 +749,12 @@ export function createTerrainContribution(
   builder: TerrainOutputsBuilder = buildTerrainAssets,
 ): AssetDecoderContribution<TerrainAsset, 'terrain'> {
   installTerrainAssetHooks();
+  if (builder === buildTerrainAssets) return terrainContribution;
   const decoder: AssetDecoder<TerrainAsset> & {
     readonly [TERRAIN_RUNTIME_BUILDER]: TerrainOutputsBuilder;
   } = {
     ...baseTerrainContribution.decoder,
+    onInstall: installTerrainAssetHooks,
     [TERRAIN_RUNTIME_BUILDER]: builder,
   };
   return {
@@ -766,6 +769,7 @@ export const terrainContribution: AssetDecoderContribution<TerrainAsset, 'terrai
   consumer: baseTerrainContribution.consumer,
   decoder: {
     ...baseTerrainContribution.decoder,
+    onInstall: installTerrainAssetHooks,
     async decode(input) {
       installTerrainAssetHooks();
       return baseTerrainContribution.decoder.decode(input);

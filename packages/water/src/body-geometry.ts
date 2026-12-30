@@ -1,14 +1,8 @@
-// ForgeaX TypeScript implementation of WaterBody geometry generation:
-//   - WaterBody (river) (WaterBodyRiverComponent.cpp:93-343, 479-581)
-//   - WaterBody (lake) (WaterBodyLakeComponent.cpp:50-176, 262-275)
-//   - WaterBody (ocean) (WaterBodyOceanComponent.cpp:66-79, 144-452, 512-521)
-//   - WaterBody (custom) (WaterBodyCustomComponent.h:21-25, .cpp:31-140)
-//   - WaterUtils::PackFlowData (WaterUtils.cpp:14-18, 171-183)
-//   - ULakeCollisionComponent::UpdateBodySetup (LakeCollisionComponent.cpp:358-443)
-//   - polygon offset (PolygonOffsetUtils.cpp:90-180)
+// Water body surface, WaterInfo rasterization, dilation, and collision geometry builders
+// for river, lake, ocean, and custom water bodies.
 //
 // Coordinate & Unit System:
-//   - ForgeaX right-handed Y-up (+X right, +Y up, -Z forward), SI meters (m) and m/s.
+//   - ForgeAX right-handed Y-up (+X right, +Y up, -Z forward), SI meters (m) and m/s.
 
 import {
   meshAttributeWindow,
@@ -42,9 +36,9 @@ import {
 import {
   type CompiledWaterSpline,
   compileWaterSpline,
-  UE_KINDA_SMALL_NUMBER,
-  UE_SMALL_NUMBER,
   vec3SafeNormal,
+  WATER_COARSE_EPSILON,
+  WATER_EPSILON,
   WATER_PLANAR_SPLINE_POLYLINE_MAX_ERROR_M,
   WATER_RIVER_SPLINE_POLYLINE_MAX_ERROR_M,
   WATER_SPLINE_RESAMPLE_MAX_DISTANCE_M,
@@ -62,27 +56,24 @@ import {
 import { freezeVec2, freezeVec3, projectWorldBox8Corners } from './internal-math.js';
 import { firstRingCrossing } from './polygon.js';
 
-/** r.Water.MaxFlowVelocity = 1024.0f cm/s -> 10.24 m/s (WaterUtils.cpp:14-18). */
+/** Maximum representable flow speed in normalized vertex/texture flow packing (m/s). */
 export const WATER_MAX_FLOW_VELOCITY_MPS = 10.24;
 
-/** WaterBody (ocean)::OceanExtents = (51200, 51200) cm -> [512, 512] m (WaterBodyOceanComponent.cpp:42). */
+/** Default horizontal ocean surface extent in meters [spanX, spanZ]. */
 export const WATER_OCEAN_DEFAULT_EXTENT_M: Vec2 = Object.freeze([512.0, 512.0]);
 
-/**
- * WaterBody (ocean)::CollisionExtents = (50000, 50000, 10000) cm -> [500, 100, 500] m
- * in ForgeaX Y-up (X=500 m, Y=100 m vertical half-extent, Z=500 m) (WaterBodyOceanComponent.cpp:41).
- */
+/** Default ocean collision volume half-extents in ForgeAX Y-up meters [halfX, halfY, halfZ]. */
 export const WATER_OCEAN_DEFAULT_COLLISION_HALF_EXTENTS_M: Vec3 = Object.freeze([
   500.0, 100.0, 500.0,
 ]);
 
-/** IslandBounds.Expand(1.0 cm) -> 0.01 m (WaterBodyOceanComponent.cpp:231). */
+/** Safety margin (m) padding the interior island bounding box before surrounding ocean quad layout. */
 export const WATER_OCEAN_ISLAND_BOUNDS_EXPAND_M = 0.01;
 
-/** PolygonsOffset MiterLimit = 2.0 (WaterBodyLakeComponent.cpp:115, WaterBodyOceanComponent.cpp:405). */
+/** Miter limit applied during 2D polygon outward offsetting. */
 export const WATER_POLYGON_OFFSET_MITER_LIMIT = 2.0;
 
-/** Default longitudinal slice subdivisions per USplineMeshComponent river segment. */
+/** Default longitudinal slice subdivisions per river spline segment mesh. */
 const DEFAULT_RIVER_SEGMENT_SLICES = 16;
 const TWO_PI = Math.PI * 2.0;
 const CLIPPER_INT_RANGE = 1e9;
@@ -161,19 +152,16 @@ function freezeBounds(minM: Vec3, maxM: Vec3): WaterBodyBounds3D {
   return Object.freeze({ minM, maxM });
 }
 
-/**
- * WaterBody (ocean)::SetHeightOffset clamps via FMath::Max(0.0f, InHeightOffset)
- * (WaterBodyOceanComponent.cpp:66-69).
- */
+/** Clamps an optional ocean flood height offset to a non-negative finite elevation in meters. */
 export function clampOceanHeightOffsetM(heightOffsetM: number | undefined): number {
   const value = Number(heightOffsetM ?? 0.0);
   return Number.isFinite(value) ? Math.max(0.0, value) : 0.0;
 }
 
 /**
- * WaterUtils::PackFlowData (WaterUtils.cpp:171-183):
- *   Result.X = Clamp(VelocityMagnitude / MaxVelocity, 0, 1)
- *   Result.Y = Clamp(DirectionAngle / TWO_PI, 0, 1)
+ * Encodes horizontal polar flow speed and direction into normalized [0, 1] RGBA channels:
+ *   R = clamp(speed / maxSpeed, 0, 1)
+ *   G = clamp(angle / 2pi, 0, 1)
  */
 export function packWaterFlowData(
   velocityMagnitudeMps: number,
@@ -187,8 +175,8 @@ export function packWaterFlowData(
 }
 
 /**
- * Flow direction & speed packing from AddVerticesForRiverSplineStep (WaterBodyRiverComponent.cpp:112-140).
- * In ForgeaX RH Y-up horizontal (X, Z) plane, heading angle is atan2(tangent.z, tangent.x)
+ * Packs river tangent heading and signed scalar flow speed into vertex color channels.
+ * In ForgeAX RH Y-up horizontal (X, Z) plane, heading angle is atan2(tangent.z, tangent.x)
  * so (cos(angle), 0, sin(angle)) reconstructs the horizontal flow direction vector.
  */
 export function computeRiverFlowColor(
@@ -430,10 +418,10 @@ function collectPolyTreeGeneralPolygons(
 }
 
 /**
- * Implementation of polygon offset (PolygonOffsetUtils.cpp:90-180):
+ * Offsets one or more 2D polygons outward using miter-limited square joins:
  *   - Normalizes coordinates against padded bounds to preserve sub-millimeter precision far from origin;
- *   - Runs Clipper2 ClipperOffset with JoinType.Square, EndType.Polygon, and MiterLimit = 2.0;
- *   - Extracts full PolyTree64 hierarchy so multi-component dilated polygons and interior holes are preserved.
+ *   - Executes Clipper2 ClipperOffset with JoinType.Square, EndType.Polygon, and configurable miter limit;
+ *   - Extracts the full PolyTree64 hierarchy so multi-component dilated polygons and interior holes remain intact.
  */
 export function offsetGeneralPolygons2D(
   offsetM: number,
@@ -451,7 +439,7 @@ export function offsetGeneralPolygons2D(
   const padMinZ = bounds.minZ - expand;
   const spanX = bounds.maxX + expand - padMinX;
   const spanZ = bounds.maxZ + expand - padMinZ;
-  const inputRange = Math.max(UE_SMALL_NUMBER, Math.max(spanX, spanZ));
+  const inputRange = Math.max(WATER_EPSILON, Math.max(spanX, spanZ));
   const invRange = 1.0 / inputRange;
 
   const paths: Paths64 = [];
@@ -500,7 +488,7 @@ function clipGeneralPolygonDifference2D(
   const minX = bounds.minX - pad;
   const minZ = bounds.minZ - pad;
   const inputRange = Math.max(
-    UE_SMALL_NUMBER,
+    WATER_EPSILON,
     Math.max(bounds.maxX + pad - minX, bounds.maxZ + pad - minZ),
   );
   const invRange = 1.0 / inputRange;
@@ -532,8 +520,8 @@ export function triangulateGeneralPolygons2D(
 ): Result<MeshAsset, WaterError> {
   const acc = createAccumulator();
   const bounds = computePolygonsBounds2D(polygons);
-  const spanX = Math.max(UE_SMALL_NUMBER, bounds.maxX - bounds.minX);
-  const spanZ = Math.max(UE_SMALL_NUMBER, bounds.maxZ - bounds.minZ);
+  const spanX = Math.max(WATER_EPSILON, bounds.maxX - bounds.minX);
+  const spanZ = Math.max(WATER_EPSILON, bounds.maxZ - bounds.minZ);
   const centerX = 0.5 * (bounds.minX + bounds.maxX);
   const centerZ = 0.5 * (bounds.minZ + bounds.maxZ);
 
@@ -606,13 +594,13 @@ export function triangulateGeneralPolygons2D(
 type RiverBoundaryEdge = 'start' | 'end';
 
 /**
- * 1:1 translation of AddVerticesForRiverSplineStep (WaterBodyRiverComponent.cpp:93-212):
- *   - Uses quaternion cross-section frame (GetRightVectorAtSplineInputKey / GetUpVectorAtSplineInputKey)
- *     so 90-degree vertical waterfalls never collapse to zero width and banked roll is preserved;
- *   - Projects OutwardDistance.Y = 0 (WaterBodyRiverComponent.cpp:117);
- *   - Appends 2-vertex flow-colored ribbon to OutMesh (WaterInfoMesh);
- *   - Appends hollow 4-vertex left/right exterior dilated border bands (+ center quad at step 0)
- *     to OutDilatedMesh without covering the interior river channel.
+ * Appends one cross-section step along a river spline:
+ *   - Evaluates the quaternion-based cross-section frame so steep drops never collapse to zero width
+ *     and banked roll is preserved;
+ *   - Projects horizontal bank half-width onto the XZ plane;
+ *   - Appends a 2-vertex flow-colored ribbon to `outMesh` (WaterInfo mesh);
+ *   - Appends hollow 4-vertex left/right exterior dilated border bands (+ center cap at step 0)
+ *     to `outDilatedMesh` without covering the interior river channel.
  */
 function addVerticesForRiverSplineStep(
   stepIndex: number,
@@ -628,7 +616,7 @@ function addVerticesForRiverSplineStep(
   const key = spline.getInputKeyValueAtDistanceAlongSpline(distanceAlongSplineM);
   const rawDir = spline.getDirectionAtSplineInputKey(key);
   const hasDir =
-    rawDir[0] * rawDir[0] + rawDir[1] * rawDir[1] + rawDir[2] * rawDir[2] > UE_SMALL_NUMBER;
+    rawDir[0] * rawDir[0] + rawDir[1] * rawDir[1] + rawDir[2] * rawDir[2] > WATER_EPSILON;
   const quat = spline.getQuaternionAtSplineInputKey(key);
   const right: Vec3 = hasDir ? waterQuaternionRight(quat) : [0, 0, 0];
   const direction: Vec3 = hasDir ? rawDir : [0, 0, 0];
@@ -637,7 +625,7 @@ function addVerticesForRiverSplineStep(
   const halfWidthM = Math.max(0.0, spline.getRiverWidthAtSplineInputKey(key) * 0.5);
   const velocityMps = spline.getWaterVelocityScalarAtSplineInputKey(key);
 
-  // WaterBodyRiverComponent.cpp:115-117: OutwardDistance.Z = 0 (Y = 0 in ForgeaX Y-up).
+  // Horizontal cross-section offset in ForgeAX Y-up (zero vertical component for flat bank edges).
   const outwardX = right[0] * halfWidthM;
   const outwardZ = right[2] * halfWidthM;
 
@@ -649,20 +637,20 @@ function addVerticesForRiverSplineStep(
     relativeYawRadians,
     maxFlowVelocityMps,
   );
-  const vCoord = splineLengthM > UE_SMALL_NUMBER ? distanceAlongSplineM / splineLengthM : 0.0;
+  const vCoord = splineLengthM > WATER_EPSILON ? distanceAlongSplineM / splineLengthM : 0.0;
   const upNormal: Vec3 = [0, 1, 0];
 
-  // Non-dilated river segment geometry (WaterBodyRiverComponent.cpp:146-170):
+  // Primary river channel ribbon:
   const baseIndex = outMesh.positions.length / 3;
   appendVertex(outMesh, leftPos, upNormal, freezeVec2(0.0, vCoord), flowColor);
   appendVertex(outMesh, rightPos, upNormal, freezeVec2(1.0, vCoord), flowColor);
   if (baseIndex !== 0) {
-    // +Y CCW winding in ForgeaX RH Y-up: (L_prev, R_prev, R_cur) & (L_prev, R_cur, L_cur).
+    // +Y CCW winding in ForgeAX RH Y-up: (L_prev, R_prev, R_cur) & (L_prev, R_cur, L_cur).
     outMesh.indices.push(baseIndex - 2, baseIndex - 1, baseIndex + 1);
     outMesh.indices.push(baseIndex - 2, baseIndex + 1, baseIndex);
   }
 
-  // Hollow dilated exterior skirt geometry (WaterBodyRiverComponent.cpp:172-211):
+  // Hollow dilated exterior skirt bands:
   if (shapeDilationM > 0.0 && outDilatedMesh) {
     const dilationX = right[0] * shapeDilationM;
     const dilationZ = right[2] * shapeDilationM;
@@ -686,7 +674,7 @@ function addVerticesForRiverSplineStep(
     appendVertex(outDilatedMesh, dilatedRight, upNormal, freezeVec2(0.75, vCoord));
     appendVertex(outDilatedMesh, dilatedFarRight, upNormal, freezeVec2(1.0, vCoord));
 
-    // Starting dilated center cap quad (WaterBodyRiverComponent.cpp:196-200):
+    // Starting dilated center cap quad:
     if (stepIndex === 0) {
       outDilatedMesh.indices.push(
         dilatedBase - 3,
@@ -698,7 +686,7 @@ function addVerticesForRiverSplineStep(
       );
     }
     if (dilatedBase !== 0) {
-      // Left exterior dilation quad (WaterBodyRiverComponent.cpp:204-206):
+      // Left exterior dilation quad:
       outDilatedMesh.indices.push(
         dilatedBase - 4,
         dilatedBase - 3,
@@ -707,7 +695,7 @@ function addVerticesForRiverSplineStep(
         dilatedBase + 1,
         dilatedBase,
       );
-      // Right exterior dilation quad (WaterBodyRiverComponent.cpp:208-210):
+      // Right exterior dilation quad:
       outDilatedMesh.indices.push(
         dilatedBase - 2,
         dilatedBase - 1,
@@ -723,9 +711,9 @@ function addVerticesForRiverSplineStep(
 }
 
 /**
- * 1:1 translation of AddTerminalVerticesForRiverSpline (WaterBodyRiverComponent.cpp:219-285):
- *   - Start edge pushes 4 vertices backward (-TangentialOffset, Y=0);
- *   - End edge pushes 4 vertices forward (+TangentialOffset, Y=0) and emits 3 end-cap quads.
+ * Emits dilated start/end terminal skirt rows along the river spline tangent:
+ *   - Start edge offsets 4 vertices backward along the horizontal tangent;
+ *   - End edge offsets 4 vertices forward and closes the skirt with 3 end-cap quads.
  */
 function addTerminalVerticesForRiverSpline(
   edge: RiverBoundaryEdge,
@@ -737,7 +725,7 @@ function addTerminalVerticesForRiverSpline(
   const key = spline.getInputKeyValueAtDistanceAlongSpline(distanceAlongSplineM);
   const rawDir = spline.getDirectionAtSplineInputKey(key);
   const hasDir =
-    rawDir[0] * rawDir[0] + rawDir[1] * rawDir[1] + rawDir[2] * rawDir[2] > UE_SMALL_NUMBER;
+    rawDir[0] * rawDir[0] + rawDir[1] * rawDir[1] + rawDir[2] * rawDir[2] > WATER_EPSILON;
   const quat = spline.getQuaternionAtSplineInputKey(key);
   const right: Vec3 = hasDir ? waterQuaternionRight(quat) : [0, 0, 0];
   const direction: Vec3 = hasDir ? rawDir : [0, 0, 0];
@@ -780,7 +768,7 @@ function addTerminalVerticesForRiverSpline(
   appendVertex(outDilatedMesh, backRight, upNormal, freezeVec2(1.0, vCoord));
 
   if (edge === 'end') {
-    // 3 end-cap quads: left, center, right (WaterBodyRiverComponent.cpp:268-285)
+    // Emit left, center, and right closing quads along the downstream edge:
     outDilatedMesh.indices.push(
       baseIndex - 4,
       baseIndex - 3,
@@ -805,10 +793,9 @@ function addTerminalVerticesForRiverSpline(
 }
 
 /**
- * 1:1 cubic spline deformation for one visible River USplineMeshComponent segment
- * (WaterBodyRiverComponent.cpp:138-160, 479-581; WaterUtils.cpp:171-183 PackFlowData).
- * Encodes per-vertex polar flow speed & direction into COLOR_0 (ABI-6 tangent.xyz + tangent.w > 1.5)
- * so standalone non-QuadTree Rivers without WaterInfoTexture animate WaterRiverFlowmaps seamlessly.
+ * Builds the visible mesh and segmented convex prism collision hulls for one river spline segment.
+ * Encodes per-vertex polar flow speed & direction into COLOR_0 so standalone rivers without a
+ * WaterInfo texture can animate directional flow maps directly from vertex attributes.
  */
 function buildRiverSplineSegmentGeometry(
   spline: CompiledWaterSpline,
@@ -847,14 +834,14 @@ function buildRiverSplineSegmentGeometry(
     const alpha = slice / slices;
     const key = startKey + alpha * keySpan;
     const evalPt = spline.evaluateAtSplineInputKey(key);
-    const halfWidthM = Math.max(UE_KINDA_SMALL_NUMBER * 0.5, evalPt.widthM * 0.5);
-    const depthM = Math.max(UE_KINDA_SMALL_NUMBER, evalPt.depthM);
+    const halfWidthM = Math.max(WATER_COARSE_EPSILON * 0.5, evalPt.widthM * 0.5);
+    const depthM = Math.max(WATER_COARSE_EPSILON, evalPt.depthM);
 
     const hasEvalDir =
       evalPt.direction[0] * evalPt.direction[0] +
         evalPt.direction[1] * evalPt.direction[1] +
         evalPt.direction[2] * evalPt.direction[2] >
-      UE_SMALL_NUMBER;
+      WATER_EPSILON;
     const rightOffsetX = hasEvalDir ? evalPt.right[0] * halfWidthM : 0.0;
     const rightOffsetY = hasEvalDir ? evalPt.right[1] * halfWidthM : 0.0;
     const rightOffsetZ = hasEvalDir ? evalPt.right[2] * halfWidthM : 0.0;
@@ -891,7 +878,7 @@ function buildRiverSplineSegmentGeometry(
       evalPt.direction[0] * evalPt.direction[0] +
         evalPt.direction[1] * evalPt.direction[1] +
         evalPt.direction[2] * evalPt.direction[2] >
-      UE_SMALL_NUMBER
+      WATER_EPSILON
         ? evalPt.direction
         : forwardHint;
     const flowColor = computeRiverFlowColor(
@@ -922,7 +909,7 @@ function buildRiverSplineSegmentGeometry(
 
   const convexHulls: (readonly Vec3[])[] = [];
   const topCapIndices: (readonly number[])[] = [];
-  // Group sub-slices into convex frusta (matching Chaos::FConvex per-subsegment hulls, WaterBodyRiverComponent.cpp:563-577).
+  // Group longitudinal slices into 8-vertex hexahedral convex sub-volumes along the channel.
   const hullSteps = Math.min(slices, 4);
   for (let h = 0; h < hullSteps; h++) {
     const i0 = Math.floor((h * slices) / hullSteps);
@@ -1221,10 +1208,7 @@ function compileAndSampleRiverSpline(
   return ok({ spline, distancesM: polySample.distancesM });
 }
 
-/**
- * Implementation of WaterBody (river)::GenerateWaterBodyMesh + GenerateMeshes + CalcBounds
- * (WaterBodyRiverComponent.cpp:93-343, 479-581).
- */
+/** Generates visible segments, WaterInfo ribbons, dilated skirts, bounds, and collision descriptors for a river water body. */
 export function generateRiverWaterBodyGeometry(
   source: WaterBodySource | WaterBodyAsset,
   options: WaterBodyGeometryOptions = {},
@@ -1275,7 +1259,7 @@ export function generateRiverWaterBodyGeometry(
     maxZ,
   } = segsRes.value;
 
-  // WaterBody (river)::CalcBounds (WaterBodyRiverComponent.cpp:328-343):
+  // River local bounds expand downward by channel depth and upward by maximum wave offset.
   const maxWaveOffsetM = Math.max(
     0.0,
     options.maxWaveHeightM ?? source.maxWaveHeightOffsetM ?? 0.0,
@@ -1328,7 +1312,7 @@ function sampleClosedSplineRing2D(
 ): readonly Vec2[] {
   const polyVertices3D = spline.convertSplineToPolyLine(toleranceM * toleranceM);
   const rawRing: Vec2[] = [];
-  // Skip final vertex when coincident with vertex 0 (WaterBodyLakeComponent.cpp:67).
+  // Drop closing duplicate vertex when the sampled loop repeats vertex 0.
   const count = polyVertices3D.length > 1 ? polyVertices3D.length - 1 : polyVertices3D.length;
   for (let i = 0; i < count; i++) {
     const pt = requireWaterValue(polyVertices3D[i]);
@@ -1352,7 +1336,7 @@ function buildLakeDilatedInfoMesh(
   if (!(affectsWaterInfo && shapeDilationM > 0.0)) {
     return ok({ dilatedPolygons: Object.freeze([]) });
   }
-  // WaterBodyLakeComponent.cpp:110-130: PolygonsOffset(ShapeDilation / 2.f, { LakePoly }, ..., 2.0)
+  // Offset lake polygon outward by half the total dilation width with miter limit 2.0.
   const offsetPolys = offsetGeneralPolygons2D(
     shapeDilationM * 0.5,
     [lakePoly],
@@ -1381,7 +1365,7 @@ function buildLakeCollisionGeometry(
   },
   WaterError
 > {
-  // ULakeCollisionComponent::UpdateBodySetup (WaterBodyLakeComponent.cpp:262-274, LakeCollisionComponent.cpp:358-443):
+  // Extruded prism collision volume for closed lake polygons.
   const collisionEnabled =
     source.collision?.enabled === true ||
     (source.collision?.enabled === undefined && (source.collision?.channelDepthM ?? 0) > 0);
@@ -1398,10 +1382,10 @@ function buildLakeCollisionGeometry(
     holes: Object.freeze([]),
   });
   const depthM = Math.max(
-    UE_KINDA_SMALL_NUMBER,
+    WATER_COARSE_EPSILON,
     source.collision?.channelDepthM ??
       source.channelDepthM ??
-      Math.max(splineMaxDepthM, UE_KINDA_SMALL_NUMBER),
+      Math.max(splineMaxDepthM, WATER_COARSE_EPSILON),
   );
   const colHeightOffsetM = Number(source.collision?.collisionHeightOffsetM ?? 0.0);
   const minYM = surfaceYM - depthM;
@@ -1442,7 +1426,7 @@ function compileAndSampleLakePolygon(
     source.geometryCook?.splineToleranceM ??
     WATER_PLANAR_SPLINE_POLYLINE_MAX_ERROR_M;
   const cleanedRing = sampleClosedSplineRing2D(spline, maxErrorM);
-  if (cleanedRing.length < 3 || Math.abs(centeredSignedArea2D(cleanedRing)) <= UE_SMALL_NUMBER) {
+  if (cleanedRing.length < 3 || Math.abs(centeredSignedArea2D(cleanedRing)) <= WATER_EPSILON) {
     return geometryFailure('non-degenerate closed Lake polygon');
   }
   if (firstRingCrossing(cleanedRing) !== undefined) {
@@ -1459,11 +1443,11 @@ function compileAndSampleLakePolygon(
 }
 
 /**
- * Implementation of WaterBody (lake)::GenerateWaterBodyMesh + CalcBounds + ULakeCollisionComponent
- * (WaterBodyLakeComponent.cpp:50-176, 262-275; LakeCollisionComponent.cpp:358-443).
+ * Generates triangulated surface, dilated WaterInfo mesh, local bounds, and prism collision
+ * geometry for a closed lake water body.
  *
- * Strictly triangulates ONLY the Lake's own closed spline polygon (zero ExclusionVolumes / Island holes),
- * and iterates ALL positive-signed-area outer polygons produced by PolygonsOffset(ShapeDilation / 2).
+ * Triangulates only the lake's closed spline boundary (interior cutouts are handled via
+ * exclusion volumes) and keeps all positive-area offset components.
  */
 export function generateLakeWaterBodyGeometry(
   source: WaterBodySource | WaterBodyAsset,
@@ -1490,7 +1474,7 @@ export function generateLakeWaterBodyGeometry(
   );
   if (!dilatedRes.ok) return dilatedRes;
 
-  // WaterBody (lake)::CalcBounds (WaterBodyLakeComponent.cpp:165-176):
+  // Lake local bounds cover the spline/polygon horizontal footprint, channel depth, and max wave height.
   const splineBounds = spline.calcBounds();
   const polyBounds = computePolygonsBounds2D([lakePoly]);
   const maxWaveOffsetM = Math.max(
@@ -1547,9 +1531,9 @@ export function generateLakeWaterBodyGeometry(
 }
 
 /**
- * 1:1 translation of AddAABBQuadToDynamicMesh (WaterBodyOceanComponent.cpp:144-203).
- * Allocates missing corners in [A, B, C, D] and ONLY appends triangles when minX < maxX && minZ < maxZ,
- * smoothly skipping inverted quads when the island spline touches or extends outside OceanBounds.
+ * Appends an axis-aligned horizontal quad [minX..maxX, minZ..maxZ] to the ocean surface mesh,
+ * sharing already-allocated corner indices in `inOutVertices` and skipping degenerate or inverted
+ * quads when an island cutout touches or extends beyond the ocean rectangle.
  */
 function addAabbQuadToOceanAccumulator(
   acc: DynamicMeshAccumulator,
@@ -1601,7 +1585,7 @@ function addAabbQuadToOceanAccumulator(
     );
   }
 
-  // WaterBodyOceanComponent.cpp:194-200: skip triangles if island flipped min/max!
+  // Skip emitting triangles when min/max bounds are empty or inverted by an overhanging island.
   if (minX < maxX && minZ < maxZ) {
     const vertexA = inOutVertices[0];
     const vertexB = inOutVertices[1];
@@ -1694,7 +1678,7 @@ function extractOceanIslandPolygon(
     WATER_PLANAR_SPLINE_POLYLINE_MAX_ERROR_M;
   const polyVerts3D = spline.convertSplineToPolyLine(maxErrorM * maxErrorM);
 
-  // WaterBodyOceanComponent.cpp:223-231: IslandBounds initialized containing (0, 0) and expanded by 1 cm (0.01 m).
+  // Initialize island AABB around the local origin and pad by WATER_OCEAN_ISLAND_BOUNDS_EXPAND_M.
   let islandMinX = 0.0;
   let islandMinZ = 0.0;
   let islandMaxX = 0.0;
@@ -1709,10 +1693,7 @@ function extractOceanIslandPolygon(
     if (pt[2] > islandMaxZ) islandMaxZ = pt[2];
   }
   const cleanedIsland = stripDuplicateRingVertices(islandRaw);
-  if (
-    cleanedIsland.length < 3 ||
-    Math.abs(centeredSignedArea2D(cleanedIsland)) <= UE_SMALL_NUMBER
-  ) {
+  if (cleanedIsland.length < 3 || Math.abs(centeredSignedArea2D(cleanedIsland)) <= WATER_EPSILON) {
     return geometryFailure('non-degenerate Ocean central island spline');
   }
   if (firstRingCrossing(cleanedIsland) !== undefined) {
@@ -1812,7 +1793,7 @@ function appendOceanSurroundingQuads(
   const { spanX: oceanSpanX, spanZ: oceanSpanZ } = domain;
   const { islandMinX, islandMaxX, islandMinZ, islandMaxZ } = island;
 
-  // 8 surrounding AABB quads (WaterBodyOceanComponent.cpp:323-380):
+  // Tile the 8 rectangular ocean regions surrounding the island bounding box:
   const vertices: [number, number, number, number] = [-1, -1, islandBottomLeft, -1];
   // 1. Bottom-left quad
   addAabbQuadToOceanAccumulator(
@@ -2010,7 +1991,7 @@ function buildOceanDilatedInfoMesh(
   if (!(affectsWaterInfo && shapeDilationM > 0.0 && dilationSourcePolygons.length > 0)) {
     return { dilatedPolygons: Object.freeze([]) };
   }
-  // WaterBodyOceanComponent.cpp:400-419: PolygonsOffset(ShapeDilation / 2.f, { OceanPoly }, ..., 2.0)
+  // Offset ocean shoreline/boundary polygons outward by half the dilation width.
   const offsetPolys = offsetGeneralPolygons2D(
     shapeDilationM * 0.5,
     dilationSourcePolygons,
@@ -2085,7 +2066,7 @@ function computeOceanLocalBounds(
   source: WaterBodySource | WaterBodyAsset,
   options: WaterBodyGeometryOptions,
 ): WaterBodyBounds3D {
-  // WaterBody (ocean)::CalcBounds (WaterBodyOceanComponent.cpp:512-521) + OceanHeightOffset:
+  // Ocean local bounds encompass the ocean surface domain, channel depth, and maximum wave height.
   const maxWaveOffsetM = Math.max(
     0.0,
     options.maxWaveHeightM ?? source.maxWaveHeightOffsetM ?? 0.0,
@@ -2111,10 +2092,7 @@ function computeOceanLocalBounds(
   );
 }
 
-/**
- * Implementation of WaterBody (ocean)::GenerateWaterBodyMesh + SetHeightOffset + CalcBounds
- * (WaterBodyOceanComponent.cpp:66-79, 144-452, 512-521).
- */
+/** Generates visible surface, dilated WaterInfo mesh, local bounds, and collision descriptors for an ocean water body. */
 export function generateOceanWaterBodyGeometry(
   source: WaterBodySource | WaterBodyAsset,
   options: WaterBodyGeometryOptions = {},
@@ -2138,8 +2116,8 @@ export function generateOceanWaterBodyGeometry(
     maxX,
     minZ,
     maxZ,
-    spanX: Math.max(UE_SMALL_NUMBER, maxX - minX),
-    spanZ: Math.max(UE_SMALL_NUMBER, maxZ - minZ),
+    spanX: Math.max(WATER_EPSILON, maxX - minX),
+    spanZ: Math.max(WATER_EPSILON, maxZ - minZ),
     boundingRing: Object.freeze([
       freezeVec2(minX, minZ),
       freezeVec2(maxX, minZ),
@@ -2148,7 +2126,7 @@ export function generateOceanWaterBodyGeometry(
     ]),
   };
 
-  // WaterBodyOceanComponent.cpp:66-69: OceanHeightOffset = FMath::Max(0.0f, InHeightOffset).
+  // Clamp ocean flood height offset to a non-negative elevation above baseHeightM.
   const surfaceYM = (source.baseHeightM ?? 0.0) + clampOceanHeightOffsetM(source.heightOffsetM);
   const affectsWaterInfo = source.flags?.affectsWaterInfo !== false;
   const affectsWaterMesh = source.flags?.affectsWaterMesh !== false;
@@ -2257,10 +2235,7 @@ function resolveCustomPolygonDepthM(source: WaterBodySource | WaterBodyAsset): n
     source.fixedWaterDepthM !== undefined && source.fixedWaterDepthM > 0
       ? source.fixedWaterDepthM
       : undefined;
-  return Math.max(
-    UE_KINDA_SMALL_NUMBER,
-    channelDepth ?? fixedDepth ?? WATER_CUSTOM_DEFAULT_DEPTH_M,
-  );
+  return Math.max(WATER_COARSE_EPSILON, channelDepth ?? fixedDepth ?? WATER_CUSTOM_DEFAULT_DEPTH_M);
 }
 
 function buildCustomPolygonCollisionFootprint(
@@ -2280,10 +2255,9 @@ function buildCustomPolygonCollisionFootprint(
 }
 
 /**
- * Implementation of WaterBody (custom) (WaterBodyCustomComponent.h:21-25, .cpp:31-140):
- *   - EWaterBodyType::Transition: CanEverAffectWaterMesh() == false, CanEverAffectWaterInfo() == false;
- *   - NEVER fabricates waterInfoMesh or dilatedWaterInfoMesh;
- *   - Supports both WaterMeshOverride static mesh collision and authored 2D 'polygon' prism collision.
+ * Generates geometry and collision descriptors for a custom water body:
+ *   - Custom bodies never generate tile-tree meshes or WaterInfo/dilated raster meshes;
+ *   - Supports both custom static mesh collision and authored 2D polygon prism collision.
  */
 export function generateCustomWaterBodyGeometry(
   source: WaterBodySource | WaterBodyAsset,
@@ -2493,11 +2467,7 @@ function expandBoundsForRiverAsset(
   }
 }
 
-/**
- * Implementation of WaterBody::CalcBounds(LocalToWorld)
- * (WaterBodyRiverComponent.cpp:328-343, WaterBodyLakeComponent.cpp:165-176,
- *  WaterBodyOceanComponent.cpp:512-521 + SetHeightOffset:66-69, WaterBodyCustomComponent.cpp:51-58).
- */
+/** Computes transformed 3D render bounds for a river, lake, ocean, or custom water body. */
 export function waterBodyRenderBounds(
   asset: WaterBodySource | WaterBodyAsset,
   worldMatrixM?: readonly number[],

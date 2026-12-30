@@ -23,7 +23,7 @@ import { lightShaftsPlugin } from '@forgeax/engine-render-kernel/plugins/light-s
 import {
   DEFAULT_LIGHT_SHAFTS_PROFILE,
   projectLightShaftOrigin,
-} from '@forgeax/engine-shader/srp-light-shafts';
+} from '@forgeax/engine-shader/feature-light-shafts';
 import { describe, expect, it, vi } from 'vitest';
 import { EcsAutowireSync } from '../bridge/feature-syncers';
 import { DirectionalLight, Fog, FogModeValue } from '../components/index';
@@ -75,7 +75,7 @@ function makeTestHost(supportsCompute = true): KernelRenderHost {
 }
 
 describe('directional light shafts', () => {
-  it('defaults to zero work and keeps UE5-aligned physical properties and stylized darkness intact', () => {
+  it('defaults to zero work and keeps physical properties and stylized darkness intact', () => {
     const light = defaults();
     expect(light).toMatchObject({
       lightShaftOcclusion: false,
@@ -178,7 +178,7 @@ describe('directional light shafts', () => {
       ).toContain(field);
   });
 
-  it('keeps precomputed stepUv, bloom origin early-out and fused occlusion finish equivalent to UE5 math', () => {
+  it('keeps precomputed stepUv, bloom origin early-out and fused occlusion finish equivalent to math', () => {
     const vp = kernelMat4Perspective((60 * Math.PI) / 180, 16 / 9, 0.1, 2000, new Float32Array(16));
     const origin = new Float32Array(6);
     expect(projectLightShaftOrigin(vp, [0.35, -0.3, 0.89], 321, 181, origin)).toBe(true);
@@ -252,7 +252,7 @@ describe('directional light shafts', () => {
     expect(maxStepErr).toBeLessThan(1e-6);
   });
 
-  it('syncs UE5-aligned physical shaft parameters without private TAA or dynamic velocity fields', () => {
+  it('syncs physical shaft parameters without private TAA or dynamic velocity fields', () => {
     const world = new World({ assets: new AssetRegistry() });
     const sun = world
       .spawn({

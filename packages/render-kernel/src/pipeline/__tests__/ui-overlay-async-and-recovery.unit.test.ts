@@ -1,4 +1,4 @@
-import { KernelStandardRecoveryStore } from '@forgeax/engine-shader/kernel-srp';
+import { KernelStandardRecoveryStore } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it, vi } from 'vitest';
 import { FrameRecorder } from '../../command-stream.js';
 import type { KernelOwnedAssetApi, RenderKernelExecutionTarget } from '../../contract.js';

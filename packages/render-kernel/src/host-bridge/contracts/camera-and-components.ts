@@ -1,5 +1,10 @@
 import { TONEMAP_SHADER_MODE } from '@forgeax/engine-shader';
-import { AUTO_EXPOSURE_DEFAULT_BIAS_EV } from '@forgeax/engine-shader/kernel-srp';
+import {
+  AUTO_EXPOSURE_DEFAULT_BIAS_EV,
+  AUTO_EXPOSURE_DEFAULT_MAX_BRIGHTNESS,
+  AUTO_EXPOSURE_DEFAULT_MIN_BRIGHTNESS,
+  DEFAULT_WHITE_TEMPERATURE,
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   type AssetHandle,
   ClippingContractError,
@@ -111,7 +116,8 @@ export type CameraExposure =
       readonly kind: 'auto';
       readonly fallback: number;
       readonly compensationEv?: number;
-      readonly rangeEv: readonly [min: number, max: number];
+      readonly minBrightness: number;
+      readonly maxBrightness: number;
       readonly rates: readonly [up: number, down: number];
     };
 export const CAMERA_EXPOSURE_MODE_MANUAL = 0;
@@ -167,7 +173,8 @@ function validateAutoCameraExposure(
   exposure: Extract<CameraExposure, { readonly kind: 'auto' }>,
 ): CameraExposure {
   const compensationEv = exposure.compensationEv ?? AUTO_EXPOSURE_DEFAULT_BIAS_EV;
-  const [min, max] = exposure.rangeEv;
+  const min = exposure.minBrightness;
+  const max = exposure.maxBrightness;
   const [up, down] = exposure.rates;
   if (
     !(Number.isFinite(exposure.fallback) && exposure.fallback > 0) ||
@@ -185,7 +192,7 @@ function validateAutoCameraExposure(
       'auto',
       JSON.stringify(exposure),
       'finite fallback/compensation, an ordered range, and non-negative rates',
-      'inspect fallback, compensationEv, rangeEv, and rates before rebuilding the camera',
+      'inspect fallback, compensationEv, minBrightness, maxBrightness, and rates before rebuilding the camera',
     );
   }
   return exposure.compensationEv === undefined ? { ...exposure, compensationEv } : exposure;
@@ -310,7 +317,7 @@ export const ANTIALIAS_NONE = 0;
 export const ANTIALIAS_FXAA = 1;
 export const ANTIALIAS_TAA = 2;
 export const ANTIALIAS_MSAA = 3;
-export const ANTIALIAS_TSR = 4;
+export const ANTIALIAS_TEMPORAL_UPSCALER = 4;
 export const ANTIALIAS_SMAA = 5;
 export const ANTIALIAS_MSAA_FXAA = 6;
 export function resolveCameraAntialias(cameraAntialias: number, defaultAntialias?: number): number {
@@ -318,17 +325,17 @@ export function resolveCameraAntialias(cameraAntialias: number, defaultAntialias
     ? (defaultAntialias ?? ANTIALIAS_NONE)
     : cameraAntialias;
 }
-const TSR_PRESETS = ['low', 'medium', 'high', 'epic'] as const;
-export function cameraTsrPreset(quality = -1) {
+const TEMPORAL_UPSCALER_PRESETS = ['low', 'medium', 'high', 'epic'] as const;
+export function cameraTemporalUpscalerPreset(quality = -1) {
   if (quality === -1) return undefined;
-  const preset = TSR_PRESETS[quality];
+  const preset = TEMPORAL_UPSCALER_PRESETS[quality];
   if (preset !== undefined) return preset;
   throw createCameraError(
     'camera-antialias-invalid',
-    'tsrQuality',
+    'temporalUpscalerQuality',
     quality,
     '-1 or an integer from 0 to 3',
-    'inherit host settings or select low, medium, high or epic TSR',
+    'inherit host settings or select low, medium, high or epic TemporalUpscaler',
   );
 }
 export const TRANSPARENCY_SORTED = 0;
@@ -453,7 +460,8 @@ export interface CameraExposureColumnInput {
   exposureMode: number;
   exposure: number;
   compensationEv: number;
-  rangeEv: Float32Array;
+  minBrightness: number;
+  maxBrightness: number;
   rates: Float32Array;
 }
 export function cameraExposureFromColumns(input: CameraExposureColumnInput): CameraExposure {
@@ -465,7 +473,8 @@ export function cameraExposureFromColumns(input: CameraExposureColumnInput): Cam
       kind: 'auto',
       fallback: input.exposure,
       compensationEv: input.compensationEv,
-      rangeEv: [input.rangeEv[0] ?? -8, input.rangeEv[1] ?? 8],
+      minBrightness: input.minBrightness,
+      maxBrightness: input.maxBrightness,
       rates: [input.rates[0] ?? 3, input.rates[1] ?? 1],
     });
   }
@@ -484,7 +493,8 @@ export function cameraExposureColumns(exposure: CameraExposure): CameraExposureC
       exposureMode: CAMERA_EXPOSURE_MODE_MANUAL,
       exposure: checked.multiplier,
       compensationEv: 0,
-      rangeEv: new Float32Array([-8, 8]),
+      minBrightness: AUTO_EXPOSURE_DEFAULT_MIN_BRIGHTNESS,
+      maxBrightness: AUTO_EXPOSURE_DEFAULT_MAX_BRIGHTNESS,
       rates: new Float32Array([3, 1]),
     };
   }
@@ -492,7 +502,8 @@ export function cameraExposureColumns(exposure: CameraExposure): CameraExposureC
     exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
     exposure: checked.fallback,
     compensationEv: checked.compensationEv ?? AUTO_EXPOSURE_DEFAULT_BIAS_EV,
-    rangeEv: new Float32Array(checked.rangeEv),
+    minBrightness: checked.minBrightness,
+    maxBrightness: checked.maxBrightness,
     rates: new Float32Array(checked.rates),
   };
 }
@@ -851,7 +862,7 @@ export function resolveDirectionalLightShafts(
 // === Light helpers ===
 export type LightValidationError = SpawnLightInvalidBoundsError | ShadowInvalidConfigError;
 export type LightValidationResult = Result<void, LightValidationError>;
-const [PCSS_RADIUS_MIN, PCSS_RADIUS_MAX] = [0.0001, 0.05];
+const PCSS_RADIUS_MAX = 0.05;
 const [PCSS_PENUMBRA_MIN, PCSS_PENUMBRA_MAX] = [1, 64];
 export function validateDirection(
   componentName: 'DirectionalLight' | 'SpotLight',
@@ -967,16 +978,24 @@ function validateShadowPolicy(
   data: Readonly<Record<string, unknown>>,
   kind: 'directional' | 'point' | 'spot',
 ): LightValidationResult {
-  for (const field of ['shadowProjection', 'shadowBiasMode'] as const) {
+  const modeFields =
+    kind === 'directional'
+      ? (['shadowBiasMode'] as const)
+      : (['shadowProjection', 'shadowBiasMode'] as const);
+  for (const field of modeFields) {
     const value = numField(data, field, 0);
     if (value !== 0 && value !== 1) return shadowAllowed(field, value, [0, 1]);
   }
-  for (const [field, fallback, min, max] of [
-    ['shadowRadius', 1, 0, F32_MAX],
-    ['shadowIntensity', 1, 0, 1],
-    ['shadowMapAspect', 1, Number.MIN_VALUE, F32_MAX],
-    ['shadowRevision', 0, 0, Number.MAX_SAFE_INTEGER],
-  ] as const) {
+  const rangeFields =
+    kind === 'directional'
+      ? ([['shadowIntensity', 1, 0, 1]] as const)
+      : ([
+          ['shadowRadius', 1, 0, F32_MAX],
+          ['shadowIntensity', 1, 0, 1],
+          ['shadowMapAspect', 1, Number.MIN_VALUE, F32_MAX],
+          ['shadowRevision', 0, 0, Number.MAX_SAFE_INTEGER],
+        ] as const);
+  for (const [field, fallback, min, max] of rangeFields) {
     const value = numField(data, field, fallback);
     if (
       !Number.isFinite(value) ||
@@ -990,8 +1009,9 @@ function validateShadowPolicy(
     const values = kind === 'point' ? [1, 6] : [1, 6, 7];
     const filter = numField(data, 'shadowFilter', 6);
     if (!values.includes(filter)) return shadowAllowed('shadowFilter', filter, values);
+    return validateExplicitShadowProjection(data, kind);
   }
-  return validateExplicitShadowProjection(data, kind);
+  return ok(undefined);
 }
 function validateDirectionalPcssParams(
   data: Readonly<Record<string, unknown>>,
@@ -1003,13 +1023,11 @@ function validateDirectionalPcssParams(
   ) {
     return ok(undefined);
   }
-  const rad = numField(data, 'shadowAngularRadius', 0.00465);
-  if (
-    !Number.isFinite(rad) ||
-    rad < Math.fround(PCSS_RADIUS_MIN) ||
-    rad > Math.fround(PCSS_RADIUS_MAX)
-  )
-    return shadowRange('shadowAngularRadius', rad, PCSS_RADIUS_MIN, PCSS_RADIUS_MAX);
+  const sourceAngle = numField(data, 'sourceAngle', 0.5357);
+  const maxDegrees = (2 * PCSS_RADIUS_MAX * 180) / Math.PI;
+  if (!Number.isFinite(sourceAngle) || sourceAngle < 0 || sourceAngle > Math.fround(maxDegrees)) {
+    return shadowRange('sourceAngle', sourceAngle, 0, maxDegrees);
+  }
   const pen = numField(data, 'maxPenumbraTexels', 32);
   if (!Number.isInteger(pen) || pen < PCSS_PENUMBRA_MIN || pen > PCSS_PENUMBRA_MAX)
     return shadowRange(
@@ -1986,14 +2004,13 @@ export const EMPTY_LIGHT_FUNCTION_ATLAS_STATS: LightFunctionAtlasStatsData = Obj
   slotAssignments: Object.freeze([]),
 });
 
-export type CameraBuilderCommonOpts<TPostEffects = unknown, TLut = unknown, TGenLut = unknown> = {
+export type CameraBuilderCommonOpts<TPostEffects = unknown, TLut = unknown> = {
   [K in 'temperature' | 'tint' | 'colorLutStrength' | 'near' | 'far' | 'outputGamma']?: number;
 } & {
   exposure?: CameraExposure;
-  tsrQuality?: -1 | 0 | 1 | 2 | 3;
+  temporalUpscalerQuality?: -1 | 0 | 1 | 2 | 3;
   bloomGaussianTier?: -1 | 0 | 1 | 2 | 3;
   colorLut?: TLut;
-  generatedColorLut?: TGenLut;
   projectionOffset?: readonly [number, number];
   postProcessing?: boolean;
   postEffects?: TPostEffects;
@@ -2003,7 +2020,7 @@ export function buildCameraBasePod<
 >(defaults: TDefaults, opts: CameraBuilderCommonOpts): TDefaults {
   const exposure = opts.exposure ?? { kind: 'manual', multiplier: 1 };
   const [temperature, tint, colorLutStrength] = [
-    opts.temperature ?? 6504,
+    opts.temperature ?? DEFAULT_WHITE_TEMPERATURE,
     opts.tint ?? 0,
     opts.colorLutStrength ?? 1,
   ];
@@ -2011,7 +2028,7 @@ export function buildCameraBasePod<
   const offsetSource = opts.projectionOffset ?? defaults.projectionOffset;
   assertCameraProjectionOffset(offsetSource);
   const expCols = cameraExposureColumns(exposure);
-  cameraTsrPreset(opts.tsrQuality);
+  cameraTemporalUpscalerPreset(opts.temporalUpscalerQuality);
   return {
     ...defaults,
     postEffects: [...((opts.postEffects as readonly unknown[] | undefined) ?? [])],
@@ -2021,15 +2038,13 @@ export function buildCameraBasePod<
     ...(opts.postProcessing === undefined ? {} : { postProcessing: opts.postProcessing }),
     projectionOffset: new Float32Array(offsetSource),
     ...expCols,
-    tsrQuality: opts.tsrQuality ?? -1,
+    temporalUpscalerQuality: opts.temporalUpscalerQuality ?? -1,
     bloomGaussianTier: opts.bloomGaussianTier ?? -1,
     outputGamma: opts.outputGamma ?? 0,
-    rangeEv: new Float32Array(expCols.rangeEv),
     rates: new Float32Array(expCols.rates),
     temperature,
     tint,
     colorLut: opts.colorLut ?? 0,
-    generatedColorLut: opts.generatedColorLut ?? 0,
     colorLutStrength,
   } as unknown as TDefaults;
 }

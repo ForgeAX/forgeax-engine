@@ -5,7 +5,7 @@ import {
   SINGLE_WEIGHT_VERTEX_BYTES,
   SKIN_UNIFORM_TASK_MAX_JOINTS,
   STANDARD_VERTEX_LOCATIONS,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { MeshAsset } from '@forgeax/engine-types';
 import type { KernelMeshVertexStreamDesc } from '../contract.js';
 import {
@@ -796,7 +796,7 @@ function writeLegacyVcNormals(
 }
 
 function writeLegacyVcWhiteFallback(split: Float32Array, n: number, ntB: number): void {
-  // UE 5.9 GNullColorVertexBuffer semantics: missing color buffer defaults to opaque white RGBA(1,1,1,1).
+  // GNullColorVertexBuffer semantics: missing color buffer defaults to opaque white RGBA(1,1,1,1).
   for (let v = 0; v < n; v++) {
     const nt = ntB + v * 7;
     split[nt + 3] = 1;
@@ -859,7 +859,7 @@ function resolveOptionalLegacyVcWindow(
 
 /**
  * Single-pass direct packer for static split `legacyvc` meshes (pos / normal+encodedColor / uv [+ extra UVs]).
- * Matches UE 5.9 `InitFromDynamicVertex` single-pass stream transcoding and `GNullColorVertexBuffer`
+ * Matches `InitFromDynamicVertex` single-pass stream transcoding and `GNullColorVertexBuffer`
  * white fallback when color is absent, while falling back to the legacy path on indexed strips,
  * `tangentFrame`-encoded normals, or truncated attribute windows.
  */
@@ -905,13 +905,13 @@ export function packLegacyVcSplitDirect(
 }
 
 export function buildLegacyVertexColorCompanionMesh(
-  vcMeshKey: import('@forgeax/engine-shader/kernel-srp').KernelResourceKey,
-  meshInput: import('@forgeax/engine-shader/kernel-srp').KernelStandardMeshInput & {
+  vcMeshKey: import('@forgeax/engine-shader/kernel-frame').KernelResourceKey,
+  meshInput: import('@forgeax/engine-shader/kernel-frame').KernelStandardMeshInput & {
     readonly vertexLayoutId?: number;
     readonly vertexBufferUsage?: number;
   },
   getWin?: (k: string) => KernelMeshAttributeWindowLike | undefined,
-): import('@forgeax/engine-shader/kernel-srp').KernelStandardMeshInput {
+): import('@forgeax/engine-shader/kernel-frame').KernelStandardMeshInput {
   const base12 = meshInput.vertices;
   const n = Math.floor(base12.length / 12);
   const bf = n * 12;

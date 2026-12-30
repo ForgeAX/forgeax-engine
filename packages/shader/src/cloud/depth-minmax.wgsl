@@ -1,4 +1,4 @@
-// DownsampleDepthPixelShader.usf:50-103. Reverse Z, clamped 2x2 footprints even
+//. Reverse Z, clamped 2x2 footprints even
 // at odd extents. Both reduction levels share the same min and max operation.
 fn cloud_depth_range(pos: vec2i) -> vec2f {
   let last = vec2i(textureDimensions(cloud_depth_input)) - 1;

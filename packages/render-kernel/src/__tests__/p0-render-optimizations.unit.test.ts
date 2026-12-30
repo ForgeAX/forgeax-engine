@@ -1,4 +1,5 @@
-import type { KernelStandardCameraInput } from '@forgeax/engine-shader/kernel-srp';
+import { packMotionBlurUniform } from '@forgeax/engine-shader/feature-scene-velocity';
+import type { KernelStandardCameraInput } from '@forgeax/engine-shader/kernel-frame';
 import {
   admitStaticShadowAtlas,
   BLOOM_LEVEL_COUNT,
@@ -15,8 +16,7 @@ import {
   MOTION_BLUR_TILE_GRID_DIM,
   MOTION_BLUR_UBO_FLOATS,
   updateBloomBlurParams,
-} from '@forgeax/engine-shader/kernel-srp';
-import { packMotionBlurUniform } from '@forgeax/engine-shader/srp-scene-velocity';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { DRAW_FLAG_DYNAMIC_ONLY, DRAW_FLAG_STATIC_ONLY } from '../command-stream.js';
 import type { MaterialId, MeshId } from '../handles.js';
@@ -348,7 +348,7 @@ describe('P0-2: CSM cascade cadence, static/dynamic shadow cache, and changed-bo
 });
 
 describe('P0-3: #5410 RGB11F coarse-to-fine Bloom weights and Motion Blur tile classification', () => {
-  it('preserves exact normalized Three.js UnrealBloom weights for both rg11b10ufloat (packed) and rgba16float', () => {
+  it('preserves exact normalized Three.js separable Gaussian bloom weights for both rg11b10ufloat (packed) and rgba16float', () => {
     for (const packed of [false, true]) {
       for (const radius of [0, 0.25, 0.4, 0.75, 1.0]) {
         // Propagate unit-impulse per mip through the coarse-to-fine merge chain (level 4 -> 0)

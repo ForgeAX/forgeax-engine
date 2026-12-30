@@ -183,13 +183,15 @@ it('SLW PNO slwBufferOffsetPx aligns reference normal _slw_ogn across above-wate
   });
   const slwWgsl = compileSingleLayerWaterProgramSet({ asset: oceanAsset }).forwardWgsl;
   const offsetFn = functionSource(slwWgsl, 'slwBufferOffsetPx');
-  const backStart = slwWgsl.indexOf('let _slw_underwater_back =');
+  const ognFn = functionSource(slwWgsl, 'slwOrientedGeomNormal');
+  const shadingFn = functionSource(slwWgsl, 'slwShadingNormal');
+  const backStart = slwWgsl.indexOf('let underwaterBack =');
   const backEnd = slwWgsl.indexOf(';', backStart) + 1;
   expect(backStart).toBeGreaterThan(0);
   const backDecl = slwWgsl.slice(backStart, backEnd);
-  expect(backDecl).toBe('let _slw_underwater_back = !is_front;');
-  const ognStart = slwWgsl.indexOf('let _slw_nl2 = dot(_slw_surf.normalWS, _slw_surf.normalWS);');
-  const ognEnd = slwWgsl.indexOf('let _slw_opa =', ognStart);
+  expect(backDecl).toBe('let underwaterBack = !isFront;');
+  const ognStart = slwWgsl.indexOf('let ogn =');
+  const ognEnd = slwWgsl.indexOf('let opa =', ognStart);
   expect(ognStart).toBeGreaterThan(0);
   expect(ognEnd).toBeGreaterThan(ognStart);
   const ognExpr = `${backDecl}\n  ${slwWgsl.slice(ognStart, ognEnd)}`;
@@ -216,6 +218,8 @@ var<private> u_view: ViewUniform;
 var<private> slwCausticsWaterLevelY: f32 = 0.0;
 @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
 ${offsetFn}
+${ognFn}
+${shadingFn}
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   u_view.view_mat = mat4x4<f32>(
     vec4<f32>(1.0, 0.0, 0.0, 0.0),
@@ -229,16 +233,16 @@ ${offsetFn}
     vec4<f32>(-1.02, 0.88, 1.0, 0.0),
     vec4<f32>(0.0, 0.0, 0.0, 1.0),
   );
-  let is_front = id.x == 0u || id.x >= 3u;
+  let isFront = id.x == 0u || id.x >= 3u;
   let camY = select(select(5.0, 0.5, id.x == 1u), -2.0, id.x == 2u);
   u_view.camera_pos_exposure = vec4<f32>(0.0, camY, 0.0, 1.0);
   let in = In(vec3<f32>(0.0, 0.0, 0.0));
-  let _slw_gn = vec3<f32>(0.0, 1.0, 0.0);
-  let flatSurfNormal = select(vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), is_front);
+  let gn = vec3<f32>(0.0, 1.0, 0.0);
+  let flatSurfNormal = select(vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), isFront);
   let perturbedNormal = normalize(vec3<f32>(0.2, 1.0, -0.1));
-  let _slw_surf = Surf(select(flatSurfNormal, perturbedNormal, id.x >= 3u));
-  var n = vec3<f32>(0.0, 1.0, 0.0);
+  let surf = Surf(select(flatSurfNormal, perturbedNormal, id.x >= 3u));
   ${ognExpr}
+  let n = shadingN;
   let strength = select(1.15, 1.0, id.x == 4u);
   let bDepthM = select(12.0, 4.0, id.x == 5u);
   let sDepthM = 4.0;
@@ -247,8 +251,8 @@ ${offsetFn}
     vec2<f32>(3840.0, 2160.0),
     id.x == 7u,
   );
-  let offPx = slwBufferOffsetPx(n, _slw_ogn, strength, 0.0, bDepthM, sDepthM, span, span);
-  result[id.x] = vec4<f32>(offPx, dot(n, _slw_ogn), 1.0);
+  let offPx = slwBufferOffsetPx(n, ogn, strength, 0.0, bDepthM, sDepthM, span, span);
+  result[id.x] = vec4<f32>(offPx, dot(n, ogn), 1.0);
 }`,
     });
     expect(
@@ -319,7 +323,7 @@ it('evaluates unit 3-tap near and distant detail normals without derivative roug
     new URL('../../../water/src/shaders/water-surface.wgsl', import.meta.url),
     'utf8',
   );
-  const fresnelFn = functionSource(source, 'evaluateUeFresnel');
+  const fresnelFn = functionSource(source, 'evaluateSchlickFresnelPower');
   const waves3TapFn = functionSource(source, 'sampleWaterTextureWaves3Tap');
   const detailFn = functionSource(source, 'evaluateWaterTextureSurfaceNormalYUp');
   const texData = new Uint8Array(4 * 4 * 4);

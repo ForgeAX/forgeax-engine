@@ -1,4 +1,8 @@
 import {
+  WGSL_HWRT_DIR_SHADOW_FILTER,
+  WGSL_HWRT_DIR_SHADOW_TRACE,
+} from '@forgeax/engine-shader/feature-dynamic-gi';
+import {
   buildKernelUniformPbrWgsl,
   buildStandardTopologyKey,
   HWRT_DIR_SHADOW_UBO_FLOATS,
@@ -6,11 +10,7 @@ import {
   type KernelStandardGraphTopology,
   packHwrtDirShadowUniform,
   packStandardViewTailUniforms,
-} from '@forgeax/engine-shader/kernel-srp';
-import {
-  WGSL_HWRT_DIR_SHADOW_FILTER,
-  WGSL_HWRT_DIR_SHADOW_TRACE,
-} from '@forgeax/engine-shader/srp-lumen-hwrt';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { PIPELINE_WGSL_ASSETS } from '../../../shader/src/kernel/pipeline-wgsl-assets.js';
 import { compileKernelRenderPipeline } from '../graph/builder.js';
@@ -117,7 +117,7 @@ describe('CSM receiver-plane gradient parity', () => {
 });
 
 describe('HWRT directional light shadow (Track 2)', () => {
-  it('exports trace and filter compute shaders with UE 5.9 solar cone and alpha-mask support', () => {
+  it('exports trace and filter compute shaders with solar cone and alpha-mask support', () => {
     expect(WGSL_HWRT_DIR_SHADOW_TRACE).toContain('enable wgpu_ray_query;');
     expect(WGSL_HWRT_DIR_SHADOW_TRACE).toContain('hwsh_sample_solar_cone');
     expect(WGSL_HWRT_DIR_SHADOW_TRACE).toContain('hwsh_eval_alpha_candidate');
@@ -328,7 +328,7 @@ describe('HWRT directional light shadow (Track 2)', () => {
       active: true,
       debugMode: undefined,
     } as unknown as Parameters<
-      typeof import('@forgeax/engine-shader/kernel-srp').resolveVirtualShadowMapTopologyOverlay
+      typeof import('@forgeax/engine-shader/kernel-frame').resolveVirtualShadowMapTopologyOverlay
     >[1];
 
     // 1. Ray-query capable + HWRT-only (deferred)

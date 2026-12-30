@@ -26,12 +26,12 @@ const reportDirectory = resolve(
   root,
   process.env.FORGEAX_PARITY_REPORT_DIR ?? 'report/color-lighting-parity/cases',
 );
-const urpArtifactPath =
-  process.env.FORGEAX_PARITY_URP_ARTIFACT ??
-  resolve(root, 'report/color-lighting-parity/pipeline-evidence/browser-urp.json');
-const hdrpArtifactPath =
-  process.env.FORGEAX_PARITY_HDRP_ARTIFACT ??
-  resolve(root, 'report/color-lighting-parity/pipeline-evidence/dawn-hdrp.json');
+const forwardArtifactPath =
+  process.env.FORGEAX_PARITY_FORWARD_ARTIFACT ??
+  resolve(root, 'report/color-lighting-parity/pipeline-evidence/browser-forward.json');
+const deferredArtifactPath =
+  process.env.FORGEAX_PARITY_DEFERRED_ARTIFACT ??
+  resolve(root, 'report/color-lighting-parity/pipeline-evidence/dawn-deferred.json');
 const iblArtifactPath =
   process.env.FORGEAX_PARITY_IBL_ARTIFACT ??
   resolve(root, 'report/color-lighting-parity/pipeline-evidence/dawn-ibl.json');
@@ -57,8 +57,8 @@ const requiredFallbackCaseIds = [
   'material-alpha-mask-default',
   'material-alpha-blend',
   'tone-aces-filmic-2',
-  'direct-directional-urp',
-  'transparent-ldr-urp',
+  'direct-directional-forward',
+  'transparent-ldr-forward',
 ];
 const vertexColorRequiredCaseIds = [
   'vertex-color-vec3',
@@ -72,8 +72,8 @@ const vertexColorRequiredCaseIds = [
 const vertexColorReportRoot = resolve(root, 'report/color-lighting-parity/vertex-color');
 const auxiliaryCaseIds = new Set([
   'ibl-constant-environment',
-  'transparent-ldr-urp',
-  'transparent-hdr-hdrp',
+  'transparent-ldr-forward',
+  'transparent-hdr-deferred',
 ]);
 const auxiliaryFixturePaths = new Map([
   [
@@ -81,12 +81,18 @@ const auxiliaryFixturePaths = new Map([
     resolve(root, 'apps/parity/color-lighting/cases/ibl/constant-environment.json'),
   ],
   [
-    'transparent-ldr-urp',
-    resolve(root, 'apps/parity/color-lighting/cases/transparency-post/transparent-ldr-urp.json'),
+    'transparent-ldr-forward',
+    resolve(
+      root,
+      'apps/parity/color-lighting/cases/transparency-post/transparent-ldr-forward.json',
+    ),
   ],
   [
-    'transparent-hdr-hdrp',
-    resolve(root, 'apps/parity/color-lighting/cases/transparency-post/transparent-hdr-hdrp.json'),
+    'transparent-hdr-deferred',
+    resolve(
+      root,
+      'apps/parity/color-lighting/cases/transparency-post/transparent-hdr-deferred.json',
+    ),
   ],
 ]);
 const loadTypeScript = jiti(import.meta.url);
@@ -236,7 +242,7 @@ async function writeStatusIndex() {
     requiredPipelineIds = [...PARITY_REQUIRED_PIPELINE_IDS];
     missingPipelineIds = [...requiredPipelineIds];
     directCaseIds = PARITY_CASE_AUTHORITY.filter(
-      (entry) => entry.owner === 'm4' && entry.caseId.endsWith('-urp'),
+      (entry) => entry.owner === 'm4' && entry.caseId.endsWith('-forward'),
     ).map((entry) => entry.caseId);
     requiredVisualCaseIds = [...PARITY_REQUIRED_CASE_IDS];
   }
@@ -506,7 +512,7 @@ async function persistAuxiliaryReports(result) {
   }
   const browserTransparency = result?.auxiliaryEvidence?.transparency;
   const dawnTransparency = readArtifact(transparencyArtifactPath, 'transparency Dawn');
-  for (const caseId of ['transparent-ldr-urp', 'transparent-hdr-hdrp']) {
+  for (const caseId of ['transparent-ldr-forward', 'transparent-hdr-deferred']) {
     const browserCase = browserTransparency?.cases?.find((entry) => entry?.caseId === caseId);
     const dawnObservation = dawnTransparency?.cases?.find((entry) => entry?.caseId === caseId);
     if (browserCase === undefined || dawnObservation === undefined) {
@@ -704,15 +710,15 @@ try {
   await page.waitForFunction(() => typeof window.__colorLightingParity === 'function', null, {
     timeout: 30_000,
   });
-  rmSync(urpArtifactPath, { force: true });
-  rmSync(hdrpArtifactPath, { force: true });
+  rmSync(forwardArtifactPath, { force: true });
+  rmSync(deferredArtifactPath, { force: true });
   rmSync(iblArtifactPath, { force: true });
   rmSync(transparencyArtifactPath, { force: true });
   rmSync(resolve(root, 'report/color-lighting-parity.json'), { force: true });
   rmSync(visualRoot, { recursive: true, force: true });
   for (const caseId of directCaseIds) {
-    rmSync(producerArtifactPath(urpArtifactPath, caseId), { force: true });
-    rmSync(producerArtifactPath(hdrpArtifactPath, caseId), { force: true });
+    rmSync(producerArtifactPath(forwardArtifactPath, caseId), { force: true });
+    rmSync(producerArtifactPath(deferredArtifactPath, caseId), { force: true });
     rmSync(resolve(reportDirectory, `${caseId}.json`), { force: true });
   }
   for (const caseId of auxiliaryCaseIds) {
@@ -751,24 +757,24 @@ try {
   for (const caseId of directCaseIds) {
     const browserInput = browserInputs.get(caseId);
     if (browserInput === undefined)
-      throw new Error(`browser URP producer artifact input is missing for ${caseId}`);
+      throw new Error(`browser forward producer artifact input is missing for ${caseId}`);
     const browserArtifact = await createPipelineEvidenceArtifact(browserInput);
-    await writePipelineEvidence(producerArtifactPath(urpArtifactPath, caseId), browserArtifact);
+    await writePipelineEvidence(producerArtifactPath(forwardArtifactPath, caseId), browserArtifact);
   }
   await timedStage('direct-light-dawn', () =>
     run(process.execPath, ['scripts/ci/run-direct-light-dawn.mjs'], {
       ...process.env,
       FORGEAX_PARITY_INVOCATION_ID: invocationId,
-      FORGEAX_PARITY_HDRP_ARTIFACT: hdrpArtifactPath,
-      // Metrics owns these HDRP captures and joins their artifacts with Browser
-      // URP. The disjoint regression scope belongs to vitest-dawn.
+      FORGEAX_PARITY_DEFERRED_ARTIFACT: deferredArtifactPath,
+      // Metrics owns these deferred captures and joins their artifacts with Browser
+      // forward captures. The disjoint regression scope belongs to vitest-dawn.
       FORGEAX_DAWN_PARTITION_SCOPE: 'producer',
     }),
   );
   for (const caseId of directCaseIds) {
     const merged = await mergePipelineEvidenceFromPaths(invocationId, [
-      producerArtifactPath(urpArtifactPath, caseId),
-      producerArtifactPath(hdrpArtifactPath, caseId),
+      producerArtifactPath(forwardArtifactPath, caseId),
+      producerArtifactPath(deferredArtifactPath, caseId),
     ]);
     if (!merged.ok) throw new Error(`${caseId}: ${merged.error.code}: ${merged.error.hint}`);
     await writeCrossRuntimeCaseReport(

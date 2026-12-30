@@ -1,6 +1,6 @@
-// SI-metric (m, m/s, m^-1) ForgeaX RH Y-up RenderGraph Underwater Post-Process feature:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterSubsystem.cpp (ComputeUnderwaterPostProcess, lines 834-1008)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyComponent.cpp (SetDynamicParametersOnUnderwaterPostProcessMID, lines 1068-1079, 1968-1982)
+// SI-metric (m, m/s, m^-1) ForgeAX RH Y-up RenderGraph underwater post-process feature:
+// evaluates per-pixel waterline meniscus, lens-wetness boundary, Beer-Lambert absorption,
+// and Schlick phase in-scattering against same-frame water wave and WaterInfo data.
 
 import {
   type BindingSetId,
@@ -43,13 +43,12 @@ const WATER_BODY_FLAG_USE_FIXED_DEPTH = 2;
 const WATER_BODY_FLAG_USE_FIXED_Z = 4;
 
 /**
- *  `underwater post-process volume material` V7 binary byte-truth defaults in SI units (`m`, `m/s`, `m^-1`):
- * - `Absorption` (`@ 0x13567`): `[25, 5, 2, 7500]` -> `(RGB / A) * 100 = [1/3, 1/15, 2/75] m^-1`
- * - `Fog` (`@ 0x122e0`): `0.0002 cm^-1 -> 0.02 m^-1` (independent scalar fog rate)
- * - `Fog Scatter Color` (`@ 0x1393c`): `[0.5, 1.0, 0.75] * 3.0 = [1.5, 3.0, 2.25]`
- * - `Fog Ambient Color` (`@ 0x137f5`): `[0.1, 0.4, 0.75] * 0.25 = [0.025, 0.10, 0.1875]`
- * - `Band Color` (`@ 0x136ae`): `[0.01, 0.2, 0.3] * 8.0 = [0.08, 1.6, 2.4]`
- * - `FixedWaterDepth = 512 cm -> 5.12 m`, `TargetWaveMaskDepth = 2048 cm -> 20.48 m`, `MaxDepth = 250000 cm -> 2500.0 m`
+ * Default underwater post-process optical, meniscus, and depth parameters in SI units (`m`, `m/s`, `m^-1`):
+ * - `absorptionPerM`: `[1/3, 1/15, 2/75] m^-1`
+ * - `fogPerM`: `0.02 m^-1`
+ * - `fogScatterColor`: `[1.5, 3.0, 2.25]`, `fogAmbientColor`: `[0.025, 0.10, 0.1875]`
+ * - `bandColor`: `[0.08, 1.6, 2.4]`
+ * - `fixedWaterDepthM = 5.12 m`, `targetWaveMaskDepthM = 20.48 m`, `maxDepthM = 2500.0 m`
  */
 export const UNDERWATER_POST_PROCESS_DEFAULTS = Object.freeze({
   absorptionPerM: Object.freeze([1 / 3, 1 / 15, 2 / 75] as const),

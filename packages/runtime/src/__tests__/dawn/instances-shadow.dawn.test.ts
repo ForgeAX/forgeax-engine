@@ -301,7 +301,6 @@ describe('w10 -- shadow instanced dawn smoke (AC-05 behavioral)', () => {
         normalBias: 0.05,
         shadowDistance: 50,
         shadowFilter: SHADOW_FILTER,
-        shadowAngularRadius: 0.00465,
         maxPenumbraTexels: 32,
       },
     });

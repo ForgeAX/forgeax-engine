@@ -27,6 +27,17 @@ export {
   ok,
 } from './result';
 export {
+  readSolidKernelError,
+  readSolidOpDiagnostics,
+  SOLID_DIR,
+  SOLID_EXPORT_FLAG_HAS_BEVEL_BORROW,
+  SOLID_EXPORT_FLAG_HAS_SHARP_ANGLE,
+  SOLID_EXPORT_FLAG_SPLIT_SEAMS,
+  SOLID_FLAG_CONSUME,
+  SOLID_FLAG_TRS_PIVOT,
+  type SolidKernelDiagnostic,
+} from './solid-abi';
+export {
   type BakedMeshMapSet,
   type BakeMeshMapsOptions,
   bakeMeshMaps,

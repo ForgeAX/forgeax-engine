@@ -10,7 +10,7 @@
           {
             "name": "Forward",
             "program": {
-              "module": "learn_render::alpha_test",
+              "module": "custom_fixture::alpha_test",
               "vertexEntry": "vs_main",
               "fragmentEntry": "fs_main"
             }

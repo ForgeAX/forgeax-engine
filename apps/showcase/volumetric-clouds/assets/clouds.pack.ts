@@ -1,38 +1,20 @@
-import { definePack, gpuTextureOutputs } from '@forgeax/engine/pack/source';
-import { referenceParameters } from '@forgeax-assets/volumetric-clouds/references';
+import { EngineContent, VOLUMETRIC_CLOUD_PARAMETERS } from '@forgeax/engine/content';
+import { definePack } from '@forgeax/engine/pack/source';
 import { Materials } from '@forgeax/engine/render';
 import type { CloudParameterValue } from '@forgeax/engine/render/authoring';
 import { ok } from '@forgeax/engine/types';
-import { CLOUD_GUIDS, PACKAGE_IDS, getSkyPreset, cloudPresetInputs, type SkyPresetId } from './shared/presets.ts';
-
-const cloudParameters = {
-  phase: referenceParameters.phase, scattering: referenceParameters.scattering,
-  wind: referenceParameters.wind,
-  bodyFrequency: { kind: 'vector', default: [4.167, 4.444, 9.091] },
-  layoutScaleMeters: referenceParameters.layoutScaleMeters,
-  coverageBias: referenceParameters.coverageBias,
-  extinctionPerMeter: referenceParameters.extinctionPerMeter,
-  albedo: referenceParameters.albedo,
-  maskWeight: referenceParameters.maskWeight,
-  bodyWeight: referenceParameters.bodyWeight,
-  erosionWeight: referenceParameters.erosionWeight,
-  useDetail: referenceParameters.useDetail,
-  layoutPattern: { ...referenceParameters.layoutPattern, default: CLOUD_GUIDS.layoutPattern },
-  layoutMask: { ...referenceParameters.layoutMask, default: CLOUD_GUIDS.layoutMask },
-  heightProfile: { ...referenceParameters.heightProfile, default: CLOUD_GUIDS.heightProfile },
-  bodyNoise: { ...referenceParameters.bodyNoise, default: CLOUD_GUIDS.bodyNoise },
-} as const;
-
-function heroCloudMaterial(raymarchShadow: boolean) {
-  return Materials.volume.cloud({
-    source: 'reference-layout.wgsl', parameters: cloudParameters,
-    settings: { advanced: true, conservative: true, overrideAO: true, octaves: 2, raymarchShadow },
-  });
-}
+import {
+  CLOUD_GUIDS,
+  cloudPresetInputs,
+  getSkyPreset,
+  PACKAGE_IDS,
+  type SkyPresetId,
+} from './shared/presets.ts';
 
 function cloudInstance(id: SkyPresetId, overrides: Record<string, CloudParameterValue>) {
   return Materials.volume.cloudInstance({
-    material: CLOUD_GUIDS.material, parameters: cloudParameters,
+    material: EngineContent.clouds.material,
+    parameters: VOLUMETRIC_CLOUD_PARAMETERS,
     overrides: { ...cloudPresetInputs(getSkyPreset(id)).parameters, ...overrides },
   });
 }
@@ -43,104 +25,18 @@ export default definePack({
   packageId: PACKAGE_IDS.clouds,
   build: () =>
     ok({
-      ...gpuTextureOutputs(PACKAGE_IDS.clouds, 'hero-clouds', {
-        values: {},
-        inputs: {},
-        transient: {},
-        outputs: {
-          'layout-pattern': {
-            shape: { viewDimension: '2d', extent: { width: 512, height: 512 } },
-            format: 'rgba16float',
-            colorSpace: 'linear',
-            mips: { kind: 'none' },
-          },
-          'layout-mask': {
-            shape: { viewDimension: '2d', extent: { width: 512, height: 512 } },
-            format: 'rgba8unorm',
-            colorSpace: 'linear',
-            mips: { kind: 'none' },
-          },
-          'height-profile': {
-            shape: { viewDimension: '2d', extent: { width: 256, height: 256 } },
-            format: 'rgba16float',
-            colorSpace: 'linear',
-            mips: { kind: 'none' },
-          },
-          'layout-cirrus': {
-            shape: { viewDimension: '2d', extent: { width: 512, height: 512 } },
-            format: 'rgba16float',
-            colorSpace: 'linear',
-            mips: { kind: 'none' },
-          },
-          'profile-cirrus': {
-            shape: { viewDimension: '2d', extent: { width: 256, height: 256 } },
-            format: 'rgba16float',
-            colorSpace: 'linear',
-            mips: { kind: 'none' },
-          },
-          'body-noise': {
-            shape: { viewDimension: '3d', extent: { width: 128, height: 128, depth: 128 } },
-            format: 'rgba8unorm',
-            colorSpace: 'linear',
-            mips: { kind: 'none' },
-          },
+      // Beer-shadow comparison variant sharing the built-in four-texture parameter contract.
+      'material/hero-clouds-beer': Materials.volume.cloud({
+        source: 'beer-shadow-cloud.wgsl',
+        parameters: VOLUMETRIC_CLOUD_PARAMETERS,
+        settings: {
+          advanced: true,
+          conservative: true,
+          overrideAO: true,
+          octaves: 2,
+          raymarchShadow: false,
         },
-        passes: [
-          {
-            kind: 'raster',
-            program: {
-              module: 'volumetric_clouds::layout_pattern',
-              fragmentEntry: 'fs_layout_pattern',
-            },
-            reads: {},
-            writes: ['layout-pattern'],
-          },
-          {
-            kind: 'raster',
-            program: {
-              module: 'volumetric_clouds::layout_mask',
-              fragmentEntry: 'fs_layout_mask',
-            },
-            reads: { patternTex: { kind: 'local', name: 'layout-pattern' } },
-            writes: ['layout-mask'],
-          },
-          {
-            kind: 'raster',
-            program: {
-              module: 'volumetric_clouds::height_profile',
-              fragmentEntry: 'fs_height_profile',
-            },
-            reads: {},
-            writes: ['height-profile'],
-          },
-          {
-            kind: 'raster',
-            program: {
-              module: 'volumetric_clouds::layout_cirrus',
-              fragmentEntry: 'fs_layout_cirrus',
-            },
-            reads: {},
-            writes: ['layout-cirrus'],
-          },
-          {
-            kind: 'raster',
-            program: {
-              module: 'volumetric_clouds::profile_cirrus',
-              fragmentEntry: 'fs_profile_cirrus',
-            },
-            reads: {},
-            writes: ['profile-cirrus'],
-          },
-          {
-            kind: 'compute-volume',
-            program: { module: 'volumetric_clouds::body_noise_volume' },
-            reads: {},
-            writes: ['body-noise'],
-          },
-        ],
       }),
-      'material/hero-clouds': heroCloudMaterial(true),
-      'material/hero-clouds-beer': heroCloudMaterial(false),
       'instance/golden-cumulus': cloudInstance('golden-cumulus', {
         layoutScaleMeters: 78_000,
         extinctionPerMeter: 0.026,
@@ -168,7 +64,7 @@ export default definePack({
         erosionWeight: 0.5,
         useDetail: true,
       }),
-      // Dedicated GPU-generated cirrus texture override via cloud-material-instance.
+      // Built-in GPU-generated cirrus texture override via cloud-material-instance.
       'instance/sunrise-cirrus': cloudInstance('sunrise-cirrus', {
         layoutPattern: CLOUD_GUIDS.layoutCirrus,
         heightProfile: CLOUD_GUIDS.profileCirrus,

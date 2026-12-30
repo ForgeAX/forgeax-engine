@@ -32,7 +32,7 @@ function ridgeTop(x: number) {
 }
 
 // Fold-free monotonic radial dome projection with slender Nyquist-safe (1.9m-2.6m) powdery snow chutes
-// and organic rocky breakup, matching UE 5.7 Fig 1 rock-to-snow ratio with zero grid staircase artifacts.
+// and organic rocky breakup with balanced rock-to-snow ratio and zero grid staircase artifacts.
 function drainage(x: number, distance: number) {
   const apex = -10;
   const spread = 1 + 0.0078 * distance;
@@ -140,7 +140,7 @@ export const leftSummits = [
   [-338, 195, -236],
   [-142, 165, -185],
 ];
-// Multi-layered backlit right alpine range matching UE 5.7 Fig 1 skyline & golden valley ridges.
+// Multi-layered backlit right alpine range forming the skyline and golden valley ridges.
 export const rightSummits = [
   [215, 114, -185],
   [254, 174, -355],

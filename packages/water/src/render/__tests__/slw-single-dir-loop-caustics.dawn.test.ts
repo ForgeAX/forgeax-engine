@@ -51,8 +51,8 @@ describe('Single-Layer Water single directional shadow loop and single-exit caus
       forwardExtras: false,
     });
 
-    expect(programs.forwardWgsl).toContain('fn kernel_lumen_translucency_gi_extent(');
-    expect(programs.forwardWgsl).not.toContain('fn kernel_lumen_sample_tr_rc_clipmap(');
+    expect(programs.forwardWgsl).toContain('fn kernel_dynamic_gi_translucency_gi_extent(');
+    expect(programs.forwardWgsl).not.toContain('fn kernel_dynamic_gi_sample_tr_rc_clipmap(');
     expect(programs.forwardWgsl).not.toContain('fn slwForwardEnvBackgroundRadiance(');
     expect(programs.forwardWgsl).not.toContain('kernel_trace_inline_ssr');
 
@@ -80,12 +80,11 @@ describe('Single-Layer Water single directional shadow loop and single-exit caus
       expect(resolveSkyIrr).toContain('return baseHemiRaw;');
 
       const fsMain = extractWgslFn(wgsl, 'fs_main');
-      expect(fsMain).toContain(
-        'let _slw_base_hemi = select(_base_hemi_raw, mix(_base_hemi_raw, _slw_lumen_tr_gi.rgb, _slw_lumen_tr_gi.a), !has_env);',
-      );
-      expect(fsMain).toContain(
-        'slwResolveSkyDiffuseIrradiance(n, has_env, _slw_base_hemi, probe_irr, probe_blend, _slw_lumen_tr_gi)',
-      );
+      const resolveIndirect = extractWgslFn(wgsl, 'shadingModelResolveIndirect');
+      const onDirLight = extractWgslFn(wgsl, 'shadingModelOnDirectionalLight');
+      const samplePlanar = extractWgslFn(wgsl, 'shadingModelSamplePlanarReflection');
+      expect(resolveIndirect).toContain('mix(ctx.baseHemiRaw, dynamicGiTrGi.rgb, dynamicGiTrGi.a)');
+      expect(resolveIndirect).toContain('slwResolveSkyDiffuseIrradiance(');
       expect(fsMain).not.toContain('u_view.ssr_params.x');
       expect(fsMain).not.toContain('_rp_base.a > 0.0 && metallic > 0.0');
       expect(countOccurrences(fsMain, 'eval_dir_shadow_unified(')).toBe(1);
@@ -93,8 +92,9 @@ describe('Single-Layer Water single directional shadow loop and single-exit caus
       expect(fsMain).toContain('(u_view.subsurface_profile_meta.w & 64u) != 0u');
       expect(fsMain).not.toContain('&& dot(n, l) > 0.0');
       expect(fsMain).not.toContain('if (dot(n, l) <= 0.0)');
-      expect(countOccurrences(fsMain, '_slw_vdir += slwEvaluateLightPhase(')).toBe(1);
-      expect(countOccurrences(fsMain, '_slw_caustic_sun_rad = radiance;')).toBe(1);
+      expect(countOccurrences(fsMain, 'shadingModelOnDirectionalLight(&sm, l, radiance);')).toBe(1);
+      expect(countOccurrences(onDirLight, '(*sm).vdir += slwEvaluateLightPhase(')).toBe(1);
+      expect(countOccurrences(onDirLight, '(*sm).causticSunRad = radiance;')).toBe(1);
       const localLoopMarker = fsMain.indexOf('let kind = light.flags_meta.x;');
       const localLoopEnd = fsMain.indexOf('let base_diff =', localLoopMarker);
       expect(localLoopMarker).toBeGreaterThan(0);
@@ -102,13 +102,15 @@ describe('Single-Layer Water single directional shadow loop and single-exit caus
       const dirLoopRegion = fsMain.slice(0, localLoopMarker);
       const localLoopRegion = fsMain.slice(localLoopMarker, localLoopEnd);
       expect(dirLoopRegion).toContain('(u_view.subsurface_profile_meta.w & 64u) != 0u');
-      expect(dirLoopRegion).toContain('_slw_vdir += slwEvaluateLightPhase(');
-      expect(localLoopRegion).not.toContain('_slw_vdir');
-      expect(localLoopRegion).not.toContain('_slw_caustic_sun_rad');
+      expect(dirLoopRegion).toContain('shadingModelOnDirectionalLight(&sm, l, radiance);');
+      expect(localLoopRegion).not.toContain('shadingModelOnDirectionalLight');
       expect(countOccurrences(fsMain, 'eval_pbr_brdf_standard(')).toBe(2);
       expect(fsMain).not.toContain('eval_physical_brdf(');
-      expect(countOccurrences(fsMain, 'samplePlanarReflection(')).toBe(1);
-      expect(countOccurrences(fsMain, 'kernel_sample_lumen_translucency_gi(')).toBe(1);
+      expect(countOccurrences(fsMain, 'shadingModelSamplePlanarReflection(')).toBe(1);
+      expect(countOccurrences(samplePlanar, 'samplePlanarReflection(')).toBe(1);
+      expect(countOccurrences(resolveIndirect, 'kernel_sample_dynamic_gi_translucency_gi(')).toBe(
+        1,
+      );
       // Single flat discard before lighting prevents Apple Metal SIMD-group normal/specular corruption.
       expect(countOccurrences(fsMain, 'discard;')).toBe(1);
 

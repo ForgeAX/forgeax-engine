@@ -116,51 +116,94 @@ export type ResolvedUpstreamRegistry = {
   readonly targets: ReadonlyMap<string, URL>;
 };
 
-function normalizeExcludedOrigin(
-  selfOrigin: string | (() => string | undefined) | undefined,
-): string | undefined {
-  const raw = typeof selfOrigin === 'function' ? selfOrigin() : selfOrigin;
-  return parseLoopbackOrigin(raw)?.origin;
+export type OriginExclusionInput =
+  | string
+  | (() => string | undefined)
+  | readonly (string | (() => string | undefined) | undefined)[]
+  | undefined;
+
+function normalizeExcludedOrigins(input: OriginExclusionInput): ReadonlySet<string> {
+  const excluded = new Set<string>();
+  const items = Array.isArray(input) ? input : [input];
+  for (const item of items) {
+    const raw = typeof item === 'function' ? item() : item;
+    const origin = parseLoopbackOrigin(raw)?.origin;
+    if (origin !== undefined) excluded.add(origin);
+  }
+  return excluded;
+}
+
+function registerUpstream(
+  targets: Map<string, URL>,
+  setDefault: (origin: URL) => void,
+  excluded: ReadonlySet<string>,
+  rawUrl: string | undefined,
+  keys: readonly (string | undefined)[],
+  { preferDefault = false, overwrite = true }: { preferDefault?: boolean; overwrite?: boolean } = {},
+): void {
+  const origin = parseLoopbackOrigin(rawUrl);
+  if (!origin || excluded.has(origin.origin)) return;
+  const hostKey = encodeUpstreamTargetKey(origin);
+  if (overwrite || !targets.has(hostKey)) targets.set(hostKey, origin);
+  for (const key of keys) {
+    if (!key || key.trim() === '') continue;
+    if (overwrite || !targets.has(key)) targets.set(key, origin);
+  }
+  if (preferDefault) setDefault(origin);
 }
 
 function collectStateUpstreams(
   state: WorkspaceState | undefined,
   targets: Map<string, URL>,
   setDefault: (origin: URL) => void,
-  excludedOrigin?: string,
+  excluded: ReadonlySet<string>,
 ) {
   if (!state) return;
-  const register = (rawUrl: string | undefined, keys: readonly (string | undefined)[], preferDefault = false) => {
-    const origin = parseLoopbackOrigin(rawUrl);
-    if (!origin || (excludedOrigin !== undefined && origin.origin === excludedOrigin)) return;
-    targets.set(encodeUpstreamTargetKey(origin), origin);
-    for (const key of keys) {
-      if (key && key.trim() !== '') targets.set(key, origin);
-    }
-    if (preferDefault) setDefault(origin);
-  };
-
   const doc =
     state.projectDocument ??
     (state.projectStatus && state.projectStatus.phase !== 'preparing' ? state.projectStatus.document : undefined);
-  register(doc?.url, ['project', 'default', doc?.targetId, doc?.sessionId], true);
-  register(state.projectTarget?.url, ['project', 'default', state.projectTarget?.targetId, state.projectTarget?.sessionId], true);
+  // Document URL comes from Engine Vite; register it with overwrite before any client-reported target URL.
+  registerUpstream(targets, setDefault, excluded, doc?.url, ['project', 'default', doc?.targetId, doc?.sessionId], {
+    preferDefault: true,
+    overwrite: true,
+  });
+  registerUpstream(
+    targets,
+    setDefault,
+    excluded,
+    state.projectTarget?.url,
+    ['project', 'default', state.projectTarget?.targetId, state.projectTarget?.sessionId],
+    { preferDefault: true, overwrite: false },
+  );
   if (state.projectStatus && 'target' in state.projectStatus && state.projectStatus.target) {
-    register(
+    registerUpstream(
+      targets,
+      setDefault,
+      excluded,
       state.projectStatus.target.url,
       ['project', 'default', state.projectStatus.target.targetId, state.projectStatus.target.sessionId],
-      true,
+      { preferDefault: true, overwrite: false },
     );
   }
-  register(state.play?.target?.url, ['play', state.play?.target?.targetId, state.play?.target?.sessionId], false);
+  registerUpstream(
+    targets,
+    setDefault,
+    excluded,
+    state.play?.target?.url,
+    ['play', state.play?.target?.targetId, state.play?.target?.sessionId],
+    { preferDefault: false, overwrite: false },
+  );
   if (Array.isArray(state.previews)) {
     for (const entry of state.previews) {
-      register(entry?.target?.url, [entry?.target?.targetId, entry?.target?.sessionId], false);
+      registerUpstream(targets, setDefault, excluded, entry?.target?.url, [entry?.target?.targetId, entry?.target?.sessionId], {
+        preferDefault: false,
+        overwrite: false,
+      });
     }
   }
   if (state.play?.target?.url) {
     const playOrigin = parseLoopbackOrigin(state.play.target.url);
-    if (playOrigin && (excludedOrigin === undefined || playOrigin.origin !== excludedOrigin)) {
+    if (playOrigin && !excluded.has(playOrigin.origin)) {
       setDefault(playOrigin);
     }
   }
@@ -174,26 +217,31 @@ function collectDirectBrokerUpstreams(
     Partial<Pick<ViewWorkspaceBroker, 'engine' | 'projectStatus' | 'projectTarget'>>,
   targets: Map<string, URL>,
   setDefault: (origin: URL) => void,
-  excludedOrigin?: string,
+  excluded: ReadonlySet<string>,
 ): boolean {
   let inspectedDirect = false;
-  const register = (rawUrl: string | undefined, keys: readonly (string | undefined)[], preferDefault = false) => {
-    const origin = parseLoopbackOrigin(rawUrl);
-    if (!origin || (excludedOrigin !== undefined && origin.origin === excludedOrigin)) return;
-    targets.set(encodeUpstreamTargetKey(origin), origin);
-    for (const key of keys) {
-      if (key && key.trim() !== '') targets.set(key, origin);
-    }
-    if (preferDefault) setDefault(origin);
-  };
-
   const status = broker.projectStatus;
   if (status !== undefined) {
     inspectedDirect = true;
     if (status.phase !== 'preparing') {
-      register(status.document?.url, ['project', 'default', status.document?.targetId, status.document?.sessionId], true);
+      // Never let a browser-reported proxy target.url overwrite the authoritative Vite document.url.
+      registerUpstream(
+        targets,
+        setDefault,
+        excluded,
+        status.document?.url,
+        ['project', 'default', status.document?.targetId, status.document?.sessionId],
+        { preferDefault: true, overwrite: true },
+      );
       if ('target' in status && status.target) {
-        register(status.target.url, ['project', 'default', status.target.targetId, status.target.sessionId], true);
+        registerUpstream(
+          targets,
+          setDefault,
+          excluded,
+          status.target.url,
+          ['project', 'default', status.target.targetId, status.target.sessionId],
+          { preferDefault: true, overwrite: false },
+        );
       }
     }
   }
@@ -202,15 +250,21 @@ function collectDirectBrokerUpstreams(
     inspectedDirect = true;
     const playTarget = engine.play?.target;
     if (playTarget?.url) {
-      register(playTarget.url, ['play', playTarget.targetId, playTarget.sessionId], false);
+      registerUpstream(targets, setDefault, excluded, playTarget.url, ['play', playTarget.targetId, playTarget.sessionId], {
+        preferDefault: false,
+        overwrite: false,
+      });
     }
     const previews = engine.previews ?? (engine.preview ? [engine.preview] : []);
     for (const entry of previews) {
-      register(entry?.target?.url, [entry?.target?.targetId, entry?.target?.sessionId], false);
+      registerUpstream(targets, setDefault, excluded, entry?.target?.url, [entry?.target?.targetId, entry?.target?.sessionId], {
+        preferDefault: false,
+        overwrite: false,
+      });
     }
     if (playTarget?.url) {
       const playOrigin = parseLoopbackOrigin(playTarget.url);
-      if (playOrigin && (excludedOrigin === undefined || playOrigin.origin !== excludedOrigin)) {
+      if (playOrigin && !excluded.has(playOrigin.origin)) {
         setDefault(playOrigin);
       }
     }
@@ -220,9 +274,9 @@ function collectDirectBrokerUpstreams(
 
 export function resolveBrokerUpstreamOrigins(
   broker: BrokerUpstreamSource | undefined,
-  selfOrigin?: string | (() => string | undefined),
+  selfOrigin?: OriginExclusionInput,
 ): ResolvedUpstreamRegistry {
-  const excludedOrigin = normalizeExcludedOrigin(selfOrigin);
+  const excluded = normalizeExcludedOrigins(selfOrigin);
   const targets = new Map<string, URL>();
   let defaultOrigin: URL | undefined;
   const setDefault = (origin: URL) => {
@@ -237,8 +291,8 @@ export function resolveBrokerUpstreamOrigins(
   }
   for (const candidate of brokers) {
     try {
-      if (!collectDirectBrokerUpstreams(candidate, targets, setDefault, excludedOrigin)) {
-        collectStateUpstreams(candidate.snapshot(), targets, setDefault, excludedOrigin);
+      if (!collectDirectBrokerUpstreams(candidate, targets, setDefault, excluded)) {
+        collectStateUpstreams(candidate.snapshot(), targets, setDefault, excluded);
       }
     } catch {
       // Ignore transient snapshots during broker disposal.
@@ -319,24 +373,57 @@ export type ProxyUpstreamResolver = (input: {
   readonly upstreamPathname: string;
 }) => ProxyUpstreamTarget | undefined;
 
+function collectExclusionSources(
+  options: {
+    readonly selfOrigin?: string | (() => string | undefined);
+    readonly excludedOrigins?: OriginExclusionInput;
+  },
+  requestSelfOrigin: string | undefined,
+): Array<string | (() => string | undefined) | undefined> {
+  const sources: Array<string | (() => string | undefined) | undefined> = [];
+  if (options.selfOrigin !== undefined) sources.push(options.selfOrigin);
+  if (options.excludedOrigins !== undefined) {
+    if (Array.isArray(options.excludedOrigins)) sources.push(...options.excludedOrigins);
+    else sources.push(options.excludedOrigins as string | (() => string | undefined));
+  }
+  if (sources.length === 0 && requestSelfOrigin !== undefined) sources.push(requestSelfOrigin);
+  return sources;
+}
+
+function syncLastKnownUpstreams(
+  lastKnownTargets: Map<string, URL>,
+  lastKnownDefault: URL | undefined,
+  registry: ResolvedUpstreamRegistry,
+  excluded: ReadonlySet<string>,
+): URL | undefined {
+  for (const [key, cached] of lastKnownTargets) {
+    if (excluded.has(cached.origin)) lastKnownTargets.delete(key);
+  }
+  let nextDefault = lastKnownDefault && excluded.has(lastKnownDefault.origin) ? undefined : lastKnownDefault;
+  for (const [key, origin] of registry.targets) {
+    if (!excluded.has(origin.origin)) lastKnownTargets.set(key, origin);
+  }
+  if (registry.defaultOrigin && !excluded.has(registry.defaultOrigin.origin)) {
+    nextDefault = registry.defaultOrigin;
+  }
+  return nextDefault;
+}
+
 export function createBrokerUpstreamResolver(
   getBroker: () => Pick<ViewWorkspaceBroker, 'snapshot' | 'pageSessions'> | undefined,
-  options: { readonly selfOrigin?: string | (() => string | undefined) } = {},
+  options: {
+    readonly selfOrigin?: string | (() => string | undefined);
+    readonly excludedOrigins?: OriginExclusionInput;
+  } = {},
 ): ProxyUpstreamResolver {
   const lastKnownTargets = new Map<string, URL>();
   let lastKnownDefault: URL | undefined;
   return ({ request, url, targetKey, upstreamPathname }) => {
     const requestSelfOrigin = request.headers.host ? `http://${request.headers.host}` : undefined;
-    const excludedOrigin = normalizeExcludedOrigin(options.selfOrigin ?? requestSelfOrigin);
-    const registry = resolveBrokerUpstreamOrigins(getBroker(), excludedOrigin);
-    for (const [key, origin] of registry.targets) {
-      if (excludedOrigin === undefined || origin.origin !== excludedOrigin) {
-        lastKnownTargets.set(key, origin);
-      }
-    }
-    if (registry.defaultOrigin && (excludedOrigin === undefined || registry.defaultOrigin.origin !== excludedOrigin)) {
-      lastKnownDefault = registry.defaultOrigin;
-    }
+    const exclusionSources = collectExclusionSources(options, requestSelfOrigin);
+    const excluded = normalizeExcludedOrigins(exclusionSources);
+    const registry = resolveBrokerUpstreamOrigins(getBroker(), exclusionSources);
+    lastKnownDefault = syncLastKnownUpstreams(lastKnownTargets, lastKnownDefault, registry, excluded);
     const workspaceTarget = url.searchParams.get('forgeaxWorkspaceTarget');
     const workspaceSession = url.searchParams.get('forgeaxWorkspaceSession');
     let refererTarget: string | null = null;
@@ -368,9 +455,9 @@ export function createBrokerUpstreamResolver(
     const lookup = (key: string | null | undefined) => {
       if (!key) return undefined;
       const live = registry.targets.get(key);
-      if (live && (excludedOrigin === undefined || live.origin !== excludedOrigin)) return live;
+      if (live && !excluded.has(live.origin)) return live;
       const cached = lastKnownTargets.get(key);
-      if (cached && (excludedOrigin === undefined || cached.origin !== excludedOrigin)) return cached;
+      if (cached && !excluded.has(cached.origin)) return cached;
       return undefined;
     };
     const explicit =
@@ -383,11 +470,9 @@ export function createBrokerUpstreamResolver(
       (isPlayResource ? lookup('play') : undefined);
     const fallbackDefault =
       registry.defaultOrigin ??
-      (lastKnownDefault && (excludedOrigin === undefined || lastKnownDefault.origin !== excludedOrigin)
-        ? lastKnownDefault
-        : undefined);
+      (lastKnownDefault && !excluded.has(lastKnownDefault.origin) ? lastKnownDefault : undefined);
     const origin = explicit ?? (targetKey && targetKey !== 'default' && targetKey !== 'project' && targetKey !== 'play' ? undefined : fallbackDefault);
-    if (!origin || (excludedOrigin !== undefined && origin.origin === excludedOrigin)) return undefined;
+    if (!origin || excluded.has(origin.origin)) return undefined;
     return { origin, upstreamPath: `${upstreamPathname}${url.search}` };
   };
 }
@@ -664,6 +749,7 @@ export type AttachSameOriginProxyOptions = {
   readonly staticRoot?: string;
   readonly engineRoot?: string;
   readonly selfOrigin?: () => string | undefined;
+  readonly excludedOrigins?: OriginExclusionInput;
   readonly workspaceWsPath?: string;
 };
 
@@ -715,9 +801,12 @@ export function attachSameOriginEngineProxy(
   };
 
   const isSelfLoopTarget = (request: IncomingMessage, target: ProxyUpstreamTarget): boolean => {
-    const configuredSelf = parseLoopbackOrigin(options.selfOrigin?.())?.origin;
+    const excluded = normalizeExcludedOrigins([
+      options.selfOrigin,
+      ...(Array.isArray(options.excludedOrigins) ? options.excludedOrigins : [options.excludedOrigins]),
+    ]);
     const hostSelf = request.headers.host ? parseLoopbackOrigin(`http://${request.headers.host}`)?.origin : undefined;
-    return target.origin.origin === configuredSelf || target.origin.origin === hostSelf;
+    return excluded.has(target.origin.origin) || target.origin.origin === hostSelf;
   };
 
   const forwardExisting = (request: IncomingMessage, response: ServerResponse) => {

@@ -77,7 +77,7 @@ describe('scene temporal varyings', () => {
 
   it.each(pbrTemporalConsumers)('%s imports the shared PBR temporal authority', (file) => {
     const source = readFileSync(resolve(import.meta.dirname, '..', file), 'utf8');
-    // View Z comes from the fragment position (UE Common.ush:1530-1542), not a varying.
+    // View Z comes from the fragment position, not a varying.
     expect(source).toMatch(/#import forgeax_scene_temporal::\{[^}]*\bsceneFragmentViewZ\b/);
     expect(source).toMatch(
       /#import forgeax_pbr::temporal::\{[^}]*\bpackStandardTemporalCoverage\b/,

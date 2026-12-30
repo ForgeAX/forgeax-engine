@@ -20,11 +20,15 @@ describe('authoring path', () => {
     const b = orthographic({ left: -2, right: 2, bottom: -1, top: 1 });
     a.clearColor[0] = 1;
     a.projectionOffset[1] = 0.5;
-    a.rangeEv[0] = -2;
+    a.minBrightness = -2;
     a.rates[0] = 5;
-    expect([...b.clearColor, ...b.projectionOffset, ...b.rangeEv, ...b.rates]).toEqual([
-      0, 0, 0, 0, 0, 0, -8, 8, 3, 1,
-    ]);
+    expect([
+      ...b.clearColor,
+      ...b.projectionOffset,
+      b.minBrightness,
+      b.maxBrightness,
+      ...b.rates,
+    ]).toEqual([0, 0, 0, 0, 0, 0, -8, 8, 3, 1]);
     expect(Camera.fields.clearColor.default).toEqual(new Float32Array(4));
     expect(Camera.fields.projectionOffset.default).toEqual(new Float32Array(2));
   });

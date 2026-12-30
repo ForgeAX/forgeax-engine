@@ -233,7 +233,6 @@ void okResult(
         far: 100,
         tonemap: TONEMAP_REINHARD_EXTENDED,
         exposure: 1.0,
-        whitePoint: 8.0,
       },
     },
   ),

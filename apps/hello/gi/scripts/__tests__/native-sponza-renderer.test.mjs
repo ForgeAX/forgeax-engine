@@ -11,14 +11,14 @@ import {
   inspectNativeSponzaGi,
 } from '../native-sponza-renderer.mjs';
 
-test('native GI inspection maps active Lumen HWRT diagnostics cleanly', () => {
+test('native GI inspection maps active Dynamic GI diagnostics cleanly', () => {
   const active = inspectNativeSponzaGi({
-    requestedMode: 'lumen-hwrt',
-    effectiveMode: 'lumen-hwrt',
+    requestedMode: 'dynamic-gi',
+    effectiveMode: 'dynamic-gi',
     gather: 'screen-probe',
     fallbackReason: null,
     active: true,
-    activePasses: ['lumen.hwrt.trace', 'lumen.hwrt.spatial', 'lumen.hwrt.composite'],
+    activePasses: ['dynamic-gi.trace', 'dynamic-gi.spatial', 'dynamic-gi.composite'],
   });
   assert.equal(active.state, 'ready');
   assert.equal(active.traversal, 'ray-query');
@@ -30,7 +30,7 @@ test('native GI inspection maps active Lumen HWRT diagnostics cleanly', () => {
 
 test('native GI inspection maps honest no-HWRT fallback, failure, and off states', () => {
   const fallback = inspectNativeSponzaGi({
-    requestedMode: 'lumen-hwrt',
+    requestedMode: 'dynamic-gi',
     effectiveMode: 'off',
     gather: 'irradiance-field',
     fallbackReason: 'backend-has-no-ray-query',
@@ -43,7 +43,7 @@ test('native GI inspection maps honest no-HWRT fallback, failure, and off states
   assert.equal(fallback.failed, false);
 
   const failed = inspectNativeSponzaGi({
-    requestedMode: 'lumen-hwrt',
+    requestedMode: 'dynamic-gi',
     effectiveMode: 'off',
     gather: 'screen-probe',
     fallbackReason: 'feature-init-failed',

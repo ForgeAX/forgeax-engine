@@ -1,6 +1,6 @@
 @group(0) @binding(2) var cloud_noise: texture_2d<f32>;
 
-// BlueNoise.cpp:FillUpBlueNoiseParametersFromTexture and BlueNoiseCommon.ush.
+//:FillUpBlueNoiseParametersFromTexture and.
 // The sample position is SV_Position, including the pixel center; there is no phase bias.
 fn cloud_trace_jitter(sv: vec2f) -> f32 {
   if cloud.view.w > 0.0 { return 0.5; }
@@ -14,9 +14,9 @@ fn cloud_trace_view(sv: vec2f) -> CloudTrace {
   let ray = cloud_ray(cloud.inv_view_proj, view_uv);
   let offset_x = cloud_ray(cloud.inv_view_proj, view_uv + vec2f(cloud.trace.z, 0.0));
   let offset_y = cloud_ray(cloud.inv_view_proj, view_uv + vec2f(0.0, cloud.trace.w));
-  // VolumetricCloudRendering.cpp:2320-2329 bounds the source coordinate
+  // bounds the source coordinate
   // by the view rect divided by the tracing factor. MinMax is a further
-  // 2x reduction of that grid (VolumetricCloud.usf:589-595).
+  // 2x reduction of that grid.
   let last = (vec2u(cloud.scene.xy) - 1u) / u32(cloud.phase.z);
   let half_depth = cloud.view.x == 0.0 || cloud.view.x == 1.0;
   let scale = u32(cloud.phase.w) / select(1u, 2u, half_depth);

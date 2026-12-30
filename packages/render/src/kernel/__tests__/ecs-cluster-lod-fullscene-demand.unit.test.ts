@@ -6,7 +6,7 @@ import {
   CLUSTER_LOD_VIEW_BIT_SHADOW,
   decodeDualViewGpuStreamingPageRequests,
   evaluateDualViewCpuStreamingPageRequests,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/feature-cluster-lod';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {

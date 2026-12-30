@@ -4,7 +4,7 @@ import {
   type ClusterLodMotionHistoryMode,
   DEFAULT_LIGHT_SHAFTS_PROFILE,
   type KernelStandardLightShaftsProfile,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { RenderPipelineAsset } from '@forgeax/engine-types';
 import { type AmbientOcclusionSettings, DEFAULT_AMBIENT_OCCLUSION_METHOD } from './ssao-config.js';
 export type RenderExtent = Readonly<
@@ -122,19 +122,19 @@ export function isStandardLightCount(value: unknown): value is StandardLightCoun
   );
 }
 export type StandardVolumetricFogQuality = 'low' | 'high';
-export type StandardGiLumenMode = 'screen-probe' | 'irradiance-field';
-export type StandardGiLumenLightingMode =
+export type StandardDynamicGiMode = 'screen-probe' | 'irradiance-field';
+export type StandardDynamicGiLightingMode =
   | 'surface-cache'
   | 'hit-lighting-for-reflections'
   | 'hit-lighting';
-export type StandardLumenHwrtGi = {
+export type StandardDynamicGi = {
   readonly [K in 'giIntensity' | 'reflectionsIntensity']?: number | undefined;
 } & { readonly [K in 'maxDistance' | 'maxReflectionRoughness']?: number | undefined } & {
   readonly [K in 'temporalAlpha' | 'bounceFill' | 'aoRadius']?: number | undefined;
 } & { readonly [K in 'aoIntensity' | 'skyIntensity']?: number | undefined } & {
-  readonly mode: 'lumen-hwrt';
-  readonly gather?: StandardGiLumenMode | undefined;
-  readonly lightingMode?: StandardGiLumenLightingMode | undefined;
+  readonly mode: 'dynamic-gi';
+  readonly gather?: StandardDynamicGiMode | undefined;
+  readonly lightingMode?: StandardDynamicGiLightingMode | undefined;
   readonly surfaceCacheAtlasSize?: number | undefined;
   readonly surfaceCacheMaxCapturesPerFrame?: number | undefined;
   readonly surfaceCacheMaxLightsPerTile?: 1 | 2 | 4 | 8 | 16 | 32 | undefined;
@@ -183,7 +183,7 @@ export type StandardLumenHwrtGi = {
   readonly farFieldDitherScale?: number | undefined;
   readonly nearFieldSceneRadius?: number | undefined;
 };
-export type StandardGiProfile = { readonly mode: 'off' } | StandardLumenHwrtGi;
+export type StandardGiProfile = { readonly mode: 'off' } | StandardDynamicGi;
 export interface StandardVolumetricFogProfile {
   readonly quality: StandardVolumetricFogQuality;
   readonly depth: 48 | 64;
@@ -242,13 +242,13 @@ export function validateLightShaftsProfile(
 }
 
 export type StandardProfile = {
-  readonly atmosphereLutModel?: 'ue5-desktop';
+  readonly atmosphereLutModel?: 'desktop-lut';
   readonly featureReadOnlyDepthBatching?: boolean;
 } & {
   readonly [K in 'directOutput' | 'roughRefraction']?: boolean;
 } & {
   /** Auto follows view dependencies. Explicit booleans force eligible Forward views on or off. */
-  readonly forwardPrepass?: import('@forgeax/engine-shader/kernel-srp').ForwardPrepassPolicy;
+  readonly forwardPrepass?: import('@forgeax/engine-shader/kernel-frame').ForwardPrepassPolicy;
 } & {
   readonly [K in 'featureReadOnlyDepthBatchDiagnostic' | 'contactShadows']?: boolean;
 } & Readonly<Record<'pbr' | 'ibl', boolean>> & {
@@ -338,13 +338,13 @@ export function resolveVolumetricFogProfile(
   return profile.volumetricFog ?? { quality: 'high', depth: 64, tileSize: 4 };
 }
 
-export type EcsLumenAutowireConfig =
+export type EcsDynamicGiAutowireConfig =
   | boolean
-  | (Omit<import('../../core-index.js').LumenHwrtKernelFeatureOptions, 'historyPool'> & {
+  | (Omit<import('../../core-index.js').DynamicGiKernelFeatureOptions, 'historyPool'> & {
       readonly enabled?: boolean | undefined;
     });
 
-const LUMEN_FORWARDED_KEYS = [
+const DYNAMIC_GI_FORWARDED_KEYS = [
   'lightingMode',
   'surfaceCacheAtlasSize',
   'surfaceCacheMaxCapturesPerFrame',
@@ -403,21 +403,21 @@ const LUMEN_FORWARDED_KEYS = [
   'nearFieldSceneRadius',
 ] as const;
 
-function pickDefinedLumenFields(src: Record<string, unknown>): Record<string, unknown> {
+function pickDefinedDynamicGiFields(src: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const k of LUMEN_FORWARDED_KEYS) {
+  for (const k of DYNAMIC_GI_FORWARDED_KEYS) {
     if (src[k] !== undefined) out[k] = src[k];
   }
   return out;
 }
 
-export function standardGiFromLumenConfig(
-  cfg: EcsLumenAutowireConfig | undefined,
+export function standardGiFromDynamicGiConfig(
+  cfg: EcsDynamicGiAutowireConfig | undefined,
 ): StandardGiProfile | undefined {
   if (cfg === undefined) return undefined;
   if (cfg === false) return { mode: 'off' };
   if (cfg === true)
-    return { mode: 'lumen-hwrt', gather: 'screen-probe' } as unknown as StandardGiProfile;
+    return { mode: 'dynamic-gi', gather: 'screen-probe' } as unknown as StandardGiProfile;
   const c = cfg as unknown as Record<string, unknown>;
   if (c.enabled === false || c.giEnabled === false || c.mode === 'off') return { mode: 'off' };
   const md =
@@ -427,18 +427,18 @@ export function standardGiFromLumenConfig(
         ? c.maxTraceDistance
         : undefined;
   return {
-    mode: 'lumen-hwrt',
+    mode: 'dynamic-gi',
     gather:
-      (c.gather as StandardGiLumenMode | undefined) ??
+      (c.gather as StandardDynamicGiMode | undefined) ??
       (c.mode === 'irradiance-field' ? 'irradiance-field' : 'screen-probe'),
-    ...pickDefinedLumenFields(c),
+    ...pickDefinedDynamicGiFields(c),
     ...(md !== undefined ? { maxDistance: md } : {}),
   } as unknown as StandardGiProfile;
 }
 
-export function lumenOptionsFromStandardGi(
+export function dynamicGiOptionsFromStandardGi(
   gi: StandardGiProfile | undefined,
-): Omit<import('../../core-index.js').LumenHwrtKernelFeatureOptions, 'historyPool'> | undefined {
+): Omit<import('../../core-index.js').DynamicGiKernelFeatureOptions, 'historyPool'> | undefined {
   if (!gi || gi.mode === 'off') return undefined;
   const g = gi as unknown as Record<string, unknown>;
   const md =
@@ -450,7 +450,7 @@ export function lumenOptionsFromStandardGi(
   return {
     giEnabled: true,
     mode: gi.gather ?? 'screen-probe',
-    ...pickDefinedLumenFields(g),
+    ...pickDefinedDynamicGiFields(g),
     reflectionsEnabled: g.reflections !== false && g.reflectionsEnabled !== false,
     ...(md !== undefined ? { maxDistance: md } : {}),
   };

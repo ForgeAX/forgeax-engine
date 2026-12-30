@@ -8,7 +8,7 @@ export function terrainLod(
   return Math.max(0, Math.min(maxLod, Math.log2(lod0Diameter / projectedDiameter)));
 }
 
-/** UE-style grid remap: both horizontal position and sampled height morph. */
+/** Continuous LOD grid remap: both horizontal position and sampled height morph smoothly across mip transitions. */
 export function terrainVertexCoordinates(
   x: number,
   z: number,

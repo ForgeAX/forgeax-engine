@@ -20,7 +20,7 @@ export interface SpotShadowFalsifier {
 }
 
 export interface SpotShadowScene {
-  readonly caseId: 'direct-spot-urp' | 'direct-spot-hdrp';
+  readonly caseId: 'direct-spot-forward' | 'direct-spot-deferred';
   readonly scene: {
     readonly width: 400;
     readonly height: 300;
@@ -98,12 +98,12 @@ const commonScene = {
   falsifiers: [
     { id: 'no-caster', mutation: 'remove the cube occluder draw', expected: 'shadow-delta-collapse' },
     { id: 'no-shadow-allocation', mutation: 'set SpotLight.castShadow=false', expected: 'shadow-delta-collapse' },
-    { id: 'wrong-tile', mutation: 'force the HDRP payload tile away from the producer tile', expected: 'tile-mismatch' },
+    { id: 'wrong-tile', mutation: 'force the deferred payload tile away from the producer tile', expected: 'tile-mismatch' },
     { id: 'reverse-occlusion', mutation: 'move the occluder behind the receiver', expected: 'shadow-delta-collapse' },
   ],
 } as const;
 
-export const SPOT_SHADOW_SCENES: Readonly<Record<'urp' | 'hdrp', SpotShadowScene>> = {
-  urp: Object.freeze({ ...commonScene, caseId: 'direct-spot-urp' }),
-  hdrp: Object.freeze({ ...commonScene, caseId: 'direct-spot-hdrp' }),
+export const SPOT_SHADOW_SCENES: Readonly<Record<'forward' | 'deferred', SpotShadowScene>> = {
+  forward: Object.freeze({ ...commonScene, caseId: 'direct-spot-forward' }),
+  deferred: Object.freeze({ ...commonScene, caseId: 'direct-spot-deferred' }),
 };

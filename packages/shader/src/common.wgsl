@@ -77,7 +77,7 @@ fn sampleMaterialTexture(
   return sampleMaterialTextureLinear(texture, textureSampler, uv, uvScale);
 }
 
-// Standard surface-domain sampling: UE adds View.MaterialTextureMipBias to every
+// Standard surface-domain sampling: applies view.surfaceMipBias.x (negative mip bias under temporal upsampling) to every
 // automatically filtered 2D material texture of the display view. Shadow, card
 // and capture views carry zero.
 fn sampleMaterialTextureBiased(
@@ -236,8 +236,7 @@ struct View {
   // Reference samples (negative: fast samples per slice), sun radius, AP range in km.
   // Flags: 1 AP, 2 sun, 4 scalar AP, 8 disable the fast height-fog sky term.
   atmosphereControl : vec4<f32>,
-  // x = Fog.skyOpacity: scale of the fog opacity on background pixels under
-  // an Atmosphere (1 = physical distant fog, 0 = sky unfogged).
+  // x = reserved (unused).
   // y = admitted Forward vertex-height route; zero retains screen/capture
   // consumers. The View owner selects it, never the material author.
   // z = perspective camera height density, or negative excluded view depth for screen fog.
@@ -246,18 +245,21 @@ struct View {
   fogSky : vec4<f32>,
   // SSR trace scale, per-ray steps, rays per pixel and temporal sample phase.
   // Dedicated fullscreen analytic-fog and atmosphere-compose views carry
-  // Fog.sunScatter in x, fixed-eye height density in y and frame PreExposure in w.
+  // hasPrimary in x, fixed-eye height density or exponent in y, cutoff in z, and frame PreExposure in w.
   ssrQuality : vec4<f32>,
   // Index + 1 is the compact GBuffer subsurface profile ID; zero entries are unused.
+  // Dedicated fullscreen atmosphere-compose views pack (directionalInscatteringColor.rgb, hasPrimary) in [0].
   subsurfaceProfiles : array<vec4<u32>, 4>,
   // CPU ground reference RGB. W = 0 for absent, 1 for ground direct lighting,
   // 2 when surfaces request per-pixel transmittance.
   groundSolar : vec4<f32>,
-  // X = automatic surface texture mip bias (UE View.MaterialTextureMipBias):
+  // X = automatic surface texture mip bias (negative under temporal upsampling):
   // negative under temporal upsampling of the display view, zero elsewhere.
   // Y = hashed-alpha frame rotation in [0, 1) and Z = 1 for a View whose
-  // TAA/TSR integrates stochastic coverage (both zero otherwise). W = 1 on a
+  // TAA/TemporalUpscaler integrates stochastic coverage (both zero otherwise). W = 1 on a
   // planar reflection capture: fog starts at the mirror (fog.wgsl).
+  // On dedicated fullscreen analytic-fog and atmosphere-compose views, X carries
+  // exponential height-fog startDistance in metres.
   surfaceMipBias : vec4<f32>,
 #ifdef LIGHT_FUNCTION_ATLAS_BINDINGS
   // Optional Light Function Atlas descriptor at [1408..1424).
@@ -469,7 +471,7 @@ fn viewDirectionToCamera(worldPosition : vec3<f32>) -> vec3<f32> {
 }
 
 fn view_atmosphere_fast_ap(v: View) -> bool {
-  // Bit 2 identifies UE5 atmosphere data; fast AP uses its own flag.
+  // Bit 2 identifies full desktop LUT atmosphere data; fast aerial perspective uses its own flag.
   return (u32(v.atmosphereControl.w) & 16u) != 0u;
 }
 
@@ -508,22 +510,21 @@ fn view_atmosphere_light_direction(v: View) -> vec3<f32> {
 // slots adjacent to view UBO at 0). M3 uses 3x3 PCF with textureLoad on
 // shadowMap for 9-tap depth sampling; shadowSampler retained for GPU probe.
 //
-// feat-20260612-point-light-shadows-urp-hdrp M1 / T-M1-8 (plan-strategy §D-1 + §D-8):
+// Point-light shadow mapping:
 // Binding 5 declares the cube_array shadow atlas (texture_depth_cube_array,
 // layers=4, depth32float; one cube per shadow-casting point light, cap=4).
-// Binding 6 declares the per-light shadow params buffer (URP only — proj
-// constants for cube depth-ref reconstruction); HDRP rides the same constants
-// on direct-light metadata so binding 6 stays unbound on
-// the HDRP path. Sample-time gating by PointLight.shadowAtlasLayer >= 0.
+// Binding 6 declares the per-light shadow params buffer (forward path — proj
+// constants for cube depth-ref reconstruction); deferred lighting reads the
+// same constants from direct-light metadata so binding 6 stays unbound on
+// the deferred path. Sample-time gating by PointLight.shadowAtlasLayer >= 0.
 // Each directional cascade owns one layer, so a cascade that re-rasters
 // clears only its own layer and cached cascades keep their depth.
 @group(0) @binding(3) var shadowMap       : texture_depth_2d_array;
 @group(0) @binding(4) var shadowSampler   : sampler_comparison;
-// feat-20260612-point-light-shadows-urp-hdrp M3 / T-M3-7 (plan-strategy §D-1 + §D-8):
 // Bindings 5 + 6 carry the cube_array shadow atlas + per-light shadow params
-// buffer. URP forward consumers (this file's `forgeax_view::common`) declare
+// buffer. Forward consumers (this file's `forgeax_view::common`) declare
 // them only when the `POINT_SHADOW_AVAILABLE` naga_oil define is true so
-// material shaders that share the URP BGL but do not yet require shadows
+// material shaders that share the forward BGL but do not yet require shadows
 // keep validating with the lean BGL shape (binding 0..4) — the runtime
 // `viewBindGroupLayout` in createRenderer.ts is the matching SSOT.
 //
@@ -534,7 +535,7 @@ fn view_atmosphere_light_direction(v: View) -> vec3<f32> {
 //   `PointLight.shadowAtlasLayer >= 0`.
 //
 // Per-light shadow params (binding 6):
-//   `array<vec4<f32>, 4>` carrying the URP-side proj constants for cube
+//   `array<vec4<f32>, 4>` carrying the forward-side proj constants for cube
 //   depth-ref reconstruction (research L0.5 + L1.13). Each lane stores the
 //   (near, far, depthBias, normalBias) for one shadow-casting point light;
 //   slot N matches `PointLight.shadowAtlasLayer = N`. Direct and clustered
@@ -631,7 +632,7 @@ struct ShadowCasterCascade {
 // Optional authored SpotLight projector. Surface and volume bind the same
 // accepted TextureAsset view and linear-clamp sampler; an unprojected spot
 // receives the renderer-owned white fallback. The declaration is capability
-// gated because the complete HDRP PBR view/material ABI reaches the WebGPU
+// gated because the complete deferred PBR view/material ABI reaches the WebGPU
 // minimum of 16 sampled textures without this optional cookie. Devices that
 // cannot expose the 17th sampled texture select the matching white-projector
 // shader variant and omit these resources from the view BGL.

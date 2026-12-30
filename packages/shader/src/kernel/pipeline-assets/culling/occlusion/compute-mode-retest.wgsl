@@ -1,5 +1,5 @@
 // Rows the first test rejected, against the depth the first pass drew.
-@compute @workgroup_size(__FX_TPL_0__)
+@compute @workgroup_size(OCCLUSION_GROUP)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let slot = gid.x;
   if (slot >= u32(u.verdict.y) || slot >= s_bounds.header.y) { return; }

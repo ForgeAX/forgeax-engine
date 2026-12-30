@@ -1027,14 +1027,14 @@ export type SurfaceMaterialOptions =
   | ({
       readonly shadingModel: 'thin-translucent';
       /**
-       * Geometric pane coverage mask in `[0, 1]` (default `1.0`), matching UE 5.9
+       * Geometric pane coverage mask in `[0, 1]` (default `1.0`), matching
        * `ThinTranslucent` `SurfaceCoverage`. Keep at `1.0` for solid glass panes so
        * physical Fresnel specular reflections stay at full strength; lowering it fades
        * the entire pane (reflections + transmission) toward empty air.
        */
       readonly surfaceCoverage?: number;
       /**
-       * Opaque surface-layer opacity in `[0, 1]` (default `0.0`), matching UE 5.9
+       * Opaque surface-layer opacity in `[0, 1]` (default `0.0`), matching
        * `ThinTranslucent` `Opacity` (frost, dust, painted film over the glass).
        */
       readonly coatingOpacity?: number;
@@ -1495,8 +1495,37 @@ function decal(o: DecalOptions): T.MaterialRootAsset {
   T.assertMaterialAsset(mat, 'Materials.decal');
   return mat;
 }
+export interface MaterialInstanceOptions {
+  /** Source GUID of the parent MaterialAsset (master root or another derived instance). */
+  readonly parent: T.AssetGuid | string;
+  /** Parameter value overrides; pass `null` to clear an inherited optional value. */
+  readonly values?: Readonly<Record<string, T.MaterialValue | null>>;
+  /** Optional static-switch overrides compiled against the parent's shader family. */
+  readonly staticSwitches?: T.MaterialStaticSwitches;
+  /** Optional subsurface profile GUID override. */
+  readonly subsurfaceProfile?: string;
+  /** Optional particle input bindings for derived VFX materials. */
+  readonly particleInputs?: readonly T.MaterialParticleInput[];
+}
+function instance(o: MaterialInstanceOptions): T.MaterialChildAsset {
+  const raw = o as unknown as Record<string, unknown>;
+  const mat: Record<string, unknown> = {
+    kind: 'material',
+    parent: o.parent,
+    ...(o.values !== undefined && { values: o.values }),
+    ...(o.staticSwitches !== undefined && { staticSwitches: o.staticSwitches }),
+    ...(o.subsurfaceProfile !== undefined && { subsurfaceProfile: o.subsurfaceProfile }),
+    ...(o.particleInputs !== undefined && { particleInputs: o.particleInputs }),
+  };
+  for (const field of T.MATERIAL_CHILD_FORBIDDEN_FIELDS) {
+    if (Object.hasOwn(raw, field) && raw[field] !== undefined) mat[field] = raw[field];
+  }
+  T.assertMaterialAsset(mat, 'Materials.instance');
+  return mat as unknown as T.MaterialChildAsset;
+}
 export const Materials = {
   decal,
+  instance,
   lightFunction,
   lightFunctionPreview,
   volume: { cloud, cloudInstance },

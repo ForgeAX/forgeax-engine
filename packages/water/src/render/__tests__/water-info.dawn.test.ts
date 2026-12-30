@@ -136,7 +136,7 @@ function capture(
   };
 }
 
-/** Pass 1 ( WaterInfoMerge) at a texel centre before velocity blur. */
+/** Pass 1 (WaterInfo merge) at a texel centre before velocity blur. */
 function mergedTexel(px: number, py: number): [number, number, number, number] {
   const x = -EXTENT_M / 2 + ((px + 0.5) / SIZE) * EXTENT_M;
   const z = -EXTENT_M / 2 + ((py + 0.5) / SIZE) * EXTENT_M;
@@ -346,8 +346,7 @@ describe('water info captures [dawn]', () => {
       expect(after[centre]).toBeCloseTo(0, 6);
       expect(after[centre + 2]).toBeCloseTo(0, 5);
 
-      // Without a ground draw, uncovered ground defaults to GroundZMin (NormalizedGroundZ = 0)
-      // per WaterInfoMerge:57-58.
+      // Without a ground draw, uncovered ground defaults to groundYMinM (normalizedGroundZ = 0).
       const bare: WaterInfoCapture = {
         ...capture('zone:view', {}, 'scene-3'),
         groundDraws: [],

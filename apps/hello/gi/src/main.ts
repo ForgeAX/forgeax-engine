@@ -6,7 +6,7 @@ import { createApp } from '@forgeax/engine-app/browser';
 import { Time, Update } from '@forgeax/engine-ecs';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import {
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   DEFAULT_STANDARD_PROFILE,
   type FrameReceipt,
 } from '@forgeax/engine-render';
@@ -97,7 +97,7 @@ if (sceneId === 'sponza') {
   assets.instantiate(scene, world).unwrap();
   const light = spawnLight(world, SPONZA.light);
   spawnSponzaSky(world);
-  const camera = spawnCamera(world, SPONZA.camera, 1, ANTIALIAS_TSR);
+  const camera = spawnCamera(world, SPONZA.camera, 1, ANTIALIAS_TEMPORAL_UPSCALER);
   controls = {
     setLight: (on, moved = false) => setLightState(world, light, SPONZA.light, on, moved),
     setEmissive: () => {},

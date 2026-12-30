@@ -95,10 +95,13 @@ impl PersistentPipelineCache {
             })
         };
         if loaded_bytes > 0 {
-            eprintln!(
-                "[kernel-wgpu] loaded persistent pipeline cache {} ({} KiB)",
-                path.display(),
-                loaded_bytes / 1024
+            crate::platform_log::log_info(
+                "ForgeaxWgpu",
+                &format!(
+                    "[kernel-wgpu] loaded persistent pipeline cache {} ({} KiB)",
+                    path.display(),
+                    loaded_bytes / 1024
+                ),
             );
         }
         Some(Self {
@@ -171,9 +174,12 @@ impl PersistentPipelineCache {
                 .name("forgeax-pso-cache-save".to_owned())
                 .spawn(move || {
                     if let Err(err) = write_cache_atomic(&path, &bytes) {
-                        eprintln!(
-                            "[kernel-wgpu] pipeline cache write failed ({}): {err}",
-                            path.display()
+                        crate::platform_log::log_warn(
+                            "ForgeaxWgpu",
+                            &format!(
+                                "[kernel-wgpu] pipeline cache write failed ({}): {err}",
+                                path.display()
+                            ),
                         );
                     }
                     flag.store(false, Ordering::Release);
@@ -182,9 +188,12 @@ impl PersistentPipelineCache {
                 self.write_in_flight.store(false, Ordering::Release);
             }
         } else if let Err(err) = write_cache_atomic(&path, &bytes) {
-            eprintln!(
-                "[kernel-wgpu] pipeline cache flush failed ({}): {err}",
-                path.display()
+            crate::platform_log::log_warn(
+                "ForgeaxWgpu",
+                &format!(
+                    "[kernel-wgpu] pipeline cache flush failed ({}): {err}",
+                    path.display()
+                ),
             );
         }
     }

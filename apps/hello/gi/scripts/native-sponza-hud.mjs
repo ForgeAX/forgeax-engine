@@ -128,7 +128,7 @@ ${startupCover}
 
     <div id="sp-pane-quality" class="tab-pane" data-active="false">
       <div>
-        <div class="sec-title">LUMEN GLOBAL ILLUMINATION</div>
+        <div class="sec-title">HYBRID GLOBAL ILLUMINATION</div>
         <div class="seg-row">
           <button id="sp-gi-off" class="compact" type="button">Off</button>
           <button id="sp-gi-field" class="compact" type="button">Irradiance</button>
@@ -136,7 +136,7 @@ ${startupCover}
         </div>
       </div>
       <div>
-        <div class="sec-title">LUMEN LIGHTING MODE</div>
+        <div class="sec-title">GI LIGHTING MODE</div>
         <div class="seg-row">
           <button id="sp-lm-sc" class="compact" type="button">Surface Cache</button>
           <button id="sp-lm-refl" class="compact" type="button">Hit-Light Refl</button>
@@ -152,11 +152,11 @@ ${startupCover}
         </div>
       </div>
       <div>
-        <div class="sec-title">UPSCALING (TSR)</div>
+        <div class="sec-title">TEMPORAL UPSCALING</div>
         <div class="seg-row">
-          <button id="sp-tsr-50" class="compact" type="button">50%</button>
-          <button id="sp-tsr-75" class="compact" type="button">75%</button>
-          <button id="sp-tsr-100" class="compact" type="button">100%</button>
+          <button id="sp-upscale-50" class="compact" type="button">50%</button>
+          <button id="sp-upscale-75" class="compact" type="button">75%</button>
+          <button id="sp-upscale-100" class="compact" type="button">100%</button>
         </div>
       </div>
       <div>
@@ -180,7 +180,7 @@ ${startupCover}
         </div>
       </div>
       <div>
-        <div class="sec-title">LUMEN TUNING</div>
+        <div class="sec-title">GI TUNING</div>
         <div class="grid-2">
           <button id="sp-indirect" class="compact" type="button">GI Bounce: 1.0x</button>
           <button id="sp-far-field" class="compact" type="button">Far Field: ON</button>
@@ -243,9 +243,9 @@ const BUTTON_COMMANDS = [
   ['sp-shadow-off', 'shadow-off'],
   ['sp-shadow-csm', 'shadow-csm'],
   ['sp-shadow-vsm', 'shadow-vsm'],
-  ['sp-tsr-50', 'tsr-50'],
-  ['sp-tsr-75', 'tsr-75'],
-  ['sp-tsr-100', 'tsr-100'],
+  ['sp-upscale-50', 'upscale-50'],
+  ['sp-upscale-75', 'upscale-75'],
+  ['sp-upscale-100', 'upscale-100'],
   ['sp-path-deferred', 'path-deferred'],
   ['sp-path-forward', 'path-forward'],
   ['sp-refl', 'toggle-reflections'],
@@ -303,7 +303,7 @@ function formatStatusBarReadout(state) {
   const sh = resolveShadowMode(state).toUpperCase();
   const viewTag = state.debugView && state.debugView !== 'lit' ? ` · View: ${state.debugView}` : '';
   const rhiTag = state.rhiCaptureStatus ? ` · ${state.rhiCaptureStatus}` : '';
-  return `${rp} · ${gi} · ${sh} · TSR ${state.tsrPercent}% · ${state.width}x${state.height}${viewTag}${rhiTag}`;
+  return `${rp} · ${gi} · ${sh} · Upscale ${state.upscalePercent}% · ${state.width}x${state.height}${viewTag}${rhiTag}`;
 }
 
 function syncSceneControls(byId, state) {
@@ -368,9 +368,9 @@ function syncQualityAndDebugControls(byId, state) {
   setPressed(byId('sp-shadow-csm'), sh === 'csm');
   setPressed(byId('sp-shadow-vsm'), sh === 'vsm');
 
-  setPressed(byId('sp-tsr-50'), state.tsrPercent <= 55);
-  setPressed(byId('sp-tsr-75'), state.tsrPercent > 55 && state.tsrPercent < 90);
-  setPressed(byId('sp-tsr-100'), state.tsrPercent >= 90);
+  setPressed(byId('sp-upscale-50'), state.upscalePercent <= 55);
+  setPressed(byId('sp-upscale-75'), state.upscalePercent > 55 && state.upscalePercent < 90);
+  setPressed(byId('sp-upscale-100'), state.upscalePercent >= 90);
 
   const rp = state.renderPath ?? 'deferred';
   setPressed(byId('sp-path-deferred'), rp === 'deferred');
@@ -566,7 +566,7 @@ export async function createSponzaHud({ facts, enqueue, font, wasm, onError, sta
       const sunKey = `${state.sunCycle === true}|${state.sunLabel ?? ''}|${Math.round(state.sunElevDeg ?? 0)}`;
       const shKey = resolveShadowMode(state);
       const featKey = `${state.lightingMode ?? 'surface-cache'}|${state.renderPath ?? 'deferred'}|${state.orbMode ?? 'off'}|${shKey}|${(state.indirectIntensity ?? 1).toFixed(1)}|${state.scMaxCaptures ?? 300}|${state.farFieldEnabled !== false}|${state.r1Water === true}|${state.r1Glass === true}|${state.r1Clearcoat === true}|${state.r1Fog === true}|${state.r1IesLight === true}|${state.cameraViewId ?? 'courtyard'}`;
-      const controlKey = `${state.mode}|${featKey}|${state.debugView ?? 'lit'}|${sunKey}|${state.rhiCaptureBusy === true}|${state.rhiCaptureStatus ?? ''}|${state.reflections}|${state.automaticExposure}|${state.exposureEv.toFixed(1)}|${state.fullscreen}|${state.autoOrbit}|${state.tsrPercent}|${state.width}x${state.height}|${expandedState}|${activeTab}`;
+      const controlKey = `${state.mode}|${featKey}|${state.debugView ?? 'lit'}|${sunKey}|${state.rhiCaptureBusy === true}|${state.rhiCaptureStatus ?? ''}|${state.reflections}|${state.automaticExposure}|${state.exposureEv.toFixed(1)}|${state.fullscreen}|${state.autoOrbit}|${state.upscalePercent}|${state.width}x${state.height}|${expandedState}|${activeTab}`;
       const controlChanged = controlKey !== lastControlKey;
       const telemetryKey = `${state.fps.toFixed(1)}|${Math.round(state.maxGapMs)}|${expandedState && activeTab === 'debug' ? `${state.exposureState}|${state.poseText}` : ''}`;
       const telemetryDue =

@@ -4,7 +4,7 @@ import { createWorldReplicaSource } from '@forgeax/engine-ecs/replica';
 import { createBoxGeometry, createPrimitiveMesh } from '@forgeax/engine-geometry';
 import {
   AmbientOcclusion,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Atmosphere,
   CAMERA_EXPOSURE_MODE_AUTO,
   Camera,
@@ -97,7 +97,6 @@ function makeBasePublicationPacket(overrides: Partial<RenderPublication> = {}): 
           orthoTop: 1,
           tonemap: 0,
           exposure: 1,
-          whitePoint: 1,
           antialias: 0,
           bloom: 0,
           bloomThreshold: 1,
@@ -1328,7 +1327,7 @@ describe('createKernelPublishedRendererAdapter', () => {
         {
           component: Camera,
           data: {
-            antialias: ANTIALIAS_TSR,
+            antialias: ANTIALIAS_TEMPORAL_UPSCALER,
             transparency: TRANSPARENCY_WEIGHTED_BLENDED,
             exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
             compensationEv: 0.5,
@@ -1551,7 +1550,7 @@ describe('createKernelPublishedRendererAdapter', () => {
       expect(camRow).toBeDefined();
       if (camRow !== undefined) {
         const cam = camRow.get(Camera);
-        expect(cam.antialias).toBe(ANTIALIAS_TSR);
+        expect(cam.antialias).toBe(ANTIALIAS_TEMPORAL_UPSCALER);
         expect(cam.transparency).toBe(TRANSPARENCY_WEIGHTED_BLENDED);
         expect(cam.exposureMode).toBe(CAMERA_EXPOSURE_MODE_AUTO);
         expect(cam.compensationEv).toBeCloseTo(0.5);

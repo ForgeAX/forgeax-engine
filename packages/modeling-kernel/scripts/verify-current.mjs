@@ -13,11 +13,6 @@ export const PKG_ROOT = resolve(SCRIPT_DIR, '..');
 export const REPO_ROOT = resolve(PKG_ROOT, '../..');
 
 const ARTIFACT_SPECS = {
-  core: {
-    tier: 'core',
-    wasmFile: 'modeling_kernel_core.wasm',
-    gzipFile: 'modeling_kernel_core.wasm.gz',
-  },
   full: {
     tier: 'full',
     wasmFile: 'modeling_kernel.wasm',
@@ -123,16 +118,14 @@ function buildArtifactProvenance(dir, spec, expectedExportCount) {
 
 export function writeProvenance(dirName = 'pkg') {
   const dir = resolve(PKG_ROOT, dirName);
-  const { core, poly, bake } = collectTieredAbiDeclarations();
-  const coreBuilt = buildArtifactProvenance(dir, ARTIFACT_SPECS.core, core.size);
+  const { poly, bake } = collectTieredAbiDeclarations();
   const fullBuilt = buildArtifactProvenance(dir, ARTIFACT_SPECS.full, poly.size + bake.size);
   const polyBuilt = buildArtifactProvenance(dir, ARTIFACT_SPECS.poly, poly.size);
   writeFileSync(resolve(PKG_ROOT, 'src/generated/modeling-kernel-abi.d.ts'), fullBuilt.declaration);
   const provenance = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     sourceSha256: computeSourceSha256(),
     artifacts: {
-      core: coreBuilt.record,
       full: fullBuilt.record,
       poly: polyBuilt.record,
     },
@@ -181,8 +174,8 @@ export function verifyCurrent(dirName = 'pkg') {
     throw new Error(`modeling-kernel provenance missing: ${provenancePath}`);
   }
   const provenance = JSON.parse(readFileSync(provenancePath, 'utf8'));
-  if (provenance.schemaVersion !== 2 || !provenance.artifacts) {
-    throw new Error(`modeling-kernel provenance schemaVersion must be 2 in ${provenancePath}`);
+  if (provenance.schemaVersion !== 3 || !provenance.artifacts) {
+    throw new Error(`modeling-kernel provenance schemaVersion must be 3 in ${provenancePath}`);
   }
   const expectedSource = computeSourceSha256();
   if (provenance.sourceSha256 !== expectedSource) {
@@ -190,7 +183,6 @@ export function verifyCurrent(dirName = 'pkg') {
       `modeling-kernel source mismatch: expected ${expectedSource}, got ${provenance.sourceSha256}`,
     );
   }
-  verifySingleArtifact(dir, ARTIFACT_SPECS.core, provenance.artifacts.core);
   verifySingleArtifact(dir, ARTIFACT_SPECS.full, provenance.artifacts.full);
   verifySingleArtifact(dir, ARTIFACT_SPECS.poly, provenance.artifacts.poly);
   const expectedAbi = abiDeclaration().replaceAll('\r\n', '\n');
@@ -224,13 +216,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     } else if (mode === '--write-provenance') {
       const p = writeProvenance('pkg');
       process.stdout.write(
-        `[modeling-kernel] wrote provenance v2 (source=${p.sourceSha256.slice(0, 12)}, core=${p.artifacts.core.bytes}B/${p.artifacts.core.gzipBytes}B gz, full=${p.artifacts.full.bytes}B/${p.artifacts.full.gzipBytes}B gz, poly=${p.artifacts.poly.bytes}B/${p.artifacts.poly.gzipBytes}B gz)\n`,
+        `[modeling-kernel] wrote provenance v3 (source=${p.sourceSha256.slice(0, 12)}, full=${p.artifacts.full.bytes}B/${p.artifacts.full.gzipBytes}B gz/${p.artifacts.full.exports} exports, poly=${p.artifacts.poly.bytes}B/${p.artifacts.poly.gzipBytes}B gz/${p.artifacts.poly.exports} exports)\n`,
       );
     } else if (mode === '--verify' || mode === '--verify-dist') {
       const target = mode === '--verify-dist' ? 'dist' : 'pkg';
       const p = verifyCurrent(target);
       process.stdout.write(
-        `[modeling-kernel] OK (${target} source=${p.sourceSha256.slice(0, 12)}, core=${p.artifacts.core.gzipBytes}B gz, full=${p.artifacts.full.gzipBytes}B gz, poly=${p.artifacts.poly.gzipBytes}B gz)\n`,
+        `[modeling-kernel] OK (${target} source=${p.sourceSha256.slice(0, 12)}, full=${p.artifacts.full.gzipBytes}B gz, poly=${p.artifacts.poly.gzipBytes}B gz)\n`,
       );
     } else {
       throw new Error('usage: verify-current.mjs [--verify|--verify-dist|--source-key|--write-provenance]');

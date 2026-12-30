@@ -9,4 +9,4 @@ export {
   buildBakedFieldUpsampleWgsl,
   createBakedFieldKernelFeature,
   packBakedFieldUniform,
-} from '@forgeax/engine-shader/srp-baked-field';
+} from '@forgeax/engine-shader/feature-baked-field';

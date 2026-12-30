@@ -21,15 +21,15 @@ material paints one constant texel; only projection can show the checker.
 
 ## Model
 
-- **Triplanar** (Unreal `WorldAlignedTexture`, Three.js TSL `triplanarTexture`):
+- **Triplanar** (world/object-aligned planar projection, Three.js TSL `triplanarTexture`):
   three planar samples blended by `|n|^sharpness`, in world or object space,
   times `scale`. Each tap uses explicit gradients of the projected position,
   so mip selection stays continuous across blend seams. Normal maps use the
   whiteout blend (Golus, "Normal Mapping for a Triplanar Shader"), which keeps
   the tangent-space swizzle per plane without a tangent frame. Object space
   projects on `positionOS` and returns through the object-to-world cofactor.
-- **Object-space normal** (Three.js `ObjectSpaceNormalMap`, Unreal
-  "Tangent Space Normal" off): the map decodes to an object-space direction and
+- **Object-space normal** (Three.js `ObjectSpaceNormalMap`, non-tangent-space
+  normal maps): the map decodes to an object-space direction and
   transforms by `cofactor(M)`, which stays correct under non-uniform scale and
   mirroring; no vertex tangents are read.
 - **Lambert** (Three.js `MeshLambertMaterial`): the Standard surface with the

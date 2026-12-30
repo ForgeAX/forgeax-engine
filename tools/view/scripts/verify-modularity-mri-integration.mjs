@@ -57,7 +57,7 @@ function formatBytes(bytes) {
 async function setTheme(page, theme) {
   await page.evaluate((next) => {
     document.documentElement.dataset.theme = next;
-    localStorage.setItem('forgeax.view.theme', next);
+    localStorage.setItem('forgeax-view-theme', next);
   }, theme);
   await page.waitForTimeout(300);
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
@@ -121,14 +121,27 @@ try {
   });
 
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const wsAnalyzeReadsBeforeOpen = [];
   page.on('pageerror', (err) => pageErrors.push(err.message));
+  page.on('websocket', (ws) => {
+    ws.on('framesent', (frame) => {
+      if (typeof frame.payload === 'string' && frame.payload.includes('engine.diagnostics.analyze.read')) {
+        wsAnalyzeReadsBeforeOpen.push(frame.payload);
+      }
+    });
+  });
   await page.addInitScript(() => {
     localStorage.setItem('forgeax.view.locale', 'en');
-    localStorage.setItem('forgeax.view.theme', 'dark');
+    localStorage.setItem('forgeax-view-theme', 'dark');
   });
 
   await page.goto(state.url, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => globalThis.__forgeaxViewReady?.mounted, undefined, { timeout: 30_000 });
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const mountedBeforeClick = await page.evaluate(() => Boolean(document.querySelector('.fx-mri')));
+  assert.equal(mountedBeforeClick, false, 'MRI panel must stay unmounted before its tab is opened');
+  assert.equal(wsAnalyzeReadsBeforeOpen.length, 0, 'Cold start must send zero analyze.read requests before opening MRI');
+  record('lazy-cold-start-zero-analyze-read');
   await openMriTab(page);
 
   const mri = page.locator('.fx-mri');
@@ -205,6 +218,20 @@ try {
   await openMriTab(page);
   await page.waitForFunction(() => document.querySelector('.fx-mri')?.dataset.mriStatus === 'loaded');
   record('cache-restored-on-reload');
+
+  // Switching to an uncached target must immediately clear the previous report (no stale browser data).
+  await mri.locator('header select').selectOption('wechat');
+  await page.waitForFunction(() => document.querySelector('.fx-mri')?.dataset.mriStatus === 'empty');
+  assert.equal(await mri.locator('[data-mri-kpi="total-raw"]').count(), 0);
+  await mri.locator('header select').selectOption('browser');
+  await page.waitForFunction(() => document.querySelector('.fx-mri')?.dataset.mriStatus === 'loaded');
+  record('target-switch-clears-stale-report');
+
+  // Verify Plugins KPI breakdown sums strictly to totalPlugins.
+  const pluginsNote = await mri.locator('[data-mri-kpi="plugins-note"]').innerText();
+  const noteSum = [...pluginsNote.matchAll(/\d+/g)].reduce((sum, match) => sum + Number(match[0]), 0);
+  assert.equal(noteSum, report.architecture.coverage.totalPlugins, `Expected KPI note "${pluginsNote}" to sum to ${report.architecture.coverage.totalPlugins}`);
+  record('plugins-kpi-sum-matches-total', { pluginsNote, totalPlugins: report.architecture.coverage.totalPlugins });
 
   // Toggle Treemap Files <-> Packages.
   await mri.locator('[data-mri-treemap="files"]').waitFor({ state: 'visible' });

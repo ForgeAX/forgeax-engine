@@ -1,3 +1,4 @@
+import { preprocessWgsl } from '@forgeax/engine-shader';
 import { RENDER_SDF_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-sdf';
 import { ok } from '@forgeax/engine-types';
 import { rayReferenceFailure } from './scene.js';
@@ -60,10 +61,16 @@ export interface WorldBoundsPoolOptions {
 }
 
 /** All readers use the same typed pool; index failure never changes canonical rows. */
-export const WORLD_BOUNDS_POOL_WGSL = RENDER_WGSL_ASSETS['raytracing/world-bounds/pool']
-  .replaceAll('__FX_RTPL_0__', String(WORLD_BOUNDS_POOL_MAGIC))
-  .replaceAll('__FX_RTPL_1__', String(WORLD_BOUNDS_POOL_VERSION))
-  .replaceAll('__FX_RTPL_2__', String(WORLD_BOUNDS_POOL_MAX_BYTES / 4));
+export const WORLD_BOUNDS_POOL_WGSL = preprocessWgsl(
+  RENDER_WGSL_ASSETS['raytracing/world-bounds/pool'],
+  {
+    constants: {
+      WORLD_BOUNDS_POOL_MAGIC: `${WORLD_BOUNDS_POOL_MAGIC}u`,
+      WORLD_BOUNDS_POOL_VERSION: `${WORLD_BOUNDS_POOL_VERSION}u`,
+      WORLD_BOUNDS_POOL_MAX_WORDS: `${WORLD_BOUNDS_POOL_MAX_BYTES / 4}u`,
+    },
+  },
+);
 
 const triple = (values: readonly number[]): V => [
   values[0] ?? NaN,

@@ -12,12 +12,16 @@ import {
   Toolbar,
 } from '@forgeax/view-components';
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { getViewLocale } from '../i18n.ts';
 import {
   computeFocusedEdges,
   type FocusedEdgeKind,
   focusedNeighborIds,
   formatBytes,
+  formatDomainLabel,
   formatNumber,
+  formatRealmLabel,
+  formatTierLabel,
   matchesTopologyFilter,
   targetToProfileId,
   type TopologyFilter,
@@ -110,7 +114,7 @@ function PluginNodeButton({
       data-mri-plugin={plugin.id}
       data-mri-status={plugin.status}
       aria-pressed={selected}
-      title={`${plugin.id}\n${plugin.packageName} · ${plugin.realm}`}
+      title={`${plugin.displayName || plugin.id}\n${plugin.id}\n${plugin.packageName} · ${plugin.realm}`}
       onClick={() => onSelect(plugin.id)}
       onMouseEnter={() => onHover(plugin.id)}
       onMouseLeave={() => onHover(null)}
@@ -201,6 +205,7 @@ export function ModularityTopology({
     );
   }
 
+  const locale = getViewLocale();
   const coverage = report.architecture.coverage;
   const activeProfileId = targetToProfileId(report.target);
   const filteredKernel = index.kernelPlugins.filter((p) => matchesTopologyFilter(p, filter));
@@ -252,7 +257,7 @@ export function ModularityTopology({
           <option value="all">{t('topoFilterDomain')}</option>
           {index.domains.map((domain) => (
             <option key={domain} value={domain}>
-              {domain}
+              {formatDomainLabel(domain, locale)}
             </option>
           ))}
         </Select>
@@ -264,7 +269,7 @@ export function ModularityTopology({
           <option value="all">{t('topoFilterRealm')}</option>
           {index.realms.map((realm) => (
             <option key={realm} value={realm}>
-              {realm}
+              {formatRealmLabel(realm, locale)}
             </option>
           ))}
         </Select>
@@ -288,7 +293,7 @@ export function ModularityTopology({
           <option value="all">{t('topoFilterTier')}</option>
           {index.tiers.map((tier) => (
             <option key={tier} value={tier}>
-              {tier}
+              {formatTierLabel(tier, locale)}
             </option>
           ))}
         </Select>
@@ -394,7 +399,7 @@ export function ModularityTopology({
               {filteredLanes.map((lane) => (
                 <div key={lane.domain} className="fx-mri-band">
                   <div className="fx-mri-band-head">
-                    <span>{lane.domain}</span>
+                    <span>{formatDomainLabel(lane.domain, locale)}</span>
                     <span className="fx-mri-mono fx-mri-muted">{lane.plugins.length}</span>
                   </div>
                   <div className="fx-mri-plugin-grid">

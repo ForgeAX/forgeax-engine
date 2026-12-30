@@ -8,7 +8,7 @@ import {
   WGSL_KERNEL_HZB_REDUCE,
   WGSL_KERNEL_HZB_SEED,
   WGSL_KERNEL_HZB_SEED_MSAA,
-} from '@forgeax/engine-shader/srp-hzb';
+} from '@forgeax/engine-shader/feature-hzb';
 import type {} from '../graph/render-plugin-host.js';
 
 export const hzbPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

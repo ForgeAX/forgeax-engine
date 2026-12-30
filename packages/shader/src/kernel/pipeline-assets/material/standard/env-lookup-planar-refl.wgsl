@@ -33,7 +33,7 @@
     if (_rp_base.a > 0.0) {
       env_rad = mix(env_rad, _rp_base.rgb * u_mat.normal_extra.z, _rp_base.a);
     }
-    // UE 5.8 ReflectionEnvironmentPixelShader.usf GetSkySHDiffuse: replace fallback hemisphere ambient with SH sky irradiance + light probes (never double-count + hemi_irr).
+    // GetSkySHDiffuse: replace fallback hemisphere ambient with SH sky irradiance + light probes (never double-count + hemi_irr).
     var _env_irr_raw: vec3<f32>;
     if (u_view.env_sky_sh[6].w > 0.5) {
       _env_irr_raw = forward_sky_irradiance(n_rot, u_view.env_sky_sh) * ibl_s * _env_tint;
@@ -52,29 +52,36 @@
       }
     }
   }
-  if (_lumen_tr_gi.a > 0.0) {
-    env_irr = mix(env_irr, _lumen_tr_gi.rgb, _lumen_tr_gi.a);
-    env_rad = mix(env_rad, env_irr, _lumen_tr_gi.a);
-    env_cc = mix(env_cc, env_irr, _lumen_tr_gi.a);
+  if (_dynamic_gi_tr_gi.a > 0.0) {
+    let _sky_irr_lum = max(dot(env_irr, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+    let _gi_irr_lum = max(dot(_dynamic_gi_tr_gi.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
+    let _sky_vis = mix(1.0, saturate(_gi_irr_lum / _sky_irr_lum), _dynamic_gi_tr_gi.a);
+    env_irr = mix(env_irr, _dynamic_gi_tr_gi.rgb, _dynamic_gi_tr_gi.a);
+    env_rad = mix(env_rad * _sky_vis, env_irr, _dynamic_gi_tr_gi.a * roughness * roughness);
+    env_cc = mix(env_cc * _sky_vis, env_irr, _dynamic_gi_tr_gi.a * clearcoat_rough * clearcoat_rough);
   }
   if (ssr_hit.a > 0.0) {
-    env_rad = mix(env_rad, ssr_hit.rgb, ssr_hit.a__FX_SSR_BASE_ATTEN__);
+#ifdef STD_HAS_ANISO
+    env_rad = mix(env_rad, ssr_hit.rgb, ssr_hit.a * (1.0 - saturate(abs(aniso_strength))));
+#else
+    env_rad = mix(env_rad, ssr_hit.rgb, ssr_hit.a);
+#endif
     env_cc = mix(env_cc, ssr_hit.rgb, ssr_hit.a);
   }
   env_rad = planar_refl.rgb + env_rad * (1.0 - planar_refl.a);
   env_cc = planar_refl_cc.rgb + env_cc * (1.0 - planar_refl_cc.a);
-  let _is_tr_lumen = (mat_flags & 1u) != 0u;
-  let _lumen_op_gi = !_is_tr_lumen && !__FX_SIMPLE_VIEW__ && (u_view.subsurface_profile_meta.w & 4u) != 0u;
-  if (_lumen_op_gi) {
+  let _is_tr_dynamic_gi = (mat_flags & 1u) != 0u;
+  let _dynamic_gi_op_gi = !_is_tr_dynamic_gi && !__FX_SIMPLE_VIEW__ && (u_view.subsurface_profile_meta.w & 4u) != 0u;
+  if (_dynamic_gi_op_gi) {
     env_irr = vec3<f32>(0.0);
   }
   var _spec_irr = env_irr;
-  let _rp_no_gi = (1.0 - _probe_blend) * (1.0 - _lumen_tr_gi.a);
-  if (_rp_base.a > 0.0 && metallic > 0.0 && !_lumen_op_gi && _rp_no_gi > 1e-4) {
+  let _rp_no_gi = (1.0 - _probe_blend) * (1.0 - _dynamic_gi_tr_gi.a);
+  if (_rp_base.a > 0.0 && metallic > 0.0 && !_dynamic_gi_op_gi && _rp_no_gi > 1e-4) {
     let _rp_diff = eval_scene_reflection_probes(in.world_pos, n, 1.0);
     _spec_irr = mix(_spec_irr, _rp_diff.rgb * u_mat.normal_extra.z, _rp_base.a * _rp_no_gi * metallic);
   }
-  if (!_is_tr_lumen && !__FX_SIMPLE_VIEW__ && (u_view.subsurface_profile_meta.w & 8u) != 0u) {
+  if (!_is_tr_dynamic_gi && !__FX_SIMPLE_VIEW__ && (u_view.subsurface_profile_meta.w & 8u) != 0u) {
     env_rad = planar_refl.rgb;
     env_cc = planar_refl_cc.rgb;
   }

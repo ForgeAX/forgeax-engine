@@ -148,7 +148,7 @@ try {
     writable: true,
   });
   // bug-20260612 dawn-only stub: pin getPreferredCanvasFormat to 'rgba8unorm' so the
-  // pre-existing dawn-node test fleet (MSAA target / FXAA dispatcher / urp-pipeline.ts:185-192
+  // pre-existing dawn-node test fleet (MSAA target / FXAA dispatcher / forward pipeline
   // / render-graph-primitives.ts:506 — all hardcoded rgba8unorm viewFormats) keeps using the
   // rgba8unorm-based swap-chain + MSAA + FXAA fixture chain. Browser project (test:browser)
   // does NOT load this setup file and validates the real Channel 2 BGRA path through the

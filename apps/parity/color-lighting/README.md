@@ -24,8 +24,8 @@ producer gate is exercised by the direct-light Dawn test.
 | Direct-light parity | Three r184 plus ForgeAX `SceneCase` | [`scene-case.schema.json`](./schemas/scene-case.schema.json) |
 | Named case result | One `CaseReport` per case | [`case-report.schema.json`](./schemas/case-report.schema.json) |
 | Required parity backend roster | Browser WebGPU, Dawn, Chromium WebGL2 fallback | [`package.json`](./package.json) `parityMatrix`; per-case `applicableBackends`/`matrixRequiredBackends` are owned by [`required-cases.ts`](./src/coverage/required-cases.ts) |
-| Chromium final-display sentinel slice | Six Chromium WebGL2 cells: default sRGB, alpha mask, alpha blend, ACES tone, direct directional URP, transparent LDR URP | [`verify-webkit-color-lighting.mjs`](../../../scripts/dev-verify/verify-webkit-color-lighting.mjs) runs ForgeAX rhi-wgpu + Three r184 in isolated Chromium processes with WebGPU disabled; the filename remains a compatibility anchor for the protected CI context |
-| Required pipelines | `urp` and `hdrp` | Generated `status-index.json` |
+| Chromium final-display sentinel slice | Six Chromium WebGL2 cells: default sRGB, alpha mask, alpha blend, ACES tone, direct directional forward, transparent LDR forward | [`verify-webkit-color-lighting.mjs`](../../../scripts/dev-verify/verify-webkit-color-lighting.mjs) runs ForgeAX rhi-wgpu + Three r184 in isolated Chromium processes with WebGPU disabled; the filename remains a compatibility anchor for the protected CI context |
+| Required pipelines | `standard` (`forward` and `deferred` render paths) | Generated `status-index.json` |
 
 The current backend and pipeline matrix is generated at
 `report/color-lighting-parity/status-index.json`; this README does
@@ -44,7 +44,7 @@ not duplicate per-case status values.
 
 > [!NOTE]
 > The Chromium fallback closes only the declared final-display sentinel cells.
-> Its WebGL2 path does not claim `linearHdr`, HDRP transparent, or HDR IBL
+> Its WebGL2 path does not claim `linearHdr`, deferred transparent, or HDR IBL
 > coverage. CI proves that `navigator.gpu.requestAdapter()` is absent or
 > resolves to `null`, plus a real WebGL2 context; a missing capability fails
 > closed instead of becoming a skip.
@@ -293,7 +293,7 @@ graph key, RHI texture, or backend-private handle.
 For a focused rerun, execute the browser producer directly and use the
 partitioned Dawn runner for the native producer. Its default regression scope
 runs eleven cases in four fresh Vitest processes. The required color-lighting
-metrics job owns the disjoint four-case HDRP producer scope in one process;
+metrics job owns the disjoint four-case deferred producer scope in one process;
 each scene is captured once and artifact checks reuse those bytes.
 Keep the resulting report with the same `caseId`; do not replace a failed
 producer capture with a hand-authored hash.
@@ -313,7 +313,7 @@ milestone and must consume this `linearHdr` seam rather than add an IBL-only
 readback path.
 
 > [!CAUTION]
-> Never accept self-comparison, final-canvas self-comparison, URP-as-HDRP
+> Never accept self-comparison, final-canvas self-comparison, forward-as-deferred
 > provenance, stale observations, missing `COPY_SRC`, guessed multiplier or
 > curve, arbitrary graph keys, or a second copy/map implementation.
 

@@ -475,8 +475,8 @@ export interface PhysicsWorld {
    * auto-step, and ground-snap, then write the resolved position back to the
    * entity's `Transform` and `CharacterController.grounded`.
    *
-   * This is the engine's unopinionated movement primitive (modeled on Unity
-   * `CharacterController.Move`): the game layer computes `desiredDelta` from
+   * This is the engine's unopinionated kinematic character movement primitive:
+   * the game layer computes `desiredDelta` from
    * input + gravity + jump, and `moveAndSlide` resolves it against the world
    * geometry. The entity must carry a `RigidBody({ type: 'kinematic' })`, a
    * `Collider`, and a `CharacterController` component.

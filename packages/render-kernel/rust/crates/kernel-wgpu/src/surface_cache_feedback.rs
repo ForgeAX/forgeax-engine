@@ -1,4 +1,4 @@
-//! UE 5.9.0 Surface Cache GPU feedback buffer decoding, priority weighting, and
+//! Surface Cache GPU feedback buffer decoding, priority weighting, and
 //! non-blocking 4-slot readback ring owned by `SurfaceCacheState`.
 
 use super::{
@@ -50,8 +50,9 @@ pub(crate) fn decode_feedback_compacted(words: &[u32]) -> (u32, Vec<DecodedFeedb
     (raw_total, out)
 }
 
-/// UE 5.9.0 `LumenSurfaceCacheFeedback.cpp:367-379`: hi-res feedback requests sit behind locked
-/// low-res cards by `+25m` plus up to `+25m` weighted by `(1 - hits / raw_total)`.
+/// Priority distance in SI meters for feedback-driven hi-res upgrades: placed behind locked
+/// low-res allocations by `+SC_REALLOC_DISTANCE_PENALTY_M` (`+25 m`) plus an additional penalty
+/// up to `+25 m` weighted by `(1 - hits / raw_total)` so heavily sampled pages upgrade first.
 pub(crate) fn feedback_priority_distance(card_dist_m: f32, hits: u32, raw_total: u32) -> f32 {
     let frac = if raw_total > 0 {
         (hits as f32 / raw_total as f32).clamp(0.0, 1.0)
@@ -128,7 +129,7 @@ impl SurfaceCacheState {
     }
 
     /// Encodes a non-blocking GPU->staging copy of the compacted feedback buffer into a free slot
-    /// of the 4-slot UE `MaxReadbackBuffers = 4` ring. Silently skips if all slots are busy.
+    /// of the 4-slot (`SC_FEEDBACK_MAX_READBACK_BUFFERS = 4`) ring. Silently skips if all slots are busy.
     pub fn encode_feedback_readback(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Some(compacted) = self.feedback_compacted_buf.as_ref() else {
             return;
@@ -181,7 +182,7 @@ impl SurfaceCacheState {
         }
     }
 
-    /// Non-blocking poll of the 4-slot feedback readback ring (UE 5.9.0 `LumenSurfaceCacheFeedback.cpp:150-165`):
+    /// Non-blocking poll of the 4-slot feedback readback ring:
     /// drains all completed readbacks, retains ONLY the newest ready frame, and returns its decoded
     /// entries plus that frame's `card_index_map`.
     pub(super) fn consume_latest_feedback_readback(

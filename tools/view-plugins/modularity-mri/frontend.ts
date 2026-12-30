@@ -175,20 +175,50 @@ export default {
       hideWhenInactive: true,
     });
     const unmount = page.mount('modularity-mri', node);
+    const rootEl = document.documentElement;
     let dispose: Dispose | undefined;
     let live = true;
+    let mountStarted = false;
+    let observer: MutationObserver | undefined;
+
+    const ensureMounted = () => {
+      if (!live || mountStarted) return;
+      mountStarted = true;
+      observer?.disconnect();
+      observer = undefined;
+      void ctx.panelHost
+        .mountPanelInto({
+          element: node,
+          panel: 'ModularityMri',
+          props: { host: createHost(ctx) },
+        })
+        .then(async (mounted) => {
+          if (live) dispose = mounted;
+          else await mounted?.();
+        });
+    };
+
     ctx.effect(() => async () => {
       live = false;
+      observer?.disconnect();
+      observer = undefined;
       await dispose?.();
       unmount();
       unregister();
     });
-    const mounted = await ctx.panelHost.mountPanelInto({
-      element: node,
-      panel: 'ModularityMri',
-      props: { host: createHost(ctx) },
+
+    if (rootEl.dataset.forgeaxViewActivePage === 'modularity-mri') {
+      ensureMounted();
+      return;
+    }
+    observer = new MutationObserver(() => {
+      if (rootEl.dataset.forgeaxViewActivePage === 'modularity-mri') {
+        ensureMounted();
+      }
     });
-    if (live) dispose = mounted;
-    else await mounted?.();
+    observer.observe(rootEl, {
+      attributes: true,
+      attributeFilter: ['data-forgeax-view-active-page'],
+    });
   },
 } satisfies Plugin.Object;

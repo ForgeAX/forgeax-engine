@@ -1,26 +1,18 @@
 /**
- * Pure 1:1 SI-metric (m, m/s, m/s^2, s) & ForgeaX RH Y-up data contracts and defaults of
- * Shallow-water fluid simulation runtime:
- * - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Public/ShallowWaterCommon.h (lines 10-30)
- * - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Public/ShallowWaterSettings.h (lines 17-64)
- * - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterSettings.cpp (lines 7-18)
- * - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterSubsystem.cpp (lines 35-83, 677)
- * - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Public/ShallowWaterRiverActor.h (lines 50-143)
- * - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterRiverActor.cpp (lines 61-62, 584-602)
- *
- * Coordinate convention: ForgeaX right-handed Y-up:
+ * SI-metric (m, m/s, m/s^2, s) shallow-water fluid simulation data contracts, grid resolution
+ * sizing, and solver defaults in ForgeaX right-handed Y-up coordinates:
  * - Horizontal world plane: (x, z), forward -z, right +x
- * - Vertical elevation & upward surface normal: +y (1 m = 100 cm)
- * - 2D fluid simulation grid vectors (ShallowWaterVector2M): (x -> world X, y -> world Z)
+ * - Vertical elevation & surface normal: +y
+ * - 2D fluid grid vectors (ShallowWaterVector2M): (x -> world X, y -> world Z)
  */
 
-/**  FShallowWaterSimParameters::WorldGridSize = 2000.f cm -> 20.0 m (ShallowWaterCommon.h:18). */
+/** Default moving shallow-water simulation grid span in meters. */
 export const SHALLOW_WATER_DEFAULT_WORLD_GRID_SIZE_M = 20.0;
 
-/**  FShallowWaterSimParameters::ResolutionMaxAxis = 512 (ShallowWaterCommon.h:20). */
+/** Default simulation grid resolution along the longest horizontal axis. */
 export const SHALLOW_WATER_DEFAULT_RESOLUTION_MAX_AXIS = 512;
 
-/**  ShallowWaterSettings MPC & RT parameter names (ShallowWaterSettings.h:36-48). */
+/** Standard shader parameter and render-target channel names for shallow-water fluid output. */
 export const SHALLOW_WATER_GRID_CENTER_MPC_NAME = 'SimLocation';
 export const SHALLOW_WATER_WORLD_GRID_SIZE_MPC_NAME = 'FluidSimSize';
 export const SHALLOW_WATER_RESOLUTION_MAX_AXIS_MPC_NAME = 'FluidSimResolution';
@@ -29,24 +21,18 @@ export const SHALLOW_WATER_VELOCITY_RT_MATERIAL_NAME = 'Velocity';
 export const SHALLOW_WATER_NORMAL_RT_NAME = 'NormalRT';
 export const SHALLOW_WATER_VELOCITY_RT_NAME = 'VelocityRT';
 
-/**  ShallowWaterSettings interaction budgets (ShallowWaterSettings.h:55-57). */
+/** Default per-frame interactive collider and transient impulse slot budgets. */
 export const SHALLOW_WATER_DEFAULT_MAX_ACTIVE_PAWN_NUM = 6;
 export const SHALLOW_WATER_DEFAULT_MAX_IMPULSE_FORCE_NUM = 6;
 
-/**  CVars & tracker defaults (ShallowWaterSubsystem.cpp:43-55). */
+/** Default sleep inactivity timeouts in seconds for the shallow-water solver and impact tracker. */
 export const SHALLOW_WATER_DEFAULT_REMAIN_ACTIVE_FOR_SECONDS = 15.0;
 export const SHALLOW_WATER_DEFAULT_IMPACT_TRACKER_ACTIVE_FOR_SECONDS = 5.0;
 
-/**
- *  ShallowWater subsystem::RegisterImpact vertical line trace half-height along ForgeaX +Y/-Y:
- * +-10.f cm -> +-0.10 m (ShallowWaterSubsystem.cpp:677).
- */
+/** Vertical surface-contact half-height in meters when registering transient fluid impacts. */
 export const SHALLOW_WATER_IMPACT_TRACE_HALF_HEIGHT_M = 0.1;
 
-/**
- * Verbatim SI-metric GPU solver constants decoded from shallow-water body solver
- * (SimStage[3..12], Exp[2226..2228, 2870]) and SampleFluidSimulation (@ 0x20dcd).
- */
+/** Default SI physical and numerical integration constants for the 2D shallow-water heightfield solver. */
 export const SHALLOW_WATER_BODY_SIM_DEFAULTS = Object.freeze({
   worldGridSizeM: SHALLOW_WATER_DEFAULT_WORLD_GRID_SIZE_M,
   resolutionMaxAxis: SHALLOW_WATER_DEFAULT_RESOLUTION_MAX_AXIS,
@@ -82,10 +68,7 @@ export const SHALLOW_WATER_BODY_SIM_DEFAULTS = Object.freeze({
   defaultFlatRestDepthM: 2.56,
 } as const);
 
-/**
- * Verbatim SI-metric defaults from ShallowWaterRiver
- * (ShallowWaterRiverActor.h:50-143, ShallowWaterRiverActor.cpp:61-62).
- */
+/** Default SI parameters for static river shallow-water baking passes. */
 export const SHALLOW_WATER_RIVER_DEFAULTS = Object.freeze({
   resolutionMaxAxis: 512,
   sourceSizeM: 10.0,
@@ -100,17 +83,13 @@ export const SHALLOW_WATER_RIVER_DEFAULTS = Object.freeze({
   bottomContourCollisionDilationM: 0.0,
 } as const);
 
-/**
- * 2D horizontal grid vector in SI meters: (x -> ForgeaX world X, y -> ForgeaX world Z).
- */
+/** 2D horizontal grid vector in SI meters: (x -> world X, y -> world Z). */
 export interface ShallowWaterVector2M {
   readonly x: number;
   readonly y: number;
 }
 
-/**
- * 3D ForgeaX RH Y-up vector in SI meters: (x -> right +X, y -> vertical elevation +Y, z -> +Z / -forward).
- */
+/** 3D ForgeaX RH Y-up vector in SI meters: (x -> right +X, y -> vertical +Y, z -> +Z / -forward). */
 export interface ShallowWaterVector3M {
   readonly x: number;
   readonly y: number;
@@ -123,8 +102,8 @@ export interface ShallowWaterIntVector2 {
 }
 
 /**
- * Implementation of ShallowWaterRiver::Rebuild() grid resolution sizing
- * (ShallowWaterRiverActor.cpp:584-602) in SI meters across horizontal (X, Z) span.
+ * Computes aspect-ratio-preserving square-cell grid dimensions (resX, resZ) bounded by
+ * resolutionMaxAxis along the longer horizontal domain span.
  */
 export function computeShallowWaterRiverGridResolution(
   worldGridSizeXZ: ShallowWaterVector2M,
@@ -134,7 +113,7 @@ export function computeShallowWaterRiverGridResolution(
   const spanX = Math.max(1e-6, worldGridSizeXZ.x);
   const spanZ = Math.max(1e-6, worldGridSizeXZ.y);
   const cellSizeM = Math.max(spanX, spanZ) / resMax;
-  const smallNumber = 1e-8;
+  const eps = 1e-8;
 
   let resX = resMax;
   let resZ = Math.floor((resMax * spanZ) / spanX);
@@ -142,10 +121,10 @@ export function computeShallowWaterRiverGridResolution(
     resX = Math.floor((resMax * spanX) / spanZ);
     resZ = resMax;
   }
-  if (spanX > spanZ && Math.abs(cellSizeM * resZ - spanZ) > smallNumber) {
+  if (spanX > spanZ && Math.abs(cellSizeM * resZ - spanZ) > eps) {
     resZ += 1;
   }
-  if (spanX < spanZ && Math.abs(cellSizeM * resX - spanX) > smallNumber) {
+  if (spanX < spanZ && Math.abs(cellSizeM * resX - spanX) > eps) {
     resX += 1;
   }
   return {
@@ -154,9 +133,7 @@ export function computeShallowWaterRiverGridResolution(
   };
 }
 
-/**
- * 1:1 translation of FShallowWaterSimParameters (ShallowWaterCommon.h:13-21) in SI meters.
- */
+/** Spatial domain size and axis resolution configuration for shallow-water simulation. */
 export interface ShallowWaterSimParametersInit {
   readonly worldGridSizeM?: number;
   readonly resolutionMaxAxis?: number;
@@ -172,19 +149,14 @@ export class ShallowWaterSimParameters {
   }
 }
 
-/**
- * Procedural impact record for NDC_ShallowWater
- * (ShallowWaterSettings.h:28, ShallowWaterSubsystem.cpp:712-728) in ForgeaX RH Y-up SI meters.
- */
+/** Transient world-space spherical impulse entry injected into the shallow-water heightfield. */
 export interface ShallowWaterImpactRecord {
   readonly positionM: ShallowWaterVector3M;
   readonly velocityMps: ShallowWaterVector3M;
   readonly radiusM: number;
 }
 
-/**
- * Implementation of ShallowWaterSettings (ShallowWaterSettings.h:17-64, ShallowWaterSettings.cpp:7-18).
- */
+/** Global shallow-water simulation and interaction budget settings. */
 export interface ShallowWaterSettingsInit {
   readonly defaultShallowWaterSimulation?: { readonly id: string } | null;
   readonly defaultShallowWaterCollisionNdc?: Record<string, unknown> | null;
@@ -234,7 +206,7 @@ export class ShallowWaterSettings {
     this.defaultShallowWaterCollisionNdc = init?.defaultShallowWaterCollisionNdc ?? null;
     this.defaultOceanPatchSystem =
       init?.defaultOceanPatchSystem === undefined
-        ? { id: 'Grid2D_OceanPatch' }
+        ? { id: 'SpectralOceanPatch' }
         : init.defaultOceanPatchSystem;
     this.shallowWaterSimParameters = new ShallowWaterSimParameters(init?.shallowWaterSimParameters);
     this.waterMpc = init?.waterMpc ?? null;
@@ -257,7 +229,6 @@ export class ShallowWaterSettings {
     this.visualizeActivePawn = init?.visualizeActivePawn ?? false;
   }
 
-  /**  ShallowWaterSettings::GetCategoryName() (ShallowWaterSettings.cpp:15-18). */
   public getCategoryName(): string {
     return 'Plugins';
   }

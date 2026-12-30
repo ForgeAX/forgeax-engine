@@ -1,6 +1,6 @@
 # `@forgeax/engine-shader`
 
-Embedded WGSL PBR/atmosphere/reflection/shadow/post-processing shaders, `forgeax_material::surface_v1` extension hooks, and shared kernel-SRP shading contracts.
+Embedded WGSL PBR/atmosphere/reflection/shadow/post-processing shaders, `forgeax_material::surface_v1` extension hooks, and shared kernel-frame shading contracts.
 
 ## Feature Documentation
 
@@ -21,7 +21,7 @@ Rigid masked casters with split streams select their raster program by the bound
 
 ## Package Responsibility
 
-- Owns built-in WGSL libraries (`default-standard-pbr.wgsl`, `planar-reflection.wgsl`, `hzb-ssr-ssao-wgsl.ts`, atmosphere/fog/Lumen/VSM/water shaders) and shared DFG LUT data.
+- Owns built-in WGSL libraries (`default-standard-pbr.wgsl`, `planar-reflection.wgsl`, `hzb-ssr-ssao-wgsl.ts`, atmosphere/fog/DynamicGI/VSM/water shaders) and shared DFG LUT data.
 - Ensures rigid, skinned, instanced, forward, and deferred paths share one lighting and environment-compositing implementation.
 
 ## Virtual shadow map uploads
@@ -64,9 +64,9 @@ Integration sorts ray entry and exit distances, skips gaps and samples only the 
 
 ## Temporal super resolution
 
-TSR analysis uses the aligned scene extent. Separate translucency is composed at that extent because reconstruction derives its sampling grid from the bound color texture. The raster path keeps rejection and flicker error at output size to match the history attachments in those passes. The history scale applies to color and stability, while half output is relative to the display.
+TemporalUpscaler analysis uses the aligned scene extent. Separate translucency is composed at that extent because reconstruction derives its sampling grid from the bound color texture. The raster path keeps rejection and flicker error at output size to match the history attachments in those passes. The history scale applies to color and stability, while half output is relative to the display.
 
-The compute path without coverage or secondary reactivity stores dilated motion and depth and the moiré history at the aligned input extent. The shading guide stays at output size to preserve its filtered sampling grid. When the input size changes, TSR reads the last submitted textures at their previous extent while it writes a new pair for each history. A failed submission discards the new pairs.
+The compute path without coverage or secondary reactivity stores dilated motion and depth and the moiré history at the aligned input extent. The shading guide stays at output size to preserve its filtered sampling grid. When the input size changes, TemporalUpscaler reads the last submitted textures at their previous extent while it writes a new pair for each history. A failed submission discards the new pairs.
 
 `inspectHistoryBudget().transientGraphBytes` sums the requested temporary texture descriptors before graph aliasing, including optional half output and resolve. Use device counters to measure residency and DRAM traffic.
 
@@ -86,7 +86,7 @@ The compute path without coverage or secondary reactivity stores dilated motion 
 
 ## Geometric optical interface
 
-- Planar reflections (`samplePlanarReflection`), SSR, reflection probes, and transmission/refraction evaluate in consistent right-handed world space with Unreal Engine 5.9 precedence (`Planar > SSR > Probe > Skylight IBL`).
+- Planar reflections (`samplePlanarReflection`), SSR, reflection probes, and transmission/refraction evaluate in consistent right-handed world space with deterministic reflection precedence (`Planar > SSR > Probe > Skylight IBL`).
 
 ## Standard material programs
 

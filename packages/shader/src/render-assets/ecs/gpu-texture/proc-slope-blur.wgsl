@@ -1,4 +1,4 @@
-// Built-in GPU Substance Slope Blur filter (`forgeax::proc-slope-blur`).
+// Built-in GPU procedural Slope Blur filter (`forgeax::proc-slope-blur`).
 // Marches along the gradient of a seamless periodic noise field (or erosion/buildup slope)
 // to chip sharp geometric edges, weather stone/brick joints, or smear flaking coatings.
 // mode: 0 = Min (erosion / chipping), 1 = Max (buildup / inflation), 2 = Blur (smear).

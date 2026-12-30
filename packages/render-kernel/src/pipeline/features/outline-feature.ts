@@ -22,7 +22,7 @@ import {
   OUTLINE_HORIZONTAL_WGSL,
   OUTLINE_SELECTION_WGSL,
 } from '@forgeax/engine-shader';
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-frame';
 import { COLOR_DOMAIN_LINEAR_HDR, COLOR_DOMAIN_LINEAR_LDR } from '../../command-stream.js';
 import type { KernelAssetApi } from '../../contract.js';
 import { TEXTURE_FORMAT_RGBA8_UNORM } from '../../dynamic-texture.js';
@@ -871,7 +871,7 @@ export function createOutlineKernelFeature(
       'kernel.gtao',
       'kernel.ssgi',
       'kernel.taa',
-      'kernel.tsr',
+      'kernel.temporalUpscaler',
       'kernel.camera-post-effects',
       'kernel.auto-exposure',
     ],

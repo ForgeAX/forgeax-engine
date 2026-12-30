@@ -1,17 +1,17 @@
 {
   "schema": "forgeax-ui-blitz/2",
   "upstreamBase": "74fe1abf090732524c86d96e6cdb6f95d8f8d6dc",
-  "forkRevision": "5a503fc7610d01bdb1cc7d95dd0ca4cf6b5115ae",
+  "forkRevision": "baf8697e8b36da9085e68ff707a84441549701b7",
   "forkDirty": false,
   "rust": "cargo 1.99.0 (5f94df478 2026-08-27)",
   "rustToolchain": "1.99.0",
   "wasmBindgen": "0.2.129",
   "paint": "vello_gpu@0.3.0/portable; anyrender_vello_cpu@0.18.0/reference",
   "profile": "release",
-  "sourceDigest": "4d92f4e6fca5d6822b715dffbaf3c9df83f2f2e3bb2a8e7828d183f0e95c213c",
+  "sourceDigest": "7980db302e640e0a8e7d7ab7dd97ee09bd4b58de879a7de376d6446a9fa57b88",
   "inputs": {
     "packages/ui-blitz/Cargo.lock": "87f785f25969e61697fc6728fc2fd81afa9c1e2b3f266f701121ecb24859b440",
-    "packages/ui-blitz/Cargo.toml": "50be72c51131ce89fd9336094306ed7422f7a3271abccb5b0ff021427f21cc03",
+    "packages/ui-blitz/Cargo.toml": "8d25f0152b20595d479ef00848501d913829b864a4baac8c4cbd05d6ff7c1c80",
     "packages/ui-blitz/rust/canvas2d.rs": "869ec0961e4eac8fc5d5636151ebaa827fe2c66895ddff743a425cc0eea72023",
     "packages/ui-blitz/rust/compositor.rs": "58079e8869cf1075bda6db4ba256baa586f22dd2e7bad28fef2495905367ab3b",
     "packages/ui-blitz/rust/compositor_shelf.rs": "63c7b4c519528da1ad42c3ffbe69d0b6661e4ed206a67118a61877fa9268e455",
@@ -156,7 +156,7 @@
     "packages/ui-blitz/vendor/vello_gpu_shaders/src/types.rs": "93a84e3b3f2c392f5473409fa6b3e0d9335a396492a05c7c25672c87356e0121",
     "packages/ui-blitz/vendor/vello_gpu_shaders/wesl.toml": "28b93a1a17419fa4851d891824cc317715b1e8889c134b8d51eef044948c5890",
     "scripts/lib/rust-build-paths.mjs": "59fc4ccebbfb37947a44a6617073eebd411f3cd80e2aaf736f57d9552de3eb3a",
-    "third_party/blitz/Cargo.toml": "d74e0367f66e84ec50bd464f5ed363c758d87863c1433a8c951b6edcb38de882",
+    "third_party/blitz/Cargo.toml": "1ce46731ad62861f1617618b1ae5690b00e41fe61a755312ef2961801c5b2c63",
     "third_party/blitz/packages/accesskit_xplat/CHANGELOG.md": "8779805db4370a4716e450e48223e06ce4bd658a71c9240c54a4e5fd6a08b91d",
     "third_party/blitz/packages/accesskit_xplat/Cargo.toml": "db66073147c1ca517bb48b800fb60d56a04386b0f0f24a2b757a40e8d60fa4dc",
     "third_party/blitz/packages/accesskit_xplat/README.md": "c01b7a1d38a2f47c28b091556e2cc441ecf3f9dd18689e560c7ecac273e1a2ea",
@@ -168,8 +168,8 @@
     "third_party/blitz/packages/accesskit_xplat/src/platform_impl/unix.rs": "f01b4cacdb3c35f30f0863cf5cc51cb5c84564bc3c24f9075af49ac8c6af17f9",
     "third_party/blitz/packages/accesskit_xplat/src/platform_impl/windows.rs": "34385fe08e270a2ee573980961d445f54b82917dba60a32be764d88eac5cb08b",
     "third_party/blitz/packages/blitz-dom/Cargo.toml": "8da69c57076f6812e566e9dda36bccc2138d8990e1901df9f356444623b45c5f",
-    "third_party/blitz/packages/blitz-dom/assets/default.css": "ba77e5bc46461ce161d5adacc6b3e3533bd077caa15ec98aaa7708e1ca62dbf3",
-    "third_party/blitz/packages/blitz-dom/assets/moz-bullet-font.otf": "0e0ac9d92203fe07d5dda97af40f1c38ce974e0c89d7f9718c92f73656d69aad",
+    "third_party/blitz/packages/blitz-dom/assets/default.css": "994a73ff6eecad2a5ace24e2187b34f236aa07fb52d3c3d37e48a6455aca39d3",
+    "third_party/blitz/packages/blitz-dom/assets/moz-bullet-font.otf": "bbe1c76001e2943344bdde2f7f185fd949341ef2820a1a9707ab5e88a10bb835",
     "third_party/blitz/packages/blitz-dom/src/accessibility.rs": "f7e2538ed5231a695cc983e66dd1f6f16d5314cfcbf1dee36265fab936105083",
     "third_party/blitz/packages/blitz-dom/src/clip_path.rs": "cc3d75845e867247aa0d935ab220d9368aa5fb27304dfceb6ece006a7786cb9a",
     "third_party/blitz/packages/blitz-dom/src/config.rs": "1afd231ae9b973b2ebd6d83cc0d5b0835df64e5852edaa91ebfa4d5f38bbebf3",
@@ -2349,8 +2349,8 @@
   ],
   "outputs": {
     "ui_blitz_bg.wasm": {
-      "bytes": 17697630,
-      "sha256": "425a25bbd7f2e99945cd28a3987053f949c10f38c0bb94fa07ebe260dd312ba1"
+      "bytes": 17695593,
+      "sha256": "127ccf49871bbdd2e04613de74228bcefaa4c15a9c5bd8aa6e2e8a79a6ef1ced"
     },
     "ui_blitz_bg.wasm.d.ts": {
       "bytes": 11123,
@@ -2366,7 +2366,7 @@
     },
     "ui-native.mjs": {
       "bytes": 54875,
-      "sha256": "0a2e8092658048af7b1f970188dab49e298bf00a0f60b96594d83369f2e516ea"
+      "sha256": "dbcb567a1e3d062dec329c12d16bc72be33981ccf16aebbeb0d75732976e3c49"
     },
     "ui-native.d.mts": {
       "bytes": 8249,

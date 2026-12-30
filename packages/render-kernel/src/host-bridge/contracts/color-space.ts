@@ -276,7 +276,14 @@ export interface KernelVertexStreamRange {
   readonly offset: number;
   readonly size: number;
 }
-export type Antialias = 'none' | 'fxaa' | 'msaa' | 'msaa-fxaa' | 'taa' | 'smaa' | 'tsr';
+export type Antialias =
+  | 'none'
+  | 'fxaa'
+  | 'msaa'
+  | 'msaa-fxaa'
+  | 'taa'
+  | 'smaa'
+  | 'temporal-upscaler';
 export type DirectionalShadowFilterLabel =
   | 'pcf1'
   | 'pcf3'

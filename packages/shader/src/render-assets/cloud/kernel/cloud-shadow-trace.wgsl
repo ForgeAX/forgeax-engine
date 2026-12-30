@@ -1,4 +1,4 @@
-// VolumetricCloud.usf, SHADER_SHADOW_PS. The near plane is outside the
+//SHADER_SHADOW_PS. The near plane is outside the
 // volume except for near-horizon views. Distances in the projection are m.
 @fragment
 fn fs_main(input: CloudVertex) -> @location(0) vec4f {

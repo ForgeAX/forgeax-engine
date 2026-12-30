@@ -26,5 +26,5 @@ void (undefined as unknown as WasmSurface);
 ## Limits & Diagnostics
 
 - Never edit files inside `packages/render-wasm/pkg/` by hand; rebuild or fetch via package scripts so `provenance.json` stays valid.
-- Hardware Ray Query (`lumen-hwrt`) and native OpenXR features compile out under `target_arch = "wasm32"` with zero WASM byte overhead.
+- Hardware Ray Query (`dynamic-gi`) and native OpenXR features compile out under `target_arch = "wasm32"` with zero WASM byte overhead.
 - See `packages/render-wasm/README.md` for native vs WASM build instructions.

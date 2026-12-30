@@ -1,10 +1,8 @@
 # @forgeax/engine-mesh-io
 
 Node-only source-format adapters produce canonical `MeshAsset` values and export
-static mesh placements. The package uses MIT-licensed Three.js r184 format tools
+static mesh placements. The package uses MIT-licensed Three.js r187 format tools
 at build time; the player still consumes cooked ForgeAX assets through Catalog.
-UE 5.8.1's official translators and exporters informed the result boundaries,
-not the engine API or implementation source.
 
 ```mermaid
 flowchart LR
@@ -61,7 +59,7 @@ ordinary accessors before bridge, Cook and runtime consumption.
 
 ## Implementation and acceptance
 
-The build-only adapters pin MIT-licensed Three.js `0.184.0` (`r184` reference
+The build-only adapters pin MIT-licensed Three.js `0.187.0` (`r187` reference
 commit `d3b629c0c2097cec664ad16369bb6eae3b10e335`). They reuse its
 `examples/jsm/loaders/{OBJ,STL,SVG}Loader.js` and
 `examples/jsm/exporters/{OBJ,STL,GLTF}Exporter.js` algorithms, then publish
@@ -70,14 +68,9 @@ contract consumed by Standard; UV-less input has explicit zero UVs and a finite
 normal-plane basis. Export preserves all eight UV sets in glTF, handles 32-bit
 indices and flips baked OBJ/STL winding for negative-determinant placements.
 
-The UE 5.8.1 reference is pinned to
-`71fe36aac5a8df5ccd66c763ffc902b29b6a9c43`. The compared basic results live in
-`InterchangeOBJTranslator.cpp`, `SVGFactory.cpp`,
-`DatasmithCADTranslator.cpp`, `GLTFExporter.cpp` and `EditorExporters.cpp`.
-Its STL import is conditional on the default-disabled
-`ds.CADTranslator.EnableUnsupportedCADFormats`. The Engine import path needs no
-such switch. This is basic-result parity; it does not reproduce the UE Editor
-or claim complete CAD/SVG/scene exporter coverage.
+This package targets static mesh interchange (OBJ, STL, SVG import and OBJ,
+binary STL, glTF, and GLB static export); it does not claim full CAD or scene
+hierarchy exporter coverage.
 
 `pnpm --filter @forgeax/mesh-io-parity verify` generates real source files,
 reimports them through Pack/Catalog and renders sixteen distinct routes from a fresh Vite

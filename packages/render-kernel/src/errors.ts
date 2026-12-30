@@ -1,4 +1,4 @@
-import { KernelError } from '@forgeax/engine-shader/kernel-srp';
+import { KernelError } from '@forgeax/engine-shader/kernel-frame';
 
 export {
   err,
@@ -8,7 +8,7 @@ export {
   ok,
   parseKernelErrorCode,
   type Result,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 
 /** The native thread rejected the scene before frame planning. Later failures
  * must never replay an already applied delta. */

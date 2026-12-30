@@ -49,7 +49,7 @@ export {
   type StandardResources,
   topologyToMeshCode,
   updateCachedMaterialRecord,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 
 import {
   type CachedMaterialRecord,
@@ -62,7 +62,7 @@ import {
   TEXTURE_FORMAT_RGBA8_UNORM,
   TEXTURE_FORMAT_RGBA16_FLOAT,
   type TextureFormatCode,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 
 export function createStandardDefaultFlatNormalTexture(
   assets: KernelAssetApi,
@@ -147,6 +147,7 @@ export function writeUnjitteredViewUniformSlice(
 
 export interface StandardMaterialFlagsSnapshot {
   readonly hasTextured: boolean;
+  readonly hasMasked: boolean;
   readonly hasCustomMasked: boolean;
   readonly hasForwardOnlyDeferred: boolean;
   readonly hasDeferredGbuffer: boolean;
@@ -159,6 +160,7 @@ export function scanStandardMaterialFlags(
   materials: ReadonlyMap<string | number, CachedMaterialRecord>,
 ): StandardMaterialFlagsSnapshot {
   let hasTextured = false;
+  let hasMasked = false;
   let hasCustomMasked = false;
   let hasForwardOnlyDeferred = false;
   let hasDeferredGbuffer = false;
@@ -168,6 +170,9 @@ export function scanStandardMaterialFlags(
     const inp = mat.input;
     if (!hasTextured && hasBoundStandardTexture(mat)) hasTextured = true;
     if (!mat.transparent) {
+      if (!hasMasked && (mat.masked || inp.alphaMode === 'mask' || inp.alphaHash === true)) {
+        hasMasked = true;
+      }
       if (inp.customShaderKey !== undefined && !hasCustomMasked && isMaskedCustomMaterial(mat)) {
         hasCustomMasked = true;
       }
@@ -184,6 +189,7 @@ export function scanStandardMaterialFlags(
   }
   return {
     hasTextured,
+    hasMasked,
     hasCustomMasked,
     hasForwardOnlyDeferred,
     hasDeferredGbuffer,

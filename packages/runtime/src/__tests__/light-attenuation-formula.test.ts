@@ -1,11 +1,11 @@
-// feat-20260609-hdrp-cluster-fragment-ggx M2 / w8 (AC-03).
+// Pure-TS KHR quartic attenuation formula test (AC-03).
 //
 // Pure-TS attenuation formula test: 32 sample pairs comparing
 // KHR quartic (lighting-punctual.wgsl:63-64) vs inverse-square
-// (hdrp-cluster-forward.wgsl:125/181).
+// (standard-cluster.wgsl).
 //
 // TDD: this test is RED before w9 because KHR quartic ≠ inverse-square.
-// After w9 aligns hdrp-cluster-forward.wgsl to KHR quartic, the formula
+// When clustered forward uses KHR quartic, the formula
 // identity test passes (GREEN).
 //
 // Sample points cover d in [0, range/2, range, 2*range] x invR2 in
@@ -13,7 +13,7 @@
 import { describe, expect, it } from 'vitest';
 
 // ── KHR quartic range attenuation (matches lighting-punctual.wgsl:63-64 AND
-//    post-w9 hdrp-cluster-forward.wgsl:129/181) ──
+//    clustered forward path) ──
 //
 //   let factor = 1.0 - (dSquared * invRangeSquared) * (dSquared * invRangeSquared);
 //   let attenuation = max(min(factor, 1.0), 0.0) / max(dSquared, 1e-4);
@@ -26,11 +26,11 @@ function khrQuarticAttenuation(dSquared: number, invRangeSquared: number): numbe
   return clamped / Math.max(dSquared, 1e-4);
 }
 
-// ── HDRP attenuation (post-w9: same KHR quartic formula, different code path) ──
+// ── Clustered attenuation (same KHR quartic formula, separate code path) ──
 //
-// After w9, hdrp-cluster-forward.wgsl uses the same KHR quartic formula.
-// This function represents the HDRP-side TS equivalent for parity testing.
-function hdrpAttenuation(dSquared: number, invRangeSquared: number): number {
+// Clustered forward uses the same KHR quartic formula.
+// This function represents the clustered-path TS equivalent for parity testing.
+function clusteredAttenuation(dSquared: number, invRangeSquared: number): number {
   const factor = 1.0 - dSquared * invRangeSquared * (dSquared * invRangeSquared);
   const clamped = Math.max(Math.min(factor, 1.0), 0.0);
   return clamped / Math.max(dSquared, 1e-4);
@@ -82,16 +82,16 @@ function generateSamplePoints(): SamplePoint[] {
 describe('KHR quartic attenuation formula parity', () => {
   const samplePoints = generateSamplePoints();
 
-  it('AC-03: KHR quartic (URP) matches HDRP attenuation on all 33 sample points (max abs diff < 1e-7)', () => {
+  it('AC-03: direct KHR quartic matches clustered attenuation on all 33 sample points (max abs diff < 1e-7)', () => {
     // TDD: RED before w9 (formulas differ); GREEN after w9 (both KHR quartic).
     let maxDiff = 0;
     let worstLabel = '';
 
     for (const { d, invR2, label } of samplePoints) {
       const dSquared = d * d;
-      const urp = khrQuarticAttenuation(dSquared, invR2);
-      const hdrp = hdrpAttenuation(dSquared, invR2);
-      const diff = Math.abs(urp - hdrp);
+      const direct = khrQuarticAttenuation(dSquared, invR2);
+      const clustered = clusteredAttenuation(dSquared, invR2);
+      const diff = Math.abs(direct - clustered);
 
       if (diff > maxDiff) {
         maxDiff = diff;

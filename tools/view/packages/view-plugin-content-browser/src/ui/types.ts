@@ -17,7 +17,7 @@ export type CBFilterFamily = CBFileFamily | 'dir';
 export type CBViewMode = 'grid' | 'list' | 'column';
 export type CBSortKey = 'name' | 'kind' | 'packModifiedAt' | 'estimatedSize';
 export type CBSortDir = 'asc' | 'desc';
-export type CBFilePreviewMode = 'assets' | 'source';
+export type CBFilePreviewMode = 'assets' | 'source' | 'references';
 
 export interface CBFolder {
   type: 'folder';

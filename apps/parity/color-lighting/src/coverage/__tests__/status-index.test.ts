@@ -55,16 +55,16 @@ describe('status index visual association', () => {
         dawn: 'not-executed',
         'chromium-webgl2': 'not-executed',
       },
-      missingPipelineIds: ['hdrp'],
+      missingPipelineIds: ['deferred'],
     });
 
     expect(index.status).toBe('partial');
     expect(index.missingCaseIds).toContain('ibl-constant-environment');
-    expect(index.missingCaseIds).toContain('transparent-hdr-hdrp');
+    expect(index.missingCaseIds).toContain('transparent-hdr-deferred');
     expect(index.missingMatrixCaseIds).toContain('ibl-constant-environment');
     expect(index.missingMatrixCaseIds).not.toContain('positive-minimal');
     expect(index.missingBackendIds).toEqual(['dawn', 'chromium-webgl2']);
-    expect(index.missingPipelineIds).toEqual(['hdrp']);
+    expect(index.missingPipelineIds).toEqual(['deferred']);
     expect(isPublicParityComplete(index)).toBe(false);
   });
 

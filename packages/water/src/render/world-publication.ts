@@ -6,7 +6,6 @@ import {
   registerRenderWorldComponents,
 } from '@forgeax/engine-render/internal';
 import { ChildOf } from '@forgeax/engine-scene';
-import { Terrain } from '@forgeax/engine-terrain';
 import type { MaterialAsset, TerrainAsset } from '@forgeax/engine-types';
 import { waterBodyReferences } from '../asset-decoder.js';
 import { WaterContent } from '../content.js';
@@ -24,7 +23,10 @@ import {
   WaterTerrainProvider,
   WaterZoneInstance,
 } from '../scene/components.js';
-import { readEntityWorldMatrix as readPublicationWorldMatrix } from '../scene/ecs-helpers.js';
+import {
+  readEntityWorldMatrix as readPublicationWorldMatrix,
+  resolveWorldComponent,
+} from '../scene/ecs-helpers.js';
 
 function addGuidHandle(
   registry: NonNullable<World['assets']>,
@@ -233,11 +235,14 @@ function collectExplicitTerrainProviderDependencies(
       if (rawZoneOverride && rawZoneOverride.length > 0) {
         addGuidHandle(registry, rawZoneOverride, into);
       }
-      addResolvedAssetHandle(
-        records,
-        readAttachedAssetHandle(world, entity, Terrain, 'asset'),
-        into,
-      );
+      const terrainComp = resolveWorldComponent(world, 'Terrain');
+      if (terrainComp !== undefined) {
+        addResolvedAssetHandle(
+          records,
+          readAttachedAssetHandle(world, entity, terrainComp, 'asset'),
+          into,
+        );
+      }
       addResolvedAssetHandle(
         records,
         readAttachedAssetHandle(world, entity, MeshFilter, 'assetHandle'),
@@ -283,18 +288,19 @@ function collectDescendantTerrainProviderDependencies(
     });
   }
 
-  const childTerrainComp =
-    (world.components.resolve('Terrain') as typeof Terrain | undefined) ?? Terrain;
-  const childTerrainQuery = world.query({ read: [childTerrainComp] });
-  if (childTerrainQuery.ok) {
-    childTerrainQuery.value.forEach((row) => {
-      if (!hasTerrainProviderAncestor(world, row.entity, explicitProviderEntities)) return;
-      addResolvedAssetHandle(
-        records,
-        readAttachedAssetHandle(world, row.entity, Terrain, 'asset'),
-        into,
-      );
-    });
+  const childTerrainComp = resolveWorldComponent(world, 'Terrain');
+  if (childTerrainComp !== undefined) {
+    const childTerrainQuery = world.query({ read: [childTerrainComp] });
+    if (childTerrainQuery.ok) {
+      childTerrainQuery.value.forEach((row) => {
+        if (!hasTerrainProviderAncestor(world, row.entity, explicitProviderEntities)) return;
+        addResolvedAssetHandle(
+          records,
+          readAttachedAssetHandle(world, row.entity, childTerrainComp, 'asset'),
+          into,
+        );
+      });
+    }
   }
 }
 
@@ -325,21 +331,22 @@ function collectAutoIncludedLandscapeDependencies(
   explicitProviderEntities: ReadonlySet<number>,
   into: Set<number>,
 ): void {
-  // WaterZone::bAutoIncludeLandscapesAsTerrain = true (WaterZoneActor.h:212-214,
-  // WaterZoneActor.cpp:724-750): publish overlapping Terrain assets across split-worker boundaries
+  // Automatically publish overlapping Terrain assets across split-worker boundaries
   // even when the Terrain entity does not attach an explicit WaterTerrainProvider component.
   const zoneBoundsList = collectActiveWaterZoneBoundsXZ(world, records);
   if (zoneBoundsList.length === 0) return;
 
-  const terrainComp =
-    (world.components.resolve('Terrain') as typeof Terrain | undefined) ?? Terrain;
+  const terrainComp = resolveWorldComponent(world, 'Terrain');
+  if (terrainComp === undefined) return;
   const autoTerrainQuery = world.query({ read: [terrainComp] });
   if (!autoTerrainQuery.ok) return;
   const autoSpans = autoTerrainQuery.value.spans();
   if (!autoSpans.ok) return;
 
   for (const span of autoSpans.value) {
-    const terrainCol = span.get(terrainComp).asset;
+    const terrainCol = (
+      span.get(terrainComp) as unknown as { readonly asset: { get(i: number): number } }
+    ).asset;
     for (let index = 0; index < span.length; index++) {
       const entity = span.entities[index] as EntityHandle | undefined;
       if (entity === undefined || explicitProviderEntities.has(entity)) continue;

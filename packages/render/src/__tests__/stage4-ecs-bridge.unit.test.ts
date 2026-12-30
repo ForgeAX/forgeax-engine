@@ -27,7 +27,7 @@ import {
   OBJ_FLAG_STATIC,
   OP_UPSERT_OBJECTS,
   SceneDeltaWriter as RealSceneDeltaWriter,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it, vi } from 'vitest';
 import { EcsAssetBridge, MaterialRevisionCache } from '../bridge/asset-bridge.js';
 import { EcsSceneBridge } from '../bridge/ecs-scene-bridge.js';

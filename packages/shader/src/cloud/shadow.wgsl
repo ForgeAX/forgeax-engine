@@ -1,6 +1,6 @@
 #define_import_path forgeax_cloud::shadow
 
-// VolumetricCloudCommon.ush: all consumers filter the encoded column before
+//all consumers filter the encoded column before
 // evaluating Beer transmittance, including maps residing in a surface atlas.
 fn cloud_shadow_optical_depth(column: vec3f, receiverMeters: f32) -> f32 {
   return min(column.z, column.y*max(0.0, receiverMeters*0.001-column.x)*1000.0);

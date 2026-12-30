@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
 import { createRequire, isBuiltin } from 'node:module';
+import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { PackProgramImport } from '@forgeax/engine-pack/runtime';
@@ -23,45 +24,184 @@ export const PACK_PROGRAM_ENGINE_IMPORTS = [
   '@forgeax/engine/types',
 ] as const;
 
-/** One code identity for the delivered Engine closure, independent of checkout location. */
-export async function runtimeProgramIdentity(manifestPath: string): Promise<string> {
+const RUNTIME_IDENTITY_CACHE_VERSION = 1 as const;
+const MAX_DISK_IDENTITY_ENTRIES = 64;
+const memoryRuntimeIdentityCache = new Map<string, string>();
+const inFlightRuntimeIdentity = new Map<string, Promise<string>>();
+
+interface CollectedPackageClosureEntry {
+  readonly manifestPath: string;
+  readonly manifestMetaJson: string;
+  readonly distDir: string;
+  readonly distFiles: readonly string[];
+}
+
+function resolveRuntimeIdentityCachePath(): string | undefined {
+  if (process.env.FORGEAX_RUNTIME_IDENTITY_NO_CACHE === '1') return undefined;
+  const xdg = process.env.XDG_CACHE_HOME;
+  if (xdg) return resolve(xdg, 'forgeax/runtime-program-identity-v1.json');
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    return resolve(process.env.LOCALAPPDATA, 'ForgeaX/cache/runtime-program-identity-v1.json');
+  }
+  const home = homedir();
+  return home ? resolve(home, '.cache/forgeax/runtime-program-identity-v1.json') : undefined;
+}
+
+async function readDiskRuntimeIdentity(closureKey: string): Promise<string | undefined> {
+  const cachePath = resolveRuntimeIdentityCachePath();
+  if (!cachePath) return undefined;
+  try {
+    const parsed = JSON.parse(await readFile(cachePath, 'utf8')) as {
+      readonly schemaVersion?: number;
+      readonly entries?: Readonly<Record<string, string>>;
+    };
+    if (parsed.schemaVersion !== RUNTIME_IDENTITY_CACHE_VERSION || !parsed.entries) {
+      return undefined;
+    }
+    const hit = parsed.entries[closureKey];
+    return typeof hit === 'string' && hit.startsWith('sha256:') ? hit : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeDiskRuntimeIdentity(closureKey: string, identity: string): Promise<void> {
+  const cachePath = resolveRuntimeIdentityCachePath();
+  if (!cachePath) return;
+  try {
+    let existing: Record<string, string> = {};
+    try {
+      const parsed = JSON.parse(await readFile(cachePath, 'utf8')) as {
+        readonly schemaVersion?: number;
+        readonly entries?: Readonly<Record<string, string>>;
+      };
+      if (parsed.schemaVersion === RUNTIME_IDENTITY_CACHE_VERSION && parsed.entries) {
+        existing = { ...parsed.entries };
+      }
+    } catch {}
+    existing[closureKey] = identity;
+    const keys = Object.keys(existing);
+    if (keys.length > MAX_DISK_IDENTITY_ENTRIES) {
+      for (const staleKey of keys.slice(0, keys.length - MAX_DISK_IDENTITY_ENTRIES)) {
+        delete existing[staleKey];
+      }
+    }
+    await mkdir(dirname(cachePath), { recursive: true });
+    const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(
+      tmpPath,
+      JSON.stringify({ schemaVersion: RUNTIME_IDENTITY_CACHE_VERSION, entries: existing }),
+      'utf8',
+    );
+    await rename(tmpPath, cachePath);
+  } catch {
+    // Disk cache errors must never break engine identity computation.
+  }
+}
+
+async function collectEngineClosureAndFingerprint(manifestPath: string): Promise<{
+  readonly closureKey: string;
+  readonly entries: readonly CollectedPackageClosureEntry[];
+}> {
   const require = createRequire(manifestPath);
   const visitedManifests = new Set<string>();
   const includedPackages = new Set<string>();
-  const hash = createHash('sha256');
-  const visit = async (manifestPath: string): Promise<void> => {
-    if (visitedManifests.has(manifestPath)) return;
-    visitedManifests.add(manifestPath);
-    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+  const entries: CollectedPackageClosureEntry[] = [];
+  const fpHash = createHash('sha256');
+  fpHash.update(`v${RUNTIME_IDENTITY_CACHE_VERSION}\0`);
+
+  const visit = async (currentManifestPath: string): Promise<void> => {
+    if (visitedManifests.has(currentManifestPath)) return;
+    visitedManifests.add(currentManifestPath);
+    const [rawManifest, pkgStat] = await Promise.all([
+      readFile(currentManifestPath, 'utf8'),
+      stat(currentManifestPath),
+    ]);
+    const manifest = JSON.parse(rawManifest) as {
       name: string;
       version: string;
       dependencies?: Record<string, string>;
     };
     if (includedPackages.has(manifest.name)) return;
     includedPackages.add(manifest.name);
-    hash.update(
-      JSON.stringify({
-        name: manifest.name,
-        version: manifest.version,
-        dependencies: manifest.dependencies,
-      }),
-    );
-    const directory = resolve(dirname(manifestPath), 'dist');
-    const files = (await readdir(directory, { recursive: true }))
+    const manifestMetaJson = JSON.stringify({
+      name: manifest.name,
+      version: manifest.version,
+      dependencies: manifest.dependencies,
+    });
+    const distDir = resolve(dirname(currentManifestPath), 'dist');
+    const distFiles = (await readdir(distDir, { recursive: true }))
       .map((path) => path.replaceAll('\\', '/'))
       .filter((path) => /\.(?:mjs|js)$/.test(path))
       .sort();
-    for (const file of files) {
-      hash.update(file);
-      hash.update(await readFile(resolve(directory, file)));
+    const distStats = await Promise.all(distFiles.map((file) => stat(resolve(distDir, file))));
+    fpHash.update(`${manifestMetaJson}\0${pkgStat.size}:${pkgStat.mtimeMs}\0`);
+    for (let i = 0; i < distFiles.length; i++) {
+      const s = distStats[i];
+      fpHash.update(`${distFiles[i]}:${s?.size ?? 0}:${s?.mtimeMs ?? 0}\0`);
     }
+    entries.push({ manifestPath: currentManifestPath, manifestMetaJson, distDir, distFiles });
     for (const name of Object.keys(manifest.dependencies ?? {})
-      .filter((name) => name.startsWith('@forgeax/engine-'))
-      .sort())
-      await visit(require.resolve(`${name}/package.json`, { paths: [dirname(manifestPath)] }));
+      .filter((dep) => dep.startsWith('@forgeax/engine-'))
+      .sort()) {
+      await visit(
+        require.resolve(`${name}/package.json`, { paths: [dirname(currentManifestPath)] }),
+      );
+    }
   };
+
   await visit(manifestPath);
+  return { closureKey: fpHash.digest('hex'), entries };
+}
+
+async function computeRuntimeProgramIdentityUncached(
+  entries: readonly CollectedPackageClosureEntry[],
+): Promise<string> {
+  const hash = createHash('sha256');
+  const READ_BATCH_SIZE = 16;
+  for (const entry of entries) {
+    hash.update(entry.manifestMetaJson);
+    for (let i = 0; i < entry.distFiles.length; i += READ_BATCH_SIZE) {
+      const batch = entry.distFiles.slice(i, i + READ_BATCH_SIZE);
+      const buffers = await Promise.all(
+        batch.map((file) => readFile(resolve(entry.distDir, file))),
+      );
+      for (let j = 0; j < batch.length; j++) {
+        hash.update(batch[j] as string);
+        hash.update(buffers[j] as Buffer);
+      }
+    }
+  }
   return `sha256:${hash.digest('hex')}`;
+}
+
+/** One code identity for the delivered Engine closure, independent of checkout location. */
+export async function runtimeProgramIdentity(manifestPath: string): Promise<string> {
+  const realManifest = await realpath(manifestPath).catch(() => resolve(manifestPath));
+  const pending = inFlightRuntimeIdentity.get(realManifest);
+  if (pending !== undefined) return pending;
+  const run = (async () => {
+    const { closureKey, entries } = await collectEngineClosureAndFingerprint(manifestPath);
+    const memHit = memoryRuntimeIdentityCache.get(closureKey);
+    if (memHit !== undefined) return memHit;
+    const diskHit = await readDiskRuntimeIdentity(closureKey);
+    if (diskHit !== undefined) {
+      memoryRuntimeIdentityCache.set(closureKey, diskHit);
+      return diskHit;
+    }
+    const computed = await computeRuntimeProgramIdentityUncached(entries);
+    memoryRuntimeIdentityCache.set(closureKey, computed);
+    await writeDiskRuntimeIdentity(closureKey, computed);
+    return computed;
+  })();
+  inFlightRuntimeIdentity.set(realManifest, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlightRuntimeIdentity.get(realManifest) === run) {
+      inFlightRuntimeIdentity.delete(realManifest);
+    }
+  }
 }
 
 /** Native Node imports resolve to the same Engine selection as native compilation. */

@@ -48,7 +48,7 @@ export function sourceMaterialProgramDemand(
   }
   return {
     deferred: profile.renderPath !== 'forward',
-    ray: profile.gi?.mode === 'lumen-hwrt',
+    ray: profile.gi?.mode === 'dynamic-gi',
     sceneIndex: profile.renderPath !== 'forward',
     ...(defer ? { deferSourceTemplates: true } : {}),
   };

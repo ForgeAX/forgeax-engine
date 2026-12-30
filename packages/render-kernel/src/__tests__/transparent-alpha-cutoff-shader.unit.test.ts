@@ -1,5 +1,5 @@
-import type { KernelStandardMaterialInput } from '@forgeax/engine-shader/kernel-srp';
-import { packMaterialParams } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardMaterialInput } from '@forgeax/engine-shader/kernel-frame';
+import { packMaterialParams } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import type { ShaderProgramId } from '../contract';
 import {

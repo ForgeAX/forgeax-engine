@@ -33,7 +33,7 @@ export const glyphGeometryPlugin: DescribedPlugin<GlyphGeometryPluginHandle> =
       origin: 'engine',
       id: 'forgeax.render.glyph-geometry',
       displayName: 'Glyph Text Mesh Geometry',
-      realm: 'render',
+      realm: 'shared',
       tier: 'domain',
       capabilities: [],
     },

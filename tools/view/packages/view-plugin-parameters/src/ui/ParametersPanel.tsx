@@ -5,7 +5,7 @@ import type { ViewWorkspaceClient } from '@forgeax/view-workspace-core/client';
 import { extractPreparationDiagnostic } from '@forgeax/view-workspace-core/preparation-diagnostic';
 import { workspaceAssetFreshnessKey } from '@forgeax/view-workspace-core/resource-open';
 import { createWorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
-import { generationPreviewTargetId, isReadOnlyLibrarySourcePath, numericFieldBounds, partitionPackFields, resolveAssetPageBinding } from '../field-partition.ts';
+import { formatParameterErrorMessage, generationPreviewTargetId, isReadOnlyLibrarySourcePath, numericFieldBounds, partitionPackFields, resolveAssetPageBinding } from '../field-partition.ts';
 import { ChevronDown, ChevronRight, CircleHelp, Lock, RotateCcw, Save, SlidersHorizontal } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from '../i18n/useTranslation.ts';
@@ -28,11 +28,7 @@ function fieldLabel(field: PackDraftField): string {
     ? field.path.slice(3).map(formatInspectorFieldLabel).join('.')
     : formatInspectorFieldLabel(field.name);
 }
-function message(error: unknown): string {
-  if (error && typeof error === 'object' && 'detail' in error && error.detail && typeof error.detail === 'object' && 'reason' in error.detail) return String(error.detail.reason);
-  if (error && typeof error === 'object' && 'hint' in error) return String(error.hint);
-  return error instanceof Error ? error.message : String(error);
-}
+const message = formatParameterErrorMessage;
 /** Controls submit intent to the Engine draft. They retain only text that is not yet valid input. */
 export function ParametersPanel({ client, sourcePath, addConversationReference, mode = 'generation', assetPage }: {
   client: ViewWorkspaceClient;

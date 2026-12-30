@@ -237,7 +237,43 @@ describe('modularity MRI attribution and budget', () => {
       },
     ]);
     expect(report.summary.duplicateModuleWarnings).toEqual([
-      'Duplicate WASM artifact "rapier.wasm" emitted 2 times: assets/rapier-CCCCCCCC.wasm, assets/rapier-DDDDDDDD.wasm',
+      'Duplicate WASM artifact "rapier.wasm" (250000 B) emitted 2 times: assets/rapier-CCCCCCCC.wasm, assets/rapier-DDDDDDDD.wasm',
+    ]);
+
+    const rapierPeersReport = buildModularityMriReport({
+      project: { id: 'rapier-peers', name: 'Rapier Peers', root: projectRoot },
+      target: 'browser',
+      generatedAt: '2026-12-30T00:00:00.000Z',
+      knownEnginePackages: [],
+      files: [
+        {
+          path: 'assets/rapier-DW73lfTs.wasm',
+          category: 'wasm',
+          rawBytes: 3_345_020,
+          gzipBytes: 1_274_130,
+        },
+        {
+          path: 'assets/rapier-simd-Ced3oDDA.wasm',
+          category: 'wasm',
+          rawBytes: 3_301_676,
+          gzipBytes: 1_241_652,
+        },
+      ],
+      wasm: [],
+      modules: [],
+      chunks: [],
+    });
+    expect(rapierPeersReport.summary.duplicateModuleWarnings).toEqual([]);
+    expect(rapierPeersReport.summary.fallbackPeers).toEqual([
+      {
+        fallbackGroup: 'forgeax.physics.rapier-wasm',
+        stem: 'rapier.wasm',
+        reason: 'fallback-peer',
+        peers: [
+          { path: 'assets/rapier-DW73lfTs.wasm', rawBytes: 3_345_020 },
+          { path: 'assets/rapier-simd-Ced3oDDA.wasm', rawBytes: 3_301_676 },
+        ],
+      },
     ]);
 
     const identicalRenderWasm = buildModularityMriReport({
@@ -267,5 +303,135 @@ describe('modularity MRI attribution and budget', () => {
     expect(identicalRenderWasm.summary.duplicateModuleWarnings).toEqual([
       'Duplicate WASM artifact "render_wasm_bg.wasm" (1000000 B) emitted 2 times: assets/render_wasm_bg-AAAAAAAA.wasm, assets/render_wasm_bg-BBBBBBBB.wasm',
     ]);
+  });
+
+  it('attributes .pnpm nested packages by last /node_modules/ segment and sanitizes virtual pull-chain hops', () => {
+    const projectRoot = '/workspace/my-game';
+    const entryId = `${projectRoot}/assets/game.ts`;
+    const virtualId = `\0virtual:forgeax/plugin-export/engine?source=${encodeURIComponent(
+      JSON.stringify([entryId, 'engine']),
+    )}`;
+    const nobleId = `${projectRoot}/node_modules/.pnpm/@noble+hashes@1.7.1/node_modules/@noble/hashes/sha2.js`;
+    const lodashId = `${projectRoot}/node_modules/.pnpm/lodash-es@4.17.21/node_modules/lodash-es/merge.js`;
+
+    const report = buildModularityMriReport({
+      project: { id: 'pnpm-demo', name: 'PNPM Demo', root: projectRoot },
+      target: 'browser',
+      generatedAt: '2026-12-29T00:00:00.000Z',
+      knownEnginePackages: [],
+      files: [{ path: 'assets/index.js', category: 'js', rawBytes: 20_000, gzipBytes: 8_000 }],
+      wasm: [],
+      modules: [
+        { id: virtualId, isEntry: true, importedIds: [entryId], dynamicallyImportedIds: [] },
+        {
+          id: entryId,
+          isEntry: false,
+          importedIds: [nobleId, lodashId],
+          dynamicallyImportedIds: [],
+        },
+        { id: nobleId, isEntry: false, importedIds: [], dynamicallyImportedIds: [] },
+        { id: lodashId, isEntry: false, importedIds: [], dynamicallyImportedIds: [] },
+      ],
+      chunks: [
+        {
+          fileName: 'assets/index.js',
+          isEntry: true,
+          modules: [
+            { id: entryId, renderedLength: 1000 },
+            { id: nobleId, renderedLength: 12_000 },
+            { id: lodashId, renderedLength: 7_000 },
+          ],
+        },
+      ],
+    });
+
+    expect(report.packages.some((pkg) => pkg.name === '.pnpm')).toBe(false);
+    const noble = report.packages.find((pkg) => pkg.name === '@noble/hashes');
+    expect(noble?.used).toBe(true);
+    expect(noble?.rawBytes).toBe(12_000);
+    expect(noble?.pullChain?.hops[0]).toBeDefined();
+    expect(noble?.pullChain?.hops[0]).not.toContain('virtual:virtual:');
+    expect(noble?.pullChain?.hops[0]).not.toContain('/workspace/my-game');
+    expect(report.packages.find((pkg) => pkg.name === 'lodash-es')?.rawBytes).toBe(7_000);
+  });
+
+  it('tracks modeling capability and treats 0 B empty facade stubs like bloom as pruned', () => {
+    const projectRoot = '/workspace/modeling-demo';
+    const bloomFacadeId = `${projectRoot}/packages/engine/dist/facades/render-kernel/plugins/bloom.mjs`;
+    const modelingJsId = `${projectRoot}/packages/modeling/dist/index.mjs`;
+    const projectEntryId = `${projectRoot}/.forgeax/generated/index.html`;
+
+    const withModeling = buildModularityMriReport({
+      project: { id: 'modeling-demo', name: 'Modeling Demo', root: projectRoot },
+      target: 'browser',
+      generatedAt: '2026-12-30T00:00:00.000Z',
+      knownEnginePackages: ['@forgeax/engine-modeling'],
+      files: [
+        { path: 'assets/index.js', category: 'js', rawBytes: 50_000, gzipBytes: 20_000 },
+        {
+          path: 'assets/modeling_kernel-Bh5Otv8F.wasm',
+          category: 'wasm',
+          rawBytes: 6_742_939,
+          gzipBytes: 2_699_079,
+        },
+      ],
+      wasm: [],
+      modules: [
+        {
+          id: projectEntryId,
+          isEntry: true,
+          importedIds: [modelingJsId],
+          dynamicallyImportedIds: [],
+        },
+        { id: bloomFacadeId, isEntry: true, importedIds: [], dynamicallyImportedIds: [] },
+        { id: modelingJsId, isEntry: false, importedIds: [], dynamicallyImportedIds: [] },
+      ],
+      chunks: [
+        {
+          fileName: 'assets/index.js',
+          isEntry: true,
+          modules: [
+            { id: projectEntryId, renderedLength: 1000 },
+            { id: bloomFacadeId, renderedLength: 0 },
+            { id: modelingJsId, renderedLength: 120_000 },
+          ],
+        },
+      ],
+    });
+
+    const bloom = withModeling.capabilities.find((cap) => cap.id === 'bloom');
+    expect(bloom).toEqual({
+      id: 'bloom',
+      displayName: 'Bloom',
+      group: 'post-process',
+      status: 'pruned',
+      fileCount: 0,
+      rawBytes: 0,
+    });
+
+    const modeling = withModeling.capabilities.find((cap) => cap.id === 'modeling');
+    expect(modeling?.status).toBe('bundled');
+    expect(modeling?.fileCount).toBe(2);
+    expect(modeling?.rawBytes).toBe(6_862_939);
+    expect(modeling?.pullChain?.hops).toEqual([
+      '.forgeax/generated/index.html',
+      'packages/modeling/dist/index.mjs',
+    ]);
+
+    const withoutModeling = buildModularityMriReport({
+      project: { id: 'plain', name: 'Plain', root: projectRoot },
+      target: 'browser',
+      generatedAt: '2026-12-30T00:00:00.000Z',
+      knownEnginePackages: ['@forgeax/engine-modeling'],
+      files: [{ path: 'assets/index.js', category: 'js', rawBytes: 50_000, gzipBytes: 20_000 }],
+      wasm: [],
+      modules: [],
+      chunks: [],
+    });
+    expect(withoutModeling.capabilities.find((cap) => cap.id === 'modeling')).toMatchObject({
+      status: 'pruned',
+      fileCount: 0,
+      rawBytes: 0,
+    });
   });
 });

@@ -1,5 +1,3 @@
-
-__FX_RTPL_0__
 struct Point { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) value: vec4u }
 @vertex fn deform(@builtin(vertex_index) lane: u32,
   @location(0) a: vec4f, @location(1) b: vec4f, @location(2) c: vec4f,

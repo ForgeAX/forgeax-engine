@@ -1,4 +1,3 @@
-  __FX_TPL_0__
   let sss_active = diffuse_to_subsurface;
   let total_diff_irr = (direct_diff_irr + indirect_diff_irr) * u_view.camera_pos_exposure.w;
   let split_spec_raw = (direct_spec + direct_area + direct_trans) * u_view.camera_pos_exposure.w;

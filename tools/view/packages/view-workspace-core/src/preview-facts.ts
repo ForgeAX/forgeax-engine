@@ -292,8 +292,56 @@ export function formatPreviewFailureCopyText(
   return lines.join('\n');
 }
 
+const MATERIAL_DUPLICATE_STAT_KEYS = new Set(['passCount', 'parameterCount', 'textureParameterCount']);
+
+function formatBlendChannel(channel: unknown): string | null {
+  if (!channel || typeof channel !== 'object') return null;
+  const record = channel as Record<string, unknown>;
+  const src = text(record.srcFactor);
+  const dst = text(record.dstFactor);
+  const op = text(record.operation);
+  if (!src && !dst && !op) return null;
+  const factors = src && dst ? `${src} / ${dst}` : (src ?? dst ?? '');
+  if (!factors) return op;
+  return op ? `${factors} (${op})` : factors;
+}
+
+export function formatBlendState(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string') return value;
+  if (typeof value !== 'object' || Array.isArray(value)) return String(value);
+  const record = value as Record<string, unknown>;
+  const color = formatBlendChannel(record.color);
+  const alpha = formatBlendChannel(record.alpha);
+  if (color && alpha) return color === alpha ? color : `${color}, alpha: ${alpha}`;
+  if (color) return color;
+  if (alpha) return `alpha: ${alpha}`;
+  return JSON.stringify(value);
+}
+
 export function boundPreviewInspection(asset: WorkspaceAsset, binding: EngineWorkspaceAssetBinding) {
-  const { kind: _kind, ...meta } = binding.meta ?? {};
+  const { kind, ...rest } = binding.meta ?? {};
+  if (kind !== 'material') return { guid: asset.guid, asset, ...binding, meta: rest };
+  const meta: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(rest)) {
+    if (MATERIAL_DUPLICATE_STAT_KEYS.has(key)) continue;
+    if (key === 'passes' && Array.isArray(value)) {
+      meta[key] = value.map((entry) => {
+        const pass = record(entry);
+        const renderState = pass.renderState && typeof pass.renderState === 'object'
+          ? {
+              ...record(pass.renderState),
+              ...(record(pass.renderState).blend === undefined
+                ? {}
+                : { blend: formatBlendState(record(pass.renderState).blend) }),
+            }
+          : pass.renderState;
+        return { ...pass, ...(renderState === undefined ? {} : { renderState }) };
+      });
+      continue;
+    }
+    meta[key] = value;
+  }
   return { guid: asset.guid, asset, ...binding, meta };
 }
 
@@ -362,6 +410,7 @@ export function materialPreviewFacts(binding: EngineWorkspaceAssetBinding | unde
 export function materialPassStateRows(pass: NonNullable<ReturnType<typeof materialPreviewFacts>>['passes'][number]): PreviewFactRow[] {
   return [
     { key: 'program', value: pass.program },
-    ...['blend', 'cullMode', 'depthCompare', 'depthWriteEnabled'].map(key => ({ key, value: pass.renderState[key] === undefined ? null : scalar(pass.renderState[key]) })),
+    { key: 'blend', value: formatBlendState(pass.renderState.blend) },
+    ...['cullMode', 'depthCompare', 'depthWriteEnabled'].map(key => ({ key, value: pass.renderState[key] === undefined ? null : scalar(pass.renderState[key]) })),
   ];
 }

@@ -5,6 +5,7 @@ import {
   kernelMat4Multiply,
   kernelMat4Perspective,
   mountRenderPluginsSync,
+  packFiveStreamSkinned36B,
 } from '@forgeax/engine-render-kernel';
 import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { describe, expect, it } from 'vitest';
@@ -46,7 +47,7 @@ function roiLuma(
   return n > 0 ? sum / n : 0;
 }
 
-describe('VSM Phase 6A: Skinned casters, Custom Shadow casters & UE 5.9 SMRT Soft Shadows (Dawn GPU)', () => {
+describe('VSM Phase 6A: Skinned casters, Custom Shadow casters & SMRT Soft Shadows (Dawn GPU)', () => {
   it('rasterizes skinned casters in VSM, moves shadow via setSkinJoints with bounded invalidation, and admits custom shadow casters', async () => {
     const owned = await createOwnedHeadlessKernelWithDevice({ validation: true });
     const kernel = owned.kernel;
@@ -234,7 +235,7 @@ describe('VSM Phase 6A: Skinned casters, Custom Shadow casters & UE 5.9 SMRT Sof
       expect(withCustom.diag?.fallbackReason).toBeUndefined();
       expect(withCustom.diag?.regularCasterCandidateCount).toBeGreaterThanOrEqual(2);
 
-      // UE 5.9 SMRT soft shadows (shadowFilter: 5 + angular radius 0.14 rad) vs hard shadow (shadowFilter: 1)
+      // SMRT soft shadows (shadowFilter: 5 + angular radius 0.14 rad) vs hard shadow (shadowFilter: 1)
       // Tilt sun so the tall pillar casts a long shadow across the open floor away from the pillar body.
       renderer.setSkinJoints(0, makeMat4(0, 0, 0, 1.0, 3.6, 1.0)).unwrap();
       const smrtSun: [number, number, number] = [-0.55, -0.8, -0.2];
@@ -421,7 +422,7 @@ describe('VSM Phase 6A: Skinned casters, Custom Shadow casters & UE 5.9 SMRT Sof
     }
   }, 90_000);
 
-  it('Phase 6C: casts UE 5.9 wide-FOV perspective shadows from RectLight in both Deferred (with VSM) and Forward paths', async () => {
+  it('Phase 6C: casts wide-FOV perspective shadows from RectLight in both Deferred (with VSM) and Forward paths', async () => {
     const owned = await createOwnedHeadlessKernelWithDevice({ validation: true });
     const kernel = owned.kernel;
     const renderer = KernelStandardSceneRenderer.create(kernel, {
@@ -540,6 +541,332 @@ describe('VSM Phase 6A: Skinned casters, Custom Shadow casters & UE 5.9 SMRT Sof
 
       await owned.native.queue.onSubmittedWorkDone();
       expect(await owned.native.popErrorScope()).toBeNull();
+    } finally {
+      renderer.dispose();
+      kernel.dispose();
+    }
+  }, 90_000);
+
+  it('rasterizes 36B 5-stream packed (uint16x4+unorm8x4) skinned casters in VSM and updates shadow across bone poses', async () => {
+    const owned = await createOwnedHeadlessKernelWithDevice({ validation: true });
+    const kernel = owned.kernel;
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      hdrFormat: 'rgba16float',
+      outputFormat: 'rgba8unorm',
+      shadowMapSize: 1024,
+    }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
+    try {
+      const box = createBoxGeometry(1, 1, 1).unwrap();
+      const skinnedVerts = makeSkinnedBoxVertices(box);
+      const vertexCount = skinnedVerts.length / 20;
+      const packed36 = packFiveStreamSkinned36B(skinnedVerts, vertexCount);
+      const packedFloatView = new Float32Array(
+        packed36.bytes.buffer,
+        packed36.bytes.byteOffset,
+        packed36.bytes.byteLength / 4,
+      );
+
+      renderer
+        .ensureMesh({
+          key: 'floor',
+          vertices: box.vertices,
+          indices: box.indices,
+          boundsMin: [-0.5, -0.5, -0.5],
+          boundsMax: [0.5, 0.5, 0.5],
+        })
+        .unwrap();
+      renderer
+        .ensureMesh({
+          key: 'packed36-skinned-pillar',
+          skinned: true,
+          vertices: skinnedVerts,
+          splitVertexData: packedFloatView,
+          vertexStreams: packed36.streams,
+          indices: box.indices,
+          boundsMin: [-3.5, -1.5, -1.5],
+          boundsMax: [3.5, 1.5, 1.5],
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'stone',
+          baseColor: [0.85, 0.85, 0.85, 1],
+          roughness: 0.85,
+          metallic: 0,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'stone-tf32',
+          baseColor: [0.85, 0.85, 0.85, 1],
+          roughness: 0.85,
+          metallic: 0,
+          skinned: true,
+          tangentFrame32: true,
+        })
+        .unwrap();
+
+      const eye: [number, number, number] = [0, 6.5, 8.5];
+      const tgt: [number, number, number] = [0, 0.0, 0.0];
+      const view = kernelMat4LookAt(eye, tgt, [0, 1, 0], new Float32Array(16));
+      const proj = kernelMat4Perspective(0.85, 256 / 192, 0.1, 80, new Float32Array(16));
+      const vp = kernelMat4Multiply(proj, view, new Float32Array(16));
+
+      const renderPose = async (ticketId: number, elapsed: number) => {
+        renderer
+          .renderFrame({
+            width: 256,
+            height: 192,
+            deferredPath: true,
+            virtualShadowMap: {
+              enabled: true,
+              clipmapLevels: 2,
+              firstLevelExtent: 24,
+              maxPhysicalPages: 256,
+              maxRasterWindows: 64,
+            },
+            camera: { viewProj: vp, view, proj, position: eye, near: 0.1, far: 80 },
+            lights: [
+              {
+                id: 1,
+                kind: 'directional',
+                direction: [0.0, -1.0, -0.05],
+                color: [1, 1, 1],
+                intensity: 3.5,
+                castShadow: true,
+                shadowDistance: 40,
+                shadowFilter: 1,
+              },
+            ],
+            skylight: {
+              skyColor: [0.05, 0.05, 0.05],
+              groundColor: [0.02, 0.02, 0.02],
+              intensity: 0.2,
+            },
+            objects: [
+              {
+                entityId: 1,
+                meshKey: 'floor',
+                materialKey: 'stone',
+                worldMatrix: makeMat4(0, -0.25, 0, 20, 0.5, 20),
+                castShadow: false,
+                receiveShadow: true,
+                mobility: 'static',
+              },
+              {
+                entityId: 2,
+                meshKey: 'packed36-skinned-pillar',
+                materialKey: 'stone-tf32',
+                worldMatrix: makeMat4(0, 1.5, 0, 1, 1, 1),
+                castShadow: true,
+                receiveShadow: true,
+                mobility: 'movable',
+                skinSlot: 1,
+                skinInLocalSpace: true,
+              },
+            ],
+            elapsedSeconds: elapsed,
+            deltaSeconds: 0.016,
+            readbackTicketId: ticketId,
+          })
+          .unwrap();
+        const rb = (await renderer.readbackTicket(ticketId)).unwrap();
+        return {
+          px: new Uint8Array(rb.pixels),
+          diag: renderer.getVirtualShadowMapDiagnostics(),
+        };
+      };
+
+      renderer.setSkinJoints(0, makeMat4(-2.2, 0, 0, 1.5, 2.5, 1.5)).unwrap();
+      const poseA = await renderPose(401, 0.016);
+      expect(poseA.diag?.active).toBe(true);
+      expect(poseA.diag?.fallbackReason).toBeUndefined();
+
+      renderer.setSkinJoints(0, makeMat4(2.2, 0, 0, 1.5, 2.5, 1.5)).unwrap();
+      const poseB = await renderPose(402, 0.032);
+      expect(poseB.diag?.active).toBe(true);
+      expect(poseB.diag?.fallbackReason).toBeUndefined();
+      expect(poseB.diag?.invalidationReasons).toContain('bounds-update');
+
+      const leftA = roiLuma(poseA.px, 256, 54, 96, 40, 40);
+      const leftB = roiLuma(poseB.px, 256, 54, 96, 40, 40);
+      const rightA = roiLuma(poseA.px, 256, 162, 96, 40, 40);
+      const rightB = roiLuma(poseB.px, 256, 162, 96, 40, 40);
+      const valErr = await owned.native.popErrorScope();
+      expect(valErr?.message ?? null).toBeNull();
+      expect(
+        leftB - leftA,
+        `leftA=${leftA.toFixed(1)} leftB=${leftB.toFixed(1)} rightA=${rightA.toFixed(1)} rightB=${rightB.toFixed(1)} diagA=${JSON.stringify(poseA.diag)} diagB=${JSON.stringify(poseB.diag)}`,
+      ).toBeGreaterThan(15);
+      expect(rightA - rightB).toBeGreaterThan(15);
+
+      await owned.native.queue.onSubmittedWorkDone();
+    } finally {
+      renderer.dispose();
+      kernel.dispose();
+    }
+  }, 90_000);
+
+  it('rasterizes far-from-origin world-space skinned casters using shadowBoundsMatrix on Dawn GPU', async () => {
+    const owned = await createOwnedHeadlessKernelWithDevice({ validation: true });
+    const kernel = owned.kernel;
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      hdrFormat: 'rgba16float',
+      outputFormat: 'rgba8unorm',
+      shadowMapSize: 1024,
+    }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
+    try {
+      const box = createBoxGeometry(1, 1, 1).unwrap();
+      const skinnedVerts = makeSkinnedBoxVertices(box);
+      const vertexCount = skinnedVerts.length / 20;
+      const packed36 = packFiveStreamSkinned36B(skinnedVerts, vertexCount);
+      const packedFloatView = new Float32Array(
+        packed36.bytes.buffer,
+        packed36.bytes.byteOffset,
+        packed36.bytes.byteLength / 4,
+      );
+
+      renderer
+        .ensureMesh({
+          key: 'floor',
+          vertices: box.vertices,
+          indices: box.indices,
+          boundsMin: [-0.5, -0.5, -0.5],
+          boundsMax: [0.5, 0.5, 0.5],
+        })
+        .unwrap();
+      renderer
+        .ensureMesh({
+          key: 'ws-packed36-pillar',
+          skinned: true,
+          vertices: skinnedVerts,
+          splitVertexData: packedFloatView,
+          vertexStreams: packed36.streams,
+          indices: box.indices,
+          boundsMin: [-3.5, -1.5, -1.5],
+          boundsMax: [3.5, 1.5, 1.5],
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'stone',
+          baseColor: [0.85, 0.85, 0.85, 1],
+          roughness: 0.85,
+          metallic: 0,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'stone-tf32',
+          baseColor: [0.85, 0.85, 0.85, 1],
+          roughness: 0.85,
+          metallic: 0,
+          skinned: true,
+          tangentFrame32: true,
+        })
+        .unwrap();
+
+      const ox = -1820;
+      const oy = 5.7;
+      const oz = 1205;
+      const eye: [number, number, number] = [ox, oy + 6.5, oz + 8.5];
+      const tgt: [number, number, number] = [ox, oy, oz];
+      const view = kernelMat4LookAt(eye, tgt, [0, 1, 0], new Float32Array(16));
+      const proj = kernelMat4Perspective(0.85, 256 / 192, 0.1, 80, new Float32Array(16));
+      const vp = kernelMat4Multiply(proj, view, new Float32Array(16));
+      const identity = makeMat4(0, 0, 0, 1, 1, 1);
+
+      const renderPose = async (ticketId: number, elapsed: number) => {
+        renderer
+          .renderFrame({
+            width: 256,
+            height: 192,
+            deferredPath: true,
+            virtualShadowMap: {
+              enabled: true,
+              clipmapLevels: 2,
+              firstLevelExtent: 24,
+              maxPhysicalPages: 256,
+              maxRasterWindows: 64,
+            },
+            camera: { viewProj: vp, view, proj, position: eye, near: 0.1, far: 80 },
+            lights: [
+              {
+                id: 1,
+                kind: 'directional',
+                direction: [0.0, -1.0, -0.05],
+                color: [1, 1, 1],
+                intensity: 3.5,
+                castShadow: true,
+                shadowDistance: 40,
+                shadowFilter: 1,
+              },
+            ],
+            skylight: {
+              skyColor: [0.05, 0.05, 0.05],
+              groundColor: [0.02, 0.02, 0.02],
+              intensity: 0.2,
+            },
+            objects: [
+              {
+                entityId: 1,
+                meshKey: 'floor',
+                materialKey: 'stone',
+                worldMatrix: makeMat4(ox, oy - 0.25, oz, 20, 0.5, 20),
+                castShadow: false,
+                receiveShadow: true,
+                mobility: 'static',
+              },
+              {
+                entityId: 2,
+                meshKey: 'ws-packed36-pillar',
+                materialKey: 'stone-tf32',
+                worldMatrix: identity,
+                shadowBoundsMatrix: makeMat4(ox, oy + 1.5, oz, 1, 1, 1),
+                castShadow: true,
+                receiveShadow: true,
+                mobility: 'movable',
+                skinSlot: 1,
+                skinInLocalSpace: false,
+              },
+            ],
+            elapsedSeconds: elapsed,
+            deltaSeconds: 0.016,
+            readbackTicketId: ticketId,
+          })
+          .unwrap();
+        const rb = (await renderer.readbackTicket(ticketId)).unwrap();
+        return {
+          px: new Uint8Array(rb.pixels),
+          diag: renderer.getVirtualShadowMapDiagnostics(),
+        };
+      };
+
+      renderer.setSkinJoints(0, makeMat4(ox - 2.2, oy + 1.5, oz, 1.5, 2.5, 1.5)).unwrap();
+      const poseA = await renderPose(501, 0.016);
+      expect(poseA.diag?.active).toBe(true);
+      expect(poseA.diag?.fallbackReason).toBeUndefined();
+
+      renderer.setSkinJoints(0, makeMat4(ox + 2.2, oy + 1.5, oz, 1.5, 2.5, 1.5)).unwrap();
+      const poseB = await renderPose(502, 0.032);
+      expect(poseB.diag?.active).toBe(true);
+      expect(poseB.diag?.fallbackReason).toBeUndefined();
+      expect(poseB.diag?.invalidationReasons).toContain('bounds-update');
+
+      const leftA = roiLuma(poseA.px, 256, 54, 96, 40, 40);
+      const leftB = roiLuma(poseB.px, 256, 54, 96, 40, 40);
+      const rightA = roiLuma(poseA.px, 256, 162, 96, 40, 40);
+      const rightB = roiLuma(poseB.px, 256, 162, 96, 40, 40);
+      const valErr = await owned.native.popErrorScope();
+      expect(valErr?.message ?? null).toBeNull();
+      expect(leftB - leftA).toBeGreaterThan(15);
+      expect(rightA - rightB).toBeGreaterThan(15);
+
+      await owned.native.queue.onSubmittedWorkDone();
     } finally {
       renderer.dispose();
       kernel.dispose();

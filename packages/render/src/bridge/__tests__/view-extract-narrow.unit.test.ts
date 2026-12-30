@@ -1,5 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { Disabled, World } from '@forgeax/engine-ecs';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
+import { ok } from '@forgeax/engine-render-kernel';
 import { ChildOf, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -12,6 +14,7 @@ import {
   TONEMAP_ACES_FILMIC,
 } from '../../components/camera';
 import {
+  Atmosphere,
   CameraView,
   ClippingPlanes,
   DepthOfField,
@@ -29,6 +32,7 @@ import {
   SpotLight,
 } from '../../components/index';
 import { setActiveCamera } from '../../systems/active-camera';
+import { EcsAutowireSync } from '../feature-syncers';
 import { extractWorldViewToKernel } from '../view-extract';
 
 describe('view-extract narrow ECS reads', () => {
@@ -52,7 +56,6 @@ describe('view-extract narrow ECS reads', () => {
             bloomIntensity: 0.8,
             bloomRadius: 0.4,
             bloomSmoothWidth: 0.05,
-            whitePoint: 6,
             tonemap: TONEMAP_ACES_FILMIC,
             antialias: ANTIALIAS_MSAA_FXAA,
             temperature: 5200,
@@ -103,7 +106,7 @@ describe('view-extract narrow ECS reads', () => {
     expect(extracted.camera.exposure).toBe(1);
     expect(extracted.camera.autoExposure?.mode).toBe('auto');
     expect(extracted.camera.bloom?.enabled).toBe(true);
-    expect(extracted.camera.whitePoint).toBe(6);
+    expect(extracted.camera.whitePoint).toBeUndefined();
     expect(extracted.camera.tonemap).toBe('aces');
     expect(extracted.camera.sampleCount).toBe(4);
     expect(extracted.camera.fxaa).toBe(true);
@@ -517,5 +520,101 @@ describe('view-extract narrow ECS reads', () => {
       0.75,
       6,
     );
+  });
+
+  it('reads every Atmosphere schema field on the narrow path and extracts Fog.startDistance', () => {
+    const world = new World();
+    world.spawn(
+      { component: Transform, data: { pos: [0, 2, 10] } },
+      {
+        component: Camera,
+        data: perspective({ fov: Math.PI / 3, aspect: 1.5, near: 0.1, far: 200 }),
+      },
+    );
+    world.spawn({
+      component: Fog,
+      data: { mode: 0, near: 28, far: 240, startDistance: 25 },
+    });
+    const view = extractWorldViewToKernel(world, { width: 300, height: 200 });
+    expect(view.fog?.mode).toBe('exp');
+    expect(view.fog?.near).toBe(28);
+    expect(view.fog?.far).toBe(240);
+    expect(view.fog?.startDistance).toBe(25);
+
+    world.spawn({
+      component: Atmosphere,
+      data: {
+        skyLuminanceFactor: [0.74, 1.1, 1.62],
+        aerialPerspectiveStart: 60,
+        heightFogContribution: 0.4,
+        skyViewSampleCountMin: 6,
+        skyViewSampleCountMax: 40,
+        rayMarchSampleCountMin: 3,
+        rayMarchSampleCountMax: 24,
+        rayMarchDistanceToMaxSamplesMeters: 120_000,
+        transmittanceSmallFormat: true,
+        aerialPerspectiveDepth: 8,
+      },
+    });
+    const rawRead = world[worldRead];
+    const readFields = new Set<string>();
+    const spyingRead: typeof rawRead = {
+      ...rawRead,
+      getFieldValue(entity, comp, field) {
+        if (comp === Atmosphere) readFields.add(field);
+        return rawRead.getFieldValue(entity, comp, field);
+      },
+      getArrayLength(entity, comp, field) {
+        if (comp === Atmosphere) readFields.add(field);
+        return rawRead.getArrayLength(entity, comp, field);
+      },
+      getArrayElement(entity, comp, field, index) {
+        if (comp === Atmosphere) readFields.add(field);
+        return rawRead.getArrayElement(entity, comp, field, index);
+      },
+      copyArray(entity, comp, field, target) {
+        if (comp === Atmosphere) readFields.add(field);
+        return rawRead.copyArray(entity, comp, field, target);
+      },
+    };
+    const captured: Record<string, unknown>[] = [];
+    const sync = new EcsAutowireSync();
+    const originalRead = world[worldRead];
+    Object.defineProperty(world, worldRead, { value: spyingRead, configurable: true });
+    try {
+      sync.sync(world, {
+        supportsCompute: true,
+        enableAtmosphereSky: (opts) => {
+          captured.push({ ...(opts as Record<string, unknown>) });
+          return ok({
+            setParams: (next: Record<string, unknown>) => captured.push({ ...next }),
+          } as never);
+        },
+        enableGtao: () => ok({} as never),
+        enableSsr: () => ok({} as never),
+        enableVolumetricFog: () =>
+          ok({
+            featureName: 'vf',
+            setMedia: () => false,
+            configureExtent: () => false,
+            setLightFunctionAtlas: () => {},
+          } as never),
+        setFeatureEnabled: () => true,
+      });
+    } finally {
+      Object.defineProperty(world, worldRead, { value: originalRead, configurable: true });
+    }
+    for (const field of Object.keys(Atmosphere.fields)) {
+      expect(readFields, `Atmosphere.${field} must be read on narrow path`).toContain(field);
+    }
+    expect(captured.at(-1)?.skyLuminanceFactor).toEqual([
+      Math.fround(0.74),
+      Math.fround(1.1),
+      Math.fround(1.62),
+    ]);
+    expect(captured.at(-1)?.aerialPerspectiveStartDepth).toBe(60);
+    expect(captured.at(-1)?.heightFogContribution).toBeCloseTo(0.4, 5);
+    expect(captured.at(-1)?.transmittanceSmallFormat).toBe(true);
+    expect(captured.at(-1)?.fastAerialDepth).toBe(8);
   });
 });

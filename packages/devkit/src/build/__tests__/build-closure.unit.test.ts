@@ -406,4 +406,40 @@ export function build() { return WaterTerrainProvider; }
       expect(player.videoBridge).toBe(false);
     });
   });
+
+  it('activates water when an authored Runtime Pack declares water-* output kinds without importing water', async () => {
+    await withProject(async (root) => {
+      const closure = resolveProjectBuildClosure({
+        projectRoot: root,
+        target: 'browser',
+        serving: false,
+        appOptions: {},
+        facts: emptyFacts,
+        authoredPacks: [
+          {
+            source: {
+              schemaVersion: '2.0.0',
+              kind: 'scriptable-pack-source',
+              packageId: '019fb7ce-8800-7000-8000-000000000001',
+              source: 'assets/water-gen.pack.ts',
+              program: 'prog-1',
+              runtime: {
+                export: 'generateWater',
+                outputs: { 'water/lake': 'water-zone' },
+                dependencies: [],
+              },
+            },
+            program: {
+              schemaVersion: 'pack-program/1',
+              entry: 'water-gen.pack.ts',
+              modules: { 'water-gen.pack.ts': 'export function generateWater() {}' },
+              imports: { '@forgeax/engine/types': { identity: 'id', url: 'u' } },
+            },
+          } as never,
+        ],
+      });
+      expect(closure.runtimePacks).toBe(true);
+      expect(closure.water).toBe(true);
+    });
+  });
 });

@@ -1,6 +1,6 @@
 import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 // Real Chromium browser cross-backend verification (WebGPU + WebGL2) for:
-//   1. `GpuTextures.bakePbr` full Substance DAG including GPU Toksvig co-mipmaps (verifying
+//   1. `GpuTextures.bakePbr` full height-first procedural PBR DAG including GPU Toksvig co-mipmaps (verifying
 //      zero WebGL2 same-texture mip feedback loops via scratch-copy publish).
 //   2. Class 1 runtime `surfaceWgsl` built-in `proc*` WGSL atoms (`procMacroVariation`,
 //      `procWorldWetness`, `procUpwardLayerMask`).

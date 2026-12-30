@@ -1,6 +1,7 @@
 {
   "name": "@forgeax/engine-render",
   "version": "0.0.0",
+  "license": "Apache-2.0",
   "description": "Canonical ECS render schemas and renderer boundary.",
   "private": false,
   "type": "module",
@@ -56,6 +57,10 @@
     "./cloud": {
       "types": "./dist/cloud/plugin.d.ts",
       "import": "./dist/cloud/plugin.mjs"
+    },
+    "./cluster-lod": {
+      "types": "./dist/cluster-lod/plugin.d.ts",
+      "import": "./dist/cluster-lod/plugin.mjs"
     },
     "./glyph": {
       "types": "./dist/glyph/index.d.ts",

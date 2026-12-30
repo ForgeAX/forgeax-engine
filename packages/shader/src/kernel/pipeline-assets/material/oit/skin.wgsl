@@ -1,6 +1,6 @@
 
 const PI: f32 = 3.1415927;
-__FX_TPL_0__
+
 @group(0) @binding(0) var<uniform> u_draw: DrawUniform;
 @group(0) @binding(1) var t_albedo: texture_2d<f32>;
 @group(0) @binding(2) var s_albedo: sampler;
@@ -10,11 +10,19 @@ __FX_TPL_0__
 @group(0) @binding(6) var t_emissive: texture_2d<f32>;
 @group(0) @binding(7) var t_occlusion: texture_2d<f32>;
 @group(0) @binding(8) var t_shadow_csm: texture_depth_2d_array;
-@group(0) @binding(10) var t_contact_mask: texture_2d<f32>;__FX_TPL_1__
+@group(0) @binding(10) var t_contact_mask: texture_2d<f32>;
 @group(0) @binding(12) var t_env_cube: texture_cube<f32>;
 @group(0) @binding(13) var t_cluster_data: texture_2d<u32>;
 @group(0) @binding(15) var t_ssao_mask: texture_2d<f32>;
-@group(0) @binding(22) var t_shadow_spot: texture_depth_2d_array;__FX_TPL_2____FX_TPL_3__
+@group(0) @binding(22) var t_shadow_spot: texture_depth_2d_array;
+#ifdef OIT_HAS_RECT_AREA_LTC
+@group(0) @binding(24) var t_ltc_lambert: texture_2d<f32>;
+@group(0) @binding(25) var t_ltc_ggx: texture_2d<f32>;
+#endif
+#ifdef OIT_HAS_PLANAR_REFLECTION
+@group(0) @binding(26) var t_planar_reflection: texture_2d<f32>;
+@group(0) @binding(27) var<uniform> u_planar_reflection: PlanarReflectionUniform;
+#endif
 
 struct VsOut {
   @invariant @builtin(position) pos: vec4<f32>,
@@ -31,9 +39,9 @@ fn vs_main(
   @location(0) pos: vec3<f32>,
   @location(1) normal: vec3<f32>,
   @location(2) uv: vec2<f32>,
-  @location(3) tangent: vec4<f32>,__FX_TPL_4__
+  @location(3) tangent: vec4<f32>,OIT_VERTEX_EXTRA_INPUTS
 ) -> VsOut {
-__FX_TPL_5__
+OIT_VERTEX_MODEL_MATRIX
   let wp = model_mat * vec4<f32>(pos, 1.0);
   var o: VsOut;
   o.pos = u_scene.view_proj * wp;
@@ -62,21 +70,6 @@ __FX_TPL_5__
   }
   return o;
 }
-
-__FX_TPL_6__
-__FX_TPL_7__
-__FX_TPL_8__
-__FX_TPL_9__
-__FX_TPL_10__
-__FX_TPL_11__
-__FX_TPL_12__
-__FX_TPL_13__
-__FX_TPL_14__
-__FX_TPL_15__
-__FX_TPL_16__
-__FX_TPL_17__
-__FX_TPL_18__
-__FX_TPL_19__
 
 fn fb_load_cluster_texel(texel: u32) -> vec4<u32> {
   let width = max(textureDimensions(t_cluster_data).x, 1u);
@@ -205,7 +198,7 @@ fn shade_uniform_pbr_oit(in: VsOut, is_front: bool) -> vec4<f32> {
     }
 
     var direct = vec3<f32>(0.0);
-__FX_TPL_20__
+OIT_UNIFORM_DIRECT_LIGHTING_BODY
 
     let hemi = mix(u_scene.ground_color_light_count.rgb, u_scene.sky_color_intensity.rgb, n.y * 0.5 + 0.5);
     let r2 = roughness * roughness;
@@ -224,7 +217,10 @@ __FX_TPL_20__
       env_rad = textureSampleLevel(t_env_cube, s_albedo, r_dir, spec_mip).rgb * ibl_scale;
       env_irr = textureSampleLevel(t_env_cube, s_albedo, n, max_mip).rgb * ibl_scale;
     }
-__FX_TPL_21__    let ambient = sum_ibl(eval_ibl_multiscatter(base, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, env_irr));
+#ifdef OIT_HAS_PLANAR_REFLECTION
+OIT_PLANAR_REFLECTION_EVAL
+#endif
+    let ambient = sum_ibl(eval_ibl_multiscatter(base, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, env_irr));
     lit_raw = (ambient + direct + emissive) * u_scene.camera_pos_exposure.w;
   }
 

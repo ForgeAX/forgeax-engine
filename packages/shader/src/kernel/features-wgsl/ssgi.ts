@@ -1,3 +1,4 @@
+import { composeWgslModules } from '../../wgsl-slice-helpers.js';
 import { SSGI_WGSL_ASSETS } from '../wgsl-slices/ssgi.js';
 
 // --- SSGI ---
@@ -26,34 +27,25 @@ function buildHzbSamplingHelpers(hasHzb: boolean): string {
 }
 
 export function buildSsgiTraceWgsl(options: BuildSsgiTraceWgslOptions): string {
-  const depthType = options.msaaDepth ? 'texture_depth_multisampled_2d' : 'texture_depth_2d';
-  const depthDims = options.msaaDepth
-    ? 'vec2<i32>(textureDimensions(t_depth))'
-    : 'vec2<i32>(textureDimensions(t_depth, 0))';
-  const hzbHelpers = buildHzbSamplingHelpers(options.hasHzb);
-
-  return SSGI_WGSL_ASSETS['reflections/ssgi/hzb-helpers']
-    .replaceAll('__FX_TPL_0__', String(SSGI_FULLSCREEN_VS))
-    .replaceAll('__FX_TPL_1__', String(depthType))
-    .replaceAll('__FX_TPL_2__', String(hzbHelpers))
-    .replaceAll('__FX_TPL_3__', String(depthDims));
+  return composeWgslModules(
+    [
+      SSGI_FULLSCREEN_VS,
+      buildHzbSamplingHelpers(options.hasHzb),
+      SSGI_WGSL_ASSETS['reflections/ssgi/hzb-helpers'],
+    ],
+    { defines: { SSGI_MSAA_DEPTH: options.msaaDepth } },
+  );
 }
 
 export function buildSsgiTemporalWgsl(msaaDepth: boolean): string {
-  const depthType = msaaDepth ? 'texture_depth_multisampled_2d' : 'texture_depth_2d';
-  const depthDims = msaaDepth
-    ? 'vec2<i32>(textureDimensions(t_depth))'
-    : 'vec2<i32>(textureDimensions(t_depth, 0))';
-
-  return SSGI_WGSL_ASSETS['reflections/ssgi/depth-dims']
-    .replaceAll('__FX_TPL_0__', String(SSGI_FULLSCREEN_VS))
-    .replaceAll('__FX_TPL_1__', String(depthType))
-    .replaceAll('__FX_TPL_2__', String(depthDims));
+  return composeWgslModules([SSGI_FULLSCREEN_VS, SSGI_WGSL_ASSETS['reflections/ssgi/depth-dims']], {
+    defines: { SSGI_MSAA_DEPTH: msaaDepth },
+  });
 }
 
 export function buildSsgiApplyWgsl(): string {
-  return SSGI_WGSL_ASSETS['reflections/ssgi/multi-bounce-ao'].replaceAll(
-    '__FX_TPL_0__',
-    String(SSGI_FULLSCREEN_VS),
-  );
+  return composeWgslModules([
+    SSGI_FULLSCREEN_VS,
+    SSGI_WGSL_ASSETS['reflections/ssgi/multi-bounce-ao'],
+  ]);
 }

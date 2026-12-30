@@ -1126,12 +1126,24 @@ pub fn samples_of(mesh: &EditMesh, island: &Island, uv: &[Uv]) -> Vec<TriangleSa
     out
 }
 
-pub fn channel_islands(
+pub fn channel_islands_faces(
     mesh: &EditMesh,
     channel: CornerChannelKind,
+    faces_opt: Option<&[i32]>,
     work: &mut WorkBudget,
 ) -> Result<IslandsResult, BevelError> {
-    for f in mesh.faces() {
+    let owned_faces;
+    let faces: &[i32] = match faces_opt {
+        Some(f) => f,
+        None => {
+            owned_faces = mesh.faces();
+            &owned_faces
+        }
+    };
+    for &f in faces {
+        if !mesh.is_face_alive(f) {
+            continue;
+        }
         for h in mesh.face_halves(f) {
             if mesh.corner(channel, h).is_none() {
                 return Err(BevelError {
@@ -1157,8 +1169,16 @@ pub fn channel_islands(
             same(h, mesh.h_next[t as usize]) && same(mesh.h_next[h as usize], t)
         },
         work,
-        None,
+        faces_opt,
     )
+}
+
+pub fn channel_islands(
+    mesh: &EditMesh,
+    channel: CornerChannelKind,
+    work: &mut WorkBudget,
+) -> Result<IslandsResult, BevelError> {
+    channel_islands_faces(mesh, channel, None, work)
 }
 
 /// Compact UV island partition for seam visibility auditing (`seam-visibility.ts`),
@@ -1671,11 +1691,23 @@ pub struct UnwrapJobOutput {
     pub work_spent: f64,
 }
 
-pub fn run_unwrap_job_full(
-    fxem_bytes: &[u8],
-    params: &UnwrapJobParams,
-    work: &mut WorkBudget,
-) -> Result<UnwrapJobOutput, BevelError> {
+pub struct UnwrapMeshOutput {
+    pub face_island: Vec<i32>,
+    pub islands: Vec<UnwrapIslandReport>,
+    pub metrics_json: String,
+    pub work_spent: f64,
+}
+
+struct UnwrapCoreOutput {
+    islands_topo: Vec<Island>,
+    placed: Vec<Vec<Uv>>,
+    face_island: Vec<i32>,
+    reports: Vec<UnwrapIslandReport>,
+    metrics_json: String,
+    work_spent: f64,
+}
+
+fn validate_unwrap_params(params: &UnwrapJobParams) -> Result<(), BevelError> {
     if !(params.tolerance > 0.0 && params.tolerance < 1.0) {
         return Err(BevelError {
             code: "model-invalid-argument",
@@ -1694,12 +1726,21 @@ pub fn run_unwrap_job_full(
             });
         }
     }
-    let mesh = decode_fxem(fxem_bytes)?;
+    Ok(())
+}
+
+fn unwrap_mesh_core(
+    mesh: &EditMesh,
+    faces_opt: Option<&[i32]>,
+    params: &UnwrapJobParams,
+    work: &mut WorkBudget,
+) -> Result<UnwrapCoreOutput, BevelError> {
+    validate_unwrap_params(params)?;
     let found = islands_of(
-        &mesh,
+        mesh,
         |h| (mesh.e_flags[(h >> 1) as usize] & EDGE_SEAM) == 0,
         work,
-        None,
+        faces_opt,
     )?;
     let islands = found.islands;
     let face_island = found.face_island;
@@ -1723,7 +1764,7 @@ pub fn run_unwrap_job_full(
     for (index, island) in islands.iter().enumerate() {
         let mut start_opt: Option<SolvedUv> = None;
         if params.method != UnwrapMethod::Expmap && params.start_expmap {
-            match expmap(&mesh, island, work) {
+            match expmap(mesh, island, work) {
                 Ok(s) => start_opt = Some(s),
                 Err(e) if e.code == "model-degenerate" => {}
                 Err(e) => return Err(e),
@@ -1731,7 +1772,7 @@ pub fn run_unwrap_job_full(
         }
         let mut grid: Option<Vec<f64>> = None;
         if params.method == UnwrapMethod::Rectify {
-            grid = rectify(&mesh, island, work)?;
+            grid = rectify(mesh, island, work)?;
             if grid.is_none() {
                 rectify_fallbacks += 1;
             } else {
@@ -1745,10 +1786,10 @@ pub fn run_unwrap_job_full(
                 residual: 0.0,
             }
         } else if params.method == UnwrapMethod::Expmap {
-            expmap(&mesh, island, work)?
+            expmap(mesh, island, work)?
         } else {
             lscm(
-                &mesh,
+                mesh,
                 island,
                 index,
                 params,
@@ -1757,11 +1798,11 @@ pub fn run_unwrap_job_full(
             )?
         };
         let (mut uv, mut signed) = oriented(island, &solved.uv);
-        let mut raw = metrics_of(&samples_of(&mesh, island, &uv));
+        let mut raw = metrics_of(&samples_of(mesh, island, &uv));
         if let Some(ref st) = start_opt {
             if grid.is_none() {
                 let (other_uv, other_signed) = oriented(island, &st.uv);
-                let alt = metrics_of(&samples_of(&mesh, island, &other_uv));
+                let alt = metrics_of(&samples_of(mesh, island, &other_uv));
                 let bad_alt = alt.flipped + alt.zero_area;
                 let bad_raw = raw.flipped + raw.zero_area;
                 if bad_alt < bad_raw
@@ -1785,7 +1826,7 @@ pub fn run_unwrap_job_full(
             return Err(island_failure(
                 "model-degenerate",
                 "every island keeps a positive area in 3D and in UV",
-                &mesh,
+                mesh,
                 island,
                 index,
                 "the island is flat or collapsed; repair the faces or exclude them from the unwrap",
@@ -1793,7 +1834,7 @@ pub fn run_unwrap_job_full(
         }
         let mut refinement: Option<Refinement> = None;
         if params.refine_slim && grid.is_none() {
-            let r = refine_island(&mesh, island, &uv, raw, work)?;
+            let r = refine_island(mesh, island, &uv, raw, work)?;
             if r.status == "accepted" {
                 uv = r.uv.clone();
                 raw = r.metrics;
@@ -1821,7 +1862,7 @@ pub fn run_unwrap_job_full(
         }
         let orient = orientation(&uv);
         rotate_into(&mut uv, orient);
-        let samples = samples_of(&mesh, island, &uv);
+        let samples = samples_of(mesh, island, &uv);
         all_samples.extend_from_slice(&samples);
         let core = metrics_of(&samples);
         placed.push(uv);
@@ -1882,11 +1923,6 @@ pub fn run_unwrap_job_full(
         cursor += x1 - x0 + gap;
     }
 
-    let corner_uvs = encode_corner_uvs(&mesh, |h| {
-        let idx = face_island[mesh.h_face[h as usize] as usize] as usize;
-        placed[idx][islands[idx].element[&h]]
-    });
-
     let mut area3d = 0.0;
     let mut l2 = 0.0;
     let mut linf = 0.0f64;
@@ -1906,10 +1942,11 @@ pub fn run_unwrap_job_full(
     } else {
         0.0
     };
+    let face_total = faces_opt.map_or_else(|| mesh.face_count(), |f| f.len());
     let disp = density_dispersion(&all_samples);
     let mut m_entries = vec![
         format!("\"islands\":{}", islands.len()),
-        format!("\"faces\":{}", mesh.face_count()),
+        format!("\"faces\":{face_total}"),
         format!("\"iterations\":{iterations}"),
         format!("\"residual\":{}", fmt_f64(residual)),
         format!("\"stretchL2\":{}", fmt_f64(stretch_l2)),
@@ -1952,12 +1989,58 @@ pub fn run_unwrap_job_full(
     }
     let metrics_json = format!("{{{}}}", m_entries.join(","));
 
-    Ok(UnwrapJobOutput {
-        corner_uvs,
+    Ok(UnwrapCoreOutput {
+        islands_topo: islands,
+        placed,
         face_island,
-        islands: reports,
+        reports,
         metrics_json,
         work_spent: work.units,
+    })
+}
+
+/// Unwrap directly in-place on `mesh` into `channel` with zero FXEM round-trip.
+/// When `params.start_expmap` is `false`, no silent fallback is permitted on LSCM failure.
+pub fn run_unwrap_mesh_full(
+    mesh: &mut EditMesh,
+    faces: Option<&[i32]>,
+    channel: CornerChannelKind,
+    params: &UnwrapJobParams,
+    work: &mut WorkBudget,
+) -> Result<UnwrapMeshOutput, BevelError> {
+    let out = unwrap_mesh_core(mesh, faces, params, work)?;
+    for (idx, island) in out.islands_topo.iter().enumerate() {
+        let uv = &out.placed[idx];
+        for (&h, &k) in &island.element {
+            mesh.set_corner(channel, h, &[uv[k][0] as f32, uv[k][1] as f32]);
+        }
+    }
+    Ok(UnwrapMeshOutput {
+        face_island: out.face_island,
+        islands: out.reports,
+        metrics_json: out.metrics_json,
+        work_spent: out.work_spent,
+    })
+}
+
+pub fn run_unwrap_job_full(
+    fxem_bytes: &[u8],
+    params: &UnwrapJobParams,
+    work: &mut WorkBudget,
+) -> Result<UnwrapJobOutput, BevelError> {
+    validate_unwrap_params(params)?;
+    let mesh = decode_fxem(fxem_bytes)?;
+    let out = unwrap_mesh_core(&mesh, None, params, work)?;
+    let corner_uvs = encode_corner_uvs(&mesh, |h| {
+        let idx = out.face_island[mesh.h_face[h as usize] as usize] as usize;
+        out.placed[idx][out.islands_topo[idx].element[&h]]
+    });
+    Ok(UnwrapJobOutput {
+        corner_uvs,
+        face_island: out.face_island,
+        islands: out.reports,
+        metrics_json: out.metrics_json,
+        work_spent: out.work_spent,
     })
 }
 

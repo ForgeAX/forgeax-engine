@@ -8,6 +8,7 @@ import {
   standardTextureDefaultMask,
   standardTextureValueMask,
 } from '@forgeax/engine-shader';
+import type { KernelStandardMaterialInput } from '@forgeax/engine-shader/kernel-frame';
 import type {
   AssetHandle,
   MaterialAsset,
@@ -1012,7 +1013,7 @@ export function computeMaterialSampledTextureBudget(
   };
 }
 
-import type { KernelResourceKey, KernelSceneSource } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelResourceKey, KernelSceneSource } from '@forgeax/engine-shader/kernel-frame';
 import type { KernelAssetBridgeCore, KernelBridgeSubmeshMeta } from './asset-bridge-core.js';
 import { MaterialDomainMismatchError } from './contracts/index.js';
 import {
@@ -1336,4 +1337,224 @@ export function selectForwardPassIndices(asset: MaterialAsset): readonly number[
     }
   }
   return selected.length > 0 ? selected : [0];
+}
+export function applyStandaloneSingleLayerWaterPreviewFallback(
+  vals: Readonly<Record<string, import('@forgeax/engine-types').MaterialValue>>,
+  input: KernelStandardMaterialInput,
+  waterNormalKey: KernelResourceKey | undefined,
+): KernelStandardMaterialInput {
+  const readVec3 = (
+    raw: unknown,
+    fallback: readonly [number, number, number],
+  ): readonly [number, number, number] => {
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      const arr = raw as ArrayLike<number>;
+      const x = Number(arr[0]);
+      const y = Number(arr[1]);
+      const z = Number(arr[2]);
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) return [x, y, z];
+    }
+    return fallback;
+  };
+  const readNum = (raw: unknown, fallback: number): number =>
+    typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
+  const absorptionDist = readVec3(vals.absorptionDistanceM, [0.1, 1.5, 3.5]);
+  const absorptionScale = Math.max(0.05, readNum(vals.absorptionScale, 8.0));
+  const scatterCol = readVec3(vals.scatteringColor, [1.0, 1.0, 1.0]);
+  const scatterScale = Math.max(0.0, readNum(vals.scatteringScalePerM, 0.05));
+  const albedoTint = readVec3(vals.waterAlbedo, [0.85, 0.85, 0.85]);
+  const roughness = Math.min(1, Math.max(0.02, readNum(vals.waterRoughness, 0.04)));
+  // Evaluate single-layer Beer-Lambert absorption + in-scattering at a 1.5 m canonical sphere depth
+  // so lake, ocean, river, custom, and far-mesh thumbnails remain visually distinct and physically shaded.
+  const depthM = 1.5;
+  const shadeChannel = (i: 0 | 1 | 2) => {
+    const sigmaA = 1.0 / Math.max(0.05, absorptionDist[i] * absorptionScale);
+    const sigmaS = Math.max(0, scatterCol[i]) * scatterScale;
+    const sigmaT = Math.max(1e-4, sigmaA + sigmaS);
+    const transmittance = Math.exp(-sigmaT * depthM);
+    const inScatter = (sigmaS / sigmaT) * (1.0 - transmittance);
+    return Math.min(1, Math.max(0.02, transmittance * 0.22 * albedoTint[i] + inScatter * 0.85));
+  };
+  return {
+    ...input,
+    baseColor: [shadeChannel(0), shadeChannel(1), shadeChannel(2), 1.0],
+    roughness,
+    metallic: 0.0,
+    ior: 1.333,
+    clearcoat: 0.9,
+    clearcoatRoughness: Math.max(0.02, roughness),
+    ...(waterNormalKey === undefined ? {} : { normalTextureKey: waterNormalKey }),
+    transparent: false,
+    alphaMode: 'opaque',
+    cullMode: 'none',
+    doubleSided: true,
+    queue: 2000,
+  };
+}
+export function resolveAutoSplitDoubleSidedTransmission(
+  asset: MaterialAsset,
+  rawFinalInput: KernelStandardMaterialInput,
+  transmission: number,
+  isMed: boolean,
+  effQueue: number | undefined,
+): {
+  readonly split: boolean;
+  readonly finalInput: KernelStandardMaterialInput;
+} {
+  const split =
+    transmission > 0 &&
+    !isMed &&
+    (rawFinalInput.cullMode === 'none' || rawFinalInput.doubleSided === true) &&
+    effQueue !== 3001 &&
+    selectForwardPassIndices(asset).length <= 1;
+  if (!split) return { split: false, finalInput: rawFinalInput };
+  return {
+    split: true,
+    finalInput: {
+      ...rawFinalInput,
+      cullMode: 'back',
+      doubleSided: false,
+      queue: Math.max(rawFinalInput.queue ?? 3002, 3002),
+    },
+  };
+}
+export function resolveStagedPassKey(
+  previous: readonly (string | number)[] | undefined,
+  key: number,
+  slotIndex: number | string,
+): string {
+  const slot = `matpass:${key}:${slotIndex}`;
+  return previous?.includes(slot) ? `${slot}:next` : slot;
+}
+export function buildTransmissionBackPassInput(
+  finalInput: KernelStandardMaterialInput,
+  previous: readonly (string | number)[] | undefined,
+  key: number,
+): KernelStandardMaterialInput {
+  return {
+    ...finalInput,
+    key: resolveStagedPassKey(previous, key, 'trans-back'),
+    cullMode: 'front',
+    doubleSided: false,
+    queue: 3001,
+  };
+}
+export function isDoubleSidedThinTranslucentPair(
+  filterInput: KernelStandardMaterialInput,
+  radianceInput: KernelStandardMaterialInput,
+): boolean {
+  return (
+    filterInput.shadingModel === 'thin-translucent' &&
+    filterInput.thinTranslucentStage === 'filter' &&
+    radianceInput.shadingModel === 'thin-translucent' &&
+    radianceInput.thinTranslucentStage === 'radiance' &&
+    (filterInput.cullMode === 'none' || filterInput.doubleSided === true) &&
+    (radianceInput.cullMode === 'none' || radianceInput.doubleSided === true)
+  );
+}
+export function publishMaterialPassSet(
+  source: {
+    ensureMaterial(input: KernelStandardMaterialInput): { readonly ok: boolean };
+    removeMaterial?(key: string | number): void;
+  },
+  extraPassKeys: Map<number, readonly (string | number)[]>,
+  key: number,
+  primaryInput: KernelStandardMaterialInput,
+  extraInputs: readonly KernelStandardMaterialInput[],
+  isReplacement: boolean,
+): KernelStandardMaterialInput | undefined {
+  const extraKeys: (string | number)[] = [];
+  const discard = () => {
+    for (const staged of extraKeys) source.removeMaterial?.(staged);
+    return undefined;
+  };
+  // On initial admission, register pass 0 before extra passes; on hot-reload replacement,
+  // stage extra passes first so a rejected pass keeps the live material untouched.
+  if (!isReplacement && !source.ensureMaterial(primaryInput).ok) return undefined;
+  for (const ex of extraInputs) {
+    if (!source.ensureMaterial(ex).ok) {
+      if (!isReplacement) source.removeMaterial?.(key);
+      return discard();
+    }
+    extraKeys.push(ex.key);
+  }
+  if (isReplacement && !source.ensureMaterial(primaryInput).ok) return discard();
+  extraPassKeys.set(key, extraKeys);
+  return primaryInput;
+}
+export function resolveMultiPassForwardPlan(
+  finalInput: KernelStandardMaterialInput,
+  rawExtras: readonly KernelStandardMaterialInput[],
+  fwdPassCount: number,
+  pQueue: number,
+  previous: readonly (string | number)[] | undefined,
+  key: number,
+): {
+  readonly primary: KernelStandardMaterialInput;
+  readonly extras: readonly KernelStandardMaterialInput[];
+} {
+  if (
+    fwdPassCount === 2 &&
+    rawExtras.length === 1 &&
+    isDoubleSidedThinTranslucentPair(finalInput, rawExtras[0] as KernelStandardMaterialInput)
+  ) {
+    return buildDoubleSidedThinTranslucentLayerPlan(
+      finalInput,
+      rawExtras[0] as KernelStandardMaterialInput,
+      pQueue,
+      resolveStagedPassKey(previous, key, 1),
+      resolveStagedPassKey(previous, key, 2),
+      resolveStagedPassKey(previous, key, 3),
+    );
+  }
+  return { primary: finalInput, extras: rawExtras };
+}
+export function buildDoubleSidedThinTranslucentLayerPlan(
+  filterInput: KernelStandardMaterialInput,
+  radianceInput: KernelStandardMaterialInput,
+  baseQueue: number,
+  backRadKey: string,
+  frontFilterKey: string,
+  frontRadKey: string,
+): {
+  readonly primary: KernelStandardMaterialInput;
+  readonly extras: readonly KernelStandardMaterialInput[];
+} {
+  // Keep all 4 layer-ordered passes (far filter -> far radiance -> near filter -> near radiance)
+  // within the pre-transmission non-OIT sub-range (`3000..3009` -> `4000..4009`) unless the caller
+  // explicitly placed the surface at/above queue 3900, so outer refractive shells always read the
+  // complete layer-composited interior: `(C * T_far + A_far) * T_near + A_near`.
+  const qBase =
+    baseQueue >= 3900 ? baseQueue : baseQueue >= 3000 && baseQueue <= 3006 ? baseQueue : 3000;
+  return {
+    primary: {
+      ...filterInput,
+      cullMode: 'front',
+      doubleSided: false,
+      queue: qBase,
+    },
+    extras: [
+      {
+        ...radianceInput,
+        key: backRadKey,
+        cullMode: 'front',
+        doubleSided: false,
+        queue: qBase + 1,
+      },
+      {
+        ...filterInput,
+        key: frontFilterKey,
+        cullMode: 'back',
+        doubleSided: false,
+        queue: qBase + 2,
+      },
+      {
+        ...radianceInput,
+        key: frontRadKey,
+        cullMode: 'back',
+        doubleSided: false,
+        queue: qBase + 3,
+      },
+    ],
+  };
 }

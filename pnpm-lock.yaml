@@ -190,8 +190,6 @@ settings:
 overrides:
   '@forgeax/app-light-function>@forgeax-assets/light-function': link:./forgeax-engine-assets/demo-assets/light-function
   '@forgeax/app-light-function>@forgeax-assets/light-function-materials': link:./forgeax-engine-assets/demo-assets/light-function-materials
-  '@forgeax/app-vc-ue5>@forgeax-assets/ue-volumetric-clouds': link:./forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue
-  '@forgeax/app-showcase-volumetric-clouds>@forgeax-assets/volumetric-clouds': link:./forgeax-engine-assets/demo-assets/volumetric-clouds
   '@hono/node-server': 2.1.6
   axios: 1.22.0
   body-parser: ^2.4.0
@@ -203,7 +201,7 @@ overrides:
   glob: ^14.0.6
   hono: 4.13.27
   joi: ^18.3.1
-  minimatch: ^11.0.10
+  minimatch: ^11.0.31
   parse5: 8.1.1
   postcss-selector-parser: 6.1.6
   qs: ^6.16.1
@@ -1366,6 +1364,46 @@ importers:
         specifier: 8.3.8
         version: 8.3.8(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
 
+  apps/hello/deferred-lighting:
+    dependencies:
+      '@forgeax/engine-app':
+        specifier: workspace:*
+        version: link:../../../packages/app
+      '@forgeax/engine-assets-runtime':
+        specifier: workspace:*
+        version: link:../../../packages/assets-runtime
+      '@forgeax/engine-ecs':
+        specifier: workspace:*
+        version: link:../../../packages/ecs
+      '@forgeax/engine-geometry':
+        specifier: workspace:*
+        version: link:../../../packages/geometry
+      '@forgeax/engine-render':
+        specifier: workspace:*
+        version: link:../../../packages/render
+      '@forgeax/engine-runtime':
+        specifier: workspace:*
+        version: link:../../../packages/runtime
+      '@forgeax/engine-scene':
+        specifier: workspace:*
+        version: link:../../../packages/scene
+      '@forgeax/engine-types':
+        specifier: workspace:*
+        version: link:../../../packages/types
+    devDependencies:
+      '@forgeax/engine-vite-plugin-shader':
+        specifier: workspace:*
+        version: link:../../../packages/vite-plugin-shader
+      '@webgpu/types':
+        specifier: ^0.1.74
+        version: 0.1.74
+      upstream-webgpu:
+        specifier: npm:webgpu@0.6.2
+        version: webgpu@0.6.2(supports-color@7.2.0)
+      vite:
+        specifier: 8.3.8
+        version: 8.3.8(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
+
   apps/hello/entity-visibility:
     dependencies:
       '@forgeax/engine-app':
@@ -1878,46 +1916,6 @@ importers:
       vite:
         specifier: 8.3.8
         version: 8.3.8(@types/node@25.9.9)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
-
-  apps/hello/hdrp-lighting:
-    dependencies:
-      '@forgeax/engine-app':
-        specifier: workspace:*
-        version: link:../../../packages/app
-      '@forgeax/engine-assets-runtime':
-        specifier: workspace:*
-        version: link:../../../packages/assets-runtime
-      '@forgeax/engine-ecs':
-        specifier: workspace:*
-        version: link:../../../packages/ecs
-      '@forgeax/engine-geometry':
-        specifier: workspace:*
-        version: link:../../../packages/geometry
-      '@forgeax/engine-render':
-        specifier: workspace:*
-        version: link:../../../packages/render
-      '@forgeax/engine-runtime':
-        specifier: workspace:*
-        version: link:../../../packages/runtime
-      '@forgeax/engine-scene':
-        specifier: workspace:*
-        version: link:../../../packages/scene
-      '@forgeax/engine-types':
-        specifier: workspace:*
-        version: link:../../../packages/types
-    devDependencies:
-      '@forgeax/engine-vite-plugin-shader':
-        specifier: workspace:*
-        version: link:../../../packages/vite-plugin-shader
-      '@webgpu/types':
-        specifier: ^0.1.74
-        version: 0.1.74
-      upstream-webgpu:
-        specifier: npm:webgpu@0.6.2
-        version: webgpu@0.6.2(supports-color@7.2.0)
-      vite:
-        specifier: 8.3.8
-        version: 8.3.8(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
 
   apps/hello/level-switch:
     dependencies:
@@ -3696,6 +3694,49 @@ importers:
         specifier: 8.3.8
         version: 8.3.8(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
 
+  apps/parity/forward-vs-deferred:
+    dependencies:
+      '@forgeax/engine-app':
+        specifier: workspace:*
+        version: link:../../../packages/app
+      '@forgeax/engine-assets-runtime':
+        specifier: workspace:*
+        version: link:../../../packages/assets-runtime
+      '@forgeax/engine-ecs':
+        specifier: workspace:*
+        version: link:../../../packages/ecs
+      '@forgeax/engine-geometry':
+        specifier: workspace:*
+        version: link:../../../packages/geometry
+      '@forgeax/engine-render':
+        specifier: workspace:*
+        version: link:../../../packages/render
+      '@forgeax/engine-runtime':
+        specifier: workspace:*
+        version: link:../../../packages/runtime
+      '@forgeax/engine-scene':
+        specifier: workspace:*
+        version: link:../../../packages/scene
+      '@forgeax/engine-types':
+        specifier: workspace:*
+        version: link:../../../packages/types
+    devDependencies:
+      '@forgeax/engine-image':
+        specifier: workspace:*
+        version: link:../../../packages/image
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../../../packages/render-kernel
+      '@forgeax/engine-vite-plugin-shader':
+        specifier: workspace:*
+        version: link:../../../packages/vite-plugin-shader
+      '@webgpu/types':
+        specifier: ^0.1.74
+        version: 0.1.74
+      vite:
+        specifier: 8.3.8
+        version: 8.3.8(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
+
   apps/parity/instancing-static:
     dependencies:
       '@forgeax/engine-assets-runtime':
@@ -3823,49 +3864,6 @@ importers:
       vite:
         specifier: 8.3.8
         version: 8.3.8(@types/node@25.9.9)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
-
-  apps/parity/urp-vs-hdrp:
-    dependencies:
-      '@forgeax/engine-app':
-        specifier: workspace:*
-        version: link:../../../packages/app
-      '@forgeax/engine-assets-runtime':
-        specifier: workspace:*
-        version: link:../../../packages/assets-runtime
-      '@forgeax/engine-ecs':
-        specifier: workspace:*
-        version: link:../../../packages/ecs
-      '@forgeax/engine-geometry':
-        specifier: workspace:*
-        version: link:../../../packages/geometry
-      '@forgeax/engine-render':
-        specifier: workspace:*
-        version: link:../../../packages/render
-      '@forgeax/engine-runtime':
-        specifier: workspace:*
-        version: link:../../../packages/runtime
-      '@forgeax/engine-scene':
-        specifier: workspace:*
-        version: link:../../../packages/scene
-      '@forgeax/engine-types':
-        specifier: workspace:*
-        version: link:../../../packages/types
-    devDependencies:
-      '@forgeax/engine-image':
-        specifier: workspace:*
-        version: link:../../../packages/image
-      '@forgeax/engine-render-kernel':
-        specifier: workspace:*
-        version: link:../../../packages/render-kernel
-      '@forgeax/engine-vite-plugin-shader':
-        specifier: workspace:*
-        version: link:../../../packages/vite-plugin-shader
-      '@webgpu/types':
-        specifier: ^0.1.74
-        version: 0.1.74
-      vite:
-        specifier: 8.3.8
-        version: 8.3.8(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
 
   apps/perf/10k-cubes-lights:
     dependencies:
@@ -4293,9 +4291,6 @@ importers:
 
   apps/showcase/volumetric-clouds:
     dependencies:
-      '@forgeax-assets/volumetric-clouds':
-        specifier: link:../../../forgeax-engine-assets/demo-assets/volumetric-clouds
-        version: link:../../../forgeax-engine-assets/demo-assets/volumetric-clouds
       '@forgeax/engine':
         specifier: workspace:*
         version: link:../../../packages/engine
@@ -4312,25 +4307,6 @@ importers:
       vitest:
         specifier: 4.1.12
         version: 4.1.12(patch_hash=496c76f1a8b4ec26f15bbb22059308e3036d6a15d89e123b0ced97dd45534cf2)(@types/node@20.19.43)(@vitest/browser-playwright@4.1.12)(@vitest/coverage-v8@4.1.12)(jsdom@26.1.0(supports-color@7.2.0))(vite@8.3.8(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1))
-
-  apps/vc-ue5:
-    dependencies:
-      '@forgeax-assets/ue-volumetric-clouds':
-        specifier: link:../../forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue
-        version: link:../../forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue
-      '@forgeax/engine':
-        specifier: workspace:*
-        version: link:../../packages/engine
-    devDependencies:
-      '@types/node':
-        specifier: ^20.19.40
-        version: 20.19.43
-      tsx:
-        specifier: 4.20.6
-        version: 4.20.6
-      typescript:
-        specifier: 6.0.3
-        version: 6.0.3
 
   apps/water/r3-slw-reflection-underwater:
     dependencies:
@@ -7934,8 +7910,8 @@ packages:
   '@hpcc-js/wasm-zstd@1.17.0':
     resolution: {integrity: sha512-Kcj7hD+WKj48iVApd4Oswk8GmAz5HWU43HYaAW1OwqyTHtgXPs76RRmekqwSwGLZk7e137syTJdzuoTiYgLV/g==}
 
-  '@isaacs/nonrecursive-glob-match@1.1.0':
-    resolution: {integrity: sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==}
+  '@isaacs/nonrecursive-glob-match@1.1.14':
+    resolution: {integrity: sha512-eqjzNmPw1AyLqUOgS+CPLPCYk05vmZ1yXZeUg+Mv0Fg2YTCtPWVT87/Mf9Ybmhdvp4MSpUQofsme45w6pj+p9Q==}
 
   '@joshwooding/vite-plugin-react-docgen-typescript@0.7.0':
     resolution: {integrity: sha512-qvsTEwEFefhdirGOPnu9Wp6ChfIwy2dBCRuETU3uE+4cC+PFoxMSiiEhxk4lOluA34eARHA0OxqsEUYDqRMgeQ==}
@@ -9023,8 +8999,8 @@ packages:
     resolution: {integrity: sha512-DkVaaQHymRhpYEYo9x1oo7Q7B0Y6KJUsjm3c9eTyFDby4MHLBTwZ6ZDWBel5zrYxj1WsZgC5oLpiz+93MluXeA==}
     engines: {node: '>=20.19.0'}
 
-  brace-expansion@5.0.13:
-    resolution: {integrity: sha512-Vh3dmFbc4wZeox7M9I/0L9GfFd83Su4+yCck/OF9Gi/P/dAHn0RT7X4K9R7gMNMhDck3DvhR6QXsnQdjjgwNvQ==}
+  brace-expansion@5.1.6:
+    resolution: {integrity: sha512-5lEFQ+l0ycwynRkc7f9Cny32Pe2tmBvE2G7qtlXR+bFo270j9N0v5pUDuJQDzbzFPwVjEEijs70FMeAnv4bsSw==}
     engines: {node: 20 || >=22}
 
   braces@3.0.3:
@@ -10122,8 +10098,8 @@ packages:
     resolution: {integrity: sha512-I9jwMn07Sy/IwOj3zVkVik2JTvgpaykDZEigL6Rx6N9LbMywwUSMtxET+7lVoDLLd3O3IXwJwvuuns8UB/HeAg==}
     engines: {node: '>=4'}
 
-  minimatch@11.0.10:
-    resolution: {integrity: sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==}
+  minimatch@11.0.31:
+    resolution: {integrity: sha512-0VVQGntbs5RFfnaw6ANgBB/l2Vxwxah4TK+yhXnTkpSpnQiBksd+msHqiZj3qhn3iTwZpFWTXZPfnOQCMTtcfA==}
     engines: {node: 20 || >=22}
 
   minimist@1.2.8:
@@ -11208,7 +11184,7 @@ snapshots:
   '@actions/glob@0.7.0(patch_hash=bb6263d5126b843bbc29659e35bb23974911eeb1db465c0d1858fd0d75fbcfc0)':
     dependencies:
       '@actions/core': 3.0.1
-      minimatch: 11.0.10
+      minimatch: 11.0.31
 
   '@actions/http-client@4.0.1':
     dependencies:
@@ -11812,7 +11788,7 @@ snapshots:
 
   '@hpcc-js/wasm-zstd@1.17.0': {}
 
-  '@isaacs/nonrecursive-glob-match@1.1.0': {}
+  '@isaacs/nonrecursive-glob-match@1.1.14': {}
 
   '@joshwooding/vite-plugin-react-docgen-typescript@0.7.0(typescript@5.9.3)(vite@8.3.8(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1))':
     dependencies:
@@ -12434,7 +12410,7 @@ snapshots:
 
   '@ts-morph/common@0.29.0':
     dependencies:
-      minimatch: 11.0.10
+      minimatch: 11.0.31
       path-browserify: 1.0.1
       tinyglobby: 0.2.17
 
@@ -12785,7 +12761,7 @@ snapshots:
 
   boolbase@2.0.0: {}
 
-  brace-expansion@5.0.13:
+  brace-expansion@5.1.6:
     dependencies:
       balanced-match: 4.0.4
 
@@ -13146,6 +13122,7 @@ snapshots:
       '@esbuild/win32-arm64': 0.25.12
       '@esbuild/win32-ia32': 0.25.12
       '@esbuild/win32-x64': 0.25.12
+    optional: true
 
   esbuild@0.28.2:
     optionalDependencies:
@@ -13390,6 +13367,7 @@ snapshots:
   get-tsconfig@4.14.3:
     dependencies:
       resolve-pkg-maps: 1.0.0
+    optional: true
 
   glob-parent@5.1.2:
     dependencies:
@@ -13401,7 +13379,7 @@ snapshots:
 
   glob@14.0.7:
     dependencies:
-      minimatch: 11.0.10
+      minimatch: 11.0.31
       minipass: 7.1.3
       path-scurry: 3.0.0
 
@@ -13505,7 +13483,7 @@ snapshots:
 
   ignore-walk@8.0.0:
     dependencies:
-      minimatch: 11.0.10
+      minimatch: 11.0.31
 
   import-meta-resolve@4.2.0: {}
 
@@ -13894,10 +13872,10 @@ snapshots:
 
   min-indent@1.0.1: {}
 
-  minimatch@11.0.10:
+  minimatch@11.0.31:
     dependencies:
-      '@isaacs/nonrecursive-glob-match': 1.1.0
-      brace-expansion: 5.0.13
+      '@isaacs/nonrecursive-glob-match': 1.1.14
+      brace-expansion: 5.1.6
 
   minimist@1.2.8: {}
 
@@ -14345,7 +14323,8 @@ snapshots:
 
   resolve-from@5.0.0: {}
 
-  resolve-pkg-maps@1.0.0: {}
+  resolve-pkg-maps@1.0.0:
+    optional: true
 
   resolve@1.22.14:
     dependencies:
@@ -14788,6 +14767,7 @@ snapshots:
       get-tsconfig: 4.14.3
     optionalDependencies:
       fsevents: 2.3.3
+    optional: true
 
   tunnel@0.0.6: {}
 

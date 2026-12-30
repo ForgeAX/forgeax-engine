@@ -57,7 +57,7 @@ export const TAA_SCENE_VELOCITY_WGSL = [
               if (qz > postZ) { postZ = qz; postNearest = pq; }
             }
           }
-          // UE 5.8 TemporalAA.usf:2278: keep 3x3 closest-depth dilation for post-opaque water,
+          //keep 3x3 closest-depth dilation for post-opaque water,
           // keep 1px sky-horizon silhouette (postMinZ <= 1e-7) at reactive = 0 for flicker suppression,
           // drive animated waves at BlendFinal = 1/4 (reactive = 1 - 0.75/0.95) via postOpaqueReactivity,
           // and floor static 0-wave mirrors at reactive = 0.05 (~90% accumulation stability).
@@ -80,7 +80,7 @@ export const TAA_SCENE_VELOCITY_WGSL = [
           if (opaqueMaxZ <= 0.0) {
             return TaaCurrentTemporal(taaSkyTemporal(vCoord, vSize, velocityView), false);
           }
-          // TemporalAA.usf AA_CROSS dilates motion at silhouettes. A neighbouring
+          // AA_CROSS dilates motion at silhouettes. A neighbouring
           // velocity must not turn an uncovered pixel into geometry in depth history.
           var receiver = closest.packed;
           if (centerZ <= 0.0 && postCenterZ <= 0.0 && velocityView.temporalProjection.z < 0.5) {

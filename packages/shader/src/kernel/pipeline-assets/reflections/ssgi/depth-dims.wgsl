@@ -1,5 +1,4 @@
 
-__FX_TPL_0__
 struct SsgiTemporalUniforms {
   inv_view_proj: mat4x4<f32>,
   prev_view_proj: mat4x4<f32>,
@@ -20,7 +19,11 @@ struct SsgiOut {
 @group(0) @binding(3) var t_cur_gi: texture_2d<f32>;
 @group(0) @binding(4) var t_hist_ao: texture_2d<f32>;
 @group(0) @binding(5) var t_hist_gi: texture_2d<f32>;
-@group(0) @binding(6) var t_depth: __FX_TPL_1__;
+#ifdef SSGI_MSAA_DEPTH
+@group(0) @binding(6) var t_depth: texture_depth_multisampled_2d;
+#else
+@group(0) @binding(6) var t_depth: texture_depth_2d;
+#endif
 @group(0) @binding(7) var t_velocity: texture_2d<f32>;
 
 @fragment
@@ -35,7 +38,11 @@ fn fs_main(in: SsgiVsOut) -> SsgiOut {
     return SsgiOut(vec4<f32>(cur_ao, cur_ao, cur_ao, 1.0), vec4<f32>(cur_gi, 1.0));
   }
 
-  let d_dims = __FX_TPL_2__;
+#ifdef SSGI_MSAA_DEPTH
+  let d_dims = vec2<i32>(textureDimensions(t_depth));
+#else
+  let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
+#endif
   let d_px = clamp(vec2<i32>(in.uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
   let depth = textureLoad(t_depth, d_px, 0);
   let is_sky = select(depth >= 0.999999, depth <= 1e-6, u_temp.params.z > 0.5);

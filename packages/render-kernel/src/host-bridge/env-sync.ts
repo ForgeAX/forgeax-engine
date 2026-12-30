@@ -54,7 +54,9 @@ interface EnvEquirectRow {
   readonly color?: ArrayLike<number>;
   readonly equirect?: number;
   readonly generatedEquirect?: number;
+  readonly cubemapResolution?: number;
   readonly intensity?: number;
+  readonly sourceCubemapAngle?: number;
   readonly rotation?: ArrayLike<number>;
 }
 type World = {
@@ -128,10 +130,31 @@ export interface EcsSkylightDiagnostics {
 export interface EcsSkylightSelection {
   readonly diagnostics: EcsSkylightDiagnostics;
   readonly capture?: SkyCaptureSettings;
+  readonly cubemapResolution?: number | undefined;
   readonly intensity: number;
   readonly tint: readonly [number, number, number];
   readonly rotation?: readonly [number, number, number, number] | undefined;
   readonly skylight: KernelStandardSkylightInput;
+}
+
+const DEFAULT_SKYLIGHT_CUBEMAP_RESOLUTION = 128;
+
+function normalizeSkylightCubemapResolution(raw: number | undefined): number {
+  if (raw === undefined || !Number.isFinite(raw) || raw <= 0) {
+    return DEFAULT_SKYLIGHT_CUBEMAP_RESOLUTION;
+  }
+  const clamped = Math.max(64, Math.min(512, Math.floor(raw)));
+  return 1 << Math.round(Math.log2(clamped));
+}
+
+/** Convert a horizontal environment yaw angle in degrees to a unit Y-axis quaternion `[x, y, z, w]`. */
+export function sourceCubemapAngleToQuat(
+  angleDeg: number | undefined,
+): readonly [number, number, number, number] {
+  const safeDeg = angleDeg !== undefined && Number.isFinite(angleDeg) ? angleDeg : 0;
+  if (safeDeg === 0) return [0, 0, 0, 1];
+  const half = (safeDeg * Math.PI) / 360;
+  return [0, Math.sin(half), 0, Math.cos(half)];
 }
 
 const WHITE = [1, 1, 1] as const;
@@ -155,10 +178,10 @@ const OFF: EcsSkylightSelection = {
 
 function resolveSkylightRotation(
   handle: number,
-  rot: ArrayLike<number> | undefined,
+  angleDeg: number | undefined,
 ): readonly [number, number, number, number] | undefined {
-  if (!(handle > 0) || !rot || rot.length < 4) return undefined;
-  return [rot[0] ?? 0, rot[1] ?? 0, rot[2] ?? 0, rot[3] ?? 1];
+  if (!(handle > 0)) return undefined;
+  return sourceCubemapAngleToQuat(angleDeg);
 }
 
 function readSkylightRotation(
@@ -166,13 +189,7 @@ function readSkylightRotation(
   entity: unknown,
   component: unknown,
 ): EcsSkylightSelection['rotation'] {
-  if ((read.getArrayLength(entity, component, 'rotation') ?? 0) < 4) return undefined;
-  return [
-    read.getArrayElement(entity, component, 'rotation', 0) ?? 0,
-    read.getArrayElement(entity, component, 'rotation', 1) ?? 0,
-    read.getArrayElement(entity, component, 'rotation', 2) ?? 0,
-    read.getArrayElement(entity, component, 'rotation', 3) ?? 1,
-  ];
+  return sourceCubemapAngleToQuat(read.getFieldValue(entity, component, 'sourceCubemapAngle'));
 }
 
 function readSkylightPosition(
@@ -281,6 +298,7 @@ export function selectKernelSkylight(
   let count = 0;
   let entity: unknown;
   let handle = 0;
+  let cubemapResolution = DEFAULT_SKYLIGHT_CUBEMAP_RESOLUTION;
   let rawIntensity = 1;
   let color: EcsSkylightSelection['tint'] = WHITE;
   let rotation: EcsSkylightSelection['rotation'];
@@ -297,9 +315,10 @@ export function selectKernelSkylight(
     if (read === undefined) {
       const sky = row.get(component);
       handle = resolveEnvironmentHandle(sky.equirect, sky.generatedEquirect);
+      cubemapResolution = normalizeSkylightCubemapResolution(sky.cubemapResolution);
       rawIntensity = Number(sky.intensity ?? 1);
       color = readRowSkylightColor(sky.color);
-      rotation = resolveSkylightRotation(handle, sky.rotation);
+      rotation = resolveSkylightRotation(handle, sky.sourceCubemapAngle);
       realTimeCapture = sky.realTimeCapture === true;
       timeSlice = sky.timeSlice !== false;
       cloudResolutionDivider = clampCloudResolutionDivider(sky.cloudResolutionDivider);
@@ -314,6 +333,9 @@ export function selectKernelSkylight(
       return;
     }
     handle = readEnvironmentHandle(read, entity, component);
+    cubemapResolution = normalizeSkylightCubemapResolution(
+      read.getFieldValue(entity, component, 'cubemapResolution'),
+    );
     rawIntensity = read.getFieldValue(entity, component, 'intensity') ?? 1;
     color = readNarrowSkylightColor(read, entity, component);
     rotation = handle > 0 ? readSkylightRotation(read, entity, component) : undefined;
@@ -348,6 +370,7 @@ export function selectKernelSkylight(
       duplicateEntityCount: count - 1,
       status: intensity <= 0 ? 'disabled' : solid ? 'ready' : 'unbound',
     },
+    ...(cubemapResolution === undefined ? {} : { cubemapResolution }),
     intensity,
     tint: color,
     ...(source === 'physical-atmosphere'
@@ -356,6 +379,7 @@ export function selectKernelSkylight(
             realTimeCapture,
             timeSlice,
             cloudResolutionDivider,
+            cubemapResolution,
             lowerHemisphereColor,
             position: [posX, posY, posZ] as const,
           },
@@ -948,8 +972,8 @@ function buildCpuCubeUvPrefilter2d(
   const specMaxMip = Math.max(0, mipCount - 2);
 
   // Pack 2D CubeUV PMREM atlas (`width = 3 * max(baseSize, 112)`, `height = 4 * baseSize`) matching ibl-pmrem.wgsl.
-  const baseSize = 64;
-  const maxCubeUvMip = 6;
+  const baseSize = Math.max(64, Math.min(512, faceSize));
+  const maxCubeUvMip = Math.round(Math.log2(baseSize));
   const { width, height } = pmremExtent(baseSize);
   const atlasU16 = new Uint16Array(width * height * 4);
   const s0 = new Float64Array(3);
@@ -1178,7 +1202,15 @@ export class KernelEnvSync {
     const revision = registry?.revision(handle);
     if (!registry || !revision?.ok)
       return { envCubeSource, skylightDiagnostics: { ...diag, status: 'failed' } };
-    const cube = this.ensureEquirectCube(registry, assets, host, handle, revision);
+    const cube = this.ensureEquirectCube(
+      registry,
+      assets,
+      host,
+      handle,
+      revision,
+      selection.cubemapResolution,
+      false,
+    );
     if (!cube) return { envCubeSource, skylightDiagnostics: { ...diag, status: 'pending' } };
     const expectedRev = cube.srcTextureId !== undefined ? cube.revision : revision.value;
     return {
@@ -1251,6 +1283,9 @@ export class KernelEnvSync {
       assets,
       host,
       handleVal as unknown as AssetHandle,
+      undefined,
+      undefined,
+      true,
     );
     if (cube === undefined) return;
     if (read === undefined && rot !== undefined && rot.length >= 4) {
@@ -1322,6 +1357,7 @@ export class KernelEnvSync {
       previousLevelsTextureId: prevRes.value,
       cubeSize,
       sourceIsCameraCube: false,
+      flipY: true,
     });
     assets.destroyTexture(prevRes.value);
     if (run.status !== 'complete') {
@@ -1336,27 +1372,32 @@ export class KernelEnvSync {
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: EcsEnvFeatureHostAdapter,
     handle: AssetHandle,
+    requestedFaceSize?: number | undefined,
+    reuseAnyFaceSize = false,
   ): CachedEnvCube | undefined {
     const resolved = host.resolveGeneratedTexture?.(registry, handle);
     if (resolved === undefined) return undefined;
     const key = Number(handle);
     const existing = this.cubes.get(key);
+    const faceSize = requestedFaceSize ?? 128;
     if (
       existing !== undefined &&
       existing.srcTextureId === resolved.textureId &&
-      existing.revision === resolved.revision
+      existing.revision === resolved.revision &&
+      (reuseAnyFaceSize || existing.faceSize === faceSize)
     ) {
       return existing;
     }
-    const faceSize = 128;
-    const mipCount = 6;
+    const mipCount = Math.max(2, Math.round(Math.log2(faceSize)) - 1);
     const formatCode =
       host.rgba16floatRenderable === false
         ? TEXTURE_FORMAT_RGBA8_UNORM
         : TEXTURE_FORMAT_RGBA16_FLOAT;
-    let cubeTextureId = existing?.srcTextureId !== undefined ? existing.textureId : undefined;
+    const sameSize = existing?.faceSize === faceSize;
+    let cubeTextureId =
+      existing?.srcTextureId !== undefined && sameSize ? existing.textureId : undefined;
     let pf2dTextureId =
-      existing?.srcTextureId !== undefined ? existing.prefilter2dTextureId : undefined;
+      existing?.srcTextureId !== undefined && sameSize ? existing.prefilter2dTextureId : undefined;
     if (cubeTextureId === undefined) {
       const cubeRes = assets.createTexture({
         width: faceSize,
@@ -1370,7 +1411,7 @@ export class KernelEnvSync {
       });
       if (!cubeRes.ok) return existing;
       cubeTextureId = cubeRes.value;
-      const ext = pmremExtent(64);
+      const ext = pmremExtent(Math.max(64, Math.min(512, faceSize)));
       const pfRes = assets.createTexture({
         width: ext.width,
         height: ext.height,
@@ -1409,35 +1450,84 @@ export class KernelEnvSync {
     return entry;
   }
 
+  private uploadPrefilter2dAtlas(
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    host: EcsEnvFeatureHostAdapter,
+    cubeTextureId: TextureId,
+    pmrem: { readonly data: Uint8Array; readonly faceSize: number; readonly mipCount: number },
+    key: number,
+  ): TextureId | undefined {
+    const pf2dBaseSize = Math.max(64, Math.min(512, pmrem.faceSize));
+    const gpuAtlasId = this.buildGpuPrefilter2dAtlas(
+      assets,
+      host,
+      cubeTextureId,
+      pf2dBaseSize,
+      key,
+    );
+    if (gpuAtlasId !== undefined) return gpuAtlasId;
+    const cpuAtlas = buildCpuCubeUvPrefilter2d(pmrem.data, pmrem.faceSize, pmrem.mipCount);
+    const pf2dRes = assets.createTexture(
+      {
+        width: cpuAtlas.width,
+        height: cpuAtlas.height,
+        format: TEXTURE_FORMAT_RGBA16_FLOAT,
+        usage: GPU_TEX_USAGE_SAMPLE_COPY_DST,
+        label: `ecs.env-pmrem-2d.${key}`,
+      },
+      cpuAtlas.prefilter2dBytes,
+    );
+    return pf2dRes.ok ? pf2dRes.value : undefined;
+  }
+
+  private destroyCachedEnvCube(
+    assets: KernelOwnedAssetApi,
+    entry: CachedEnvCube | undefined,
+  ): void {
+    if (entry === undefined) return;
+    assets.destroyTexture(entry.textureId);
+    if (entry.prefilter2dTextureId !== undefined) {
+      assets.destroyTexture(entry.prefilter2dTextureId);
+    }
+  }
+
   private ensureEquirectCube(
     registry: AssetRegistryLike,
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: EcsEnvFeatureHostAdapter,
     handle: AssetHandle,
     revision = registry.revision(handle),
+    requestedFaceSize?: number | undefined,
+    reuseAnyFaceSize = false,
   ): CachedEnvCube | undefined {
     const key = Number(handle);
-    if (key <= 0) return undefined;
-    if (!revision.ok) return undefined;
+    if (key <= 0 || !revision.ok) return undefined;
     const existing = this.cubes.get(key);
     const eq = readEquirectAsset(registry, handle);
     if (eq === undefined) {
-      return this.ensureGeneratedEquirectCube(registry, assets, host, handle) ?? existing;
+      return (
+        this.ensureGeneratedEquirectCube(
+          registry,
+          assets,
+          host,
+          handle,
+          requestedFaceSize,
+          reuseAnyFaceSize,
+        ) ?? existing
+      );
     }
-    if (
+    const isFloat = eq.format === 'rgba16float' || eq.format === 'rgba32float';
+    const faceSize = requestedFaceSize ?? (isFloat ? 128 : 64);
+    const matchesExisting =
       existing !== undefined &&
       existing.srcTextureId === undefined &&
-      existing.revision === revision.value
-    ) {
-      return existing;
-    }
+      existing.revision === revision.value &&
+      (reuseAnyFaceSize || existing.faceSize === faceSize);
+    if (matchesExisting) return existing;
     const srcRgb = decodeEquirectPixelsRgb32f(eq);
-    if (srcRgb === undefined) return existing;
-
-    const isFloat = eq.format === 'rgba16float' || eq.format === 'rgba32float';
-    const faceSize = isFloat ? 128 : 64;
     const iblPmrem = host.getIblPmrem?.();
-    if (iblPmrem === undefined) return existing;
+    if (srcRgb === undefined || iblPmrem === undefined) return existing;
+
     const baseCube = projectEquirectToCubemapRgb32f(srcRgb, eq.width, eq.height, faceSize);
     const pmrem = iblPmrem.prefilterEnvironmentCubemapRgb32f(baseCube, faceSize);
     if (host.kernel !== undefined && host.rgba16floatRenderable !== false) {
@@ -1464,29 +1554,8 @@ export class KernelEnvSync {
     );
     if (!texRes.ok) return existing;
     const skySh = computeSkyShFromPmremCube(pmrem.data, pmrem.faceSize, pmrem.mipCount);
-    const gpuAtlasId = this.buildGpuPrefilter2dAtlas(assets, host, texRes.value, 64, key);
-    const pf2dTextureId =
-      gpuAtlasId ??
-      (() => {
-        const cpuAtlas = buildCpuCubeUvPrefilter2d(pmrem.data, pmrem.faceSize, pmrem.mipCount);
-        const pf2dRes = assets.createTexture(
-          {
-            width: cpuAtlas.width,
-            height: cpuAtlas.height,
-            format: TEXTURE_FORMAT_RGBA16_FLOAT,
-            usage: GPU_TEX_USAGE_SAMPLE_COPY_DST,
-            label: `ecs.env-pmrem-2d.${key}`,
-          },
-          cpuAtlas.prefilter2dBytes,
-        );
-        return pf2dRes.ok ? pf2dRes.value : undefined;
-      })();
-    if (existing !== undefined) {
-      assets.destroyTexture(existing.textureId);
-      if (existing.prefilter2dTextureId !== undefined) {
-        assets.destroyTexture(existing.prefilter2dTextureId);
-      }
-    }
+    const pf2dTextureId = this.uploadPrefilter2dAtlas(assets, host, texRes.value, pmrem, key);
+    this.destroyCachedEnvCube(assets, existing);
     const entry: CachedEnvCube = {
       revision: revision.value,
       textureId: texRes.value,

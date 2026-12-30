@@ -6,11 +6,11 @@
 // Three.js r184 and Wyman/McGuire 2017. The mask is fixed on the surface, so a
 // held or moving camera sees no flicker.
 //
-// Under TAA/TSR the filter must integrate the mask into fractional coverage.
+// Under TAA/TemporalUpscaler the filter must integrate the mask into fractional coverage.
 // An object-space hash sampled at jittered positions repeats with the jitter
 // sequence (8 or 11 phases) and leaves a fixed residual grain, and white-noise
 // thresholds leave whole 3x3 neighborhoods uncovered, which the resolver treats
-// as disocclusion. The temporal regime therefore follows Unreal's dithered
+// as disocclusion. The temporal regime therefore uses temporally jittered dithered
 // opacity: interleaved gradient noise of the raster pixel, spatially
 // stratified over every 3x3 neighborhood and independent of the jitter,
 // rotated each frame by a golden-ratio step so every pixel walks a

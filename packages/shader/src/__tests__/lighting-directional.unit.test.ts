@@ -16,7 +16,7 @@ function unsafeNormalize(value: Vec3): Vec3 {
 const dot = (a: Vec3, b: Vec3): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const saturate = (x: number): number => Math.min(Math.max(x, 0), 1);
 
-// JS mirror of brdf.wgsl halfVectorTerms (Unreal BRDF.ush:24-31).
+// JS mirror of brdf.wgsl halfVectorTerms.
 function halfVectorTerms(nDotL: number, nDotV: number, vDotL: number): [number, number] {
   const invLenH = 1 / Math.sqrt(Math.max(2 + 2 * vDotL, 1e-8));
   return [saturate((nDotL + nDotV) * invLenH), saturate(invLenH + invLenH * vDotL)];
@@ -52,7 +52,7 @@ describe('directional GGX half-vector boundary', () => {
   });
 });
 
-describe('N.H and V.H from dot products (Unreal BRDF.ush:24-31)', () => {
+describe('N.H and V.H from dot products', () => {
   it('matches the normalised half vector for arbitrary directions', () => {
     let seed = 12345;
     const rand = (): number => {
@@ -82,7 +82,7 @@ describe('N.H and V.H from dot products (Unreal BRDF.ush:24-31)', () => {
   });
 });
 
-describe('direct-lighting roughness floor (Unreal View.MinRoughness)', () => {
+describe('direct-lighting roughness floor (standard View.MinRoughness)', () => {
   const rectArea = readFileSync(new URL('../lighting-rect-area.wgsl', import.meta.url), 'utf8');
   const MIN_ROUGHNESS = 0.02;
   // JS mirror of brdf.wgsl directLightingAlpha: alpha = roughness^2.
@@ -94,7 +94,7 @@ describe('direct-lighting roughness floor (Unreal View.MinRoughness)', () => {
     return a2 / (Math.PI * f * f);
   };
 
-  it('mirrors the WGSL constant and Unreal default of 0.02', () => {
+  it('mirrors the WGSL constant and standard default of 0.02', () => {
     expect(brdf).toContain('const DIRECT_MIN_ROUGHNESS : f32 = 0.02;');
     expect(brdf).toContain('return max(alpha, DIRECT_MIN_ROUGHNESS * DIRECT_MIN_ROUGHNESS);');
   });

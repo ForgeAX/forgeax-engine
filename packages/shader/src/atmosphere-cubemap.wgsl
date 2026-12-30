@@ -52,7 +52,7 @@ struct SkyComposite {
 }
 @group(0) @binding(4) var<uniform> composition: SkyComposite;
 
-// ReflectionEnvironmentShaders.usf, ApplyLowerHemisphereColorPS.
+//ApplyLowerHemisphereColorPS.
 // The blend state computes src.rgb + dst.rgb * src.a (transmittance).
 @fragment
 fn atmosphere_cubemap_compose(input: AtmosphereCubeVsOut) -> @location(0) vec4f {

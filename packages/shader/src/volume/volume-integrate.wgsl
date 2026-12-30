@@ -57,11 +57,11 @@ var<private> volume_owner : u32;
 @group(0) @binding(24) var density9 : texture_3d<f32>;
 @group(0) @binding(25) var density10 : texture_3d<f32>;
 @group(0) @binding(26) var endpoint_distance : texture_storage_2d<r32float, write>;
-// UE 5.9.0 VolumetricFog Lumen GI injection (storage buffer avoids exceeding WebGPU's 16 sampled-texture cap).
-@group(0) @binding(27) var<storage, read> lumen_gi_volume : array<vec4<u32>>;
+// VolumetricFog DynamicGi GI injection (storage buffer avoids exceeding WebGPU's 16 sampled-texture cap).
+@group(0) @binding(27) var<storage, read> dynamic_gi_gi_volume : array<vec4<u32>>;
 
-fn unpack_lumen_gi_voxel(idx : u32) -> array<vec4<f32>, 2> {
-  let raw = lumen_gi_volume[idx];
+fn unpack_dynamic_gi_gi_voxel(idx : u32) -> array<vec4<f32>, 2> {
+  let raw = dynamic_gi_gi_volume[idx];
   let rg = unpack2x16float(raw.x);
   let ba = unpack2x16float(raw.y);
   let dxy = unpack2x16float(raw.z);
@@ -69,12 +69,12 @@ fn unpack_lumen_gi_voxel(idx : u32) -> array<vec4<f32>, 2> {
   return array<vec4<f32>, 2>(vec4<f32>(rg, ba), vec4<f32>(dxy, dz0));
 }
 
-fn sample_lumen_volumetric_gi(
+fn sample_dynamic_gi_volumetric_gi(
   world_position : vec3<f32>,
   ray_direction : vec3<f32>,
   anisotropy : f32,
 ) -> vec4<f32> {
-  let hdr = lumen_gi_volume[32768u];
+  let hdr = dynamic_gi_gi_volume[32768u];
   let inv_ext = bitcast<f32>(hdr.w);
   if (inv_ext <= 1e-6) {
     return vec4<f32>(0.0);
@@ -99,14 +99,14 @@ fn sample_lumen_volumetric_gi(
   let i011 = (p1.z << 10u) | (p1.y << 5u) | p0.x;
   let i111 = (p1.z << 10u) | (p1.y << 5u) | p1.x;
 
-  let v000 = unpack_lumen_gi_voxel(i000);
-  let v100 = unpack_lumen_gi_voxel(i100);
-  let v010 = unpack_lumen_gi_voxel(i010);
-  let v110 = unpack_lumen_gi_voxel(i110);
-  let v001 = unpack_lumen_gi_voxel(i001);
-  let v101 = unpack_lumen_gi_voxel(i101);
-  let v011 = unpack_lumen_gi_voxel(i011);
-  let v111 = unpack_lumen_gi_voxel(i111);
+  let v000 = unpack_dynamic_gi_gi_voxel(i000);
+  let v100 = unpack_dynamic_gi_gi_voxel(i100);
+  let v010 = unpack_dynamic_gi_gi_voxel(i010);
+  let v110 = unpack_dynamic_gi_gi_voxel(i110);
+  let v001 = unpack_dynamic_gi_gi_voxel(i001);
+  let v101 = unpack_dynamic_gi_gi_voxel(i101);
+  let v011 = unpack_dynamic_gi_gi_voxel(i011);
+  let v111 = unpack_dynamic_gi_gi_voxel(i111);
 
   let irr00 = mix(v000[0], v100[0], f.x);
   let irr10 = mix(v010[0], v110[0], f.x);
@@ -389,7 +389,7 @@ fn volume_light_radiance_pair(world_position : vec3<f32>, spot_visibility : f32)
 }
 
 #ifdef VOLUME_KERNEL_PIPELINE
-// UE 5.9 VolumetricFog.usf LightScatteringCS local-light loop: scatter all packed scene
+// LightScatteringCS local-light loop: scatter all packed scene
 // PointLight & SpotLight slots in [extinction.w, extinction.w + albedo.w) with per-light
 // Henyey-Greenstein phase and a smooth near-light distance floor (0.16 m^2) to prevent
 // froxel-center singularities.
@@ -506,7 +506,7 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
   let visibility_depth = max(owner_layers * 4u, 1u);
   // Frame-independent spatial Interleaved Gradient Noise (IGN) breaks coherent
   // depth/height-slice horizontal banding into sub-pixel micro-dither resolved
-  // by volume-composite's edge-aware bilateral filter (UE 5.9 VolumetricFog.usf spirit).
+  // by volume-composite's edge-aware bilateral filter (spirit).
   let ray_ign = fract(52.9829189 * fract(dot(vec2<f32>(id.xy), vec2<f32>(0.06711056, 0.00583715))));
   let ray_step_count = 96u;
   // Keep the original interval for both visibility coordinates and the
@@ -539,7 +539,7 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
   var transmittance = 1.0;
   var scattering = vec3<f32>(0.0);
 #ifdef VOLUME_KERNEL_PIPELINE
-  let has_lumen_gi = arrayLength(&lumen_gi_volume) >= 32769u;
+  let has_dynamic_gi_gi = arrayLength(&dynamic_gi_gi_volume) >= 32769u;
 #endif
   var mask = 0u;
   for (var interval_index = 1u; interval_index < boundary_count; interval_index += 1u) {
@@ -620,7 +620,7 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
             var optical_sample = volume_optical_sample(world_position, volume_params.simulation.x);
 #ifdef VOLUME_KERNEL_PIPELINE
             if (volume_params.simulation.z > 0.0) {
-              // Match the signed altitude of UE global height fog. The engine
+              // Match the signed altitude of global height fog. The engine
               // stores the natural exponential coefficient per meter.
               let altitude = world_position.y - volume_params.simulation.w;
               optical_sample = optical_sample * exp(-altitude * volume_params.simulation.z);
@@ -675,13 +675,13 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
 #endif
             source += radiance * phase * medium_scatter;
 #ifdef VOLUME_KERNEL_PIPELINE
-            // UE 5.9 VolumetricFog.usf LightScatteringCS: local-light in-scattering uses
+            // LightScatteringCS: local-light in-scattering uses
             // physical normalized HG phase * sigma_s directly (no legacy 4*PI boost),
-            // plus live Lumen Translucency Volume GI (replacing flat SkyLight ambient where covered).
+            // plus live DynamicGi Translucency Volume GI (replacing flat SkyLight ambient where covered).
             var ambient_inscatter = volume_view.lightColor;
-            if (has_lumen_gi) {
-              let lumen_gi = sample_lumen_volumetric_gi(world_position, ray_direction, volume_params.optics.y);
-              ambient_inscatter = mix(ambient_inscatter, lumen_gi.rgb, lumen_gi.a);
+            if (has_dynamic_gi_gi) {
+              let dynamic_gi_gi = sample_dynamic_gi_volumetric_gi(world_position, ray_direction, volume_params.optics.y);
+              ambient_inscatter = mix(ambient_inscatter, dynamic_gi_gi.rgb, dynamic_gi_gi.a);
             }
             source += (volume_local_lights_inscatter(world_position, ray_direction, volume_params.optics.y) +
               ambient_inscatter) * sigma_scatter;

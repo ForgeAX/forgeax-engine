@@ -1065,13 +1065,15 @@ export function createCoreUnifiedCommandContributions(
     ),
     ...discoverRhiDebugOperations().map(rhi),
     command(
-      'rhi.tsr',
-      'TSR motion & pixel provenance',
-      'Headless 4-step TSR diagnostic query: run summary without coordinates or View, surface-reprojected pixel trace, final-blend weight attribution (measured/derived/missing), and same-data diagnostic visualization.',
+      'rhi.temporal-upscaler',
+      'TemporalUpscaler motion & pixel provenance',
+      'Headless 4-step TemporalUpscaler diagnostic query: run summary without coordinates or View, surface-reprojected pixel trace, final-blend weight attribution (measured/derived/missing), and same-data diagnostic visualization.',
       async (args) => {
-        const { runCliTsrCommand } = await import('../rhi-debug/tsr-cli.js');
+        const { runCliTemporalUpscalerCommand } = await import(
+          '../rhi-debug/temporal-upscaler-cli.js'
+        );
         const resolvedRoot = typeof args.root === 'string' ? args.root : projectRoot;
-        return (await runCliTsrCommand(resolvedRoot, args as never)) as CommandValue;
+        return (await runCliTemporalUpscalerCommand(resolvedRoot, args as never)) as CommandValue;
       },
       'host',
       {

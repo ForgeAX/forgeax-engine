@@ -2965,3 +2965,40 @@ it('inspects the active catalog without requiring a filesystem Pack index', asyn
     await provider.dispose?.();
   }
 });
+
+it('preserves the upstream Vite origin when browser-ready reports an outer View proxy URL', async () => {
+  const root = await projectRoot();
+  const backend = await createBackendHost();
+  const viteOrigin = 'http://127.0.0.1:43123';
+  const outerProxyOrigin = 'http://127.0.0.1:52302';
+  const provider = createDevKitWorkspaceProvider({
+    backendFactory: async () => backend,
+    viteServerFactory: vi.fn(
+      async () =>
+        ({
+          resolvedUrls: { local: [`${viteOrigin}/`] },
+          httpServer: undefined,
+          listen: vi.fn(async () => undefined),
+          close: vi.fn(async () => undefined),
+        }) as unknown as ViteDevServer,
+    ),
+  });
+  let client: HostTransportClient | undefined;
+  let opened: OpenedWorkspaceFixture | undefined;
+  try {
+    opened = await openProviderProject(provider, { root, generation: 99 });
+    const baseTarget = opened.testWorldTarget;
+    expect(baseTarget.url).toBeDefined();
+    expect(new URL(baseTarget.url ?? '').origin).toBe(viteOrigin);
+    client = frontendPage(backend, baseTarget);
+    const outerTargetUrl = `${outerProxyOrigin}/?forgeaxWorkspace=1&forgeaxWorkspaceSession=${baseTarget.sessionId}&forgeaxWorkspaceTarget=${baseTarget.targetId}`;
+    await ready(client, { ...baseTarget, url: outerTargetUrl }, root);
+    const target = opened.status.phase !== 'preparing' ? opened.status.target : undefined;
+    expect(target?.url).toBeDefined();
+    expect(new URL(target?.url ?? '').origin).toBe(viteOrigin);
+    expect(target?.url).not.toContain(outerProxyOrigin);
+  } finally {
+    client?.close();
+    await provider.dispose?.();
+  }
+});

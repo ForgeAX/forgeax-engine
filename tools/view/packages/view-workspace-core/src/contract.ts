@@ -35,7 +35,13 @@ export interface ViewportOutputInspection {
   readonly caveats: readonly ViewportOutputCaveat[];
 }
 import { createWorkspaceId } from './id.ts';
-export type { MaterialPreviewMesh, MaterialPreviewState } from '@forgeax/engine/app/workspace';
+import type { MaterialPreviewMesh, MaterialPreviewState } from '@forgeax/engine/app/workspace';
+export type { MaterialPreviewMesh, MaterialPreviewState };
+export type MaterialPreviewBackdrop = MaterialPreviewState['backdrop'];
+export interface MaterialPreviewUpdate {
+  readonly mesh?: MaterialPreviewMesh;
+  readonly backdrop?: MaterialPreviewBackdrop;
+}
 export type { WorkspaceCloudMaterialInspection } from '@forgeax/engine/app/workspace';
 export type { PresentationSnapshot, WorkspacePresentation } from './presentation.ts';
 import { serializeWorkspaceSceneSelection } from './scene-selection.ts';

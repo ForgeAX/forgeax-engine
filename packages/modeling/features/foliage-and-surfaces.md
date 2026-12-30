@@ -2,7 +2,7 @@
 
 ## Overview
 
-`@forgeax/engine/modeling` re-exports six pure-TS, **zero-WASM** procedural modules (`"sideEffects": false` — importing them alone emits `0 B` modeling WASM): hierarchical branching skeletons (`generateBranchSkeleton`, `buildBranchSkeletonGeometry`), curved/crossed ribbons (`createRibbonGeometry`, supporting `pivot: 'base' | 'center' | 'top'`), parametric quad grids (`createParametricGridGeometry`), analytic normal transfer and vertex color ramps (`transferLobeFieldNormals`, `transferRadialNormals`, `transferNormalsFromMesh`, `bakeColorRamp`, `withNormals`), Poisson-disk and ellipsoid-lobe scatter (`samplePoissonDisk2D`, `scatterOnMesh`, `scatterOnLobeField`), and placement-frame arrays (`generatePhyllotaxisFrames`, `generatePolylineFrames`), plus `recomputeNormals`, `displaceGeometry`, and `remapBoxFaceUvs`.
+`@forgeax/engine/modeling` re-exports pure-TS, **zero-WASM** procedural modules (`"sideEffects": false` — importing them alone emits `0 B` modeling WASM): hierarchical branching skeletons (`generateBranchSkeleton`, `buildBranchSkeletonGeometry`), curved/crossed ribbons (`createRibbonGeometry`, supporting `pivot: 'base' | 'center' | 'top'`), radial multi-blade grass tufts/tussocks (`createGrassTuftGeometry`), parametric quad grids (`createParametricGridGeometry`), analytic normal transfer and vertex color ramps (`transferLobeFieldNormals`, `transferRadialNormals`, `transferNormalsFromMesh`, `bakeColorRamp`, `withNormals`), Poisson-disk and ellipsoid-lobe scatter (`samplePoissonDisk2D`, `scatterOnMesh`, `scatterOnLobeField`), and placement-frame arrays (`generatePhyllotaxisFrames`, `generatePolylineFrames`), plus `recomputeNormals`, `displaceGeometry`, and `remapBoxFaceUvs`.
 
 ## Minimal Usage
 
@@ -40,6 +40,7 @@ void [trunk, drape, points, colored, rosette, leaflets];
 
 | Export Group | Contract & Key Options |
 |:--|:--|
+| `createGrassTuftGeometry` | Deterministic radial multi-blade tussock (default `bladeCount: 20`, `segments: 3`, `heightRange: [0.28, 0.54]`, `leanRange: [0.42, 0.88]`, `baseWidthRange: [0.12, 0.2]`, `normalMode: 'hemisphere'`); optional `baseColor`/`tipColor` (`COLOR_0`) and `writeTipWeightUv1`. Prefer over `createRibbonGeometry` (`crossCount <= 3`) for landscape grass/sedge mounds. |
 | `createRibbonGeometry` | Grows along `+Y` for `pivot: 'base' \| 'center'`, or hangs along `-Y` from `[0, 0, 0]` for `pivot: 'top'` (`+Z` front in all modes). `droop` is in radians (`0.8–1.8` rad for arching blades/fronds); `arch`/`fold`/`bow` are in meters; `crossCount: 1 \| 2 \| 3`; `writeTipWeightUv1`. |
 | `generateBranchSkeleton` / `buildBranchSkeletonGeometry` | Multi-level branching (`'phyllotaxis' \| 'whorl' \| 'random' \| 'dichotomous' \| 'bilateral'`), `rootPath`, `minY`, Da Vinci radius capping; `rootFlare`/`collarFlare` are multipliers `>= 1` (`< 1` fails). Converters: `branchAnchorToMat4`/`branchAnchorToTrs`. |
 | `createParametricGridGeometry` | Evaluates `(u, v) => { position, uv?, color? }`; supports `closedU`, `closedV`, `flipWinding`, `creaseAngleRad`, `computeTangents`. |

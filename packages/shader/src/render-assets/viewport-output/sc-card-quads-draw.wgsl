@@ -14,8 +14,6 @@ struct ScCards3dUniforms {
   params: vec4<f32>,
 };
 
-__FX_RTPL_SC_DIRECT_COMMON__
-
 @group(0) @binding(0) var<uniform> u_c3d: ScCards3dUniforms;
 @group(0) @binding(1) var<uniform> u_sc: GpuSurfaceCacheParams;
 @group(0) @binding(2) var<storage, read> s_cards: array<GpuCardData>;

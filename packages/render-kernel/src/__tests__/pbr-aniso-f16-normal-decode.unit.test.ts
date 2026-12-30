@@ -1,4 +1,4 @@
-import { packMaterialParams } from '@forgeax/engine-shader/kernel-srp';
+import { packMaterialParams } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import {
   buildKernel4BglCustomShadowWgsl,
@@ -49,7 +49,7 @@ function sanitizeHdrChannel(v: number): number {
   return v >= 0.0 ? Math.min(v, F16_SAFE_MAX) : 0.0;
 }
 
-/** Reference TS mirror of WGSL `decodeTangentSpaceNormalRg` Z reconstruction (UE UnpackNormalMap). */
+/** Reference TS mirror of WGSL `decodeTangentSpaceNormalRg` Z reconstruction (UnpackNormalMap). */
 function decodeTangentNormalZ(r: number, g: number): number {
   const nx = r * 2.0 - 1.0;
   const ny = g * 2.0 - 1.0;
@@ -142,7 +142,7 @@ describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', ()
     }
   });
 
-  it('reconstructs tangent-space Z via UE UnpackNormalMap (decodeTangentSpaceNormalRg) safely for 2-channel and RGB maps', () => {
+  it('reconstructs tangent-space Z via UnpackNormalMap (decodeTangentSpaceNormalRg) safely for 2-channel and RGB maps', () => {
     expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('decodeTangentSpaceNormalRg(n_sample_raw.xy)');
     expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('sqrt(saturate(1.0 - dot(xy, xy)))');
     expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).not.toContain('n_sample_raw.z < 0.001');
@@ -155,7 +155,7 @@ describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', ()
     expect(decodeTangentNormalZ(1.0, 1.0)).toBe(0.0);
   });
 
-  it('applies Turquin / UE direct-light GGX multiple-scattering energy compensation across all 5 PBR BRDF paths', () => {
+  it('applies Turquin / direct-light GGX multiple-scattering energy compensation across all 5 PBR BRDF paths', () => {
     expect(KERNEL_WGSL_PBR_BRDF).toContain('fn pbr_multiscatter_comp(');
     expect(KERNEL_WGSL_PBR_BRDF).toContain(
       'return pbr_comp_from_energy(f0, directDfgTerms(roughness, ndotv).energy);',
@@ -198,7 +198,7 @@ describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', ()
     );
   });
 
-  it('fades additive-blended materials toward black in fog while preserving UE radial distance and non-additive fog', () => {
+  it('fades additive-blended materials toward black in fog while preserving radial distance and non-additive fog', () => {
     const addOut = new Float32Array(40);
     packMaterialParams({ baseColor: [1, 1, 1, 1], additive: true }, addOut);
     expect((Math.round(addOut[7] ?? 0) & 8192) !== 0).toBe(true);
@@ -222,16 +222,16 @@ describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', ()
     expect(WGSL_KERNEL_UNIFORM_PBR).toContain('fb_apply_fog(lit_air, in.world_pos, is_additive)');
   });
 
-  it('omits crude horizon_occ darkening, uses UE 5.8.1 mip curve and orthonormal aniso TBN, and preserves alpha <= cutoff parity', () => {
+  it('omits crude horizon_occ darkening, uses mip curve and orthonormal aniso TBN, and preserves alpha <= cutoff parity', () => {
     // 1. No crude horizon_occ darkening (which broke negative-det mirrored instances and steep
-    //    grazing metallic normal maps); UE 5.8.1 ComputeReflectionCaptureMipFromRoughness curve.
+    // grazing metallic normal maps); ComputeReflectionCaptureMipFromRoughness curve.
     expect(WGSL_KERNEL_4BGL_PBR).not.toContain('horizon_occ');
     expect(WGSL_KERNEL_4BGL_PBR).not.toContain('cc_horizon');
     expect(WGSL_KERNEL_UNIFORM_PBR).not.toContain('fb_horizon');
     expect(WGSL_KERNEL_4BGL_PBR).toContain('r_clamped * (1.7 - 0.7 * r_clamped) * spec_max_mip');
     expect(WGSL_KERNEL_4BGL_PBR).toContain('cc_r_c * (1.7 - 0.7 * cc_r_c) * spec_max_mip');
 
-    // 2. UE 5.8.1 unit-orthonormal (T, B, n) Gram-Schmidt paired with unclamped d_ggx_aniso
+    // 2. unit-orthonormal (T, B, n) Gram-Schmidt paired with unclamped d_ggx_aniso
     //    and geometric aniso_geom_b for IBL bent_n.
     expect(KERNEL_WGSL_PBR_BRDF).toContain('let denom = x * x + y * y + ndoth * ndoth;');
     expect(WGSL_KERNEL_4BGL_PBR).toContain('let proj_b = geom_b - n * dot(geom_b, n);');

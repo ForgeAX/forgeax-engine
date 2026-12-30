@@ -1,5 +1,4 @@
-__FX_RTPL_0__struct Instance { inverse:mat4x4f, ids:vec4u, field:vec4u, origin:vec4f, extent:vec4f, error:vec4f }
-__FX_RTPL_1__
+struct Instance { inverse:mat4x4f, ids:vec4u, field:vec4u, origin:vec4f, extent:vec4f, error:vec4f }
 fn sdfInstanceMask(row:u32) -> u32 { return sdfInstanceWord(row,19u); }
 fn sdfInstanceQuad(row:u32,quad:u32)->vec4u {
  let word=quad*4u;

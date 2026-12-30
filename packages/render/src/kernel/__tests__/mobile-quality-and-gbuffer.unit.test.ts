@@ -24,7 +24,7 @@ import {
   buildStandardTopologyKey,
   normalizeSceneScale,
   resolveRenderScaledExtent,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it, vi } from 'vitest';
 import { Camera, DirectionalLight, DynamicResolution, perspective } from '../../index';
 import { ACTIVE_CAMERA_KEY, setActiveCamera } from '../../systems/active-camera';
@@ -194,7 +194,7 @@ describe('KernelRenderHost quality budget propagation & active GBuffer gating', 
       renderProfileForQuality(authored, groups, undefined, undefined, true).atmosphere,
     ).toEqual(authored.atmosphere);
     expect(renderProfileForQuality(undefined, groups).atmosphere).toBeUndefined();
-    const desktop = renderProfileForRequirements({ atmosphereLutModel: 'ue5-desktop' });
+    const desktop = renderProfileForRequirements({ atmosphereLutModel: 'desktop-lut' });
     expect(renderProfileForQuality(desktop, groups, undefined, undefined, true).atmosphere).toEqual(
       desktop.atmosphere,
     );
@@ -326,7 +326,7 @@ describe('KernelRenderHost quality budget propagation & active GBuffer gating', 
     const disabledCall = compositeCalls.at(-1);
     expect(disabledCall?.mrtGBuffer).toBe(false);
 
-    // Compile the real SRP Forward graph from that call and verify 0 standard-gbuffer pass
+    // Compile the real RenderPath Forward graph from that call and verify 0 standard-gbuffer pass
     const activeFeatures = Array.from(registeredFeatures.values()).map((f) => ({
       ...f,
       enabled: featureEnabled.get(f.name) ?? false,

@@ -17,6 +17,7 @@ import {
 import { type HostVersions, hostVersions } from '../host/versions.js';
 import type { DevKitAppOptions } from '../plugin-build.js';
 import type { ProjectFacts } from '../types.js';
+import { resolveProjectBuildClosure } from './closure.js';
 import { preflightDesktopStartup } from './desktop-configuration.js';
 import {
   emitNativeUiFonts,
@@ -80,7 +81,23 @@ export async function preparePlayerBuild(
   const entry = resolve(generated, 'player-main.ts');
   await Promise.all([
     writeFile(entry, playerSource(facts, options, definition, config, versions)),
-    writeFile(resolve(generated, 'player-game.ts'), nativeGameSource('player', dimensions, facts)),
+    writeFile(
+      resolve(generated, 'player-game.ts'),
+      nativeGameSource(
+        'player',
+        dimensions,
+        facts,
+        resolveProjectBuildClosure({
+          projectRoot: facts.root,
+          target: 'player',
+          serving: false,
+          appOptions: options,
+          facts,
+          sourceInventory: inventory,
+          authoredPacks: destination.authoredPacks,
+        }),
+      ),
+    ),
     writeFile(
       resolve(generated, 'player-programs.ts'),
       await staticPackProgramsSource(facts, inventory, {

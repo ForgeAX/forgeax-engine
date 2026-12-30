@@ -7,7 +7,7 @@ import {
   type KernelStandardFrameInput,
   type KernelStandardGraphTopology,
   type KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { StandardRendererPassHost } from './standard-renderer-pass-host.js';
 
@@ -21,12 +21,13 @@ export interface StandardTopologyMemoInput {
   readonly input: Omit<KernelStandardFrameInput, 'objects'>;
   readonly width: number;
   readonly height: number;
-  readonly materialsRevision: number;
+  readonly materialsRevision?: number | undefined;
   readonly unfoggedOpaqueCount: number;
   readonly hasForwardOnlyDeferredMat: boolean;
   readonly hasFullDeferredContextYMat: boolean;
   readonly hasDeferredGbufferMat: boolean;
   readonly hasSlwDeferredMat?: boolean | undefined;
+  readonly slwDeferredQueueCount?: number | undefined;
   readonly hasShadowLight: boolean;
   readonly shadowUseStaticLayer: boolean;
   readonly shadowAtlasWidth: number;
@@ -297,7 +298,7 @@ export function buildStandardTopologyMemoSignature(m: StandardTopologyMemoInput)
     boolBit(m.hasSlwDeferredMat === true, 18) |
     boolBit(inp.waterPossiblyIntersecting === true, 19);
 
-  return `${m.width}#${m.height}#${m.materialsRevision}#${bitsA}#${bitsB}#${m.shadowAtlasWidth}#${m.shadowAtlasHeight}#${m.primaryShadowTileDim}#${m.csmArrayLayers}#${m.spotArrayLayers}#${m.pointCubeArrayLayers}#${m.effectiveOutputFormat}#${m.effectiveHdrFormat}#${serializeOutputColorFormats(m.outputColorFormats)}#${m.forwardScreenShadowFormat ?? ''}#${m.forwardScreenRouteInput ?? ''}#${serializeEnvironmentAndOutputInput(inp)}#${serializeBackgroundAndDeferredInput(inp)}#${serializeCameraCoreFlags(inp.camera)}#${serializeCameraPostEffects(inp.camera)}`;
+  return `${m.width}#${m.height}#${m.slwDeferredQueueCount ?? 0}#${bitsA}#${bitsB}#${m.shadowAtlasWidth}#${m.shadowAtlasHeight}#${m.primaryShadowTileDim}#${m.csmArrayLayers}#${m.spotArrayLayers}#${m.pointCubeArrayLayers}#${m.effectiveOutputFormat}#${m.effectiveHdrFormat}#${serializeOutputColorFormats(m.outputColorFormats)}#${m.forwardScreenShadowFormat ?? ''}#${m.forwardScreenRouteInput ?? ''}#${serializeEnvironmentAndOutputInput(inp)}#${serializeBackgroundAndDeferredInput(inp)}#${serializeCameraCoreFlags(inp.camera)}#${serializeCameraPostEffects(inp.camera)}`;
 }
 
 export function buildStandardTopologyMemoInput(
@@ -308,6 +309,7 @@ export function buildStandardTopologyMemoInput(
     readonly hasFullDeferredContextYMat: boolean;
     readonly hasDeferredGbufferMat: boolean;
     readonly hasSlwDeferredMat?: boolean | undefined;
+    readonly slwDeferredQueueCount?: number | undefined;
   },
   input: Omit<KernelStandardFrameInput, 'objects'>,
   sh: {
@@ -355,6 +357,7 @@ export function buildStandardTopologyMemoInput(
     hasFullDeferredContextYMat: matFlags.hasFullDeferredContextYMat,
     hasDeferredGbufferMat: matFlags.hasDeferredGbufferMat,
     hasSlwDeferredMat: matFlags.hasSlwDeferredMat,
+    slwDeferredQueueCount: matFlags.slwDeferredQueueCount,
     hasShadowLight: sh.hasShadowLight,
     shadowUseStaticLayer: sh.shadowUseStaticLayer,
     shadowAtlasWidth: sh.atlas.width,
@@ -502,6 +505,48 @@ export function resolveStandardVisibilityTopologyOverlay(
     },
     topoKey: `${baseBuilt.topoKey}:vb1${hasVbDebugRb ? ':vbrb' : ''}`,
     visibilityPlan,
+  };
+}
+
+export interface StandardTopologyStability {
+  readonly hasTransparent: boolean;
+  readonly hasShadowLight: boolean;
+  readonly primeBuiltinShadowShaders: boolean;
+}
+
+function hasAnySpotLight(lights: Omit<KernelStandardFrameInput, 'objects'>['lights']): boolean {
+  if (lights === undefined) return false;
+  for (let i = 0; i < lights.length; i++) {
+    if (lights[i]?.kind === 'spot') return true;
+  }
+  return false;
+}
+
+/**
+ * Keeps Deferred 4-BGL `standard-forward-transparent` and typed `standard-shadow-spot-*`
+ * topology-stable behind existing per-frame `when()` guards so `0 -> 1` transparent object
+ * or local spotlight activation incurs zero RenderGraph recompilation and zero GPU/VRAM cost
+ * while inactive.
+ */
+export function resolveStandardTopologyStability(
+  supportsScene4Bgl: boolean,
+  directTargetOutput: boolean,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  sh: { readonly hasShadowLight: boolean; readonly spotArrayLayers: number },
+  effectiveHasTransparent: boolean,
+): StandardTopologyStability {
+  const canReserve = supportsScene4Bgl && !directTargetOutput && input.compositeOnly !== true;
+  const hasTransparent =
+    effectiveHasTransparent ||
+    (canReserve && input.deferredPath === true && input.camera.skipTransparent !== true);
+  const vsmOrSpot =
+    isVirtualShadowMapOptionEnabled(input.virtualShadowMap) || hasAnySpotLight(input.lights);
+  const reserveTypedSpot =
+    canReserve && sh.spotArrayLayers > 0 && (input.deferredPath === true || vsmOrSpot);
+  return {
+    hasTransparent,
+    hasShadowLight: sh.hasShadowLight || reserveTypedSpot,
+    primeBuiltinShadowShaders: reserveTypedSpot && (sh.hasShadowLight || vsmOrSpot),
   };
 }
 

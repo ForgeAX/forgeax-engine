@@ -75,7 +75,7 @@ fn interior_card_uv_rect_expands_only_interior_edges_by_half_texel() {
 }
 
 #[test]
-fn mip_desc_matches_ue_sub_allocation_threshold() {
+fn mip_desc_matches_sub_allocation_threshold() {
     // ResLevel 6 (64x64) with bias (0, 1) => 64x32 single sub-allocated page
     assert_eq!(compute_mip_desc(6, 0, 1), (6, 5, 1, 1, 64, 32));
     // ResLevel 8 (256x256) with bias (0, 2) => clamped to >=7 on Y => 2x1 full 128x128 pages
@@ -948,7 +948,7 @@ fn page_state_fast_cut_seven_views_with_readbacks_zero_validation_errors() {
 }
 
 #[test]
-fn ue59_card_min_resolution_and_distance_bins_match_source() {
+fn sc_card_min_resolution_and_distance_bins_are_monotonic() {
     // Tiny 0.12m pebble at 10m -> projected = 100 * 0.12 / 10 = 1.2 -> snapped 1 < 4 -> culled!
     let (vis_pebble, _) = evaluate_card_visibility_and_res_level(0.12, 10.0, 4096, false);
     assert!(!vis_pebble);
@@ -963,7 +963,7 @@ fn ue59_card_min_resolution_and_distance_bins_match_source() {
     // Beyond SC_CARD_MAX_DIST_M (200m) -> culled even for huge rock.
     let (vis_far, _) = evaluate_card_visibility_and_res_level(10.0, 205.0, 4096, false);
     assert!(!vis_far);
-    // UE 5.9.0 Lumen::GetMeshCardDistanceBin monotonic buckets across 1m..200m.
+    // SI-meter logarithmic distance binning is monotonic across 1m..200m.
     assert_eq!(get_mesh_card_distance_bin(5.0), 0);
     assert_eq!(get_mesh_card_distance_bin(10.0), 0);
     let b15 = get_mesh_card_distance_bin(15.0);
@@ -974,7 +974,7 @@ fn ue59_card_min_resolution_and_distance_bins_match_source() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn ue59_dense_clutter_60f_lifecycle_eliminates_starvation_and_1024_thrashing() {
+fn sc_dense_clutter_60f_lifecycle_eliminates_starvation_and_1024_thrashing() {
     let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
         return;
     };
@@ -1103,7 +1103,7 @@ fn ue59_dense_clutter_60f_lifecycle_eliminates_starvation_and_1024_thrashing() {
         }
         let st = exec.surface_cache.stats();
         let occ_pct = (st.occupied_texels as f64) / (st.total_texels.max(1) as f64) * 100.0;
-        // Sub-threshold tiny clutter is culled cleanly by UE 5.9 CardMinResolution.
+        // Sub-threshold tiny clutter is culled cleanly by SC_CARD_MIN_RESOLUTION.
         assert!(st.culled_cards > 6_500);
         // Zero whole-object thrashing across 4096, 1024, and saturated 256 atlases!
         assert_eq!(total_evicted_oid_frames, 0);
@@ -1127,7 +1127,7 @@ fn ue59_dense_clutter_60f_lifecycle_eliminates_starvation_and_1024_thrashing() {
             assert!(occ_pct > 80.0);
             assert!(
                 total_downgraded > 0,
-                "saturated 256 atlas must exercise UE 5.9 progressive locked-mip downgrade"
+                "saturated 256 atlas must exercise progressive locked-mip downgrade"
             );
         }
     }
@@ -1135,7 +1135,7 @@ fn ue59_dense_clutter_60f_lifecycle_eliminates_starvation_and_1024_thrashing() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn ue59_camera_motion_reclaims_culled_and_shrunk_pages_for_new_view() {
+fn sc_camera_motion_reclaims_culled_and_shrunk_pages_for_new_view() {
     let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
         return;
     };
@@ -1288,7 +1288,7 @@ fn shrinking_visible_cards_keep_their_pages_when_capture_atlas_is_full() {
 }
 
 #[test]
-fn ue59_per_page_eviction_respects_max_frames_since_last_used_guard() {
+fn sc_per_page_eviction_respects_max_frames_since_last_used_guard() {
     let mut sc = SurfaceCacheState::new();
     sc.frame_counter = 10;
     let rect = sc.allocator.alloc(32, 32).expect("alloc 32x32");
@@ -1380,7 +1380,7 @@ fn ue59_per_page_eviction_respects_max_frames_since_last_used_guard() {
 }
 
 #[test]
-fn ue59_feedback_compacted_decode_and_priority_distance() {
+fn sc_feedback_compacted_decode_and_priority_distance() {
     let packed_a0 = 42u32 | (8u32 << 24);
     let packed_b0 = 1u32 | (2u32 << 8) | (64u32 << 16);
     let packed_a1 = 99u32 | (7u32 << 24);
@@ -1410,7 +1410,7 @@ fn ue59_feedback_compacted_decode_and_priority_distance() {
 }
 
 #[test]
-fn ue59_hires_eviction_respects_256_frame_retention_guard() {
+fn sc_hires_eviction_respects_256_frame_retention_guard() {
     let mut sc = SurfaceCacheState::new();
     sc.frame_counter = 100;
     let locked_rect = sc.allocator.alloc(32, 32).expect("alloc 32x32 locked");
@@ -1525,7 +1525,7 @@ fn ue59_hires_eviction_respects_256_frame_retention_guard() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn ue59_feedback_readback_ring_upgrades_card_without_stalling() {
+fn sc_feedback_readback_ring_upgrades_card_without_stalling() {
     let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
         return;
     };
@@ -1548,7 +1548,7 @@ fn ue59_feedback_readback_ring_upgrades_card_without_stalling() {
         0.0, 0.0, 1.0, 0.0,
         0.0, 0.0, 25.0, 1.0,
     ]);
-    // UE `SurfaceCacheResolution` scaling caps a 1024 atlas to 128x128 (`res_level = 7`);
+    // Atlas resolution scaling caps a 1024 atlas to 128x128 (`res_level = 7`);
     // this test verifies low-res -> `initial_res + 2` (<= 7) upgrade and culling.
     let req = SurfaceCachePrepareRequest {
         atlas_size: 1024,
@@ -1838,7 +1838,7 @@ fn p0a_exposure_epoch_change_recaches_cards_and_clears_atlases() {
     assert_eq!(exec.surface_cache.stats().exposure_epoch_recaches, 0);
     assert!(exec.surface_cache.pending_captures().is_empty());
 
-    // Exposure epoch jump triggers full Surface Cache recache (`LumenScene.cpp:1586-1595`).
+    // Exposure epoch jump triggers full Surface Cache recache.
     req.cached_pre_exposure = 4.0;
     exec.surface_cache.stage_from_scene(
         &exec.device,
@@ -1884,7 +1884,7 @@ fn p0b_dual_mip_sparse_hires_preserves_local_page_xy_and_resample_sources() {
         0.0, 0.0, 1.0, 0.0,
         0.0, 0.0, 25.0, 1.0,
     ]);
-    // UE `SurfaceCacheResolution` scaling caps a 1024 atlas to 128x128 (`res_level = 7`);
+    // Atlas resolution scaling caps a 1024 atlas to 128x128 (`res_level = 7`);
     // use a 2048 atlas (`res_scale = 0.5`, max card res 256 = `res_level = 8`) to test 2x2 sparse quadrants.
     let req = SurfaceCachePrepareRequest {
         atlas_size: 2048,
@@ -2005,7 +2005,7 @@ fn p0b_bc_compression_and_rg11b10_vram_footprint_and_gpu_validation() {
     exec.queue.submit([enc.finish()]);
     exec.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
 
-    // Frame 2: trigger a resolution reallocation so `ResampleLightingHistory` executes on GPU too!
+    // Frame 2: trigger a resolution reallocation so `SurfaceCacheCardResample` executes on GPU too!
     let req_closer = SurfaceCachePrepareRequest {
         camera_pos: [0.0, 0.0, 3.0],
         ..req
@@ -2042,7 +2042,7 @@ fn p0b_bc_compression_and_rg11b10_vram_footprint_and_gpu_validation() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn ue59_locked_mip_realloc_preserves_state_slot_and_sets_resampled_flag() {
+fn sc_locked_mip_realloc_preserves_state_slot_and_sets_resampled_flag() {
     let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
         return;
     };
@@ -2156,7 +2156,7 @@ fn skeletal_mesh_cards_generate_six_bounds_cards_when_enabled_and_skip_when_disa
     };
     let caps = SurfaceCacheFormatCaps::uncompressed(true);
 
-    // 1. Default (`skeletal_mesh_cards = true`): emits 6 SetCardsFromBounds cards with mostly_two_sided.
+    // 1. Default (`skeletal_mesh_cards = true`): emits 6 `build_cards_from_bounds` cards with mostly_two_sided.
     assert!(exec.surface_cache.should_generate_skeletal_mesh_cards());
     exec.surface_cache.stage_from_scene(
         &exec.device,
@@ -2176,7 +2176,7 @@ fn skeletal_mesh_cards_generate_six_bounds_cards_when_enabled_and_skip_when_disa
     assert_eq!(rmc.cards.len(), 6, "skeletal mesh must emit 6 bounds cards");
     assert!(
         rmc.mostly_two_sided,
-        "UE SkeletalMeshSceneProxy marks skeletal mesh cards mostly_two_sided = true"
+        "skeletal mesh cards must set mostly_two_sided = true"
     );
     assert_eq!(rmc.skin_slot, 1);
     assert_eq!(exec.surface_cache.pending_captures().len(), 6);
@@ -2381,11 +2381,11 @@ fn two_sided_foliage_uses_six_card_bounds_fallback_and_min_size_culls_slivers() 
     assert_eq!(
         foliage_tpl[0].cards.len(),
         6,
-        "bMostlyTwoSided foliage must emit 6 clean bounding-box cards instead of depth-peeling"
+        "mostly_two_sided foliage must emit 6 clean bounding-box cards instead of depth-peeling"
     );
     assert!(foliage_tpl[0].cards.iter().all(|c| !c.is_split_layer));
 
-    // MeshCardsMinSize pure predicate checks (UE 5.9.0: 0.10m => 0.01 m^2, emissive 0.2x => 0.002 m^2).
+    // Minimum card face area predicate checks (0.10 m => 0.01 m^2, emissive 0.2x => 0.002 m^2).
     assert!((card_min_surface_area_m2(false) - 0.01).abs() < 1e-6);
     assert!((card_min_surface_area_m2(true) - 0.002).abs() < 1e-6);
     // 2.0m x 2.0m x 0.004m thin panel: ±Z (4.0 m^2) pass, ±X/±Y slivers (0.008 m^2 <= 0.01) culled!
@@ -2437,7 +2437,7 @@ fn two_sided_foliage_uses_six_card_bounds_fallback_and_min_size_culls_slivers() 
     scene.material_ids[2] = emissive_mat_id;
 
     // Object 4: Two-Sided Foliage material (`shading_model == 6`) on a mesh that carries a
-    // 12-card multi-layer template -> MUST fall back to 6 clean bounds cards (`bMostlyTwoSided`).
+    // 12-card multi-layer template -> MUST fall back to 6 clean bounds cards (`mostly_two_sided`).
     let mut foliage_params = vec![0u8; 96];
     foliage_params[92..96].copy_from_slice(&6.0f32.to_le_bytes()); // shading_model = 6 (TwoSidedFoliage)
     let foliage_mat_id = scene
@@ -2537,7 +2537,7 @@ fn two_sided_foliage_uses_six_card_bounds_fallback_and_min_size_culls_slivers() 
     assert_eq!(
         exec.surface_cache.resident_by_object[&single_owner(3)].cards.len(),
         6,
-        "6cm emissive cube must retain all 6 cards under UE 0.2x emissive area relaxation"
+        "0.06m emissive cube must retain all 6 cards under 0.2x emissive area relaxation"
     );
     let foliage_rmc = &exec.surface_cache.resident_by_object[&single_owner(4)];
     assert!(foliage_rmc.mostly_two_sided);

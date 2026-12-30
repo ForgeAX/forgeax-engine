@@ -19,7 +19,7 @@ describe('shared browser shader manifest', () => {
   it('keeps the point-shadow engine entry in the real browser manifest owner', () => {
     const source = readFileSync(browserProjectSource, 'utf8');
     expect(source).toMatch(
-      /forgeaxShader\(\{\s*engineEntries:\s*\{\s*pointShadows:\s*true,\s*hdrpSsao:\s*true\s*\},\s*materialPackages\s*\}\)/,
+      /forgeaxShader\(\{\s*engineEntries:\s*\{\s*pointShadows:\s*true,\s*screenSsao:\s*true\s*\},\s*materialPackages\s*\}\)/,
     );
   });
 });

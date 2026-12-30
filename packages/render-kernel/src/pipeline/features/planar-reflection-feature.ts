@@ -1,15 +1,8 @@
 import {
   type KernelStandardCameraInput,
   kernelMat4Invert,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 
-export type {
-  InstallPlanarMipPassesOptions,
-  PlanarPrefilterMipGenDesc,
-  PlanarReflectionKernelFeatureHandle,
-  PlanarReflectionKernelFeatureOptions,
-  PlanarReflectionRuntimeParams,
-} from '@forgeax/engine-shader/kernel-srp';
 export {
   createPlanarMipDownsampleShader,
   createPlanarReflectionKernelFeature,
@@ -18,7 +11,14 @@ export {
   PLANAR_MIP_DOWNSAMPLE_WGSL,
   PLANAR_REFLECTION_INLINE_EXTRA_KEY,
   recordPlanarPrefilterMipPasses,
-} from '@forgeax/engine-shader/srp-planar-reflection';
+} from '@forgeax/engine-shader/feature-planar-reflection';
+export type {
+  InstallPlanarMipPassesOptions,
+  PlanarPrefilterMipGenDesc,
+  PlanarReflectionKernelFeatureHandle,
+  PlanarReflectionKernelFeatureOptions,
+  PlanarReflectionRuntimeParams,
+} from '@forgeax/engine-shader/kernel-frame';
 
 export function packPlanarDepthPrefilterUbo(
   out: Float32Array,
@@ -32,7 +32,7 @@ export function packPlanarDepthPrefilterUbo(
   const capH = Math.max(1, height | 0);
   kernelMat4Invert(viewProj, out.subarray(0, 16));
   const clampedRough = Math.min(Math.max(prefilter.prefilterRoughness, 0), 0.04);
-  // UE 5.9 PlanarReflectionRendering.cpp:212-213:
+  //:
   // KernelRadiusY = clamp(PrefilterRoughness, 0, 0.04) * 0.5 * FilterWidth
   out[16] = cameraPosition[0] ?? 0;
   out[17] = cameraPosition[1] ?? 0;

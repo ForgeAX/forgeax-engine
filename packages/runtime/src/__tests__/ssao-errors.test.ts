@@ -1,6 +1,6 @@
 // @forgeax/engine-runtime/__tests__/ssao-errors.test.ts -
 // Exhaustive switch test for SSAO PostProcessErrorCode extension (M2 / w9).
-// feat-20260612-hdrp-ssao.
+// feat-20260612-screen-ssao.
 //
 // plan-strategy D-3: radius and bias remain explicit SSAO error codes; the
 // kernel is now uniform-backed and has no storage-capability error.

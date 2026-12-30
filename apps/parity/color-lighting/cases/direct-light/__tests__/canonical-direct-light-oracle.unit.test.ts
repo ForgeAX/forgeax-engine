@@ -58,7 +58,7 @@ describe('canonical direct-light oracle', () => {
   });
 
   it('compares numeric RGB observations and rejects a canonical channel perturbation', () => {
-    const expected = createDirectLightCanonicalExpected(SPOT_SHADOW_SCENES.hdrp);
+    const expected = createDirectLightCanonicalExpected(SPOT_SHADOW_SCENES.deferred);
     const target = expected.expected.base;
     const observed = {
       lit: 0,

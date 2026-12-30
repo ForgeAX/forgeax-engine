@@ -50,7 +50,7 @@ struct GaussianBloomKernel {
   taps: array<vec4<f32>, 16>,
 };
 
-// FilterPixelShader.usf: a bilinear black border on clamp-to-edge samplers.
+// Separable Gaussian filter with explicit black-border weighting on clamp-to-edge samplers.
 fn bloomBorder(src: texture_2d<f32>, samp: sampler, uv: vec2<f32>) -> vec3<f32> {
   let extent = vec2<f32>(textureDimensions(src));
   let halfTexel = 0.5 / extent;

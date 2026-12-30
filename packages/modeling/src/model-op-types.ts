@@ -217,6 +217,38 @@ export interface PipeNetworkOptions {
 }
 
 // ---- remesh.ts ----
+/** Closed reason explaining why simplify, remesh, or tiling did not meet its target. */
+export type UnmetTargetReason =
+  | 'none'
+  | 'max-error'
+  | 'feature-constraints'
+  | 'clearance'
+  | 'quality-guards'
+  | 'no-collapsible-edges'
+  | 'iteration-cap';
+
+/** Breakdown of edges or collapses blocked during simplification. */
+export interface BlockedCollapseBreakdown {
+  readonly boundary: number;
+  readonly sharp: number;
+  readonly seam: number;
+  readonly material: number;
+  readonly label: number;
+  readonly border: number;
+  readonly linkCondition: number;
+  readonly foldover: number;
+  readonly maxAspect: number;
+  readonly maxValence: number;
+  readonly clearance: number;
+}
+
+/** Shared target-attainment and constraint diagnostics reported by simplify/remesh/tiling. */
+export interface RemeshConstraintReport {
+  readonly targetMet: boolean;
+  readonly unmetReason: UnmetTargetReason;
+  readonly blockedBreakdown?: BlockedCollapseBreakdown;
+}
+
 /**
  * How a feature class constrains simplify and remesh (design 5.6): `true` keeps its
  * curves (vertices slide along them, curve ends stay), `'pin'` also freezes every

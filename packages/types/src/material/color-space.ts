@@ -22,7 +22,8 @@ export function linearChannelToSrgb(value: number): number {
 
 /**
  * Convert a color temperature in Kelvin `[1000, 15000]` to linear BT.709 RGB.
- * Matches UE 5.9 `FLinearColor::MakeFromColorTemperature` (CIE 1960 UCS Planckian locus).
+ * Uses the CIE 1960 UCS Planckian locus rational approximation (Krystek, 1985)
+ * converted to linear BT.709 RGB.
  */
 export function kelvinToLinearRgb(kelvin: number): [number, number, number] {
   const temp = Number.isFinite(kelvin) ? Math.min(15000, Math.max(1000, kelvin)) : 6500;

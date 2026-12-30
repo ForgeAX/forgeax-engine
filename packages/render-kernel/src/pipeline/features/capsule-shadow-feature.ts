@@ -25,4 +25,4 @@ export {
   computeCapsuleShadowTileTextureExtent,
   createCapsuleShadowKernelFeature,
   packCapsuleShadowRouteBTextures,
-} from '@forgeax/engine-shader/srp-capsule-shadow';
+} from '@forgeax/engine-shader/feature-capsule-shadow';

@@ -27,7 +27,7 @@ import {
   EcsMediumFrameSync,
   type SurfaceDynamicInputStats,
 } from './index';
-// Sky SH evaluated at the zero vector, VolumetricCloud.usf:724-738.
+// Sky SH evaluated at the zero vector,.
 export function resolveCloudSkyRadiance(
   envBinding:
     | {

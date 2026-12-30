@@ -2,7 +2,7 @@ import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine
 import {
   createLightShaftBloomKernelFeature,
   createLightShaftOcclusionKernelFeature,
-} from '@forgeax/engine-shader/srp-light-shafts';
+} from '@forgeax/engine-shader/feature-light-shafts';
 import type {} from '../graph/render-plugin-host.js';
 
 export const lightShaftsPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

@@ -3,7 +3,6 @@ import {
   ANTIALIAS_FXAA,
   ANTIALIAS_NONE,
   ANTIALIAS_TAA,
-  Atmosphere,
   Camera,
   DirectionalLight,
   type DynamicGeometryCandidate,
@@ -355,8 +354,9 @@ it('proves a visible sun disc and wall occlusion through a sky-only view', async
     // it into a view-space sun direction, so this points above the camera's -Z
     // view. Remove every mesh before the first sky-only frame to exercise the
     // camera UBO demand with no scene geometry.
-    world.set(recipe.entities.sun, DirectionalLight, { direction: [0, -0.25, 1] }).unwrap();
-    world.set(atmosphere, Atmosphere, { sunAngularRadius: 0 }).unwrap();
+    world
+      .set(recipe.entities.sun, DirectionalLight, { direction: [0, -0.25, 1], sourceAngle: 0 })
+      .unwrap();
     recipe.destroy(recipe.entities.wall);
     recipe.destroy(recipe.entities.floor);
     recipe.destroy(recipe.entities.screen);
@@ -370,7 +370,9 @@ it('proves a visible sun disc and wall occlusion through a sky-only view', async
       'sun-visible-no-disc',
       true,
     );
-    world.set(atmosphere, Atmosphere, { sunAngularRadius: 0.03 }).unwrap();
+    world
+      .set(recipe.entities.sun, DirectionalLight, { sourceAngle: (2 * 0.03 * 180) / Math.PI })
+      .unwrap();
     world.update(1 / 60).unwrap();
     const visibleSun = await waitForFrame(
       world,
@@ -396,9 +398,10 @@ it('proves a visible sun disc and wall occlusion through a sky-only view', async
     // Put the sun just above the view axis and create one opaque wall in its
     // projected path. The paired radius-zero frame keeps exposure, atmosphere,
     // and indoor materials identical while the center ROI checks occlusion.
-    world.set(recipe.entities.sun, DirectionalLight, { direction: [0, -0.01, 1] }).unwrap();
+    world
+      .set(recipe.entities.sun, DirectionalLight, { direction: [0, -0.01, 1], sourceAngle: 0 })
+      .unwrap();
     const occluder = recipe.spawnReplacement();
-    world.set(atmosphere, Atmosphere, { sunAngularRadius: 0 }).unwrap();
     world.update(1 / 60).unwrap();
     const occludedBaseline = await waitForFrame(
       world,
@@ -408,7 +411,9 @@ it('proves a visible sun disc and wall occlusion through a sky-only view', async
       'sun-occluded-no-disc',
       true,
     );
-    world.set(atmosphere, Atmosphere, { sunAngularRadius: 0.03 }).unwrap();
+    world
+      .set(recipe.entities.sun, DirectionalLight, { sourceAngle: (2 * 0.03 * 180) / Math.PI })
+      .unwrap();
     world.update(1 / 60).unwrap();
     const occludedSun = await waitForFrame(
       world,

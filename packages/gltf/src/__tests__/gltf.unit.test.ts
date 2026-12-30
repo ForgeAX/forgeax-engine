@@ -22,9 +22,9 @@
 // Paradigm: each block-scoped describe('<source-filename>.test.ts', ...) preserves
 // source as ancestorTitles[0]. Top-level imports merged + deduped.
 
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import path, { join } from 'node:path';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { importedMesh } from '../../../import/src/__tests__/fixtures/runtime-import';
 
@@ -1566,10 +1566,91 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
 {
   // ─── from gltf-importer-texture-external.test.ts ───
 
-  const FIXTURE_DIR = path.resolve(
-    __dirname,
-    '../../../../forgeax-engine-assets/khronos-gltf-samples/BoxTextured/glTF',
-  );
+  // Synthetic self-contained textured glTF fixture (1 triangle + external .bin + 1x1 PNG).
+  const SYNTHETIC_PNG_1X1 = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+    0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+  ]);
+
+  function buildSyntheticTexturedGltfExternal(): {
+    readonly gltfBytes: Uint8Array;
+    readonly siblings: Readonly<Record<string, Uint8Array>>;
+  } {
+    const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+    const uvs = new Float32Array([0, 0, 1, 0, 0, 1]);
+    const indices = new Uint16Array([0, 1, 2, 0]);
+    const bin = new Uint8Array(
+      positions.byteLength + normals.byteLength + uvs.byteLength + indices.byteLength,
+    );
+    let offset = 0;
+    bin.set(new Uint8Array(positions.buffer), offset);
+    offset += positions.byteLength;
+    bin.set(new Uint8Array(normals.buffer), offset);
+    offset += normals.byteLength;
+    bin.set(new Uint8Array(uvs.buffer), offset);
+    offset += uvs.byteLength;
+    bin.set(new Uint8Array(indices.buffer), offset);
+    const gltf = {
+      asset: { version: '2.0' },
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      nodes: [{ name: 'SyntheticMesh', mesh: 0 }],
+      meshes: [
+        {
+          name: 'SyntheticMesh',
+          primitives: [
+            {
+              attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 },
+              indices: 3,
+              material: 0,
+            },
+          ],
+        },
+      ],
+      materials: [
+        {
+          name: 'Material',
+          pbrMetallicRoughness: {
+            baseColorTexture: { index: 0 },
+            metallicFactor: 0,
+            roughnessFactor: 1,
+          },
+        },
+      ],
+      textures: [{ source: 0 }],
+      images: [{ uri: 'albedo.png', mimeType: 'image/png' }],
+      buffers: [{ uri: 'SyntheticBox0.bin', byteLength: bin.byteLength }],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: 36 },
+        { buffer: 0, byteOffset: 36, byteLength: 36 },
+        { buffer: 0, byteOffset: 72, byteLength: 24 },
+        { buffer: 0, byteOffset: 96, byteLength: 6 },
+      ],
+      accessors: [
+        {
+          bufferView: 0,
+          componentType: 5126,
+          count: 3,
+          type: 'VEC3',
+          min: [0, 0, 0],
+          max: [1, 1, 0],
+        },
+        { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+        { bufferView: 2, componentType: 5126, count: 3, type: 'VEC2' },
+        { bufferView: 3, componentType: 5123, count: 3, type: 'SCALAR' },
+      ],
+    };
+    return {
+      gltfBytes: new TextEncoder().encode(JSON.stringify(gltf)),
+      siblings: { 'SyntheticBox0.bin': bin, 'albedo.png': SYNTHETIC_PNG_1X1 },
+    };
+  }
+
+  const SYNTHETIC_EXT_FIXTURE = buildSyntheticTexturedGltfExternal();
 
   const EXT_MOCK_TEXTURE: TextureAsset = {
     kind: 'texture',
@@ -1600,21 +1681,20 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
       readSource: async () => ({ ok: true, value: opts.bytes }),
       readSibling: async (uri: string) => {
         opts.siblingCalls.push({ uri });
-        try {
-          const buf = await readFile(path.join(FIXTURE_DIR, uri));
+        const buf = SYNTHETIC_EXT_FIXTURE.siblings[uri];
+        if (buf !== undefined) {
           return { ok: true, value: new Uint8Array(buf) };
-        } catch (e) {
-          const reason = e instanceof Error ? e.message : String(e);
-          const err: ImportErrorType = {
-            code: 'source-read-failed',
-            expected: '',
-            hint: '',
-            detail: { source: uri, reason },
-            message: '[ImportError source-read-failed]',
-            name: 'ImportError',
-          } as never;
-          return { ok: false, error: err };
         }
+        const reason = `synthetic sibling not found: ${uri}`;
+        const err: ImportErrorType = {
+          code: 'source-read-failed',
+          expected: '',
+          hint: '',
+          detail: { source: uri, reason },
+          message: '[ImportError source-read-failed]',
+          name: 'ImportError',
+        } as never;
+        return { ok: false, error: err };
       },
       decodeImage: async (_bytes, mimeType, settings) => {
         opts.decodeCalls.push({ mimeType, settings });
@@ -1638,7 +1718,7 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
   describe('gltf-importer-texture-external.test.ts', () => {
     describe('gltfImporter texture extraction (b) external URI / .gltf / AC-09', () => {
       it('reads the external image via ctx.readSibling and decodes through ctx.decodeImage', async () => {
-        const bytes = new Uint8Array(await readFile(path.join(FIXTURE_DIR, 'BoxTextured.gltf')));
+        const bytes = SYNTHETIC_EXT_FIXTURE.gltfBytes;
         const sibCalls: SiblingCall[] = [];
         const decCalls: ExtDecodeCall[] = [];
 
@@ -1647,7 +1727,7 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
         const MESH_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d472';
         const SCENE_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d473';
         const ctx = makeExtCtx({
-          source: 'BoxTextured.gltf',
+          source: 'SyntheticBox.gltf',
           bytes,
           subAssets: [
             { guid: TEX_GUID, sourceIndex: 0, kind: 'texture' },
@@ -1661,8 +1741,8 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
 
         const produced = unwrap(await gltfImporter.import(ctx));
         const sibUris = sibCalls.map((c) => c.uri);
-        expect(sibUris).toContain('CesiumLogoFlat.png');
-        expect(sibUris).toContain('BoxTextured0.bin');
+        expect(sibUris).toContain('albedo.png');
+        expect(sibUris).toContain('SyntheticBox0.bin');
         expect(decCalls.length).toBe(1);
         expect(decCalls[0]?.mimeType).toBe('image/png');
 
@@ -1746,14 +1826,115 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
     };
   }
 
-  const FIXTURE_GLB = path.resolve(
-    __dirname,
-    '../../../../forgeax-engine-assets/khronos-gltf-samples/BoxTextured/BoxTextured.glb',
-  );
+  // Self-contained synthetic GLB with embedded 1x1 PNG bufferView image.
+  const SYNTHETIC_GLB_PNG = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+    0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+  ]);
+
+  function buildSyntheticTexturedGlb(): Uint8Array {
+    const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+    const uvs = new Float32Array([0, 0, 1, 0, 0, 1]);
+    const indices = new Uint16Array([0, 1, 2, 0]);
+    const geomBytes =
+      positions.byteLength + normals.byteLength + uvs.byteLength + indices.byteLength; // 104
+    const imgOffset = geomBytes;
+    const rawBinLen = imgOffset + SYNTHETIC_GLB_PNG.byteLength;
+    const paddedBinLen = (rawBinLen + 3) & ~3;
+    const binChunk = new Uint8Array(paddedBinLen);
+    let offset = 0;
+    binChunk.set(new Uint8Array(positions.buffer), offset);
+    offset += positions.byteLength;
+    binChunk.set(new Uint8Array(normals.buffer), offset);
+    offset += normals.byteLength;
+    binChunk.set(new Uint8Array(uvs.buffer), offset);
+    offset += uvs.byteLength;
+    binChunk.set(new Uint8Array(indices.buffer), offset);
+    binChunk.set(SYNTHETIC_GLB_PNG, imgOffset);
+
+    const gltf = {
+      asset: { version: '2.0' },
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      nodes: [{ name: 'SyntheticBox', mesh: 0 }],
+      meshes: [
+        {
+          name: 'SyntheticBox',
+          primitives: [
+            {
+              attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 },
+              indices: 3,
+              material: 0,
+            },
+          ],
+        },
+      ],
+      materials: [
+        {
+          name: 'Material',
+          pbrMetallicRoughness: {
+            baseColorTexture: { index: 0 },
+            metallicFactor: 0,
+            roughnessFactor: 1,
+          },
+        },
+      ],
+      textures: [{ source: 0 }],
+      images: [{ bufferView: 4, mimeType: 'image/png' }],
+      buffers: [{ byteLength: rawBinLen }],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: 36 },
+        { buffer: 0, byteOffset: 36, byteLength: 36 },
+        { buffer: 0, byteOffset: 72, byteLength: 24 },
+        { buffer: 0, byteOffset: 96, byteLength: 6 },
+        { buffer: 0, byteOffset: imgOffset, byteLength: SYNTHETIC_GLB_PNG.byteLength },
+      ],
+      accessors: [
+        {
+          bufferView: 0,
+          componentType: 5126,
+          count: 3,
+          type: 'VEC3',
+          min: [0, 0, 0],
+          max: [1, 1, 0],
+        },
+        { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+        { bufferView: 2, componentType: 5126, count: 3, type: 'VEC2' },
+        { bufferView: 3, componentType: 5123, count: 3, type: 'SCALAR' },
+      ],
+    };
+    const jsonRaw = new TextEncoder().encode(JSON.stringify(gltf));
+    const paddedJsonLen = (jsonRaw.byteLength + 3) & ~3;
+    const jsonChunk = new Uint8Array(paddedJsonLen);
+    jsonChunk.fill(0x20);
+    jsonChunk.set(jsonRaw, 0);
+
+    const totalLen = 12 + 8 + paddedJsonLen + 8 + paddedBinLen;
+    const out = new Uint8Array(totalLen);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x46546c67, true); // glTF
+    dv.setUint32(4, 2, true);
+    dv.setUint32(8, totalLen, true);
+    dv.setUint32(12, paddedJsonLen, true);
+    dv.setUint32(16, 0x4e4f534a, true); // JSON
+    out.set(jsonChunk, 20);
+    const binHdr = 20 + paddedJsonLen;
+    dv.setUint32(binHdr, paddedBinLen, true);
+    dv.setUint32(binHdr + 4, 0x004e4942, true); // BIN
+    out.set(binChunk, binHdr + 8);
+    return out;
+  }
+
+  const SYNTHETIC_GLB_BYTES = buildSyntheticTexturedGlb();
+  const readFixtureGlb = async () => new Uint8Array(SYNTHETIC_GLB_BYTES);
 
   describe('gltf-importer-texture-glb.test.ts', () => {
     it('cooks an authored Mesh slot default from the source override', async () => {
-      const bytes = new Uint8Array(await readFile(FIXTURE_GLB));
+      const bytes = await readFixtureGlb();
       const textureGuid = '019e2cc6-0c86-79da-aa76-b0984c86d470';
       const sourceMaterialGuid = '019e2cc6-0c86-79da-aa76-b0984c86d471';
       const authoredMaterialGuid = '019e2cc6-0c86-79da-aa76-b0984c86d472';
@@ -1800,7 +1981,7 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
     });
 
     it('keeps a removed authored slot as a defaultless tombstone without a dependency ref', async () => {
-      const bytes = new Uint8Array(await readFile(FIXTURE_GLB));
+      const bytes = await readFixtureGlb();
       const removedGuid = '019e2cc6-0c86-79da-aa76-b0984c86d499';
       const meshGuid = '019e2cc6-0c86-79da-aa76-b0984c86d473';
       const produced = unwrap(
@@ -1850,7 +2031,7 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
 
     describe('gltfImporter texture extraction (a) bufferView path / GLB / AC-08', () => {
       it('extracts the bufferView image, decodes through ctx.decodeImage, and emits a kind:"texture" ImportedAsset', async () => {
-        const bytes = new Uint8Array(await readFile(FIXTURE_GLB));
+        const bytes = await readFixtureGlb();
         const calls: GlbDecodeCall[] = [];
         const TEX_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d460';
         const MAT_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d461';
@@ -1881,7 +2062,7 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
       });
 
       it('preserves Basis artifact facts from a compressed embedded GLB texture', async () => {
-        const bytes = new Uint8Array(await readFile(FIXTURE_GLB));
+        const bytes = await readFixtureGlb();
         const TEX_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d470';
         const MAT_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d471';
         const MESH_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d472';
@@ -1916,7 +2097,7 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
 
   describe('asset-ref-edge-metadata-contract (AC-02 / w6)', () => {
     it('(a) scene refs mesh edge: sourceField filled with componentName/fieldName', async () => {
-      const bytes = new Uint8Array(await readFile(FIXTURE_GLB));
+      const bytes = await readFixtureGlb();
       const TEX_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d460';
       const MAT_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d461';
       const MESH_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d462';
@@ -1945,7 +2126,7 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
     });
 
     it('(b) sceneEntityKey identifies the keyed entity for handle-field refs', async () => {
-      const bytes = new Uint8Array(await readFile(FIXTURE_GLB));
+      const bytes = await readFixtureGlb();
       const TEX_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d460';
       const MAT_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d461';
       const MESH_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d462';
@@ -1969,7 +2150,7 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
     });
 
     it('(c) transitive texture edges live on MaterialAsset, not SceneAsset', async () => {
-      const bytes = new Uint8Array(await readFile(FIXTURE_GLB));
+      const bytes = await readFixtureGlb();
       const TEX_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d460';
       const MAT_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d461';
       const MESH_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d462';
@@ -1992,7 +2173,7 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
     });
 
     it('(d) material parent edge points at the injected standard root', async () => {
-      const bytes = new Uint8Array(await readFile(FIXTURE_GLB));
+      const bytes = await readFixtureGlb();
       const TEX_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d460';
       const MAT_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d461';
       const MESH_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d462';
@@ -2022,7 +2203,7 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
     });
 
     it('(e) material refs texture edges: sourceField.componentName="<material>" and fieldName is texture slot', async () => {
-      const bytes = new Uint8Array(await readFile(FIXTURE_GLB));
+      const bytes = await readFixtureGlb();
       const TEX_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d460';
       const MAT_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d461';
       const MESH_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d462';
@@ -2049,7 +2230,7 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
     });
 
     it('(f) all scene refs AssetRef entries have valid shape', async () => {
-      const bytes = new Uint8Array(await readFile(FIXTURE_GLB));
+      const bytes = await readFixtureGlb();
       const TEX_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d460';
       const MAT_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d461';
       const MESH_GUID = '019e2cc6-0c86-79da-aa76-b0984c86d462';

@@ -6,8 +6,8 @@ export const STATE_CHANNEL = 'light-shaft/state';
 export type SceneId = 'alpine' | 'atrium';
 export type PresetId = 1 | 2 | 3 | 4 | 5;
 export type RenderPathMode = 'forward' | 'deferred';
-export type AntialiasMode = 'taa' | 'tsr' | 'fxaa' | 'none' | 'msaa';
-export type ScaleScenarioId = 'taa-100' | 'tsr-75' | 'fxaa-75' | 'none-75';
+export type AntialiasMode = 'taa' | 'temporal-upscaler' | 'fxaa' | 'none' | 'msaa';
+export type ScaleScenarioId = 'taa-100' | 'upscaler-75' | 'fxaa-75' | 'none-75';
 export type LightShaftInspection = RenderInspection['lightShafts'];
 export type ExposureMode = LightShaftInspection['bloom']['exposureSource'];
 export type Vec3 = [number, number, number];
@@ -145,7 +145,7 @@ declare global {
   interface Window { __lightShaftDemo?: DemoBridge }
 }
 
-const ANTIALIAS_MODES: readonly AntialiasMode[] = ['taa', 'tsr', 'fxaa', 'none', 'msaa'];
+const ANTIALIAS_MODES: readonly AntialiasMode[] = ['taa', 'temporal-upscaler', 'fxaa', 'none', 'msaa'];
 
 export function isAntialiasMode(value: unknown): value is AntialiasMode {
   return typeof value === 'string' && ANTIALIAS_MODES.includes(value as AntialiasMode);

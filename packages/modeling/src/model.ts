@@ -1,4 +1,4 @@
-import { AssetGuid, isValidPackSourceKey, type PackageId } from '@forgeax/engine-pack/guid';
+import type { PackageId } from '@forgeax/engine-pack/guid';
 import { err, type MaterialAsset, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
 import type { RustEditMesh } from '@forgeax/modeling-kernel/poly';
 import { replaceAll } from './arrays';
@@ -27,6 +27,7 @@ import {
   MIRROR_SUFFIX,
   type NormalMode,
 } from './finish';
+import { bindFinishMaterials } from './finish-materials';
 import { notePoisonedSnapshot } from './fxem';
 import { type Axis, axisIndex, newell, normalize, type SignedAxis, type Tuple3 } from './geom';
 import { type Generations, invariantChecksEnabled } from './invariants';
@@ -2613,32 +2614,14 @@ export class Model {
     }
     const key = `mesh/${options.key}`;
     const mesh = exported.value.mesh;
-    const outputs: Record<string, MeshAsset | MaterialAsset> = { [key]: mesh };
+    let outputs: Readonly<Record<string, MeshAsset | MaterialAsset>> = { [key]: mesh };
     if ('materials' in options) {
-      const slots = [];
-      for (const slot of mesh.materialSlots) {
-        const name = slot.slotName;
-        const material = options.materials[name];
-        const sourceKey = typeof material === 'string' ? material : `material/${name}`;
-        if (
-          !isValidPackSourceKey(sourceKey) ||
-          !Object.hasOwn(options.materials, name) ||
-          (typeof material !== 'string' && material?.kind !== 'material')
-        ) {
-          return err(
-            modelingError(
-              'model-invalid-argument',
-              'each used slot names a material with a valid Pack source key',
-              { output: key, slot: name },
-            ),
-          );
-        }
-        if (typeof material !== 'string') outputs[sourceKey] = material;
-        slots.push({ ...slot, defaultMaterial: AssetGuid.derive(options.packageId, sourceKey) });
-      }
-      outputs[key] = { ...mesh, materialSlots: slots };
+      const bound = bindFinishMaterials(key, mesh, options.packageId, options.materials);
+      if (!bound.ok) return bound;
+      outputs = bound.value;
     }
-    this._recordExportNormals(options.normals ?? { mode: 'weighted' });
+    // `export_mesh.rs` defaults omitted normals to `'smooth'`; record the actual resolved mode.
+    this._recordExportNormals(options.normals ?? { mode: 'smooth' });
     this.output = key;
     return ok(outputs);
   }
@@ -3483,7 +3466,11 @@ function resolveOnRustStore<D extends Domain>(
     const expected =
       c.kind === 'nonEmpty'
         ? res.error.expected
-        : `selector ${selector.description} matches ${c.kind === 'exactly' ? 'exactly' : 'at least'} ${c.count}`;
+        : c.kind === 'range'
+          ? `selector ${selector.description} matches between ${c.min} and ${c.max}`
+          : c.kind === 'atMost'
+            ? `selector ${selector.description} matches at most ${c.count}`
+            : `selector ${selector.description} matches ${c.kind === 'exactly' ? 'exactly' : 'at least'} ${c.count}`;
     return err(
       modelingError('model-selection-cardinality', expected, {
         selector: selector.description,

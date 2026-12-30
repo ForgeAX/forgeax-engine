@@ -32,7 +32,7 @@ export function inspectWorldTemporalState(
   antialias: string,
 ): CompatTemporalWorldState {
   if (world === undefined) return INACTIVE_TEMPORAL_WORLD_STATE;
-  const isTemporal = antialias === 'taa' || antialias === 'tsr';
+  const isTemporal = antialias === 'taa' || antialias === 'temporal-upscaler';
   const q = world.query({
     read: [Camera],
     optional: [DynamicResolution, MotionBlur],
@@ -176,7 +176,8 @@ export function createCompatTemporalTracker(): CompatTemporalTracker {
   ):
     | { readonly minScale: number; readonly maxScale: number; readonly targetGpuMs: number }
     | undefined {
-    if (world === undefined || (antialias !== 'taa' && antialias !== 'tsr')) return undefined;
+    if (world === undefined || (antialias !== 'taa' && antialias !== 'temporal-upscaler'))
+      return undefined;
     const q = world.query(CAMERA_DRS_QUERY);
     if (!q.ok) return undefined;
     let found:
@@ -263,7 +264,7 @@ export function createCompatTemporalTracker(): CompatTemporalTracker {
       stepDrsState(readDrsConfig(world, antialias), measuredMs);
       const { viewIdentity, historyVersion: hv } =
         preReadCamera ?? readCameraIdentityAndHistoryVersion(world, cameraEntityKey);
-      const isTemporal = antialias === 'taa' || antialias === 'tsr';
+      const isTemporal = antialias === 'taa' || antialias === 'temporal-upscaler';
       if (!isTemporal) {
         wasTemporal = false;
         lastViewIdentity = viewIdentity;
@@ -374,7 +375,7 @@ export function buildCompatTemporalInspection(
   height: number,
   submitted?: CompatTemporalSubmittedSnapshot | undefined,
   resourceBytes?: { readonly activeBytes: number; readonly retiringBytes: number } | undefined,
-  rasterTsr = false,
+  rasterTemporalUpscaler = false,
 ) {
   const mode = (antialias || 'none') as
     | 'none'
@@ -382,9 +383,9 @@ export function buildCompatTemporalInspection(
     | 'msaa'
     | 'taa'
     | 'smaa'
-    | 'tsr'
+    | 'temporal-upscaler'
     | 'msaa-fxaa';
-  const isTemporal = mode === 'taa' || mode === 'tsr';
+  const isTemporal = mode === 'taa' || mode === 'temporal-upscaler';
   const snap = isTemporal && submitted?.active ? submitted : undefined;
   const historyValid = snap !== undefined ? snap.historyValid : isTemporal && frameId > 1;
   const status = !isTemporal
@@ -402,10 +403,16 @@ export function buildCompatTemporalInspection(
         ? ('priming' as const)
         : ('accepted' as const);
   const frameIndex = !isTemporal ? 0 : (snap?.frameIndex ?? Math.max(0, frameId - 1));
-  // Compute TSR retains: 40B color/temporal/stability + 2*(8+8) guide/moire + 2*(8+8+4) resurrection + 2*8 dilated = 128 B/px.
-  // Raster TSR omits the 2*8 dilated history pair = 112 B/px.
+  // Compute TemporalUpscaler retains: 40B color/temporal/stability + 2*(8+8) guide/moire + 2*(8+8+4) resurrection + 2*8 dilated = 128 B/px.
+  // Raster TemporalUpscaler omits the 2*8 dilated history pair = 112 B/px.
   // TAA retains: 34B temporal history + 8B flickering history = 42 B/px.
-  const bytesPerPixel = !isTemporal ? 0 : mode === 'tsr' ? (rasterTsr ? 112 : 128) : 42;
+  const bytesPerPixel = !isTemporal
+    ? 0
+    : mode === 'temporal-upscaler'
+      ? rasterTemporalUpscaler
+        ? 112
+        : 128
+      : 42;
   const baseHistoryBytes = Math.max(1, width) * Math.max(1, height) * bytesPerPixel;
   const activeBytes = Math.max(baseHistoryBytes, resourceBytes?.activeBytes ?? 0);
   const retiringBytes = resourceBytes?.retiringBytes ?? 0;
@@ -436,7 +443,7 @@ export function buildCompatTemporalTargetInspection(
   width: number,
   height: number,
 ) {
-  if (antialias !== 'taa' && antialias !== 'tsr') return undefined;
+  if (antialias !== 'taa' && antialias !== 'temporal-upscaler') return undefined;
   const w = Math.max(1, width | 0);
   const h = Math.max(1, height | 0);
   return Object.freeze({

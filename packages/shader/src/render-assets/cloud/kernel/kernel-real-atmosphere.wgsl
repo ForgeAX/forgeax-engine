@@ -117,8 +117,8 @@ fn cloud_light_span(relative: vec3f, world: vec3f) -> vec2u {
   return vec2u(cloud_grid_word(addr), cloud_grid_word(addr + 1u));
 }
 
-// RectLightIntegrate.ush:46-57 uses the vector irradiance magnitude from
-// RectLight.ush:63-157. No surface normal or LTC horizon clipping in a volume.
+// uses the vector irradiance magnitude from
+//. No surface normal or LTC horizon clipping in a volume.
 fn cloud_rect_irradiance(delta: vec3f, horizontal: vec3f, vertical: vec3f) -> f32 {
   let halfExtent = vec2f(length(horizontal), length(vertical));
   if any(halfExtent <= vec2f(0.0)) { return 0.0; }
@@ -145,7 +145,7 @@ fn cloud_rect_irradiance(delta: vec3f, horizontal: vec3f, vertical: vec3f) -> f3
 }
 #endif
 
-// VolumetricCloud.usf:1244-1348. Each light has a single finite shadow ray.
+//. Each light has a single finite shadow ray.
 // Share the material samples across scattering orders, including order zero.
 alias CloudLocalRadiance = array<vec3f, VOLUME_OCTAVES + 1u>;
 fn cloud_local_lighting(point: VolumeContext, direction: vec3f, factors: vec3f) -> CloudLocalRadiance {

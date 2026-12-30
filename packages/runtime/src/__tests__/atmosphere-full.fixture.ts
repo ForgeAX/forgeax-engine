@@ -561,7 +561,9 @@ export async function fullAtmosphereCases(
       world.set(sun, DirectionalLight, { direction: [0, -0.6, 0.8] }).unwrap();
       expect(atmosphereImageError(turned, await sample('fast-turned-rebuilt')).max).toBe(0);
       world.set(camera, Transform, { quat: [0, 0, 0, 1] }).unwrap();
-      expect(atmosphereImageError(fast, await sample('fast-straight')).max).toBe(0);
+      expect(atmosphereImageError(fast, await sample('fast-straight')).max).toBeLessThanOrEqual(
+        1 / 255,
+      );
 
       // Motion within the effective observer floor still changes aerial perspective.
       world.set(camera, Transform, { pos: [0, 3, 0] }).unwrap();

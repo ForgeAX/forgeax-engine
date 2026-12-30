@@ -1,24 +1,5 @@
-import { clampScalar, IDENTITY_MATRIX_M as IDENTITY_WORLD_MATRIX_M } from './internal-math.js';
-// ForgeaX TypeScript implementation of physics-safe WaterBody candidate management
-// and collision shape generation with 3D WaterBodyExclusionVolume Boolean subtraction
-// (SI metric meters, ForgeaX right-handed Y-up basis).
-//
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterBodyTypes.h:158-211
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyTypes.cpp:98-450
-//     (FSolverSafeWaterBodyData: physics-thread query with blendLwcTiles = false at lines 395-405)
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBooleanUtils.h:19-201
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBooleanUtils.cpp:260-560,924-1142
-//     (WaterBooleanUtils::BuildOceanCollisionComponents: 10.0 m cluster buffer, 0.10 m fill-box
-//      overlap, 64-bin vertical histogram BaseY bottom box, upward-facing sweep convexes, and
-//      FillEmptySpaceAroundBoxesXZ)
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyOceanComponent.cpp:590-724
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyLakeComponent.cpp:262-275
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/LakeCollisionComponent.cpp:154-443
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyRiverComponent.cpp:510-581
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyCustomComponent.cpp:31-39,75-125
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyActor.cpp:112-128
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/BuoyancyComponent.cpp:261-313,609-659
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterSubsystem.cpp:860-876
+// Physics-safe water body candidate queries and convex collision shape generation
+// with 3D oriented-box exclusion volume subtraction in SI meters and ForgeAX RH Y-up coordinates.
 
 import type {
   ConvexCompoundShapeInput,
@@ -38,8 +19,8 @@ import cdt2d from 'cdt2d';
 import {
   type CompiledWaterSpline,
   compileWaterSpline,
-  UE_KINDA_SMALL_NUMBER,
-  UE_SMALL_NUMBER,
+  WATER_COARSE_EPSILON,
+  WATER_EPSILON,
 } from './body-spline.js';
 import {
   requireWaterValue,
@@ -50,6 +31,7 @@ import {
   type WaterExclusionVolumeSnapshot,
   type WaterQueryInput,
 } from './contracts.js';
+import { clampScalar, IDENTITY_MATRIX_M as IDENTITY_WORLD_MATRIX_M } from './internal-math.js';
 import { inverseTransformPoint, transformPoint } from './mesh-transforms.js';
 import { polygonContainsPoint, signedRingArea } from './polygon.js';
 import {
@@ -59,22 +41,22 @@ import {
 } from './query.js';
 import { isWaterBodyWaveSupported } from './waves.js';
 
-/**  WaterBooleanUtils.h:43 & WaterBodyOceanComponent.cpp:617 — 1000.0 cm -> 10.0 m. */
+/** Default horizontal buffer (m) around clustered exclusion volumes when decomposing ocean collision. */
 export const WATER_OCEAN_COLLISION_MESH_BUFFER_WIDTH_M = 10.0;
 
-/**  WaterBooleanUtils.h:44 & WaterBodyOceanComponent.cpp:618 — 10.0 cm -> 0.10 m. */
+/** Default horizontal overlap padding (m) between ocean fill boxes to avoid seam cracks. */
 export const WATER_OCEAN_COLLISION_BOX_OVERLAP_M = 0.1;
 
-/**  WaterBooleanUtils.cpp:174, 924 — upward-facing triangle Dot(Normal, +Up) > 0.95. */
+/** Minimum upward normal dot product dot(n, +Y) for horizontal top-surface sweep faces. */
 const UPWARD_FACE_DOT_THRESHOLD = 0.95;
 
-/**  WaterBooleanUtils.cpp:1005 — ZHistogram IntervalSteps = 64. */
+/** Vertical histogram bin count used to select the solid base slab elevation during sweep decomposition. */
 const HISTOGRAM_INTERVAL_STEPS = 64;
 
-/**  WaterBooleanUtils.cpp:1041 — 100.0f * FMathf::ZeroTolerance (1e-4 in local meters). */
+/** Vertical cut-plane separation tolerance (m) above the base slab before sweeping upward faces. */
 const CUT_PLANE_EPSILON_M = 1e-4;
 
-/**  WaterQuadTreeBuilder.cpp:52 — OverlapMaterialPriority clamped to [-8192, 8191]. */
+/** Allowed overlap priority range matching tile-tree priority packing [-8192, 8191]. */
 const MIN_WATER_OVERLAP_PRIORITY = -8192;
 const MAX_WATER_OVERLAP_PRIORITY = 8191;
 
@@ -99,9 +81,8 @@ export type WaterPhysicsCandidateResult = Omit<DerivedPhysicsCandidateInput, 'bo
 };
 
 /**
- * Representation of `FSolverSafeWaterBodyData` (`WaterBodyTypes.h:158-211`,
- * `WaterBodyTypes.cpp:98-149`) enriched with `OverlapMaterialPriority` for deterministic
- * multi-body candidate arbitration.
+ * Immutable physics-thread snapshot of a water body for buoyancy and sensor arbitration,
+ * carrying clamped overlap priority and compiled spline data.
  */
 export interface SolverSafeWaterBodyCandidate {
   readonly bodyGuid: string;
@@ -196,7 +177,7 @@ function vec3Cross(left: Vec3, right: Vec3): Vec3 {
 
 function vec3Normalize(vec: Vec3): Vec3 | undefined {
   const len = Math.hypot(vec[0], vec[1], vec[2]);
-  if (!(len > UE_SMALL_NUMBER)) return undefined;
+  if (!(len > WATER_EPSILON)) return undefined;
   return [vec[0] / len, vec[1] / len, vec[2] / len];
 }
 
@@ -270,10 +251,7 @@ function snapshotHasWaves(snapshot: WaterQueryBodySnapshot): boolean {
   );
 }
 
-/**
- * Constructs a physics-thread safe `SolverSafeWaterBodyCandidate` (`FSolverSafeWaterBodyData`,
- * `WaterBodyTypes.cpp:98-149`).
- */
+/** Constructs an immutable physics-thread water body candidate for buoyancy evaluation. */
 export function createSolverSafeWaterBodyCandidate(
   input: CreateSolverSafeWaterBodyCandidateInput,
 ): SolverSafeWaterBodyCandidate {
@@ -306,9 +284,8 @@ export function createSolverSafeWaterBodyCandidate(
 }
 
 /**
- * Bilateral / mask collision filter between a water body's packed `collisionGroups`
- * (`(memberships << 16) | filter`) and `WaterPontoonSet.overlapFilterMask`
- * (`BuoyancyComponent.cpp:261-269`).
+ * Evaluates a bitwise collision filter between a water body's packed `collisionGroups`
+ * (`(memberships << 16) | filter`) and a pontoon set's `overlapFilterMask`.
  */
 export function matchesWaterOverlapFilter(
   candidateCollisionGroups: number | undefined,
@@ -327,9 +304,8 @@ export function matchesWaterOverlapFilter(
 }
 
 /**
- * Deterministic priority ordering for overlapping water body candidates
- * (`WaterSubsystem.cpp:860-876`, `WaterBodyComponent.h:280, 653`):
- * higher `OverlapMaterialPriority` first, then lower `waterBodyIndex`, then `bodyGuid`.
+ * Deterministic priority ordering for overlapping water body candidates:
+ * higher `overlapMaterialPriority` first, then lower `waterBodyIndex`, then lexicographic `bodyGuid`.
  */
 export function sortWaterCandidatesByOverlapPriority(
   candidates: readonly SolverSafeWaterBodyCandidate[],
@@ -347,8 +323,7 @@ export function sortWaterCandidatesByOverlapPriority(
 }
 
 /**
- * 1:1 `FSolverSafeWaterBodyData::QueryWaterInfoClosestToWorldLocation` (`WaterBodyTypes.cpp:151-354`).
- * Reuses `S2A` `queryWaterBodySnapshot` with `blendLwcTiles: false` (`WaterBodyTypes.cpp:395-405`).
+ * Evaluates a single-tile physics-step water query against a `SolverSafeWaterBodyCandidate`.
  */
 export function querySolverSafeWaterBody(
   candidate: SolverSafeWaterBodyCandidate,
@@ -378,9 +353,9 @@ function buildExclusionBoxCorners(
   const hz = Math.abs(Number(volume.halfExtentsM[2]));
   if (
     !Number.isFinite(cx + cy + cz + hx + hy + hz) ||
-    hx <= UE_SMALL_NUMBER ||
-    hy <= UE_SMALL_NUMBER ||
-    hz <= UE_SMALL_NUMBER
+    hx <= WATER_EPSILON ||
+    hy <= WATER_EPSILON ||
+    hz <= WATER_EPSILON
   ) {
     return undefined;
   }
@@ -789,10 +764,7 @@ function transformPolyhedronInverse(
   return { faces };
 }
 
-/**
- * Implementation of `WaterBooleanUtils::ClusterExclusionVolumes`
- * (`WaterBooleanUtils.cpp:363-438`).
- */
+/** Groups nearby exclusion OBBs whose expanded bounding boxes overlap into connected clusters. */
 function clusterExclusionVolumes(
   volumes: readonly OrientedBoxHalfSpaces[],
   boxExpandSizeM: number,
@@ -849,10 +821,7 @@ function clusterExclusionVolumes(
   return clusters;
 }
 
-/**
- * Implementation of `WaterBooleanUtils::FindRemainingBoxSpaceXY` in ForgeaX XZ horizontal plane
- * (`WaterBooleanUtils.cpp:440-475`).
- */
+/** Splits `outerBox` in the XZ plane into up to four non-overlapping strips surrounding `removeBox`. */
 function findRemainingBoxSpaceXZ(
   outerBox: AxisAlignedBox3D,
   removeBox: AxisAlignedBox3D,
@@ -892,10 +861,7 @@ function findRemainingBoxSpaceXZ(
   }
 }
 
-/**
- * Implementation of `WaterBooleanUtils::FillEmptySpaceAroundBoxesXY` in ForgeaX XZ plane
- * (`WaterBooleanUtils.cpp:477-507`).
- */
+/** Computes padded XZ fill boxes covering the empty space around `contentBoxes` inside `outerBox`. */
 function fillEmptySpaceAroundBoxesXZ(
   outerBox: AxisAlignedBox3D,
   contentBoxes: readonly AxisAlignedBox3D[],
@@ -919,9 +885,7 @@ function fillEmptySpaceAroundBoxesXZ(
   }));
 }
 
-/**
- * Implementation of `WaterBooleanUtils::IsConvex` (`WaterBooleanUtils.cpp:509-560`).
- */
+/** Tests whether a 2D polygon ring is convex with consistent turning orientation. */
 function isPolygon2DConvex(vertices: readonly Vec2[]): boolean {
   const n = vertices.length;
   if (n < 3) return false;
@@ -947,11 +911,7 @@ function isPolygon2DConvex(vertices: readonly Vec2[]): boolean {
   return turningSide !== 0;
 }
 
-/**
- * Greedy Hertel-Mehlhorn convex polygon merger matching
- * `FGeomTools2D::GenerateConvexPolygonsFromTriangles` (`LakeCollisionComponent.cpp:408`) and
- * `WaterBooleanUtils::FindConvexPairedTrisFromPlanarMesh` (`WaterBooleanUtils.cpp:863-913`).
- */
+/** Greedy Hertel-Mehlhorn merger collapsing adjacent coplanar 2D triangles into maximal convex polygons. */
 function mergeTrianglesIntoConvexPolygons2D(
   points: readonly Vec2[],
   triangles: readonly (readonly [number, number, number])[],
@@ -1020,12 +980,11 @@ function tryMergeAdjacentConvexIndices(
 }
 
 /**
- * Implementation of `WaterBooleanUtils::GenerateSubtractSweepConvexDecomposition`
- * (`WaterBooleanUtils.cpp:924-1050`):
- *   1. Computes 64-bin vertical vertex histogram across `[minY, maxY]`;
- *   2. Picks `BaseY` from the largest interior bin `1..62` (fallback `0.5 * (minY + maxY)` when empty);
- *   3. Emits `CollisionBaseBox` `[minY, BaseY]` + sweeps upward-facing (`dot(N, +Y) > 0.95`) cut faces
- *      down to `BaseY`.
+ * Vertical histogram sweep decomposition of subtracted ocean polyhedra:
+ *   1. Bins vertex elevations into 64 vertical buckets across `[minY, maxY]`;
+ *   2. Chooses `baseY` from the densest interior bucket `1..62` (falling back to midpoint if empty);
+ *   3. Emits a solid bottom slab `[minY, baseY]` and extrudes upward-facing (`dot(n, +Y) > 0.95`)
+ *      cut faces downward to `baseY`.
  */
 function computeHistogramCutBaseY(
   allVertices: readonly Vec3[],
@@ -1153,7 +1112,7 @@ function generateSubtractSweepConvexDecomposition(
       expandBoxByPoint(bounds, vertex);
     }
   }
-  if (allVertices.length === 0 || !(bounds.maxY > bounds.minY + UE_SMALL_NUMBER)) {
+  if (allVertices.length === 0 || !(bounds.maxY > bounds.minY + WATER_EPSILON)) {
     return { baseBox: undefined, convexPieces: [] };
   }
 
@@ -1201,11 +1160,7 @@ function makeConvexCompoundShape(
   };
 }
 
-/**
- * Implementation of `WaterBody (ocean)::OnUpdateBody` +
- * `WaterBooleanUtils::BuildOceanCollisionComponents`
- * (`WaterBodyOceanComponent.cpp:590-718`, `WaterBooleanUtils.cpp:1052-1142`).
- */
+/** Builds an unscaled rigid-body basis matrix (orthonormal rotation + translation) from a 4x4 transform. */
 function buildUnscaledBodyWorldMatrix16(m: readonly number[]): readonly number[] | undefined {
   const m00 = requireWaterValue(m[0]);
   const m01 = requireWaterValue(m[1]);
@@ -1322,8 +1277,8 @@ function buildOceanExclusionClusterShape(
     [boxToConvexPolyhedron(clippedWorldBox)],
     volumeSet,
   );
-  // Keep subtraction pieces in world space for Y-up histogram sweep decomposition, then project
-  // every resulting convex hull into the unscaled rigid-body local frame (OceanCollisionComponent.cpp:77-110).
+  // Keep subtracted pieces in world space for Y-up histogram sweep decomposition, then project
+  // each resulting convex hull into the unscaled rigid-body local frame.
   const { baseBox, convexPieces } = generateSubtractSweepConvexDecomposition(worldSubtractPieces);
   const clusterLocalPieces: Float32Array[] = [];
   if (baseBox && boxVolume3D(baseBox) > MIN_CONVEX_VOLUME_M3) {
@@ -1341,7 +1296,7 @@ function buildOceanExclusionClusterShape(
   const shape =
     clusterLocalPieces.length > 0
       ? makeConvexCompoundShape(
-          `OceanCollisionComponent_${clusterIdx}`,
+          `water-ocean-collision-${clusterIdx}`,
           revision,
           clusterLocalPieces,
           collisionGroups,
@@ -1367,7 +1322,7 @@ function appendOceanFillBoxShapes(
     if (!fillHull) continue;
     shapes.push(
       makeConvexCompoundShape(
-        `OceanBoxCollisionComponent_${boxCounter++}`,
+        `water-ocean-fill-box-${boxCounter++}`,
         revision,
         [fillHull],
         collisionGroups,
@@ -1398,8 +1353,7 @@ function buildOceanCollisionShapes(
     );
   }
 
-  // WaterBodyOceanComponent.cpp:603-610: TransformPositionNoScale(OceanBoxLocation) + world OceanBoxExtent.
-  // OceanCollisionExtents is specified in world-space regardless of actor scale.
+  // Ocean collision extents are defined in world meters independent of entity scale.
   const worldOrigin = transformPoint(unscaledBodyMatrixM, boxDesc.centerM);
   const worldExtent = boxDesc.halfExtentsM;
   const worldBox: AxisAlignedBox3D = {
@@ -1420,7 +1374,7 @@ function buildOceanCollisionShapes(
     }
   }
 
-  // Early-out when no exclusion volumes intersect (WaterBooleanUtils.cpp:1079-1084).
+  // Fast path when no exclusion volumes overlap the ocean collision box.
   if (intersectingVolumes.length === 0) {
     const boxHull = packWorldBoxInUnscaledBodyFrame(worldBox, unscaledBodyMatrixM);
     if (!boxHull) {
@@ -1430,7 +1384,7 @@ function buildOceanCollisionShapes(
       );
     }
     return ok([
-      makeConvexCompoundShape('OceanCollisionComponent_0', revision, [boxHull], collisionGroups),
+      makeConvexCompoundShape('water-ocean-collision-0', revision, [boxHull], collisionGroups),
     ]);
   }
 
@@ -1554,11 +1508,7 @@ function collectLocalExclusions(
   return result;
 }
 
-/**
- * 1:1 translation of `ULakeCollisionComponent::UpdateBodySetup`
- * (`LakeCollisionComponent.cpp:358-443`, `WaterBodyLakeComponent.cpp:262-275`) with 3D exclusion
- * volume subtraction.
- */
+/** Extrudes a triangulated lake footprint into convex 3D prisms with 3D exclusion volume subtraction. */
 function buildLakeCollisionShapes(
   descriptor: WaterBodyCollisionDescriptor,
   bodyWorldMatrixM: readonly number[],
@@ -1568,7 +1518,7 @@ function buildLakeCollisionShapes(
 ): Result<readonly DerivedShapeInput[], WaterError> {
   const minYM = descriptor.minimumYM;
   const maxYM = descriptor.maximumYM;
-  if (!(maxYM > minYM + UE_KINDA_SMALL_NUMBER) || descriptor.footprint.outer.length < 3) {
+  if (!(maxYM > minYM + WATER_COARSE_EPSILON) || descriptor.footprint.outer.length < 3) {
     return ok([]);
   }
 
@@ -1599,7 +1549,7 @@ function buildLakeCollisionShapes(
   }
   if (pieces.length === 0) return ok([]);
 
-  return ok([makeConvexCompoundShape('LakeCollisionComponent', revision, pieces, collisionGroups)]);
+  return ok([makeConvexCompoundShape('water-lake-collision', revision, pieces, collisionGroups)]);
 }
 
 function buildConvexHull3DFaces(points: readonly Vec3[]): ConvexPolyhedron3D | undefined {
@@ -1665,10 +1615,7 @@ function buildConvexHull3DFaces(points: readonly Vec3[]): ConvexPolyhedron3D | u
   return faces.length >= 4 ? { faces } : undefined;
 }
 
-/**
- * Implementation of `WaterBody (river)::UpdateSplineMesh`
- * (`WaterBodyRiverComponent.cpp:510-581`) with 3D exclusion volume subtraction.
- */
+/** Builds segmented river spline convex collision shapes with 3D exclusion volume subtraction. */
 function buildRiverCollisionShapes(
   descriptor: WaterBodyCollisionDescriptor,
   bodyWorldMatrixM: readonly number[],
@@ -1724,7 +1671,7 @@ function buildRiverCollisionShapes(
   return ok(shapes);
 }
 
-/**  `S_WaterPlane_256` `BodySetup_0::AggGeom::BoxElems[0]` solid depth = 128 cm = 1.28 m. */
+/** Default downward extrusion depth (m) for thin planar custom water meshes. */
 const WATER_CUSTOM_PLANE_DEFAULT_DEPTH_M = 1.28;
 const CUSTOM_PLANAR_THICKNESS_EPS_M = 1e-3;
 const CUSTOM_DIRECT_HULL_MAX_VERTS = 64;
@@ -1737,7 +1684,7 @@ function resolveCustomPlanarExtrudeDepthM(body: WaterBodyAsset): number {
   const channelDepth =
     body.channelDepthM !== undefined && body.channelDepthM > 0 ? body.channelDepthM : undefined;
   return Math.max(
-    UE_KINDA_SMALL_NUMBER,
+    WATER_COARSE_EPSILON,
     fixedDepth ?? channelDepth ?? WATER_CUSTOM_PLANE_DEFAULT_DEPTH_M,
   );
 }
@@ -1794,7 +1741,7 @@ function extrudeTriangles2DToPrisms(
   minYM: number,
   maxYM: number,
 ): ConvexPolyhedron3D[] {
-  if (!(maxYM > minYM + UE_KINDA_SMALL_NUMBER)) return [];
+  if (!(maxYM > minYM + WATER_COARSE_EPSILON)) return [];
   const planarPts: Vec2[] = [];
   const planarTris: [number, number, number][] = [];
   for (const [v0, v1, v2] of tris) {
@@ -1972,11 +1919,7 @@ function buildSolidCustomMeshPolyhedra(
   return decomposeConcaveCustomMeshToPolyhedra(tris, bounds);
 }
 
-/**
- * Implementation of `WaterBody (custom)::GetCollisionComponents` / `OnUpdateBody`
- * (`WaterBodyCustomComponent.cpp:31-39, 75-125` & `S_WaterPlane_256` solid `AggGeom`)
- * producing solid 3D `'convex-compound'` volumes with 3D `WaterExclusionVolume` subtraction.
- */
+/** Builds solid 3D convex-compound collision volumes for a custom water mesh with exclusion subtraction. */
 function buildCustomCollisionShapes(
   descriptor: WaterBodyCollisionDescriptor,
   body: WaterBodyAsset,
@@ -2021,7 +1964,7 @@ function buildCustomCollisionShapes(
   }
   if (pieces.length === 0) return ok([]);
 
-  return ok([makeConvexCompoundShape('CustomMeshComponent', revision, pieces, collisionGroups)]);
+  return ok([makeConvexCompoundShape('water-custom-collision', revision, pieces, collisionGroups)]);
 }
 
 /**

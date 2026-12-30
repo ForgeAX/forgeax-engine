@@ -116,7 +116,7 @@ A moving rigid mesh with one retained draw can publish its matrix through the ex
 
 ### Directional light shafts
 
-- `DirectionalLight` configures pre-TAA radial scattering occlusion (`lightShaftOcclusion`) for Atmosphere/Fog/VolumetricFog and pre-TAA additive bloom (`lightShaftBloom`, up to four lights, UE 5.9 `after-transparent` order) without private temporal history; inspect active state via `renderer.inspect().lightShafts`.
+- `DirectionalLight` configures pre-TAA radial scattering occlusion (`lightShaftOcclusion`) for Atmosphere/Fog/VolumetricFog and pre-TAA additive bloom (`lightShaftBloom`, up to four lights, `after-transparent` order) without private temporal history; inspect active state via `renderer.inspect().lightShafts`.
 
 ### Atmosphere and aerial perspective
 
@@ -140,7 +140,7 @@ A moving rigid mesh with one retained draw can publish its matrix through the ex
 
 ### Planar reflection capture
 
-- Mirrors the active/observed camera view matrix (`inv(ctx.camera.view)`) across the authored plane (matching UE 5.9 `PlanarReflectionRendering.cpp`), recaptures on camera cuts, and takes precedence over SSR and IBL; see [Planar Reflections feature doc](features/planar-reflection.md).
+- Mirrors the active/observed camera view matrix (`inv(ctx.camera.view)`) across the authored plane, recaptures on camera cuts, and takes precedence over SSR and IBL; see [Planar Reflections feature doc](features/planar-reflection.md).
 
 ### SSR admission and bounded inspection
 
@@ -187,11 +187,11 @@ A moving rigid mesh with one retained draw can publish its matrix through the ex
 
 ### Temporal super resolution
 
-- `ANTIALIAS_TAA` runs TAA at native resolution and TAAU at reduced input resolution. `ANTIALIAS_TSR` selects a separate resolver with an opaque guide, input-space shading and flicker analysis, and output-space reconstruction. It never silently switches to TAA.
+- `ANTIALIAS_TAA` runs TAA at native resolution and TAAU at reduced input resolution. `ANTIALIAS_TEMPORAL_UPSCALER` selects a separate resolver with an opaque guide, input-space shading and flicker analysis, and output-space reconstruction. It never silently switches to TAA.
 - Both paths share jitter, motion vectors, Reverse-Z depth and history ownership. The velocity prepass must use the same object transforms and face culling as the opaque pass. Histories advance only after successful GPU submission.
 - For rigid objects, instance transforms, skinned joints, custom velocity materials, and the velocity camera, every preparation reads the last submitted state. The renderer settles feature submission hooks once at the outermost `ready` frame or batch end, and discards staged velocity state on rejection, `pending-pipelines`, or batch abort. Treat the model matrices in a collected velocity draw as borrowed until the next collection; copy them before retaining a snapshot.
-- For a jittered TSR view, the render host derives the default material texture mip bias from the aligned scene width divided by the output width. At half width the bias is −1.296875. An explicit `surfaceMipBias`, including zero, overrides the default. Standard surface samples and masked velocity share the view value. Ordinary TAA and post-processing inputs do not receive the automatic bias.
-- TSR presets set `historyScale`, `historyUpdateQuality` and `rejectionAntiAliasingQuality`. Omitted presets use `1 / epic / 2`. Low uses `1 / low / 0`, medium `1 / medium / 1`, high `1 / high / 1`, and epic `2 / epic / 2`. Spatial AA levels 0, 1 and 2 use 0, 3 and 8 iterations. An effective `historyScale: 2` adds the `tsr-resolve` downsample.
+- For a jittered TemporalUpscaler view, the render host derives the default material texture mip bias from the aligned scene width divided by the output width. At half width the bias is −1.296875. An explicit `surfaceMipBias`, including zero, overrides the default. Standard surface samples and masked velocity share the view value. Ordinary TAA and post-processing inputs do not receive the automatic bias.
+- TemporalUpscaler presets set `historyScale`, `historyUpdateQuality` and `rejectionAntiAliasingQuality`. Omitted presets use `1 / epic / 2`. Low uses `1 / low / 0`, medium `1 / medium / 1`, high `1 / high / 1`, and epic `2 / epic / 2`. Spatial AA levels 0, 1 and 2 use 0, 3 and 8 iterations. An effective `historyScale: 2` adds the `temporal-upscaler-resolve` downsample.
 - The compute path supports atomic closest-occluder tests, the dilation reprojection field and optional `thinGeometryDetection` (off by default). The raster fallback requires four HDR color attachments, at least 32 bytes per sample and renderable `rgba16float`, including on WebGL2.
 - Compute storage writes and alpha-preserving histories require `rgba16float`. Only the no-alpha raster path can use `rg11b10ufloat` when renderable. Unsupported requests fall back to `rgba16float` before allocation. Automated tests cover synthetic frames and engine hosts. Check mobile devices, game levels and editor comparisons separately.
 
@@ -251,11 +251,11 @@ The [shadow quality group](../app/features/app-runtime.md#device-defaults-and-ex
 
 The renderer selects the read operation when building the shader. Four raw depth gathers cover the footprint on the storage-buffer scene path. Uniform receivers use the same gathers on capable backends, including GLES 3.1 and 3.2, for opaque, sorted transparent and OIT draws. WebGL2 (GLSL ES 3.00) and uniform paths without a usable raw sampler read those texels individually. Both forms share the depth comparison and weights. Neither the cascade count nor the quality tier selects the read operation.
 
-`pcf3` keeps its nine taps, `pcfSoft` keeps its existing comparisons, and only `pcssMedium`/`pcssHigh` consume `shadowAngularRadius` and `maxPenumbraTexels`.
+`pcf3` keeps its nine taps, `pcfSoft` keeps its existing comparisons, and only `pcssMedium`/`pcssHigh` consume `sourceAngle`-derived penumbra radius and `maxPenumbraTexels`.
 
 ### Height fog range check, direct-light units, and temporal visibility
 
-- **Range check (`height-fog-range.dawn.test.ts`)**: When unbounded uniform `VolumetricFog` and exponential `Fog` share an entity, the Deferred screen fog pass starts its integral at `maxDistance` (including off-axis rays) while the volume pass composites near scattering using opaque depth; removing the volume restores the full analytic interval (bounded media, density textures, separate entities, inline Forward, translucent materials, and reflection captures do not reserve a depth interval). For UE 5.9 defaults with extinction scale 1, analytic reference density is `0.002 * Math.LN2 ** 2` m⁻¹ and volumetric extinction is `0.001` m⁻¹. Run `packages/render/src/kernel/__tests__/height-fog-range.dawn.test.ts` in the Dawn project to verify 30/60/120/60/30 m transitions and pure-absorption Beer transmittance.
+- **Range check (`height-fog-range.dawn.test.ts`)**: When unbounded uniform `VolumetricFog` and exponential `Fog` share an entity, the Deferred screen fog pass starts its integral at `maxDistance` (including off-axis rays) while the volume pass composites near scattering using opaque depth; removing the volume restores the full analytic interval (bounded media, density textures, separate entities, inline Forward, translucent materials, and reflection captures do not reserve a depth interval). For default fog parameters with extinction scale 1, analytic reference density is `0.002 * Math.LN2 ** 2` m⁻¹ and volumetric extinction is `0.001` m⁻¹. Run `packages/render/src/kernel/__tests__/height-fog-range.dawn.test.ts` in the Dawn project to verify 30/60/120/60/30 m transitions and pure-absorption Beer transmittance.
 - **Direct-light units**: ECS fog uses normalized Henyey–Greenstein scattering (`irradiance * scattering / 4π` at zero anisotropy) across all sampling modes. Direct kernel callers can set `FroxelVolumetricMediumInput.primaryLightUnits = 'photometric'` for matching behavior; omitting it preserves the earlier direct kernel and Three conventions.
 - **Temporal visibility**: Each resolved fog sample stores the endpoint distance from the camera (clipped by scene depth, medium bounds, and `maxDistance`), accounting for camera motion and translated world origin. Temporal reprojection rejects prior endpoints outside the cell's projected world-space half-diagonal and invalidates history on `Camera.historyVersion` changes. The four passes allocate two extra R32Float textures (8 bytes per resolved pixel combined), managed by the history pool and omitted when fog is unused.
 

@@ -3,7 +3,7 @@ import type {
   KernelSceneSource,
   KernelStandardTextureInput,
   KernelTextureRegionUpdateInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { type TextureAsset, textureFormatBlock } from '@forgeax/engine-types';
 import type { TextureId } from '../handles.js';
 import type { ExternalTextureSyncHostAdapter } from './external-texture-sync.js';

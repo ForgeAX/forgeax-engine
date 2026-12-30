@@ -88,16 +88,16 @@ describe('TemporalHistoryPool per-view XR isolation', () => {
 });
 
 import {
-  computeTsrHistoryUpdateQuota,
-  computeTsrRollingIndexCount,
-  computeTsrTheoricRejectionBlend,
-  packTsrSecondaryAndQualityWord,
+  computeTemporalUpscalerHistoryUpdateQuota,
+  computeTemporalUpscalerRollingIndexCount,
+  computeTemporalUpscalerTheoricRejectionBlend,
+  packTemporalUpscalerSecondaryAndQualityWord,
   resolveEffectiveSpatialAaQuality,
-  resolveTsrEffectiveHistoryScale,
-  selectTsrResurrectionRollingFrame,
+  resolveTemporalUpscalerEffectiveHistoryScale,
+  selectTemporalUpscalerResurrectionRollingFrame,
   spatialAaQualityToIterations,
-  unpackTsrSecondaryAndQualityWord,
-} from '../pipeline/features/tsr-feature.js';
+  unpackTemporalUpscalerSecondaryAndQualityWord,
+} from '../pipeline/features/temporal-upscaler-feature.js';
 
 describe('Stage 23.4 + Review 23.3 batch-scoped temporal commit & rolling resurrection selector', () => {
   it('scopes advanceFrame and discardTouched to touchEpoch/viewKey so failed view A cannot be committed by view B', () => {
@@ -115,22 +115,22 @@ describe('Stage 23.4 + Review 23.3 batch-scoped temporal commit & rolling resurr
 
     // Epoch A1: view-a acquires and fails pre-submit
     const epochA1 = pool.beginTouchEpoch();
-    const a1 = pool.acquire('tsr.color', desc, 'view-a').unwrap();
+    const a1 = pool.acquire('temporalUpscaler.color', desc, 'view-a').unwrap();
     expect(a1.historyValid).toBe(false);
     const a1ReadBefore = a1.read;
     const a1WriteBefore = a1.write;
 
     // Epoch B1: view-b acquires and commits exclusively for epoch B1 / view-b
     const epochB1 = pool.beginTouchEpoch();
-    const b1 = pool.acquire('tsr.color', desc, 'view-b').unwrap();
+    const b1 = pool.acquire('temporalUpscaler.color', desc, 'view-b').unwrap();
     pool.advanceFrame({ epochs: [epochB1], viewKeys: ['view-b'] });
 
     // view-b advanced, while view-a MUST remain unseeded and unflipped!
-    expect(pool.peek('tsr.color', 'view-b')?.historyValid).toBe(true);
-    expect(pool.peek('tsr.color', 'view-b')?.read).toBe(b1.write);
-    expect(pool.peek('tsr.color', 'view-a')?.historyValid).toBe(false);
-    expect(pool.peek('tsr.color', 'view-a')?.read).toBe(a1ReadBefore);
-    expect(pool.peek('tsr.color', 'view-a')?.write).toBe(a1WriteBefore);
+    expect(pool.peek('temporalUpscaler.color', 'view-b')?.historyValid).toBe(true);
+    expect(pool.peek('temporalUpscaler.color', 'view-b')?.read).toBe(b1.write);
+    expect(pool.peek('temporalUpscaler.color', 'view-a')?.historyValid).toBe(false);
+    expect(pool.peek('temporalUpscaler.color', 'view-a')?.read).toBe(a1ReadBefore);
+    expect(pool.peek('temporalUpscaler.color', 'view-a')?.write).toBe(a1WriteBefore);
 
     // Discard failed epoch A1 explicitly
     pool.discardPendingFrame({ epochs: [epochA1], viewKeys: ['view-a'] });
@@ -139,16 +139,16 @@ describe('Stage 23.4 + Review 23.3 batch-scoped temporal commit & rolling resurr
 
     // Retry view-a in epoch A2 -> succeeds cleanly
     const epochA2 = pool.beginTouchEpoch();
-    const a2 = pool.acquire('tsr.color', desc, 'view-a').unwrap();
+    const a2 = pool.acquire('temporalUpscaler.color', desc, 'view-a').unwrap();
     expect(a2.historyValid).toBe(false);
     expect(a2.write).toBe(a1WriteBefore);
     pool.advanceFrame({ epochs: [epochA2], viewKeys: ['view-a'] });
-    expect(pool.peek('tsr.color', 'view-a')?.historyValid).toBe(true);
-    expect(pool.peek('tsr.color', 'view-a')?.read).toBe(a1WriteBefore);
+    expect(pool.peek('temporalUpscaler.color', 'view-a')?.historyValid).toBe(true);
+    expect(pool.peek('temporalUpscaler.color', 'view-a')?.read).toBe(a1WriteBefore);
   });
 
   it('matches the 2-slot rolling resurrection selector from F0 through F95 without F93 read/write slot collision', () => {
-    expect(computeTsrRollingIndexCount(31)).toBe(62);
+    expect(computeTemporalUpscalerRollingIndexCount(31)).toBe(62);
     const slots = [
       {
         guideTex: undefined,
@@ -200,7 +200,7 @@ describe('Stage 23.4 + Review 23.3 batch-scoped temporal commit & rolling resurr
 
     for (let f = 0; f <= 95; f++) {
       const reset = f === 0;
-      const sel = selectTsrResurrectionRollingFrame({
+      const sel = selectTemporalUpscalerResurrectionRollingFrame({
         enabled: true,
         reset,
         skipTemporal: false,
@@ -264,7 +264,7 @@ describe('Stage 23.4 + Review 23.3 batch-scoped temporal commit & rolling resurr
   });
 
   it('computes Stage 23.4 quota (N, h, clamp, invVel, rejectionFactor=0.875) for r=1 vs r=2 decoupled from s and enforces pre-allocation downgrades', () => {
-    const q1 = computeTsrHistoryUpdateQuota(1920, 1920, 16);
+    const q1 = computeTemporalUpscalerHistoryUpdateQuota(1920, 1920, 16);
     expect(q1.actualHistoryRatio).toBe(1);
     expect(q1.sampleCountN).toBe(16);
     expect(q1.hysteresisH).toBe(0.0625);
@@ -272,7 +272,7 @@ describe('Stage 23.4 + Review 23.3 batch-scoped temporal commit & rolling resurr
     expect(q1.invVelocityThreshold).toBe(1.0);
     expect(q1.rejectionFactor).toBe(0.875);
 
-    const q2 = computeTsrHistoryUpdateQuota(3840, 1920, 16);
+    const q2 = computeTemporalUpscalerHistoryUpdateQuota(3840, 1920, 16);
     expect(q2.actualHistoryRatio).toBe(2);
     expect(q2.sampleCountN).toBe(4);
     expect(q2.hysteresisH).toBe(0.25);
@@ -280,10 +280,10 @@ describe('Stage 23.4 + Review 23.3 batch-scoped temporal commit & rolling resurr
     expect(q2.invVelocityThreshold).toBe(0.5);
     expect(q2.rejectionFactor).toBe(0.875);
 
-    expect(computeTsrTheoricRejectionBlend(960, 1920, 16)).toBeCloseTo(1 / 65, 8);
-    expect(computeTsrTheoricRejectionBlend(1920, 1920, 16)).toBeCloseTo(1 / 17, 8);
+    expect(computeTemporalUpscalerTheoricRejectionBlend(960, 1920, 16)).toBeCloseTo(1 / 65, 8);
+    expect(computeTemporalUpscalerTheoricRejectionBlend(1920, 1920, 16)).toBeCloseTo(1 / 17, 8);
 
-    const dimDown = resolveTsrEffectiveHistoryScale({
+    const dimDown = resolveTemporalUpscalerEffectiveHistoryScale({
       outputWidth: 4096,
       outputHeight: 2160,
       inputWidth: 2048,
@@ -304,7 +304,7 @@ describe('Stage 23.4 + Review 23.3 batch-scoped temporal commit & rolling resurr
       downgradeReason: 'max-texture-dimension-exceeded',
     });
 
-    const memDown = resolveTsrEffectiveHistoryScale({
+    const memDown = resolveTemporalUpscalerEffectiveHistoryScale({
       outputWidth: 1920,
       outputHeight: 1080,
       inputWidth: 1920,
@@ -324,7 +324,7 @@ describe('Stage 23.4 + Review 23.3 batch-scoped temporal commit & rolling resurr
       downgradeReason: 'max-history-budget-exceeded',
     });
 
-    const singleDown = resolveTsrEffectiveHistoryScale({
+    const singleDown = resolveTemporalUpscalerEffectiveHistoryScale({
       outputWidth: 1920,
       outputHeight: 1080,
       inputWidth: 1920,
@@ -348,8 +348,8 @@ describe('Stage 23.4 + Review 23.3 batch-scoped temporal commit & rolling resurr
     expect(spatialAaQualityToIterations(resolveEffectiveSpatialAaQuality('high', 1))).toBe(3);
     expect(spatialAaQualityToIterations(resolveEffectiveSpatialAaQuality('epic', 2))).toBe(8);
 
-    const packed = packTsrSecondaryAndQualityWord(true, 'high', 1, 16);
-    expect(unpackTsrSecondaryAndQualityWord(packed)).toEqual({
+    const packed = packTemporalUpscalerSecondaryAndQualityWord(true, 'high', 1, 16);
+    expect(unpackTemporalUpscalerSecondaryAndQualityWord(packed)).toEqual({
       hasSecondary: true,
       updateQuality: 'high',
       spatialAaQuality: 1,
@@ -369,59 +369,59 @@ describe('Review 23.4 Part 0.3: staged resize commit isolation & scopedKey delet
 
     // 1. Seed both main and secondary view at 64x64
     const ep0 = pool.beginTouchEpoch();
-    pool.acquire('tsr.color', d64, 'main').unwrap();
-    pool.acquire('tsr.color', d64, 'camera:2').unwrap();
+    pool.acquire('temporalUpscaler.color', d64, 'main').unwrap();
+    pool.acquire('temporalUpscaler.color', d64, 'camera:2').unwrap();
     pool.advanceFrame({ epochs: [ep0] });
-    const mainCommittedRead = pool.peek('tsr.color', 'main')?.read;
-    const secCommittedRead = pool.peek('tsr.color', 'camera:2')?.read;
-    expect(pool.peek('tsr.color', 'main')?.historyValid).toBe(true);
-    expect(pool.peek('tsr.color', 'camera:2')?.historyValid).toBe(true);
+    const mainCommittedRead = pool.peek('temporalUpscaler.color', 'main')?.read;
+    const secCommittedRead = pool.peek('temporalUpscaler.color', 'camera:2')?.read;
+    expect(pool.peek('temporalUpscaler.color', 'main')?.historyValid).toBe(true);
+    expect(pool.peek('temporalUpscaler.color', 'camera:2')?.historyValid).toBe(true);
 
     // Non-main view resizes (unseeded replacement path after invalidation AND committed staged path) -> main view MUST stay intact!
-    pool.invalidate('tsr.color', 'camera:2');
+    pool.invalidate('temporalUpscaler.color', 'camera:2');
     const ep1 = pool.beginTouchEpoch();
-    pool.acquire('tsr.color', d48, 'camera:2').unwrap();
+    pool.acquire('temporalUpscaler.color', d48, 'camera:2').unwrap();
     pool.advanceFrame({ epochs: [ep1], viewKeys: ['camera:2'] });
-    expect(pool.peek('tsr.color', 'main')?.read).toBe(mainCommittedRead);
-    expect(pool.peek('tsr.color', 'main')?.historyValid).toBe(true);
-    expect(pool.peek('tsr.color', 'camera:2')?.width).toBe(48);
-    expect(secCommittedRead).not.toBe(pool.peek('tsr.color', 'camera:2')?.read);
+    expect(pool.peek('temporalUpscaler.color', 'main')?.read).toBe(mainCommittedRead);
+    expect(pool.peek('temporalUpscaler.color', 'main')?.historyValid).toBe(true);
+    expect(pool.peek('temporalUpscaler.color', 'camera:2')?.width).toBe(48);
+    expect(secCommittedRead).not.toBe(pool.peek('temporalUpscaler.color', 'camera:2')?.read);
 
     // 2. Failed/discarded resize on main view (64 -> 48 discarded -> retry 64):
     const liveBeforeDiscard = created.length - destroyed.length;
     const epFail = pool.beginTouchEpoch();
-    const staged48 = pool.acquire('tsr.color', d48, 'main').unwrap();
+    const staged48 = pool.acquire('temporalUpscaler.color', d48, 'main').unwrap();
     expect(staged48.historyValid).toBe(false);
     expect(staged48.width).toBe(48);
     // Repeated uncommitted resize to 32 replaces prior staged pair -> peak stays <= +2 textures (1 staged pair)!
-    const staged32 = pool.acquire('tsr.color', d32, 'main').unwrap();
+    const staged32 = pool.acquire('temporalUpscaler.color', d32, 'main').unwrap();
     expect(staged32.width).toBe(32);
     expect(created.length - destroyed.length).toBe(liveBeforeDiscard + 2);
 
     pool.discardPendingFrame({ epochs: [epFail], viewKeys: ['main'] });
     expect(created.length - destroyed.length).toBe(liveBeforeDiscard);
-    expect(pool.peek('tsr.color', 'main')?.width).toBe(64);
-    expect(pool.peek('tsr.color', 'main')?.historyValid).toBe(true);
-    expect(pool.peek('tsr.color', 'main')?.read).toBe(mainCommittedRead);
+    expect(pool.peek('temporalUpscaler.color', 'main')?.width).toBe(64);
+    expect(pool.peek('temporalUpscaler.color', 'main')?.historyValid).toBe(true);
+    expect(pool.peek('temporalUpscaler.color', 'main')?.read).toBe(mainCommittedRead);
 
     // 3. skipTemporal resize (touch=false) settles cleanly on advanceFrame without clobbering committed 64x64 history:
     const epSkip = pool.beginTouchEpoch();
-    const skip48 = pool.acquire('tsr.color', d48, 'main', false).unwrap();
+    const skip48 = pool.acquire('temporalUpscaler.color', d48, 'main', false).unwrap();
     expect(skip48.width).toBe(48);
     expect(created.length - destroyed.length).toBe(liveBeforeDiscard + 2);
     pool.advanceFrame({ epochs: [epSkip], viewKeys: ['main'] });
     expect(created.length - destroyed.length).toBe(liveBeforeDiscard);
-    expect(pool.peek('tsr.color', 'main')?.width).toBe(64);
-    expect(pool.peek('tsr.color', 'main')?.historyValid).toBe(true);
-    expect(pool.peek('tsr.color', 'main')?.read).toBe(mainCommittedRead);
+    expect(pool.peek('temporalUpscaler.color', 'main')?.width).toBe(64);
+    expect(pool.peek('temporalUpscaler.color', 'main')?.historyValid).toBe(true);
+    expect(pool.peek('temporalUpscaler.color', 'main')?.read).toBe(mainCommittedRead);
 
     // 4. Committed resize promotes staged pair, makes write->read, and reclaims old 64x64 pair:
     const epCommit = pool.beginTouchEpoch();
-    const commit48 = pool.acquire('tsr.color', d48, 'main').unwrap();
+    const commit48 = pool.acquire('temporalUpscaler.color', d48, 'main').unwrap();
     pool.advanceFrame({ epochs: [epCommit], viewKeys: ['main'] });
     expect(created.length - destroyed.length).toBe(liveBeforeDiscard);
-    expect(pool.peek('tsr.color', 'main')?.width).toBe(48);
-    expect(pool.peek('tsr.color', 'main')?.historyValid).toBe(true);
-    expect(pool.peek('tsr.color', 'main')?.read).toBe(commit48.write);
+    expect(pool.peek('temporalUpscaler.color', 'main')?.width).toBe(48);
+    expect(pool.peek('temporalUpscaler.color', 'main')?.historyValid).toBe(true);
+    expect(pool.peek('temporalUpscaler.color', 'main')?.read).toBe(commit48.write);
   });
 });

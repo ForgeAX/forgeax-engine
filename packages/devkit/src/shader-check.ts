@@ -65,6 +65,23 @@ export async function shaderCheckCommand(
       return { ok: false, error: commandError(cause, 'shader-check-failed') };
     }
   }
+  const { checkProjectInlineWgsl } = await import('./inline-wgsl-check.js');
+  const inlineWgsl = await checkProjectInlineWgsl(facts.value);
+  if (inlineWgsl.failures.length > 0) {
+    return failCommand(
+      'project-inline-wgsl-invalid',
+      'every inline surfaceWgsl and GpuTextures.bakePbr WGSL snippet to pass offline Naga validation',
+      inlineWgsl.failures
+        .slice(0, 3)
+        .map((f) => `${f.file}:${f.line} (${f.kind}): ${f.hint}`)
+        .join(' | '),
+      {
+        checked: inlineWgsl.checked,
+        skippedDynamic: inlineWgsl.skippedDynamic,
+        failures: inlineWgsl.failures,
+      },
+    );
+  }
   const temporary = await mkdtemp(resolve(tmpdir(), 'forgeax-shader-check-'));
   const previous = process.cwd();
   try {
@@ -79,7 +96,18 @@ export async function shaderCheckCommand(
         write: true,
       },
     });
-    return { ok: true, value: { root: facts.value.root, path: null, scope: 'project' } };
+    return {
+      ok: true,
+      value: {
+        root: facts.value.root,
+        path: null,
+        scope: 'project',
+        inlineWgsl: {
+          checked: inlineWgsl.checked,
+          skippedDynamic: inlineWgsl.skippedDynamic,
+        },
+      },
+    };
   } catch (cause) {
     return { ok: false, error: commandError(cause, 'shader-check-failed') };
   } finally {

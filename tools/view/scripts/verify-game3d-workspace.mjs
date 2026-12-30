@@ -228,6 +228,11 @@ try {
   assert.ok(inspected.components.some(component => component.name === 'Transform'));
   const details = page.getByTestId('insp-entity-body');
   await details.getByTestId('insp-component-list').waitFor();
+  const internalToggle = details.getByTestId('insp-toggle-internal-ecs');
+  if (await internalToggle.count()) {
+    assert.ok(await details.getByTestId('insp-component-list').locator('button').count() < inspected.components.length);
+    await internalToggle.click();
+  }
   assert.equal(await details.getByTestId('insp-component-list').locator('button').count(), inspected.components.length);
   assert.equal(await details.getByTestId('insp-group-common').getAttribute('aria-checked'), 'true');
   const sceneSelection = await workspace.getState().then(state => state.sceneSelection);

@@ -721,7 +721,7 @@ async function populateSanctumWorld() {
     .spawn(
       { component: Name, data: { value: 'Canyon Atmosphere' } },
       { component: Transform, data: { pos: [0, 0, 0], quat: [0, 0, 0, 1], scale: [1, 1, 1] } },
-      { component: Atmosphere, data: { backgroundOnly: false } },
+      { component: Atmosphere, data: {} },
     )
     .unwrap();
   world

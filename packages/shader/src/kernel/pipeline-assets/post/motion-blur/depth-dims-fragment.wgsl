@@ -1,11 +1,13 @@
 
-__FX_TPL_0__
 @group(0) @binding(0) var<uniform> u_mb: MotionBlurUniform;
 @group(0) @binding(1) var t_color: texture_2d<f32>;
-@group(0) @binding(2) var t_depth: __FX_TPL_1__;
+#ifdef MSAA_DEPTH
+@group(0) @binding(2) var t_depth: texture_depth_multisampled_2d;
+#else
+@group(0) @binding(2) var t_depth: texture_depth_2d;
+#endif
 @group(0) @binding(3) var s_lin: sampler;
 @group(0) @binding(4) var t_neighbor_max: texture_2d<f32>;
-__FX_TPL_2__
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
@@ -24,7 +26,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return center;
   }
 
-  let d_dims = __FX_TPL_3__;
+#ifdef MSAA_DEPTH
+  let d_dims = vec2<i32>(textureDimensions(t_depth));
+#else
+  let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
+#endif
   let center_depth = load_depth(in.uv, d_dims);
   let center_lin = linearize_reverse_z(center_depth);
   let own_vel = compute_pixel_velocity(in.uv, center_depth, center_lin, camera_moving, tile_mask);

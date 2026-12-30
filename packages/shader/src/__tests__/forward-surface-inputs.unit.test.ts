@@ -14,31 +14,31 @@ import { WGSL_FORWARD_SCREEN_SHADOW_RECEIVER } from '../kernel/forward-screen-sh
 import { buildKernelUniformPbrOitWgsl } from '../kernel/oit-pbr-wgsl.js';
 import { PIPELINE_WGSL_ASSETS } from '../kernel/pipeline-wgsl-assets.js';
 import { KERNEL_VIEW_FLAG_IS_ORTHO } from '../kernel/shared-pbr-wgsl.js';
-import { SubmittedSkyIrradiance } from '../kernel-srp/features/atmosphere-sky-feature.js';
-import type { KernelGraphTextureHandle } from '../kernel-srp/kernel-interfaces.js';
-import type { BufferId, TextureId } from '../kernel-srp/kernel-primitives.js';
+import { SubmittedSkyIrradiance } from '../kernel-frame/features/atmosphere-sky-feature.js';
+import type { KernelGraphTextureHandle } from '../kernel-frame/kernel-interfaces.js';
+import type { BufferId, TextureId } from '../kernel-frame/kernel-primitives.js';
 
-import { KernelViewUniform, writeKernelMaterialUniform } from '../kernel-srp/shared-shaders.js';
+import { KernelViewUniform, writeKernelMaterialUniform } from '../kernel-frame/shared-shaders.js';
 import {
   FALLBACK_SCENE_PCSS_OFFSET,
   FALLBACK_SCENE_UBO_FLOATS,
   fallbackUsesPrefilteredPerspective,
   packFallbackSceneUniform,
-} from '../kernel-srp/standard-fallback-uniforms.js';
-import { resolveUniformPbrFeatureFlags } from '../kernel-srp/standard-graph-passes.js';
-import { buildStandardMaterial4BglWgsl } from '../kernel-srp/standard-material-shader.js';
+} from '../kernel-frame/standard-fallback-uniforms.js';
+import { resolveUniformPbrFeatureFlags } from '../kernel-frame/standard-graph-passes.js';
+import { buildStandardMaterial4BglWgsl } from '../kernel-frame/standard-material-shader.js';
 import {
   encodeStandardViewRenderFlags,
   isSimpleMobileView,
   mobileCsmInvTransition,
   packAtmosphereAerialUniform,
   packMaterialParams,
-} from '../kernel-srp/standard-renderer-helpers.js';
-import { getCachedUniformPbrBgl } from '../kernel-srp/standard-renderer-resources.js';
+} from '../kernel-frame/standard-renderer-helpers.js';
+import { getCachedUniformPbrBgl } from '../kernel-frame/standard-renderer-resources.js';
 import type {
   KernelStandardCameraInput,
   KernelStandardPipelineFrame,
-} from '../kernel-srp/types.js';
+} from '../kernel-frame/types.js';
 
 const opaque = { noDiscard: true, standardPbrOnly: true, passShadowFilter: true, textureMask: 1 };
 const code = buildKernel4BglPbrWgsl(opaque);
@@ -175,7 +175,7 @@ describe('Forward surface inputs', () => {
       expect(source).toContain('u_view.ssr_proj_meta.w > 0.5');
       expect(source).toContain('eval_scene_reflection_probes(in.world_pos');
       expect(source).toContain('let planar_refl = samplePlanarReflection(');
-      if (!noDiscard) expect(source).toContain('|| (_lumen_tr_ssr &&');
+      if (!noDiscard) expect(source).toContain('|| (_dynamic_gi_tr_ssr &&');
       const dynamic = buildKernel4BglPbrWgsl({ ...opaque, noDiscard, passShadowFilter: false });
       expect(dynamic).not.toContain('fx_pass_variant');
       expect(dynamic).toContain('u_view.ssr_params.x > 0.5');
@@ -608,16 +608,16 @@ describe('Forward surface inputs', () => {
     expect(flag({ position, viewProj: perspective, projection: 'orthographic' })).toBe(true);
   });
   it('omits translucent lighting only when the entry declares an opaque surface', () => {
-    expect(code).not.toContain('kernel_sample_lumen_translucency_gi');
-    expect(code).not.toContain('_lumen_tr_ssr');
+    expect(code).not.toContain('kernel_sample_dynamic_gi_translucency_gi');
+    expect(code).not.toContain('_dynamic_gi_tr_ssr');
     expect(code).toContain('ao = min(ao, textureLoad(t_ssao_mask');
     expect(code).toContain('let raw_ssr = kernel_trace_inline_ssr(');
     const stripped = stripUnsupportedForwardExtrasWgsl(code);
     expect(stripped).not.toContain('kernel_trace_inline_ssr(');
     expect(stripped).not.toContain('t_ssao_mask');
     const mixed = buildKernel4BglPbrWgsl({ ...opaque, noDiscard: false });
-    expect(mixed).toContain('_lumen_tr_gi = kernel_sample_lumen_translucency_gi(');
-    expect(mixed).toContain('let _lumen_tr_ssr = (is_transparent || _curr_frame_ssr)');
+    expect(mixed).toContain('_dynamic_gi_tr_gi = kernel_sample_dynamic_gi_translucency_gi(');
+    expect(mixed).toContain('let _dynamic_gi_tr_ssr = (is_transparent || _curr_frame_ssr)');
     expect(mixed).toContain(
       'let _curr_frame_ssr = (u_view.subsurface_profile_meta.w & 32u) != 0u;',
     );

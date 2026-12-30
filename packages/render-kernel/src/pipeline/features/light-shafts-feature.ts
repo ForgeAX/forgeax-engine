@@ -1,12 +1,3 @@
-export type {
-  LightShaftBloomKernelFeatureHandle,
-  LightShaftBloomKernelFeatureOptions,
-  LightShaftBloomLight,
-  LightShaftBloomRuntimeParams,
-  LightShaftOcclusionKernelFeatureHandle,
-  LightShaftOcclusionKernelFeatureOptions,
-  LightShaftOcclusionRuntimeParams,
-} from '@forgeax/engine-shader/kernel-srp';
 export {
   createLightShaftBloomKernelFeature,
   createLightShaftOcclusionKernelFeature,
@@ -23,4 +14,13 @@ export {
   resolveLightShaftBlurFraction,
   resolveLightShaftEffectiveDirection,
   resolveLightShaftOcclusionFormat,
-} from '@forgeax/engine-shader/srp-light-shafts';
+} from '@forgeax/engine-shader/feature-light-shafts';
+export type {
+  LightShaftBloomKernelFeatureHandle,
+  LightShaftBloomKernelFeatureOptions,
+  LightShaftBloomLight,
+  LightShaftBloomRuntimeParams,
+  LightShaftOcclusionKernelFeatureHandle,
+  LightShaftOcclusionKernelFeatureOptions,
+  LightShaftOcclusionRuntimeParams,
+} from '@forgeax/engine-shader/kernel-frame';

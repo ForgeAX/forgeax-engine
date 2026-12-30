@@ -53,4 +53,4 @@ export {
   type SlabSkinJointBindingInput,
   UPSERT_RECORD_WORDS,
   type UpsertObjectInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';

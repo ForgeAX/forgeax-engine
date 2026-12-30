@@ -22,10 +22,7 @@ members = [
     "tests/blitz-tests",
     "examples/counter",
     "examples/transparent",
-    "examples/seven_guis",
-    "examples/todomvc",
     "examples/wgpu_texture",
-    "examples/wasm_hello",
 ]
 exclude = ["sites", "vendor/stylo"]
 resolver = "2"

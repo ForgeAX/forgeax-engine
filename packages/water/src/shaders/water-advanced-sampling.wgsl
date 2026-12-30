@@ -1,9 +1,6 @@
-// SI-metric (m, m/s) & ForgeaX RH Y-up implementation of WaterAdvanced & OceanFFT sampling:
-//   BracketAngle, BracketValue, CalculateUV, ComputeMipLevel, Compute3Phases, Compute2Phases,
-//   AdvectionInterpolation2, AdvectionInterpolation3)
-//   (@ 0x2cf71 PulseLength = 1.0 s, @ 0x2d8ab BracketAngleDelta = 5.0 deg, @ 0x2d9f0 BracketMagnitudeDelta = 50.0 cm/s -> 0.50 m/s)
-//   (@ 0x54c5 LowVelocityWaveScale = 0.10, @ 0x5cef WaveAttenMax = 200.0 cm/s -> 2.00 m/s, @ 0x76d4 Bracketing = true, @ 0x792a ThreePhase = true)
-//   (ScratchModule005 @ 0x24f6b1: OceanDomainSize = 150.0 cm -> 1.50 m, PostSimulate mipmapped rgba16float OceanNormalRT)
+// SI-metric (m, m/s) & ForgeaX RH Y-up flow-advected spectral ocean normal patch sampling:
+// 2x2 direction/magnitude velocity bracketing, explicit-derivative seamless mip selection,
+// and 2-phase / 3-phase flow advection over periodic mipmapped rgba16float OceanNormalRT.
 #define_import_path forgeax_material::water_advanced_sampling
 
 #import forgeax_material::parameters::{waterOceanPatchTexture}
@@ -11,11 +8,11 @@
 
 const WATER_ADVANCED_PI: f32 = 3.141592653589793;
 const WATER_ADVANCED_TWO_PI: f32 = 6.283185307179586;
-// Grid2D_OceanPatch ScratchModule005 (@ 0x24f6b1, 0x2cbc3d): OceanDomainSize = 150.0 cm -> 1.50 m
+// Default tiling domain length (m) for the spectral ocean normal patch texture.
 const WATER_OCEAN_PATCH_DEFAULT_DOMAIN_SIZE_M: f32 = 1.50;
-// WaterAdvanced:132-133, 154-156: PseudoRandom * 1024.0 (dimensionless UV space) / 10.24 m (SI meter space)
+// Dimensionless UV-space cycle jitter multiplier to decorrelate successive advection pulses.
 const WATER_ADVECTION_RANDOM_CYCLE_UV_SCALE: f32 = 1024.0;
-// MF_ShallowWaterRiver (@ 0x2cf71, 0x2d8ab, 0x2d9f0) & SW_Water_Material_River (@ 0x54c5..0x6033)
+// Default flow-advection pulse, velocity-bracketing, and low-speed wave attenuation parameters.
 const WATER_ADVECTION_PULSE_LENGTH_SECONDS: f32 = 1.0;
 const WATER_ADVECTION_BRACKET_ANGLE_DELTA_DEG: f32 = 5.0;
 const WATER_ADVECTION_BRACKET_MAGNITUDE_DELTA_MPS: f32 = 0.50;
@@ -68,15 +65,15 @@ fn waterAdvancedFracScalar(v: f32) -> f32 {
   return v - floor(v);
 }
 
-// ForgeaX PseudoRandom (Engine/Shaders/Private/Random:16-22)
-fn pseudoRandomUe(xy: vec2<f32>) -> f32 {
+// Deterministic 2D hash in [0, 1) used to decorrelate advection phase cycles.
+fn waterAdvectionHash2D(xy: vec2<f32>) -> f32 {
   let pos = waterAdvancedFracVec(xy / 128.0) * 128.0 + vec2<f32>(-64.340622, -72.465622);
   return waterAdvancedFracScalar(
     dot(pos.xyx * pos.xyy, vec3<f32>(20.390625, 60.703125, 2.4281209)),
   );
 }
 
-// ForgeaX BracketAngle (WaterAdvanced:11-42)
+// Quantizes flow direction into adjacent angular brackets separated by bracketAngleDeltaDegrees.
 fn bracketAngle(velocity: vec2<f32>, bracketAngleDeltaDegrees: f32) -> BracketAngleResult {
   let velLenSq = dot(velocity, velocity);
   if (velLenSq <= 1.0e-12) {
@@ -108,7 +105,7 @@ fn bracketAngle(velocity: vec2<f32>, bracketAngleDeltaDegrees: f32) -> BracketAn
   return BracketAngleResult(dir, dir, 0.0);
 }
 
-// ForgeaX BracketValue (WaterAdvanced:45-61)
+// Quantizes flow speed magnitude into adjacent intervals of size bracketMagnitudeDelta.
 fn bracketValue(value: f32, bracketMagnitudeDelta: f32) -> BracketValueResult {
   if (bracketMagnitudeDelta > 1.0e-5) {
     let fractional = waterAdvancedFmod(value, bracketMagnitudeDelta);
@@ -120,7 +117,7 @@ fn bracketValue(value: f32, bracketMagnitudeDelta: f32) -> BracketValueResult {
   return BracketValueResult(value, value, 0.0);
 }
 
-// Explicit-derivative form of ComputeMipLevel (WaterAdvanced:77-87), callable in any control flow.
+// Explicit-derivative mip-level selection, safe to evaluate inside non-uniform control flow.
 fn computeAdvectedMipLevelFromDerivatives(
   duvDx: vec2<f32>,
   duvDy: vec2<f32>,
@@ -133,7 +130,7 @@ fn computeAdvectedMipLevelFromDerivatives(
   return 0.5 * log2(max(maxLengthSquared, 1.0e-8));
 }
 
-// ForgeaX Compute3Phases (WaterAdvanced:89-113)
+// Three-phase Hann-windowed advection timing (120-degree phase spacing, sum of weights = 1).
 fn computeTriplePhases(pulseLengthSeconds: f32, timeSeconds: f32) -> AdvectionPhasesTriple {
   let safePulse = max(pulseLengthSeconds, 1.0e-5);
   let timeScale = WATER_ADVANCED_TWO_PI / safePulse;
@@ -171,7 +168,7 @@ fn computeTriplePhases(pulseLengthSeconds: f32, timeSeconds: f32) -> AdvectionPh
   );
 }
 
-// ForgeaX Compute2Phases (WaterAdvanced:115-126)
+// Two-phase triangle-windowed advection timing (180-degree phase spacing).
 fn computeDualPhases(pulseLengthSeconds: f32, timeSeconds: f32) -> AdvectionPhasesPair {
   let safePulse = max(pulseLengthSeconds, 1.0e-5);
   let halfPulse = 0.5 * safePulse;
@@ -192,7 +189,7 @@ fn bilinearLoadWrappedMip(tex: texture_2d<f32>, wrappedUv: vec2<f32>, mipLevel: 
   let baseCoord = vec2<i32>(floor(texelCoord));
   let fracWeight = texelCoord - floor(texelCoord);
 
-  // Periodic wrap matching TA_Wrap on Grid2D_OceanPatch OceanNormalRT
+  // Periodic wrap for seamless tiling over OceanNormalRT
   let coordNW = ((baseCoord % dimsI) + dimsI) % dimsI;
   let coordNE = (((baseCoord + vec2<i32>(1, 0)) % dimsI) + dimsI) % dimsI;
   let coordSW = (((baseCoord + vec2<i32>(0, 1)) % dimsI) + dimsI) % dimsI;
@@ -233,8 +230,8 @@ fn advectionInterpolationDualInternal(
   cycleCount: vec2<f32>,
   randomCycleOffsetScale: f32,
 ) -> vec4<f32> {
-  let offsetRandX = pseudoRandomUe(vec2<f32>(cycleCount.x, 0.0)) * randomCycleOffsetScale;
-  let offsetRandY = pseudoRandomUe(vec2<f32>(cycleCount.y, 0.0)) * randomCycleOffsetScale;
+  let offsetRandX = waterAdvectionHash2D(vec2<f32>(cycleCount.x, 0.0)) * randomCycleOffsetScale;
+  let offsetRandY = waterAdvectionHash2D(vec2<f32>(cycleCount.y, 0.0)) * randomCycleOffsetScale;
 
   let advectedFirst = uv - velocity * timeFirst + vec2<f32>(offsetRandX, offsetRandX);
   let advectedSecond = uv - velocity * timeSecond + vec2<f32>(offsetRandY, offsetRandY);
@@ -247,7 +244,7 @@ fn advectionInterpolationDualInternal(
   return mix(sampleFirst, sampleSecond, lerpV);
 }
 
-// ForgeaX AdvectionInterpolation2 (WaterAdvanced:128-148)
+// Two-phase flow-advected texture sampling with per-cycle UV jitter.
 fn advectionInterpolationDual(
   uv: vec2<f32>,
   velocity: vec2<f32>,
@@ -288,9 +285,9 @@ fn advectionInterpolationTripleInternal(
   cycleCount: vec3<f32>,
   randomCycleOffsetScale: f32,
 ) -> vec4<f32> {
-  let offsetRandX = pseudoRandomUe(vec2<f32>(cycleCount.x, 0.0)) * randomCycleOffsetScale;
-  let offsetRandY = pseudoRandomUe(vec2<f32>(cycleCount.y, 0.0)) * randomCycleOffsetScale;
-  let offsetRandZ = pseudoRandomUe(vec2<f32>(cycleCount.z, 0.0)) * randomCycleOffsetScale;
+  let offsetRandX = waterAdvectionHash2D(vec2<f32>(cycleCount.x, 0.0)) * randomCycleOffsetScale;
+  let offsetRandY = waterAdvectionHash2D(vec2<f32>(cycleCount.y, 0.0)) * randomCycleOffsetScale;
+  let offsetRandZ = waterAdvectionHash2D(vec2<f32>(cycleCount.z, 0.0)) * randomCycleOffsetScale;
 
   let advectedFirst = uv - velocity * timeFirst + vec2<f32>(offsetRandX, offsetRandX);
   let advectedSecond = uv - velocity * timeSecond + vec2<f32>(offsetRandY, offsetRandY);
@@ -306,7 +303,7 @@ fn advectionInterpolationTripleInternal(
   return sampleFirst * lerpFirst + sampleSecond * lerpSecond + sampleThird * lerpThird;
 }
 
-// ForgeaX AdvectionInterpolation3 (WaterAdvanced:150-174)
+// Three-phase flow-advected texture sampling with per-cycle UV jitter.
 fn advectionInterpolationTriple(
   uv: vec2<f32>,
   velocity: vec2<f32>,
@@ -348,9 +345,9 @@ fn unpackOceanPatchStoredSample(stored: vec4<f32>, normalScale: f32) -> vec4<f32
   return vec4<f32>(nYUp.x, nYUp.z, nYUp.y, heightM);
 }
 
-// ForgeaX MF_TextureAdvection + MF_ShallowWaterRiver + SW_Water_Material_River:
-// Projects river/fluid flow into the surface tangent plane, applies 2x2 angle/magnitude bracketing,
-// evaluates seamless mip levels from continuous derivatives, and blends 3-phase (or 2-phase) advected OceanNormalRT taps.
+// Flow-advected spectral ocean normal sampling:
+// Projects horizontal flow into the local water tangent plane, applies 2x2 angle/magnitude bracketing,
+// evaluates seamless mip levels from continuous derivatives, and blends 3-phase (or 2-phase) OceanNormalRT taps.
 fn evaluateAdvectedOceanPatchSample(
   positionXZ: vec2<f32>,
   flowVelocityXZ: vec2<f32>,
@@ -383,7 +380,7 @@ fn evaluateAdvectedOceanPatchSample(
     baseDims,
   );
 
-  // Project horizontal flow velocity onto the local water surface plane (MF_TextureAdvection VelocityInPlane).
+  // Project horizontal flow velocity onto the local water surface plane.
   let vel3D = vec3<f32>(flowVelocityXZ.x, 0.0, flowVelocityXZ.y);
   let projectedVel3D = vel3D - surfaceNormalYUp * dot(vel3D, surfaceNormalYUp);
   let velInPlaneXZ = projectedVel3D.xz;
@@ -399,8 +396,7 @@ fn evaluateAdvectedOceanPatchSample(
 
   let baseUv = waterAdvancedFracVec(positionXZ * invDomainScalePerM);
   var advectedStored: vec4<f32>;
-  // oceanMeta.y >= 1.5 selects 2-phase advection (Compute2Phases + AdvectionInterpolation2);
-  // default oceanMeta.y == 1.0 selects 3-phase advection (SW_Water_Material_River ThreePhase = true).
+  // oceanMeta.y >= 1.5 selects 2-phase advection; default oceanMeta.y == 1.0 selects 3-phase advection.
   if (oceanMeta.y >= 1.5) {
     let dualPhases = computeDualPhases(WATER_ADVECTION_PULSE_LENGTH_SECONDS, timeSeconds);
     let mip2 = vec2<f32>(continuousMip, continuousMip);
@@ -527,7 +523,7 @@ fn evaluateAdvectedOceanPatchSample(
     }
   }
 
-  // SW_Water_Material_River @ 0x54c5..0x5e91: LowVelocityWaveScale = 0.10 -> 1.0 over [0, 2.00 m/s]
+  // Ramp fine-wave normal amplitude from 0.10 to 1.0 as surface flow speed rises across [0, 2.00 m/s].
   let baseStrength = select(1.0, max(oceanMeta.w, 0.0), oceanMeta.w == oceanMeta.w);
   let velocityWaveScale = mix(
     WATER_ADVECTION_LOW_VELOCITY_WAVE_SCALE,

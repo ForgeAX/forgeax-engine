@@ -59,8 +59,103 @@ export interface ProjectedTexturePreview {
   readonly width: number;
   readonly height: number;
   readonly rgba: Uint8ClampedArray<ArrayBuffer>;
+  readonly sourceImage: FloatImage | null;
   readonly stats: ImageStats | null;
   readonly tileError: string | null;
+}
+
+export interface TexelHoverSample {
+  readonly x: number;
+  readonly y: number;
+  readonly rgba8: readonly [number, number, number, number];
+  readonly floatRgba: readonly [number, number, number, number] | null;
+}
+
+export type ReadbackValueDomain = 'linear-hdr' | 'depth-stencil' | 'integer' | 'unorm-srgb';
+
+/** Classify the numeric/color domain of a texture readback format. */
+export function classifyReadbackDomain(format: string | null): ReadbackValueDomain {
+  if (format === null) return 'unorm-srgb';
+  if (format.startsWith('depth') || format === 'stencil8') return 'depth-stencil';
+  const info = formatInfo(format);
+  if (info?.channelType === 'uint' || info?.channelType === 'sint') return 'integer';
+  if (
+    info?.channelType === 'float' ||
+    format.includes('float') ||
+    format.startsWith('rg11b10') ||
+    format.startsWith('rgb9e5')
+  ) {
+    return 'linear-hdr';
+  }
+  return 'unorm-srgb';
+}
+
+/** Read a single texel sample (display RGBA8 + raw float RGBA when available) at integer `(x, y)`. */
+export function readTexelSample(
+  preview: ProjectedTexturePreview,
+  x: number,
+  y: number,
+): TexelHoverSample {
+  const cx = Math.min(preview.width - 1, Math.max(0, Math.floor(x)));
+  const cy = Math.min(preview.height - 1, Math.max(0, Math.floor(y)));
+  const offset = (cy * preview.width + cx) * 4;
+  const rgba8: [number, number, number, number] = [
+    preview.rgba[offset] ?? 0,
+    preview.rgba[offset + 1] ?? 0,
+    preview.rgba[offset + 2] ?? 0,
+    preview.rgba[offset + 3] ?? 0,
+  ];
+  const src = preview.sourceImage?.data;
+  const floatRgba: [number, number, number, number] | null =
+    src === undefined
+      ? null
+      : [src[offset] ?? 0, src[offset + 1] ?? 0, src[offset + 2] ?? 0, src[offset + 3] ?? 0];
+  return { x: cx, y: cy, rgba8, floatRgba };
+}
+
+/** Map a pointer position inside an element box (respecting `object-fit: contain`) to texel coordinates. */
+export function pointerToTexelCoords(input: {
+  readonly clientX: number;
+  readonly clientY: number;
+  readonly rect: {
+    readonly left: number;
+    readonly top: number;
+    readonly width: number;
+    readonly height: number;
+  };
+  readonly imageWidth: number;
+  readonly imageHeight: number;
+  readonly objectFitContain: boolean;
+}): { readonly x: number; readonly y: number } | null {
+  const { clientX, clientY, rect, imageWidth, imageHeight, objectFitContain } = input;
+  if (
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(clientY) ||
+    rect.width <= 0 ||
+    rect.height <= 0 ||
+    imageWidth <= 0 ||
+    imageHeight <= 0
+  ) {
+    return null;
+  }
+  let contentLeft = rect.left;
+  let contentTop = rect.top;
+  let contentWidth = rect.width;
+  let contentHeight = rect.height;
+  if (objectFitContain) {
+    const scale = Math.min(rect.width / imageWidth, rect.height / imageHeight);
+    contentWidth = imageWidth * scale;
+    contentHeight = imageHeight * scale;
+    contentLeft = rect.left + (rect.width - contentWidth) / 2;
+    contentTop = rect.top + (rect.height - contentHeight) / 2;
+  }
+  const u = (clientX - contentLeft) / contentWidth;
+  const v = (clientY - contentTop) / contentHeight;
+  if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+  return {
+    x: Math.min(imageWidth - 1, Math.max(0, Math.floor(u * imageWidth))),
+    y: Math.min(imageHeight - 1, Math.max(0, Math.floor(v * imageHeight))),
+  };
 }
 
 export interface FormattedImageStats {
@@ -133,7 +228,7 @@ const SCENE_VELOCITY_SCALE = 0.2495;
 const SCENE_VELOCITY_INVALID_MOTION = 0xffffffff;
 
 /**
- * Unpack ForgeaX's `r32uint` sceneVelocity buffer (UE signed-sqrt `pack2x16unorm`
+ * Unpack ForgeaX's `r32uint` sceneVelocity buffer (signed-sqrt `pack2x16unorm`
  * transfer, `0` = static zero, `0xffffffff` = invalid motion) into a raw float RGBA
  * image `[vx, vy, hypot(vx, vy), 1]` (or `[NaN, NaN, NaN, 1]` on invalid motion).
  */
@@ -294,6 +389,7 @@ export function projectTexturePreview(
       width: readback.width,
       height: readback.height,
       rgba: fallback,
+      sourceImage: null,
       stats: null,
       tileError: null,
     };
@@ -316,7 +412,14 @@ export function projectTexturePreview(
   if (viewState.highlightNonFinite && stats.nonFinite > 0) {
     paintNonFiniteMagenta(projected, rgba);
   }
-  return { width: activeImage.width, height: activeImage.height, rgba, stats, tileError };
+  return {
+    width: activeImage.width,
+    height: activeImage.height,
+    rgba,
+    sourceImage: activeImage,
+    stats,
+    tileError,
+  };
 }
 
 export function formatStatValue(value: number): string {

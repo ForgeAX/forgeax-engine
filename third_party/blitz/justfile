@@ -59,24 +59,6 @@ skia-pixels *ARGS:
 skia-softbuffer *ARGS:
   cargo run --release --package rdme --no-default-features --features skia-softbuffer,comrak,floats,log-frame-times,log-phase-times {{ARGS}}
 
-## 7GUIs
-
-seven_guis *ARGS:
-  cargo run --release --package seven_guis --bin seven_guis_native {{ARGS}}
-
-## TodoMVC commands
-
-todomvc *ARGS:
-  cargo run --release --package todomvc --bin todomvc_native {{ARGS}}
-
-todoskia *ARGS:
-  cargo run --release --package todomvc --bin todomvc_native {{ARGS}} --no-default-features --features skia
-
-todoandroid *ARGS:
-  export CARGO_APK_RELEASE_KEYSTORE="$HOME/.android/debug.keystore"
-  export CARGO_APK_RELEASE_KEYSTORE_PASSWORD="android"
-  cargo apk run --lib --no-default-features --features skia -p todomvc
-
 counterandroid *ARGS:
   export CARGO_APK_RELEASE_KEYSTORE="$HOME/.android/debug.keystore"
   export CARGO_APK_RELEASE_KEYSTORE_PASSWORD="android"

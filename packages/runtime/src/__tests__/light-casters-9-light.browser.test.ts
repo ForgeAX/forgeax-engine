@@ -90,9 +90,8 @@ import { testAssets } from './helpers/runtime-assets';
 //       all 4 spots + all 4 points; sides receive at most 2 points).
 //
 // Coverage anchor: requirements AC-09 (a)(b)(c)(d) + retreat path;
-// plan-strategy section 5.2 integration; research Finding 4 (LearnOpenGL
-// section 6.1 4-light accumulation precedent) + Finding 9 (storage
-// buffer count 0 retreat path).
+// plan-strategy section 5.2 integration; multi-light additive accumulation
+// baseline + storage buffer count 0 retreat path.
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';

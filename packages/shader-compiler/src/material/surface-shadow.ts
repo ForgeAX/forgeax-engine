@@ -1,8 +1,10 @@
 import { isStandardRootModule } from '@forgeax/engine-pack';
 import { DEFAULT_STANDARD_SURFACE_MODULE } from '@forgeax/engine-shader';
-import type { MaterialAsset, MaterialPass } from '@forgeax/engine-types';
+import type { MaterialAsset, MaterialPass, MaterialRootAsset } from '@forgeax/engine-types';
 
 /** The Surface wrapper certifies opacity; authored pass membership remains authoritative. */
+export function deriveSurfaceShadowPasses(asset: MaterialRootAsset): MaterialRootAsset;
+export function deriveSurfaceShadowPasses(asset: MaterialAsset): MaterialAsset;
 export function deriveSurfaceShadowPasses(asset: MaterialAsset): MaterialAsset {
   const passes = asset.passes;
   if (passes === undefined) return asset;

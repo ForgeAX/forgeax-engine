@@ -1,5 +1,5 @@
 import { LIGHT_FUNCTION_ATLAS_DEBUG_PIP_WGSL } from '@forgeax/engine-shader';
-import type { KernelStandardLightInput } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardLightInput } from '@forgeax/engine-shader/kernel-frame';
 import {
   type DerivedMaterialInterface,
   derive,

@@ -25,8 +25,6 @@ fn perturb_normal_arb(
   return normalize(t_vec * (map_n.x * inv_max) + b_vec * (map_n.y * inv_max) + n * map_n.z);
 }
 
-__FX_TPL_0__
-
 fn decode_tangent_normal(
   n_sample_raw: vec3<f32>,
   normal_scale: vec2<f32>,

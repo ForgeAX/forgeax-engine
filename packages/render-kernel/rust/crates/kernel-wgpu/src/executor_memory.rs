@@ -626,27 +626,30 @@ impl WgpuKernelExecutor {
                     raw_tex_count += 1;
                 }
             }
-            eprintln!(
-                "[kernel-wgpu] trim_pool_textures freed_pool={:.1}MiB freed_vello={:.1}MiB live_gpu={:.1}MiB (mesh={:.1}/{} tex={:.1}/{}[comp={:.1}/{} raw={:.1}/{}] dyn={:.1} buf={:.1} mat={:.1} vello={:.1} shaders={} psos={} evicted_psos={}){}",
-                to_mib(freed),
-                to_mib(freed_vello),
-                to_mib(live_gpu),
-                to_mib(mesh_bytes),
-                self.meshes.values().count(),
-                to_mib(tex_bytes),
-                self.textures.len(),
-                to_mib(comp_tex_bytes),
-                comp_tex_count,
-                to_mib(raw_tex_bytes),
-                raw_tex_count,
-                to_mib(dyn_tex_bytes),
-                to_mib(buf_bytes),
-                to_mib(mat_bytes),
-                to_mib(vello_after),
-                self.shaders.len(),
-                pso_count,
-                evicted_psos,
-                top_tex_str,
+            crate::platform_log::log_info(
+                "ForgeaxWgpu",
+                &format!(
+                    "[kernel-wgpu] trim_pool_textures freed_pool={:.1}MiB freed_vello={:.1}MiB live_gpu={:.1}MiB (mesh={:.1}/{} tex={:.1}/{}[comp={:.1}/{} raw={:.1}/{}] dyn={:.1} buf={:.1} mat={:.1} vello={:.1} shaders={} psos={} evicted_psos={}){}",
+                    to_mib(freed),
+                    to_mib(freed_vello),
+                    to_mib(live_gpu),
+                    to_mib(mesh_bytes),
+                    self.meshes.values().count(),
+                    to_mib(tex_bytes),
+                    self.textures.len(),
+                    to_mib(comp_tex_bytes),
+                    comp_tex_count,
+                    to_mib(raw_tex_bytes),
+                    raw_tex_count,
+                    to_mib(dyn_tex_bytes),
+                    to_mib(buf_bytes),
+                    to_mib(mat_bytes),
+                    to_mib(vello_after),
+                    self.shaders.len(),
+                    pso_count,
+                    evicted_psos,
+                    top_tex_str,
+                ),
             );
             freed
         })
@@ -945,10 +948,13 @@ impl WgpuKernelExecutor {
                 self.mobile_post_trim_sync_frames = self.mobile_post_trim_sync_frames.max(1);
             }
             if freed_bytes >= SYNC_DRAIN_RESIZE_BYTES {
-                eprintln!(
-                    "[kernel-wgpu] pre_reclaim_resizing_pool_textures reclaimed={} freed={:.1}MiB",
-                    reclaimed_count,
-                    freed_bytes as f64 / (1024.0 * 1024.0),
+                crate::platform_log::log_info(
+                    "ForgeaxWgpu",
+                    &format!(
+                        "[kernel-wgpu] pre_reclaim_resizing_pool_textures reclaimed={} freed={:.1}MiB",
+                        reclaimed_count,
+                        freed_bytes as f64 / (1024.0 * 1024.0),
+                    ),
                 );
             }
         } else if freed_bytes > 0 {

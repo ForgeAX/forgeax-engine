@@ -1,25 +1,25 @@
-import type {
-  KernelStandardCameraInput,
-  KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
-import {
-  EMPTY_MOTION_BLUR_HANDLES,
-  type KernelStandardGraphTopology,
-  MOTION_BLUR_DEPTH_PARAMS_OFFSET_F32,
-  MOTION_BLUR_UBO_FLOATS,
-} from '@forgeax/engine-shader/kernel-srp';
 import {
   addLocalExposurePasses,
   LocalExposureResources,
   localExposureActive,
   localExposureRoute,
-} from '@forgeax/engine-shader/srp-auto-exposure';
+} from '@forgeax/engine-shader/feature-auto-exposure';
 import {
   addMotionBlurPass,
   linearizeMotionBlurReverseZ,
   MotionBlurResources,
   packMotionBlurUniform,
-} from '@forgeax/engine-shader/srp-scene-velocity';
+} from '@forgeax/engine-shader/feature-scene-velocity';
+import type {
+  KernelStandardCameraInput,
+  KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-frame';
+import {
+  EMPTY_MOTION_BLUR_HANDLES,
+  type KernelStandardGraphTopology,
+  MOTION_BLUR_DEPTH_PARAMS_OFFSET_F32,
+  MOTION_BLUR_UBO_FLOATS,
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it, vi } from 'vitest';
 import {
   BINDING_KIND_BUFFER,
@@ -156,7 +156,8 @@ function makeStandardFrame(
     autoExposure: {
       mode: 'auto',
       compensationEv: 0,
-      rangeEv: [-8, 8],
+      minBrightness: -8,
+      maxBrightness: 8,
       rates: [3, 1],
       fallback: 1.0,
     },
@@ -1129,7 +1130,7 @@ describe('buildCameraBasePostInput: unified auto-exposure default & non-binary b
     bloomRadius: 0,
     exposureMode: 1,
     compensationEv: 1.0,
-    temperature: 6504,
+    temperature: 6500,
     tint: 0,
   };
 

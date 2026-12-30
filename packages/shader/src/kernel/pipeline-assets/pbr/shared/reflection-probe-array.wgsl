@@ -15,9 +15,6 @@ struct ReflectionProbeTableUniform {
 @group(2) @binding(20) var t_reflection_probes: texture_2d_array<f32>;
 @group(2) @binding(21) var<uniform> u_reflection_probes: ReflectionProbeTableUniform;
 
-__FX_TPL_0__
-__FX_TPL_1__
-
 fn eval_scene_reflection_probes(
   world_pos: vec3<f32>,
   r_dir: vec3<f32>,

@@ -75,6 +75,9 @@ export type KernelDeviceCaps = Pick<
   readonly rayQuery?: RhiCaps['rayQuery'] | undefined;
   readonly rgba16floatRenderable?: boolean | undefined;
   readonly rg11b10ufloatRenderable?: boolean | undefined;
+  readonly textureCompressionBc?: boolean | undefined;
+  readonly textureCompressionAstc?: boolean | undefined;
+  readonly textureCompressionEtc2?: boolean | undefined;
   readonly samplerAliasing?: boolean | undefined;
   /** The device's limits by WebGPU name, when its owner reports them. */
   readonly limits?: Readonly<Record<string, number>> | undefined;
@@ -169,6 +172,12 @@ export interface CreateKernelRendererOptions {
   readonly assets?: AssetRegistry | undefined;
   /** Explicit asset decoder subset used when `assets` is omitted (avoids importing full defaults). */
   readonly assetDecoderContributions?: readonly AssetDecoderContributionRef[] | undefined;
+  /**
+   * `'explicit'` (default when `assetDecoderContributions` is supplied directly): install only
+   * `assetDecoderContributions`. `'extend'`: prepend `defaultAssetDecoderContributions` before
+   * `assetDecoderContributions`.
+   */
+  readonly assetDecoderMode?: 'extend' | 'explicit' | undefined;
   readonly width?: number | undefined;
   readonly height?: number | undefined;
   readonly alpha?: boolean | undefined;
@@ -182,8 +191,8 @@ export interface CreateKernelRendererOptions {
   readonly autoSyncEcsFeatures?: boolean | undefined;
   /** Unified Global Illumination configuration (`StandardProfile.gi`). */
   readonly gi?: StandardGiProfile | undefined;
-  /** Optional declarative Lumen HWRT auto-wire configuration. */
-  readonly lumenHwrt?: KernelRenderHostOptions['lumenHwrt'];
+  /** Optional declarative DynamicGi HWRT auto-wire configuration. */
+  readonly dynamicGi?: KernelRenderHostOptions['dynamicGi'];
   /** The water the host renders: `kernelWater` of `@forgeax/engine/water/render`. */
   readonly water?: KernelRenderHostOptions['water'];
   /** Optional Specular AA WGSL override forwarded to `KernelRenderHost`. */
@@ -451,7 +460,7 @@ function createExplicitKernelRenderer(
     autoSyncAssets: options.autoSyncAssets,
     autoSyncEcsFeatures: options.autoSyncEcsFeatures,
     ...(options.gi === undefined ? {} : { gi: options.gi }),
-    ...(options.lumenHwrt === undefined ? {} : { lumenHwrt: options.lumenHwrt }),
+    ...(options.dynamicGi === undefined ? {} : { dynamicGi: options.dynamicGi }),
     ...(options.water === undefined ? {} : { water: options.water }),
     ...(options.specularAaWgsl === undefined ? {} : { specularAaWgsl: options.specularAaWgsl }),
     ...(options.environmentMultiScatteringWgsl === undefined
@@ -574,6 +583,9 @@ function kernelDeviceCapsOf(
     // device makes neither promise.
     ...(backend === 'webgpu' ? { rgba16floatRenderable: true, samplerAliasing: true } : {}),
     rg11b10ufloatRenderable: owned.kernel.supportsRg11b10ufloatRenderable(),
+    textureCompressionBc: owned.kernel.textureCompressionBc === true,
+    textureCompressionAstc: owned.kernel.textureCompressionAstc === true,
+    textureCompressionEtc2: owned.kernel.textureCompressionEtc2 === true,
     ...(owned.deviceLimits === undefined ? {} : { limits: owned.deviceLimits }),
   };
 }
@@ -653,7 +665,7 @@ function ownedKernelHostOptions(
     autoSyncAssets: options.autoSyncAssets,
     autoSyncEcsFeatures: options.autoSyncEcsFeatures,
     ...(options.gi === undefined ? {} : { gi: options.gi }),
-    ...(options.lumenHwrt === undefined ? {} : { lumenHwrt: options.lumenHwrt }),
+    ...(options.dynamicGi === undefined ? {} : { dynamicGi: options.dynamicGi }),
     ...(options.water === undefined ? {} : { water: options.water }),
     ...(options.specularAaWgsl === undefined ? {} : { specularAaWgsl: options.specularAaWgsl }),
     ...(options.environmentMultiScatteringWgsl === undefined

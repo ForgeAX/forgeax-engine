@@ -11,7 +11,7 @@ import {
   partitionFallbackTransparentOitDraws,
   registerOitCompositeShader,
   WGSL_KERNEL_UNIFORM_UNLIT_OIT,
-} from '@forgeax/engine-shader/srp-oit';
+} from '@forgeax/engine-shader/feature-oit';
 import type {} from '../graph/render-plugin-host.js';
 
 export const oitPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

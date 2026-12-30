@@ -1,13 +1,13 @@
-// UE 5.9 Subpixel Morphological Antialiasing (SMAA) 3-pass KernelRenderFeature:
+// Subpixel Morphological Antialiasing (SMAA 1x; Jimenez et al. 2012, Computer Graphics Forum) 3-pass KernelRenderFeature:
 //   1. `kernel.smaa.edges-pass`   (Color/Luminance Edge Detection + Stencil write ref=1)
 //   2. `kernel.smaa.weights-pass` (Stencil-masked Orthogonal + Diagonal + Corner Blend Weights via 160x560 AreaTex & 64x16 SearchTex)
 //   3. `kernel.smaa.blend-pass`   (Bilinear Neighborhood Blending)
 //
-// Supports all 4 UE 5.9 quality presets (0=Low, 1=Medium, 2=High [default], 3=Ultra) and
-// both UE 5.9 edge modes (0=Color [default], 1=Luminance) through a single 64-byte UBO.
+// Supports all 4 quality presets (0=Low, 1=Medium, 2=High [default], 3=Ultra) and
+// both edge modes (0=Color [default], 1=Luminance) through a single 64-byte UBO.
 
 import { SMAA_BLEND_PASS_WGSL, SMAA_EDGES_WGSL, SMAA_WEIGHTS_WGSL } from '@forgeax/engine-shader';
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-frame';
 import type { KernelAssetApi } from '../../contract.js';
 import { TEXTURE_FORMAT_R8_UNORM, TEXTURE_FORMAT_RG8_UNORM } from '../../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
@@ -33,11 +33,11 @@ export const SMAA_EDGES_PASS = 'kernel.smaa.edges-pass';
 export const SMAA_WEIGHTS_PASS = 'kernel.smaa.weights-pass';
 export const SMAA_BLEND_PASS = 'kernel.smaa.blend-pass';
 
-/** UE 5.9 `r.SMAA.Quality`: 0 = Low, 1 = Medium, 2 = High (default), 3 = Ultra. */
+/** SMAA quality preset: 0 = Low, 1 = Medium, 2 = High (default), 3 = Ultra. */
 export type SmaaQualityLevel = 0 | 1 | 2 | 3;
 export type SmaaQuality = SmaaQualityLevel | 'low' | 'medium' | 'high' | 'ultra';
 
-/** UE 5.9 `r.SMAA.EdgeMode`: 0 = Color (default), 1 = Luminance. */
+/** SMAA edge detection mode: 0 = Color (default), 1 = Luminance. */
 export type SmaaEdgeModeLevel = 0 | 1;
 export type SmaaEdgeMode = SmaaEdgeModeLevel | 'color' | 'luminance';
 
@@ -84,7 +84,7 @@ const SMAA_PRESETS: readonly SmaaPresetConfig[] = [
     enableDiag: false,
     enableCorner: false,
   },
-  // 2: SMAA_PRESET_HIGH (UE 5.9 default)
+  // 2: SMAA_PRESET_HIGH (default)
   {
     quality: 2,
     threshold: 0.1,
@@ -178,7 +178,7 @@ export interface SmaaGpuResources {
 }
 
 /**
- * Allocates persistent UE 5.9 SMAA LUT textures (AreaTex 160x560 RG8, SearchTex 64x16 R8),
+ * Allocates persistent SMAA LUT textures (AreaTex 160x560 RG8, SearchTex 64x16 R8),
  * point & linear clamp samplers, and stencil-aware fullscreen shader programs.
  */
 export function createSmaaGpuResources(
@@ -366,7 +366,7 @@ const DEFAULT_RUNTIME_PARAMS: SmaaRuntimeParams = {
 };
 
 /**
- * Installs the complete UE 5.9 3-pass SMAA chain (`edges-pass` with stencil write ->
+ * Installs the complete 3-pass SMAA chain (`edges-pass` with stencil write ->
  * `weights-pass` with stencil test -> `blend-pass`) into any `KernelRenderGraphBuilderLike`.
  */
 export function installSmaaPasses<TFrame>(
@@ -518,7 +518,7 @@ export interface SmaaKernelFeatureHandle {
 }
 
 /**
- * Creates a self-contained UE 5.9 SMAA `KernelRenderFeature` (`kernel.smaa`, stage `'after-tonemap'`)
+ * Creates a self-contained SMAA `KernelRenderFeature` (`kernel.smaa`, stage `'after-tonemap'`)
  * for `KernelStandardSceneRenderer`.
  */
 export function createSmaaKernelFeature(

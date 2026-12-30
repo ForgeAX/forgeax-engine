@@ -7,18 +7,18 @@ import {
   UNIFORM_PBR_FLAG_PLANAR_REFLECTION,
   UNIFORM_PBR_FLAG_RECT_AREA_LTC,
 } from '../kernel/shared-pbr-wgsl.js';
-import { createForwardDfgLut, forwardDfgFlags } from '../kernel-srp/forward-dfg-lut.js';
+import { createForwardDfgLut, forwardDfgFlags } from '../kernel-frame/forward-dfg-lut.js';
 import {
   kernelErr,
   ok,
   TEXTURE_FORMAT_RG16_FLOAT,
   type TextureId,
-} from '../kernel-srp/kernel-primitives.js';
-import { buildUniformPbrBindGroupLayouts } from '../kernel-srp/standard-renderer-resources.js';
+} from '../kernel-frame/kernel-primitives.js';
+import { buildUniformPbrBindGroupLayouts } from '../kernel-frame/standard-renderer-resources.js';
 import type {
   KernelStandardPipelineFrame,
   KernelUniformFallbackDraw,
-} from '../kernel-srp/types.js';
+} from '../kernel-frame/types.js';
 
 const plain = UNIFORM_NO_SCREEN_MASKS;
 const draw = {} as KernelUniformFallbackDraw;

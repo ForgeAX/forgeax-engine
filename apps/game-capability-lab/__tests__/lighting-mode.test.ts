@@ -51,7 +51,7 @@ describe('game-default Day/Night lighting owner', () => {
     const night = lighting.snapshot();
     expect(night.mode).toBe('Night');
     expectArrayClose(night.sun.direction, GAME_DEFAULT_LIGHTING_TABLES.Night.sun.direction);
-    expectArrayClose(night.skylight.rotation, GAME_DEFAULT_LIGHTING_TABLES.Night.skylight.rotation);
+    expect(night.skylight.sourceCubemapAngle).toBeCloseTo(GAME_DEFAULT_LIGHTING_TABLES.Night.skylight.sourceCubemapAngle, 5);
     expectCameraClose(night.camera, GAME_DEFAULT_LIGHTING_TABLES.Night.camera);
     expect(night.sun.direction).not.toEqual(day.sun.direction);
 
@@ -60,7 +60,7 @@ describe('game-default Day/Night lighting owner', () => {
     const restored = lighting.snapshot();
     expect(restored.mode).toBe('Day');
     expectArrayClose(restored.sun.direction, GAME_DEFAULT_LIGHTING_TABLES.Day.sun.direction);
-    expectArrayClose(restored.skylight.rotation, GAME_DEFAULT_LIGHTING_TABLES.Day.skylight.rotation);
+    expect(restored.skylight.sourceCubemapAngle).toBeCloseTo(GAME_DEFAULT_LIGHTING_TABLES.Day.skylight.sourceCubemapAngle, 5);
     expectCameraClose(restored.camera, GAME_DEFAULT_LIGHTING_TABLES.Day.camera);
     expect(setLightingMode.mock.calls.map(([mode]) => mode)).toEqual(['Day', 'Night', 'Day']);
   });

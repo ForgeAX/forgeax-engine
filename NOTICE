@@ -8,21 +8,101 @@ Licensed under the Apache License, Version 2.0 (the "License");
 see the LICENSE file in this repository or at
 http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-The projected-space SSR tracing implementation in
-packages/shader/src/ssr-trace.wgsl is adapted from the algorithms in Three.js
-SSRShader and SSRNode at 4457aa3c5de4a05bbae4e0bee2d99d994c38a2bb.
+================================================================================
+Third-Party Notices and Algorithm Attributions
+================================================================================
 
-The hashed alpha coverage implementation in
-packages/shader/src/alpha-hash.wgsl is adapted from Three.js r184
-src/renderers/shaders/ShaderChunk/alphahash_pars_fragment.glsl.js.
+This repository includes adapted algorithms, precomputed lookup tables,
+compatibility interfaces, bundled runtime/loader subsets, vendored source
+subsets, and verified test fixtures from the following permissively licensed
+open-source projects. Verbatim upstream license texts are archived in
+THIRD_PARTY_LICENSES/ (see THIRD_PARTY_LICENSES/README.md).
 
-The lightweight lens post-processing implementation in
-packages/render/src/features/lens-effects.ts references Three.js VignetteShader and FilmShader at
-b745e6cb7b098e4b56bb9a3dbb1ab0b480f35aa2.
+--------------------------------------------------------------------------------
+1. Three.js (MIT License)
+--------------------------------------------------------------------------------
 
-The ghost placement of the lens flare implementation in
-packages/render/src/features/lens-flare.ts references Three.js Lensflare at
-d3b629c0c2097cec664ad16369bb6eae3b10e335.
+Upstream: https://github.com/mrdoob/three.js (pinned r187 / r184 shader references)
+License: MIT License
+License text: THIRD_PARTY_LICENSES/Three.js-MIT.txt (also packages/three/LICENSE-THREE)
+Compliance: Copyright and MIT permission notice reproduced below, in
+            packages/three/LICENSE-THREE, packages/three/NOTICE,
+            packages/shader/NOTICE, and packages/render/NOTICE.
+
+Scope in this repository:
+- packages/three/:
+  Three.js r187 compatibility layer and bundled Three.js core, TSL, and
+  examples/jsm addons (see packages/three/NOTICE for bundled jsm/libs
+  sub-attributions: TinyEXR/OpenEXR, Draco, Chevrotain, meshoptimizer,
+  fflate, UTIF.js, and cyrb53).
+
+- packages/mesh-io/:
+  Build-time OBJ/STL/SVG/glTF format adapters consuming pinned Three.js
+  (MIT) and linkedom (ISC).
+
+- packages/shader/src/ssr-trace.wgsl:
+  Projected-space SSR tracing adapted from Three.js SSRShader and SSRNode
+  (commit 4457aa3c5de4a05bbae4e0bee2d99d994c38a2bb).
+
+- packages/shader/src/alpha-hash.wgsl:
+  Object-space hashed alpha coverage adapted from Three.js r184
+  src/renderers/shaders/ShaderChunk/alphahash_pars_fragment.glsl.js.
+
+- packages/shader/src/fxaa.wgsl:
+  FXAA edge-search and luma parameters adapted from Three.js r184
+  examples/jsm/tsl/display/FXAANode.js
+  (commit d3b629c0c2097cec664ad16369bb6eae3b10e335).
+
+- packages/shader/src/smaa-blend.wgsl:
+  SMAA 1x Medium neighborhood blend adapted from Three.js r184 SMAANode and
+  SMAA v2.8.
+
+- packages/shader/src/direct-dfg-lut-data.ts:
+  Precomputed 16x16 RG16F direct-lighting DFG LUT data from Three.js r184
+  src/nodes/functions/BSDF/DFGLUT.js.
+
+- packages/shader/src/ltc/tables.ts:
+  Precomputed 64x64 RGBA16F Linearly Transformed Cosines (LTC) area-light
+  tables converted from Three.js r184
+  examples/jsm/lights/RectAreaLightTexturesLib.js (see Section 2a for
+  upstream Heitz et al. selfshadow/ltc_code license and citation).
+
+- packages/shader/src/ibl-pmrem.wgsl and packages/shader/src/ibl-prefilter.wgsl:
+  CubeUV PMREM layout and perceptual roughness mapping referencing Three.js r184.
+
+- packages/shader/src/shadow-pcf.wgsl:
+  Five-tap Vogel disk PCF offsets and separable 4x4 PCFSoft shadow filtering
+  referencing Three.js r184.
+
+- packages/shader/src/tone-mapping.wgsl:
+  Compatibility tone-mapping curves (ACESFilmic, AgX, Neutral, Cineon, Reinhard)
+  aligned with Three.js r184 and Khronos PBR Neutral conventions.
+
+- packages/shader/src/oit.wgsl:
+  Weighted blended OIT depth weighting referencing Three.js r187 OITPassNode
+  (McGuire and Bavoil 2013, equation 9).
+
+- packages/shader/src/specular-aa.wgsl, packages/shader/src/tbn.wgsl,
+  packages/shader/src/material/standard-surface-maps.wgsl,
+  packages/shader/src/material/physical/sheen.wgsl, and
+  packages/shader/src/unlit.wgsl:
+  Geometric roughness antialiasing, surface-gradient bump mapping, triplanar
+  projection, Charlie sheen directional-albedo fit, and matcap lookup
+  conventions referencing Three.js r184.
+
+- packages/shader/src/kernel/pipeline-assets/post/lens/effects.wgsl:
+  Lightweight vignette and film-grain post-processing referencing Three.js
+  VignetteShader and FilmShader (commit b745e6cb7b098e4b56bb9a3dbb1ab0b480f35aa2).
+
+- packages/shader/src/kernel/features-wgsl/lens-post.ts:
+  Optical ghost placement referencing Three.js Lensflare
+  (commit d3b629c0c2097cec664ad16369bb6eae3b10e335).
+
+- packages/geometry/src/{box,cylinder,disc,plane,polyhedron,sphere}.ts and
+  packages/geometry/src/__tests__/teapot.fixture.ts:
+  Procedural primitive mesh parameterization and winding/UV conventions
+  aligned with Three.js r184 BufferGeometry primitives, and Utah teapot patch
+  tessellation test fixture ported from Three.js TeapotGeometry.
 
 The MIT License
 
@@ -45,3 +125,439 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+1a. Three.js Bundled Addon Sub-Components (packages/three/dist/)
+--------------------------------------------------------------------------------
+
+Because packages/three/tsup.config.ts bundles pinned Three.js examples/jsm
+addons and copies Draco decoder assets into packages/three/dist/, the following
+permissively licensed upstream components are also covered (full notices in
+packages/three/NOTICE and THIRD_PARTY_LICENSES/):
+
+- TinyEXR (BSD-3-Clause, Copyright (c) 2014 - 2017, Syoyo Fujita) and
+  OpenEXR (BSD-3-Clause, Copyright (c) 2002, Industrial Light & Magic, a
+  division of Lucas Digital Ltd. LLC) via Three.js EXRLoader:
+  License text: THIRD_PARTY_LICENSES/TinyEXR-OpenEXR-BSD-3-Clause.txt
+
+- fflate v0.8.3 (MIT License, Copyright (c) 2026 Arjun Barrett,
+  https://github.com/101arrowz/fflate) via Three.js jsm/libs/fflate.module.js:
+  License text: THIRD_PARTY_LICENSES/fflate-MIT.txt
+
+- Chevrotain (Apache License 2.0, https://github.com/Chevrotain/chevrotain;
+  upstream NOTICE: Copyright (c) 2015-2019 SAP SE or an SAP affiliate company.)
+  via Three.js jsm/libs/chevrotain.module.min.js (VRMLLoader):
+  License text: THIRD_PARTY_LICENSES/Chevrotain-Apache-2.0.txt
+
+- UTIF.js (MIT License, Copyright (c) 2017 Photopea,
+  https://github.com/photopea/UTIF.js) via Three.js jsm/libs/utif.module.js
+  (TIFFLoader):
+  License text: THIRD_PARTY_LICENSES/UTIF-MIT.txt
+
+- meshoptimizer (MIT License, Copyright (C) 2016-2026 Arseny Kapoulkine,
+  https://github.com/zeux/meshoptimizer) via Three.js
+  meshopt_simplifier.module.js and meshopt_decoder.module.js fallback:
+  License text: THIRD_PARTY_LICENSES/meshoptimizer-MIT.txt
+
+- Google Draco (Apache License 2.0, https://github.com/google/draco) decoder
+  assets copied into packages/three/dist/addons/libs/draco/:
+  License text: THIRD_PARTY_LICENSES/Draco-Apache-2.0.txt
+
+- cyrb53 hash function in three/src/nodes/core/NodeUtils.js:
+  Copyright (c) 2018 bryc (https://github.com/bryc), Public Domain.
+
+--------------------------------------------------------------------------------
+2. SMAA v2.8 (Enhanced Subpixel Morphological Antialiasing)
+--------------------------------------------------------------------------------
+
+Upstream: https://github.com/iryoku/smaa
+License: SMAA v2.8 License (2-clause BSD-style permissive license)
+License text: THIRD_PARTY_LICENSES/SMAA-BSD-2-Clause.txt
+              (also packages/shader/NOTICE and packages/render/src/features/smaa/LICENSE.txt)
+Compliance: Source notice preserved (Clause 1) and mandatory binary-distribution
+            attribution statement reproduced below (Clause 2):
+            "Uses SMAA. Copyright (C) 2011 by Jorge Jimenez, Jose I. Echevarria,
+             Tiago Sousa, Belen Masia, Fernando Navarro and Diego Gutierrez."
+
+Scope in this repository:
+- packages/shader/src/smaa-blend.wgsl
+- packages/shader/src/smaa-edges.wgsl
+- packages/shader/src/smaa-weights.wgsl
+- packages/shader/src/smaa-blend-pass.wgsl
+- packages/render-kernel/src/pipeline/features/smaa-lut.ts
+
+Copyright (C) 2011 Jorge Jimenez (jorge@iryoku.com)
+Copyright (C) 2011 Jose I. Echevarria (joseignacioechevarria@gmail.com)
+Copyright (C) 2011 Belen Masia (bmasia@unizar.es)
+Copyright (C) 2011 Fernando Navarro (fernandn@microsoft.com)
+Copyright (C) 2011 Diego Gutierrez (diegog@unizar.es)
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+
+   2. Redistributions in binary form must reproduce the following disclaimer
+      in the documentation and/or other materials provided with the
+      distribution:
+
+     "Uses SMAA. Copyright (C) 2011 by Jorge Jimenez, Jose I. Echevarria,
+      Tiago Sousa, Belen Masia, Fernando Navarro and Diego Gutierrez."
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS ``AS
+IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL COPYRIGHT HOLDERS OR CONTRIBUTORS
+BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+The views and conclusions contained in the software and documentation are
+those of the authors and should not be interpreted as representing official
+policies, either expressed or implied, of the copyright holders.
+
+--------------------------------------------------------------------------------
+2a. Linearly Transformed Cosines (Heitz et al. / selfshadow/ltc_code)
+--------------------------------------------------------------------------------
+
+Upstream: https://github.com/selfshadow/ltc_code
+License: BSD-2-Clause style permissive license with paper reference condition
+License text: THIRD_PARTY_LICENSES/Heitz-LTC-BSD.txt
+Compliance: Copyright notice, disclaimer, and required SIGGRAPH 2016 paper
+            reference included below and in THIRD_PARTY_LICENSES/Heitz-LTC-BSD.txt.
+
+Scope in this repository:
+- packages/shader/src/ltc/tables.ts (64x64 RGBA16F precomputed LTC tables)
+- packages/shader/src/lighting-rect-area.wgsl and packages/shader/src/kernel/ltc-planar-wgsl.ts
+
+Paper Reference:
+  Real-Time Polygonal-Light Shading with Linearly Transformed Cosines.
+  Eric Heitz, Jonathan Dupuy, Stephen Hill and David Neubelt.
+  ACM Transactions on Graphics (Proceedings of ACM SIGGRAPH 2016) 35(4), 2016.
+  Project page: https://eheitzresearch.wordpress.com/415-2/
+
+Copyright (c) 2017, Eric Heitz, Jonathan Dupuy, Stephen Hill and David Neubelt.
+All rights reserved. (See THIRD_PARTY_LICENSES/Heitz-LTC-BSD.txt for full text.)
+
+--------------------------------------------------------------------------------
+3. Bevy Engine and naga_oil (Dual-licensed Apache-2.0 / MIT)
+--------------------------------------------------------------------------------
+
+Upstream: https://github.com/bevyengine/bevy
+          https://github.com/bevyengine/naga_oil
+License: Dual-licensed Apache-2.0 OR MIT (Copyright Bevy Contributors)
+License texts: THIRD_PARTY_LICENSES/Bevy-Apache-2.0-MIT.txt
+               THIRD_PARTY_LICENSES/naga_oil-Apache-2.0-MIT.txt
+Compliance: Full Apache-2.0 and MIT license texts archived in THIRD_PARTY_LICENSES/.
+
+Scope in this repository:
+- packages/shader/src/lighting-punctual.wgsl and packages/shader/src/shadow-pcf.wgsl:
+  World-space receiver normal biasing and largest-axis cube-shadow depth
+  reconstruction referencing Bevy fetch_point_shadow.
+
+- packages/shader/src/standard-cluster.wgsl and cluster-binning helpers in
+  packages/shader:
+  Logarithmic-Z froxel cluster binning referencing Bevy / idTech 6 cluster math.
+
+- packages/shader-compiler/ and packages/render-wasm/:
+  #define_import_path and #import WGSL module composition using naga_oil.
+
+- packages/math/src/{vec2,vec3,vec4,quat,color}.ts and
+  packages/geometry/src/cylinder.ts:
+  Exponential decay smoothing (smooth_nudge), cardinal Catmull-Rom spline
+  evaluation, quaternion rotation/basis helpers, sRGB conversion helpers, and
+  capsule geometry conventions referencing Bevy (bevy_math, bevy_transform,
+  bevy_color).
+
+- packages/scene/src/components/{children,name}.ts:
+  ChildOf/Children hierarchy relationship and Name component conventions
+  inspired by Bevy (bevy_ecs, bevy_core).
+
+--------------------------------------------------------------------------------
+4. Godot Engine (MIT License)
+--------------------------------------------------------------------------------
+
+Upstream: https://github.com/godotengine/godot
+License: MIT License
+Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md).
+Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.
+License text: THIRD_PARTY_LICENSES/Godot-MIT.txt
+Compliance: Copyright notice and verbatim MIT text archived in THIRD_PARTY_LICENSES/.
+
+Scope in this repository:
+- packages/shader/src/lighting-punctual.wgsl:
+  Perspective spot shadow depth-reference reconstruction referencing Godot
+  spot shadow mapping conventions.
+
+- packages/types/src/material/asset.ts:
+  Animated UV scroll offset semantics referencing Godot material UV offsets.
+
+- packages/input/vendor/gamecontrollerdb.txt:
+  Vendored SDL_GameControllerDB mapping table sourced via Godot
+  core/input/gamecontrollerdb.txt (see Section 4a below).
+
+--------------------------------------------------------------------------------
+4a. SDL_GameControllerDB (zlib License)
+--------------------------------------------------------------------------------
+
+Upstream: https://github.com/mdqinc/SDL_GameControllerDB
+License: zlib License
+Copyright (C) 1997-2025 Sam Lantinga and the SDL_GameControllerDB contributors.
+License text: THIRD_PARTY_LICENSES/SDL_GameControllerDB-Zlib.txt
+Compliance: Verbatim zlib notice retained in packages/input/vendor/gamecontrollerdb.txt
+            (which is shipped in packages/input's npm "files" array) and archived
+            in THIRD_PARTY_LICENSES/SDL_GameControllerDB-Zlib.txt.
+
+Scope in this repository:
+- packages/input/vendor/gamecontrollerdb.txt (inlined at build time by
+  packages/input/src/controller-db-data.ts)
+
+--------------------------------------------------------------------------------
+5. Google Filament (Apache License 2.0)
+--------------------------------------------------------------------------------
+
+Upstream: https://github.com/google/filament
+License: Apache License 2.0 (Copyright Google LLC; no upstream NOTICE file)
+License text: THIRD_PARTY_LICENSES/Filament-Apache-2.0.txt
+Compliance: Apache-2.0 license text preserved; algorithm attribution recorded.
+
+Scope in this repository:
+- packages/shader/src/material/physical/anisotropy.wgsl:
+  Anisotropic environment reflection bent-normal approximation referencing
+  Filament's KHR_materials_anisotropy implementation.
+
+--------------------------------------------------------------------------------
+6. Vello (Dual-licensed Apache-2.0 / MIT)
+--------------------------------------------------------------------------------
+
+Upstream: https://github.com/linebender/vello (crates.io vello_common 0.3.0,
+          vello_gpu 0.3.0, vello_gpu_shaders 0.3.0; SHA-256 recorded in
+          packages/ui-blitz/vendor/UPSTREAM.json)
+License: Dual-licensed Apache-2.0 OR MIT (Copyright 2020 the Vello Authors)
+License text: THIRD_PARTY_LICENSES/Vello-Apache-2.0-MIT.txt
+Compliance: Original LICENSE-APACHE and LICENSE-MIT files preserved intact in
+            each vendored crate directory under packages/ui-blitz/vendor/, and
+            Engine modifications documented in packages/ui-blitz/vendor/README.md
+            (satisfying Apache-2.0 Section 4(b)).
+
+Scope in this repository:
+- packages/ui-blitz/vendor/{vello_common,vello_gpu,vello_gpu_shaders}/
+- packages/ui-blitz/vendor/shaders/*.wgsl and packages/ui-blitz/src/gpu-shaders.ts
+- Consumed by packages/ui-blitz and packages/render-kernel
+
+--------------------------------------------------------------------------------
+7. gl-matrix, wgpu-matrix, and glam-rs (MIT / Apache-2.0)
+--------------------------------------------------------------------------------
+
+Scope: packages/math/src/{vec2,vec3,vec4,mat3,mat4,quat,box3,ray}.ts follow
+       API, aliasing-safety, NDC projection (*NO / WebGPU [0, 1] / Reverse-Z),
+       and Hamilton quaternion conventions from:
+
+- gl-matrix (https://github.com/toji/gl-matrix):
+  MIT License, Copyright (c) 2015-2025, Brandon Jones, Colin MacKenzie IV.
+  License text: THIRD_PARTY_LICENSES/gl-matrix-MIT.txt
+
+- wgpu-matrix (https://github.com/greggman/wgpu-matrix):
+  MIT License, Copyright (c) 2022 Gregg Tavares.
+  License text: THIRD_PARTY_LICENSES/wgpu-matrix-MIT.txt
+
+- glam-rs (https://github.com/bitshifter/glam-rs):
+  Dual-licensed Apache-2.0 OR MIT, Copyright Cameron Hart and contributors.
+  License text: THIRD_PARTY_LICENSES/glam-Apache-2.0-MIT.txt
+
+--------------------------------------------------------------------------------
+8. Khronos Group glTF 2.0, PBR Neutral Tone Mapper, and Sample Assets
+--------------------------------------------------------------------------------
+
+- Khronos PBR Neutral Tone Mapping (https://github.com/KhronosGroup/ToneMapping):
+  Apache License 2.0, Copyright The Khronos Group Inc.
+  License text: THIRD_PARTY_LICENSES/Khronos-ToneMapping-Apache-2.0.txt
+  Scope: packages/shader/src/tone-mapping.wgsl (tonemapNeutral).
+
+- Khronos glTF 2.0 / GLB specification:
+  Scope: packages/gltf/ implements the Khronos glTF 2.0 / GLB container and
+  KHR material extension specifications.
+
+- Khronos glTF Sample Assets AnimatedMorphCube
+  (https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/AnimatedMorphCube):
+  CC0 1.0 Universal (Public Domain Dedication).
+  Scope: apps/hello/format-tier1/fixtures/animated-morph-cube.gltf
+  (provenance hashes recorded in apps/hello/format-tier1/fixtures/README.md).
+
+--------------------------------------------------------------------------------
+9. WebGL Water (MIT License)
+--------------------------------------------------------------------------------
+
+Upstream: https://github.com/evanw/webgl-water
+License: MIT License, Copyright (c) 2011 Evan Wallace.
+License text: THIRD_PARTY_LICENSES/WebGL-Water-MIT.txt
+              (also apps/water/r3-slw-reflection-underwater/assets/shaders/LICENSE.webgl-water.txt)
+Compliance: Verbatim copyright notice and MIT permission text retained in both
+            the demo directory and THIRD_PARTY_LICENSES/.
+
+Scope in this repository:
+- apps/water/r3-slw-reflection-underwater/assets/shaders/pool-scene.wgsl
+
+--------------------------------------------------------------------------------
+10. Pinned Third-Party Submodules and Native/WASM Libraries
+--------------------------------------------------------------------------------
+
+Build and runtime components integrate the following permissively licensed
+third-party projects (each retaining its upstream license in its respective
+submodule, build recipe, or dependency manifest, with verbatim license texts
+archived in THIRD_PARTY_LICENSES/):
+
+- gfx-rs/wgpu and naga (https://github.com/gfx-rs/wgpu):
+  License: Apache-2.0 OR MIT (Copyright (c) 2025 The gfx-rs developers)
+  License text: THIRD_PARTY_LICENSES/wgpu-Apache-2.0-MIT.txt
+  Scope: third_party/wgpu (used by packages/render-kernel, packages/render-wasm,
+         packages/native-runtime).
+
+- DioxusLabs/blitz (https://github.com/DioxusLabs/blitz):
+  License: Apache-2.0 OR MIT
+  License text: THIRD_PARTY_LICENSES/Blitz-Apache-2.0-MIT.txt
+  Scope: third_party/blitz (used by packages/ui-blitz).
+
+- Dimforge rapier and parry (https://github.com/dimforge/rapier,
+  https://github.com/dimforge/parry):
+  License: Apache-2.0 (Copyright 2020 Dimforge EURL)
+  License text: THIRD_PARTY_LICENSES/Rapier-Parry-Apache-2.0.txt
+  Scope: packages/physics-rapier3d (source patches in patches/, built WASM and
+         copied LICENSE in pkg/).
+
+- BinomialLLC/basis_universal (https://github.com/BinomialLLC/basis_universal):
+  License: Apache-2.0 (Copyright 2019-2026 Binomial LLC)
+  License text: THIRD_PARTY_LICENSES/Basis-Universal-Apache-2.0.txt
+  Scope: packages/codec (fetched at build time into gitignored vendor/basis/,
+         compiled into pkg/basis_transcoder.wasm and pkg/encode/basis_encoder.wasm).
+
+- Google Draco (https://github.com/google/draco):
+  License: Apache-2.0
+  License text: THIRD_PARTY_LICENSES/Draco-Apache-2.0.txt
+  Scope: packages/codec (native C++ decoder fetched into vendor/draco/) and
+         packages/three (WASM/JS decoder assets copied into dist/addons/libs/draco/).
+
+- zeux/meshoptimizer (https://github.com/zeux/meshoptimizer):
+  License: MIT License (Copyright (c) 2016-2026 Arseny Kapoulkine)
+  License text: THIRD_PARTY_LICENSES/meshoptimizer-MIT.txt
+  Scope: packages/codec (native C++ decoder fetched into vendor/meshopt/) and
+         packages/three (bundled meshopt_simplifier.module.js / meshopt_decoder.module.js).
+
+- Facebook Zstandard (https://github.com/facebook/zstd):
+  License: BSD-3-Clause (elected from upstream dual BSD-3-Clause OR GPL-2.0;
+           Copyright (c) 2016-present, Facebook, Inc.)
+  License text: THIRD_PARTY_LICENSES/Zstandard-BSD-3-Clause.txt
+  Scope: packages/codec (zstddeclib.c compiled into basis_transcoder.wasm and
+         native codec library).
+
+- ufbx (https://github.com/ufbx/ufbx):
+  License: MIT OR Unlicense / Public Domain (Copyright (c) 2020 Samuli Raivio)
+  License text: THIRD_PARTY_LICENSES/ufbx-MIT-Unlicense.txt
+  Scope: packages/fbx (v0.23.0 compiled into pkg/fbx-wasm.wasm; regression
+         fixtures in packages/fbx/src/__tests__/fixtures/animation-fidelity/
+         with accompanying LICENSE file).
+
+- Clipper2 / clipper2-ts (https://github.com/AngusJohnson/Clipper2):
+  License: Boost Software License 1.0 (BSL-1.0)
+  License text: THIRD_PARTY_LICENSES/Clipper2-BSL-1.0.txt
+  Scope: packages/water (npm runtime dependency clipper2-ts@2.0.1-18).
+
+--------------------------------------------------------------------------------
+10a. MPL-2.0 Covered Components (Source Code Availability)
+--------------------------------------------------------------------------------
+
+The following components are licensed under the Mozilla Public License,
+Version 2.0 (MPL-2.0; verbatim text in THIRD_PARTY_LICENSES/MPL-2.0.txt).
+In accordance with MPL-2.0 Sections 3.1-3.3, their Covered Software remains
+subject to MPL-2.0 and its source code is publicly available as listed below,
+while independent ForgeAX Engine files remain under Apache-2.0:
+
+- Servo stylo 0.22.0 and Blitz DOM default stylesheet (including ForgeAX
+  modifications in third_party/blitz/vendor/stylo and
+  third_party/blitz/packages/blitz-dom/assets/default.css; list-marker bullet
+  font glyphs in third_party/blitz/packages/blitz-dom/assets are original
+  ForgeAX geometric outlines under Apache-2.0 OR MIT):
+  License: MPL-2.0 (retains original headers and LICENSE-MPL-2.0)
+  Pinned public sources:
+    https://github.com/ForgeaXGame/blitz/tree/baf8697e8b36da9085e68ff707a84441549701b7/vendor/stylo
+    https://github.com/ForgeaXGame/blitz/tree/baf8697e8b36da9085e68ff707a84441549701b7/packages/blitz-dom/assets
+    (Earlier pin 5a503fc7610d01bdb1cc7d95dd0ca4cf6b5115ae also remains publicly
+     accessible in https://github.com/ForgeaXGame/blitz.)
+  Scope: Linked into UI layout/styling builds in packages/ui-blitz,
+         packages/native-runtime, and packages/render-wasm/wechat.
+
+- Unmodified MPL-2.0 Rust crates linked via third_party/blitz UI builds:
+  app_units 0.7.8, cssparser 0.38.0, cssparser-macros 0.7.1, dtoa-short 0.3.5,
+  selectors 0.41.0, stylo_atoms 0.22.0, stylo_derive 0.22.0, stylo_dom 0.22.0,
+  stylo_static_prefs 0.22.0, stylo_traits 0.22.0, to_shmem 0.6.0,
+  to_shmem_derive 0.2.0, uluru 3.1.0.
+  Upstream source: corresponding crate versions on https://crates.io
+  (https://github.com/servo/stylo and https://github.com/servo/rust-cssparser).
+
+- lightningcss 1.33.0 (https://github.com/parcel-bundler/lightningcss):
+  License: MPL-2.0
+  Upstream source: https://github.com/parcel-bundler/lightningcss (v1.33.0)
+  Scope: Unmodified transitive build/dev-server dependency via Vite in
+         @forgeax/engine-devkit (not bundled into runtime game output).
+
+--------------------------------------------------------------------------------
+11. Fonts and Build Tooling Wrappers
+--------------------------------------------------------------------------------
+
+- Noto Sans SC (https://github.com/notofonts/noto-cjk):
+  License: SIL Open Font License 1.1 (OFL-1.1)
+  Copyright (c) 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font
+  Name 'Source'. Packaging (@fontsource-variable/noto-sans-sc): Google Inc.
+  License text: THIRD_PARTY_LICENSES/NotoSansSC-OFL-1.1.txt
+                (also packages/modeling/src/__tests__/fixtures/NotoSansSC-OFL.txt)
+  Compliance: Original copyright and Reserved Font Name statement retained in
+              OpenType name ID 0; subset font renamed to "Noto Sans SC Bold
+              Subset" (not using the Reserved Font Name "Source"); verbatim
+              OFL-1.1 text distributed alongside the fixture.
+  Scope: packages/modeling/src/__tests__/fixtures/NotoSansSC-Bold-subset.ttf
+         (test fixture) and @fontsource-variable/noto-sans-sc npm dependency.
+
+- Gradle Wrapper (https://gradle.org):
+  License: Apache License 2.0 (Copyright 2015 the original author or authors.)
+  Scope: tools/mobile-lab/webview-shell/src-tauri/gen/android/gradlew and
+         gradlew.bat (standard Tauri/Android Gradle wrapper scripts).
+
+--------------------------------------------------------------------------------
+12. Additional Permissive UI Dependencies and Design References
+--------------------------------------------------------------------------------
+
+- DioxusLabs/anyrender (https://github.com/DioxusLabs/anyrender):
+  License: Dual-licensed Apache-2.0 OR MIT
+  License text: THIRD_PARTY_LICENSES/AnyRender-Apache-2.0-MIT.txt
+  Scope: packages/ui-blitz (Rust Cargo dependencies anyrender 0.14.0 and
+         anyrender_vello_cpu 0.18.0; PaintScene / RenderContext integration in
+         packages/ui-blitz/rust/).
+
+- RenderDoc (https://github.com/baldurk/renderdoc):
+  License: MIT License (Copyright (c) 2015-2026 Baldur Karlsson;
+           Copyright (c) 2014 Crytek)
+  License text: THIRD_PARTY_LICENSES/RenderDoc-MIT.txt
+  Scope: packages/rhi-debug/src/texel-decode.ts (default color preview display
+         mapping convention) and offline capture/replay inspection boundaries.
+
+- Babylon.js (https://github.com/BabylonJS/Babylon.js):
+  License: Apache License 2.0
+  License text: THIRD_PARTY_LICENSES/Babylon.js-Apache-2.0.txt
+  Scope: packages/math/src/sphere.ts (AABB-center bounding sphere convention
+         aligned with Three.js and Babylon.js defaults).
+
+--------------------------------------------------------------------------------
+13. Attribution & Intellectual Property Inquiries
+--------------------------------------------------------------------------------
+
+ForgeAX Engine is a free, open-source Apache-2.0 project developed at scale
+with AI coding agents under human direction. If any rights holder identifies a
+missing attribution, license notice gap, or potential intellectual property
+concern in this repository, please open a GitHub issue or contact
+forgeax@outlook.com for prompt review and remediation.

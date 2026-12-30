@@ -11,6 +11,7 @@ export const DEV_CATALOG_PUBLISHED_TOPIC = 'forgeax:devkit:catalog-published';
 export interface DevCatalogHotReloadOptions {
   readonly transport?: HostTransportClient | undefined;
   readonly invalidateCatalogCache?: (() => void) | undefined;
+  readonly onReload?: ((guid: string) => void) | undefined;
 }
 
 type PublicationSummary = Partial<AssetPublicationTuple & AssetPublicationEnvelope>;
@@ -101,7 +102,8 @@ export function attachDevCatalogHotReload(
         if (catalogPub !== undefined && samePublication(currentPub, catalogPub)) {
           continue;
         }
-        await assets.reload(handle, { conflict: 'overwrite' });
+        const reloaded = await assets.reload(handle, { conflict: 'overwrite' });
+        if (reloaded.ok) options.onReload?.(rawGuid);
       } finally {
         assets.release(handle);
       }

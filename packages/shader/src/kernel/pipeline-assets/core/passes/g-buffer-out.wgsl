@@ -1,24 +1,8 @@
 
-__FX_TPL_0__
-__FX_TPL_1__
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-
-__FX_TPL_2__
-
-__FX_TPL_3__
-__FX_TPL_4__
-
-__FX_TPL_5__
-__FX_TPL_6__
-
-__FX_TPL_7__
-
-__FX_TPL_8__
-
-__FX_TPL_9__
-
-__FX_TPL_10__
-__FX_TPL_11__
+#ifdef SCREEN_DECALS
+@group(2) @binding(7) var t_scene_backdrop: texture_2d<f32>;
+#endif
 
 struct GBufferOut {
   @location(0) normal_out: vec4<f32>,
@@ -80,7 +64,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
   alphaHashTemporalSample = vec4<f32>(in.pos.xy, _ah_rot, _ah_temporal);
   let _ah_deriv = max(length(dpdx(in.local_pos)), length(dpdy(in.local_pos)));
   let alpha_hash_t = alphaHashThreshold(in.local_pos, _ah_deriv);
-  // UE 5.8.1 BasePassPixelShader.usf (GeometricSpecularAA) & forgeax_pbr::specular_aa.
+  // (GeometricSpecularAA) & forgeax_pbr:specular_aa.
   let normal_spread = select(geometricNormalSpread(geom_n), 0.0, use_flat);
   let has_cp0 = dot(u_view.clip_plane.xyz, u_view.clip_plane.xyz) > 0.0;
   let has_cp1 = dot(u_view.clip_plane1.xyz, u_view.clip_plane1.xyz) > 0.0;
@@ -113,7 +97,16 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
     n = -normalize(select(u_view.clip_plane1.xyz, u_view.clip_plane.xyz, use_cp0));
   }
   var roughness = clamp(specularAntiAliasedRoughness(u_mat.pbr_params.x * mr_tex.g, normal_spread), 0.045, 1.0);
-__FX_TPL_12__
+#ifdef SCREEN_DECALS
+  let size = textureDimensions(t_scene_backdrop, 0) / 2u;
+  let surface = applyStandardScreenDecals(base, n, roughness,
+    sampleStandardScreenData(in.world_pos, u_view.view_proj, size, 1u, t_scene_backdrop),
+    sampleStandardScreenData(in.world_pos, u_view.view_proj, size, 2u, t_scene_backdrop),
+    sampleStandardScreenData(in.world_pos, u_view.view_proj, size, 3u, t_scene_backdrop));
+  base = surface.baseColor;
+  n = surface.normalWS;
+  roughness = clamp(surface.roughness, 0.045, 1.0);
+#endif
   let metallic = saturate(u_mat.pbr_params.y * mr_tex.b);
   let ao = mix(1.0, occ_tex, u_mat.emissive_occ.w);
   let vn_raw = (u_view.view_mat * vec4<f32>(n, 0.0)).xyz;

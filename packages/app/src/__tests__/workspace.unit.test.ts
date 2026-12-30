@@ -1,7 +1,13 @@
-import { AssetRegistry, createCatalogSource } from '@forgeax/engine-assets-runtime';
-import { World } from '@forgeax/engine-ecs';
-import { createBoxGeometry } from '@forgeax/engine-geometry';
-import { quat } from '@forgeax/engine-math';
+import { AssetRegistry, assetsPlugin, createCatalogSource } from '@forgeax/engine-assets-runtime';
+import { createWorldContext, World } from '@forgeax/engine-ecs';
+import {
+  createBoxGeometry,
+  meshAssetContribution,
+  packInterleavedVertexAttributes,
+} from '@forgeax/engine-geometry';
+import { prepareRuntimePackContent } from '@forgeax/engine-import';
+import { mat4, quat } from '@forgeax/engine-math';
+import { AssetGuid, definePackageId, PackageId } from '@forgeax/engine-pack/source';
 import {
   Camera,
   DirectionalLight,
@@ -9,6 +15,7 @@ import {
   MeshFilter,
   MeshRenderer,
   perspective,
+  readEditorAssistance,
   SceneInstance,
   SkyboxBackground,
   Skylight,
@@ -29,7 +36,9 @@ import {
   loadEngineWorkspaceMaterialSlots,
   projectEngineWorkspaceAssets,
 } from '../workspace';
+import { createWorkspaceAssetAuthoring } from '../workspace-asset-authoring';
 import { workspaceAssetFacts } from '../workspace-asset-facts';
+import { createWorkspaceMeshDisplay } from '../workspace-preview-display';
 import type { EngineWorkspacePickGranularity } from '../workspace-target-tools';
 import { createEngineWorkspaceTools, snapshotEngineWorkspace } from '../workspace-tools';
 import { publishWorkspaceAssets } from './workspace-asset-fixture';
@@ -2435,5 +2444,370 @@ it('frames flat runtime meshes with studio skybox, double-sided lit fallback mat
     assets.release(meshHandle);
     assets.release(equirectHandle);
     assets.dispose();
+  }
+});
+
+it('frames static offset-AABB meshes centered front-on with studio skybox, fill/rim lights, and lit fallback materials', async () => {
+  const assets = new AssetRegistry();
+  const world = new World({ assets });
+  for (const component of [
+    Camera,
+    Transform,
+    GlobalTransform,
+    MeshFilter,
+    MeshRenderer,
+    Skylight,
+    SkyboxBackground,
+    DirectionalLight,
+  ]) {
+    world.components.register(component).unwrap();
+  }
+  assets.installDecoder(
+    { kind: 'equirect', version: 1 },
+    {
+      decode: () => ok({ kind: 'equirect' } as unknown as Asset),
+      prepare: (value) => ok(value as Asset),
+    },
+  );
+  const equirectHandle = assets
+    .create({
+      kind: 'equirect',
+      width: 4,
+      height: 2,
+      format: 'rgba16float',
+      colorSpace: 'linear',
+      data: new Uint8Array(4 * 2 * 8),
+    } as Asset)
+    .unwrap() as AssetHandle<'equirect'>;
+  const baseBox = createBoxGeometry(10, 8, 6).unwrap();
+  const offset = [3090, 100, 1481] as const;
+  const pos = Float32Array.from(baseBox.attributes.position as Float32Array);
+  for (let i = 0; i < pos.length; i += 3) {
+    pos[i] = (pos[i] ?? 0) + offset[0];
+    pos[i + 1] = (pos[i + 1] ?? 0) + offset[1];
+    pos[i + 2] = (pos[i + 2] ?? 0) + offset[2];
+  }
+  const attributes = { ...baseBox.attributes, position: pos };
+  const offsetMesh = {
+    ...baseBox,
+    attributes,
+    vertices: packInterleavedVertexAttributes(attributes, 24).unwrap().vertices,
+    aabb: new Float32Array([
+      offset[0] - 5,
+      offset[1] - 4,
+      offset[2] - 3,
+      offset[0] + 5,
+      offset[1] + 4,
+      offset[2] + 3,
+    ]),
+  };
+  const meshHandle = assets.create(offsetMesh as unknown as Asset).unwrap() as AssetHandle<'mesh'>;
+  const app = {
+    world,
+    assets,
+    observation: createAppObservation(world, {} as never, { report: () => ({}) }),
+  } as unknown as App;
+  let previewEntities: number[] = [];
+  const preview = await createEngineWorkspaceAppPreview({
+    app,
+    assets,
+    asset: {
+      guid: '78683cf6-9716-5e03-aa7c-0f103e226983',
+      kind: 'mesh',
+      name: 'Offset mountain',
+    },
+    target: {
+      targetId: 'static-mesh-preview',
+      sessionId: 's',
+      worldId: world.identity,
+      width: 1024,
+      height: 768,
+      headed: true,
+    },
+    openResourcePreview() {
+      // Match resource-presentation-source.ts: spawns at pos=localCenter with materials=[0..0].
+      const meshEnt = world
+        .spawn(
+          { component: Transform, data: { pos: [...offset] } },
+          { component: MeshFilter, data: { assetHandle: meshHandle } },
+          { component: MeshRenderer, data: { materials: [0, 0, 0, 0] } },
+        )
+        .unwrap();
+      const camEnt = world
+        .spawn(
+          {
+            component: Camera,
+            data: {
+              fov: Math.PI / 4,
+              aspect: 1024 / 768,
+              near: 0.1,
+              far: 200,
+              clearColor: new Float32Array([0.02, 0.02, 0.02, 1]),
+            },
+          },
+          { component: Transform, data: { pos: [offset[0], offset[1], offset[2] + 20] } },
+        )
+        .unwrap();
+      const skyEnt = world
+        .spawn({ component: Skylight, data: { equirect: equirectHandle } })
+        .unwrap();
+      const keyEnt = world
+        .spawn({
+          component: DirectionalLight,
+          data: { direction: [-0.5, -1, -0.3], intensity: 2, color: [1, 1, 1] },
+        })
+        .unwrap();
+      previewEntities = [meshEnt, camEnt, skyEnt, keyEnt];
+      return {
+        close() {
+          for (const e of previewEntities) world.despawn(e as never);
+        },
+      };
+    },
+  });
+  const count = (component: typeof SkyboxBackground | typeof DirectionalLight) => {
+    let n = 0;
+    for (const span of world
+      .query({ with: [component] })
+      .unwrap()
+      .spans()
+      .unwrap())
+      n += span.length;
+    return n;
+  };
+  try {
+    const meshEnt = previewEntities[0] as never;
+    const camEnt = previewEntities[1] as never;
+    const mr = world.get(meshEnt, MeshRenderer).unwrap();
+    expect(mr.materials).toHaveLength(4);
+    expect(mr.materials.every((h) => Number(h) > 0)).toBe(true);
+    expect(count(SkyboxBackground)).toBe(0);
+    expect(count(DirectionalLight)).toBeGreaterThanOrEqual(3);
+
+    const cam = world.get(camEnt, Camera).unwrap();
+    const camT = world.get(camEnt, Transform).unwrap();
+    expect(cam.clearColor[0]).toBeGreaterThan(0.05);
+
+    // worldCenter = meshPos(offset) + localCenter(offset)
+    const worldCenter = [offset[0] * 2, offset[1] * 2, offset[2] * 2] as const;
+    const cameraState = (await preview.getCamera({ targetId: 'static-mesh-preview' })) as {
+      camera: { pivot: readonly number[] };
+    };
+    expect(cameraState.camera.pivot).toEqual([...worldCenter]);
+    const dx = (camT.pos[0] ?? 0) - worldCenter[0];
+    const dy = (camT.pos[1] ?? 0) - worldCenter[1];
+    const dz = (camT.pos[2] ?? 0) - worldCenter[2];
+    expect(Math.abs(dx)).toBeLessThan(1e-4);
+    expect(Math.abs(dy)).toBeLessThan(1e-4);
+    expect(dz).toBeGreaterThan(5);
+
+    // Verify all 8 corners of the world AABB project inside NDC [-1, 1].
+    const view = mat4.lookAt(mat4.create(), camT.pos, worldCenter, [0, 1, 0]);
+    const proj = mat4.perspectiveReverseZ(mat4.create(), cam.fov, cam.aspect, cam.near, cam.far);
+    const vp = mat4.multiply(mat4.create(), proj, view);
+    for (let corner = 0; corner < 8; corner += 1) {
+      const x = worldCenter[0] + (corner & 1 ? 5 : -5);
+      const y = worldCenter[1] + (corner & 2 ? 4 : -4);
+      const z = worldCenter[2] + (corner & 4 ? 3 : -3);
+      const cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
+      const cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+      const cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+      expect(Math.abs(cx / cw)).toBeLessThanOrEqual(1);
+      expect(Math.abs(cy / cw)).toBeLessThanOrEqual(1);
+    }
+  } finally {
+    await preview.close?.();
+    expect(count(SkyboxBackground)).toBe(0);
+    expect(count(DirectionalLight)).toBe(0);
+    assets.release(meshHandle);
+    assets.release(equirectHandle);
+    assets.dispose();
+  }
+});
+
+it('forwards viewport output overview suppression and commitAssetContent bounds refresh to workspaceMeshDisplayPlugin', async () => {
+  const packageId = definePackageId('01900000-0000-7000-8000-000000000777');
+  const meshGuid = AssetGuid.format(AssetGuid.derive(packageId, 'mesh/draft'));
+  const assets = new AssetRegistry({ scopeId: 'mesh-refresh-test' });
+  assets.installDecoder(meshAssetContribution.kind, meshAssetContribution.decoder);
+  assets.setCatalogSource(
+    createCatalogSource({
+      entries: [],
+      expectedScope: { scopeId: 'mesh-refresh-test', generation: 1 },
+    }),
+  );
+  const initialMesh = createBoxGeometry(1, 1, 1).unwrap();
+  const replacementMesh = createBoxGeometry(2, 4, 6).unwrap();
+  const world = new World({ assets });
+  for (const component of [Camera, Transform, GlobalTransform, MeshFilter, MeshRenderer]) {
+    world.components.register(component).unwrap();
+  }
+  const seed = createWorkspaceAssetAuthoring({ assets, world });
+  const initialContent = (
+    await prepareRuntimePackContent(PackageId.format(packageId), {
+      'mesh/draft': initialMesh,
+    })
+  ).unwrap();
+  seed.commit(await seed.prepare(initialContent), []);
+  seed.close();
+  const meshHandle = (await assets.load(meshGuid, 'mesh')).unwrap();
+  const meshEnt = world
+    .spawn(
+      { component: Transform, data: {} },
+      { component: MeshFilter, data: { assetHandle: meshHandle } },
+      { component: MeshRenderer, data: { materials: [] } },
+    )
+    .unwrap();
+  const camEnt = world
+    .spawn(
+      { component: Camera, data: perspective({ fov: Math.PI / 4, aspect: 1, far: 100 }) },
+      { component: Transform, data: { pos: [0, 0, 5] } },
+    )
+    .unwrap();
+  const context = await createWorldContext(world, [assetsPlugin(assets)]);
+  let mode = 'lit';
+  const app = {
+    world,
+    assets,
+    pluginContext: context,
+    renderer: { getViewportOutput: () => ({ effectiveMode: mode }) },
+    observation: createAppObservation(world, {} as never, { report: () => ({}) }),
+  } as unknown as App;
+  const displayOwner = await createWorkspaceMeshDisplay(app, initialMesh, meshEnt);
+  const preview = await createEngineWorkspaceAppPreview({
+    app,
+    assets,
+    asset: { guid: meshGuid, kind: 'mesh', name: 'Draft mesh' },
+    target: {
+      targetId: 'refresh-mesh-preview',
+      sessionId: 's',
+      worldId: world.identity,
+      width: 512,
+      height: 512,
+      headed: true,
+    },
+    tools: {
+      tree: () => ({}),
+      inspect: async () => ({ entity: meshEnt }),
+      focus: async () => ({}),
+      viewportOutput: {
+        get: () => ({ effectiveMode: mode }),
+        set: ({ mode: next }: { mode: string }) => {
+          mode = next;
+          return { effectiveMode: mode };
+        },
+      },
+    } as never,
+    openResourcePreview: () => ({
+      display: displayOwner.display,
+      close: () => displayOwner.close(),
+    }),
+  });
+  const boundsAabb = () => {
+    const primitive = (readEditorAssistance(world)?.snapshot()?.primitives ?? []).find(
+      (row) => row.kind === 'mesh',
+    );
+    return primitive?.kind === 'mesh'
+      ? Array.from(assets.read(primitive.mesh).unwrap().aabb ?? [])
+      : undefined;
+  };
+  try {
+    await preview.display?.set({ bounds: true });
+    expect(boundsAabb()).toEqual([-0.5, -0.5, -0.5, 0.5, 0.5, 0.5]);
+
+    // Fallback material assigned by enhanceMeshPreviewPresentation must survive wireframe/material toggles and refresh.
+    const enhancedMaterials = Array.from(world.get(meshEnt, MeshRenderer).unwrap().materials);
+    expect(enhancedMaterials.length).toBeGreaterThan(0);
+    expect(enhancedMaterials.every((h) => Number(h) > 0)).toBe(true);
+    await preview.display?.set({ mode: 'wireframe' });
+    await preview.display?.set({ mode: 'material' });
+    expect(Array.from(world.get(meshEnt, MeshRenderer).unwrap().materials)).toEqual(
+      enhancedMaterials,
+    );
+
+    preview.tools?.viewportOutput?.set({ mode: 'overview' as never });
+    expect(boundsAabb()).toBeUndefined();
+    preview.tools?.viewportOutput?.set({ mode: 'lit' as never });
+    expect(boundsAabb()).toEqual([-0.5, -0.5, -0.5, 0.5, 0.5, 0.5]);
+
+    const content = (
+      await prepareRuntimePackContent(PackageId.format(packageId), {
+        'mesh/draft': replacementMesh,
+      })
+    ).unwrap();
+    const preparation = await preview.prepareAssetContent?.(content);
+    await preview.commitAssetContent?.(preparation as number, []);
+    expect(boundsAabb()).toEqual([-1, -2, -3, 1, 2, 3]);
+    expect(preview.assetBinding?.meta).toMatchObject({ aabb: [-1, -2, -3, 1, 2, 3] });
+    expect(Array.from(world.get(meshEnt, MeshRenderer).unwrap().materials)).toEqual(
+      enhancedMaterials,
+    );
+  } finally {
+    await preview.close?.();
+    world.despawn(camEnt);
+    world.despawn(meshEnt);
+    await context.fiber.dispose();
+    assets.release(meshHandle);
+    assets.dispose();
+  }
+});
+
+it('preserves live assetBinding getter updates through createEngineWorkspaceRuntime.openPreview', async () => {
+  let currentBinding: EngineWorkspacePreview['assetBinding'] = {
+    meta: { kind: 'mesh', aabb: [-0.5, -0.5, -0.5, 0.5, 0.5, 0.5] } as never,
+  };
+  const project = { id: 'p', root: '/tmp/p', name: 'P' };
+  const target = {
+    sessionId: 'test-session-1',
+    targetId: 't1',
+    worldId: 'w1',
+    width: 64,
+    height: 64,
+    headed: false,
+  };
+  const session = projectSessionFixture(project.root, 1, { project, target });
+  const provider = createEngineWorkspaceProvider({
+    openProjectSession: async () => ({
+      ...session,
+      project,
+      openPreview: async () => ({
+        target: { ...target, targetId: 't1:preview:1' },
+        get assetBinding() {
+          return currentBinding;
+        },
+        getCamera: async () => ({
+          position: [0, 0, 1],
+          target: [0, 0, 0],
+          up: [0, 1, 0],
+          fov: Math.PI / 4,
+        }),
+        applyCamera: async () => ({
+          position: [0, 0, 1],
+          target: [0, 0, 0],
+          up: [0, 1, 0],
+          fov: Math.PI / 4,
+        }),
+      }),
+    }),
+  });
+  const runtime = createEngineWorkspaceRuntime(provider);
+  try {
+    const openedProject = await runtime.openProject({ root: project.root });
+    const preview = await runtime.openPreview({
+      project: openedProject.project,
+      asset: { guid: SCENE_GUID, kind: 'mesh', name: 'housing', path: 'assets/housing.pack.ts' },
+      width: 64,
+      height: 64,
+    });
+    expect(preview.assetBinding?.meta).toMatchObject({ aabb: [-0.5, -0.5, -0.5, 0.5, 0.5, 0.5] });
+    currentBinding = {
+      meta: { kind: 'mesh', aabb: [-0.5, -0.5, -0.5, 0.5, 0.8, 0.5] } as never,
+    };
+    expect(preview.assetBinding?.meta).toMatchObject({ aabb: [-0.5, -0.5, -0.5, 0.5, 0.8, 0.5] });
+    expect(runtime.previews[0]?.assetBinding?.meta).toMatchObject({
+      aabb: [-0.5, -0.5, -0.5, 0.5, 0.8, 0.5],
+    });
+  } finally {
+    await runtime.dispose();
   }
 });

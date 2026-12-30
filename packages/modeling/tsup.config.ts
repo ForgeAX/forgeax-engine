@@ -6,6 +6,7 @@ export default defineConfig({
   splitting: true,
   entry: {
     index: 'src/index.ts',
+    'foliage/index': 'src/foliage/index.ts',
     'edit/index': 'src/edit/index.ts',
     'bake/index': 'src/bake/index.ts',
     'surface/index': 'src/surface/index.ts',

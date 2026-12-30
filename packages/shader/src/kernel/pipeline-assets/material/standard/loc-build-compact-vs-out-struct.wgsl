@@ -1,1 +1,1 @@
-  @location(__FX_TPL_0__) world_t: vec4<f32>,
+  @location(KERNEL_VERTEX_LOCATION) world_t: vec4<f32>,

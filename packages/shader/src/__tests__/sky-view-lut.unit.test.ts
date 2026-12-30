@@ -7,7 +7,7 @@ import {
   buildSkyViewLutBackgroundWgsl,
   withAtmosphereCloudShadowVisibility,
 } from '../atmosphere-source';
-import { canUseSkyViewLut } from '../kernel-srp/features/sky-view-lut';
+import { canUseSkyViewLut } from '../kernel-frame/features/sky-view-lut';
 
 it('uses the packed perspective observer only when it is safely below the atmosphere top', () => {
   const view = new Float32Array(352);

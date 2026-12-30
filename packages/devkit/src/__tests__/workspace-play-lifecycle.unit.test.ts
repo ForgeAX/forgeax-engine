@@ -270,8 +270,9 @@ describe('Item 6: Play transport disconnect recovery and headed play.ready exten
 
       const startedPlay = (await call('engine.play.start', {
         projectId: opened.project.id,
-      })) as { play: { target: { sessionId: string; targetId: string } } };
+      })) as { play: { target: { sessionId: string; targetId: string; url?: string } } };
       const gameTarget1 = startedPlay.play.target;
+      const upstreamOrigin = gameTarget1.url ? new URL(gameTarget1.url).origin : undefined;
       game1 = connectPage(backend, gameTarget1);
       await game1.request(engineWorkspaceResultService(gameTarget1.targetId), {
         kind: 'ready',
@@ -286,8 +287,22 @@ describe('Item 6: Play transport disconnect recovery and headed play.ready exten
           headed: true,
           width: 1280,
           height: 720,
+          // Simulate a DPR > 1 proxied iframe echoing the View shell origin.
+          url: 'http://127.0.0.1:65435/game.html?forgeaxWorkspace=game&proxied=1',
         },
       });
+      await vi.waitFor(
+        async () => {
+          const current = (await call('engine.workspace.get')) as {
+            play: { target: { url?: string } } | null;
+          };
+          expect(current.play?.target.url).toBe(gameTarget1.url);
+          if (upstreamOrigin !== undefined) {
+            expect(new URL(current.play?.target.url ?? '').origin).toBe(upstreamOrigin);
+          }
+        },
+        { timeout: 5_000 },
+      );
 
       // Editor suffers transport-lost / page failure while Play is running.
       await editor1.request(engineWorkspaceResultService(doc.targetId), {

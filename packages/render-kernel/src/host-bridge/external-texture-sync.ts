@@ -8,7 +8,7 @@ import type {
   KernelStandardCameraInput,
   KernelStandardMaterialCustomBinding,
   KernelStandardMaterialInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { MaterialAsset, MaterialValue } from '@forgeax/engine-types';
 import type {
   KernelAssetApi,

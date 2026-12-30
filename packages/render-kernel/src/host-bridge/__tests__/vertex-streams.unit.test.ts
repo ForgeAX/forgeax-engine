@@ -410,7 +410,7 @@ describe('Vertex-color companion streams', () => {
       ),
     ).toBeUndefined();
 
-    // 5. Missing color window (or empty count=0) falls back to UE 5.9 GNullColorVertexBuffer white (1,1,1,4.0).
+    // 5. Missing color window (or empty count=0) falls back to GNullColorVertexBuffer white (1,1,1,4.0).
     for (const missingColor of [
       undefined,
       { data: new Float32Array(0), offset: 0, stride: 4, components: 4, count: 0 },

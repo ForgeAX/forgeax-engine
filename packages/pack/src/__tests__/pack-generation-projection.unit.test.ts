@@ -67,7 +67,7 @@ describe('live generation isolation imports', () => {
       'LOCAL_EXPOSURE_INHERIT',
       'ANTIALIAS_NONE',
       'ANTIALIAS_SMAA',
-      'ANTIALIAS_TSR',
+      'ANTIALIAS_TEMPORAL_UPSCALER',
       'ANTIALIAS_MSAA',
       'ANTIALIAS_MSAA_FXAA',
       'TONEMAP_LINEAR',

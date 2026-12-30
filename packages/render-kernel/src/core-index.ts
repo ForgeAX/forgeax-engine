@@ -1,11 +1,62 @@
 // @forgeax/engine-render-kernel public entrypoint.
 
 export {
+  buildKernelDepthPyramidPlan,
+  createKernelViewHzb,
+  createKernelViewHzbRegistry,
+  DEPTH_PYRAMID_EMPTY_DEPTH,
+  DEPTH_PYRAMID_FORMAT,
+  DEPTH_PYRAMID_SEED_MSAA_BINDING,
+  extractProjectionNearFar,
+  FORWARD_AO_ONLY_HZB_MIPS,
+  isOddMipScratchLevel,
+  KERNEL_INFINITE_REVERSE_Z_FAR,
+  linearizeReverseZDepth,
+  nextPowerOfTwo,
+  projectReverseZViewDepth,
+  publishKernelDepthPyramidPlan,
+  readKernelDepthPyramidPlan,
+  resolveKernelViewHzbMipLimit,
+  SHARED_VIEW_HZB_CLOSEST_EXTRA_KEY,
+  SHARED_VIEW_HZB_CLOSEST_PLAN_EXTRA_KEY,
+  SHARED_VIEW_HZB_PLAN_EXTRA_KEY,
+  standardAoHzbLevels,
+} from '@forgeax/engine-shader/feature-hzb';
+export {
+  computeEnvPmremMipCount,
+  type PrefilteredEnvCubemapResult,
+  prefilterEnvironmentCubemapRgb32f,
+  prefilterEnvironmentCubemapRgba16f,
+} from '@forgeax/engine-shader/feature-ibl-pmrem';
+export {
+  type FullDepthPrepassInput,
+  INSTALL_AFTER_BASE_PASS_VELOCITY_META_KEY,
+  resolveVelocityPassPlan,
+  shouldForceFullDepthPrepass,
+  VELOCITY_PREPASS_POLICY_META_KEY,
+  VelocityOutputPass,
+  type VelocityPassPlan,
+  type VelocityPassPolicyInput,
+} from '@forgeax/engine-shader/feature-scene-velocity';
+export {
+  importKernelForwardInlineSsrHistory,
+  packSsrViewUbo,
+  SSR_COMPACT_COMPOSE_MATERIAL_BINDING,
+  SSR_COMPACT_TRACE_MATERIAL_BINDING,
+  SSR_FRAGMENT_COMPOSE_MIP_COUNT_BINDING,
+  SSR_SECONDARY_REACTIVITY_ALIAS_KEY,
+  SSR_SECONDARY_REACTIVITY_EXTRA_KEY,
+  STANDARD_GBUFFER_COMPACT_PIPELINE_CONSTANTS,
+  STANDARD_GBUFFER_V2_PIPELINE_CONSTANTS,
+} from '@forgeax/engine-shader/feature-ssr';
+export {
   type AddKernelDeferredSsrOptions,
   type AddKernelDepthPyramidOptions,
   type AddKernelSsrHistoryCaptureOptions,
   type AnalyzedSurfaceV1Module,
   AUTO_EXPOSURE_DEFAULT_BIAS_EV,
+  AUTO_EXPOSURE_DEFAULT_MAX_BRIGHTNESS,
+  AUTO_EXPOSURE_DEFAULT_MIN_BRIGHTNESS,
   AUTO_EXPOSURE_MIDDLE_GREY,
   addForwardDirectionalShadowRouteAPass,
   admitStaticShadowAtlas,
@@ -62,6 +113,7 @@ export {
   DEFAULT_MATERIAL_SAMPLER_MAX_ANISOTROPY,
   DEFAULT_STATIC_SHADOW_BUDGET_BYTES,
   DEFAULT_STATIC_SHADOW_SETTLE_FRAMES,
+  DEFAULT_WHITE_TEMPERATURE,
   type DeduplicatedSlotSamplersPlan,
   decodeTangentFrame32Word,
   deduplicateMaterialSlotSamplers,
@@ -356,90 +408,7 @@ export {
   WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED,
   WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED_NO_PRIM_ID,
   WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED_SKINNED,
-} from '@forgeax/engine-shader/kernel-srp';
-export {
-  BLOOM_PREFILTER_UBO_FLOATS,
-  BLOOM_PREFILTER_WGSL,
-  bloomDownsamplePassName,
-  bloomUpsamplePassName,
-  buildBloomDownsampleComputeShader,
-  deriveBloomLevelDimensions,
-  packBloomPrefilterUniform,
-  resolveBloomPrefilterInput,
-  WGSL_KERNEL_BLOOM_PREFILTER,
-} from '@forgeax/engine-shader/srp-bloom';
-export {
-  buildKernelDepthPyramidPlan,
-  createKernelViewHzb,
-  createKernelViewHzbRegistry,
-  DEPTH_PYRAMID_EMPTY_DEPTH,
-  DEPTH_PYRAMID_FORMAT,
-  DEPTH_PYRAMID_SEED_MSAA_BINDING,
-  extractProjectionNearFar,
-  FORWARD_AO_ONLY_HZB_MIPS,
-  isOddMipScratchLevel,
-  KERNEL_INFINITE_REVERSE_Z_FAR,
-  linearizeReverseZDepth,
-  nextPowerOfTwo,
-  projectReverseZViewDepth,
-  publishKernelDepthPyramidPlan,
-  readKernelDepthPyramidPlan,
-  resolveKernelViewHzbMipLimit,
-  SHARED_VIEW_HZB_CLOSEST_EXTRA_KEY,
-  SHARED_VIEW_HZB_CLOSEST_PLAN_EXTRA_KEY,
-  SHARED_VIEW_HZB_PLAN_EXTRA_KEY,
-  standardAoHzbLevels,
-} from '@forgeax/engine-shader/srp-hzb';
-export {
-  computeEnvPmremMipCount,
-  type PrefilteredEnvCubemapResult,
-  prefilterEnvironmentCubemapRgb32f,
-  prefilterEnvironmentCubemapRgba16f,
-} from '@forgeax/engine-shader/srp-ibl-pmrem';
-export {
-  type FullDepthPrepassInput,
-  INSTALL_AFTER_BASE_PASS_VELOCITY_META_KEY,
-  resolveVelocityPassPlan,
-  shouldForceFullDepthPrepass,
-  VELOCITY_PREPASS_POLICY_META_KEY,
-  VelocityOutputPass,
-  type VelocityPassPlan,
-  type VelocityPassPolicyInput,
-} from '@forgeax/engine-shader/srp-scene-velocity';
-export {
-  importKernelForwardInlineSsrHistory,
-  packSsrViewUbo,
-  SSR_COMPACT_COMPOSE_MATERIAL_BINDING,
-  SSR_COMPACT_TRACE_MATERIAL_BINDING,
-  SSR_FRAGMENT_COMPOSE_MIP_COUNT_BINDING,
-  SSR_SECONDARY_REACTIVITY_ALIAS_KEY,
-  SSR_SECONDARY_REACTIVITY_EXTRA_KEY,
-  STANDARD_GBUFFER_COMPACT_PIPELINE_CONSTANTS,
-  STANDARD_GBUFFER_V2_PIPELINE_CONSTANTS,
-} from '@forgeax/engine-shader/srp-ssr';
-export {
-  computeClipmapVsmProjection,
-  computeNearLayerVsmProjection,
-  computeVsmFineLevelCount,
-  computeVsmOuterPageRow,
-  computeVsmPageTableBytes,
-  computeVsmTableEntries,
-  decodeVirtualShadowMapAttribution,
-  decodeVirtualShadowMapCounters,
-  decodeVirtualShadowMapOwnership,
-  decodeVirtualShadowMapProjectedPixel,
-  encodeVirtualShadowMapProjectedAlphaByte,
-  normalizeVsmLightDirection,
-  resolveEffectiveVsmActiveLevelMasks,
-  resolveEffectiveVsmShadowLayerMask,
-  resolveVirtualShadowMapLevelSelection,
-  resolveVsmSingleLevelFootprint,
-  summarizeVirtualShadowMapProjectedRoi,
-  VirtualShadowMapController,
-  VSM_DEFAULT_NORMALIZED_LIGHT_DIR,
-  VsmDeferredBufferRetirementQueue,
-  VsmDynamicBudgetFeedbackController,
-} from '@forgeax/engine-shader/srp-vsm';
+} from '@forgeax/engine-shader/kernel-frame';
 export * from './asset-primitives.js';
 export * from './command-stream.js';
 export * from './contract.js';
@@ -458,10 +427,10 @@ export {
   DEFAULT_BROWSER_TARGET_CAPABILITIES,
   DEFAULT_DESKTOP_TARGET_CAPABILITIES,
   DEFAULT_WECHAT_TARGET_CAPABILITIES,
+  type DynamicGiSlotFactory,
   type FallbackTextureKind,
   type HzbSlotFactory,
   type LightShaftsSlotFactory,
-  type LumenHwrtSlotFactory,
   type MarkerSlotFactory,
   mountRenderPluginsSync,
   type RenderPluginSlotMap,
@@ -500,10 +469,10 @@ export type {
 } from './pipeline/features/debug-draw-feature.js';
 export type * from './pipeline/features/depth-of-field-feature.js';
 export type * from './pipeline/features/depth-pyramid-feature.js';
+export type * from './pipeline/features/dynamic-gi-feature.js';
 export type * from './pipeline/features/froxel-volumetric-fog-feature.js';
 export type * from './pipeline/features/gtao-feature.js';
 export type * from './pipeline/features/light-shafts-feature.js';
-export type * from './pipeline/features/lumen-hwrt-feature.js';
 export type * from './pipeline/features/morph-geometry-feature.js';
 export type * from './pipeline/features/occlusion-cull-feature.js';
 export type * from './pipeline/features/oit-composite-feature.js';
@@ -518,7 +487,7 @@ export type * from './pipeline/features/ssgi-feature.js';
 export type * from './pipeline/features/stereo-composite-feature.js';
 export type * from './pipeline/features/subsurface-scatter-feature.js';
 export type * from './pipeline/features/taa-feature.js';
-export type * from './pipeline/features/tsr-feature.js';
+export type * from './pipeline/features/temporal-upscaler-feature.js';
 export type * from './pipeline/features/vfx-feature.js';
 export {
   buildKernel4BglCustomCardCaptureWgsl,
@@ -534,15 +503,13 @@ export {
   type Kernel4BglCustomShadowCasterOptions,
   type Kernel4BglCustomSurfaceOptions,
   type Kernel4BglCustomVarying,
+  type Kernel4BglShadingModelSpec,
   WGSL_KERNEL_4BGL_CARD_CAPTURE,
   WGSL_KERNEL_4BGL_DEPTH,
   WGSL_KERNEL_4BGL_NORMAL,
   WGSL_KERNEL_4BGL_PBR,
   WGSL_KERNEL_4BGL_PBR_SKINNED,
   WGSL_KERNEL_4BGL_UNLIT_PRIMITIVE,
-  WGSL_KERNEL_BLOOM_BLUR_H,
-  WGSL_KERNEL_BLOOM_BLUR_V,
-  WGSL_KERNEL_BLOOM_EXTRACT_H,
   WGSL_KERNEL_DEBUG_LINES,
   WGSL_KERNEL_ENV_BACKGROUND,
   WGSL_KERNEL_ENV_BACKGROUND_CUBE,
@@ -568,6 +535,7 @@ export { KernelStandardSceneRenderer } from './pipeline/standard-renderer.js';
 export { needsForwardInDeferred } from './pipeline/standard-renderer-passes.js';
 export * from './pipeline/visibility-buffer/index.js';
 export * from './pso-key.js';
+export * from './render-paths/index.js';
 export * from './retained-asset-bridge.js';
 export * from './retained-scene-sync.js';
 export * from './rhi-capabilities/index.js';
@@ -580,7 +548,6 @@ export {
   type KernelTransformSlabSlot,
 } from './scene-objects.js';
 export * from './scene-sync-primitives.js';
-export * from './srp/index.js';
 export * from './surface-contract.js';
 export * from './target-pool-primitives.js';
 export {

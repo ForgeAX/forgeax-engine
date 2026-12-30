@@ -1,5 +1,5 @@
 // Real Dawn GPU end-to-end verification for procedural GPU material atoms:
-//   1. `GpuTextures.bakePbr` full Substance DAG (height -> slopeBlur -> heightToNormal ->
+//   1. `GpuTextures.bakePbr` full height-first procedural PBR DAG (height -> slopeBlur -> heightToNormal ->
 //      heightToAo -> normalToCurvature -> colorize MRT -> Toksvig co-mipmaps) + live re-bake.
 //   2. GPU Toksvig/LEADR roughness conservation proof (bumpy mip 4 widens roughness monotonically
 //      relative to mip 0 while flat control preserves roughness across mip levels).
@@ -85,7 +85,7 @@ function regionStats(
 }
 
 describe('GPU procedural material atoms and GpuTextures.bakePbr [dawn]', () => {
-  it('bakes Substance height-first PBR maps on GPU and updates live via assets.update', async () => {
+  it('bakes height-first procedural PBR maps on GPU and updates live via assets.update', async () => {
     const { kernel, uncapturedErrors } = await createDawnKernel();
     const size = 96;
     const host = KernelRenderHost.create(kernel, {

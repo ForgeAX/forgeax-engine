@@ -1707,6 +1707,33 @@ export class ViewWorkspaceShell {
     return true;
   }
 
+  private applyTargetSurfaceVisibility(
+    entry: { exactSurface?: boolean; surfacePlacement?: string; surface: HTMLElement },
+    tabId: string,
+    selected: boolean,
+  ): void {
+    // The borrowed CLI carrier stays active across tab changes. Workspace
+    // previews can stop background rendering when their presentation is hidden.
+    if (entry.exactSurface && tabId === VIEW_DISPLAY_TAB_ID) {
+      if (entry.surface.hidden !== false) entry.surface.hidden = false;
+      if (entry.surface.style) {
+        const visibility = selected ? 'visible' : 'hidden';
+        const pointerEvents = selected ? 'auto' : 'none';
+        if (entry.surface.style.visibility !== visibility) entry.surface.style.visibility = visibility;
+        if (entry.surface.style.pointerEvents !== pointerEvents) entry.surface.style.pointerEvents = pointerEvents;
+      }
+      return;
+    }
+    if (entry.surfacePlacement !== 'owner') {
+      const hidden = !selected;
+      if (entry.surface.hidden !== hidden) entry.surface.hidden = hidden;
+      if (entry.surface.style) {
+        const display = selected ? '' : 'none';
+        if (entry.surface.style.display !== display) entry.surface.style.display = display;
+      }
+    }
+  }
+
   syncTargetSurfaces() {
     const surfaces = this.targetContainer;
     if (!surfaces) return;
@@ -1725,24 +1752,7 @@ export class ViewWorkspaceShell {
       const selected = this.state.selectedTabId === tabId &&
         !(tabId === VIEW_WORKSPACE_TAB_ID &&
           (this.state.targetBinding === 'play' || this.state.play?.phase === 'starting'));
-      // The borrowed CLI carrier stays active across tab changes. Workspace
-      // previews can stop background rendering when their presentation is hidden.
-      if (entry.exactSurface && tabId === VIEW_DISPLAY_TAB_ID) {
-        if (entry.surface.hidden !== false) entry.surface.hidden = false;
-        if (entry.surface.style) {
-          const visibility = selected ? 'visible' : 'hidden';
-          const pointerEvents = selected ? 'auto' : 'none';
-          if (entry.surface.style.visibility !== visibility) entry.surface.style.visibility = visibility;
-          if (entry.surface.style.pointerEvents !== pointerEvents) entry.surface.style.pointerEvents = pointerEvents;
-        }
-      } else {
-        const hidden = !selected;
-        if (entry.surface.hidden !== hidden) entry.surface.hidden = hidden;
-        if (entry.surface.style) {
-          const display = selected ? '' : 'none';
-          if (entry.surface.style.display !== display) entry.surface.style.display = display;
-        }
-      }
+      this.applyTargetSurfaceVisibility(entry, tabId, selected);
       const selectedMark = selected ? 'true' : 'false';
       if (entry.surface.dataset.forgeaxViewSelected !== selectedMark) {
         entry.surface.dataset.forgeaxViewSelected = selectedMark;

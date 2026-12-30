@@ -1,5 +1,5 @@
 // Real Metal Dawn GPU verification for:
-// 1. surfaceTriplanarWeights + surfacePerturbNormal (UE 5.9 PerturbNormalHQ / Mikkelsen screen-space bump)
+// 1. surfaceTriplanarWeights + surfacePerturbNormal (PerturbNormalHQ / Mikkelsen screen-space bump)
 // 2. Materials.surface({ shadingModel: 'two-sided-foliage', diffuseTransmission, diffuseTransmissionColor, surfaceWgsl })
 // 3. End-to-end runtime Terrain created via Materials.standard + terrainWeightsFromSlopeHeight
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';

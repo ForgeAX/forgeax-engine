@@ -1,7 +1,7 @@
 import type {
   KernelResourceKey,
   KernelStandardMaterialInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   buildTier1CustomMaterialLayout,
   type CanonicalMaterialTextureSlotName,
@@ -9,7 +9,7 @@ import {
   packTier1UvTransformSlot,
   resolveSceneGroup2FragmentSampledTextureCount,
   resolveStandardMaterialTextureTier,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { AssetHandle, MaterialAsset, MaterialValue } from '@forgeax/engine-types';
 import type { KernelSamplerDesc } from '../contract.js';
 import { extractMaterialSubsurface } from './scene-helpers.js';

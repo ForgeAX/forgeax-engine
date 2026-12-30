@@ -4,8 +4,9 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createRequire, isBuiltin } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
 import type { AuthoredRuntimePack } from '@forgeax/engine-app';
 import type { EngineWorkspaceProjectPreparation } from '@forgeax/engine-app/workspace';
@@ -76,7 +77,12 @@ import {
 import { type ProjectBuildClosure, resolveProjectBuildClosure } from './build/closure.js';
 import { loadProjectCookers } from './build/cookers.js';
 import type { prepareDesktopBuild } from './build/desktop.js';
-import { executionBootstrapEntry, executionWorkerEntries } from './build/execution-workers.js';
+import {
+  collectShaderCompilerClosureEvidence,
+  type ExecutionWorkerShaderClosure,
+  executionBootstrapEntry,
+  executionWorkerEntries,
+} from './build/execution-workers.js';
 import { createLiveProjectRefresher } from './build/live-project-refresh.js';
 import type { preparePlayerBuild } from './build/player.js';
 import {
@@ -154,7 +160,12 @@ import { createSessionImporters, DEFAULT_IMPORTERS } from './importers.js';
 import { GPU_PASS_TIMING_PARAM, LIVE_BRIDGE_OWNER_PARAM } from './live-bridge-url.js';
 import type { DevKitAppOptions } from './plugin-build.js';
 import { commandError, readProjectFacts, readProjectStartupTimeoutMs } from './project.js';
-import { projectSourceRoots, scanProjectSources } from './project-source-scan.js';
+import {
+  isExcludedOptionalEngineContentPath,
+  projectDemandsOptionalWaterContent,
+  projectSourceRoots,
+  scanProjectSources,
+} from './project-source-scan.js';
 import { DEV_PREPARATION_TIMEOUT_MS } from './startup-budget.js';
 import { traceDevStartup } from './startup-timing.js';
 import { readProjectToolContracts } from './tools/project-tools.js';
@@ -741,8 +752,15 @@ const recipeValue = query.get('forgeax-tool-recipe');`,
           if (firstFrameAbort.signal.aborted) return;
         }
         const { engineWorkspaceBrowserPlugin } = await import('@forgeax/engine/app/workspace');
+        const previewReloadListeners = new WeakMap();
+        const subscribeAssetReload = (targetApp, listener) => {
+          const set = previewReloadListeners.get(targetApp);
+          if (!set) return () => {};
+          set.add(listener);
+          return () => set.delete(listener);
+        };
         const fiber = await ctx.plugin(engineWorkspaceBrowserPlugin, {
-          app, canvas, surface: engineWorkspaceSurface, transport: hostTransport,
+          app, canvas, surface: engineWorkspaceSurface, transport: hostTransport, subscribeAssetReload,
           ...(workspaceMode ? { createPreviewApp: async ({ context, canvas: previewCanvas, asset, targetId }) => {
             const vfx = asset.kind === 'vfx' ? await makeVfxRuntimeHost() : undefined;
             const previewWater = ${waterOption ? 'undefined' : "asset.kind === 'material' && await isSingleLayerWaterPreviewAsset(app.assets, asset.guid) ? (await import('@forgeax/engine/water/app')).appWater : undefined"};
@@ -756,8 +774,14 @@ const recipeValue = query.get('forgeax-tool-recipe');`,
             }, bundler);
             if (!created.ok) throw created.error;
             if (import.meta.env.DEV && typeof attachDevCatalogHotReload === 'function' && typeof context?.effect === 'function' && created.value?.assets) {
-              const detachPreviewCatalogHotReload = attachDevCatalogHotReload(created.value.assets, { transport: hostTransport, invalidateCatalogCache: clearCatalogEnumerateCache });
-              context.effect(() => () => detachPreviewCatalogHotReload(), 'devkit/preview-catalog-hot-reload');
+              const reloadListeners = new Set();
+              previewReloadListeners.set(created.value, reloadListeners);
+              const detachPreviewCatalogHotReload = attachDevCatalogHotReload(created.value.assets, {
+                transport: hostTransport,
+                invalidateCatalogCache: clearCatalogEnumerateCache,
+                onReload: (guid) => { for (const listener of reloadListeners) listener(guid); },
+              });
+              context.effect(() => () => { previewReloadListeners.delete(created.value); detachPreviewCatalogHotReload(); }, 'devkit/preview-catalog-hot-reload');
             }
             ${rhiWindow.arm}
             if (vfx) previewVfxHosts.set(created.value, vfx);
@@ -1280,6 +1304,20 @@ const appBootstrapPlugin = {
       },
       {
         ...bundler, ...(Reflect.has(globalThis, '__forgeaxSingleHtml') ? { workerScriptDelivery: 'embedded' } : {}),
+        ...(import.meta.env.DEV && !workerExecution && rhiCaptureRequested
+          ? {
+              attachGpuDeviceRecorder: async (device: GPUDevice, surface: GPUCanvasContext | undefined) => {
+                const rhiDebug = await import('@forgeax/engine/rhi-debug');
+                rhiDebug.installRhiDebugHostHooks?.();
+                const attached = await rhiDebug.attachGpuDeviceRecorder(
+                  device,
+                  surface === undefined ? {} : { surface },
+                );
+                if (!attached.ok) throw new Error(attached.error.hint);
+                return attached.value;
+              },
+            }
+          : {}),
         configurationHost: bundler.configurationHost ?? createBrowserConfigurationHost(${JSON.stringify(facts.id)}),
         ${
           features.audio
@@ -1817,7 +1855,7 @@ export async function serveBrowserDist(
     plugins: [startupCacheHttp(), await preparePreviewHttpArtifacts(distRoot, manifest)],
     preview: {
       open: false,
-      ...(scope === 'private' ? { host: '127.0.0.1' } : {}),
+      host: '127.0.0.1',
       ...port,
       ...(headers === 'none'
         ? {}
@@ -1927,7 +1965,9 @@ function addWorkspaceTimingPlugins(
   });
 }
 
-async function createGeneratedRoot(
+const activeGeneratedRoots = new Map<string, number>();
+
+async function acquireGeneratedRoot(
   projectRoot: string,
   serving: boolean,
   stable: string | undefined,
@@ -1935,10 +1975,26 @@ async function createGeneratedRoot(
   const generatedBase = resolve(projectRoot, '.forgeax', 'generated');
   await mkdir(generatedBase, { recursive: true });
   if (!serving) return generatedBase;
-  if (stable === undefined) return mkdtemp(resolve(generatedBase, 'serve-'));
-  await rm(stable, { recursive: true, force: true });
+  if (stable === undefined) {
+    const dir = await mkdtemp(resolve(generatedBase, 'serve-'));
+    activeGeneratedRoots.set(dir, 1);
+    return dir;
+  }
+  const refs = (activeGeneratedRoots.get(stable) ?? 0) + 1;
+  activeGeneratedRoots.set(stable, refs);
+  if (refs === 1) await rm(stable, { recursive: true, force: true });
   await mkdir(stable, { recursive: true });
   return stable;
+}
+
+async function releaseGeneratedRoot(generated: string): Promise<void> {
+  const remaining = (activeGeneratedRoots.get(generated) ?? 1) - 1;
+  if (remaining > 0) {
+    activeGeneratedRoots.set(generated, remaining);
+    return;
+  }
+  activeGeneratedRoots.delete(generated);
+  await rm(generated, { recursive: true, force: true });
 }
 
 async function captureBuildMaterialSources(
@@ -2096,7 +2152,7 @@ function projectSourceWatchPlugin(projectWatchPaths: readonly string[]): Plugin 
   };
 }
 
-function generatedHostOwnerPlugin(generated: string): Plugin {
+function generatedHostOwnerPlugin(release: () => Promise<void>): Plugin {
   let generatedServers = 0;
   return {
     name: 'forgeax:generated-host-owner',
@@ -2109,15 +2165,15 @@ function generatedHostOwnerPlugin(generated: string): Plugin {
     },
     async closeServer() {
       generatedServers -= 1;
-      if (generatedServers === 0) await rm(generated, { recursive: true, force: true });
+      if (generatedServers === 0) await release();
     },
   };
 }
 
-async function rhiDebugPlugins(projectRoot: string): Promise<Plugin[]> {
+async function rhiDebugPlugins(projectRoot: string, workspaceServing = false): Promise<Plugin[]> {
   const engineDebug = process.env.FORGEAX_ENGINE_RHI_DEBUG === '1';
   const previewWindow = process.env.FORGEAX_PREVIEW_RHI_WINDOW === '1';
-  if (!engineDebug && !previewWindow) return [];
+  if (!engineDebug && !previewWindow && !workspaceServing) return [];
   const { vitePluginRhiDebug } = await import('@forgeax/engine-rhi-debug/vite');
   return [
     {
@@ -2407,8 +2463,7 @@ function viteServerOptions(
 async function failProjectPreparation(
   cause: unknown,
   disposePreparation: (() => Promise<void>) | undefined,
-  ownsGeneratedRoot: boolean,
-  generated: string,
+  release: () => Promise<void>,
 ): Promise<never> {
   const failures: unknown[] = [cause];
   try {
@@ -2416,12 +2471,10 @@ async function failProjectPreparation(
   } catch (error) {
     failures.push(error);
   }
-  if (ownsGeneratedRoot) {
-    try {
-      await rm(generated, { recursive: true, force: true });
-    } catch (error) {
-      failures.push(error);
-    }
+  try {
+    await release();
+  } catch (error) {
+    failures.push(error);
   }
   throw failures.length === 1
     ? cause
@@ -2492,18 +2545,46 @@ function isSessionSourceUpdate(
   );
 }
 
+function resolveImmutableFrontendPath(specifier: string | undefined): string | undefined {
+  if (!specifier) return undefined;
+  if (specifier.startsWith('file:')) {
+    try {
+      return resolve(fileURLToPath(specifier));
+    } catch {
+      return undefined;
+    }
+  }
+  return isAbsolute(specifier) ? resolve(specifier) : undefined;
+}
+
+async function canonicalPathForCompare(path: string): Promise<string> {
+  const resolved = resolve(path);
+  try {
+    return await realpath(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 function assertImmutableFrontendUnchanged(
-  sourcePath: string,
+  canonicalSourcePath: string,
+  canonicalImmutablePath: string | undefined,
   authoringSource: boolean | undefined,
   isAsset: boolean,
+  underProject: boolean,
   sessionSource: boolean,
   changedCount: number,
   host: DevKitHostBinding | undefined,
 ): void {
-  if (!host?.frontendModule || authoringSource || isAsset) return;
+  if (!host?.frontendModule) return;
+  if (canonicalImmutablePath !== undefined && canonicalSourcePath === canonicalImmutablePath)
+    hostBindingError(
+      `external frontend modules are immutable; source changed: ${canonicalSourcePath}; supply a new revision/binding and replace the page`,
+    );
+  if (authoringSource || isAsset || underProject) return;
   if (sessionSource || changedCount > 0)
     hostBindingError(
-      `external frontend modules are immutable; source changed: ${sourcePath}; supply a new revision/binding and replace the page`,
+      `external frontend modules are immutable; source changed: ${canonicalSourcePath}; supply a new revision/binding and replace the page`,
     );
 }
 
@@ -2518,7 +2599,16 @@ async function classifyProjectHotUpdate(input: HotUpdateInputs): Promise<{
     relative(input.projectRoot, sourcePath).split(sep).includes('.forgeax')
   )
     return { action: 'swallow', sourcePath };
+  const [canonicalSourcePath, canonicalProjectRoot, rawImmutablePath] = await Promise.all([
+    canonicalPathForCompare(sourcePath),
+    canonicalPathForCompare(input.projectRoot),
+    Promise.resolve(resolveImmutableFrontendPath(input.host?.frontendModule?.specifier)),
+  ]);
+  const canonicalImmutablePath =
+    rawImmutablePath === undefined ? undefined : await canonicalPathForCompare(rawImmutablePath);
   const underRoot = input.roots.some((root) => sourcePath.startsWith(`${root}${sep}`));
+  const underProject =
+    underRoot || isFilesystemPathWithin(canonicalProjectRoot, canonicalSourcePath);
   const isAsset = isAssetDeclarationUpdate(sourcePath, underRoot, input);
   const captured = isAsset || authoringSource ? undefined : input.sourceInputs.get(sourcePath);
   if (captured !== undefined && !(await hasCapturedRevisionChanged(input.context.file, captured)))
@@ -2526,9 +2616,11 @@ async function classifyProjectHotUpdate(input: HotUpdateInputs): Promise<{
   const changedModules = input.context.server.moduleGraph.getModulesByFile(input.context.file);
   const sessionSource = isSessionSourceUpdate(sourcePath, isAsset, changedModules, input);
   assertImmutableFrontendUnchanged(
-    sourcePath,
+    canonicalSourcePath,
+    canonicalImmutablePath,
     authoringSource,
     isAsset,
+    underProject,
     sessionSource,
     changedModules?.size ?? 0,
     input.host,
@@ -3050,15 +3142,18 @@ function isIgnoredViteInventoryPath(path: string, failedSources: ReadonlySet<str
 function executionWorkerClosure(
   hostFeatures: HostEnabledFeatures,
   facts: ProjectFacts,
-): {
-  readonly runtimePacks: boolean;
-  readonly videoBridge: boolean;
-  readonly shaderPublication: 'compiled' | 'source';
-} {
+  inventory?: Pick<ScanInventory, 'declarations'>,
+): ExecutionWorkerShaderClosure {
+  const evidence = collectShaderCompilerClosureEvidence(facts, inventory);
   return {
     runtimePacks: hostFeatures.runtimePacks,
     videoBridge: hostFeatures.videoBridge,
+    vfx: hostFeatures.vfx,
+    water: hostFeatures.water,
+    rhiDebug: hostFeatures.rhiDebug,
     shaderPublication: facts.shaderPublication ?? 'source',
+    hasSourceMaterialAssets: evidence.hasSourceMaterialAssets,
+    externalLibraryGuids: evidence.externalLibraryGuids,
   };
 }
 
@@ -3117,7 +3212,13 @@ export async function createViteConfig(
   timing('canonical-kit');
   const serving = command === 'serve';
   const staticPrograms = nativeProgramDelivery(options);
-  const generated = await createGeneratedRoot(facts.root, serving, options.generatedRoot);
+  const generated = await acquireGeneratedRoot(facts.root, serving, options.generatedRoot);
+  let generatedReleased = false;
+  const releaseGenerated = async (): Promise<void> => {
+    if (!serving || generatedReleased) return;
+    generatedReleased = true;
+    await releaseGeneratedRoot(generated);
+  };
   let disposePreparation: (() => Promise<void>) | undefined;
   try {
     const realProjectRoot = await realpath(facts.root);
@@ -3125,7 +3226,10 @@ export async function createViteConfig(
     const projectRoots = facts.assetRoots.map((root) => resolve(facts.root, root));
     const sourceRoots = projectSourceRoots(facts);
     const failedSources = new Set<string>();
-    const ignorePath = (path: string) => isIgnoredViteInventoryPath(path, failedSources);
+    const includeOptionalWaterContent = projectDemandsOptionalWaterContent(facts);
+    const ignorePath = (path: string) =>
+      isExcludedOptionalEngineContentPath(facts, path, includeOptionalWaterContent) ||
+      isIgnoredViteInventoryPath(path, failedSources);
     const ddc = devKitDdcRoots(facts.root);
     const sharedBuildCacheRoot = sharedBuildCacheDirectory(
       process.env,
@@ -3149,6 +3253,7 @@ export async function createViteConfig(
     const [scanned, workspace] = await Promise.all([
       scanProjectSources(facts, sourceRoots, {
         sourceSnapshot,
+        includeOptionalWater: includeOptionalWaterContent,
         ...previewSourceFailureOptions(serving && workspacePreview, failedSources),
       }),
       projectEngineWorkspace(facts.root),
@@ -3553,13 +3658,13 @@ export async function createViteConfig(
         realGeneratedRoot,
         platformExecutionWorkers(platformBuild, cookerSession.appOptions),
         authoredRuntimePackIdentity(authoredPacks),
-        executionWorkerClosure(hostFeatures, facts),
+        executionWorkerClosure(hostFeatures, facts, inventory),
       ),
       executionBootstrapEntry(realGeneratedRoot),
-      ...servesPlugin(serving, () => generatedHostOwnerPlugin(generated)),
+      ...servesPlugin(serving, () => generatedHostOwnerPlugin(releaseGenerated)),
       ...(consumerAliasPlugin === undefined ? [] : [consumerAliasPlugin]),
       ...workspace.plugins(),
-      ...(serving ? await rhiDebugPlugins(facts.root) : []),
+      ...(serving ? await rhiDebugPlugins(facts.root, options.host?.workspace !== undefined) : []),
       buildShaderPlugin(
         facts,
         materialPackages,
@@ -3584,7 +3689,7 @@ export async function createViteConfig(
             try {
               await disposeSession();
             } finally {
-              if (serving) await rm(generated, { recursive: true, force: true });
+              await releaseGenerated();
             }
           },
           inputPaths: () =>
@@ -3754,7 +3859,7 @@ export async function createViteConfig(
       ),
     };
   } catch (cause) {
-    return failProjectPreparation(cause, disposePreparation, serving, generated);
+    return failProjectPreparation(cause, disposePreparation, releaseGenerated);
   }
 }
 

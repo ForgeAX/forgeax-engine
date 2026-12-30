@@ -616,7 +616,8 @@ it('recovers the same Renderer, World, and lease through two host loss cycles', 
         exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
         exposure: 1,
         // Keep the exposure fixed for the existing atmosphere pixel comparisons.
-        rangeEv: [0, 0],
+        minBrightness: 0,
+        maxBrightness: 0,
         colorLut: lutHandle,
         colorLutStrength: 0.5,
       })

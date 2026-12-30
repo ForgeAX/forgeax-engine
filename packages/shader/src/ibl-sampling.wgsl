@@ -127,7 +127,7 @@ fn projectSpecularRadiance(
   ).single;
 }
 
-// UE 5.8.1 / Frostbite off-specular peak direction for isotropic GGX IBL:
+// / Frostbite off-specular peak direction for isotropic GGX IBL:
 // lerp(N, R, (1 - r^2) * (sqrt(1 - r^2) + r^2)).
 fn environmentReflectionDirection(normal: vec3<f32>, view: vec3<f32>, roughness: f32) -> vec3<f32> {
   let r = saturate(roughness);

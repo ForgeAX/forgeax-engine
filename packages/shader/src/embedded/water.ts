@@ -143,7 +143,7 @@ const WATER_SLW_SSR_TRACE_BASE_BINDINGS = /*#__PURE__*/ (() =>
 /**
  * Authoritative 8x8 Single-Layer Water GBuffer tile reset + classification compute WGSL
  * (`water_tile_reset`, `water_tile_classify_compact`, `water_tile_classify_full`),
- * aligned with UE 5.8 `SingleLayerWaterComposite.usf:283-387`.
+ * aligned with.
  */
 export const WATER_TILE_CLASSIFY_WGSL = /*#__PURE__*/ (() =>
   joinWgsl(WATER_SLW_STANDARD_GBUFFER_BODY, waterTileClassifySource))();
@@ -203,7 +203,7 @@ fn ssr_water_trace_gbuffer_compact_tiled_history(
 /**
  * Authoritative Deferred Single-Layer Water Reflection Composite WGSL
  * (`vs_water_reflection_composite`, `fs_water_reflection_composite_compact`, `fs_water_reflection_composite_full`),
- * aligned with UE 5.8 `SingleLayerWaterComposite.usf:170-278` & `SingleLayerWaterRendering.cpp:1770-1849`.
+ * aligned with &.
  */
 export const WATER_REFLECTION_COMPOSITE_WGSL = /*#__PURE__*/ (() =>
   joinWgsl(WATER_SLW_STANDARD_GBUFFER_BODY, waterReflectionCompositeSource))();

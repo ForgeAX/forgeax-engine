@@ -1,11 +1,17 @@
 import { EmptyState } from '@forgeax/view-components';
+import { useRef } from 'react';
 import { resolveTextureResource } from '../draw-call-resources';
 import { type Translate, useViewerTranslation } from '../i18n';
 import { useOpenViewerPanel } from '../panel-navigation';
 import { useSelection } from '../selection-context';
-import { pipelineStateAnchor } from '../selectors';
+import {
+  pipelineStateAnchor,
+  shaderJumpAnchor,
+  shaderSourceAnchor,
+  tbdrOverlapAnchor,
+} from '../selectors';
 import type { ShaderPreviewSelection, ShaderPreviewWorkFacts } from '../shader-preview/session';
-import { useViewerContext, useViewModel } from '../viewer-context';
+import { hasTbdrPassOverlap, useViewerContext, useViewModel } from '../viewer-context';
 import type { ViewerModel, ViewerWork, WorkPipeline } from '../viewer-model';
 import { CodeMirrorShader } from './CodeMirrorShader';
 
@@ -82,6 +88,26 @@ export function selectedShaderPreview(
   return Object.keys(stages).length === 0 ? baseSelection : { ...baseSelection, stages };
 }
 
+const SECTION_DISPLAY_ORDER: readonly SectionId[] = [
+  'inputAssembly',
+  'vertexInput',
+  'shaders',
+  'rasterizer',
+  'depthStencil',
+  'blend',
+  'multisample',
+  'resourceBindings',
+];
+
+function isFullWidthSection(section: SectionId): boolean {
+  return (
+    section === 'inputAssembly' ||
+    section === 'vertexInput' ||
+    section === 'shaders' ||
+    section === 'resourceBindings'
+  );
+}
+
 function formatGpuNanoseconds(ns: number): string {
   if (ns >= 1_000_000) return `${(ns / 1_000_000).toFixed(2)} ms`;
   if (ns >= 1_000) return `${(ns / 1_000).toFixed(1)} us`;
@@ -140,35 +166,86 @@ function formatInputAssemblyRows(work: ViewerWork, t: Translate): readonly KeyVa
   return rows;
 }
 
+function ReadyPipelineTiming({
+  gpuTiming,
+  passTiming,
+  isolatePasses,
+  measureGpuTiming,
+  t,
+}: {
+  readonly gpuTiming: NonNullable<NonNullable<ReturnType<typeof useViewerContext>>['gpuTiming']>;
+  readonly passTiming: { readonly gpuNanoseconds?: number | null } | undefined;
+  readonly isolatePasses: boolean;
+  readonly measureGpuTiming: ((options?: { readonly isolate?: boolean }) => void) | undefined;
+  readonly t: Translate;
+}) {
+  const benchmark = gpuTiming.benchmark ?? null;
+  const unionNs = benchmark?.base.frame.union.p50 ?? gpuTiming.timing?.totalGpuNanoseconds ?? null;
+  const sumNs = benchmark?.base.frame.sum.p50 ?? null;
+  const isIsolated = gpuTiming.isolate === true || benchmark?.isolate === true;
+  const overlap =
+    !isIsolated && sumNs !== null && unionNs !== null && hasTbdrPassOverlap(sumNs, unionNs);
+  return (
+    <>
+      <span className="whitespace-nowrap">
+        {passTiming?.gpuNanoseconds !== null && passTiming?.gpuNanoseconds !== undefined
+          ? formatGpuNanoseconds(passTiming.gpuNanoseconds)
+          : t('gpuTimingPassUnknown')}
+      </span>
+      {unionNs !== null && (
+        <span className="whitespace-nowrap text-muted-foreground">
+          (
+          {benchmark !== null
+            ? t('gpuTimingFrameUnion', { duration: formatGpuNanoseconds(unionNs) })
+            : t('gpuTimingFrameTotal', { duration: formatGpuNanoseconds(unionNs) })}
+          )
+        </span>
+      )}
+      {overlap && (
+        <span
+          className="text-warning"
+          title={t('tbdrOverlapWarning')}
+          {...{ [tbdrOverlapAnchor()]: 'pipeline' }}
+        >
+          {t('tbdrOverlapWarning')}
+        </span>
+      )}
+      {measureGpuTiming !== undefined && (
+        <button
+          type="button"
+          className="forgeax-inline-action whitespace-nowrap shrink-0"
+          data-forgeax-measure-gpu-timing="true"
+          onClick={() => measureGpuTiming({ isolate: isolatePasses })}
+        >
+          {t('reMeasureGpuTiming')}
+        </button>
+      )}
+    </>
+  );
+}
+
 function PipelineGpuTimingCell({
   gpuTiming,
   passTiming,
+  isolatePasses,
   measureGpuTiming,
   t,
 }: {
   readonly gpuTiming: NonNullable<ReturnType<typeof useViewerContext>>['gpuTiming'] | undefined;
   readonly passTiming: { readonly gpuNanoseconds?: number | null } | undefined;
-  readonly measureGpuTiming: (() => void) | undefined;
+  readonly isolatePasses: boolean;
+  readonly measureGpuTiming: ((options?: { readonly isolate?: boolean }) => void) | undefined;
   readonly t: Translate;
 }) {
   if (gpuTiming?.status === 'ready') {
     return (
-      <>
-        <span>
-          {passTiming?.gpuNanoseconds !== null && passTiming?.gpuNanoseconds !== undefined
-            ? formatGpuNanoseconds(passTiming.gpuNanoseconds)
-            : t('gpuTimingPassUnknown')}
-        </span>
-        {gpuTiming.timing !== null && (
-          <span className="text-muted-foreground">
-            (
-            {t('gpuTimingFrameTotal', {
-              duration: formatGpuNanoseconds(gpuTiming.timing.totalGpuNanoseconds),
-            })}
-            )
-          </span>
-        )}
-      </>
+      <ReadyPipelineTiming
+        gpuTiming={gpuTiming}
+        passTiming={passTiming}
+        isolatePasses={isolatePasses}
+        measureGpuTiming={measureGpuTiming}
+        t={t}
+      />
     );
   }
   if (gpuTiming?.status === 'measuring') return <span>{t('measuringGpuTiming')}</span>;
@@ -187,9 +264,9 @@ function PipelineGpuTimingCell({
       {measureGpuTiming !== undefined ? (
         <button
           type="button"
-          className="forgeax-inline-action"
+          className="forgeax-inline-action whitespace-nowrap shrink-0"
           data-forgeax-measure-gpu-timing="true"
-          onClick={measureGpuTiming}
+          onClick={() => measureGpuTiming({ isolate: isolatePasses })}
         >
           {t('measureGpuTiming')}
         </button>
@@ -227,6 +304,8 @@ export function PipelineState(_props?: { readonly className?: string }) {
   };
   const gpuTiming = viewerContext?.gpuTiming;
   const measureGpuTiming = viewerContext?.measureGpuTiming;
+  const isolatePasses = viewerContext?.isolatePasses ?? gpuTiming?.isolate ?? false;
+  const shaderSectionRef = useRef<HTMLDivElement>(null);
   const passTiming =
     work === undefined
       ? undefined
@@ -234,63 +313,102 @@ export function PipelineState(_props?: { readonly className?: string }) {
 
   return (
     <section
-      className="forgeax-panel flex flex-col overflow-auto"
+      className="forgeax-panel flex flex-col overflow-auto min-w-0"
       {...{ [pipelineStateAnchor()]: selected ? 'selected' : 'default' }}
     >
       {!selected || model === null ? (
         <EmptyState title={t('noWork')} description={t('selectPipeline')} />
       ) : (
-        <div className="space-y-fx-12 p-fx-12 text-compact">
+        <div className="space-y-fx-12 p-fx-12 text-compact min-w-0">
           <div className="text-caption text-muted-foreground">
             {t('work', { index: work.workIndex })}
           </div>
-          <div className="grid grid-cols-2 gap-x-fx-12 gap-y-fx-4 border-b border-border pb-fx-12">
-            <span className="text-muted-foreground">workIndex</span>
-            <span data-forgeax-work-index={String(work.workIndex)}>{work.workIndex}</span>
-            <span className="text-muted-foreground">eventIndex</span>
-            <span>{work.eventIndex}</span>
-            <span className="text-muted-foreground">passIndex</span>
-            <span>{work.passIndex}</span>
-            <span className="text-muted-foreground">{t('method')}</span>
-            <span className="font-mono">{work.kind}</span>
-            <span className="text-muted-foreground">{t('gpuTiming')}</span>
+          <div className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] gap-x-fx-12 gap-y-fx-4 border-b border-border pb-fx-12">
+            <span className="min-w-0 truncate text-muted-foreground">workIndex</span>
+            <span className="min-w-0 truncate" data-forgeax-work-index={String(work.workIndex)}>
+              {work.workIndex}
+            </span>
+            <span className="min-w-0 truncate text-muted-foreground">eventIndex</span>
+            <span className="min-w-0 truncate">{work.eventIndex}</span>
+            <span className="min-w-0 truncate text-muted-foreground">passIndex</span>
+            <span className="min-w-0 truncate">{work.passIndex}</span>
+            <span className="min-w-0 truncate text-muted-foreground">{t('method')}</span>
+            <span className="min-w-0 break-words font-mono">{work.kind}</span>
+            <span className="min-w-0 truncate text-muted-foreground">{t('gpuTiming')}</span>
             <span
-              className="flex flex-wrap items-center gap-fx-6 font-mono text-caption"
+              className="min-w-0 flex flex-wrap items-center gap-fx-6 font-mono text-caption"
               data-forgeax-gpu-timing={gpuTiming?.status ?? 'unavailable'}
             >
               <PipelineGpuTimingCell
                 gpuTiming={gpuTiming}
                 passTiming={passTiming}
+                isolatePasses={isolatePasses}
                 measureGpuTiming={measureGpuTiming}
                 t={t}
               />
             </span>
           </div>
-          <div className="grid grid-cols-2 gap-fx-6">
-            {ALL_SECTIONS.map((section) => {
-              const fullWidth = section === 'inputAssembly' || section === 'resourceBindings';
+          <div className="grid grid-cols-2 gap-fx-6 min-w-0">
+            {SECTION_DISPLAY_ORDER.map((section) => {
+              const fullWidth = isFullWidthSection(section);
               return (
                 <div
                   key={section}
                   className={
                     fullWidth
-                      ? 'col-span-2 border-b border-border p-fx-8'
-                      : 'border-b border-border p-fx-8'
+                      ? 'col-span-2 min-w-0 border-b border-border p-fx-8'
+                      : 'min-w-0 border-b border-border p-fx-8'
                   }
                 >
                   <div className="flex items-center justify-between gap-fx-8 text-caption font-medium text-foreground">
-                    <span>{t(section)}</span>
+                    <span className="min-w-0 truncate">{t(section)}</span>
+                    {section === 'shaders' && work.pipeline.shaders.length > 0 && (
+                      <button
+                        type="button"
+                        className="forgeax-inline-action shrink-0 whitespace-nowrap"
+                        onClick={() =>
+                          shaderSectionRef.current?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'start',
+                          })
+                        }
+                        {...{ [shaderJumpAnchor()]: '' }}
+                      >
+                        {t('shaderJump')}
+                      </button>
+                    )}
                     {section === 'resourceBindings' && work.bindings.length > 0 && (
-                      <span className="font-normal text-muted-foreground">
+                      <span className="shrink-0 whitespace-nowrap font-normal text-muted-foreground">
                         {t('bindingCount', { count: work.bindings.length })}
                       </span>
                     )}
                   </div>
-                  <div className="mt-fx-4 break-all text-muted-foreground">
+                  <div
+                    className={
+                      section === 'inputAssembly'
+                        ? 'mt-fx-4 min-w-0 text-muted-foreground'
+                        : 'mt-fx-4 min-w-0 break-words text-muted-foreground'
+                    }
+                  >
                     {section === 'shaders' ? (
-                      work.pipeline.shaders
-                        .map((shader) => `${shader.stage}:${shader.entryPoint ?? '-'}`)
-                        .join(', ') || t('none')
+                      work.pipeline.shaders.length === 0 ? (
+                        t('none')
+                      ) : (
+                        <ul className="space-y-fx-2 font-mono text-foreground">
+                          {work.pipeline.shaders.map((shader) => {
+                            const label = `${shader.stage}:${shader.entryPoint ?? '-'}`;
+                            return (
+                              <li
+                                key={`${shader.stage}:${shader.moduleHandleId}`}
+                                className="truncate"
+                                title={label}
+                              >
+                                {label}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )
                     ) : section === 'resourceBindings' ? (
                       work.bindings.length === 0 ? (
                         t('none')
@@ -399,14 +517,14 @@ export function PipelineState(_props?: { readonly className?: string }) {
               );
             })}
           </div>
-          <div className="grid grid-cols-2 gap-x-fx-12 gap-y-fx-8 border-t border-border pt-fx-12">
-            <span className="text-muted-foreground">{t('pipeline')}</span>
+          <div className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] gap-x-fx-12 gap-y-fx-8 border-t border-border pt-fx-12">
+            <span className="min-w-0 truncate text-muted-foreground">{t('pipeline')}</span>
             {work.pipeline.pipelineHandleId === undefined ? (
-              <span className="font-mono">{work.pipeline.status}</span>
+              <span className="min-w-0 truncate font-mono">{work.pipeline.status}</span>
             ) : (
               <button
                 type="button"
-                className="forgeax-resource-link"
+                className="forgeax-resource-link min-w-0"
                 aria-label={t('openResource', {
                   id: work.pipeline.pipelineHandleId,
                   panel: t('resourceInspector'),
@@ -417,27 +535,37 @@ export function PipelineState(_props?: { readonly className?: string }) {
                 {work.pipeline.pipelineHandleId}
               </button>
             )}
-            <span className="text-muted-foreground">{t('pipelineDescriptor')}</span>
-            <pre className="forgeax-code-block min-w-0" data-forgeax-pipeline-descriptor>
-              {work.pipeline.descriptor === undefined
-                ? (work.pipeline.reason ?? t('unavailable'))
-                : JSON.stringify(work.pipeline.descriptor, null, 2)}
-            </pre>
-            {work.pipeline.shaders.map((shader) => {
-              const selection = selectedShaderPreview(model, work.workIndex, shader.stage);
-              return (
-                <div key={shader.stage} className="col-span-2 border-t border-border py-fx-8">
-                  <span className="font-mono">
-                    {shader.stage} {shader.moduleHandleId} {shader.entryPoint ?? '-'}
-                  </span>
-                  {selection === null ? (
-                    <p className="text-muted-foreground">{t('shaderUnavailable')}</p>
-                  ) : (
-                    <CodeMirrorShader selection={selection} />
-                  )}
-                </div>
-              );
-            })}
+            <div
+              ref={shaderSectionRef}
+              className="col-span-2 space-y-fx-8"
+              {...{ [shaderSourceAnchor()]: '' }}
+            >
+              {work.pipeline.shaders.map((shader) => {
+                const selection = selectedShaderPreview(model, work.workIndex, shader.stage);
+                return (
+                  <div key={shader.stage} className="border-t border-border py-fx-8">
+                    <span className="font-mono break-words">
+                      {shader.stage} {shader.moduleHandleId} {shader.entryPoint ?? '-'}
+                    </span>
+                    {selection === null ? (
+                      <p className="text-muted-foreground">{t('shaderUnavailable')}</p>
+                    ) : (
+                      <CodeMirrorShader selection={selection} />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <details className="col-span-2 border-t border-border pt-fx-8">
+              <summary className="cursor-pointer text-caption text-muted-foreground">
+                {t('pipelineDescriptor')}
+              </summary>
+              <pre className="forgeax-code-block mt-fx-6 min-w-0" data-forgeax-pipeline-descriptor>
+                {work.pipeline.descriptor === undefined
+                  ? (work.pipeline.reason ?? t('unavailable'))
+                  : JSON.stringify(work.pipeline.descriptor, null, 2)}
+              </pre>
+            </details>
             {work.vertexBuffers.map((buffer) => (
               <button
                 type="button"

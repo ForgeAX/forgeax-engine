@@ -42,6 +42,7 @@ import type {
   KernelGraphCopyTextureToBufferPassDesc,
   KernelGraphDepthAttachment,
   KernelGraphFrameResources,
+  KernelGraphMipGenFilter,
   KernelGraphNativeUiPassDesc,
   KernelGraphRasterEncoder,
   KernelGraphRasterPassDesc,
@@ -125,8 +126,13 @@ export type CompiledGraphPassEntry<Frame> =
   | {
       readonly kind: 'mipgen';
       readonly name: string;
+      readonly labelId: number;
       readonly target: KernelGraphTextureHandle;
       readonly when?: (frame: Frame) => boolean;
+      readonly filter?: (
+        frame: Frame,
+        format: GPUTextureFormat,
+      ) => KernelGraphMipGenFilter | undefined;
     }
   | {
       readonly kind: 'readback';
@@ -387,6 +393,19 @@ export class CompiledKernelGraph<Frame> {
   private readonly computeEncoder = new ReusableComputeEncoder();
   private readonly rasterPassDescs: (RetainedRasterPassDesc | undefined)[];
   private readonly executedPassNames: string[] = [];
+  private readonly mipViewSubresource = { baseMipLevel: 0, mipLevelCount: 1 };
+  private readonly mipColorAttachment: MutableColorAttachmentDesc = {
+    texture: 0 as TextureOrTempId,
+    mipLevel: 0,
+    arrayLayer: 0,
+    loadOp: 'clear',
+    storeOp: 'store',
+    clearColor: [0, 0, 0, 1],
+  };
+  private readonly mipPassDesc: RetainedRasterPassDesc = {
+    labelId: 0,
+    colorAttachments: [this.mipColorAttachment],
+  };
   private activeRecorder: FrameRecorder | undefined;
   private lastBatchMergedPassCount = 0;
   private nextFrameId = 1;
@@ -732,7 +751,7 @@ export class CompiledKernelGraph<Frame> {
       case 'mipgen':
         if (entry.when === undefined || entry.when(frame)) {
           this.executedPassNames.push(entry.name);
-          recorder.generateMips(this.ensureTexture(entry.target.id));
+          this.emitMipGenPass(entry, recorder, frame);
         }
         break;
       case 'readback':
@@ -740,6 +759,40 @@ export class CompiledKernelGraph<Frame> {
           this.executedPassNames.push(entry.name);
         }
         break;
+    }
+  }
+
+  private emitMipGenPass(
+    entry: Extract<CompiledGraphPassEntry<Frame>, { kind: 'mipgen' }>,
+    recorder: FrameRecorder,
+    frame: Frame,
+  ): void {
+    const texId = this.ensureTexture(entry.target.id);
+    const slot = this.textures[entry.target.id];
+    const filter = slot !== undefined ? entry.filter?.(frame, slot.format) : undefined;
+    if (
+      filter === undefined ||
+      slot === undefined ||
+      slot.arrayLayerCount !== 1 ||
+      slot.is3d ||
+      slot.mipLevelCount <= 1
+    ) {
+      recorder.generateMips(texId);
+      return;
+    }
+    this.mipPassDesc.labelId = entry.labelId;
+    this.mipColorAttachment.texture = texId;
+    for (let level = 1; level < slot.mipLevelCount; level++) {
+      this.mipViewSubresource.baseMipLevel = level - 1;
+      const bgId = recorder
+        .beginBindingSet()
+        .bindTextureView(0, texId, this.mipViewSubresource)
+        .bindSampler(1, filter.samplerId)
+        .finish();
+      this.mipColorAttachment.mipLevel = level;
+      recorder.beginRenderPass(this.mipPassDesc);
+      recorder.drawFullscreen(filter.shaderId, bgId);
+      recorder.endRenderPass();
     }
   }
 

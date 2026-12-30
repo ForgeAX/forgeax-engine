@@ -652,11 +652,11 @@
                 },
                 {
                   "id": "rendering.render.lighting.gi",
-                  "title": "Global Illumination (Lumen HWRT)",
+                  "title": "Global Illumination (Dynamic GI)",
                   "ownerPackage": "render",
                   "audience": "consumer",
                   "status": "experimental",
-                  "summary": "Opt-in Lumen-aligned hardware ray-traced multi-bounce indirect lighting on native wgpu ray-query adapters.",
+                  "summary": "Opt-in hardware ray-traced multi-bounce indirect lighting on native wgpu ray-query adapters.",
                   "doc": "packages/render/features/global-illumination.md",
                   "exports": ["@forgeax/engine/render#DEFAULT_STANDARD_PROFILE"]
                 }
@@ -721,7 +721,7 @@
               "ownerPackage": "render",
               "audience": "consumer",
               "status": "stable",
-              "summary": "Per-camera exposure, ACES/AgX tone mapping, bloom, GTAO ambient occlusion, TSR/TAA/MSAA/SMAA/FXAA, DoF, and motion blur.",
+              "summary": "Per-camera exposure, ACES/AgX tone mapping, bloom, GTAO ambient occlusion, temporal upscaling/TAA/MSAA/SMAA/FXAA, DoF, and motion blur.",
               "doc": "packages/render/features/post-processing.md",
               "exports": [
                 "@forgeax/engine/render#Camera",

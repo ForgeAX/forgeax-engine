@@ -8,7 +8,7 @@ import {
   ANTIALIAS_INHERIT,
   ANTIALIAS_NONE,
   ANTIALIAS_TAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Camera,
   CameraView,
   type CameraViewInspection,
@@ -885,7 +885,7 @@ export class KernelCompatTargetRegistry {
           this.host.getDefaultAntialias(),
         )
       : ANTIALIAS_NONE;
-    const isTemporal = antialias === ANTIALIAS_TAA || antialias === ANTIALIAS_TSR;
+    const isTemporal = antialias === ANTIALIAS_TAA || antialias === ANTIALIAS_TEMPORAL_UPSCALER;
     const historyVersion = hasCam
       ? (read.getFieldValue(cameraEntity, Camera, 'historyVersion') ?? 0)
       : 0;
@@ -951,14 +951,14 @@ export class KernelCompatTargetRegistry {
     height: number,
     deviceGeneration: number,
     rec: CameraViewRuntimeRecord | undefined,
-    rasterTsr = false,
+    rasterTemporalUpscaler = false,
   ): CameraViewInspection['temporal'] {
     const renderedFrames = rec?.renderedFrames ?? 0;
     const mode =
       antialias === ANTIALIAS_TAA
         ? ('taa' as const)
-        : antialias === ANTIALIAS_TSR
-          ? ('tsr' as const)
+        : antialias === ANTIALIAS_TEMPORAL_UPSCALER
+          ? ('temporal-upscaler' as const)
           : ('off' as const);
     const status =
       mode === 'off'
@@ -971,7 +971,8 @@ export class KernelCompatTargetRegistry {
         : status === 'stable'
           ? ('accepted' as const)
           : ('priming' as const);
-    const bytesPerPixel = mode === 'off' ? 0 : mode === 'tsr' ? (rasterTsr ? 112 : 128) : 42;
+    const bytesPerPixel =
+      mode === 'off' ? 0 : mode === 'temporal-upscaler' ? (rasterTemporalUpscaler ? 112 : 128) : 42;
     const activeBytes = width * height * bytesPerPixel;
     return Object.freeze({
       mode,
@@ -1162,7 +1163,7 @@ export class KernelCompatTargetRegistry {
     deviceGeneration: number,
     passes: readonly string[],
     explicitlyHidden: number,
-    rasterTsr = false,
+    rasterTemporalUpscaler = false,
     resolveEntityKey?: (entity: EntityHandle) => number,
   ): readonly CameraViewInspection[] {
     if (world === undefined) return EMPTY_CAMERA_VIEWS;
@@ -1222,7 +1223,7 @@ export class KernelCompatTargetRegistry {
           ext.height,
           deviceGeneration,
           rec,
-          rasterTsr,
+          rasterTemporalUpscaler,
         ),
         frustum: Object.freeze({
           total: rec?.frustumTotal ?? 0,

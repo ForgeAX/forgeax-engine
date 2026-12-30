@@ -56,7 +56,7 @@ function addScaled(a: CloudRgb, b: CloudRgb, scale: number): CloudRgb {
 }
 
 /** VolumetricCloudRendering.cpp 1819–1965. FReversedZOrthoMatrix takes
- * half-widths. UE passes the diameter, so one UV spans four authored radii. */
+ * half-widths. passes the diameter, so one UV spans four authored radii. */
 export function projectCloudMap(
   layer: CloudKernelLayer,
   camera: CloudRgb,

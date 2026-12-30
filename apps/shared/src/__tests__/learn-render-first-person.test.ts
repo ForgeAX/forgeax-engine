@@ -4,7 +4,7 @@
 // first-person module: computeWasdDisplacement (WASD integration),
 // createScrollFovAccumulator (FoV zoom), plus the right-vector formula
 // anchor (D-1 / D-R1: right = (-forward.z, 0, forward.x), aligned with
-// LearnOpenGL SS1.7). The test also validates pitch clamp (+/-89 deg)
+// standard FPS Euler-to-forward convention). The test also validates pitch clamp (+/-89 deg)
 // and dt equivalence (60fps x 2 == 30fps x 1).
 //
 // The actual addFirstPersonSystem ECS system fn (which requires World +

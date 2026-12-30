@@ -196,8 +196,6 @@ function seaScene(): SceneAsset {
           density: fogDensity,
           heightFalloff: 0.006,
           maxOpacity: 0.9,
-          skyOpacity: 0,
-          sunScatter: EA.fogSunScatter,
         },
       },
     }),

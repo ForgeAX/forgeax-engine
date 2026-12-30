@@ -1,8 +1,7 @@
-// Binary RGBA16Float / RGBA32Float BakedWaterSurfaceTexture & BakedWaterSurfaceNormalTexture codecs
-// for ShallowWaterRiver::Bake (ShallowWaterRiverActor.cpp:853-960).
-// Boundary note: Runtime WaterInfoTexture generation runs 100% on GPU (WaterInfoKernelFeature + WaterInfoMerge);
-// this module strictly decodes/encodes serialized ShallowWater baked simulation textures for CPU buoyancy/hydrology
-// queries (system.ts WaterBakedQueryGrid) when bReadBakedSim / headless baked river assets are loaded.
+// Binary RGBA16Float / RGBA32Float river surface height/depth/velocity and normal texture decoder
+// for CPU buoyancy and hydrology queries (`WaterBakedQueryGrid`).
+// Runtime WaterInfo capture runs entirely on GPU (`WaterInfoKernelFeature`); this decoder is used
+// only when pre-baked river simulation textures are loaded for CPU queries.
 import { halfFloat } from '@forgeax/engine-math';
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
 import { requireWaterValue, type Vec2, type WaterBakedQueryGrid } from './contracts.js';

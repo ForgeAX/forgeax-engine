@@ -35,7 +35,6 @@ export const alpineEnvironment = {
   atmosphere: {
     mieScattering: 2.5e-6,
     mieAnisotropy: 0.875,
-    sunAngularRadius: 0.0056,
   },
   skylightIntensity: 0.97,
   fog: {
@@ -43,8 +42,6 @@ export const alpineEnvironment = {
     density: 0.0025,
     heightFalloff: 0.0044,
     maxOpacity: 0.83,
-    skyOpacity: 0.80,
-    sunScatter: 0.045,
   },
   valleyVolume: {
     pos: rgb(125, 38, 28),

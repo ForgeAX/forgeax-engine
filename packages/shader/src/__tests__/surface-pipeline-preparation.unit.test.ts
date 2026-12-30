@@ -1,6 +1,6 @@
 import { ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
-import { KernelSceneSource, type KernelSceneSourceHost } from '../kernel-srp/scene-source.js';
+import { KernelSceneSource, type KernelSceneSourceHost } from '../kernel-frame/scene-source.js';
 
 function fixture(supportsScene4Bgl: boolean) {
   const prewarmSurfacePipeline = vi.fn();

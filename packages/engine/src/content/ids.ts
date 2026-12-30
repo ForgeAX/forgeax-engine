@@ -51,14 +51,26 @@ export const CONTENT_SOUND_NAMES = [
 ] as const;
 export type ContentSoundName = (typeof CONTENT_SOUND_NAMES)[number];
 
+type CloudBaseTextureOutputName =
+  | 'layout-pattern'
+  | 'layout-mask'
+  | 'height-profile'
+  | 'body-noise';
+type CloudCirrusTextureOutputName = 'layout-cirrus' | 'profile-cirrus';
+
 export const CONTENT_SOURCE_KEYS = Object.freeze({
   mesh: (name: ContentMeshName) => `mesh/${name}`,
   checkerTexture: 'texture/checker',
   checkerSampler: 'sampler/checker',
   defaultMaterial: 'material/default',
   sound: (name: ContentSoundName) => `sound/${name}`,
-  cloudMaterial: 'cloud/simple',
-  cloudPreset: (name: ContentCloudPresetName) => `cloud/${name}`,
+  cloudMaterial: 'material/volumetric-cloud',
+  cloudPreset: (name: ContentCloudPresetName) => `instance/${name}`,
+  cloudGenerator: 'generator/volumetric-clouds',
+  cloudCirrusGenerator: 'generator/volumetric-clouds-cirrus',
+  cloudTexture: (name: CloudBaseTextureOutputName) => `gpu-texture/volumetric-clouds/${name}`,
+  cloudCirrusTexture: (name: CloudCirrusTextureOutputName) =>
+    `gpu-texture/volumetric-clouds-cirrus/${name}`,
 });
 
 export function contentGuid(packageIdValue: PackageId, sourceKey: string): AssetGuidBytes {

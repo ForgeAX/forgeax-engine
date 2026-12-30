@@ -1,4 +1,3 @@
-__FX_TPL_0__
 @group(1) @binding(3) var bloom: texture_2d<f32>;
 @fragment fn fs_bloom(input: Output) -> @location(0) vec4<f32> {
   let accumulated = textureLoad(bloom, vec2<i32>(input.position.xy), 0).rgb;

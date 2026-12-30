@@ -459,8 +459,18 @@ describe('boolean operators: preconditions, policy, budget', () => {
     const r = m.boolean('union', t, { onPartial: 'error' });
     expect(r.status).toBe('failed');
     expect(r.error?.code).toBe('model-partial');
-    const locations = r.error?.detail?.locations as { reason: string }[];
-    expect(locations.some((l) => l.reason === 'degenerate-face')).toBe(true);
+    expect(r.error?.detail?.executionBackend).toBe('rust');
+    expect(r.error?.detail?.backend).toBe('ts');
+    const locations = r.error?.detail?.locations as {
+      reason: string;
+      detail?: { face?: number; area?: number; threshold?: number };
+    }[];
+    const degen = locations.find((l) => l.reason === 'degenerate-face');
+    expect(degen).toBeDefined();
+    expect(typeof degen?.detail?.face).toBe('number');
+    expect(typeof degen?.detail?.area).toBe('number');
+    expect(degen?.detail?.threshold).toBeCloseTo(1e-10, 15);
+    expect(r.error?.hint).toContain('degenerate-face');
   });
 
   it('work budget and cancellation end the job', () => {

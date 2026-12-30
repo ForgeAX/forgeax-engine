@@ -1,11 +1,13 @@
-//! Compact 9-direction semantic bitmask selector (`DIR_*`) for solid editing ops.
+//! Compact 9-direction semantic bitmask shorthand (`DIR_*`) compiled directly into `SelectorNode`.
 //!
 //! Coordinate convention matches the Engine standard: Y-up, `+Z` is front.
+//! There is no separate direction interpreter: `resolve_dir_faces` and `resolve_dir_edges`
+//! compile `dir_mask` to the unified declarative selector AST and evaluate through `crate::selector`.
 //! Empty matches always return `KernelErrorCode::SelectionEmpty` (never silent "all").
 
 use crate::error::KernelError;
-use crate::mesh::geom::{dot, face_normal, length, normalize, sub};
-use crate::mesh::{EditMesh, EDGE_SHARP, NONE};
+use crate::mesh::EditMesh;
+use crate::selector::{resolve_selector, Cardinality, Domain, Inclusion, SelectorNode};
 
 pub const DIR_TOP: u16 = 1 << 0; // +Y
 pub const DIR_BOTTOM: u16 = 1 << 1; // -Y
@@ -16,7 +18,7 @@ pub const DIR_BACK: u16 = 1 << 5; // -Z
 pub const DIR_SIDES: u16 = 1 << 6; // |n.y| <= sin(angle_deg)
 pub const DIR_VERTICAL: u16 = 1 << 7; // edges: |dir.y| >= cos(angle_deg); faces: |n.y| >= cos(angle_deg)
 pub const DIR_ALL: u16 = 1 << 8; // all alive faces/edges
-pub const DIR_SHARP_ONLY: u16 = 1 << 9; // edges: dihedral >= dihedral_deg OR EDGE_SHARP
+pub const DIR_SHARP_ONLY: u16 = 1 << 9; // edges: dihedral >= dihedral_deg OR EDGE_SHARP OR boundary
 
 const DIR_KNOWN_MASK: u16 = DIR_TOP
     | DIR_BOTTOM
@@ -32,7 +34,7 @@ const DIR_KNOWN_MASK: u16 = DIR_TOP
 const DIR_FACE_BITS: u16 =
     DIR_TOP | DIR_BOTTOM | DIR_LEFT | DIR_RIGHT | DIR_FRONT | DIR_BACK | DIR_SIDES | DIR_VERTICAL;
 
-fn validate_mask_and_angle(dir_mask: u16, angle_deg: f64) -> Result<(f64, f64), KernelError> {
+fn validate_mask_and_angle(dir_mask: u16, angle_deg: f64) -> Result<(), KernelError> {
     if (dir_mask & !DIR_KNOWN_MASK) != 0 {
         return Err(KernelError::invalid_value(
             "dirMask",
@@ -51,89 +53,76 @@ fn validate_mask_and_angle(dir_mask: u16, angle_deg: f64) -> Result<(f64, f64), 
             "must be finite and within (0, 180]",
         ));
     }
-    let rad = angle_deg.to_radians();
-    Ok((rad.cos(), rad.sin()))
+    Ok(())
 }
 
-#[inline]
-fn normal_matches(n: [f64; 3], mask: u16, cos_tol: f64, sin_tol: f64) -> bool {
-    if (mask & DIR_ALL) != 0 {
-        return true;
-    }
-    if (mask & DIR_TOP) != 0 && n[1] >= cos_tol {
-        return true;
-    }
-    if (mask & DIR_BOTTOM) != 0 && n[1] <= -cos_tol {
-        return true;
-    }
-    if (mask & DIR_LEFT) != 0 && n[0] <= -cos_tol {
-        return true;
-    }
-    if (mask & DIR_RIGHT) != 0 && n[0] >= cos_tol {
-        return true;
-    }
-    if (mask & DIR_FRONT) != 0 && n[2] >= cos_tol {
-        return true;
-    }
-    if (mask & DIR_BACK) != 0 && n[2] <= -cos_tol {
-        return true;
-    }
-    if (mask & DIR_SIDES) != 0 && n[1].abs() <= sin_tol {
-        return true;
-    }
-    if (mask & DIR_VERTICAL) != 0 && n[1].abs() >= cos_tol {
-        return true;
-    }
-    false
+fn or_chain(domain: Domain, nodes: Vec<SelectorNode>) -> SelectorNode {
+    let mut iter = nodes.into_iter();
+    let first = iter.next().expect("non-empty selector node list");
+    iter.fold(first, |a, b| SelectorNode::Or {
+        domain,
+        a: Box::new(a),
+        b: Box::new(b),
+    })
 }
 
-/// Select all alive faces matching `dir_mask` within `angle_deg`.
-pub fn resolve_dir_faces(
-    mesh: &EditMesh,
+fn collect_face_nodes(mask: u16, angle_deg: f64) -> Vec<SelectorNode> {
+    let mut nodes = Vec::new();
+    // Signed axis IDs in geom::signed_axis_vector: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z.
+    for (bit, axis) in [
+        (DIR_TOP, 2u8),
+        (DIR_BOTTOM, 3u8),
+        (DIR_LEFT, 1u8),
+        (DIR_RIGHT, 0u8),
+        (DIR_FRONT, 4u8),
+        (DIR_BACK, 5u8),
+    ] {
+        if (mask & bit) != 0 {
+            nodes.push(SelectorNode::Facing {
+                axis,
+                degrees: angle_deg,
+            });
+        }
+    }
+    if (mask & DIR_SIDES) != 0 {
+        nodes.push(SelectorNode::NormalBand {
+            axis: 1,
+            degrees: angle_deg,
+        });
+    }
+    if (mask & DIR_VERTICAL) != 0 {
+        nodes.push(SelectorNode::NormalAxis {
+            axis: 1,
+            degrees: angle_deg,
+        });
+    }
+    nodes
+}
+
+/// Compile a `DIR_*` face bitmask shorthand into a unified `SelectorNode` AST.
+pub fn compile_dir_faces_selector(
     dir_mask: u16,
     angle_deg: f64,
-) -> Result<Vec<i32>, KernelError> {
-    let (cos_tol, sin_tol) = validate_mask_and_angle(dir_mask, angle_deg)?;
-    let faces = mesh.faces();
+) -> Result<SelectorNode, KernelError> {
+    validate_mask_and_angle(dir_mask, angle_deg)?;
     if (dir_mask & DIR_ALL) != 0 {
-        if faces.is_empty() {
-            return Err(KernelError::selection_empty("faces", "mesh has no faces"));
-        }
-        return Ok(faces);
+        return Ok(SelectorNode::All(Domain::Face));
     }
-    let mut out = Vec::new();
-    for f in faces {
-        let n = face_normal(mesh, f);
-        if dot(n, n) < 0.5 {
-            continue;
-        }
-        if normal_matches(n, dir_mask, cos_tol, sin_tol) {
-            out.push(f);
-        }
-    }
-    if out.is_empty() {
-        return Err(KernelError::selection_empty(
-            "dirMask",
-            "no faces match semantic direction mask",
-        ));
-    }
-    Ok(out)
+    Ok(or_chain(Domain::Face, collect_face_nodes(dir_mask, angle_deg)))
 }
 
-/// Select alive edges matching `dir_mask`.
+/// Compile a `DIR_*` edge bitmask shorthand into a unified `SelectorNode` AST.
 ///
 /// - For directional face bits (`DIR_TOP`..`DIR_SIDES`), an edge matches when **at least one**
-///   incident face matches (so `DIR_TOP` selects a box's top rim edges).
+///   incident face matches (`ToEdges { include: Touching, src }`).
 /// - For `DIR_VERTICAL`, an edge matches when its unit direction satisfies `|dir.y| >= cos(angle_deg)`.
-/// - When `DIR_SHARP_ONLY` is set, edges must also be flagged `EDGE_SHARP` or have dihedral angle
-///   `>= dihedral_deg` (boundary edges pass as sharp).
-pub fn resolve_dir_edges(
-    mesh: &EditMesh,
+/// - When `DIR_SHARP_ONLY` is set, the selector is intersected with `SharpOrDihedral { degrees: dihedral_deg }`.
+pub fn compile_dir_edges_selector(
     dir_mask: u16,
     angle_deg: f64,
     dihedral_deg: f64,
-) -> Result<Vec<i32>, KernelError> {
-    let (cos_tol, sin_tol) = validate_mask_and_angle(dir_mask, angle_deg)?;
+) -> Result<SelectorNode, KernelError> {
+    validate_mask_and_angle(dir_mask, angle_deg)?;
     let sharp_only = (dir_mask & DIR_SHARP_ONLY) != 0;
     if sharp_only && (!dihedral_deg.is_finite() || !(0.0..=180.0).contains(&dihedral_deg)) {
         return Err(KernelError::invalid_value(
@@ -141,71 +130,56 @@ pub fn resolve_dir_edges(
             "must be finite and within [0, 180]",
         ));
     }
-    let cos_dihedral = dihedral_deg.to_radians().cos();
-    let face_bits = dir_mask & (DIR_FACE_BITS & !DIR_VERTICAL);
-    let want_all = (dir_mask & DIR_ALL) != 0;
-    let want_vert = (dir_mask & DIR_VERTICAL) != 0;
-
-    let mut out = Vec::new();
-    for e in mesh.edges() {
-        let h0 = (e * 2) as usize;
-        let h1 = h0 + 1;
-        let f0 = mesh.h_face[h0];
-        let f1 = mesh.h_face[h1];
-        if f0 == NONE && f1 == NONE {
-            continue;
+    let base = if (dir_mask & DIR_ALL) != 0 {
+        SelectorNode::All(Domain::Edge)
+    } else {
+        let mut edge_nodes = Vec::new();
+        let face_bits = dir_mask & (DIR_FACE_BITS & !DIR_VERTICAL);
+        if face_bits != 0 {
+            let face_sel = or_chain(Domain::Face, collect_face_nodes(face_bits, angle_deg));
+            edge_nodes.push(SelectorNode::ToEdges {
+                include: Inclusion::Touching,
+                src: Box::new(face_sel),
+            });
         }
-        let n0 = if f0 != NONE {
-            Some(face_normal(mesh, f0))
-        } else {
-            None
-        };
-        let n1 = if f1 != NONE {
-            Some(face_normal(mesh, f1))
-        } else {
-            None
-        };
-
-        if sharp_only && (mesh.e_flags[e as usize] & EDGE_SHARP) == 0 {
-            match (n0, n1) {
-                (Some(a), Some(b)) => {
-                    if dot(a, a) > 0.5 && dot(b, b) > 0.5 && dot(a, b) > cos_dihedral {
-                        continue;
-                    }
-                }
-                _ => {
-                    // Boundary edges remain eligible under sharp filter.
-                }
-            }
+        if (dir_mask & DIR_VERTICAL) != 0 {
+            edge_nodes.push(SelectorNode::Parallel {
+                axis: 1,
+                degrees: angle_deg,
+            });
         }
-
-        let matched = if want_all {
-            true
-        } else {
-            let face_match = face_bits != 0
-                && (n0.is_some_and(|n| dot(n, n) > 0.5 && normal_matches(n, face_bits, cos_tol, sin_tol))
-                    || n1.is_some_and(|n| dot(n, n) > 0.5 && normal_matches(n, face_bits, cos_tol, sin_tol)));
-            let vert_match = if want_vert {
-                let pa = mesh.position(mesh.h_vert[h0]);
-                let pb = mesh.position(mesh.h_vert[h1]);
-                let d = sub(pb, pa);
-                let l = length(d);
-                l > 0.0 && (normalize(d)[1]).abs() >= cos_tol
-            } else {
-                false
-            };
-            face_match || vert_match
-        };
-
-        if matched {
-            out.push(e);
-        }
+        or_chain(Domain::Edge, edge_nodes)
+    };
+    if sharp_only {
+        Ok(SelectorNode::And {
+            domain: Domain::Edge,
+            a: Box::new(base),
+            b: Box::new(SelectorNode::SharpOrDihedral {
+                degrees: dihedral_deg,
+            }),
+        })
+    } else {
+        Ok(base)
     }
-    if out.is_empty() {
-        return Err(KernelError::selection_empty(
-            "dirMask",
-            "no edges match semantic direction mask",
-        ));
-    }
-    Ok(out)
+}
+
+/// Select all alive faces matching `dir_mask` within `angle_deg` via the unified selector VM.
+pub fn resolve_dir_faces(
+    mesh: &EditMesh,
+    dir_mask: u16,
+    angle_deg: f64,
+) -> Result<Vec<i32>, KernelError> {
+    let node = compile_dir_faces_selector(dir_mask, angle_deg)?;
+    resolve_selector(mesh, &node, Cardinality::NonEmpty)
+}
+
+/// Select alive edges matching `dir_mask` via the unified selector VM.
+pub fn resolve_dir_edges(
+    mesh: &EditMesh,
+    dir_mask: u16,
+    angle_deg: f64,
+    dihedral_deg: f64,
+) -> Result<Vec<i32>, KernelError> {
+    let node = compile_dir_edges_selector(dir_mask, angle_deg, dihedral_deg)?;
+    resolve_selector(mesh, &node, Cardinality::NonEmpty)
 }

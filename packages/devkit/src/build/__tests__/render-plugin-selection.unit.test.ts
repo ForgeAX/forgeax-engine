@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { selectDemandedRenderPlugins } from '../render-plugin-selection.js';
+import { selectDemandedRenderPlugins, stripJsTsComments } from '../render-plugin-selection.js';
 
 const tempDirs: string[] = [];
 
@@ -51,27 +51,27 @@ describe('selectDemandedRenderPlugins', () => {
     }
   });
 
-  it('prunes lumen-hwrt on browser and wechat even when referenced, and keeps it on desktop', () => {
+  it('prunes dynamic-gi on browser and wechat even when referenced, and keeps it on desktop', () => {
     const root = makeTempProject({
       'assets/scene.pack.ts':
-        "export const cfg = { gi: { mode: 'lumen-hwrt' }, components: [AmbientOcclusion, PlanarReflection] };\n",
+        "export const cfg = { gi: { mode: 'dynamic-gi' }, components: [AmbientOcclusion, PlanarReflection] };\n",
     });
     const browser = selectDemandedRenderPlugins(root, { target: 'browser' });
     expect(browser.plugins).toEqual(['deferred-pipeline', 'hzb', 'planar-reflection', 'ssao']);
-    expect(browser.plugins).not.toContain('lumen-hwrt');
+    expect(browser.plugins).not.toContain('dynamic-gi');
 
     const wechat = selectDemandedRenderPlugins(root, { target: 'wechat' });
-    expect(wechat.plugins).not.toContain('lumen-hwrt');
+    expect(wechat.plugins).not.toContain('dynamic-gi');
     expect(wechat.targetCapabilities).not.toContain('ray-query');
 
     const desktop = selectDemandedRenderPlugins(root, { target: 'desktop' });
-    expect(desktop.plugins).toContain('lumen-hwrt');
+    expect(desktop.plugins).toContain('dynamic-gi');
   });
 
-  it('includes dependencies (hzb for ssao/ssr, scene-velocity for tsr)', () => {
+  it('includes dependencies (hzb for ssao/ssr, scene-velocity for temporalUpscaler)', () => {
     const root = makeTempProject({
       'assets/scene.pack.ts':
-        'export const used = [ScreenSpaceReflection, ANTIALIAS_TSR, VolumetricFog];\n',
+        'export const used = [ScreenSpaceReflection, ANTIALIAS_TEMPORAL_UPSCALER, VolumetricFog];\n',
     });
     const sel = selectDemandedRenderPlugins(root, { target: 'browser' });
     expect(sel.plugins).toEqual([
@@ -79,7 +79,7 @@ describe('selectDemandedRenderPlugins', () => {
       'hzb',
       'scene-velocity',
       'ssr',
-      'tsr',
+      'temporal-upscaler',
       'volumetric-fog',
     ]);
   });
@@ -111,5 +111,41 @@ describe('selectDemandedRenderPlugins', () => {
       "import { cloudsPlugin } from '@forgeax/engine/render-kernel/plugins/clouds';",
     );
     expect(sel.listExpr).toBe('[cloudSyncPlugin, cloudsPlugin]');
+  });
+
+  it('pairs clusterLodPlugin with clusterLodStreamingPlugin from @forgeax/engine/render/cluster-lod', () => {
+    const root = makeTempProject({
+      'assets/scene.pack.ts': 'export const cfg = { lod: { clusterLod: true } };\n',
+    });
+    const sel = selectDemandedRenderPlugins(root, { target: 'browser' });
+    expect(sel.plugins).toEqual(['cluster-lod', 'cluster-lod-streaming']);
+    expect(sel.importBlock).toContain(
+      "import { clusterLodStreamingPlugin } from '@forgeax/engine/render/cluster-lod';",
+    );
+    expect(sel.importBlock).toContain(
+      "import { clusterLodPlugin } from '@forgeax/engine/render-kernel/plugins/cluster-lod';",
+    );
+    expect(sel.listExpr).toBe('[clusterLodPlugin, clusterLodStreamingPlugin]');
+  });
+
+  it('ignores single-line, block, and JSDoc comments when selecting render plugins', () => {
+    const root = makeTempProject({
+      'assets/job.ts': [
+        '/** One deferred asset set shares geometry and volumetric clouds notes. */',
+        '// ScreenSpaceReflection, AmbientOcclusion, VolumetricFog, bloom: true',
+        '/* Skylight, PlanarReflection, DepthOfField, Outline */',
+        `export const note = \`template \${1 + 2} literal\`;`,
+      ].join('\n'),
+    });
+    const sel = selectDemandedRenderPlugins(root, { target: 'browser' });
+    expect(sel.plugins).toEqual([]);
+    expect(stripJsTsComments('const a = "/* keep */"; // drop deferred')).toContain('/* keep */');
+    expect(stripJsTsComments('const a = "/* keep */"; // drop deferred')).not.toContain('deferred');
+  });
+
+  it('does not falsely select deferred-pipeline for templates/game-3d from convoy-job JSDoc comment', () => {
+    const game3dRoot = join(import.meta.dirname, '../../../../../templates/game-3d');
+    const sel = selectDemandedRenderPlugins(game3dRoot, { target: 'browser' });
+    expect(sel.plugins).not.toContain('deferred-pipeline');
   });
 });

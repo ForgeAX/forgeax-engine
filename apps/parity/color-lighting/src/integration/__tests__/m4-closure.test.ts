@@ -8,10 +8,10 @@ import { mergePipelineEvidenceFromPaths } from '../../report/merge-pipeline-evid
 const repoRoot = resolve(import.meta.dirname, '../../../../../..');
 const closureEnabled = process.env.FORGEAX_PARITY_RUN_CLOSURE === '1';
 const directCaseIds = [
-  'direct-directional-urp',
-  'direct-khr-spot-urp',
-  'direct-point-urp',
-  'direct-spot-urp',
+  'direct-directional-forward',
+  'direct-khr-spot-forward',
+  'direct-point-forward',
+  'direct-spot-forward',
 ] as const;
 const validateCaseReport = new Ajv2020({ allErrors: true, strict: false }).compile(caseReportSchema);
 
@@ -35,19 +35,19 @@ describe('M4 direct-light closure gate', () => {
       process.env.FORGEAX_PARITY_REPORT_DIR,
       resolve(repoRoot, 'report/color-lighting-parity/cases'),
     );
-    const urpArtifactBase = configuredPath(
-      process.env.FORGEAX_PARITY_URP_ARTIFACT,
-      resolve(repoRoot, 'report/color-lighting-parity/pipeline-evidence/browser-urp.json'),
+    const forwardArtifactBase = configuredPath(
+      process.env.FORGEAX_PARITY_FORWARD_ARTIFACT,
+      resolve(repoRoot, 'report/color-lighting-parity/pipeline-evidence/browser-forward.json'),
     );
-    const hdrpArtifactBase = configuredPath(
-      process.env.FORGEAX_PARITY_HDRP_ARTIFACT,
-      resolve(repoRoot, 'report/color-lighting-parity/pipeline-evidence/dawn-hdrp.json'),
+    const deferredArtifactBase = configuredPath(
+      process.env.FORGEAX_PARITY_DEFERRED_ARTIFACT,
+      resolve(repoRoot, 'report/color-lighting-parity/pipeline-evidence/dawn-deferred.json'),
     );
 
     for (const caseId of directCaseIds) {
-      const urpPath = producerArtifactPath(urpArtifactBase, caseId);
-      const hdrpPath = producerArtifactPath(hdrpArtifactBase, caseId);
-      const merged = await mergePipelineEvidenceFromPaths(invocationId, [urpPath, hdrpPath]);
+      const forwardPath = producerArtifactPath(forwardArtifactBase, caseId);
+      const deferredPath = producerArtifactPath(deferredArtifactBase, caseId);
+      const merged = await mergePipelineEvidenceFromPaths(invocationId, [forwardPath, deferredPath]);
       expect(merged.ok, `${caseId}: ${merged.ok ? '' : merged.error.hint}`).toBe(true);
       if (!merged.ok) throw new Error(`${caseId}: ${merged.error.hint}`);
 

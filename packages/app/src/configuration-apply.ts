@@ -2,7 +2,7 @@ import {
   ANTIALIAS_FXAA,
   ANTIALIAS_MSAA,
   ANTIALIAS_MSAA_FXAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   type Renderer,
   type RenderProfile,
 } from '@forgeax/engine-render';
@@ -100,9 +100,9 @@ function resolveStartupAntialias(
     return { ...profile, defaultAntialias: ANTIALIAS_FXAA };
   }
   if (
-    profile.defaultAntialias === ANTIALIAS_TSR &&
+    profile.defaultAntialias === ANTIALIAS_TEMPORAL_UPSCALER &&
     installedSlots !== undefined &&
-    !installedSlots.has('tsr') &&
+    !installedSlots.has('temporal-upscaler') &&
     !installedSlots.has('taa')
   ) {
     return { ...profile, defaultAntialias: ANTIALIAS_FXAA };
@@ -155,8 +155,8 @@ function resolveStartupAmbientOcclusion(
  *   inherited default desktop `deferred` -> `forward` and disable inherited profile SSAO.
  * - When a live renderer reports `installedPluginSlots`, any preset-inherited default
  *   whose required optional plugin slot is not installed (`deferred`, `ssao`+`hzb`,
- *   `tsr`/`taa`) safely degrades (`deferred` -> `forward`, inherited AO -> disabled,
- *   inherited `ANTIALIAS_TSR` -> `ANTIALIAS_FXAA`) while preserving explicit author
+ *   `temporal-upscaler`/`taa`) safely degrades (`deferred` -> `forward`, inherited AO -> disabled,
+ *   inherited `ANTIALIAS_TEMPORAL_UPSCALER` -> `ANTIALIAS_FXAA`) while preserving explicit author
  *   `renderPath`, `renderPathByPreset`, `ambientOcclusion`, `defaultAntialias`,
  *   per-camera components, and full-plugin hardware GPU defaults.
  */

@@ -1,5 +1,4 @@
 
-__FX_TPL_0__
 struct SsgiUniforms {
   inv_device_z_to_view_z: vec4<f32>,
   screen_to_view: vec4<f32>,
@@ -26,7 +25,11 @@ struct SsgiOut {
 @group(0) @binding(0) var<uniform> u_ssgi: SsgiUniforms;
 @group(0) @binding(1) var s_linear: sampler;
 @group(0) @binding(2) var t_beauty: texture_2d<f32>;
-@group(0) @binding(3) var t_depth: __FX_TPL_1__;
+#ifdef SSGI_MSAA_DEPTH
+@group(0) @binding(3) var t_depth: texture_depth_multisampled_2d;
+#else
+@group(0) @binding(3) var t_depth: texture_depth_2d;
+#endif
 @group(0) @binding(4) var t_normal: texture_2d<f32>;
 
 const SSGI_PI: f32 = 3.141592654;
@@ -64,8 +67,6 @@ fn reconstruct_view_pos(uv_in: vec2<f32>, depth: f32) -> vec3<f32> {
   let xy = (uv_in * u_ssgi.screen_to_view.xy + u_ssgi.screen_to_view.zw) * xy_scale;
   return vec3<f32>(xy, z_v);
 }
-
-__FX_TPL_2__
 
 fn reconstruct_view_normal_from_depth(coord: vec2<i32>, dims: vec2<i32>, p0: vec3<f32>, d0: f32) -> vec3<f32> {
   let inv_dims = vec2<f32>(1.0) / max(vec2<f32>(dims), vec2<f32>(1.0));
@@ -153,7 +154,11 @@ fn compute_occluded_bits(min_h: f32, max_h: f32) -> u32 {
 
 @fragment
 fn fs_main(in: SsgiVsOut) -> SsgiOut {
-  let dims = __FX_TPL_3__;
+#ifdef SSGI_MSAA_DEPTH
+  let dims = vec2<i32>(textureDimensions(t_depth));
+#else
+  let dims = vec2<i32>(textureDimensions(t_depth, 0));
+#endif
   let depth = sample_depth_uv(in.uv, dims);
   if (is_sky_depth(depth)) {
     return SsgiOut(vec4<f32>(1.0, 1.0, 1.0, 1.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));

@@ -4,15 +4,15 @@ import W_lighting_ltc_planar_cascaded_directional from '../pipeline-assets/light
 import W_lighting_ltc_planar_dir_sample_body_compare_texture_sample_compare_level from '../pipeline-assets/lighting/ltc-planar/dir-sample-body-compare-texture-sample-compare-level.wgsl?raw';
 import W_lighting_ltc_planar_dir_sample_body_lighting_channels_match from '../pipeline-assets/lighting/ltc-planar/dir-sample-body-lighting-channels-match.wgsl?raw';
 import W_lighting_ltc_planar_dir_sample_compare from '../pipeline-assets/lighting/ltc-planar/dir-sample-compare.wgsl?raw';
+import W_lighting_ltc_planar_dynamic_gi_translucency_gi from '../pipeline-assets/lighting/ltc-planar/dynamic-gi-translucency-gi.wgsl?raw';
+import W_lighting_ltc_planar_dynamic_gi_translucency_gi_disabled from '../pipeline-assets/lighting/ltc-planar/dynamic-gi-translucency-gi-disabled.wgsl?raw';
+import W_lighting_ltc_planar_dynamic_gi_translucency_rc_refl from '../pipeline-assets/lighting/ltc-planar/dynamic-gi-translucency-rc-refl.wgsl?raw';
 import W_lighting_ltc_planar_fb_calc_receiver_plane_gradient from '../pipeline-assets/lighting/ltc-planar/fb-calc-receiver-plane-gradient.wgsl?raw';
 import W_lighting_ltc_planar_fb_cascade_multi from '../pipeline-assets/lighting/ltc-planar/fb-cascade-multi.wgsl?raw';
 import W_lighting_ltc_planar_fb_dir_cascade from '../pipeline-assets/lighting/ltc-planar/fb-dir-cascade.wgsl?raw';
 import W_lighting_ltc_planar_fb_dir_filter from '../pipeline-assets/lighting/ltc-planar/fb-dir-filter.wgsl?raw';
 import W_lighting_ltc_planar_fb_dir_pcss from '../pipeline-assets/lighting/ltc-planar/fb-dir-pcss.wgsl?raw';
 import W_lighting_ltc_planar_ltc_core from '../pipeline-assets/lighting/ltc-planar/ltc-core.wgsl?raw';
-import W_lighting_ltc_planar_lumen_translucency_gi from '../pipeline-assets/lighting/ltc-planar/lumen-translucency-gi.wgsl?raw';
-import W_lighting_ltc_planar_lumen_translucency_gi_disabled from '../pipeline-assets/lighting/ltc-planar/lumen-translucency-gi-disabled.wgsl?raw';
-import W_lighting_ltc_planar_lumen_translucency_rc_refl from '../pipeline-assets/lighting/ltc-planar/lumen-translucency-rc-refl.wgsl?raw';
 import W_lighting_ltc_planar_mobile_pcf3 from '../pipeline-assets/lighting/ltc-planar/mobile-pcf3.wgsl?raw';
 import W_lighting_ltc_planar_point_shadow_sample_point_shadow_pcf from '../pipeline-assets/lighting/ltc-planar/point-shadow-sample-point-shadow-pcf.wgsl?raw';
 import W_lighting_ltc_planar_point_shadow_sample_shadow_cube_vogel from '../pipeline-assets/lighting/ltc-planar/point-shadow-sample-shadow-cube-vogel.wgsl?raw';
@@ -43,11 +43,12 @@ export const LTC_PLANAR_WGSL_ASSETS = {
   'lighting/ltc-planar/fb-dir-filter': W_lighting_ltc_planar_fb_dir_filter,
   'lighting/ltc-planar/fb-dir-pcss': W_lighting_ltc_planar_fb_dir_pcss,
   'lighting/ltc-planar/ltc-core': W_lighting_ltc_planar_ltc_core,
-  'lighting/ltc-planar/lumen-translucency-gi': W_lighting_ltc_planar_lumen_translucency_gi,
-  'lighting/ltc-planar/lumen-translucency-gi-disabled':
-    W_lighting_ltc_planar_lumen_translucency_gi_disabled,
-  'lighting/ltc-planar/lumen-translucency-rc-refl':
-    W_lighting_ltc_planar_lumen_translucency_rc_refl,
+  'lighting/ltc-planar/dynamic-gi-translucency-gi':
+    W_lighting_ltc_planar_dynamic_gi_translucency_gi,
+  'lighting/ltc-planar/dynamic-gi-translucency-gi-disabled':
+    W_lighting_ltc_planar_dynamic_gi_translucency_gi_disabled,
+  'lighting/ltc-planar/dynamic-gi-translucency-rc-refl':
+    W_lighting_ltc_planar_dynamic_gi_translucency_rc_refl,
   'lighting/ltc-planar/mobile-pcf3': W_lighting_ltc_planar_mobile_pcf3,
   'lighting/ltc-planar/point-shadow-sample-point-shadow-pcf':
     W_lighting_ltc_planar_point_shadow_sample_point_shadow_pcf,

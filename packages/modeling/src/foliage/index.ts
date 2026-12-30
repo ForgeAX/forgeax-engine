@@ -31,12 +31,20 @@ export {
   placementFrameToTrs,
 } from './frame-arrays';
 export {
+  createGrassTuftGeometry,
+  type GrassTuftGeometryOptions,
+} from './grass-tuft';
+export {
   type BoxFaceKey,
   type BoxFaceUvRect,
   type BoxFaceUvRects,
+  type BoxUvAlignAxis,
+  type BoxUvOrigin,
   type DisplaceGeometryOptions,
   type DisplaceVertexFn,
   displaceGeometry,
+  type ProjectBoxUvsOptions,
+  projectBoxUvs,
   type RecomputeNormalsOptions,
   recomputeNormals,
   remapBoxFaceUvs,

@@ -246,6 +246,108 @@ describe('R35-1 Goal 1: same-origin HTTP/WS reverse proxy and deterministic pref
     assert.throws(() => viewServer.registerProxyTarget('bad', 'http://non-loopback.example.invalid:5173'), TypeError);
   });
 
+  it('R6-1 P0-01 never loops (0 HTTP 508) in a 3-hop topology when status.target.url points to the outer View proxy', async (t) => {
+    const staticRoot = await createStaticFixture(t);
+    const vite = await createMockViteUpstream(t);
+    const originalRequests = vite.requests.length;
+
+    let outerOrigin = '';
+    let hostOrigin = '';
+    const broker = {
+      projectStatus: {
+        phase: 'running',
+        document: {
+          sessionId: 'sess-loop',
+          targetId: 'scene-loop',
+          url: `${vite.origin}/?forgeaxWorkspace=1&forgeaxWorkspaceSession=sess-loop&forgeaxWorkspaceTarget=scene-loop`,
+        },
+        target: {
+          sessionId: 'sess-loop',
+          targetId: 'scene-loop',
+          // Simulates R6-A/R6-C where iframe reported location.href (outer proxy) as target.url.
+          get url() {
+            return `${outerOrigin}/?forgeaxWorkspace=1&forgeaxWorkspaceSession=sess-loop&forgeaxWorkspaceTarget=scene-loop`;
+          },
+        },
+      },
+      engine: {
+        play: {
+          phase: 'running',
+          target: {
+            sessionId: 'play-loop',
+            targetId: 'play-loop-target',
+            get url() {
+              return `${outerOrigin}/game.html?forgeaxWorkspace=game&forgeaxWorkspaceSession=play-loop&forgeaxWorkspaceTarget=play-loop-target`;
+            },
+          },
+        },
+      },
+      pageSessions: new Map(),
+      snapshot() { return {}; },
+    };
+
+    const hostServer = createServer((req, res) => {
+      if (req.url === '/__forgeax/view/bootstrap') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ configured: true, token: 'tok-loop', frontendEndpoint: 'ws://127.0.0.1:9999/__forgeax/view-workspace' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('host-only');
+    });
+    await new Promise((done) => hostServer.listen(0, '127.0.0.1', done));
+    hostOrigin = `http://127.0.0.1:${hostServer.address().port}`;
+
+    const viewServer = await startViewerStaticServer({ staticRoot, waitForBootstrap: true });
+    t.after(() => viewServer.close());
+    outerOrigin = `http://127.0.0.1:${viewServer.port}`;
+    viewServer.setBootstrapSource(`${hostOrigin}/__forgeax/view/bootstrap`);
+
+    const detachProxy = attachSameOriginEngineProxy(hostServer, {
+      resolveUpstream: createBrokerUpstreamResolver(() => broker, {
+        excludedOrigins: [() => hostOrigin, () => outerOrigin],
+      }),
+      selfOrigin: () => hostOrigin,
+      excludedOrigins: [() => hostOrigin, () => outerOrigin],
+    });
+    t.after(async () => {
+      detachProxy();
+      await new Promise((done) => hostServer.close(() => done()));
+    });
+
+    // Warm bootstrap so outer viewer learns resolvedProxyHost = hostOrigin.
+    assert.equal((await fetch(viewServer.bootstrapUrl)).status, 200);
+
+    // Reload carrying forgeaxWorkspaceTarget & forgeaxWorkspaceSession must reach Vite with 200, never 508.
+    const reloadRes = await fetch(
+      `${outerOrigin}/?forgeaxWorkspace=1&forgeaxWorkspaceSession=sess-loop&forgeaxWorkspaceTarget=scene-loop`,
+    );
+    assert.equal(reloadRes.status, 200, `expected 200 for reload, got ${reloadRes.status}`);
+    assert.match(await reloadRes.text(), /Project Workspace/);
+
+    // Sub-asset request carrying Referer with forgeaxWorkspaceTarget must reach Vite with 200, never 508.
+    const assetRes = await fetch(`${outerOrigin}/assets/runtime-pack.json`, {
+      headers: {
+        Referer: `${outerOrigin}/?forgeaxWorkspace=1&forgeaxWorkspaceSession=sess-loop&forgeaxWorkspaceTarget=scene-loop`,
+      },
+    });
+    assert.equal(assetRes.status, 200, `expected 200 for asset with referer, got ${assetRes.status}`);
+    assert.match(await assetRes.text(), /served \/assets\/runtime-pack\.json/);
+
+    // Direct inner ViewHostServer request carrying session/target must also reach Vite without looping back to outerOrigin.
+    const directInnerRes = await fetch(
+      `${hostOrigin}/?forgeaxWorkspace=1&forgeaxWorkspaceSession=sess-loop&forgeaxWorkspaceTarget=scene-loop`,
+    );
+    assert.equal(directInnerRes.status, 200, `expected 200 for direct inner request, got ${directInnerRes.status}`);
+    assert.ok(vite.requests.length > originalRequests);
+
+    // Poisoned Play target pointing at outerOrigin must never be cached or looped to.
+    const playAttempt = await fetch(
+      `${outerOrigin}/game.html?forgeaxWorkspace=game&forgeaxWorkspaceSession=play-loop&forgeaxWorkspaceTarget=play-loop-target`,
+    );
+    assert.notEqual(playAttempt.status, 508, 'must never return HTTP 508 view-engine-proxy-loop');
+  });
+
   it('derives a deterministic preferred port from the project path and falls back cleanly when occupied', async (t) => {
     const staticRoot = await createStaticFixture(t);
     const seed = join(staticRoot, 'demo-project');

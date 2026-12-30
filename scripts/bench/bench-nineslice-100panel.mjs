@@ -443,7 +443,6 @@ async function main() {
           top: 1,
           tonemap: 0,
           exposure: 1,
-          whitePoint: 8,
         },
       },
     )

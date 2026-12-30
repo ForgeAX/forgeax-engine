@@ -14,7 +14,7 @@ struct SheenLighting {
 };
 
 #ifdef CLOTH_SHADING_MODEL
-// UE 5.8.1 ShadingEnergyConservation.ush:126-131 analytical Cloth directional albedo fit.
+// analytical Cloth directional albedo fit.
 fn clothDirectionalAlbedo(roughness : f32, nDotV : f32) -> f32 {
   let r = clamp(roughness, 0.08, 1.0);
   let c = saturate(nDotV);
@@ -39,7 +39,7 @@ fn evaluateDirectSheen(diffuse : vec3<f32>, specular : vec3<f32>, sheen : SheenL
     nv : f32, nl : f32, nh : f32, vh : f32) -> SheenLighting {
   let visibility = 1.0 / max(4.0 * (nl + nv - nl * nv), 0.001);
 #ifdef CLOTH_SHADING_MODEL
-  // UE ClothBxDF blends the base specular and inverse-GGX fuzz by authored coverage,
+  // ClothBxDF blends the base specular and inverse-GGX fuzz by authored coverage,
   // and attenuates diffuse by the cloth directional albedo for energy conservation.
   let r = clamp(sheen.roughness, 0.08, 1.0);
   let alpha = pow(r, 4.0);
@@ -64,7 +64,7 @@ fn evaluateDirectSheen(diffuse : vec3<f32>, specular : vec3<f32>, sheen : SheenL
 }
 
 // Environment approximation driven by received irradiance; Cloth attenuates GGX
-// specular by coverage and preserves diffuse energy using the UE Cloth albedo fit.
+// specular by coverage and preserves diffuse energy using the Cloth albedo fit.
 fn evaluateSheenLayer(envDiffuse : vec3<f32>, envSpecular : vec3<f32>, sheen : SheenLayer, nv : f32, irradiance : vec3<f32>) -> vec3<f32> {
 #ifdef CLOTH_SHADING_MODEL
   let clothAlbedo = clothDirectionalAlbedo(sheen.roughness, nv);

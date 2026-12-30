@@ -119,7 +119,7 @@ export interface LookDriver {
   pendingReflectionProbes?(): Promise<number>;
   /**
    * Extra frames to settle after a viewport/camera cut before capturing (for example,
-   * draining the render-worker queue and converging UE 5.8 TSR 16-sample history).
+   * draining the render-worker queue and converging TemporalUpscaler 16-sample history).
    */
   temporalSettleFrames?(): Promise<number>;
   /** Classify the next presented frame's HDR luminance (`simulation.observation.luminance()`). */
@@ -542,7 +542,7 @@ async function awaitExactFrames(driver: LookDriver, count: number): Promise<void
 /**
  * At least two submissions: the first may predate a resize or camera change.
  * When `extraFrames > 0` (e.g. draining the render-worker queue and converging
- * temporal AA such as UE 5.8 TSR's 16-sample history), wait for those additional
+ * temporal AA such as TemporalUpscaler's 16-sample history), wait for those additional
  * submitted frames before capturing.
  */
 async function awaitFreshFrames(driver: LookDriver, extraFrames = 0): Promise<void> {

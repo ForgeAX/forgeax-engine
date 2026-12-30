@@ -4,7 +4,7 @@ import { createPlaneGeometry, packInterleavedVertexAttributes } from '@forgeax/e
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   ANTIALIAS_TAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Camera,
   DirectionalLight,
   DynamicResolution,
@@ -35,9 +35,12 @@ function statistics(values: readonly number[]) {
 }
 
 /** Temporal filter of the accumulation phase; only TAA Deferred captures its resolve. */
-function accumulationFilter(temporal: 'taa' | 'tsr' | undefined, renderPath: string | undefined) {
-  return temporal === 'tsr'
-    ? { name: 'tsr', antialias: ANTIALIAS_TSR, captureFinal: false }
+function accumulationFilter(
+  temporal: 'taa' | 'temporal-upscaler' | undefined,
+  renderPath: string | undefined,
+) {
+  return temporal === 'temporal-upscaler'
+    ? { name: 'temporal-upscaler', antialias: ANTIALIAS_TEMPORAL_UPSCALER, captureFinal: false }
     : { name: 'taa', antialias: ANTIALIAS_TAA, captureFinal: renderPath === 'deferred' };
 }
 
@@ -50,7 +53,7 @@ export async function verifyAlphaHash(
     taaScale?: number;
     taaRenderPath?: 'forward' | 'deferred';
     /** Temporal filter of the accumulation phase; TAA by default. */
-    temporal?: 'taa' | 'tsr';
+    temporal?: 'taa' | 'temporal-upscaler';
     shadowMapSize?: number;
     recorder?: RecorderAttachment;
     image?: (
@@ -402,7 +405,7 @@ export async function verifyAlphaHash(
     const taa = statistics(accumulated);
     // A held camera must integrate the hash into fractional coverage: the
     // threshold changes every frame instead of repeating with the 8 (TAA) or
-    // 11 (TSR) jitter phases, which left a fixed grain at about 0.12x raw variance.
+    // 11 (TemporalUpscaler) jitter phases, which left a fixed grain at about 0.12x raw variance.
     expect(taa.variance, `TAA ${JSON.stringify(taa)} vs raw ${JSON.stringify(noTaa)}`).toBeLessThan(
       noTaa.variance * 0.05,
     );

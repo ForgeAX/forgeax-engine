@@ -1,5 +1,5 @@
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
-import { ChangedShadowBoundsTracker } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-frame';
+import { ChangedShadowBoundsTracker } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { ok } from '../errors.js';
 import { compileKernelRenderPipeline } from '../graph/builder.js';
@@ -289,7 +289,7 @@ describe('1-Pass Forward LDR direct-to-swapchain graph', () => {
 describe('graded scene output with a fixed scene-size cap', () => {
   const compile = (
     overrides: Partial<KernelStandardGraphTopology>,
-    temporal?: 'kernel.taa' | 'kernel.tsr',
+    temporal?: 'kernel.taa' | 'kernel.temporalUpscaler',
   ) => {
     const topology = makeDirectLdrTopology({
       directTargetOutput: false,
@@ -340,7 +340,7 @@ describe('graded scene output with a fixed scene-size cap', () => {
       compile({ renderScale: 1 }),
       compile({ fixedSceneScale: false }),
       compile({}, 'kernel.taa'),
-      compile({}, 'kernel.tsr'),
+      compile({}, 'kernel.temporalUpscaler'),
     ]) {
       expect(
         info.passes.find((p) => p.name === 'standard-grade')?.colorAttachments?.[0]?.target,
@@ -373,13 +373,13 @@ describe('Deferred forward-opaque SSAO uniform flag', () => {
     return internal.buildViewSsrTail(input).hasSsaoMask;
   };
 
-  it('sets hasSsaoMask (ssr_proj_meta.w) when Deferred AO is active and clears it when Lumen or SSGI suppresses AO', () => {
+  it('sets hasSsaoMask (ssr_proj_meta.w) when Deferred AO is active and clears it when DynamicGi or SSGI suppresses AO', () => {
     expect(probeHasSsaoMask([], { deferredPath: true, deferredAo: { enabled: true } })).toBe(true);
     expect(probeHasSsaoMask([], { deferredPath: true, deferredAo: { enabled: false } })).toBe(
       false,
     );
     expect(
-      probeHasSsaoMask([{ name: 'kernel.lumen', enabled: true }], {
+      probeHasSsaoMask([{ name: 'kernel.dynamic-gi', enabled: true }], {
         deferredPath: true,
         deferredAo: { enabled: true },
       }),
@@ -391,7 +391,7 @@ describe('Deferred forward-opaque SSAO uniform flag', () => {
       }),
     ).toBe(false);
     expect(
-      probeHasSsaoMask([{ name: 'kernel.lumen', enabled: false }], {
+      probeHasSsaoMask([{ name: 'kernel.dynamic-gi', enabled: false }], {
         deferredPath: true,
         deferredAo: { enabled: true },
       }),

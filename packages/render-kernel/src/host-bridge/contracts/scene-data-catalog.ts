@@ -23,7 +23,7 @@ export type TemporalInspection = Readonly<
   readonly historyAttempt: TemporalAttemptState;
   readonly status: 'off' | 'first-frame' | 'stable' | 'reset' | 'aborted';
   readonly mode: Antialias;
-  readonly tsr?: {
+  readonly temporalUpscaler?: {
     readonly historyScale: 1;
     readonly layout: 'fp16-guide-fp16-moire-separate-support';
     readonly analysisCapacity: { readonly width: number; readonly height: number };
@@ -71,15 +71,18 @@ export function sceneDataTargetOwner(
     ? SCENE_DATA_TARGET_OWNERS.get(target)
     : undefined;
 }
-const TSR_JITTER_PRIMES = [
+const TEMPORAL_UPSCALER_JITTER_PRIMES = [
   2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
   101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193,
   197, 199, 211, 223, 227, 229, 233, 239, 241, 251,
 ] as const;
-export function temporalJitterSampleCount(mode: 'taa' | 'tsr', resolutionFraction: number): number {
+export function temporalJitterSampleCount(
+  mode: 'taa' | 'temporal-upscaler',
+  resolutionFraction: number,
+): number {
   const count = Math.round(8 * Math.max(1, 1 / (resolutionFraction * resolutionFraction)));
   if (mode === 'taa') return count;
-  for (const prime of TSR_JITTER_PRIMES) {
+  for (const prime of TEMPORAL_UPSCALER_JITTER_PRIMES) {
     if (prime >= count) return prime;
   }
   return count;

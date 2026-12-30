@@ -594,8 +594,10 @@ it('generates direct JSON without losing its reference table or artifact bytes',
     if (!('id' in opened)) throw new Error('Missing direct draft');
     const generated = await owner.execute({
       project: { id: 'proof', root },
+      previewTargetId: 'preview',
       request: { action: 'generate', draftId: opened.id },
     });
+    expect('error' in generated ? generated.error : undefined).toBeUndefined();
     expect(generated).toMatchObject({ needsGeneration: false, preview: 'ready' });
     expect(content?.source).toEqual(source);
     expect(content?.blobs?.['proof.bin']).toEqual(new Uint8Array([1, 2, 3]));
@@ -623,6 +625,117 @@ it('rejects read-only external library sourcePath cleanly without ENOENT', async
     ).rejects.toMatchObject({
       code: 'engine-workspace-pack-source-not-editable',
     });
+  } finally {
+    owner.dispose();
+  }
+});
+
+it('resolves external refs emitted by pack.ts outputs into RuntimePackContent dependencies', async () => {
+  const root = await realpath(await mkdtemp(resolve(tmpdir(), 'forgeax-pack-ext-refs-')));
+  roots.push(root);
+  await mkdir(resolve(root, 'assets'));
+  await symlink(
+    resolve(import.meta.dirname, '../../../..', 'node_modules'),
+    resolve(root, 'node_modules'),
+    'dir',
+  );
+  const depPackageId = '019e7701-0000-7000-8000-00000000c001';
+  const packPackageId = '019e7704-0000-7000-8000-00000000c004';
+  const depGuid = AssetGuid.format(AssetGuid.derive(definePackageId(depPackageId), 'texture/ext'));
+  const depDigest = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  await writeFile(
+    resolve(root, 'assets/housing.pack.ts'),
+    `import { definePack, definePackageId } from '@forgeax/engine/pack/source';
+import { ok } from '@forgeax/engine/types';
+export default definePack({
+  schemaVersion: '2.0.0',
+  packageId: definePackageId('${packPackageId}'),
+  parameters: [{ name: 'ribHeight', type: 'f32', default: 0.05, minimum: 0.01, maximum: 0.2 }],
+  build: ({ values }) => ok({
+    'material/alloy': { kind: 'material', passes: [], values: { ribHeight: values.ribHeight } },
+  }),
+});\n`,
+  );
+  let capturedContent: RuntimePackContent | undefined;
+  const preview = {
+    target: { targetId: 'preview' },
+    asset: { path: 'assets/housing.pack.ts' },
+    prepareAssetContent: async (next: RuntimePackContent) => {
+      capturedContent = next;
+      return 1;
+    },
+    commitAssetContent: async () => {},
+  } as unknown as EngineWorkspacePreview;
+  const catalog: CatalogSource = {
+    subscribe: () => () => {},
+    enumerate: async () =>
+      ok([
+        {
+          guid: depGuid,
+          kind: 'texture',
+          sourcePath: 'assets/ext.pack.ts',
+          sourceKey: 'texture/ext',
+          packageId: depPackageId,
+          packageUrl: 'https://example.invalid/ext.pack.json',
+          lifecycle: 'current',
+          refs: [],
+          publication: {
+            schemaVersion: 'asset-publication/1',
+            sourcePath: 'assets/ext.pack.ts',
+            sourceRevision: depDigest,
+            generation: 1,
+            digest: depDigest,
+            outputSetDigest: depDigest,
+            outputs: [
+              {
+                guid: depGuid,
+                sourceKey: 'texture/ext',
+                kind: 'texture',
+                digest: depDigest,
+                refs: [],
+              },
+            ],
+          },
+        } as never,
+      ]),
+  };
+  const owner = createWorkspacePackAuthoring({
+    root,
+    sourceRoots: ['assets'],
+    catalog: () => catalog,
+    preview: () => preview,
+    prepareContent: async () => ({
+      source: {
+        schemaVersion: '2.0.0',
+        format: 'direct',
+        packageId: packPackageId,
+        assets: {
+          'material/alloy': {
+            kind: 'material',
+            refs: [depGuid],
+            payload: {},
+          },
+        },
+      } as never,
+      blobs: {},
+      dependencies: {},
+    }),
+  });
+  try {
+    const opened = await owner.execute({
+      project: { id: 'proof', root },
+      previewTargetId: 'preview',
+      request: { action: 'open', sourcePath: 'assets/housing.pack.ts' },
+    });
+    if (!('id' in opened)) throw new Error('Missing pack.ts draft');
+    const generated = await owner.execute({
+      project: { id: 'proof', root },
+      previewTargetId: 'preview',
+      request: { action: 'generate', draftId: opened.id },
+    });
+    expect('error' in generated ? generated.error : undefined).toBeUndefined();
+    expect(generated).toMatchObject({ needsGeneration: false, preview: 'ready' });
+    expect(capturedContent?.dependencies).toEqual({ [depGuid.toLowerCase()]: depDigest });
   } finally {
     owner.dispose();
   }

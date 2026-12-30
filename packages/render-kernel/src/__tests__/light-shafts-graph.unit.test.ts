@@ -1,9 +1,9 @@
-import { buildStandardTopologyKey } from '@forgeax/engine-shader/kernel-srp';
 import {
   addOpaqueFogPasses,
   createOpaqueFogShaderCache,
   packAnalyticFogViewUniform,
-} from '@forgeax/engine-shader/srp-atmosphere-sky';
+} from '@forgeax/engine-shader/feature-atmosphere-sky';
+import { buildStandardTopologyKey } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { CMD_DEF_BINDING_SET, CMD_DRAW_FULLSCREEN } from '../command-stream.js';
 import {
@@ -56,7 +56,7 @@ import {
 } from '../pipeline/features/light-shafts-feature.js';
 import { createSceneVelocityKernelFeature } from '../pipeline/features/scene-velocity-feature.js';
 import { createTaaKernelFeature } from '../pipeline/features/taa-feature.js';
-import { createTsrKernelFeature } from '../pipeline/features/tsr-feature.js';
+import { createTemporalUpscalerKernelFeature } from '../pipeline/features/temporal-upscaler-feature.js';
 import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
 import { motionBlurPlugin } from '../plugins/motion-blur.js';
 
@@ -296,16 +296,16 @@ describe('Directional light shafts (Main TAA architecture)', () => {
         lights: [],
         objects: [],
         externalOpaqueFog,
-        fog: { mode: 'exp', color: [0, 0, 0], sunScatter: 2.5 },
+        fog: { mode: 'exp', color: [0, 0, 0], directionalInscatteringLuminance: [0.5, 0.25, 0.1] },
       } as unknown as Frame;
       const recorder = new FrameRecorder();
       graph.record(recorder, frame);
       const bytes = recorder.uniformDataSlice;
       const view = new Float32Array(bytes.buffer, bytes.byteOffset + bytes.length - out.byteLength);
       const expected = externalOpaqueFog ? 0 : 1;
-      expect([view[321], view[324]]).toEqual([expected, 2.5]);
+      expect([view[321], view[324], view[331]]).toEqual([expected, 0, 0]);
       bundle.packViewUniform(out, frame);
-      expect([out[321], out[324]]).toEqual([expected, 2.5]);
+      expect([out[321], out[324], out[331]]).toEqual([expected, 0, 0]);
       bundle.packViewUniform(out, frame, { ownsOpaqueFog: !externalOpaqueFog });
       expect(out[321]).toBe(1 - expected);
     }
@@ -314,47 +314,72 @@ describe('Directional light shafts (Main TAA architecture)', () => {
   it.each([
     'rgb',
     'fast',
-  ] as const)('packs %s fog strength separately from opaque ownership', (quality) => {
+  ] as const)('packs %s directional inscattering luminance separately from opaque ownership', (quality) => {
     const { targets } = atmosphereGraph('fog', true).rebuild(true, quality);
     const bundle = readGraphAtmosphereBundle(targets);
     if (!bundle) throw new Error('missing atmosphere');
     const out = new Float32Array(352);
     const inverse = new Float32Array(16);
-    for (const [mode, sunScatter, expected] of [
-      ['exp', 2.5, 2.5],
-      ['none', 2.5, 0],
-      ['linear', -1, 0],
-      ['exp2', undefined, 0],
+    const dirLum = [0.2, 0.4, 0.8] as const;
+    const sunColor = [1, 1, 1] as const;
+    const sunLum = 0.2126 * sunColor[0] + 0.7152 * sunColor[1] + 0.0722 * sunColor[2];
+    const lights = [{ kind: 'directional', direction: [0, -1, 0], color: sunColor, intensity: 2 }];
+    for (const [mode, expectedHasPrimary] of [
+      ['exp', 1],
+      ['none', 0],
+      ['linear', 0],
+      ['exp2', 0],
     ] as const) {
       const frame = {
         ...size,
         camera,
-        lights: [],
-        fog: { mode, color: [0, 0, 0], skyOpacity: 0.25, sunScatter },
+        lights,
+        fog: {
+          mode,
+          color: [0, 0, 0],
+          directionalInscatteringLuminance: dirLum,
+          directionalInscatteringExponent: 5000,
+        },
       } as unknown as Frame;
       for (const ownsOpaqueFog of [false, true]) {
         out.fill(-1);
         bundle.packViewUniform(out, frame, { ownsOpaqueFog });
         expect([...out.slice(320, 325)]).toEqual([
-          mode === 'none' ? 1 : 0.25,
+          0,
           ownsOpaqueFog && mode !== 'none' ? 0 : 1,
           0,
           0,
-          expected,
+          0,
         ]);
+        expect(out[331]).toBe(expectedHasPrimary);
+        if (expectedHasPrimary === 1) {
+          expect(out[328]).toBeCloseTo(dirLum[0] * 2 * sunLum, 5);
+          expect(out[329]).toBeCloseTo(dirLum[1] * 2 * sunLum, 5);
+          expect(out[330]).toBeCloseTo(dirLum[2] * 2 * sunLum, 5);
+          expect(out[235]).toBe(1000);
+        } else {
+          expect([...out.slice(328, 331)]).toEqual([0, 0, 0]);
+        }
       }
       out.fill(-1);
       packAnalyticFogViewUniform(out, frame, inverse);
-      // Analytic fog carries the directional start distance and exponent in its
-      // own uniform. Neither value can override the sun scattering strength.
+      // Analytic fog clamps directional exponent to [1e-6, 1000] and gates
+      // directional RGB strictly to exponential height fog with a primary light.
       expect([...out.slice(320, 326)]).toEqual([
-        mode === 'none' ? 0 : 0.25,
+        0,
         0,
         0,
         mode === 'none' ? 0 : 100,
-        expected,
-        mode === 'none' ? 0 : 4,
+        expectedHasPrimary,
+        mode === 'none' ? 0 : 1000,
       ]);
+      if (expectedHasPrimary === 1) {
+        expect(out[328]).toBeCloseTo(dirLum[0] * 2 * sunLum, 5);
+        expect(out[329]).toBeCloseTo(dirLum[1] * 2 * sunLum, 5);
+        expect(out[330]).toBeCloseTo(dirLum[2] * 2 * sunLum, 5);
+      } else {
+        expect([...out.slice(328, 331)]).toEqual([0, 0, 0]);
+      }
     }
   });
 
@@ -374,7 +399,7 @@ describe('Directional light shafts (Main TAA architecture)', () => {
       ...size,
       camera: { position, viewProj, proj, far, near: 1 },
       lights: [{ kind: 'directional', direction: [0, 0, 1], color: [1, 1, 1], intensity: 1 }],
-      fog: { mode: 'exp', color: [0, 0, 0], sunScatter: 1 },
+      fog: { mode: 'exp', color: [0, 0, 0] },
     } as unknown as Frame;
     const out = new Float32Array(352);
     bundle.packViewUniform(out, frame, { ownsOpaqueFog: true });
@@ -469,7 +494,7 @@ describe('Directional light shafts (Main TAA architecture)', () => {
     expect(resolveLightShaftBloomFormat(false)).toBe('rgba16float');
   });
 
-  it('runs occlusion at after-opaque before main TAA/TSR with direct scattering reads and zero private TAA or occlusion-apply passes', () => {
+  it('runs occlusion at after-opaque before main TAA/TemporalUpscaler with direct scattering reads and zero private TAA or occlusion-apply passes', () => {
     const { a, b, assets, compile } = setup();
     expect(a.feature.name).toBe(LIGHT_SHAFT_OCCLUSION_FEATURE_NAME);
     expect(a.feature.stage).toBe('after-opaque');
@@ -526,7 +551,7 @@ describe('Directional light shafts (Main TAA architecture)', () => {
     expect(compile(b.feature).draws()[1]?.shader?.label).toContain('.blur.');
 
     // Verify all 3 scattering consumers (atmosphere-opaque-composition, analytic-fog, volume-composite)
-    // directly read ls-occ-final strictly before main TAA/TSR, with no ls-bloom-composite when Bloom is off.
+    // directly read ls-occ-final strictly before main TAA/TemporalUpscaler, with no ls-bloom-composite when Bloom is off.
     const sky = createAtmosphereSkyKernelFeature(assets, { supportsCompute: true }).unwrap();
     const volFog = createFroxelVolumetricFogFeature(assets, {
       supportsCompute: true,
@@ -635,7 +660,7 @@ describe('Directional light shafts (Main TAA architecture)', () => {
     }
   });
 
-  it('orders Bloom in after-transparent after VolumetricFog and before DoF, TAA/TSR, MotionBlur, and AutoExposure across Forward and Deferred', () => {
+  it('orders Bloom in after-transparent after VolumetricFog and before DoF, TAA/TemporalUpscaler, MotionBlur, and AutoExposure across Forward and Deferred', () => {
     const { a, b, assets } = setup();
     a.setParams(occ);
     b.setParams(bloom);
@@ -661,7 +686,9 @@ describe('Directional light shafts (Main TAA architecture)', () => {
     ]);
 
     const taa = createTaaKernelFeature(assets, { hdrFormat: 'rgba16float' }).unwrap();
-    const tsr = createTsrKernelFeature(assets, { historyScale: 2 }).unwrap();
+    const temporalUpscaler = createTemporalUpscalerKernelFeature(assets, {
+      historyScale: 2,
+    }).unwrap();
     const autoExp = createAutoExposureKernelFeature(assets, { supportsCompute: true }).unwrap();
     const camPost = createCameraPostEffectsKernelFeature(assets, {
       hdrFormat: 'rgba16float',
@@ -703,10 +730,13 @@ describe('Directional light shafts (Main TAA architecture)', () => {
 
     try {
       for (const deferredPath of [false, true]) {
-        for (const aaKind of ['taa', 'tsr'] as const) {
+        for (const aaKind of ['taa', 'temporal-upscaler'] as const) {
           for (const hasMotionBlur of [false, true]) {
-            const aaFeatures = aaKind === 'taa' ? [taa.feature] : [tsr.opaqueFeature, tsr.feature];
-            const aaResolvePass = aaKind === 'taa' ? 'taa-resolve' : 'tsr-resolve';
+            const aaFeatures =
+              aaKind === 'taa'
+                ? [taa.feature]
+                : [temporalUpscaler.opaqueFeature, temporalUpscaler.feature];
+            const aaResolvePass = aaKind === 'taa' ? 'taa-resolve' : 'temporal-upscaler-resolve';
             const features: KernelRenderFeature<Frame>[] = [
               camPost.feature,
               autoExp.feature,
@@ -815,7 +845,7 @@ describe('Directional light shafts (Main TAA architecture)', () => {
       opaqueFogShaders.dispose();
       camPost.dispose();
       autoExp.dispose();
-      tsr.dispose();
+      temporalUpscaler.dispose();
       taa.dispose();
       vel.dispose();
       b.dispose();
@@ -1100,7 +1130,7 @@ describe('Directional light shafts (Main TAA architecture)', () => {
       sampleCount: 1,
       lights: [],
       objects: [],
-      fog: { mode: 'exp', color: [0, 0, 0], sunScatter: 1 },
+      fog: { mode: 'exp', color: [0, 0, 0] },
     } as unknown as Frame;
     bundle.packViewUniform(out, frame);
     expect(out[8]).toBeCloseTo(0.125);

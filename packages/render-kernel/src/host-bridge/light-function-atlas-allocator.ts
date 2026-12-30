@@ -16,19 +16,19 @@ import {
   LIGHT_FUNCTION_FADE_SKIP_THRESHOLD,
 } from './light-function-screen.js';
 
-/** Bit 8 of `LightFunctionBakeUniforms.texelSizeTimeFlags.w`: enables UE 5.9 4x bake supersampling. */
+/** Bit 8 of `LightFunctionBakeUniforms.texelSizeTimeFlags.w`: enables 4x bake supersampling. */
 export const LIGHT_FUNCTION_BAKE_FLAG_SUPERSAMPLE = 0x100;
 
 /**
- * Bit 15 of `LightFunctionAtlasLightInfo.params.y`: marks a light handled by UE 5.9 Path A
+ * Bit 15 of `LightFunctionAtlasLightInfo.params.y`: marks a light handled by Path A
  * (full-resolution screen-space Deferred pass) so batched `standard-deferred-lighting` skips it
- * while Forward / Translucent / Volumetric Fog / Lumen still read its Path B Atlas slot.
+ * while Forward / Translucent / Volumetric Fog / DynamicGi still read its Path B Atlas slot.
  */
 export const LIGHT_FUNCTION_INFO_FLAG_DEFERRED_SCREEN_SPACE = 0x8000;
 
 /**
  * Clamp requested Atlas slot resolution against platform 2D texture limits and the 32K
- * u16 half-texel precision ceiling (UE 5.9 `LightFunctionAtlas.cpp:GetLightFunctionAtlasSetup`).
+ * u16 half-texel precision ceiling (:GetLightFunctionAtlasSetup`).
  */
 export function clampLightFunctionSlotResolution(
   requestedSlotResolution: number,
@@ -127,7 +127,7 @@ export interface LightFunctionSnapshot {
   readonly atlasCompatible?: boolean | undefined;
   /** Cooked ShaderRegistry keys per Atlas format (`rgba8unorm` / `r8unorm` / `rgba16float`). */
   readonly bakeShaderKeys?: Readonly<Partial<Record<LightFunctionAtlasFormat, string>>> | undefined;
-  /** Cooked ShaderRegistry key for UE Path A full-resolution screen-space pass (`light-function-screen`). */
+  /** Cooked ShaderRegistry key for Path A full-resolution screen-space pass (`light-function-screen`). */
   readonly screenShaderKey?: string | undefined;
   /** Sanitized projection scale in meters `[x, y, z]`. */
   readonly scale: readonly [number, number, number];
@@ -164,7 +164,7 @@ export interface LightFunctionAtlasCandidate {
   readonly axisY?: ArrayLike<number> | undefined;
   /** Cosine of Spot outer cone half-angle (for Spot). */
   readonly cosOuter?: number | undefined;
-  /** World-space influence radius in meters for Point/Spot/Rect (used for UE Path A fade & scissor). */
+  /** World-space influence radius in meters for Point/Spot/Rect (used for Path A fade & scissor). */
   readonly range?: number | undefined;
   /** RectAreaLight world-space width/height in meters (extends bounding sphere radius). */
   readonly rectWidth?: number | undefined;
@@ -221,7 +221,7 @@ export interface LightFunctionAtlasLightRecord {
   readonly worldToLight: Float32Array;
 }
 
-/** One light routed to UE 5.9 Path A (full-resolution screen-space Deferred Light Function). */
+/** One light routed to Path A (full-resolution screen-space Deferred Light Function). */
 export interface LightFunctionScreenSpaceLightRecord {
   readonly entityKey: number;
   readonly sourceEntity: number;
@@ -230,7 +230,7 @@ export interface LightFunctionScreenSpaceLightRecord {
   readonly uvMode: 0 | 1;
   readonly fadeDistance: number;
   readonly disabledBrightness: number;
-  /** UE 5.9 `GetLightFunctionFadeFraction` result in `(1/256, 1]`. */
+  /** `GetLightFunctionFadeFraction` result in `(1/256, 1]`. */
   readonly fadeFraction: number;
   readonly tanOuter: number;
   readonly boundsCenter: readonly [number, number, number];
@@ -242,7 +242,7 @@ export interface LightFunctionScreenSpaceLightRecord {
   readonly worldToLight: Float32Array;
 }
 
-/** View parameters used for UE 5.9 Path A `GetLightFunctionFadeFraction` & screen scissor. */
+/** View parameters used for Path A `GetLightFunctionFadeFraction` & screen scissor. */
 export interface LightFunctionScreenViewInput {
   readonly viewProj: ArrayLike<number>;
   readonly proj?: ArrayLike<number> | undefined;
@@ -278,7 +278,7 @@ export interface LightFunctionAtlasFramePlan {
   readonly slotsToBake: readonly LightFunctionAtlasBakeSlot[];
   /** 1-based per-light GPU records to pack into `@binding(42)` SSBO (slot 0 is zero sentinel). */
   readonly lightRecords: readonly LightFunctionAtlasLightRecord[];
-  /** Deferred lights routed to UE 5.9 Path A full-resolution screen-space evaluation. */
+  /** Deferred lights routed to Path A full-resolution screen-space evaluation. */
   readonly screenSpaceLights: readonly LightFunctionScreenSpaceLightRecord[];
   /** `lfIndex` for the primary directional light (`0` if absent/disabled/evicted/degraded). */
   readonly primaryDirectionalLfIndex: number;
@@ -302,9 +302,9 @@ export interface LightFunctionAtlasPlanInput {
   readonly extendedLightingAvailable: boolean;
   /** Platform `maxTextureDimension2D` limit (defaults to WebGPU guaranteed 8192). */
   readonly maxTextureDimension2D?: number | undefined;
-  /** True when rendering on the Deferred path where UE Path A screen-space passes can execute. */
+  /** True when rendering on the Deferred path where Path A screen-space passes can execute. */
   readonly deferredScreenSpaceAvailable?: boolean | undefined;
-  /** Active camera matrices and viewport dimensions for UE `GetLightFunctionFadeFraction`. */
+  /** Active camera matrices and viewport dimensions for `GetLightFunctionFadeFraction`. */
   readonly screenView?: LightFunctionScreenViewInput | undefined;
   readonly cameraPosition: ArrayLike<number>;
   /** Optional positions of all active scene views; ranks punctual/rect lights by min squared distance across views. */
@@ -671,7 +671,7 @@ export interface LightFunctionInfoSceneOrder {
   readonly lightCount: number;
   readonly uvScale: number;
   readonly formatFlags: number;
-  /** Entity keys handled by UE Path A full-resolution screen-space Deferred pass. */
+  /** Entity keys handled by Path A full-resolution screen-space Deferred pass. */
   readonly screenSpaceEntityKeys?: ReadonlySet<number> | undefined;
 }
 

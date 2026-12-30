@@ -1,6 +1,5 @@
-// SI-metric (m, m/s, m/s^2) WGSL implementation of Grid2D_OceanPatch Stage 1:
-//   (OceanSurfaceEmitter_2, GPUComputeScript_7 Shader #4 @ 0x2bc819: ScratchModule_09,
-//    CustomHlsl1AE17FFE... noise UV folding + WavesInSpectralSpaceAndFFTInX...)
+// SI-metric (m, m/s, m/s^2) spectral ocean FFT Stage 1:
+// Evaluates the Tessendorf/Phillips directional ocean wave spectrum and runs a Radix-2 Stockham FFT along X.
 
 const OCEAN_FFT_SIZE: u32 = 512u;
 const OCEAN_FFT_WORKGROUP_SIZE: u32 = 256u;
@@ -9,8 +8,7 @@ const OCEAN_FFT_PAIRS_PER_THREAD: u32 = 1u;
 const OCEAN_FFT_HALF_SIZE: u32 = OCEAN_FFT_SIZE / 2u;
 const PI: f32 = 3.14159265358979323846;
 const TWO_PI: f32 = 6.28318530717958647692;
-const M_TO_CM: f32 = 100.0;
-const CM_TO_M: f32 = 0.01;
+const SPECTRAL_AMPLITUDE_SCALE_M: f32 = 0.01;
 const MAX_PHILLIPS_EXP_ARG: f32 = 80.0;
 
 struct OceanFftParams {
@@ -39,13 +37,12 @@ struct OceanFftParams {
 
 var<workgroup> fft_group_shared: array<vec2<f32>, OCEAN_FFT_SIZE>;
 
-//  spectral ocean FFT — ComplexMultEqs(ZA, ZB)
+// Complex multiplication: (a_r + i a_i) * (b_r + i b_i)
 fn complex_mult_eqs(za: vec2<f32>, zb: vec2<f32>) -> vec2<f32> {
   return vec2<f32>(za.x * zb.x - za.y * zb.y, za.x * zb.y + za.y * zb.x);
 }
 
-//  Grid2D_OceanPatch @ 0x2bc819 (spectral wave evaluation kernel):
-// Folds 2D wave-number coordinates around (NumCellsX / 2, NumCellsY / 2) to evaluate initial phase UVs.
+// Folds 2D wave-number coordinates around (num_cells_x / 2, num_cells_y / 2) to enforce Hermitian phase symmetry.
 fn compute_ocean_noise_uvs(
   num_cells_x: i32,
   num_cells_y: i32,
@@ -77,18 +74,17 @@ fn compute_ocean_noise_uvs(
   return array<vec2<f32>, 4>(uv1, uv2, uv1 + vec2<f32>(0.25), uv2 + vec2<f32>(0.25));
 }
 
-//  Grid2D_OceanPatch @ 0x2bc819 (WavesInSpectralSpaceAndFFTInX):
-// Evaluates one spectral mode (j, scanline_idx) in SI meters (m), preserving exact cm dispersion
-// and dimensionless integer wave-number denominator (k1^2 + k2^2)^2.
+// Evaluates one Phillips spectral mode (j, scanline_idx) directly in SI meters (m, m/s, m/s^2)
+// with deep-water gravity dispersion omega(k) = sqrt(g * |k|).
 fn evaluate_spectral_mode(
   j_raw: i32,
   scanline_idx: i32,
   nx: i32,
   ny: i32,
-  two_pi_on_l_cm: f32,
+  two_pi_on_l_m: f32,
   speed_scale: f32,
   scaled_time: f32,
-  principal_wave_l_cm: f32,
+  principal_wave_l_m: f32,
   wind_dir: vec2<f32>,
   alignment_pow: i32,
   row_sgn: f32,
@@ -112,12 +108,12 @@ fn evaluate_spectral_mode(
     }
   }
 
-  let k_vec = vec2<f32>(f32(k1) * two_pi_on_l_cm, f32(k2_aliased) * two_pi_on_l_cm);
+  let k_vec = vec2<f32>(f32(k1) * two_pi_on_l_m, f32(k2_aliased) * two_pi_on_l_m);
   let k_mag = length(k_vec);
 
-  var wave_amp_cm = 0.0;
+  var wave_amp_m = 0.0;
   if (!(k1 == 0 && k2_aliased == 0) && k_mag > 0.0) {
-    let k_mag_l = k_mag * principal_wave_l_cm;
+    let k_mag_l = k_mag * principal_wave_l_m;
     let k_dir = k_vec / k_mag;
     let wind_cos = dot(k_dir, wind_dir);
     let wind_cos_pow = pow(max(wind_cos * wind_cos, 0.0), f32(alignment_pow));
@@ -125,11 +121,9 @@ fn evaluate_spectral_mode(
     let k_to_4 = k_sqr * k_sqr;
     let exp_arg = min(1.0 / max(k_mag_l * k_mag_l, 1.0e-12), MAX_PHILLIPS_EXP_ARG);
     let phillips_spectra = abs(params.phillips_amplitude) * wind_cos_pow / (exp(exp_arg) * k_to_4);
-    wave_amp_cm = sqrt(max(phillips_spectra, 0.0));
+    wave_amp_m = sqrt(max(phillips_spectra, 0.0)) * SPECTRAL_AMPLITUDE_SCALE_M;
   }
 
-  // Convert complex wave amplitude from centimeters to ForgeaX SI meters (x 0.01).
-  let wave_amp_m = wave_amp_cm * CM_TO_M;
   let omega_t = speed_scale * sqrt(k_mag) * scaled_time;
 
   let dispersion_fwd = sgn * (omega_t + TWO_PI * phase_forward);
@@ -153,13 +147,12 @@ fn cs_main(
   let ny = i32(OCEAN_FFT_SIZE);
   let ny_on_2 = ny / 2;
 
-  // Convert SI-metric inputs (m, m/s, m/s^2) to internal cm units for exact dispersion parity.
-  let l_cm = max(params.domain_length_m * M_TO_CM, 1.0e-3);
-  let gravity_cm = max(params.gravity_mps2 * M_TO_CM, 1.0e-3);
-  let wind_speed_cm = params.wind_speed_mps * M_TO_CM;
-  let two_pi_on_l_cm = TWO_PI / l_cm;
-  // Deep-water dispersion: omega = sqrt(g_cm * k_mag), where k_mag already carries (2*pi / l_cm).
-  let speed_scale = sqrt(gravity_cm);
+  // Evaluate deep-water gravity dispersion directly in SI units (m, m/s, m/s^2).
+  let domain_l_m = max(params.domain_length_m, 1.0e-5);
+  let gravity_mps2 = max(params.gravity_mps2, 1.0e-5);
+  let wind_speed_mps = params.wind_speed_mps;
+  let two_pi_on_l_m = TWO_PI / domain_l_m;
+  let speed_scale = sqrt(gravity_mps2);
   let scaled_time = params.time_scale * params.time_seconds;
 
   var wind_angle_deg = params.wind_angle_deg % 360.0;
@@ -169,9 +162,9 @@ fn cs_main(
   let wind_angle_rad = -(PI / 180.0) * wind_angle_deg;
   let wind_dir = vec2<f32>(cos(wind_angle_rad), sin(wind_angle_rad));
 
-  var principal_wave_l_cm = 1.0;
-  if (abs(wind_speed_cm) > 0.001) {
-    principal_wave_l_cm = wind_speed_cm * wind_speed_cm * TWO_PI / gravity_cm;
+  var principal_wave_l_m = SPECTRAL_AMPLITUDE_SCALE_M;
+  if (abs(wind_speed_mps) > 1.0e-5) {
+    principal_wave_l_m = wind_speed_mps * wind_speed_mps * TWO_PI / gravity_mps2;
   }
   let alignment_pow = clamp(params.wind_alignment, 1, 20);
 
@@ -179,7 +172,7 @@ fn cs_main(
   if (wind_angle_deg >= 180.0) {
     row_sgn = -row_sgn;
   }
-  if (wind_speed_cm < 0.0) {
+  if (wind_speed_mps < 0.0) {
     row_sgn = -row_sgn;
   }
 
@@ -211,10 +204,10 @@ fn cs_main(
       scanline_idx,
       nx,
       ny,
-      two_pi_on_l_cm,
+      two_pi_on_l_m,
       speed_scale,
       scaled_time,
-      principal_wave_l_cm,
+      principal_wave_l_m,
       wind_dir,
       alignment_pow,
       row_sgn,
@@ -228,10 +221,10 @@ fn cs_main(
       scanline_idx,
       nx,
       ny,
-      two_pi_on_l_cm,
+      two_pi_on_l_m,
       speed_scale,
       scaled_time,
-      principal_wave_l_cm,
+      principal_wave_l_m,
       wind_dir,
       alignment_pow,
       row_sgn,

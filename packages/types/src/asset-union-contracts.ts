@@ -26,7 +26,7 @@ import type { WorldAsset } from './world-contracts.js';
 /** Asset-layer descriptor for an installable render pipeline. */
 export interface RenderPipelineAsset {
   readonly kind: 'render-pipeline';
-  readonly pipelineId: 'forgeax::urp' | 'forgeax::hdrp' | (string & {});
+  readonly pipelineId: 'forgeax::standard' | (string & {});
   readonly renderPath?: 'forward' | 'deferred';
   readonly config?: {
     readonly passCount?: number;
@@ -38,7 +38,7 @@ export interface RenderPipelineAsset {
       readonly radius?: number | undefined;
       readonly bias?: number | undefined;
       readonly intensity?: number | undefined;
-      /** UE screen-space AO quality, before application of the project quality ceiling. */
+      /** Screen-space AO quality tier, before application of the project quality ceiling. */
       readonly quality?: number | 'low' | 'medium' | 'high' | undefined;
       readonly levels?: 0 | 1 | 2 | 3 | undefined;
       readonly maxQuality?: number | undefined;

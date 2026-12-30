@@ -17,7 +17,7 @@ fn cloud_screen_uv(clip: vec4f) -> vec2f {
   return clip.xy / max(1e-6,clip.w) * vec2f(0.5,-0.5) + 0.5;
 }
 
-// HeightFogCommon.ush and VolumetricRenderTarget.usf. Cloud RGB here is in
+// and. Cloud RGB here is in
 // physical units. Reprojection/trace own the conversion to frame exposure.
 fn cloud_fog_transport(relative: vec3f, packed: vec4f) -> vec4f {
   let coverage = saturate(1.0 - packed.a);
@@ -50,10 +50,6 @@ fn cloud_fog_transport(relative: vec3f, packed: vec4f) -> vec4f {
         transmission = 1.0-saturate((dist-law.z)/max(1e-6,law.w-law.z));
       }
       transmission = max(transmission,1.0-law.y);
-      if lights.primary.w > 0.0 {
-        source += lights.ground.rgb * lights.primary.w *
-          pow(saturate(dot(relative / dist,lights.primary.xyz)),8.0);
-      }
       inscatter = source * (1.0-transmission);
     }
   }

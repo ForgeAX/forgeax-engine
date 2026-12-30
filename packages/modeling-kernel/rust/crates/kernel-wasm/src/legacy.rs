@@ -6,10 +6,14 @@
 use crate::ffi::{input_slice, output_slice};
 use std::borrow::Cow;
 use std::cell::UnsafeCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut};
 
 mod ops_ext;
 pub use ops_ext::*;
+
+mod solid_abi;
+pub use solid_abi::*;
 
 use forgeax_modeling_kernel::arena::{Arena, Handle};
 #[cfg(feature = "bake")]
@@ -49,6 +53,11 @@ use forgeax_modeling_kernel::uv::{
 };
 use forgeax_modeling_kernel_protocol::{dispatch as dispatch_protocol, ProtocolRuntime};
 
+struct ScopeRecord {
+    parent: u32,
+    handles: BTreeSet<u64>,
+}
+
 struct KernelRuntime {
     builders: Arena<MeshBuilderState>,
     images: Arena<ImageBuffer>,
@@ -59,6 +68,19 @@ struct KernelRuntime {
     last_error_code: u16,
     last_error_field: Vec<u8>,
     last_error_reason: Vec<u8>,
+    last_error_detail: Vec<u8>,
+    last_error_hint: Vec<u8>,
+    last_error_site: [i32; 4],
+    last_op_report: Vec<u8>,
+    last_materials: Vec<u8>,
+    next_scope_token: u32,
+    scopes: BTreeMap<u32, ScopeRecord>,
+    scope_order: Vec<u32>,
+    explicit_alloc_scope: Option<u32>,
+    /// Tracks solid-ABI ownership for handles in `protocol.meshes`:
+    /// present -> owned by solid ABI (`0` = unscoped solid, `> 0` = owning scope id);
+    /// absent -> owned by legacy/protocol API.
+    solid_owner: HashMap<u64, u32>,
     #[cfg(feature = "bake")]
     last_bake_bvh: Option<GpuBakeBvhPack>,
     last_blob: Vec<u8>,
@@ -186,6 +208,16 @@ impl KernelRuntime {
             last_error_code: 0,
             last_error_field: Vec::new(),
             last_error_reason: Vec::new(),
+            last_error_detail: Vec::new(),
+            last_error_hint: Vec::new(),
+            last_error_site: [0; 4],
+            last_op_report: Vec::new(),
+            last_materials: Vec::new(),
+            next_scope_token: 1,
+            scopes: BTreeMap::new(),
+            scope_order: Vec::new(),
+            explicit_alloc_scope: None,
+            solid_owner: HashMap::new(),
             #[cfg(feature = "bake")]
             last_bake_bvh: None,
             last_blob: Vec::new(),
@@ -198,6 +230,10 @@ impl KernelRuntime {
         self.last_error_code = 0;
         self.last_error_field.clear();
         self.last_error_reason.clear();
+        self.last_error_detail.clear();
+        self.last_error_hint.clear();
+        self.last_error_site = [0; 4];
+        self.last_op_report.clear();
     }
 
     #[cold]
@@ -210,6 +246,34 @@ impl KernelRuntime {
         self.last_error_reason.clear();
         self.last_error_reason
             .extend_from_slice(err.reason.as_bytes());
+        self.last_error_detail.clear();
+        self.last_error_hint.clear();
+        self.last_error_site = [0; 4];
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_rich_error(
+        &mut self,
+        kernel: KernelError,
+        detail_json: Vec<u8>,
+        hint: Vec<u8>,
+        site: [i32; 4],
+    ) {
+        self.last_error_code = kernel.code as u16;
+        self.last_error_field.clear();
+        self.last_error_field
+            .extend_from_slice(kernel.field.as_bytes());
+        self.last_error_reason.clear();
+        self.last_error_reason
+            .extend_from_slice(kernel.reason.as_bytes());
+        self.last_error_detail = detail_json;
+        self.last_error_hint = hint;
+        self.last_error_site = site;
+    }
+
+    fn set_op_report(&mut self, report: Vec<u8>) {
+        self.last_op_report = report;
     }
 }
 
@@ -286,6 +350,41 @@ pub extern "C" fn mk_last_error_reason_ptr() -> u32 {
 #[no_mangle]
 pub extern "C" fn mk_last_error_reason_len() -> u32 {
     RT.with(|rt| rt.borrow().last_error_reason.len() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn mk_last_error_detail_ptr() -> u32 {
+    RT.with(|rt| rt.borrow().last_error_detail.as_ptr() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn mk_last_error_detail_len() -> u32 {
+    RT.with(|rt| rt.borrow().last_error_detail.len() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn mk_last_error_hint_ptr() -> u32 {
+    RT.with(|rt| rt.borrow().last_error_hint.as_ptr() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn mk_last_error_hint_len() -> u32 {
+    RT.with(|rt| rt.borrow().last_error_hint.len() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn mk_last_op_report_ptr() -> u32 {
+    RT.with(|rt| rt.borrow().last_op_report.as_ptr() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn mk_last_op_report_len() -> u32 {
+    RT.with(|rt| rt.borrow().last_op_report.len() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn mk_last_error_site_ptr() -> u32 {
+    RT.with(|rt| rt.borrow().last_error_site.as_ptr() as u32)
 }
 
 #[no_mangle]
@@ -609,6 +708,7 @@ impl BuiltMeshOwner {
 
     fn write_meta(self, handle: u64, out: u32) -> i32 {
         kernel_status(|rt| {
+            rt.clear_error();
             write_built_meta(self.output(rt, handle)?, out);
             Ok(0)
         })
@@ -715,13 +815,16 @@ pub extern "C" fn mk_mesh_create() -> u64 {
 #[no_mangle]
 pub extern "C" fn mk_mesh_dispose(handle: u64) -> i32 {
     RT.with(|rt| {
-        if rt
-            .borrow_mut()
-            .protocol
-            .meshes
-            .remove(Handle(handle))
-            .is_some()
-        {
+        let mut rt = rt.borrow_mut();
+        rt.clear_error();
+        if rt.solid_owner.contains_key(&handle) {
+            rt.set_error(KernelError::precondition(
+                "handle",
+                "cannot dispose a solid-owned mesh handle via mk_mesh_dispose; use mk_solid_drop or scope pop",
+            ));
+            return -1;
+        }
+        if rt.protocol.meshes.remove(Handle(handle)).is_some() {
             0
         } else {
             -1
@@ -746,6 +849,12 @@ pub extern "C" fn mk_mesh_clone(handle: u64) -> u64 {
 pub extern "C" fn mk_mesh_assign(dst_handle: u64, src_handle: u64) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
+        if rt.solid_owner.contains_key(&dst_handle) {
+            return Err(KernelError::precondition(
+                "handle",
+                "cannot overwrite a solid-owned mesh handle via mk_mesh_assign",
+            ));
+        }
         let Some(src_clone) = rt.protocol.meshes.get(Handle(src_handle)).cloned() else {
             return Err(KernelError::invalid_handle());
         };
@@ -1323,6 +1432,36 @@ pub extern "C" fn mk_mesh_built_layout_len(handle: u64) -> i32 {
 #[no_mangle]
 pub extern "C" fn mk_mesh_built_layout_entry(handle: u64, index: u32, out_meta_ptr: u32) -> i32 {
     BuiltMeshOwner::Mesh.layout_entry(handle, index, out_meta_ptr)
+}
+
+/// Write `[ptr, len]` UTF-8 slice metadata for compacted material slot `slot` of `last_built`.
+#[no_mangle]
+pub extern "C" fn mk_mesh_built_slot_name(handle: u64, slot: u32, out_meta_ptr: u32) -> i32 {
+    BuiltMeshOwner::Mesh.inspect(handle, |built| {
+        let name = built.material_slots.get(slot as usize)?;
+        unsafe {
+            (out_meta_ptr as *mut [u32; 2]).write([name.as_ptr() as u32, name.len() as u32]);
+        }
+        Some(0)
+    })
+}
+
+/// Number of JSON diagnostic strings attached to `last_built`.
+#[no_mangle]
+pub extern "C" fn mk_mesh_built_diag_len(handle: u64) -> i32 {
+    BuiltMeshOwner::Mesh.inspect(handle, |built| Some(built.diagnostics.len() as i32))
+}
+
+/// Write `[ptr, len]` UTF-8 slice metadata for JSON diagnostic `index` of `last_built`.
+#[no_mangle]
+pub extern "C" fn mk_mesh_built_diag(handle: u64, index: u32, out_meta_ptr: u32) -> i32 {
+    BuiltMeshOwner::Mesh.inspect(handle, |built| {
+        let msg = built.diagnostics.get(index as usize)?;
+        unsafe {
+            (out_meta_ptr as *mut [u32; 2]).write([msg.as_ptr() as u32, msg.len() as u32]);
+        }
+        Some(0)
+    })
 }
 
 // ---- Phase 3: Wave 2 Ops & UV Pipeline C-ABI ----------------------------------------------

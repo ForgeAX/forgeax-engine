@@ -491,3 +491,43 @@ it.each(
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('supports fast analysis options without compressing .bin payloads while keeping non-.bin lossless', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'forgeax-wechat-fast-'));
+  try {
+    await mkdir(resolve(root, 'assets/bundles'), { recursive: true });
+    await mkdir(resolve(root, 'shaders'), { recursive: true });
+    const binPayload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const wasmPayload = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    await writeFile(resolve(root, 'game.js'), "require('./assets/game.js');");
+    await writeFile(resolve(root, 'assets/game.js'), 'module.exports = {};');
+    await writeFile(resolve(root, 'assets/bundles/tex.bin'), binPayload);
+    await writeFile(resolve(root, 'assets/source.wasm'), wasmPayload);
+    await writeFile(resolve(root, 'pack-index.json'), '[]');
+    await writeFile(resolve(root, 'shaders/manifest.json'), '{}');
+
+    await writeWechatProject(
+      { name: 'Fast Analyze' } as ProjectFacts,
+      { target: 'wechat', appid: 'wx0000000000000000' },
+      root,
+      { brotliQuality: 4, skipBinCompression: true },
+    );
+
+    expect(new Uint8Array(await readFile(resolve(root, 'payload/assets/bundles/tex.bin')))).toEqual(
+      binPayload,
+    );
+    await expect(
+      readFile(resolve(root, 'payload/assets/bundles/tex.bin.br')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(
+      new Uint8Array(
+        brotliDecompressSync(await readFile(resolve(root, 'payload/assets/source.wasm.br'))),
+      ),
+    ).toEqual(wasmPayload);
+    await expect(readFile(resolve(root, 'payload/assets/source.wasm'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

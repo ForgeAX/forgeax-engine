@@ -1,4 +1,4 @@
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-frame';
 import type { KernelOwnedAssetApi } from '../contract.js';
 import { TEXTURE_FORMAT_RGBA8_UNORM } from '../dynamic-texture.js';
 import type { KernelRenderFeature } from '../graph/types.js';

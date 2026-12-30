@@ -1,7 +1,7 @@
 import type {
   KernelStandardCameraInput,
   KernelStandardMotionBlurObjectVelocity,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { kernelMat4Multiply } from '../core-index.js';
 import { writeKernelPoseMatrixAt } from './scene-helpers.js';
 

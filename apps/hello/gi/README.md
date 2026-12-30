@@ -1,6 +1,6 @@
 # hello-gi
 
-Validation demo and native desktop showcase for ForgeAX's unified Global Illumination path (`StandardProfile.gi` -> RenderKernel `LumenHwrt`).
+Validation demo and native desktop showcase for ForgeAX's unified Global Illumination path (`StandardProfile.gi` -> RenderKernel `DynamicGI`).
 
 ## Scenes and modes
 
@@ -16,7 +16,7 @@ Validation demo and native desktop showcase for ForgeAX's unified Global Illumin
 
 `giProfileFor(mode, scene)` in `src/scenes.ts` maps `mode` to the single authoritative `StandardProfile.gi` union:
 - `{ mode: 'off' }` — direct lighting + ambient/IBL only;
-- `{ mode: 'lumen-hwrt', gather: 'screen-probe' | 'irradiance-field', ... }` — native hardware ray-traced GI & reflections.
+- `{ mode: 'dynamic-gi', gather: 'screen-probe' | 'irradiance-field', ... }` — native hardware ray-traced GI & reflections.
 
 On backends without native hardware ray query + scene TLAS (Browser WebGPU, WebGL2, Dawn), `StandardProfile.gi` honestly falls back to `effectiveMode: 'off'` with zero shader compile errors and exposes structured diagnostics via `renderer.inspect().gi` and `host.getFeatureDiagnostics().gi`.
 

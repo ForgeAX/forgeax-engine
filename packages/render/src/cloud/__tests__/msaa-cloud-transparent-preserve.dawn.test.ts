@@ -1,4 +1,4 @@
-// Dawn Metal GPU regression test (UE 5.10 VolumetricRenderTarget.cpp:1123):
+// Dawn Metal GPU regression test:
 // Forward 4x MSAA (and MSAA+FXAA) with VolumetricCloudLayer + transparent meshes must blend
 // clouds directly onto `SceneTextures.Color.Target` (`msaaColor`) so `standard-forward-transparent`
 // preserves the full cloud layer instead of overwriting `hdrColor` with stale `msaaColor`.
@@ -159,7 +159,7 @@ describe('Forward 4x MSAA preserves VolumetricCloudLayer across transparent pass
       // Both MSAA and MSAA+FXAA must preserve the cloud layer (within 15% of NONE, never wiped back to ~0.03)
       expect(msaaSky).toBeGreaterThan(noneSky * 0.85);
       expect(msaaFxaaSky).toBeGreaterThan(noneSky * 0.85);
-      // UE 5.10 native path: cloud-layer-resolve blends directly into msaaColor with zero extra resync blit pass
+      // native path: cloud-layer-resolve blends directly into msaaColor with zero extra resync blit pass
       const passNames = host.getExecutedPassNames();
       expect(passNames).toContain('cloud-layer-resolve');
       expect(passNames).toContain('standard-forward-transparent');

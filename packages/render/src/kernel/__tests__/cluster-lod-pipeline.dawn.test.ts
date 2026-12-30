@@ -1301,7 +1301,7 @@ describe.skipIf(SKIP_DAWN)(
           return { clDiag, vbDiag, pixels: img.pixels };
         };
 
-        host.setFeatureEnabled('kernel.tsr', false);
+        host.setFeatureEnabled('kernel.temporalUpscaler', false);
         host.setFeatureEnabled('kernel.taa', false);
         const fwdUnsplit = await renderLit({ renderPath: 'forward', vb: false, manual: false });
         const fwdSplit = await renderLit({

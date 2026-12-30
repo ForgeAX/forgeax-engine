@@ -35,7 +35,8 @@ export const atriumEnvironment = {
     bloomThreshold: 6.0,
     bloomIntensity: 0.012,
     compensationEv: 0.14,
-    rangeEv: [-6, 6] as [number, number],
+    minBrightness: -6,
+    maxBrightness: 6,
     rates: [3, 1.5] as [number, number],
   },
   sunColor: rgb(1, 0.96, 0.86),
@@ -44,7 +45,6 @@ export const atriumEnvironment = {
   atmosphere: {
     mieScattering: 2.65e-5,
     mieAnisotropy: 0.89,
-    sunAngularRadius: 0.0050,
   },
   skylightIntensity: 1.16,
   fog: {
@@ -52,7 +52,5 @@ export const atriumEnvironment = {
     density: 0.0024,
     heightFalloff: 0.0034,
     maxOpacity: 0.88,
-    skyOpacity: 0.10,
-    sunScatter: 0.07,
   },
 };

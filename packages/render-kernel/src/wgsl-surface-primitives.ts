@@ -20,10 +20,10 @@ import {
   type KernelRenderFeature,
   type KernelSamplerDesc,
   type KernelStandardPipelineFrame,
+  RENDER_PATH_ORDER,
+  type RenderPathFeature,
+  type RenderPathFrameContext,
   type ShaderProgramId,
-  SRP_ORDER,
-  type SrpFrameContext,
-  type SrpRenderFeature,
   type SurfaceTextureBinding,
   type SurfaceUniformBinding,
   type SurfaceUniformKind,
@@ -2987,7 +2987,7 @@ export function instantiateCompiledWgslFromTemplate<TTex>(
 }
 
 // ============================================================================
-// Fullscreen Post-Processing WGSL Flattening & Kernel/SRP Feature Execution
+// Fullscreen Post-Processing WGSL Flattening & Kernel/RenderPath Feature Execution
 // ============================================================================
 
 export type PostPassTextureKind =
@@ -3099,7 +3099,7 @@ const EXTRA_TARGET_KEY_BY_KIND: Readonly<Record<string, string>> = {
   'motion-vectors': 'sceneVelocity',
 };
 
-const SRP_INPUT_NAME_BY_KIND: Readonly<Record<string, string>> = {
+const RENDER_PATH_INPUT_NAME_BY_KIND: Readonly<Record<string, string>> = {
   'scene-depth': 'sceneDepth',
   'motion-vectors': 'sceneVelocity',
 };
@@ -3223,14 +3223,14 @@ interface PostTargetRefContext {
   readonly extras: KernelPostTargets['extras'];
 }
 
-function mapPostSrpInputName<TTex>(
+function mapPostRenderPathInputName<TTex>(
   featureId: string,
   source: CompiledPostTextureSource<TTex>,
 ): string {
   if (source.kind === 'pass-output') return `${featureId}.rt-${source.passIndex}`;
   if (source.kind === 'isolated-scene') return `${featureId}.iso-${source.sceneIndex}`;
   return (
-    SRP_INPUT_NAME_BY_KIND[source.kind] ??
+    RENDER_PATH_INPUT_NAME_BY_KIND[source.kind] ??
     (source.kind.startsWith('gbuf-') ? 'gbuffer' : 'sceneColor')
   );
 }
@@ -3271,7 +3271,7 @@ export class KernelPostFeatureExecutor<
   >,
 > {
   readonly id: string;
-  readonly srpFeature: SrpRenderFeature;
+  readonly renderPathFeature: RenderPathFeature;
   readonly kernelFeature: KernelRenderFeature<KernelStandardPipelineFrame>;
   private readonly opts: KernelPostFeatureOptions<TTex>;
   private readonly runStageCallback: (
@@ -3300,10 +3300,10 @@ export class KernelPostFeatureExecutor<
     this.runStageCallback = runStageCallback;
     this.toneMapping = defaultToneMapping;
     this.id = opts.id ?? TSL_POST_FEATURE_NAME;
-    this.srpFeature = {
+    this.renderPathFeature = {
       id: this.id,
-      order: SRP_ORDER.POST,
-      setup: (graphCtx) => this.setupSrpPasses(graphCtx),
+      order: RENDER_PATH_ORDER.POST,
+      setup: (graphCtx) => this.setupRenderPathPasses(graphCtx),
     };
     this.kernelFeature = {
       name: this.id,
@@ -3318,12 +3318,15 @@ export class KernelPostFeatureExecutor<
     this.isolatedTextures.set(sceneIndex, textureId);
   }
 
-  private setupSrpPasses(ctx: SrpFrameContext): void {
+  private setupRenderPathPasses(ctx: RenderPathFrameContext): void {
     const active = this.active;
     if (!active) return;
     active.plan.passes.forEach((pass, index) => {
       const reads = [
-        ...new Set(['sceneColor', ...pass.sources.map((src) => mapPostSrpInputName(this.id, src))]),
+        ...new Set([
+          'sceneColor',
+          ...pass.sources.map((src) => mapPostRenderPathInputName(this.id, src)),
+        ]),
       ];
       const writes = [
         index === active.plan.passes.length - 1 ? 'outputColor' : `${this.id}.rt-${index}`,

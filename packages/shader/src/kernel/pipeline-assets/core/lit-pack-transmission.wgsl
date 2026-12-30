@@ -24,4 +24,9 @@
   out.specular_packed = encodeStandardReflectance(f0_dielectric, spec_f90);
   out.albedo_packed = encodeStandardReflectance(base, metallic);
   out.context_packed = vec2<u32>(ctx_word, custom_d);
-  out.receiver_packed = vec2<u32>(encodeStandardReceiverNormal(geom_n), in.obj_meta.y);__FX_TPL_0__
+#ifndef DYNAMIC_GI_FILL_ONLY
+  out.receiver_packed = vec2<u32>(encodeStandardReceiverNormal(geom_n), in.obj_meta.y);
+#endif
+#ifdef WITH_TEMPORAL
+  out.temporal = temporal_out;
+#endif

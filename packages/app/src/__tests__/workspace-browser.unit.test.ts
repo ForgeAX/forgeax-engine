@@ -1,6 +1,12 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { createWorldContext, defineSystem, Update, World } from '@forgeax/engine-ecs';
-import { Camera, Materials, SceneInstance, samplerContribution } from '@forgeax/engine-render';
+import {
+  Camera,
+  Materials,
+  MeshRenderer,
+  SceneInstance,
+  samplerContribution,
+} from '@forgeax/engine-render';
 import { ChildOf, Children, GlobalTransform, Name, Transform } from '@forgeax/engine-scene';
 import type { Asset, AssetHandle, MaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
@@ -1571,6 +1577,436 @@ describe('workspace browser plugin lifecycle', () => {
       await previewCtx.fiber.dispose();
       previewAssets.dispose();
       sourceAssets.dispose();
+    }
+  });
+
+  it('serves diagnostics.status, diagnostics.profile.capture, and diagnostics.rhi.capture with capability checks and relative upload endpoint', async () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const events = new EventTarget();
+    const canvas = {
+      dataset: {},
+      style: {},
+      width: 320,
+      height: 240,
+      clientWidth: 320,
+      clientHeight: 240,
+      ownerDocument: {
+        documentElement: { dataset: {}, removeAttribute() {} },
+        defaultView: {
+          devicePixelRatio: 1,
+          location: {
+            href: 'http://127.0.0.1:4123/__forgeax/engine-proxy/play/game.html?forgeaxWorkspace=game',
+          },
+          addEventListener() {},
+          removeEventListener() {},
+        },
+      },
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 320, height: 240 }),
+      addEventListener: events.addEventListener.bind(events),
+      removeEventListener: events.removeEventListener.bind(events),
+      dispatchEvent: events.dispatchEvent.bind(events),
+    } as unknown as HTMLCanvasElement;
+
+    const bareApp = {
+      world,
+      assets,
+      renderer: { inspect: () => ({ state: 'alive', frame: { frameId: 1 } }) },
+      execution: { report: () => ({ world: { identity: world.identity } }) },
+      start: () => ({ unwrap() {} }),
+      resume: () => ({ unwrap() {} }),
+      pause: () => ({ unwrap() {} }),
+      onError: () => () => {},
+    } as unknown as App;
+
+    const listeners = new Set<(value: unknown) => void>();
+    const replies = new Map<string, (value: Record<string, unknown>) => void>();
+    let seq = 0;
+    const sendCommand = (operation: string, input: Record<string, unknown> = {}) => {
+      const id = `diag-${++seq}`;
+      const response = new Promise<Record<string, unknown>>((resolve) => replies.set(id, resolve));
+      for (const listener of listeners) {
+        listener({ kind: 'command', id, sessionId: 'diag-session', operation, input });
+      }
+      return response;
+    };
+
+    const bareCtx = await createWorldContext(world);
+    try {
+      const fiber = await bareCtx.plugin(engineWorkspaceBrowserPlugin, {
+        app: bareApp,
+        canvas,
+        project: { id: 'p', root: '/p' },
+        target: {
+          targetId: 'play-target',
+          sessionId: 'diag-session',
+          worldId: world.identity,
+          headed: true,
+          width: 320,
+          height: 240,
+        },
+        transport: {
+          request: async (_service, payload) => {
+            const value = payload as Record<string, unknown>;
+            replies.get(String(value.id))?.(value);
+            return {};
+          },
+          subscribe: (_topic, listener) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+        },
+      });
+      await fiber.await();
+
+      publishBrowserFrameSubmitted(canvas, {
+        frameId: 12,
+        deviceGeneration: 1,
+        worldIdentity: world.identity,
+      });
+
+      expect(await sendCommand('diagnostics.status')).toMatchObject({
+        kind: 'result',
+        ok: true,
+        value: { profilerAvailable: false, rhiCaptureAvailable: false, frameId: 12 },
+      });
+      expect(await sendCommand('diagnostics.profile.capture', { frameLimit: 10 })).toMatchObject({
+        kind: 'result',
+        ok: false,
+        error: { code: 'profile-capture-unavailable' },
+      });
+      expect(await sendCommand('diagnostics.rhi.capture', {})).toMatchObject({
+        kind: 'result',
+        ok: false,
+        error: { code: 'capture-unavailable' },
+      });
+      await fiber.dispose();
+    } finally {
+      await bareCtx.fiber.dispose();
+    }
+
+    let activeSession: { captureId: string; finish: () => unknown } | undefined;
+    const sampleCapture = { schemaVersion: '1.0', captureId: 'capture-0001', records: [] };
+    const fakeProfiler = {
+      startCapture: vi.fn((limits: { frameLimit: number; eventLimit: number; detail?: string }) => {
+        expect(limits).toEqual({ frameLimit: 120, eventLimit: 64, detail: 'nested' });
+        activeSession = {
+          captureId: 'capture-0001',
+          finish: () => {
+            activeSession = undefined;
+            return { ok: true, value: sampleCapture };
+          },
+        };
+        return { ok: true, value: activeSession };
+      }),
+      activeCaptureId: () => activeSession?.captureId,
+      activeSession: () => activeSession,
+      latestCapture: () => sampleCapture,
+    };
+    const captureFrame = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        kind: 'rhi-tape' as const,
+        byteLength: 8,
+        submittedFrame: {
+          status: 'complete' as const,
+          receipt: { frameId: 44, deviceGeneration: 1 },
+          captureGeneration: 1,
+        },
+      },
+    }));
+    const upload = vi.fn(
+      async (_artifact: unknown, opts: { endpoint?: string; runId?: string }) => ({
+        ok: true as const,
+        value: {
+          kind: 'rhi-tape' as const,
+          path: '/p/.forgeax-debug/run-1/frame.rhitape',
+          digest: 'sha256:deadbeef',
+          bytes: 8,
+          endpointEcho: opts.endpoint,
+        },
+      }),
+    );
+
+    const armedCtx = await createWorldContext(world);
+    armedCtx.provide('profiler', fakeProfiler);
+    try {
+      const armedApp = {
+        ...bareApp,
+        rhiCapture: { captureFrame, upload },
+      } as unknown as App;
+      const fiber = await armedCtx.plugin(engineWorkspaceBrowserPlugin, {
+        app: armedApp,
+        canvas,
+        project: { id: 'p', root: '/p' },
+        target: {
+          targetId: 'play-target',
+          sessionId: 'diag-session',
+          worldId: world.identity,
+          headed: true,
+          width: 320,
+          height: 240,
+        },
+        transport: {
+          request: async (_service, payload) => {
+            const value = payload as Record<string, unknown>;
+            replies.get(String(value.id))?.(value);
+            return {};
+          },
+          subscribe: (_topic, listener) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+        },
+      });
+      await fiber.await();
+
+      expect(await sendCommand('diagnostics.status')).toMatchObject({
+        kind: 'result',
+        ok: true,
+        value: { profilerAvailable: true, rhiCaptureAvailable: true },
+      });
+
+      const profPromise = sendCommand('diagnostics.profile.capture', {
+        frameLimit: 999,
+        eventLimit: 1,
+      });
+      await Promise.resolve();
+      activeSession?.finish();
+      publishBrowserFrameSubmitted(canvas, {
+        frameId: 13,
+        deviceGeneration: 1,
+        worldIdentity: world.identity,
+      });
+      expect(await profPromise).toMatchObject({
+        kind: 'result',
+        ok: true,
+        value: { captureId: 'capture-0001', capture: sampleCapture },
+      });
+
+      const rhiReply = await sendCommand('diagnostics.rhi.capture', { runId: 'view_play_rhi_1' });
+      expect(upload).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          runId: 'view_play_rhi_1',
+          endpoint: 'http://127.0.0.1:4123/__forgeax/engine-proxy/play/__forgeax-debug/tape',
+        }),
+      );
+      expect(rhiReply).toMatchObject({
+        kind: 'result',
+        ok: true,
+        value: {
+          path: '/p/.forgeax-debug/run-1/frame.rhitape',
+          digest: 'sha256:deadbeef',
+          bytes: 8,
+          runId: 'view_play_rhi_1',
+          frameId: 44,
+        },
+      });
+      await fiber.dispose();
+    } finally {
+      await armedCtx.fiber.dispose();
+      assets.dispose();
+    }
+  });
+
+  it('isolates foreign custom-shader WGSL validation errors on unrelated previews and forwards hot-reload assetBinding updates', async () => {
+    const assets = new AssetRegistry({});
+    const texGuid = '019fc0e7-1000-7000-8000-000000000101';
+    publishWorkspaceAssets(assets, [
+      {
+        guid: texGuid,
+        asset: {
+          kind: 'equirect',
+          width: 2,
+          height: 1,
+          data: new Float32Array(8),
+        },
+      },
+    ]);
+    const world = new World({ assets });
+    const ctx = await createWorldContext(world);
+    const errorListeners = new Set<(error: Record<string, unknown>) => void>();
+    const reloadListeners = new Set<(guid: string) => void>();
+    const refreshContent = vi.fn();
+    let bindingVersion = 1;
+    const canvas = {
+      width: 128,
+      height: 128,
+      style: {},
+      ownerDocument: {
+        documentElement: { dataset: {}, removeAttribute() {} },
+        defaultView: { devicePixelRatio: 1, addEventListener() {}, removeEventListener() {} },
+      },
+    } as unknown as HTMLCanvasElement;
+    const app = {
+      world,
+      assets,
+      renderer: { inspect: () => ({ state: 'alive', frame: { frameId: 0 } }) },
+      execution: { report: () => ({ world: { identity: world.identity } }) },
+      observation: createAppObservation(world, {} as never, { report: () => ({}) }),
+      start: vi.fn(() => ({ ok: true, value: undefined, unwrap() {} })),
+      pause: vi.fn(() => ({ ok: true, value: undefined, unwrap() {} })),
+      resume: vi.fn(() => ({ ok: true, value: undefined, unwrap() {} })),
+      stepFrame: vi.fn(() => ({ ok: true, value: undefined })),
+      onError: vi.fn((listener: (error: Record<string, unknown>) => void) => {
+        errorListeners.add(listener);
+        return () => errorListeners.delete(listener);
+      }),
+    } as unknown as App;
+    const sent: Record<string, unknown>[] = [];
+    const transportListeners = new Set<(value: unknown) => void>();
+    const replies = new Map<string, (value: Record<string, unknown>) => void>();
+    const transport = {
+      async request(_service: string, payload: unknown) {
+        const value = payload as Record<string, unknown>;
+        sent.push(value);
+        if (value.id !== undefined) replies.get(String(value.id))?.(value);
+        return {};
+      },
+      subscribe(_topic: string, listener: (value: unknown) => void) {
+        transportListeners.add(listener);
+        return () => transportListeners.delete(listener);
+      },
+    };
+    const sendCommand = (operation: string, input: unknown) => {
+      const id = `iso-${sent.length + 1}`;
+      const pending = new Promise<Record<string, unknown>>((resolve) => replies.set(id, resolve));
+      for (const listener of [...transportListeners]) {
+        listener({ kind: 'command', id, sessionId: 's-iso', operation, input });
+      }
+      return pending;
+    };
+    try {
+      const fiber = await ctx.plugin(engineWorkspaceBrowserPlugin, {
+        app,
+        canvas,
+        transport,
+        project: { id: 'p', root: '/p' },
+        target: {
+          targetId: 'preview-equirect',
+          sessionId: 's-iso',
+          worldId: world.identity,
+          width: 128,
+          height: 128,
+          headed: true,
+        },
+        initialAsset: { guid: texGuid, kind: 'equirect', name: 'equirect/env' },
+        subscribeAssetReload: (_targetApp, listener) => {
+          reloadListeners.add(listener);
+          return () => reloadListeners.delete(listener);
+        },
+        openResourcePreview: async () => ({
+          texture: {
+            get: () => ({ width: 2, height: 1 }),
+            set: () => ({ width: 2, height: 1 }),
+          } as never,
+          refreshContent: () => {
+            refreshContent();
+            bindingVersion += 1;
+          },
+          get assetBinding() {
+            return { meta: { kind: 'equirect' as const, width: bindingVersion, height: 1 } };
+          },
+          close: () => {},
+        }),
+      });
+      await fiber.await();
+
+      // Foreign custom-shader validation error leaked via shared WASM slot must NOT poison equirect preview.
+      for (const listener of errorListeners) {
+        listener({
+          code: 'shader-compile-failed',
+          expected: 'every submitted frame to pass GPU validation',
+          hint: 'GPU validation error: CreateShaderModule([ShaderModuleDescriptor "standard.custom.ecs_ecs.surface_r7_audit__probe|h:e8472eae409610ff|d"])',
+        });
+      }
+      expect(sent.some((m) => m.kind === 'failed')).toBe(false);
+      expect(
+        await sendCommand('preview.texture.get', {
+          targetId: 'preview-equirect',
+          previewOwner: 'preview-equirect',
+        }),
+      ).toMatchObject({ kind: 'result', ok: true, value: { width: 2, height: 1 } });
+
+      // Hot-reload notifies refreshContent and publishes preview-updated.
+      for (const listener of reloadListeners) listener(texGuid);
+      expect(refreshContent).toHaveBeenCalledTimes(1);
+      expect(
+        sent.some((m) => m.kind === 'preview-updated' && m.targetId === 'preview-equirect'),
+      ).toBe(true);
+
+      await fiber.dispose();
+
+      // Own custom-shader validation error MUST still fail the owning material preview.
+      const probeMatGuid = '019fc0e7-1000-7000-8000-000000000202';
+      publishWorkspaceAssets(assets, [
+        {
+          guid: probeMatGuid,
+          asset: {
+            kind: 'material',
+            surface: { model: 'default-lit', module: 'r7_audit::probe' },
+            passes: [{ name: 'forward', program: { module: 'forgeax_material::standard' } }],
+          } as unknown as Asset,
+        },
+      ]);
+      const probeMatHandle = (await assets.load(probeMatGuid, 'material')).unwrap();
+      const probeEntity = world
+        .spawn({
+          component: MeshRenderer,
+          data: { materials: [probeMatHandle] },
+        })
+        .unwrap();
+      const sentProbe: Array<Record<string, unknown>> = [];
+      const probeErrors = new Set<(error: Record<string, unknown>) => void>();
+      const probeApp = {
+        ...app,
+        onError: (listener: (error: Record<string, unknown>) => void) => {
+          probeErrors.add(listener);
+          return () => probeErrors.delete(listener);
+        },
+      } as unknown as App;
+      const probeTransport = {
+        ...transport,
+        request: async (_service: string, payload: Record<string, unknown>) => {
+          sentProbe.push(payload);
+          return { ok: true };
+        },
+      };
+      const probeFiber = await ctx.plugin(engineWorkspaceBrowserPlugin, {
+        app: probeApp,
+        canvas,
+        transport: probeTransport,
+        project: { id: 'p', root: '/p' },
+        target: {
+          targetId: 'preview-probe',
+          sessionId: 's-probe',
+          worldId: world.identity,
+          width: 128,
+          height: 128,
+          headed: true,
+        },
+        initialAsset: { guid: probeMatGuid, kind: 'material', name: 'material/custom-wgsl-probe' },
+        openResourcePreview: async () => ({
+          close: () => {},
+        }),
+      });
+      await probeFiber.await();
+      for (const listener of probeErrors) {
+        listener({
+          code: 'shader-compile-failed',
+          expected: 'every submitted frame to pass GPU validation',
+          hint: 'GPU validation error: CreateShaderModule([ShaderModuleDescriptor "standard.custom.ecs_ecs.surface_r7_audit__probe|h:e8472eae409610ff|d"])',
+        });
+      }
+      expect(sentProbe.some((m) => m.kind === 'failed')).toBe(true);
+      await probeFiber.dispose();
+      world.despawn(probeEntity).unwrap();
+      assets.release(probeMatHandle).unwrap();
+    } finally {
+      await ctx.fiber.dispose();
+      assets.dispose();
     }
   });
 });

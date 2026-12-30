@@ -17,10 +17,6 @@ import {
   WGSL_KERNEL_UNIFORM_PBR,
 } from '@forgeax/engine-shader';
 import {
-  buildStandardMaterial4BglWgsl,
-  type StandardMaterialShaderPass,
-} from '@forgeax/engine-shader/kernel-srp';
-import {
   buildVsmAllocatePagesWgsl,
   buildVsmCullClustersEmitWgsl,
   buildVsmCullRegularCastersWgsl,
@@ -33,7 +29,11 @@ import {
   buildVsmRasterMaskedWgsl,
   buildVsmRasterOpaqueWgsl,
   buildVsmVolumeSamplingWgsl,
-} from '@forgeax/engine-shader/srp-vsm';
+} from '@forgeax/engine-shader/feature-vsm';
+import {
+  buildStandardMaterial4BglWgsl,
+  type StandardMaterialShaderPass,
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
 import { physicalMaterialExtensionsPlugin } from '../plugins/physical-material-extensions.js';
@@ -201,7 +201,9 @@ describe('Cutover #2A: Rust naga validation of Wave E StandardMaterial passes & 
     validateWgsl('p0-7/volume-composite-3d', buildVolumeComposite3dWgsl(false, false));
     validateWgsl('p0-7/volume-composite-3d-msaa-occ', buildVolumeComposite3dWgsl(true, true));
     validateWgsl('p0-6/vsm-raster-opaque-skinned', buildVsmRasterOpaqueWgsl(false, true));
+    validateWgsl('p0-6/vsm-raster-opaque-skinned-u32', buildVsmRasterOpaqueWgsl(false, true, true));
     validateWgsl('p0-6/vsm-raster-masked-skinned', buildVsmRasterMaskedWgsl(true));
+    validateWgsl('p0-6/vsm-raster-masked-skinned-u32', buildVsmRasterMaskedWgsl(true, true));
     validateWgsl(
       'p0-6/vsm-raster-custom-masked',
       buildVsmCustomMaskedAdapterWgsl({ skinned: false, alphaHash: false }),
@@ -209,6 +211,10 @@ describe('Cutover #2A: Rust naga validation of Wave E StandardMaterial passes & 
     validateWgsl(
       'p0-6/vsm-raster-custom-skinned-alphahash',
       buildVsmCustomMaskedAdapterWgsl({ skinned: true, alphaHash: true }),
+    );
+    validateWgsl(
+      'p0-6/vsm-raster-custom-skinned-u32-alphahash',
+      buildVsmCustomMaskedAdapterWgsl({ skinned: true, skinJointsU32: true, alphaHash: true }),
     );
     validateWgsl(
       'p0-6/vsm-directional-projection-smrt-deferred',

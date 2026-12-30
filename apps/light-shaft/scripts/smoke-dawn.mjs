@@ -154,12 +154,12 @@ async function main() {
       }
       for (const [label, alpineFlag] of [['alpine', true], ['atrium', false]]) {
         const s = primarySun(alpineFlag).shafts;
-        check(s.occlusionMaskDarkness >= 0 && s.occlusionMaskDarkness <= 1, label + ' darkness out of UE5 [0,1]');
-        check(s.occlusionDepthRange >= 0.1 && s.occlusionDepthRange <= 5000, label + ' depthRange out of UE5 [0.1,5000]');
-        check(s.bloomScale >= 0 && s.bloomScale <= 10, label + ' bloomScale out of UE5 [0,10]');
-        check(s.bloomThreshold >= 0 && s.bloomThreshold <= 4, label + ' bloomThreshold out of UE5 [0,4]');
-        check(s.bloomMaxBrightness >= 0 && s.bloomMaxBrightness <= 100, label + ' bloomMaxBrightness out of UE5 [0,100]');
-        check(s.bloomTint.every(c => c >= 0 && c <= 1), label + ' bloomTint out of UE5 [0,1]^3');
+        check(s.occlusionMaskDarkness >= 0 && s.occlusionMaskDarkness <= 1, label + ' darkness out of valid [0,1]');
+        check(s.occlusionDepthRange >= 0.1 && s.occlusionDepthRange <= 5000, label + ' depthRange out of valid [0.1,5000]');
+        check(s.bloomScale >= 0 && s.bloomScale <= 10, label + ' bloomScale out of valid [0,10]');
+        check(s.bloomThreshold >= 0 && s.bloomThreshold <= 4, label + ' bloomThreshold out of valid [0,4]');
+        check(s.bloomMaxBrightness >= 0 && s.bloomMaxBrightness <= 100, label + ' bloomMaxBrightness out of valid [0,100]');
+        check(s.bloomTint.every(c => c >= 0 && c <= 1), label + ' bloomTint out of valid [0,1]^3');
       }
       const alpineHero = await picture('alpine', 'preset2-alpine-full', 60, 'alpine');
       result.alphaCheck = { alpine: alphaIntegrity(alpineHero) };

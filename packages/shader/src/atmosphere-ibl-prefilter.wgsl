@@ -117,7 +117,7 @@ fn atmosphere_ibl_prefilter_fs(input: AtmosphereIblPrefilterVsOut) -> @location(
     );
   }
 
-  // GGX Filtered Importance Sampling specular prefilter (Karis 2013 / UE 5.9 FilterCubeMap).
+  // GGX Filtered Importance Sampling specular prefilter (Karis 2013 / FilterCubeMap).
   let r = clamp(mode_r, 0.001, 1.0);
   let a = r * r;
   let a2 = max(a * a, 1e-6);

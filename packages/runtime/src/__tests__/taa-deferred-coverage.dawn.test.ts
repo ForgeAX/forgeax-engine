@@ -48,7 +48,7 @@ it('keeps a tilted opaque surface covered across deferred TAA jitter phases with
       },
       {
         shaderManifestUrl: shaderPublicationUrl(
-          await buildEngineShaderTemplateManifest({ hdrpSsao: false }),
+          await buildEngineShaderTemplateManifest({ screenSsao: false }),
         ),
       },
     ),

@@ -44,7 +44,7 @@ export interface RhiDebugViteOptions {
   readonly port: number;
   /**
    * Extra plugins unique to this demo (e.g. `pluginPack({ roots: [...] })` for
-   * demos that load LearnOpenGL textures/meshes). Appended after the two shared
+   * demos that load shared fixture textures/meshes). Appended after the two shared
    * plugins. forgeaxShader + vitePluginRhiDebug are always first. Typed as
    * `unknown[]` so a demo can pass a plugin resolved under a different
    * @types/node copy without a nominal Plugin-type collision (see import note).

@@ -1,5 +1,5 @@
 import { RENDER_TERRAIN_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-terrain';
-import type { LumenCustomHitExtraBinding } from '@forgeax/engine-shader/kernel-srp';
+import type { DynamicGiCustomHitExtraBinding } from '@forgeax/engine-shader/kernel-frame';
 import type {
   KernelCustomMaterialLayoutEntry,
   KernelUniformFallbackSurfaceSpec,
@@ -16,7 +16,7 @@ export const TERRAIN_WEIGHTS_CARD_SHADER_KEY = 'ecs.terrain:baked-weights-4bgl:c
 export const TERRAIN_IDS_CARD_SHADER_KEY = 'ecs.terrain:baked-ids-4bgl:card';
 export const TERRAIN_WEIGHTS_RT_HIT_EVAL_SHADER_KEY = 'ecs.terrain:baked-weights-4bgl:rt-hit-eval';
 export const TERRAIN_IDS_RT_HIT_EVAL_SHADER_KEY = 'ecs.terrain:baked-ids-4bgl:rt-hit-eval';
-export const TERRAIN_RT_HIT_EVAL_EXTRA_BINDINGS: readonly LumenCustomHitExtraBinding[] = [
+export const TERRAIN_RT_HIT_EVAL_EXTRA_BINDINGS: readonly DynamicGiCustomHitExtraBinding[] = [
   { binding: 14, sourceGroup1Binding: 7 },
   { binding: 15, sourceGroup1Binding: 8 },
   { binding: 16, sourceGroup1Binding: 9 },
@@ -56,14 +56,22 @@ const TERRAIN_UNIFORM_CUSTOM_TEXTURES = [
 const TERRAIN_BAKED_BINDINGS_WGSL = RENDER_WGSL_ASSETS['ecs/terrain/baked-bindings'];
 const TERRAIN_LAYER_SAMPLING_WGSL = RENDER_WGSL_ASSETS['ecs/terrain/layer-sampling'];
 
-const TERRAIN_LAYER_SAMPLING_UNIFORM_WGSL = TERRAIN_LAYER_SAMPLING_WGSL.replace(
-  /\(\s*(terrain(?:Color|NormalHeight|Orm|Emission)Layers)\s*,\s*terrainLayerSampler\b/g,
-  '($1, $1_sampler',
-);
+let cachedTerrainLayerSamplingUniformWgsl: string | undefined;
+function terrainLayerSamplingUniformWgsl(): string {
+  cachedTerrainLayerSamplingUniformWgsl ??= TERRAIN_LAYER_SAMPLING_WGSL.replace(
+    /\(\s*(terrain(?:Color|NormalHeight|Orm|Emission)Layers)\s*,\s*terrainLayerSampler\b/g,
+    '($1, $1_sampler',
+  );
+  return cachedTerrainLayerSamplingUniformWgsl;
+}
 
-const TERRAIN_CUSTOM_SURFACE_CONTRACT_WGSL = RENDER_WGSL_ASSETS[
-  'ecs/terrain/surface-contract'
-].replace(/^[ \t]*#define_import_path[^\n]*\n/m, '');
+let cachedTerrainCustomSurfaceContractWgsl: string | undefined;
+function terrainCustomSurfaceContractWgsl(): string {
+  cachedTerrainCustomSurfaceContractWgsl ??= RENDER_WGSL_ASSETS[
+    'ecs/terrain/surface-contract'
+  ].replace(/^[ \t]*#define_import_path[^\n]*\n/m, '');
+  return cachedTerrainCustomSurfaceContractWgsl;
+}
 
 export function hashTerrainSurfaceWgsl(wgsl: string): string {
   let h1 = 0x811c9dc5;
@@ -468,7 +476,7 @@ function buildIdsFsSurfaceWgsl(backend: TerrainFsHookBackend, hasCustomSurface: 
 
 function composeTerrainHelperWgsl(baseSamplingWgsl: string, surfaceWgsl?: string): string {
   if (surfaceWgsl === undefined) return baseSamplingWgsl;
-  return `${baseSamplingWgsl}\n${TERRAIN_CUSTOM_SURFACE_CONTRACT_WGSL}\n${surfaceWgsl}`;
+  return `${baseSamplingWgsl}\n${terrainCustomSurfaceContractWgsl()}\n${surfaceWgsl}`;
 }
 
 export function buildTerrainBakedWeights4BglShader(forwardExtras = true, surfaceWgsl?: string) {
@@ -558,7 +566,7 @@ export function buildTerrainUniformFallbackSurfaceSpec(
   return {
     key,
     extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
-    helperWgsl: composeTerrainHelperWgsl(TERRAIN_LAYER_SAMPLING_UNIFORM_WGSL, surfaceWgsl),
+    helperWgsl: composeTerrainHelperWgsl(terrainLayerSamplingUniformWgsl(), surfaceWgsl),
     fsSurfaceWgsl:
       mode === 'weights'
         ? buildWeightsFsSurfaceWgsl(BACKEND_UNIFORM_FALLBACK, surfaceWgsl !== undefined)
@@ -567,7 +575,7 @@ export function buildTerrainUniformFallbackSurfaceSpec(
   };
 }
 
-// Minimal self-contained RT Custom Hit ABI header matching `lumen/common/shared-common.wgsl`
+// Minimal self-contained RT Custom Hit ABI header matching `dynamic-gi/common/shared-common.wgsl`
 // and `RT_CUSTOM_HIT_SHARED_WGSL`. Keeping this local avoids pulling the full
 // `@forgeax/engine-shader/internal/kernel-wgsl` barrel into `@forgeax/engine-render-kernel`.
 const TERRAIN_RT_HIT_ABI_WGSL = /* wgsl */ `

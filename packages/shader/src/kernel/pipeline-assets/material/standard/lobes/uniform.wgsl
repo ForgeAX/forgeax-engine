@@ -13,5 +13,8 @@ struct MaterialUniform {
   clip_planes: array<vec4<f32>, 6>,
   transmission0: vec4<f32>,
   transmission1: vec4<f32>,
-  subsurface: vec4<f32>,__FX_TPL_0__
+  subsurface: vec4<f32>,
+#ifdef STD_MATERIAL_HAS_EXTRA_UBO
+  extra: array<vec4<f32>, STD_MATERIAL_EXTRA_VEC4_COUNT>,
+#endif
 };

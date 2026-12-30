@@ -14,7 +14,7 @@
 // can each declare their own (group, binding) namespace without overlap.
 //
 // Exports (no entry points):
-//   - PI, INV_ATAN constants
+//   - PI, INV_TWO_PI, INV_PI constants
 //   - sampleSphericalMap(v)
 //   - radicalInverseVdC(bits)
 //   - hammersley(i, N)
@@ -25,10 +25,12 @@
 //   - standardHorizonSpecularOcclusion(reflectDir, geometricNormal)
 //   - standardAoMultiBounce(ao, albedo)
 //
-// References: LearnOpenGL §6.2 IBL pipeline; Karis 2013 split-sum; Jimenez 2016 MultiBounceAO.
+// References: Karis 2013 split-sum IBL; Wong et al. 1997 Hammersley sampling;
+// Lagarde & de Rousiers 2014 PBR; Jimenez et al. 2016 MultiBounceAO.
 
-const INV_ATAN: vec2<f32> = vec2<f32>(0.1591, 0.3183);
-const PI: f32 = 3.14159265;
+const PI: f32 = 3.141592653589793;
+const INV_TWO_PI: f32 = 1.0 / (2.0 * PI);
+const INV_PI: f32 = 1.0 / PI;
 
 // Shared Standard receiver response for diffuse environment and traced D=E/pi.
 // Albedo, radiance and occlusion are applied by the consumer exactly once.
@@ -36,13 +38,13 @@ fn standardDiffuseWeight(cosTheta: f32, f0: vec3<f32>, roughness: f32, metallic:
   return (vec3<f32>(1.0) - fresnelSchlickRoughness(cosTheta, f0, roughness)) * (1.0 - metallic);
 }
 
-// Unreal's GetSpecularOcclusion (Lagarde 2014): diffuse occlusion attenuates
+// Specular occlusion (Lagarde & de Rousiers 2014, Frostbite PBR): diffuse occlusion attenuates
 // a glossy lobe less, and not at all at ao = 1. Roughness is perceptual.
 fn standardSpecularOcclusion(nDotV: f32, ao: f32, roughness: f32) -> f32 {
   return saturate(pow(max(nDotV + ao, 0.0), roughness * roughness) - 1.0 + ao);
 }
 
-// Horizon specular occlusion (Marmoset / Lagarde): attenuates reflected IBL rays
+// Horizon specular occlusion (McAuley 2015 / Lagarde & de Rousiers 2014): attenuates reflected IBL rays
 // bent below the geometric horizon by normal mapping. Equals 1.0 identically when
 // shading and geometric normals coincide (preserving white-furnace conservation).
 fn standardHorizonSpecularOcclusion(reflectDir: vec3<f32>, geometricNormal: vec3<f32>) -> f32 {
@@ -50,7 +52,7 @@ fn standardHorizonSpecularOcclusion(reflectDir: vec3<f32>, geometricNormal: vec3
   return horizon * horizon;
 }
 
-// UE 5.9 ShadingCommon.ush AOMultiBounce (Jimenez 2016 cubic fit):
+// Multi-bounce diffuse ambient occlusion cubic polynomial fit (Jimenez et al. 2016, GTAO):
 // preserves exact ao=0 -> 0 and ao=1 -> 1 while restoring colored indirect interreflection in crevices.
 fn standardAoMultiBounce(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
   let c = saturate(albedo);
@@ -61,13 +63,14 @@ fn standardAoMultiBounce(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
   return saturate(max(vec3<f32>(x), ((x * a + b) * x + d) * x));
 }
 
-// Map a direction vector to equirectangular UV.
+// Map a unit direction vector to equirectangular [0, 1]^2 UV via spherical coordinates.
 fn sampleSphericalMap(v: vec3<f32>) -> vec2<f32> {
   // Cube-face rasterization can produce a direction whose normalized Y lane
   // is a few ulps outside [-1, 1]. `asin` propagates that rounding error as
   // NaN, poisoning the generated cubemap and every later IBL sample.
-  let uv = vec2<f32>(atan2(v.z, v.x), asin(clamp(v.y, -1.0, 1.0)));
-  return uv * INV_ATAN + 0.5;
+  let azimuth = atan2(v.z, v.x);
+  let elevation = asin(clamp(v.y, -1.0, 1.0));
+  return vec2<f32>(azimuth * INV_TWO_PI + 0.5, elevation * INV_PI + 0.5);
 }
 
 // Rotate a sampling direction by the inverse of an environment quaternion.
@@ -119,13 +122,10 @@ fn importanceSampleGGX(Xi: vec2<f32>, N: vec3<f32>, roughness: f32) -> vec3<f32>
   // GGX half-vector in tangent space.
   let Ht = vec3<f32>(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta);
 
-  // Tangent frame construction (avoids singularity at N parallel to z).
-  // WGSL `select(falseVal, trueVal, cond)` returns trueVal when cond is
-  // true; the LearnOpenGL reference is `cond ? vec3(0,0,1) : vec3(1,0,0)`.
-  // When N is (near-)parallel to z (e.g. the BRDF-LUT canonical frame
-  // N = (0,0,1)) we need up = (1,0,0); otherwise up = (0,0,1). Swapping the
-  // operands here fixes the brdf-lut bake silently producing all-zero output
-  // (cross(up, N) = 0 when up == N, normalize(0) = NaN, GPU flushes to 0).
+  // Orthonormal tangent frame construction (avoids singularity when N is parallel to +Z).
+  // WGSL `select(falseVal, trueVal, cond)` returns trueVal when cond is true:
+  // when N is near-parallel to Z (e.g. canonical BRDF-LUT frame N = (0, 0, 1)),
+  // pick up = (1, 0, 0) so cross(up, N) stays non-zero; otherwise pick up = (0, 0, 1).
   let up = select(
     vec3<f32>(1.0, 0.0, 0.0),
     vec3<f32>(0.0, 0.0, 1.0),

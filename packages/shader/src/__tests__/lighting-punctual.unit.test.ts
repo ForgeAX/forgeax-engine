@@ -49,7 +49,7 @@ describe('direct punctual lighting shader contract', () => {
     expect(source).toContain('let fromLight = offsetPos - shadowPosition;');
   });
 
-  it('leaves spot direction normalization to extract instead of HDRP', async () => {
+  it('leaves spot direction normalization to extract instead of deferred', async () => {
     const source = await readFile(shaderPath, 'utf8');
 
     expect(source).toContain('lightDir');
@@ -118,7 +118,7 @@ describe('direct punctual lighting shader contract', () => {
     expect(source).not.toMatch(/kind\s*==\s*KIND_POINT[\s\S]{0,80}else\s*\{/);
   });
 
-  it('decodes HDRP spot cone lanes in the shared evaluator order', async () => {
+  it('decodes clustered spot cone lanes in the shared evaluator order', async () => {
     const source = await readFile(standardClusterShaderPath, 'utf8');
 
     expect(source).toContain('light.colorTimesIntensity.w, light.direction.w, light.position.w');

@@ -471,13 +471,13 @@ static void write_materials(Buf *b, ufbx_scene *scene) {
         /* Material kind detection (KB §1.7 / appendix B-1, PBR-first).
          *
          * shader_type alone under-classifies: a material whose shader_type is
-         * UFBX_SHADER_UNKNOWN (e.g. legacy 3ds Max "Standard") still fills
+         * UFBX_SHADER_UNKNOWN (e.g. legacy FBX "Standard") still fills
          * material->fbx.* / material->pbr.* with valid values, so keying only
          * on the shader_type whitelist wrongly drops it to "fallback" grey.
          *
          * Classification (matches the SDK binding's StingrayPBS > Phong >
          * Lambert > fallback priority):
-         *   - explicit PBR shader graphs (Stingray/glTF/3ds-Max-PBR/OSL/Arnold/
+         *   - explicit PBR shader graphs (Stingray/glTF/FBX-PBR/OSL/Arnold/
          *     OpenPBR) or a material with the PBR feature enabled -> stingray-pbs
          *     (read pbr.* maps)
          *   - otherwise a material that has specular (Phong lighting) -> phong

@@ -193,7 +193,7 @@ export function buildCapsuleScene(world: World, assets: AssetRegistry, staticSha
         mapSize: testQuality.shadowMapSize,
         shadowDistance: 20,
         shadowFilter: DirectionalShadowFilterValue.pcssHigh,
-        shadowAngularRadius: 0.02,
+        sourceAngle: (2 * 0.02 * 180) / Math.PI,
         maxPenumbraTexels: 32,
         staticShadowCache,
       },

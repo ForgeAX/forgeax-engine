@@ -85,16 +85,25 @@ describe('MaterialAsset contract', () => {
     expectTypeOf(root).toMatchTypeOf<MaterialAsset>();
   });
 
-  it('rejects parent inheritance at compile time', () => {
-    const legacyChild: MaterialAsset = {
+  it('accepts parent-bearing child materials with values and staticSwitches while forbidding root fields', () => {
+    const validChild = {
       kind: 'material',
-      // @ts-expect-error - parent inheritance is removed; materials are flat explicit definitions.
       parent: guid,
+      staticSwitches: { clearcoat: true },
       values: {
         baseColor: [0.1, 0.4, 0.9, 1],
       },
+    } satisfies MaterialAsset;
+    expectTypeOf(validChild).toMatchTypeOf<MaterialAsset>();
+    expect(() => assertMaterialAsset(validChild)).not.toThrow();
+
+    const invalidChild: MaterialAsset = {
+      kind: 'material',
+      parent: guid,
+      // @ts-expect-error - child materials cannot redefine root-owned passes.
+      passes: [{ name: 'forward', program: standardProgram }],
     };
-    void legacyChild;
+    void invalidChild;
   });
 
   it('rejects legacy fields and unknown values', () => {
@@ -149,21 +158,24 @@ describe('MaterialAsset contract', () => {
     ).toThrow(/material compiler macro fields are not supported/);
   });
 
-  it('rejects legacy parent-bearing material data with structured detail', () => {
+  it('rejects root-owned fields on a parent-bearing child material with structured detail', () => {
     try {
       assertMaterialAsset({
         kind: 'material',
         parent: 'root-guid',
+        domain: 'surface',
+        passes: [{ name: 'forward', program: standardProgram }],
         values: {},
       });
-      throw new Error('expected legacy parent failure');
+      throw new Error('expected child contract failure');
     } catch (error) {
       expect(error).toMatchObject({
-        code: 'material-parent-unsupported',
+        code: 'material-child-contract-invalid',
         detail: {
           material: 'material',
           parent: 'root-guid',
-          action: 'inline-material',
+          forbidden: ['domain', 'passes'],
+          action: 'remove-forbidden-fields',
         },
       });
     }

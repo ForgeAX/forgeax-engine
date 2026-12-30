@@ -148,7 +148,7 @@ function validateNoise(world: World, state: ActiveLayer, handle: CloudRenderSett
   ) {
     const { width, height } = texture.shape.extent;
     const slices = Math.floor(height / width);
-    // BlueNoise.cpp:27-43 uses integer division, including atlases with a trailing row.
+    // uses integer division, including atlases with a trailing row.
     if (width > 0 && (width & (width - 1)) === 0 && slices > 0 && (slices & (slices - 1)) === 0) {
       state.noise = {
         handle,

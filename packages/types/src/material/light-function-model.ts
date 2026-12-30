@@ -11,7 +11,7 @@ export function isLightFunctionAtlasFormat(value: unknown): value is LightFuncti
 /** Prefix for cooked Light Function Atlas bake pass names (`light-function-bake:<format>`). */
 export const LIGHT_FUNCTION_BAKE_PASS_PREFIX = 'light-function-bake:' as const;
 
-/** Canonical cooked MaterialPass name for full-resolution screen-space Deferred Light Function evaluation (UE Path A). */
+/** Canonical cooked MaterialPass name for full-resolution screen-space Deferred Light Function evaluation. */
 export const LIGHT_FUNCTION_SCREEN_PASS_NAME = 'light-function-screen' as const;
 
 /** Canonical cooked MaterialPass name for one Light Function Atlas format variant. */
@@ -37,8 +37,8 @@ export interface MaterialLightFunctionDeclaration {
   readonly module: string;
   /**
    * When `false`, routes Deferred lights using this material to full-resolution
-   * screen-space evaluation (`light-function-screen`) instead of the 2D Atlas
-   * (UE `bIsLightFunctionAtlasCompatible == false`). Defaults to `true`.
+   * screen-space evaluation (`light-function-screen`) instead of the 2D Atlas.
+   * Defaults to `true`.
    */
   readonly atlasCompatible?: boolean | undefined;
 }

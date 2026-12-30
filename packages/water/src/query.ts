@@ -1,19 +1,5 @@
-// ForgeaX TypeScript implementation of WaterBody & FSolverSafeWaterBodyData CPU
-// water surface / plane / depth / immersion / wave / velocity / exclusion queries
-// (SI metric m & m/s, ForgeaX RH Y-up basis).
-//
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterBodyTypes.h:16-211
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyTypes.cpp:13-450
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyComponent.cpp:66-70,150-168,
-//     539-916,2012-2095
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyOceanComponent.cpp:38-79,218-380
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyLakeComponent.cpp:50-131
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyRiverComponent.cpp:289-387
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyCustomComponent.cpp:20-58
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterBodyExclusionVolume.h:14-79
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyExclusionVolume.cpp:62-82
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Public/BakedShallowWaterSimulationComponent.h:20-121
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/BakedShallowWaterSimulationComponent.cpp:13-98
+// CPU water surface, plane, depth, immersion, wave, flow velocity, and exclusion queries
+// in SI units (m, m/s) and ForgeAX right-handed Y-up coordinates.
 
 import {
   err,
@@ -27,7 +13,7 @@ import { clampOceanHeightOffsetM } from './body-geometry.js';
 import {
   type CompiledWaterSpline,
   compileWaterSpline,
-  UE_SMALL_NUMBER,
+  WATER_EPSILON,
   WATER_PLANAR_SPLINE_POLYLINE_MAX_ERROR_M,
   WATER_SPLINE_DEFAULT_UP,
 } from './body-spline.js';
@@ -74,7 +60,7 @@ import {
   WATER_WAVE_DEFAULT_TARGET_MASK_DEPTH_M,
 } from './waves.js';
 
-/** r.Water.OceanFallbackDepth = 3000.0f cm -> 30.0 m (WaterBodyComponent.cpp:66-70). */
+/** Default fallback ocean water depth (m) when no seabed terrain sample is available. */
 export const WATER_OCEAN_FALLBACK_DEPTH_M = 30.0;
 
 const ALL_VALID_WATER_QUERY_FLAGS: WaterQueryFlagsValue =
@@ -115,9 +101,9 @@ export type WaterExclusionModeInput =
 
 export interface WaterExclusionRuleInput extends WaterExclusionVolumeSnapshot {
   /**
-   * Optional `EWaterExclusionMode` filter (`WaterBodyExclusionVolume.h:14-24, 73-78`):
-   * - `'removeListedBodiesFromExclusion'` (`1`, default): excludes all overlapping bodies EXCEPT those in `waterBodies`;
-   * - `'addListedBodiesToExclusion'` (`0`): excludes ONLY bodies listed in `waterBodies`;
+   * Optional dual-mode exclusion list filter:
+   * - `'removeListedBodiesFromExclusion'` (`1`, default): excludes all overlapping bodies except those in `waterBodies`;
+   * - `'addListedBodiesToExclusion'` (`0`): excludes only bodies listed in `waterBodies`;
    * - When omitted, the volume has already been filtered to apply to the owning `WaterBodySnapshot`.
    */
   readonly mode?: WaterExclusionModeInput | undefined;
@@ -144,12 +130,11 @@ export interface WaterQueryBodySnapshot {
 
 export interface WaterBodyQueryExecutionOptions {
   /**
-   * Game-thread `WaterBody` uses `blendLwcTiles = true` (`GerstnerWaterWaves.cpp:66`),
-   * whereas physics/buoyancy-thread `FSolverSafeWaterBodyData` uses `blendLwcTiles = false`
-   * (`WaterBodyTypes.cpp:395-405`). Defaults to `true`.
+   * Enables smooth cross-tile wave blending near modular world-tile boundaries (default `true`;
+   * fixed-step physics queries set `false` for fast single-tile evaluation).
    */
   readonly blendLwcTiles?: boolean | undefined;
-  /** Optional per-(pontoon, body) segment cache enabling `GetWaterSplineKeyFast` on River splines. */
+  /** Optional per-(pontoon, body) segment cache enabling accelerated local river spline projection. */
   readonly splineSegmentCache?: Map<string, number> | undefined;
 }
 
@@ -263,10 +248,7 @@ function getCompiledAssetSpline(asset: WaterBodyAsset): CompiledWaterSpline | un
   return compiled;
 }
 
-/**
- * Implementation of `WaterBody::CheckAndAjustQueryFlags` (`WaterBodyComponent.cpp:586-611`)
- * and `FSolverSafeWaterBodyData::CheckAndAjustQueryFlags` (`WaterBodyTypes.cpp:368-393`).
- */
+/** Validates requested query flags and automatically adds prerequisite location/depth flags. */
 export function checkAndAdjustWaterQueryFlags(
   inQueryFlags: WaterQueryFlagsValue,
   bodyType: WaterBodyType,
@@ -279,7 +261,7 @@ export function checkAndAdjustWaterQueryFlags(
   if (!validBitmask) {
     return err({
       code: 'invalid-query-flags',
-      expected: 'valid EWaterBodyQueryFlags bitmask',
+      expected: 'valid WaterQueryFlags bitmask',
       hint: 'Pass bitwise combinations of WaterQueryFlags',
       detail: inQueryFlags,
     });
@@ -368,10 +350,7 @@ function pointInsideExclusionVolumeObb(
   );
 }
 
-/**
- * Implementation of `WaterBody::IsWorldLocationInExclusionVolume`
- * (`WaterBodyComponent.cpp:613-624`, `WaterBodyExclusionVolume.cpp:67-71`).
- */
+/** Tests whether a 3D world point falls inside any applicable water exclusion OBB. */
 export function isWorldLocationInWaterExclusionVolume(
   worldLocationM: Vec3,
   exclusionVolumes: readonly WaterExclusionRuleInput[] | undefined,
@@ -407,7 +386,7 @@ function hasValidBakedSimulationData(grid: WaterBakedQueryGrid): boolean {
   const sizeX = grid.width * grid.spacingXZ[0];
   const sizeZ = grid.height * grid.spacingXZ[1];
   const coordSum = grid.originXZ[0] + grid.originXZ[1] + grid.originY + sizeX + sizeZ;
-  return Number.isFinite(coordSum) && sizeX > UE_SMALL_NUMBER && sizeZ > UE_SMALL_NUMBER;
+  return Number.isFinite(coordSum) && sizeX > WATER_EPSILON && sizeZ > WATER_EPSILON;
 }
 
 function isBakedSimulationEnabled(
@@ -422,8 +401,7 @@ function isBakedSimulationEnabled(
 }
 
 /**
- * 1:1 `ShallowWaterSimulationData::WorldToFloatIndex` (`BakedShallowWaterSimulationComponent.h:81-96`).
- * `grid.originXZ` and `grid.originY` represent the world-space center `Position` of the baked domain.
+ * Maps a 3D world position into continuous cell-center grid coordinates over a centered baked domain.
  */
 function bakedWorldToFloatIndex(grid: WaterBakedQueryGrid, worldPositionM: Vec3): Vec2 {
   const sizeX = grid.width * grid.spacingXZ[0];
@@ -495,9 +473,8 @@ function sampleBakedClampedFloatIndex(
 }
 
 /**
- * 1:1 `ShallowWaterSimulationData::SampleShallowWaterSimulationAtPosition`
- * (`BakedShallowWaterSimulationComponent.h:67-71`, `.cpp:13-40`) with cell-edge clamping inside
- * the centered domain `[-0.5, NumCells - 0.5]`.
+ * Bilinearly samples a baked shallow-water height/depth/velocity grid with cell-edge clamping
+ * inside the centered domain `[-0.5, width - 0.5] x [-0.5, height - 0.5]`.
  */
 export function sampleBakedShallowWaterAtPosition(
   grid: WaterBakedQueryGrid,
@@ -514,9 +491,8 @@ export function sampleBakedShallowWaterAtPosition(
 }
 
 /**
- * 1:1 `ShallowWaterSimulationData::ComputeShallowWaterSimulationNormalAtPosition`
- * (`BakedShallowWaterSimulationComponent.cpp:60-98`), adapted to ForgeaX RH Y-up (`e_Z x e_X`)
- * with clamped boundary finite differences so edge cells never cliff-drop to `Y = 0`.
+ * Computes the unit Y-up surface normal from a baked shallow-water height grid using
+ * clamped forward finite differences along +X and +Z.
  */
 export function computeBakedShallowWaterNormalAtPosition(
   grid: WaterBakedQueryGrid,
@@ -539,7 +515,7 @@ export function computeBakedShallowWaterNormalAtPosition(
 
   const stepXM = (idxX1 - idxX0) * grid.spacingXZ[0];
   const stepZM = (idxZ1 - idxZ0) * grid.spacingXZ[1];
-  if (stepXM <= UE_SMALL_NUMBER || stepZM <= UE_SMALL_NUMBER) {
+  if (stepXM <= WATER_EPSILON || stepZM <= WATER_EPSILON) {
     return WATER_SPLINE_DEFAULT_UP;
   }
 
@@ -553,7 +529,7 @@ export function computeBakedShallowWaterNormalAtPosition(
   const normalY = stepXM * stepZM;
   const normalZ = -stepXM * diffHz;
   const normLen = Math.hypot(normalX, normalY, normalZ);
-  return normLen > UE_SMALL_NUMBER
+  return normLen > WATER_EPSILON
     ? freezeVec3(normalX / normLen, normalY / normLen, normalZ / normLen)
     : WATER_SPLINE_DEFAULT_UP;
 }
@@ -687,10 +663,10 @@ function intersectVerticalRayWithTriangleWorld(
   vert2: Vec3,
 ): Readonly<{ hitYM: number; normalYUp: Vec3 }> | undefined {
   const outOfBounds =
-    queryX < Math.min(vert0[0], vert1[0], vert2[0]) - UE_SMALL_NUMBER ||
-    queryX > Math.max(vert0[0], vert1[0], vert2[0]) + UE_SMALL_NUMBER ||
-    queryZ < Math.min(vert0[2], vert1[2], vert2[2]) - UE_SMALL_NUMBER ||
-    queryZ > Math.max(vert0[2], vert1[2], vert2[2]) + UE_SMALL_NUMBER;
+    queryX < Math.min(vert0[0], vert1[0], vert2[0]) - WATER_EPSILON ||
+    queryX > Math.max(vert0[0], vert1[0], vert2[0]) + WATER_EPSILON ||
+    queryZ < Math.min(vert0[2], vert1[2], vert2[2]) - WATER_EPSILON ||
+    queryZ > Math.max(vert0[2], vert1[2], vert2[2]) + WATER_EPSILON;
   if (outOfBounds) {
     return undefined;
   }
@@ -723,7 +699,7 @@ function intersectVerticalRayWithTriangleWorld(
   const normalZ = (edge1X * edge2Y - edge1Y * edge2X) * sign;
   const normLen = Math.hypot(normalX, normalY, normalZ);
   const normalYUp =
-    normLen > UE_SMALL_NUMBER
+    normLen > WATER_EPSILON
       ? freezeVec3(normalX / normLen, normalY / normLen, normalZ / normLen)
       : WATER_SPLINE_DEFAULT_UP;
   return { hitYM, normalYUp };
@@ -897,7 +873,7 @@ function classifyOceanFootprintLocalXZ(
     if (holeClosest.distanceM < nearestIslandDistM) {
       nearestIslandDistM = holeClosest.distanceM;
     }
-    if (holeClosest.inside && holeClosest.distanceM > UE_SMALL_NUMBER) {
+    if (holeClosest.inside && holeClosest.distanceM > WATER_EPSILON) {
       insideOceanIsland = true;
     }
   }
@@ -1015,8 +991,7 @@ function evaluateSplineOrFixedDepthM(
       0.0,
       evaluateWaterSplineWorldAtKey(compiledSpline, key, worldMatrixM).depthM,
     );
-    //  WaterBody::GetConstantDepth() (WaterBodyComponent.cpp:568-569):
-    // Non-river bodies with zero spline depth fall through to FixedWaterDepth (5.12 m).
+    // Non-river bodies with zero spline depth fall back to the fixed water depth parameter.
     if (splineDepthM > 0.0 || asset.type === 'river') {
       return splineDepthM;
     }
@@ -1133,7 +1108,7 @@ function resolveWaterPlaneDepth(
   if (
     asset.type === 'custom' &&
     customMeshHit !== undefined &&
-    customMeshHit.hitSurfaceYM - customMeshHit.minHitYM > UE_SMALL_NUMBER
+    customMeshHit.hitSurfaceYM - customMeshHit.minHitYM > WATER_EPSILON
   ) {
     return {
       waterPlaneDepthM: Math.max(0.0, customMeshHit.hitSurfaceYM - customMeshHit.minHitYM),
@@ -1160,7 +1135,7 @@ function validateWaterQueryPreconditions(
   if (snapshot.registered === false) {
     return {
       code: 'body-unregistered',
-      expected: 'registered WaterBodyComponent',
+      expected: 'registered WaterBody',
       hint: `Register WaterBody "${snapshot.guid}" before querying water info`,
     };
   }
@@ -1534,9 +1509,8 @@ function buildQueryExecutionContext(
 }
 
 /**
- * Implementation of `WaterBody::TryQueryWaterInfoClosestToWorldLocation` /
- * `QueryWaterInfoClosestToWorldLocation` (`WaterBodyComponent.cpp:626-867`) and
- * `FSolverSafeWaterBodyData::QueryWaterInfoClosestToWorldLocation` (`WaterBodyTypes.cpp:151-354`).
+ * Evaluates a water surface, plane, depth, immersion, wave, flow velocity, and exclusion query
+ * against a water body snapshot at a 3D world position.
  */
 export function queryWaterBodySnapshot(
   snapshot: WaterQueryBodySnapshot,

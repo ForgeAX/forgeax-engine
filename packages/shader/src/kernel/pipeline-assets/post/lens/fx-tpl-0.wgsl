@@ -1,1 +1,0 @@
-@fragment fn __FX_TPL_0__(

@@ -1,6 +1,4 @@
 
-__FX_TPL_0__
-__FX_TPL_1__
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
 
 struct DepthMaskVsOut {
@@ -13,21 +11,25 @@ struct DepthMaskVsOut {
   @location(5) v_alpha: f32,
 };
 
-__FX_TPL_2__
-__FX_TPL_3__
-__FX_TPL_4__
-__FX_TPL_5__
-
 @vertex
 fn vs_depth_masked(
   @location(0) pos: vec3<f32>,
   @location(2) uv: vec2<f32>,
-  @location(3) tangent: vec4<f32>,__FX_TPL_6__
+  @location(3) tangent: vec4<f32>,
+#ifdef FORWARD_SKINNED
+  @location(4) joints: vec4<f32>,
+  @location(5) weights: vec4<f32>,
+#endif
   @builtin(instance_index) inst: u32,
 ) -> DepthMaskVsOut {
   let obj_idx = s_instance_rows[inst];
-  let obj = s_objects[obj_idx];__FX_TPL_7__
-  let wp = __FX_TPL_8__ * vec4<f32>(pos, 1.0);
+  let obj = s_objects[obj_idx];
+#ifdef FORWARD_SKINNED
+FORWARD_SKIN_MATRIX_STMT
+  let wp = skin_mat * vec4<f32>(pos, 1.0);
+#else
+  let wp = obj.world * vec4<f32>(pos, 1.0);
+#endif
   var out: DepthMaskVsOut;
   out.pos = u_view.view_proj * wp;
   out.uv = uv;
@@ -69,5 +71,5 @@ fn fs_depth_masked(in: DepthMaskVsOut) {
   if ((mat_flags & 256u) != 0u && alpha < alpha_hash_t) {
     discard;
   }
-__FX_TPL_9__
+  forward_clip_planes_guard(in.world_pos);
 }

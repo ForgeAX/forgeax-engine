@@ -50,7 +50,7 @@ function makeCamera(): KernelStandardCameraInput {
   };
 }
 
-describe('ReflectionProbe UE 5.9 capture environment contract', () => {
+describe('ReflectionProbe capture environment contract', () => {
   it('strips aerial perspective and solar disk (sunAngularRadius = 0) during probe capture', () => {
     const snap = {
       params: {

@@ -32,7 +32,7 @@ fn atmosphere_transmittance_texel(m: AtmosphereMedium, uv: vec2f) -> vec4f {
   for (var i = 0u; i < 10u; i++) {
     opticalDepth += atmosphere_medium(m,origin + direction * ((f32(i)+0.3)*step)).extinction * step;
   }
-  return vec4f(exp(-opticalDepth),0.0);
+  return vec4f(sqrt(max(exp(-opticalDepth), vec3f(0.0))), 0.0);
 }
 
 fn atmosphere_multiple_scattering_texel(m: AtmosphereMedium, uv: vec2f,
@@ -82,7 +82,7 @@ fn atmosphere_sky_view_texel(scene: AtmosphereTableView, uv: vec2f, size: vec2f,
   return atmosphere_pack_scalar(AtmosphereTransport(ray.luminance * scene.skyLuminanceFactor.rgb, ray.transmittance));
 }
 
-// 64 directions are stratified in FUniformSphereSamplesBuffer order. This table
+// 64 directions are stratified in uniform sphere samples order. This table
 // is scene referenced at 6 km, with isotropic phase and no camera exposure.
 fn atmosphere_distant_sky_sample(scene: AtmosphereTableView, direction: vec3f,
   transmittance: texture_2d<f32>, multiple: texture_2d<f32>, filtering: sampler) -> vec3f {

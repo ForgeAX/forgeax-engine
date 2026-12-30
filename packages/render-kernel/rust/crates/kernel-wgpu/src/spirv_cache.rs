@@ -58,6 +58,18 @@ pub const SPV_OPT_NO_POINT_SHADOW: u32 = 1 << 9;
 /// (Khronos SPIR-V spec section 3.20 forbids `Invariant` on `Input` variables; Qualcomm Adreno
 /// `libllvm-qgl.so` crashes with SIGSEGV in `CreateQGLCShader` if `FragCoord` carries `Invariant`).
 pub const SPV_OPT_FRAGMENT_FRAGCOORD_NO_INVARIANT: u32 = 1 << 10;
+/// Compacts Group 2 (`bgl_mesh_scene`) WGSL bindings in strictly ascending WGSL binding order
+/// (matching `wgpu-core::device::bgl::EntryMap::from_entries`'s `sort_unstable_keys()`).
+/// Invalidates stale on-disk `spv_v1/*.fspv` caches and `.spvpack` archives built with the earlier
+/// unsorted `[..., 27, 29, 30, 28]` order where `s_instance_payload` (@binding(29)) collided with
+/// `s_raw_shadow` (@binding(28) sampler).
+pub const SPV_OPT_SORTED_4BGL_BINDINGS: u32 = 1 << 11;
+/// Validates across all layout tiers (including compact+extras+point where `extended_lighting` is
+/// false) that every Group 2 binding statically referenced by the selected entry points exists in
+/// the target tier's BGL, returning `Ok(None)` otherwise so `fake_missing_bindings` can never alias
+/// omitted bindings onto compacted slots. Also invalidates any cache/archive emitted prior to this
+/// check.
+pub const SPV_OPT_STRICT_GROUP2_BINDINGS: u32 = 1 << 12;
 
 /// Device capability bits required by an AOT `.spvpack` archive.
 pub const SPV_CAP_NONE: u64 = 0;
@@ -136,7 +148,9 @@ impl SpirvTargetProfile {
                 | SPV_OPT_INT_DIV_CHECKS
                 | SPV_OPT_SCENE_4BGL
                 | SPV_OPT_COMPACT_4BGL_BINDINGS
-                | SPV_OPT_FRAGMENT_FRAGCOORD_NO_INVARIANT,
+                | SPV_OPT_FRAGMENT_FRAGCOORD_NO_INVARIANT
+                | SPV_OPT_SORTED_4BGL_BINDINGS
+                | SPV_OPT_STRICT_GROUP2_BINDINGS,
             required_capabilities: SPV_CAP_NONE,
         }
     }
@@ -764,10 +778,13 @@ fn load_default_aot_packs(
                 if let Ok(archive) =
                     SpirvPackArchive::from_bytes(Arc::clone(bytes), profile, supported_capabilities)
                 {
-                    eprintln!(
-                        "[kernel-wgpu] loaded AOT SPIR-V pack from VFS/memory: {} entries ({} KiB)",
-                        archive.header().entry_count,
-                        bytes.len() / 1024
+                    crate::platform_log::log_info(
+                        "ForgeaxWgpu",
+                        &format!(
+                            "[kernel-wgpu] loaded AOT SPIR-V pack from VFS/memory: {} entries ({} KiB)",
+                            archive.header().entry_count,
+                            bytes.len() / 1024
+                        ),
                     );
                     archives.push(archive);
                 }
@@ -803,11 +820,14 @@ fn load_default_aot_packs(
         if let Ok(archive) =
             SpirvPackArchive::from_bytes(Arc::from(raw), profile, supported_capabilities)
         {
-            eprintln!(
-                "[kernel-wgpu] loaded AOT SPIR-V pack from {}: {} entries ({} KiB)",
-                path.display(),
-                archive.header().entry_count,
-                meta.len() / 1024
+            crate::platform_log::log_info(
+                "ForgeaxWgpu",
+                &format!(
+                    "[kernel-wgpu] loaded AOT SPIR-V pack from {}: {} entries ({} KiB)",
+                    path.display(),
+                    archive.header().entry_count,
+                    meta.len() / 1024
+                ),
             );
             archives.push(archive);
         }
@@ -1010,22 +1030,26 @@ pub fn compile_wgsl_to_separate_spirv(
     if !module.overrides.is_empty() {
         return Ok(None);
     }
-    let has_vs = module
+    let Some(vs_ep_idx) = module
         .entry_points
         .iter()
-        .any(|ep| ep.stage == ShaderStage::Vertex && ep.name == vs_entry);
-    if !has_vs {
+        .position(|ep| ep.stage == ShaderStage::Vertex && ep.name == vs_entry)
+    else {
         return Ok(None);
-    }
-    if let Some(fs_ep) = fs_entry {
-        let has_fs = module
-            .entry_points
-            .iter()
-            .any(|ep| ep.stage == ShaderStage::Fragment && ep.name == fs_ep);
-        if !has_fs {
-            return Ok(None);
+    };
+    let fs_ep_idx = match fs_entry {
+        Some(fs_ep) => {
+            let Some(idx) = module
+                .entry_points
+                .iter()
+                .position(|ep| ep.stage == ShaderStage::Fragment && ep.name == fs_ep)
+            else {
+                return Ok(None);
+            };
+            Some(idx)
         }
-    }
+        None => None,
+    };
 
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(&module)
@@ -1043,27 +1067,39 @@ pub fn compile_wgsl_to_separate_spirv(
     } else {
         BoundsCheckPolicy::Unchecked
     };
-    // Drive Naga `spv::BindingMap` from the single-source-of-truth Group 2 binding table so
-    // Vulkan `PASSTHROUGH_SHADERS` always match `wgpu-hal/vulkan`'s compressed slot indices `0..len`.
+    // Drive Naga `spv::BindingMap` from the single-source-of-truth Group 2 binding table sorted
+    // ascending by WGSL binding index, matching `wgpu-core::device::bgl::EntryMap::from_entries`
+    // so Vulkan `PASSTHROUGH_SHADERS` always match `wgpu-hal/vulkan`'s compressed slot indices `0..len`.
     let mut binding_map = spv::BindingMap::new();
     let extended_lighting = (profile.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS) == 0;
     let forward_extras = (profile.options_flags & SPV_OPT_NO_FORWARD_EXTRAS) == 0;
     let point_shadow = (profile.options_flags & SPV_OPT_NO_POINT_SHADOW) == 0;
-    let group2_bindings = crate::scene_gpu::mesh_scene_group2_bindings(
+    let mut group2_bindings = crate::scene_gpu::mesh_scene_group2_bindings(
         extended_lighting,
         forward_extras,
         point_shadow,
     );
-    if !forward_extras || !point_shadow {
-        let uses_omitted_group2_binding = module.global_variables.iter().any(|(_, var)| {
-            var.binding.is_some_and(|rb| {
-                rb.group == crate::scene_gpu::MESH_SCENE_GROUP_INDEX
-                    && !group2_bindings.contains(&rb.binding)
-            })
-        });
-        if uses_omitted_group2_binding {
-            return Ok(None);
-        }
+    group2_bindings.sort_unstable();
+    // Unconditionally verify across ALL layout tiers (including compact `extended=false,
+    // extras=true, point=true` where bindings 8..=13 and 15 are omitted while logical 14 compacts
+    // to slot 8) that every `@group(2)` binding statically referenced by the selected entry point(s)
+    // exists in `group2_bindings`. Otherwise Naga's `fake_missing_bindings` would preserve the
+    // omitted WGSL binding number and alias it onto a compacted slot of a different descriptor type.
+    // Unused global declarations are omitted by Naga single-entry-point emission and ignored here.
+    let ep_uses_omitted_group2_binding = |ep_idx: usize| -> bool {
+        let ep_info = info.get_entry_point(ep_idx);
+        module.global_variables.iter().any(|(handle, var)| {
+            !ep_info[handle].is_empty()
+                && var.binding.is_some_and(|rb| {
+                    rb.group == crate::scene_gpu::MESH_SCENE_GROUP_INDEX
+                        && !group2_bindings.contains(&rb.binding)
+                })
+        })
+    };
+    if ep_uses_omitted_group2_binding(vs_ep_idx)
+        || fs_ep_idx.is_some_and(ep_uses_omitted_group2_binding)
+    {
+        return Ok(None);
     }
     for (dense_idx, &wgsl_binding) in group2_bindings.iter().enumerate() {
         let dense_binding = dense_idx as u32;
@@ -1594,9 +1630,9 @@ fn fs_main() -> @location(0) vec4<f32> {
             g2
         };
 
-        // WGSL slots 29 and 30 predate the raw shadow sampler at 28.
-        // Vulkan compacts in layout order, so preserve their dense indices.
-        let expected: Vec<u32> = (0..=27).chain([29, 30, 28]).collect();
+        // `wgpu-core::device::bgl::EntryMap::from_entries` sorts all layout entries ascending by
+        // WGSL binding before `wgpu-hal/vulkan` assigns dense descriptor indices `0..len`.
+        let expected: Vec<u32> = (0..=30).collect();
         assert_eq!(crate::scene_gpu::MESH_SCENE_BGL_BINDINGS, expected);
 
         let vs_g2 = collect_group2_bindings(&compiled.vs_words);
@@ -1863,5 +1899,347 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             !has_spirv_invariant_decoration(&fs_words),
             "fragment SPIR-V must not emit illegal OpDecorate FragCoord Invariant"
         );
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux", feature = "aot-spv-bake"))]
+    /// Parses SPIR-V `OpVariable` + `OpTypePointer` + `OpTypeSampler`/`OpTypeImage` + `OpDecorate`
+    /// to return `(kind, binding)` pairs for all DescriptorSet 2 variables without `OpName`.
+    fn collect_group2_descriptors(words: &[u32]) -> Vec<(&'static str, u32)> {
+        const OP_TYPE_IMAGE: u32 = 25;
+        const OP_TYPE_SAMPLER: u32 = 26;
+        const OP_TYPE_POINTER: u32 = 32;
+        const OP_VARIABLE: u32 = 59;
+        const OP_DECORATE: u32 = 71;
+        const STORAGE_CLASS_STORAGE_BUFFER: u32 = 12;
+        const DIM_3D: u32 = 2;
+
+        let mut sampler_types = std::collections::HashSet::new();
+        let mut image_dims: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut ptr_info: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+        let mut vars: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+        let mut sets: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut bindings: BTreeMap<u32, u32> = BTreeMap::new();
+
+        let mut i = 5usize;
+        while i < words.len() {
+            let word0 = words[i];
+            let count = (word0 >> 16) as usize;
+            let opcode = word0 & 0xffff;
+            assert!(count >= 1 && i + count <= words.len());
+            match opcode {
+                OP_TYPE_SAMPLER if count >= 2 => {
+                    sampler_types.insert(words[i + 1]);
+                }
+                OP_TYPE_IMAGE if count >= 4 => {
+                    image_dims.insert(words[i + 1], words[i + 3]);
+                }
+                OP_TYPE_POINTER if count >= 4 => {
+                    ptr_info.insert(words[i + 1], (words[i + 2], words[i + 3]));
+                }
+                OP_VARIABLE if count >= 4 => {
+                    vars.insert(words[i + 2], (words[i + 1], words[i + 3]));
+                }
+                OP_DECORATE if count >= 4 => {
+                    let target_id = words[i + 1];
+                    let decoration = words[i + 2];
+                    let literal = words[i + 3];
+                    if decoration == 34 {
+                        sets.insert(target_id, literal);
+                    } else if decoration == 33 {
+                        bindings.insert(target_id, literal);
+                    }
+                }
+                _ => {}
+            }
+            i += count;
+        }
+
+        let mut out = Vec::new();
+        for (&id, &set) in &sets {
+            if set != crate::scene_gpu::MESH_SCENE_GROUP_INDEX {
+                continue;
+            }
+            let Some(&binding) = bindings.get(&id) else {
+                continue;
+            };
+            let kind = match vars.get(&id) {
+                Some(&(_, STORAGE_CLASS_STORAGE_BUFFER)) => "ssbo",
+                Some(&(ptr_ty, _)) => match ptr_info.get(&ptr_ty) {
+                    Some(&(_, pointee)) if sampler_types.contains(&pointee) => "sampler",
+                    Some(&(_, pointee)) if image_dims.get(&pointee) == Some(&DIM_3D) => "image_3d",
+                    Some(&(_, pointee)) if image_dims.contains_key(&pointee) => "image_2d",
+                    _ => "other",
+                },
+                None => "other",
+            };
+            out.push((kind, binding));
+        }
+        out.sort_unstable_by_key(|&(_, b)| b);
+        out
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux", feature = "aot-spv-bake"))]
+    #[test]
+    fn naga_aot_sorts_group2_bindings_matching_wgpu_entry_map_for_raw_shadow_and_instance_payload() {
+        let wgsl = r#"
+@group(2) @binding(0) var<storage, read> s_objects: array<vec4<f32>>;
+@group(2) @binding(2) var t_shadow_csm: texture_depth_2d_array;
+@group(2) @binding(28) var s_raw_shadow: sampler;
+@group(2) @binding(29) var<storage, read> s_instance_payload: array<u32>;
+@group(2) @binding(30) var t_volumetric_fog: texture_3d<f32>;
+
+@vertex
+fn vs_shadow(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let idx = s_instance_payload[0u] + vid;
+    return s_objects[idx];
+}
+
+@fragment
+fn fs_shadow() -> @location(0) vec4<f32> {
+    let d = textureSampleLevel(t_shadow_csm, s_raw_shadow, vec2<f32>(0.5, 0.5), 0, 0);
+    let fog = textureSampleLevel(t_volumetric_fog, s_raw_shadow, vec3<f32>(0.5), 0.0);
+    return vec4<f32>(d, fog.rgb);
+}
+"#;
+
+        // 1. Both legacy (pre-bit-11) and R1 (bit-11 without bit-12) profiles must produce
+        // distinct fingerprints so stale disk entries and `.spvpack` archives cannot be hit.
+        let full = SpirvTargetProfile::vulkan_portable_v1_3_for_scene_layout_full(true, true, true);
+        let mut legacy = full;
+        legacy.options_flags &= !(SPV_OPT_SORTED_4BGL_BINDINGS | SPV_OPT_STRICT_GROUP2_BINDINGS);
+        let mut r1_sorted_only = full;
+        r1_sorted_only.options_flags &= !SPV_OPT_STRICT_GROUP2_BINDINGS;
+        assert_ne!(full.codegen_fingerprint(), legacy.codegen_fingerprint());
+        assert_ne!(full.codegen_fingerprint(), r1_sorted_only.codegen_fingerprint());
+        assert_ne!(legacy.codegen_fingerprint(), r1_sorted_only.codegen_fingerprint());
+
+        // 2. Full layout (extended=true, extras=true, point=true): 0..=30 are dense; 28/29/30 keep identity.
+        let full_compiled = compile_wgsl_to_separate_spirv(wgsl, "vs_shadow", Some("fs_shadow"), full)
+            .expect("full compile")
+            .expect("full spirv");
+        let full_vs = collect_group2_descriptors(&full_compiled.vs_words);
+        let full_fs = collect_group2_descriptors(full_compiled.fs_words.as_ref().unwrap());
+        assert_eq!(
+            full_vs,
+            vec![("ssbo", 0), ("ssbo", 29)],
+            "s_instance_payload (@binding(29)) must NOT alias s_raw_shadow (@binding(28))"
+        );
+        assert_eq!(
+            full_fs,
+            vec![("image_2d", 2), ("sampler", 28), ("image_3d", 30)]
+        );
+
+        // 3. Compact+extras layout (extended=false, extras=true, point=true):
+        // sorted bindings = [0..=7, 14, 16, 17..=21, 22, 23, 24..=27, 28, 29, 30]
+        // -> 28 maps to 21, 29 maps to 22, 30 maps to 23.
+        let compact_extras =
+            SpirvTargetProfile::vulkan_portable_v1_3_for_scene_layout_full(false, true, true);
+        let ce_compiled =
+            compile_wgsl_to_separate_spirv(wgsl, "vs_shadow", Some("fs_shadow"), compact_extras)
+                .expect("compact+extras compile")
+                .expect("compact+extras spirv");
+        let ce_vs = collect_group2_descriptors(&ce_compiled.vs_words);
+        let ce_fs = collect_group2_descriptors(ce_compiled.fs_words.as_ref().unwrap());
+        assert_eq!(ce_vs, vec![("ssbo", 0), ("ssbo", 22)]);
+        assert_eq!(
+            ce_fs,
+            vec![("image_2d", 2), ("sampler", 21), ("image_3d", 23)]
+        );
+
+        // 4. Compact base layout (extended=false, extras=false, point=true, e.g. mobile Mali-G610):
+        // sorted bindings = [0..=7, 14, 16, 22, 23, 24..=27, 28, 29] -> 28 maps to 16, 29 maps to 17.
+        let wgsl_base = r#"
+@group(2) @binding(0) var<storage, read> s_objects: array<vec4<f32>>;
+@group(2) @binding(2) var t_shadow_csm: texture_depth_2d_array;
+@group(2) @binding(28) var s_raw_shadow: sampler;
+@group(2) @binding(29) var<storage, read> s_instance_payload: array<u32>;
+
+@vertex
+fn vs_shadow(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let idx = s_instance_payload[0u] + vid;
+    return s_objects[idx];
+}
+
+@fragment
+fn fs_shadow() -> @location(0) vec4<f32> {
+    let d = textureSampleLevel(t_shadow_csm, s_raw_shadow, vec2<f32>(0.5, 0.5), 0, 0);
+    return vec4<f32>(d);
+}
+"#;
+        let compact_base =
+            SpirvTargetProfile::vulkan_portable_v1_3_for_scene_layout_full(false, false, true);
+        let cb_compiled =
+            compile_wgsl_to_separate_spirv(wgsl_base, "vs_shadow", Some("fs_shadow"), compact_base)
+                .expect("compact base compile")
+                .expect("compact base spirv");
+        let cb_vs = collect_group2_descriptors(&cb_compiled.vs_words);
+        let cb_fs = collect_group2_descriptors(cb_compiled.fs_words.as_ref().unwrap());
+        assert_eq!(cb_vs, vec![("ssbo", 0), ("ssbo", 17)]);
+        assert_eq!(cb_fs, vec![("image_2d", 2), ("sampler", 16)]);
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux", feature = "aot-spv-bake"))]
+    #[test]
+    fn compact_extras_point_declines_omitted_group2_bindings_and_compiles_valid_and_unused_declarations() {
+        // Reproduce compact tier extended=false, extras=true, point=true (sampled=28, storage=7,
+        // array_layers=64, CUBE_ARRAY_TEXTURES): bindings 8..=13 and 15 are absent while logical
+        // 14 compacts to slot 8 and logical 22 compacts to slot 15.
+        let mut limits = wgpu::Limits::default();
+        limits.max_sampled_textures_per_shader_stage = 28;
+        limits.max_storage_buffers_per_shader_stage = 7;
+        limits.max_texture_array_layers = 64;
+        let profile = SpirvTargetProfile::vulkan_portable_v1_3_for_caps(
+            Some(wgpu::DownlevelFlags::CUBE_ARRAY_TEXTURES),
+            &limits,
+        );
+        assert_ne!(profile.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS, 0);
+        assert_eq!(profile.options_flags & SPV_OPT_NO_FORWARD_EXTRAS, 0);
+        assert_eq!(profile.options_flags & SPV_OPT_NO_POINT_SHADOW, 0);
+
+        // 1. Statically referencing omitted @binding(8) in FS must return Ok(None) so Naga's
+        // fake_missing_bindings never maps 8 -> 8 alongside logical 14 -> 8 (storage buffer).
+        let wgsl_binding8_fs = r#"
+@group(2) @binding(8) var t_light_function_atlas: texture_2d<f32>;
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+    return textureLoad(t_light_function_atlas, vec2<i32>(0, 0), 0);
+}
+"#;
+        assert!(
+            compile_wgsl_to_separate_spirv(wgsl_binding8_fs, "vs_main", Some("fs_main"), profile)
+                .expect("binding 8 decline")
+                .is_none(),
+            "compact+extras+point must reject shader statically reading omitted @binding(8)"
+        );
+
+        // 2. Statically referencing omitted @binding(15) in FS must also return Ok(None) so it
+        // never aliases logical 22 -> 15.
+        let wgsl_binding15_fs = r#"
+@group(2) @binding(15) var<storage, read> s_omitted_ext: array<vec4<f32>>;
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+    return s_omitted_ext[0];
+}
+"#;
+        assert!(
+            compile_wgsl_to_separate_spirv(wgsl_binding15_fs, "vs_main", Some("fs_main"), profile)
+                .expect("binding 15 decline")
+                .is_none(),
+            "compact+extras+point must reject shader statically reading omitted @binding(15)"
+        );
+
+        // 3. Vertex-only shader statically reading omitted @binding(8) must also return Ok(None).
+        let wgsl_binding8_vs = r#"
+@group(2) @binding(8) var t_light_function_atlas: texture_2d<f32>;
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return textureLoad(t_light_function_atlas, vec2<i32>(i32(vid), 0), 0);
+}
+"#;
+        assert!(
+            compile_wgsl_to_separate_spirv(wgsl_binding8_vs, "vs_main", None, profile)
+                .expect("vs binding 8 decline")
+                .is_none(),
+            "compact+extras+point must reject vertex-only shader reading omitted @binding(8)"
+        );
+
+        // 4. Valid shader referencing 14, 28, 29, 30 — even with an UNUSED @binding(8) global
+        // declaration — must compile cleanly via passthrough with exact sorted SPIR-V bindings
+        // and omit the unused @binding(8) from SPIR-V entirely.
+        let wgsl_valid_with_unused8 = r#"
+@group(2) @binding(8) var t_unused_cloud: texture_2d<f32>;
+@group(2) @binding(14) var<storage, read> s_light_tree: array<vec4<f32>>;
+@group(2) @binding(28) var s_raw_shadow: sampler;
+@group(2) @binding(29) var<storage, read> s_instance_payload: array<u32>;
+@group(2) @binding(30) var t_volumetric_fog: texture_3d<f32>;
+
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let idx = s_instance_payload[0u] + vid;
+    return vec4<f32>(f32(idx), 0.0, 0.0, 1.0);
+}
+
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+    let fog = textureSampleLevel(t_volumetric_fog, s_raw_shadow, vec3<f32>(0.5), 0.0);
+    return s_light_tree[0] + fog;
+}
+"#;
+        let compiled = compile_wgsl_to_separate_spirv(
+            wgsl_valid_with_unused8,
+            "vs_main",
+            Some("fs_main"),
+            profile,
+        )
+        .expect("valid compact+extras+point compile")
+        .expect("valid shader with unused @binding(8) must still use passthrough");
+        assert_eq!(collect_group2_descriptors(&compiled.vs_words), vec![("ssbo", 22)]);
+        assert_eq!(
+            collect_group2_descriptors(compiled.fs_words.as_ref().unwrap()),
+            vec![("ssbo", 8), ("sampler", 21), ("image_3d", 23)]
+        );
+
+        // 5. Out-of-range Group 2 binding (@binding(31)) is also rejected on full layout.
+        let full = SpirvTargetProfile::vulkan_portable_v1_3_for_scene_layout_full(true, true, true);
+        let wgsl_oob = r#"
+@group(2) @binding(31) var<storage, read> s_future: array<vec4<f32>>;
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return s_future[vid];
+}
+"#;
+        assert!(
+            compile_wgsl_to_separate_spirv(wgsl_oob, "vs_main", None, full)
+                .expect("oob binding decline")
+                .is_none(),
+            "full layout must reject statically referenced out-of-range Group 2 binding 31"
+        );
+
+        // 6. Both legacy (pre-bit-11) and R1 (bit-11 without bit-12) archives and disk entries
+        // containing an incompatible @binding(8) shader must fail to mount / fail to hit.
+        for stale_mask in [
+            SPV_OPT_SORTED_4BGL_BINDINGS | SPV_OPT_STRICT_GROUP2_BINDINGS,
+            SPV_OPT_STRICT_GROUP2_BINDINGS,
+        ] {
+            let mut stale_profile = profile;
+            stale_profile.options_flags &= !stale_mask;
+            let mut builder = SpirvPackBuilder::new(stale_profile);
+            builder.insert(wgsl_binding8_fs, "vs_main", Some("fs_main"), sample_pair(77));
+            let pack_bytes: Arc<[u8]> = Arc::from(builder.finish().unwrap());
+            assert!(
+                matches!(
+                    SpirvPackArchive::from_bytes(pack_bytes, profile, SPV_CAP_NONE),
+                    Err(SpirvPackError::ProfileMismatch { .. })
+                ),
+                "stale archive (mask={stale_mask:#x}) must fail to mount under strict profile"
+            );
+
+            let dir = std::env::temp_dir().join(format!(
+                "forgeax-spv-stale-mask-{}-{stale_mask:x}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let stale_key = SpirvCacheKey::compute_for_profile(
+                stale_profile,
+                wgsl_binding8_fs,
+                "vs_main",
+                Some("fs_main"),
+            );
+            std::fs::write(
+                dir.join(stale_key.filename()),
+                encode_spirv_pair(stale_key, &sample_pair(77)),
+            )
+            .unwrap();
+            let cache = PersistentSpirvCache::with_layers(profile, Vec::new(), Some(dir.clone()));
+            let current_key = cache.key_for(wgsl_binding8_fs, "vs_main", Some("fs_main"));
+            assert_ne!(current_key, stale_key);
+            assert_eq!(
+                cache.load(current_key),
+                None,
+                "stale disk entry (mask={stale_mask:#x}) must not hit under strict profile"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

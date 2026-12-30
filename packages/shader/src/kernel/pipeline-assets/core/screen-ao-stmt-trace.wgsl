@@ -1,5 +1,5 @@
-__FX_TPL_0__
-__FX_TPL_1__
+FORWARD_SCREEN_AO_STMT
+FORWARD_SSR_SETUP
     let raw_ssr = kernel_trace_inline_ssr(
       in.world_pos,
       n,

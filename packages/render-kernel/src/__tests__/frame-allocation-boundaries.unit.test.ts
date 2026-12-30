@@ -14,7 +14,7 @@ import {
   packSkinUniformTaskBytes,
   SKIN_UNIFORM_TASK_BYTE_LENGTH,
   SKIN_UNIFORM_TASK_MAX_JOINTS,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import { ok } from '../errors.js';

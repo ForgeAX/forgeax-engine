@@ -1,5 +1,3 @@
-
-__FX_RTPL_0__
 fn sdfTexel(m: Instance, c: vec3u) -> f32 {
   return bitcast<f32>(fields[m.field.x+(c.z*m.field.z+c.y)*m.field.y+c.x]);
 }

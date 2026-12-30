@@ -382,13 +382,14 @@ export function createNativePreviewPresentation({ frameOwner, client, document, 
     if (admittedDocument) frameFor(state?.projectTarget as EngineWorkspaceTarget | undefined);
     if (frame) {
       const box = anchor?.getBoundingClientRect();
-      const lightWireframe = selected?.owner.pageType === 'mesh'
-        && selected.container.dataset.forgeaxMeshWireframe === 'true'
-        && document.documentElement.dataset.theme !== 'dark';
+      if (anchor) {
+        if (frame.hidden) frame.hidden = false;
+        if (frame.style.display === 'none') frame.style.setProperty('display', '');
+      }
       const style = { position: 'fixed', border: '0px', transform: 'none',
         visibility: anchor ? 'visible' : 'hidden',
         'pointer-events': !selected || selected.owner.pageType === 'mesh' ? 'auto' : 'none',
-        filter: lightWireframe ? 'brightness(0.68) contrast(1.42) saturate(1.15)' : 'none',
+        filter: 'none',
         ...(box
           ? { left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px` }
           // Move hidden same-origin iframes outside the viewport while keeping

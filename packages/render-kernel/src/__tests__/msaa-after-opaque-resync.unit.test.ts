@@ -1,7 +1,7 @@
 import type {
   KernelStandardGraphTopology,
   KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { ok } from '../errors.js';
 import { compileKernelRenderPipeline } from '../graph/builder.js';
@@ -23,8 +23,8 @@ function makeTopology(
   };
 }
 
-describe('UE 5.9 Forward MSAA SceneTextures.Color.Target (msaaColor) + 1x safety-net resync', () => {
-  it('exposes targets.msaaColor under 4x MSAA and emits ZERO resync passes when after-opaque blends directly onto msaaColor (UE 5.9 cloud/sky path)', () => {
+describe('Forward MSAA SceneTextures.Color.Target (msaaColor) + 1x safety-net resync', () => {
+  it('exposes targets.msaaColor under 4x MSAA and emits ZERO resync passes when after-opaque blends directly onto msaaColor (cloud/sky path)', () => {
     const ueNativeCloudFeature: KernelRenderFeature<KernelStandardPipelineFrame> = {
       name: 'kernel.volumetric-cloud',
       stage: 'after-opaque',
@@ -55,7 +55,7 @@ describe('UE 5.9 Forward MSAA SceneTextures.Color.Target (msaaColor) + 1x safety
     const transpIdx = passNames.indexOf('standard-forward-transparent');
     expect(cloudIdx).toBeGreaterThanOrEqual(0);
     expect(transpIdx).toBeGreaterThan(cloudIdx);
-    // Zero extra blit pass when blending directly onto msaaColor (UE 5.9 SceneTextures.Color.Target)
+    // Zero extra blit pass when blending directly onto msaaColor (SceneTextures.Color.Target)
     expect(passNames).not.toContain('standard-msaa-color-resync-transparent');
 
     const cloudPass = compiled.inspect().passes.find((p) => p.name === 'cloud-layer-resolve');

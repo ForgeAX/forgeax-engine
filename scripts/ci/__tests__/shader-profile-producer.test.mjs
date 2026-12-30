@@ -162,7 +162,7 @@ test('preparing one shader profile preserves declarations and other profiles', (
         shaderBuild: sharedShaderReceipt(
           process.cwd(),
           join(input, 'point-ssao/shaders/manifest.json'),
-          sharedShaderInputFingerprint(process.cwd(), { pointShadows: true, hdrpSsao: true }),
+          sharedShaderInputFingerprint(process.cwd(), { pointShadows: true, screenSsao: true }),
         ),
       }),
     );
@@ -213,7 +213,7 @@ test('packaging without a build cannot relabel unverified bytes with current sou
     mkdirSync(dirname(shaderPath), { recursive: true });
     mkdirSync(output, { recursive: true });
     writeFileSync(join(output, 'profiles.json.gz'), 'previous output');
-    const publish = (profile = { pointShadows: false, hdrpSsao: true }) => {
+    const publish = (profile = { pointShadows: false, screenSsao: true }) => {
       writeFileSync(shaderPath, publication('current'));
       writeFileSync(
         manifestPath,
@@ -233,7 +233,7 @@ test('packaging without a build cannot relabel unverified bytes with current sou
       () => rmSync(manifestPath),
       () => writeFileSync(manifestPath, '{}'),
       () => writeFileSync(shaderPath, publication('changed bytes')),
-      () => publish({ pointShadows: true, hdrpSsao: true }),
+      () => publish({ pointShadows: true, screenSsao: true }),
       () => {
         const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
         manifest.shaderBuild.inputFingerprint = 'old compiler/source';
@@ -375,7 +375,7 @@ test('profile CLI reuses transferred bytes and rebuilds missing, stale or corrup
     const output = join(root, 'published');
     const sharedPath = join(root, 'shared-app-inputs/manifest.json');
     const shaderPath = join(root, 'shared-app-inputs/shaders/manifest.json');
-    const profile = { pointShadows: true, hdrpSsao: true };
+    const profile = { pointShadows: true, screenSsao: true };
     const shared = {
       schemaVersion: 1,
       producer: 'shared-app-inputs',
@@ -578,7 +578,7 @@ test('profile CLI reuses transferred bytes and rebuilds missing, stale or corrup
           shaderBuild: sharedShaderReceipt(
             root,
             coreShader,
-            sharedShaderInputFingerprint(root, { pointShadows: false, hdrpSsao: true }),
+            sharedShaderInputFingerprint(root, { pointShadows: false, screenSsao: true }),
           ),
         }),
       );
@@ -634,7 +634,7 @@ test('profile CLI reuses transferred bytes and rebuilds missing, stale or corrup
           shaderBuild: sharedShaderReceipt(
             root,
             companionShader,
-            sharedShaderInputFingerprint(root, { pointShadows: false, hdrpSsao: true }),
+            sharedShaderInputFingerprint(root, { pointShadows: false, screenSsao: true }),
           ),
         }),
       );

@@ -78,7 +78,7 @@ export default defineConfig({
       // mirror). The vitest config form points at each workspace's
       // vite.config.ts so vitest does not try to load `.gitkeep`
       // siblings (other section-* dirs are placeholders awaiting future
-      // feats). Without this entry the 7 LearnOpenGL section-1.*
+      // feats). Without this entry the 7 learn-render section-1.*
       // placeholder tests (M4 scaffold; M5-M11 fill the real e2e) are
       // skipped under `pnpm test:unit`, and the metrics:check workspace
       // set drifts from the vitest project set (architecture principle

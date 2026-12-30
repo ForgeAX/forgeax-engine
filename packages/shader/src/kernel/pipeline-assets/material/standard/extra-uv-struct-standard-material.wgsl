@@ -1,1 +1,0 @@
-  @location(9)__FX_TPL_0__ uv_pair2: vec4<f32>,

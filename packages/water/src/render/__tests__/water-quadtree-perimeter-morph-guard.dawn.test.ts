@@ -1,16 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { preprocessWaterWgslModule, WATER_WAVES_WGSL } from '../../shaders/embedded.js';
 import {
-  packWaterQuadTreeTileInstance,
-  traverseWaterQuadTreeForView,
+  packWaterTileInstance,
+  traverseWaterTileTreeForView,
   WATER_TILE_INSTANCE_FLAGS,
-  WaterQuadTree,
-  WaterQuadTreeBuilder,
+  WaterSurfaceQuadtree,
+  WaterTileTreeBuilder,
 } from '../../water-mesh.js';
 
 describe('QuadTree LOD morph guard and FarMesh height alignment on hardware WebGPU', () => {
   it('keeps Ocean FarMesh at SurfaceBaseHeight - MaxWaveHeight and prevents coarsest perimeter tiles from over-morphing off +/-halfExtentXZ when global morph grid is active', async () => {
-    const builder = new WaterQuadTreeBuilder();
+    const builder = new WaterTileTreeBuilder();
     builder.init({
       waterZoneBoundsXZ: { minM: [-192, -192], maxM: [192, 192] },
       extentInTilesXZ: [8, 8],
@@ -29,9 +29,9 @@ describe('QuadTree LOD morph guard and FarMesh height alignment on hardware WebG
       polygonBatchesXZ: [],
     });
 
-    const quadTree = new WaterQuadTree();
-    expect(builder.buildWaterQuadTree(quadTree, [0, 0])).toBe(true);
-    const traversal = traverseWaterQuadTreeForView({
+    const quadTree = new WaterSurfaceQuadtree();
+    expect(builder.buildTileTree(quadTree, [0, 0])).toBe(true);
+    const traversal = traverseWaterTileTreeForView({
       quadTree,
       observerPositionM: [0, 15, 0],
       tessellationFactor: 6,
@@ -128,7 +128,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       // shouldMorph = false, canMorphTwice = false, even though draw uniform hasGlobalMorphGrid = 1.0!
       // Instance 1: Finer tile (8x8 quads, scale = 48 m, center = [72, 0, 72]) with shouldMorph = true, canMorphTwice = false.
       const instFloats = new Float32Array(16);
-      packWaterQuadTreeTileInstance(instFloats, 0, {
+      packWaterTileInstance(instFloats, 0, {
         translationWorldM: [144, 2.5, 144],
         scaleXZ: [96, 96],
         waterBodyIndex: 1,
@@ -137,7 +137,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         shouldMorph: false,
         canMorphTwice: false,
       });
-      packWaterQuadTreeTileInstance(instFloats, 8, {
+      packWaterTileInstance(instFloats, 8, {
         translationWorldM: [72, 2.5, 72],
         scaleXZ: [48, 48],
         waterBodyIndex: 1,

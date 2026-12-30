@@ -84,6 +84,8 @@ try {
   await body.getByText('No instance overrides', { exact: true }).waitFor();
   await body.getByText('Material slot inspection unavailable', { exact: true }).waitFor();
   await body.getByTestId('insp-group-all').click();
+  const internalToggle = body.getByTestId('insp-toggle-internal-ecs');
+  if (await internalToggle.count()) await internalToggle.click();
   await body.getByTestId('insp-field-GlobalTransform-world').waitFor();
   await body.getByTestId('insp-comprow-MeshFilter').click();
   assert.equal(await body.getAttribute('data-group'), 'all');
@@ -105,6 +107,10 @@ try {
     const inspected = await workspace.invoke('entity.inspect', { ...binding, entityId: node.entityId });
     assert(inspected.components.every(component => component.writable === false));
     await body.getByTestId('insp-group-all').click();
+    const nodeInternalToggle = body.getByTestId('insp-toggle-internal-ecs');
+    if (await nodeInternalToggle.count() && (await nodeInternalToggle.getAttribute('aria-pressed')) !== 'true') {
+      await nodeInternalToggle.click();
+    }
     for (const component of inspected.components) await body.getByTestId(`insp-section-${component.name}`).waitFor();
     checkedKinds.push(kind);
     if (['camera', 'directionalLight', 'physics', 'animation'].includes(kind)) {

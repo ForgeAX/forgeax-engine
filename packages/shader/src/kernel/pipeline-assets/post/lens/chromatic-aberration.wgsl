@@ -5,7 +5,6 @@ struct Params {
   startOffset: f32,
   _pad: f32,
 };
-__FX_TPL_0__
 @group(1) @binding(2) var<uniform> params: Params;
 @fragment fn fs_main(input: Output) -> @location(0) vec4<f32> {
   let center = textureLoad(source, vec2<i32>(input.position.xy), 0);

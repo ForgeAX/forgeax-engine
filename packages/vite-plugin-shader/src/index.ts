@@ -256,7 +256,7 @@ export interface BuildEngineShaderManifestOptions {
 /** Publish source recipes and the one compiler-reflected layout required before any draw. */
 export async function buildEngineShaderTemplateManifest(
   options: Pick<BuildEngineShaderManifestOptions, 'pointShadows'> & {
-    readonly hdrpSsao?: boolean;
+    readonly screenSsao?: boolean;
   } = {},
 ): Promise<ShaderTemplateManifest> {
   const engine = await loadEngineShaderEntries();
@@ -278,8 +278,8 @@ export async function buildEngineShaderTemplateManifest(
     [engine.bloomHorizontal, 'bloomHorizontal'],
     [engine.bloomVertical, 'bloomVertical'],
     [engine.bloomComposite, 'bloomComposite'],
-    [engine.hdrpGtaoCompute, 'gtaoCompute'],
-    [engine.hdrpSsao, 'ssao'],
+    [engine.screenGtaoCompute, 'gtaoCompute'],
+    [engine.screenSsao, 'ssao'],
   ]);
   const templates = new Map<string, ShaderProgramTemplate>();
   const entries: ShaderTemplateManifest['entries'][number][] = [];
@@ -288,7 +288,7 @@ export async function buildEngineShaderTemplateManifest(
     ...engineManifestFiles(engine, particle),
     engine.standardClusterLayoutProbe,
   ]) {
-    if (options.hdrpSsao === false && file === engine.hdrpSsao) continue;
+    if (options.screenSsao === false && file === engine.screenSsao) continue;
     const identifier = file.reservedIdentifier ?? extractDefineImportPath(file.source) ?? file.id;
     const axes = scanVariantAxes(file.source);
     const key = buildEntryVariantKey(axes);
@@ -517,7 +517,7 @@ async function loadSharedEngineManifestForBuilder(
 ): Promise<Awaited<ReturnType<typeof buildEngineShaderManifestUncached>>> {
   const templates = loadSharedEngineShaderTemplates(manifestPath, {
     pointShadows: false,
-    hdrpSsao: true,
+    screenSsao: true,
   });
   if (templates !== undefined) {
     const registry = new ShaderRegistry({
@@ -813,7 +813,7 @@ export interface ForgeAXShaderOptions {
    * runtime `ShaderRegistry` expects (feat-20260518-pbr-direct-lighting-mvp
    * M5 / w22.8 — replaces the legacy inline `PBR_FALLBACK_WGSL` path in
    * `createRenderer.ts`). Pass an object to opt into an optional fullscreen
-   * entry such as `hdrpSsao`; set to `false` only in unit tests that mock the
+   * entry such as `screenSsao`; set to `false` only in unit tests that mock the
    * eager-compile pipeline.
    */
   readonly engineEntries?: boolean | EngineShaderEntriesOptions;
@@ -862,7 +862,7 @@ export interface ForgeAXShaderOptions {
 /** Optional engine fullscreen entries that a producer explicitly consumes. */
 export interface EngineShaderEntriesOptions {
   /** Include SSAO (default true). Explicit false removes runtime AO support. */
-  readonly hdrpSsao?: boolean;
+  readonly screenSsao?: boolean;
   /** Compile the default PBR point-shadow cube-array path. */
   readonly pointShadows?: boolean;
 }
@@ -1724,11 +1724,11 @@ function buildVariantKey(defines: Record<string, boolean>): string {
  * (the variant consumed by the pre-built pipeline path in createRenderer).
  *
  * For shaders with the CLUSTER_FORWARD_AVAILABLE axis, the entry variant
- * is the URP combination: CLUSTER_FORWARD_AVAILABLE=false and all other
+ * is the forward combination: CLUSTER_FORWARD_AVAILABLE=false and all other
  * ordinary shading axes true. Coverage and visible-surface outputs remain
  * opt-in. This avoids the
  * all-true variant's cluster bindings (@binding(4) through @binding(6))
- * leaking into the pre-built PSO path where the URP `pbr-mesh-array-bgl`
+ * leaking into the pre-built PSO path where the forward `pbr-mesh-array-bgl`
  * lacks those entries, while keeping transmission opt-in for adapters with
  * the larger sampled-texture limit.
  *
@@ -2393,9 +2393,9 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
     options.publishAuthoredMaterialShaders ?? options.publication !== 'source';
   let nativeEnginePublication: ShaderTemplateManifest | undefined;
   // StandardProfile can enable AO at runtime without a second producer switch.
-  const wantHdrpSsao =
+  const wantScreenSsao =
     wantEngineEntries !== false &&
-    (typeof wantEngineEntries !== 'object' || wantEngineEntries.hdrpSsao !== false);
+    (typeof wantEngineEntries !== 'object' || wantEngineEntries.screenSsao !== false);
   const wantPointShadows =
     typeof wantEngineEntries === 'object' && wantEngineEntries.pointShadows === true;
   // Workspace discovery constructs plugins for unselected projects too. Expand
@@ -2467,7 +2467,7 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
     clearSharedEngineInputs();
 
     const shared = await loadSharedEngineShaderManifest(manifestPath, workspaceRoot);
-    for (const entry of projectOptionalEngineEntries(shared.entries, wantHdrpSsao)) {
+    for (const entry of projectOptionalEngineEntries(shared.entries, wantScreenSsao)) {
       state.entries.set(
         `shared:${entry.hash}`,
         projectShaderManifestInput(entry, { uvSetCount: entry.uvSetCount ?? 0 }),
@@ -2490,13 +2490,13 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
           ? undefined
           : loadSharedEngineShaderTemplates(resolve(configured), {
               pointShadows: wantPointShadows,
-              hdrpSsao: wantHdrpSsao,
+              screenSsao: wantScreenSsao,
             });
       nativeEnginePublication =
         shared ??
         (await buildEngineShaderTemplateManifest({
           pointShadows: wantPointShadows,
-          hdrpSsao: wantHdrpSsao,
+          screenSsao: wantScreenSsao,
         }));
     }
     loadedEngineShaderState = true;
@@ -2802,7 +2802,7 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
       if (sharedManifest === undefined && wantEngineEntries) {
         usablePackagedEngineInputs ??= loadPackagedEngineShaderInputs(
           wantPointShadows,
-          wantHdrpSsao,
+          wantScreenSsao,
         );
       }
       const eng = usablePackagedEngineInputs === null ? await loadEngineShaderEntries() : null;
@@ -2837,7 +2837,7 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
         eng,
         packageMaterialShaders,
         wantPointShadows,
-        wantHdrpSsao,
+        wantScreenSsao,
         (file, pointShadows) => compileEngineEntry(state, file, eng.imports, pointShadows),
       );
       loadedEngineShaderState = true;

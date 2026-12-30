@@ -80,7 +80,7 @@ export function buildPcssScene(world: World) {
         mapSize: 1024,
         shadowDistance: 20,
         shadowFilter: DirectionalShadowFilterValue.pcssHigh,
-        shadowAngularRadius: 0.05,
+        sourceAngle: (2 * 0.05 * 180) / Math.PI,
         maxPenumbraTexels: 64,
       },
     })

@@ -1,17 +1,22 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { MODULARITY_MRI_SCHEMA_VERSION } from '../../../../packages/devkit/src/analyze/types.ts';
+import { readFileSync } from 'node:fs';
 import {
   buildTopologyIndex,
   buildTreemapRects,
   computeFocusedEdges,
   formatBytes,
+  formatCachedTime,
   formatPct,
+  localizeDuplicateWarning,
   matchesTopologyFilter,
   normalizeMriError,
   targetToProfileId,
   validateMriReport,
 } from '../model.ts';
+
+const locales = JSON.parse(readFileSync(new URL('../locales.json', import.meta.url), 'utf8'));
 
 function sampleReport() {
   return {
@@ -234,4 +239,120 @@ test('target mapping, formatting, and error normalization preserve structured de
   );
   assert.equal(hostAborted.code, 'analyze-aborted');
   assert.equal(hostAborted.aborted, true);
+});
+
+test('normalizeMriError surfaces detail.reason / failureDetail.reason / payload.reason instead of generic hint', () => {
+  const genericHint = 'Inspect the underlying diagnostic and repair the owning input.';
+  const fromDetail = normalizeMriError(
+    {
+      code: 'project-analyze-failed',
+      hint: genericHint,
+      detail: { reason: "browserType.launch: Executable doesn't exist at /tmp/headless_shell" },
+    },
+    'browser',
+    true,
+    '/x',
+  );
+  assert.match(fromDetail.hint, /Executable doesn't exist/);
+
+  const fromFailureDetail = normalizeMriError(
+    {
+      code: 'host-transport-failure',
+      detail: {
+        failure: {
+          code: 'project-analyze-failed',
+          hint: genericHint,
+          detail: { reason: 'Missing forgeax-native.darwin-arm64.node addon' },
+        },
+      },
+    },
+    'native',
+    false,
+    '/x',
+  );
+  assert.match(fromFailureDetail.hint, /forgeax-native\.darwin-arm64\.node/);
+
+  const fromPayload = normalizeMriError(
+    {
+      code: 'host-transport-failure',
+      detail: {
+        failure: {
+          code: 'project-analyze-failed',
+          hint: 'Custom actionable hint.',
+          detail: { payload: { reason: 'Specific underlying cause' } },
+        },
+      },
+    },
+    'browser',
+    false,
+    '/x',
+  );
+  assert.match(fromPayload.hint, /Custom actionable hint\./);
+  assert.match(fromPayload.hint, /Specific underlying cause/);
+
+  const redundantReason = normalizeMriError(
+    {
+      code: 'analyze-cache-invalid',
+      hint: 'Re-run modularity analysis to overwrite the corrupted cache file.',
+      detail: { reason: 'analyze-cache-invalid' },
+    },
+    'native',
+    false,
+    '/x',
+  );
+  assert.equal(
+    redundantReason.hint,
+    'Re-run modularity analysis to overwrite the corrupted cache file.',
+  );
+});
+
+test('formatCachedTime respects explicit en and zh locales', () => {
+  const iso = '2026-12-29T03:52:00.000Z';
+  const en = formatCachedTime(iso, 'en');
+  const zh = formatCachedTime(iso, 'zh');
+  assert.doesNotMatch(en, /[月日]/);
+  assert.match(zh, /月|日/);
+});
+
+test('localizeDuplicateWarning formats canonical warnings using locale templates', () => {
+  const makeT = (catalog) => (key, vars) =>
+    catalog[key].replace(/\{\{(\w+)\}\}/g, (_, name) => String(vars[name] ?? ''));
+  const enT = makeT(locales.en);
+  const zhT = makeT(locales.zh);
+
+  const heavy =
+    'Duplicate heavy module "rapier.mjs" (299849 B max) appears in 2 chunks: assets/a.js, assets/b.js';
+  assert.match(localizeDuplicateWarning(heavy, enT), /292\.8 KB max/);
+  assert.equal(
+    localizeDuplicateWarning(heavy, zhT),
+    zhT('dupHeavyModule', {
+      label: 'rapier.mjs',
+      bytes: '292.8 KB',
+      count: 2,
+      items: 'assets/a.js, assets/b.js',
+    }),
+  );
+
+  const wasmSized =
+    'Duplicate WASM artifact "render_wasm_bg.wasm" (1000000 B) emitted 2 times: a.wasm, b.wasm';
+  assert.equal(
+    localizeDuplicateWarning(wasmSized, zhT),
+    zhT('dupWasmSized', {
+      stem: 'render_wasm_bg.wasm',
+      bytes: '976.6 KB',
+      count: 2,
+      items: 'a.wasm, b.wasm',
+    }),
+  );
+
+  const wasmPlain = 'Duplicate WASM artifact "custom.wasm" emitted 2 times: a.wasm, b.wasm';
+  assert.equal(
+    localizeDuplicateWarning(wasmPlain, zhT),
+    zhT('dupWasmPlain', {
+      stem: 'custom.wasm',
+      count: 2,
+      items: 'a.wasm, b.wasm',
+    }),
+  );
+  assert.equal(localizeDuplicateWarning('Unrecognized warning', zhT), 'Unrecognized warning');
 });

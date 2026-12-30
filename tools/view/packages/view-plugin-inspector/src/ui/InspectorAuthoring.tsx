@@ -48,6 +48,19 @@ export function useInspectorAuthoring(input: {
   }, [client, sourcePath, projectId, sessionId, targetId]);
   const fields = useMemo(() => new Map(state.draft?.fields.flatMap(field => typeof field.apply === 'object'
     ? [[JSON.stringify([field.apply.asset, field.apply.path]), field] as const] : [])), [state.draft?.fields]);
+  const entityHasWritableBinding = useMemo(() => {
+    if (!source || !state.draft) return false;
+    const address = typeof source.address === 'string' ? source.address : source.address.length === 1 ? source.address[0] : undefined;
+    if (address !== undefined) {
+      return state.draft.fields.some(field => typeof field.apply === 'object'
+        && field.apply.asset === source.sourceKey
+        && Array.isArray(field.apply.path)
+        && field.apply.path[0] === 'entities'
+        && field.apply.path[1] === address
+        && field.apply.path[2] === 'components');
+    }
+    return Boolean(source.fieldPaths?.some(entry => fields.has(JSON.stringify([source.sourceKey, entry.path]))));
+  }, [fields, source, state.draft]);
   const act = (action: 'save' | 'undo' | 'redo') => {
     setError(''); void author?.act(action).catch(cause => setError(String(cause?.hint ?? cause)));
   };
@@ -58,14 +71,16 @@ export function useInspectorAuthoring(input: {
       void author?.flush().catch(cause => setError(String(cause?.hint ?? cause)));
     });
   };
+  const showDraftToolbar = Boolean(state.draft && (entityHasWritableBinding || state.draft.unsaved || state.pending));
+  const statusError = error || state.draft?.error?.hint || '';
   return {
-    toolbar: source ? <div className="insp-authoring" aria-label={t('inspector.authoring.sourceDraft')}>
-      {state.draft ? <Toolbar><span>{t(state.draft.unsaved || state.pending ? 'inspector.authoring.unsaved' : 'inspector.authoring.saved')}</span>
+    toolbar: source && (showDraftToolbar || statusError) ? <div className="insp-authoring" data-testid="insp-authoring-bar" aria-label={t('inspector.authoring.sourceDraft')}>
+      {showDraftToolbar && state.draft ? <Toolbar><span>{t(state.draft.unsaved || state.pending ? 'inspector.authoring.unsaved' : 'inspector.authoring.saved')}</span>
         <Button size="compact" disabled={(!state.draft.unsaved && !state.pending) || state.draft.conflicts.length > 0} onClick={() => act('save')}>{t('inspector.authoring.save')}</Button>
         <Button size="compact" disabled={!state.draft.canUndo} onClick={() => act('undo')}>{t('inspector.authoring.undo')}</Button>
         <Button size="compact" disabled={!state.draft.canRedo} onClick={() => act('redo')}>{t('inspector.authoring.redo')}</Button>
       </Toolbar> : null}
-      {error || state.draft?.error ? <span role="alert">{error || state.draft?.error?.hint}</span> : null}
+      {statusError ? <span role="alert">{statusError}</span> : null}
     </div> : null,
     renderField(component: string, field: InspectorField, fallback: ReactNode): ReactNode {
       if (!source) return fallback;

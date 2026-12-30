@@ -2,38 +2,16 @@
 
 ## Overview
 
-A `VolumetricCloudLayer` surrounds a planet with a spherical shell. Its Volume
-material decides where the medium exists, how it scatters and absorbs light, and
-what it emits. Put several disjoint shapes in one material if they occupy the
-same world. The last activated layer owns the scene. Disabling or removing it
-restores the preceding active layer.
-
-Use a `DirectionalLight` for the sun, `Atmosphere` for planetary scattering and
-a `Skylight` for sky illumination and capture. `DirectionalLight.castCloudShadows`
-controls shadows on surfaces. `Skylight.cloudAmbientOcclusion` enables a separate
-sky visibility map. Material ray-marched self-shadowing works independently of
-a light's projected shadow map.
+`VolumetricCloudLayer` wraps the planet in a spherical cloud shell driven by a Volume material. The last activated layer owns the scene (disabling/removing restores the previous layer). Pair with `DirectionalLight` (`castCloudShadows` for ground shadows), `Atmosphere`, and `Skylight` (`cloudAmbientOcclusion` for sky visibility).
 
 ## Minimal Usage
 
-For built-in clouds, load `EngineContent.clouds.material` and one of
-`cumulus`, `stratocumulus`, `overcast` or `wispy` from the same object.
-The [SDK example](../../engine/examples/volumetric-clouds-builtin.ts)
-shows the complete plugin lifecycle and a custom instance. This standalone
-procedural material has no texture dependencies. Its `windVelocity` is a
-world-space vector in m/s, initially zero. Its `detail` switch defaults to true.
-Import `SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS` and `SIMPLE_VOLUMETRIC_CLOUD_PRESETS`
-from `@forgeax/engine/content` for declarations and overrides.
+**Built-in presets (zero custom WGSL)**: load `EngineContent.clouds.material` + `cumulus`, `stratocumulus`, `overcast`, or `wispy` (`@forgeax/engine/content`; see [SDK example](../../engine/examples/volumetric-clouds-builtin.ts)). Uses four zero-byte GPU procedural textures (`layoutPattern`, `layoutMask`, `heightProfile`, 3D `bodyNoise`; `wispy` overrides with `layoutCirrus`/`profileCirrus`), `wind` (world m/s), `useDetail` switch (`true`), and `VOLUMETRIC_CLOUD_PARAMETERS` / `VOLUMETRIC_CLOUD_PRESETS` for custom instances.
 
-For a custom Volume material, create a Scriptable Pack and a sibling WGSL file.
-This example emits red light
-in the denser part of a drifting band. The world, camera-relative position,
-height and distance inputs use meters. RGB extinction and emission use inverse
-meters. Albedo and material ambient occlusion are dimensionless.
-
-`band.pack.ts`
+**Custom Volume material**: author a Scriptable Pack + sibling `.wgsl` (meters, extinction/emission in `m^-1`, dimensionless albedo/AO):
 
 ```ts
+// band.pack.ts
 import { AssetGuid, definePack, definePackageId } from '@forgeax/engine/pack/source';
 import { Materials } from '@forgeax/engine/render';
 import { ok } from '@forgeax/engine/types';
@@ -46,161 +24,64 @@ export default definePack({
   build: () => ok({
     band: Materials.volume.cloud({
       source: 'band.wgsl',
-      parameters: {
-        speed: { kind: 'scalar', unit: 'm/s', default: 15 },
-        density: { kind: 'scalar', unit: 'm^-1', default: 0.002 },
-      },
+      parameters: { speed: { kind: 'scalar', unit: 'm/s', default: 15 }, density: { kind: 'scalar', unit: 'm^-1', default: 0.002 } },
       settings: { conservative: true },
     }),
   }),
 });
 ```
 
-`band.wgsl`
-
 ```wgsl
+// band.wgsl
 fn evaluateConservativeDensity(ctx: VolumeContext, p: VolumeParameters) -> vec4f {
-  let x = ctx.positionMeters.x - p.speed * ctx.timeSeconds;
-  let shape = 1.0 - smoothstep(600.0, 1000.0, abs(x));
-  return vec4f(shape, 0.0, 0.0, ctx.heightFraction);
+  return vec4f(1.0 - smoothstep(600.0, 1000.0, abs(ctx.positionMeters.x - p.speed * ctx.timeSeconds)), 0.0, 0.0, ctx.heightFraction);
 }
-
 fn evaluateVolume(ctx: VolumeContext, p: VolumeParameters, d: vec4f) -> VolumeSample {
-  let extinction = p.density * d.x * (1.0 - abs(2.0 * d.w - 1.0));
-  return VolumeSample(vec3f(extinction), vec3f(0.9), vec3f(extinction, 0.0, 0.0), 1.0);
+  let ext = p.density * d.x * (1.0 - abs(2.0 * d.w - 1.0));
+  return VolumeSample(vec3f(ext), vec3f(0.9), vec3f(ext, 0.0, 0.0), 1.0);
 }
 ```
 
-Load the material through the scene's asset service. Aim a camera above the
-horizon at the band. Put the optional rendering policy on the same entity. Register cleanup in the plugin scope.
-
 ```ts
+// Runtime spawn inside ctx.effect
 import { VolumetricCloudLayer, VolumetricCloudRendering } from '@forgeax/engine/render';
 import { cloudMaterialKind } from '@forgeax/engine/render/authoring';
 import { bandGuid } from './band.pack.js';
 
-const { assets, world } = ctx;
-if (!assets) throw new Error('Missing asset service');
-await ctx.effect(async function* () {
-  const material = (await assets.load(bandGuid, cloudMaterialKind)).unwrap();
-  yield () => assets.release(material).unwrap();
-  const layer = world.spawn(
-    { component: VolumetricCloudLayer, data: { material, bottomMeters: 800, thicknessMeters: 1500 } },
-    { component: VolumetricCloudRendering, data: { mode: 0, timeSeconds: 0 } },
-  ).unwrap();
-  yield () => world.despawn(layer).unwrap();
-  world.set(layer, VolumetricCloudRendering, { timeSeconds: 20 }).unwrap();
-});
+const material = (await ctx.assets!.load(bandGuid, cloudMaterialKind)).unwrap();
+yield () => ctx.assets!.release(material).unwrap();
+const layer = ctx.world.spawn(
+  { component: VolumetricCloudLayer, data: { material, bottomMeters: 800, thicknessMeters: 1500 } },
+  { component: VolumetricCloudRendering, data: { mode: 0, timeSeconds: 0 } },
+).unwrap();
+yield () => ctx.world.despawn(layer).unwrap();
 ```
 
-To substitute another material, load its handle and change `material`. Clear or
-replace `materialInstance` in the same edit. `Materials.volume.cloudInstance`
-takes the material GUID, matching parameter declarations and an overrides
-record. Load the instance with `cloudMaterialInstanceKind`. For live editing,
-create an instance from the decoded preset, update its overrides, then release
-the handles when the scene no longer uses them.
+Use `Materials.volume.cloudInstance` + `cloudMaterialInstanceKind` for parameter/texture overrides; clear or replace `materialInstance` when swapping `material`.
 
 ## Parameters & Defaults
 
-Read `VolumetricCloudLayer.fields` and `VolumetricCloudRendering.fields` for
-the reflected storage types and defaults. The editor's slider limits can be
-narrower than the accepted range.
-
-| Layer field | Default | Behavior |
+| `VolumetricCloudLayer` field | Default | Behavior |
 | --- | --- | --- |
-| `enabled` | true | Participates in active layer selection. |
-| `material`, `materialInstance` | Required material, optional instance | The cooked Volume program and its overrides. |
-| `bottomMeters`, `thicknessMeters` | 5000, 10000 | Altitude and height above the ground sphere. Height is at least 100 m. |
-| `entryLimitMeters`, `startDistanceMeters` | 350000, 0 | Reject a more distant entry. Delay the first sample when flying inside the layer. |
-| `traceLimitMode`, `traceLimitMeters` | 0, 50000 | Mode 0 measures from cloud entry. Mode 1 measures from the eye and allows re-entry on a curved planet. |
-| `planetRadiusMeters` | 6360000 | Active atmosphere radius takes priority. |
-| `groundAlbedo` | Linear RGB converted from sRGB 170 | Used by material ground scattering. |
-| `perSampleTransmittance` | false | Evaluate atmospheric transmittance at each sample using the active atmosphere. |
-| `skyLightCloudBottomOcclusion` | 0.5 | Bottom sky attenuation when the material omits an explicit AO override. |
-| `viewSampleCountScale`, `reflectionViewSampleCountScale` | 1, 1 | Multiply the 96-sample view budget. |
-| `shadowViewSampleCountScale`, `shadowReflectionViewSampleCountScale` | 1, 1 | Multiply the 10-sample secondary-ray budget. |
-| `shadowDistanceMeters` | 15000 | Secondary ray length. Component minimum 10 m, effective minimum 100 m. |
-| `stopTransmittance` | 0.005 | Stop after all RGB channels drop below the threshold. |
-| `rayleighStartMeters`, `mieStartMeters`, `rayleighFadeMeters`, `mieFadeMeters` | 0 | Separate aerial scattering starts and fade lengths. |
-| `holdout` | false | Suppress cloud radiance and attenuate scene alpha on alpha-capable targets. |
-| `renderInMainPass`, `visibleInRealTimeSkyCaptures` | true, true | Control camera and sky capture visibility separately. |
+| `enabled` / `material` / `materialInstance` | `true` / req / opt | Active layer selection, cooked Volume program, and instance overrides |
+| `bottomMeters` / `thicknessMeters` | `5000` / `10000` | Shell altitude & thickness (m; min height `100 m`) |
+| `entryLimitMeters` / `startDistanceMeters` | `350000` / `0` | Max entry distance / start delay when inside layer |
+| `traceLimitMode` / `traceLimitMeters` | `0` / `50000` | `0`: from cloud entry; `1`: from eye (allows curved-planet re-entry) |
+| `planetRadiusMeters` / `groundAlbedo` | `6360000` / sRGB 170 | Active `Atmosphere` radius takes priority; albedo feeds ground bounce |
+| `perSampleTransmittance` / `skyLightCloudBottomOcclusion` | `false` / `0.5` | Per-sample atmosphere transmittance / default bottom sky attenuation |
+| `viewSampleCountScale` / `reflectionViewSampleCountScale` | `1` / `1` | Multiplies 96-sample view budget (`shadow*` scales 10-sample secondary budget) |
+| `shadowDistanceMeters` / `stopTransmittance` | `15000` / `0.005` | Secondary ray length (effective min `100 m`) / early-out RGB transmittance |
+| `rayleighStartMeters` / `mieStartMeters` / `*FadeMeters` | `0` | Separate aerial scattering start and fade lengths |
+| `holdout` / `renderInMainPass` / `visibleInRealTimeSkyCaptures` | `false` / `true` / `true` | Alpha holdout / main camera visibility / sky capture visibility |
 
-### Volume program
+### Volume program & rendering policy
 
-`VolumeContext` contains `positionMeters`, `cameraRelativeMeters`, `cameraVector`,
-`sampleDxMeters`, `sampleDyMeters`, `altitudeMeters`, `heightMeters`,
-`heightFraction`, `shadowDistanceMeters`, `emptyRadiusMeters` and `timeSeconds`.
-Use explicit texture LOD with the declared parameter names and `volumeSampler`
-(repeat, linear minification/magnification and linear mip filtering). The material
-compiler owns bindings. A material accepts up to four Boolean static switches.
-The cooker builds all permutations. Scalar and vector edits only change the
-selected parameter block. Parameter `range` limits legal scalar values, while
-`slider` is an editor hint. Textures must match the declared 2D or 3D dimension,
-color space and mip count when specified. A `fixed` texture cannot be overridden.
-
-- A nonpositive conservative density X skips the full evaluation. The other
-  three lanes can carry intermediate results.
-- `settings.advanced` defaults to false. Enabling it requires `evaluateVolumePhase(ctx, p) -> vec3f` and
-  `evaluateVolumeScattering(ctx, p) -> vec3f`. The first returns two
-  Henyey–Greenstein parameters and a blend. The second returns multiple
-  scattering contribution, extinction and phase factors. Set `octaves` to
-  0 (default), 1 or 2 extra orders and `perSamplePhase` to evaluate phase along the ray.
-  `clampMultiScatteringContribution` defaults to true. Enable `overrideAO` for
-  the shader to use the material's `materialAO` output for sky lighting.
-- `raymarchShadow`, `ground`, `overrideAO`, `grayscale`, `conservative` and
-  `emptySpaceSkipping` default off. Grayscale uses red for the medium properties.
-  `emptySpaceSkipping` requires `evaluateEmptySpace(ctx, p) -> f32` and must
-  conservatively bound the whole sample region.
-
-### Rendering policy
-
-The volumetrics quality group disables clouds on Low. Medium uses a 25000 m
-ramp and High uses 15000 m. `distanceToMaxSamplesMeters` defaults to −1 for
-quality inheritance. A nonnegative value overrides the tier. Zero and values
-below 0.01 m use a one-centimeter ramp. `viewRaySampleMaxCount` and `reflectionRaySampleMaxCount` cap
-the scaled view budgets at 768 and 80 by default. Shadow caps are 80 and 24.
-Each scaled count is clamped, then converted to an integer. A primary ray
-uses the fraction of the ramp it traverses, with `sampleMinCount` 2 by default.
-`sampleClampCount` truncates the tail after the step length is evaluated.
-
-`blueNoise` takes a linear R8Unorm 2D atlas of vertically stacked square
-frames. Width and whole frame count must be powers of two. The shader reads
-mip zero with the per-view frame index modulo eight. An absent atlas supplies
-the zero sample. Reflection rays use a half step. `timeSeconds` defaults to
-−1 for the frame clock. Set it to zero to freeze material time.
-
-| `mode` | Trace grid | History | Composite |
-| --- | --- | --- | --- |
-| 0 (default) | Quarter | Half resolution, 2×2 phase | Selected upsampling mode |
-| 1 | Half | None | Selected upsampling mode |
-| 2 | Quarter of scaled view | Scaled view, 4×4 phase | Depth test |
-| 3 | Full | None | Depth test |
-
-`scale` applies only to mode 2 and accepts 0.1 through 1. `upsamplingMode` is
-0 for a single sample, 1 for four jittered samples, 2 for a depth test, 3 for
-depth-tested jitter, and 4 for bilateral upsampling. The default is 4. Turn
-off `volumetricRenderTarget` for direct scene composition. Orthographic and
-stateless reflection views also trace directly.
+- **`VolumeContext`**: `positionMeters`, `cameraRelativeMeters`, `cameraVector`, `sampleDxMeters`, `sampleDyMeters`, `altitudeMeters`, `heightMeters`, `heightFraction`, `shadowDistanceMeters`, `emptyRadiusMeters`, `timeSeconds`. Sample textures with explicit LOD + `volumeSampler`. Up to 4 Boolean static switches (all permutations cooked).
+- **Optional `settings`**: `conservative` (nonpositive `x` skips `evaluateVolume`), `advanced` (requires `evaluateVolumePhase(ctx, p) -> vec3f` & `evaluateVolumeScattering(ctx, p) -> vec3f`; `octaves: 0..2`, `perSamplePhase`, `clampMultiScatteringContribution: true`), `emptySpaceSkipping` (requires `evaluateEmptySpace(ctx, p) -> f32`), `raymarchShadow`, `ground`, `overrideAO`, `grayscale` (all default `false`).
+- **`VolumetricCloudRendering`**: volumetrics `low` disables clouds; `medium` uses `25000 m` ramp, `high` uses `15000 m` (`distanceToMaxSamplesMeters: -1` inherits; `viewRaySampleMaxCount: 768`, `reflection: 80`, `shadow: 80/24`, `sampleMinCount: 2`, `timeSeconds: -1` frame clock or `0` frozen; `blueNoise` = R8Unorm pow2 vertical stack).
+- **`mode`**: `0` (default: quarter trace, half 2×2 temporal history), `1` (half trace, no history), `2` (quarter of `scale` `[0.1..1]`, 4×4 history, depth test), `3` (full trace, depth test). `upsamplingMode`: `0` single, `1` 4-tap jitter, `2` depth test, `3` depth jitter, `4` bilateral (default). Set `volumetricRenderTarget: false` for direct composition.
 
 ## Limits & Diagnostics
 
-- Renderer inspection field `cloudLayer` maps submitted view IDs to actual
-  sizes, phase, history use, pre-exposure, effective budgets, path, raster
-  reason, selected program and material values. `blueNoiseAtlas` records
-  its GUID, resource revision, dimensions and mip. Disabled layers own no
-  history. Pipeline preparation and failed submissions leave history unadvanced.
-- Inspect `featureDiagnostics` for `kernel.cloud-layer`. Its `inspection`
-  exposes `issue` for an invalid layer, pending texture or failed feature.
-  `inspection.feature` reports `lastError`, `lighting`, `views`, `historyBytes`
-  and `stagedHistoryBytes` once the feature exists.
-  Texture descriptor bytes exclude physical allocator overhead and driver caches.
-- Compute tracing requires single-sample rendering and storage loads for
-  RGBA16F and RG16F. `disableCompute` forces raster. Only compute mode 0
-  uses separate nearest and farthest transport. Empty-space skipping also
-  needs R16F storage loads, a matching material and a renderer request.
-- Use `forgeax rhi summary --passes` to locate `cloud-layer-trace`,
-  `cloud-layer-transport` and `cloud-layer-resolve`. `summarizeSkyGpuPassTiming`
-  reports their interval union in `mainCloud` only when all three executed.
-  The `cloud` group also counts depth preparation, cloud shadow, sky AO and
-  cloud-specific capture passes. Inspect per-pass GPU queries for details.
-  Missing or zero-duration measurements cannot establish a GPU budget.
+- **Compute requirements**: Compute tracing needs single-sample rendering + RGBA16F/RG16F storage loads (`disableCompute: true` forces raster; empty-space skipping also needs R16F). Only compute `mode: 0` splits nearest/farthest transport.
+- **Diagnostics**: Inspect `cloudLayer` and `featureDiagnostics['kernel.cloud-layer'].inspection` (`issue`, `lastError`, `lighting`, `views`, `historyBytes`, `blueNoiseAtlas`). Locate `cloud-layer-trace`, `cloud-layer-transport`, and `cloud-layer-resolve` via `forgeax rhi summary --passes` (`summarizeSkyGpuPassTiming` reports `mainCloud` when all three run).

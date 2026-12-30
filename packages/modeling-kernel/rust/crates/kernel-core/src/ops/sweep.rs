@@ -8,6 +8,8 @@ use crate::mesh::{dmath, CornerChannelKind, EditMesh, EDGE_SEAM, EDGE_SHARP, NON
 
 use super::primitives::{mark_edge_flags, Attribution};
 use super::region::{extrude, RegionMode};
+use super::shapes::{append_tube, TubePlan};
+use super::sweep_prep::{check_tube_overlap, match_profiles_2d, turn_angles_3d};
 
 fn shoelace_2d(pts: &[[f64; 2]]) -> f64 {
     let mut a = 0.0;
@@ -200,6 +202,552 @@ fn compute_polyline_frames(
     }
 
     Ok((frames, total))
+}
+
+/// Frame transport mode for [`sweep_with_spec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepFrameMode {
+    /// Rotation-minimizing frames with closed-loop holonomy twist compensation.
+    Rmf,
+    /// Fixed `up` reference vector steering section Y at every station.
+    Up,
+}
+
+/// Composable sweep specification supporting multi-profile morphing, guide rails,
+/// independent start/end twist and scale, pre-sampled modulation tables, metric/normalized UV,
+/// and optional self-overlap rejection.
+#[derive(Debug, Clone, Copy)]
+pub struct SweepSpec<'a> {
+    /// One or more closed 2D cross-sections (morphed linearly along arc length).
+    pub profiles: &'a [Vec<[f64; 2]>],
+    pub path: &'a [Vec3],
+    /// Optional guide rail steering each station's local +X toward the matching arc-length point.
+    pub rail: Option<&'a [Vec3]>,
+    pub frame_mode: SweepFrameMode,
+    pub up: Vec3,
+    pub closed: bool,
+    pub caps: bool,
+    pub sharp_angle_deg: f64,
+    pub scale_start: f64,
+    pub scale_end: f64,
+    pub twist_start_deg: f64,
+    pub twist_end_deg: f64,
+    pub uv_scale: [f64; 2],
+    /// When `true`, normalize `u` and `v` to `[0, 1]` before applying `uv_scale`.
+    pub normalized_uv: bool,
+    /// Optional per-station uniform scale table (length == cleaned `path.len()`).
+    pub station_scale: Option<&'a [f64]>,
+    /// Optional per-station `[sx, sy]` cross-section scale table (length == cleaned `path.len()`).
+    pub station_cross_scale: Option<&'a [[f64; 2]]>,
+    /// Optional row-major per-vertex radial multiplier (`rows * matched_cols`).
+    pub radial_modulation: Option<&'a [f64]>,
+    /// When `true`, run broadphase + exact triangle crossing check via `sweep_prep::check_tube_overlap`.
+    pub check_overlap: bool,
+}
+
+/// Summary returned by [`sweep_with_spec`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SweepReport {
+    pub split_quads: usize,
+    pub rows: usize,
+    pub columns: usize,
+    pub start_x: Vec3,
+    pub end_x: Vec3,
+    /// Raw RMF holonomy twist (radians) compensated around a closed loop (`0.0` when open or railed).
+    pub holonomy_rad: f64,
+    pub total_length: f64,
+}
+
+fn clean_sweep_path(raw: &[Vec3], closed: bool, name: &str) -> Result<Vec<Vec3>, KernelError> {
+    if raw.iter().flatten().any(|c| !c.is_finite()) {
+        return Err(KernelError::invalid_value(name, "path points must be finite"));
+    }
+    let mut path = raw.to_vec();
+    if closed && path.len() >= 3 && length(sub(path[0], *path.last().unwrap())) <= 1e-9 {
+        path.pop();
+    }
+    let min_pts = if closed { 3 } else { 2 };
+    if path.len() < min_pts {
+        return Err(KernelError::invalid_value(
+            name,
+            if closed {
+                "closed path needs at least 3 distinct points"
+            } else {
+                "path needs at least 2 points"
+            },
+        ));
+    }
+    Ok(path)
+}
+
+fn sample_arc_table(path: &[Vec3], closed: bool) -> Result<(Vec<f64>, f64), KernelError> {
+    let n = path.len();
+    let seg_count = if closed { n } else { n - 1 };
+    let mut arc_s = Vec::with_capacity(n);
+    arc_s.push(0.0);
+    let mut total = 0.0;
+    for i in 0..seg_count {
+        let len = length(sub(path[(i + 1) % n], path[i]));
+        if len <= 1e-12 {
+            return Err(KernelError::degenerate(
+                "path",
+                "consecutive path points coincide",
+            ));
+        }
+        total += len;
+        if i + 1 < n {
+            arc_s.push(total);
+        }
+    }
+    Ok((arc_s, total))
+}
+
+fn point_on_polyline(path: &[Vec3], arc_s: &[f64], total: f64, closed: bool, dist: f64) -> Vec3 {
+    let n = path.len();
+    let seg_count = if closed { n } else { n - 1 };
+    let d = dist.clamp(0.0, total);
+    let mut k = arc_s.partition_point(|&s| s <= d).saturating_sub(1);
+    if k >= seg_count {
+        k = seg_count - 1;
+    }
+    let s0 = arc_s[k];
+    let s1 = if k + 1 < n { arc_s[k + 1] } else { total };
+    let span = (s1 - s0).max(1e-12);
+    let t = ((d - s0) / span).clamp(0.0, 1.0);
+    let a = path[k];
+    let b = path[(k + 1) % n];
+    add(a, scale(sub(b, a), t))
+}
+
+fn compute_spec_frames(
+    path: &[Vec3],
+    rail: Option<&[Vec3]>,
+    closed: bool,
+    mode: SweepFrameMode,
+    up: Vec3,
+    sharp_angle_rad: f64,
+) -> Result<(Vec<PathFrame>, f64, f64), KernelError> {
+    let n = path.len();
+    let seg_count = if closed { n } else { n - 1 };
+    let (arc_s, total) = sample_arc_table(path, closed)?;
+    let mut tangents = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
+        let d = sub(path[(i + 1) % n], path[i]);
+        let l = length(d);
+        tangents.push(scale(d, 1.0 / l));
+    }
+    let station_tangent = |i: usize| -> Vec3 {
+        if !closed && i == 0 {
+            tangents[0]
+        } else if !closed && i == n - 1 {
+            tangents[n - 2]
+        } else {
+            let ta = tangents[(i + seg_count - 1) % seg_count];
+            let tb = tangents[i % seg_count];
+            let bis = add(ta, tb);
+            let bl = length(bis);
+            if bl > 1e-12 {
+                scale(bis, 1.0 / bl)
+            } else {
+                ta
+            }
+        }
+    };
+    let rail_data = if let Some(raw_rail) = rail {
+        let clean_rail = clean_sweep_path(raw_rail, closed, "rail")?;
+        let (rs, rt) = sample_arc_table(&clean_rail, closed)?;
+        Some((clean_rail, rs, rt))
+    } else {
+        None
+    };
+
+    let up_len = length(up);
+    if !up_len.is_finite() || up_len <= 1e-12 {
+        return Err(KernelError::invalid_value("up", "up must be non-zero and finite"));
+    }
+    let mut up_ref = scale(up, 1.0 / up_len);
+    let t0 = station_tangent(0);
+    if dot(t0, up_ref).abs() > 0.999 && rail_data.is_none() {
+        up_ref = if t0[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+    }
+
+    let mut frames = Vec::with_capacity(n);
+    let mut seg_ts = Vec::with_capacity(n);
+    let mut cur_x = [1.0, 0.0, 0.0];
+    let mut prev_t = t0;
+    for i in 0..n {
+        let seg_t = station_tangent(i);
+        let (nx, ny) = if let Some((ref r_pts, ref r_s, r_total)) = rail_data {
+            let frac = if total > 0.0 { arc_s[i] / total } else { 0.0 };
+            let r_pt = point_on_polyline(r_pts, r_s, r_total, closed, frac * r_total);
+            let dir = sub(r_pt, path[i]);
+            let perp = sub(dir, scale(seg_t, dot(dir, seg_t)));
+            let plen = length(perp);
+            if plen <= 1e-9 {
+                return Err(KernelError::invalid_value(
+                    "rail",
+                    "rail lies on or collinear with the sweep path",
+                ));
+            }
+            let x = scale(perp, 1.0 / plen);
+            let y = normalize(cross(seg_t, x));
+            (x, y)
+        } else if matches!(mode, SweepFrameMode::Up) {
+            let perp_up = sub(up_ref, scale(seg_t, dot(up_ref, seg_t)));
+            let ulen = length(perp_up);
+            if ulen <= 1e-6 {
+                return Err(KernelError::invalid_value(
+                    "up",
+                    "path tangent aligns with fixed up vector",
+                ));
+            }
+            let y = scale(perp_up, 1.0 / ulen);
+            let x = normalize(cross(y, seg_t));
+            (x, y)
+        } else if i == 0 {
+            let x0 = normalize(cross(up_ref, seg_t));
+            let y0 = cross(seg_t, x0);
+            (x0, y0)
+        } else {
+            transport_frame(cur_x, prev_t, seg_t)
+        };
+        cur_x = nx;
+        let (miter, miter_axis, sharp) = if closed || (i > 0 && i < n - 1) {
+            let ta = tangents[(i + seg_count - 1) % seg_count];
+            let tb = tangents[i % seg_count];
+            let turn = dmath::atan2(length(cross(ta, tb)), dot(ta, tb));
+            let c_half = dot(ta, seg_t).max(0.2);
+            let m_dir = sub(tb, ta);
+            let ml = length(m_dir);
+            let ma = if ml > 1e-12 {
+                scale(m_dir, 1.0 / ml)
+            } else {
+                nx
+            };
+            (1.0 / c_half, ma, turn >= sharp_angle_rad)
+        } else {
+            (1.0, nx, false)
+        };
+        frames.push(PathFrame {
+            point: path[i],
+            x: nx,
+            y: ny,
+            s: arc_s[i],
+            miter,
+            miter_axis,
+            sharp,
+        });
+        seg_ts.push(seg_t);
+        prev_t = seg_t;
+    }
+
+    let mut holonomy = 0.0;
+    if closed && total > 0.0 && rail_data.is_none() && matches!(mode, SweepFrameMode::Rmf) {
+        let x0 = frames[0].x;
+        let (x_end, _) = transport_frame(cur_x, prev_t, t0);
+        holonomy = dmath::atan2(dot(cross(x_end, x0), t0), dot(x_end, x0));
+        if holonomy.abs() > 1e-12 {
+            for (i, frame) in frames.iter_mut().enumerate() {
+                let ang = holonomy * (frame.s / total);
+                let (sa, ca) = ang.sin_cos();
+                frame.x = normalize(rotate_around(frame.x, seg_ts[i], ca, sa));
+                frame.y = normalize(cross(seg_ts[i], frame.x));
+            }
+        }
+    }
+    Ok((frames, total, holonomy))
+}
+
+/// Unified composable sweep reusing `sweep_prep::match_profiles_2d`, `check_tube_overlap`,
+/// and `shapes::append_tube` (one shared tube face emitter, zero per-vertex ABI chatter).
+pub fn sweep_with_spec(
+    mesh: &mut EditMesh,
+    spec: &SweepSpec<'_>,
+    tolerance: f64,
+    attr: Attribution,
+) -> Result<SweepReport, KernelError> {
+    if spec.profiles.is_empty() {
+        return Err(KernelError::invalid_value(
+            "profiles",
+            "at least one 2D profile is required",
+        ));
+    }
+    if spec.closed && spec.caps {
+        return Err(KernelError::invalid_value(
+            "caps",
+            "a closed sweep has no caps",
+        ));
+    }
+    if !spec.scale_start.is_finite()
+        || spec.scale_start <= 0.0
+        || !spec.scale_end.is_finite()
+        || spec.scale_end <= 0.0
+        || !spec.twist_start_deg.is_finite()
+        || !spec.twist_end_deg.is_finite()
+        || !spec.sharp_angle_deg.is_finite()
+        || !(0.0..=180.0).contains(&spec.sharp_angle_deg)
+        || spec.uv_scale.iter().any(|s| !s.is_finite() || *s <= 0.0)
+    {
+        return Err(KernelError::invalid_value(
+            "sweep",
+            "sweep scales, twist angles, sharpAngleDeg, and uvScale must be finite and in range",
+        ));
+    }
+
+    let path = clean_sweep_path(spec.path, spec.closed, "path")?;
+    let mut cleaned_profiles = Vec::with_capacity(spec.profiles.len());
+    for raw in spec.profiles {
+        if raw.len() < 3 || raw.iter().flatten().any(|c| !c.is_finite()) {
+            return Err(KernelError::invalid_value(
+                "profiles",
+                "every profile requires >= 3 finite 2D points",
+            ));
+        }
+        cleaned_profiles.push(ensure_ccw_2d(raw));
+    }
+    let matched = if cleaned_profiles.len() == 1 {
+        cleaned_profiles
+    } else {
+        match_profiles_2d(&cleaned_profiles)
+    };
+    let cols = matched[0].len();
+    let rows = path.len();
+
+    if spec.closed {
+        if matched.len() > 1 {
+            return Err(KernelError::invalid_value(
+                "profiles",
+                "closed sweep requires a single profile",
+            ));
+        }
+        if (spec.scale_end - spec.scale_start).abs() > 1e-9 {
+            return Err(KernelError::invalid_value(
+                "scale",
+                "closed sweep requires scale_start == scale_end",
+            ));
+        }
+        let turns = ((spec.twist_end_deg - spec.twist_start_deg) / 360.0)
+            .fract()
+            .abs();
+        if turns > 1e-6 && (1.0 - turns) > 1e-6 {
+            return Err(KernelError::invalid_value(
+                "twistDeg",
+                "closed sweep twist delta must be a multiple of 360 degrees",
+            ));
+        }
+    }
+    if let Some(table) = spec.station_scale {
+        if table.len() != rows || table.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return Err(KernelError::invalid_value(
+                "stationScale",
+                format!("expected {rows} finite positive stationScale entries"),
+            ));
+        }
+    }
+    if let Some(table) = spec.station_cross_scale {
+        if table.len() != rows
+            || table
+                .iter()
+                .flatten()
+                .any(|v| !v.is_finite() || *v <= 0.0)
+        {
+            return Err(KernelError::invalid_value(
+                "stationCrossScale",
+                format!("expected {rows} finite positive [sx, sy] entries"),
+            ));
+        }
+    }
+    if let Some(table) = spec.radial_modulation {
+        let expected = rows.checked_mul(cols).ok_or_else(|| {
+            KernelError::work_budget("radialModulation", "modulation table dimensions overflow")
+        })?;
+        if table.len() != expected || table.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return Err(KernelError::invalid_value(
+                "radialModulation",
+                format!("expected {expected} finite positive radialModulation entries"),
+            ));
+        }
+    }
+
+    let sharp_rad = dmath::radians(spec.sharp_angle_deg);
+    let (frames, total_len, holonomy) = compute_spec_frames(
+        &path,
+        spec.rail,
+        spec.closed,
+        spec.frame_mode,
+        spec.up,
+        sharp_rad,
+    )?;
+
+    let section_at = |frac: f64| -> Vec<[f64; 2]> {
+        if matched.len() == 1 {
+            return matched[0].clone();
+        }
+        let x = frac * ((matched.len() - 1) as f64);
+        let k = (x.floor() as usize).min(matched.len() - 2);
+        let w = x - (k as f64);
+        matched[k]
+            .iter()
+            .zip(matched[k + 1].iter())
+            .map(|(a, b)| [a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w])
+            .collect()
+    };
+
+    let mut tube_rows = Vec::with_capacity(rows * cols);
+    let mut nested_rows = if spec.check_overlap {
+        Vec::with_capacity(rows)
+    } else {
+        Vec::new()
+    };
+    let mut cap_uvs: Vec<[f64; 2]> = if spec.caps && !spec.closed {
+        Vec::with_capacity(cols * 2)
+    } else {
+        Vec::new()
+    };
+    let [su, sv] = spec.uv_scale;
+    for (i, frame) in frames.iter().enumerate() {
+        let f = if total_len > 0.0 {
+            (frame.s / total_len).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let sc = spec
+            .station_scale
+            .map_or(spec.scale_start + (spec.scale_end - spec.scale_start) * f, |t| t[i]);
+        let [csx, csy] = spec.station_cross_scale.map_or([1.0, 1.0], |t| t[i]);
+        let twist_deg = spec.twist_start_deg + (spec.twist_end_deg - spec.twist_start_deg) * f;
+        let (st, ct) = dmath::radians(twist_deg).sin_cos();
+        let x_ax = add(scale(frame.x, ct), scale(frame.y, st));
+        let y_ax = sub(scale(frame.y, ct), scale(frame.x, st));
+        let sec = section_at(f);
+        let mut row_pts = if spec.check_overlap {
+            Vec::with_capacity(cols)
+        } else {
+            Vec::new()
+        };
+        for (j, p) in sec.iter().enumerate() {
+            let rm = spec.radial_modulation.map_or(1.0, |t| t[i * cols + j]);
+            let px = p[0] * sc * csx * rm;
+            let py = p[1] * sc * csy * rm;
+            let o = add(scale(x_ax, px), scale(y_ax, py));
+            let stretched = add(
+                o,
+                scale(frame.miter_axis, (frame.miter - 1.0) * dot(o, frame.miter_axis)),
+            );
+            let world = add(frame.point, stretched);
+            tube_rows.push(world);
+            if spec.check_overlap {
+                row_pts.push(world);
+            }
+            if spec.caps && !spec.closed && (i == 0 || i + 1 == rows) {
+                let u_cap = if i == 0 { -px } else { px };
+                cap_uvs.push([u_cap * su, py * sv]);
+            }
+        }
+        if spec.check_overlap {
+            nested_rows.push(row_pts);
+        }
+    }
+
+    if spec.check_overlap {
+        let station_s: Vec<f64> = frames.iter().map(|fr| fr.s).collect();
+        if let Some(hit) = check_tube_overlap(
+            &nested_rows,
+            spec.closed,
+            tolerance,
+            Some(&station_s),
+            Some(total_len),
+            None,
+        ) {
+            return Err(KernelError::precondition(
+                "sweep",
+                format!(
+                    "sweep tube overlaps itself between spans {} and {}",
+                    hit.span_a, hit.span_b
+                ),
+            ));
+        }
+    }
+
+    let base = &matched[0];
+    let mut u = Vec::with_capacity(cols + 1);
+    let mut perim = 0.0;
+    u.push(0.0);
+    for j in 0..cols {
+        let a = base[j];
+        let b = base[(j + 1) % cols];
+        perim += dmath::hypot2(b[0] - a[0], b[1] - a[1]);
+        u.push(perim);
+    }
+    let u_norm = if spec.normalized_uv && perim > 0.0 {
+        perim
+    } else {
+        1.0
+    };
+    for val in &mut u {
+        *val = (*val / u_norm) * su;
+    }
+
+    let v_norm = if spec.normalized_uv && total_len > 0.0 {
+        total_len
+    } else {
+        1.0
+    };
+    let mut v: Vec<f64> = frames.iter().map(|fr| (fr.s / v_norm) * sv).collect();
+    if spec.closed {
+        v.push((total_len / v_norm) * sv);
+    }
+
+    let spans = if spec.closed { rows } else { rows - 1 };
+    let sec_turns: Vec<Vec<f64>> = matched
+        .iter()
+        .map(|s| {
+            let lifted: Vec<Vec3> = s.iter().map(|&[x, y]| [x, y, 0.0]).collect();
+            turn_angles_3d(&lifted)
+        })
+        .collect();
+    let col_sharp: Vec<u8> = (0..cols)
+        .map(|j| u8::from(sec_turns.iter().any(|t| t[j] >= sharp_rad)))
+        .collect();
+    let mut sharp_columns = Vec::with_capacity(spans * cols);
+    for _ in 0..spans {
+        sharp_columns.extend_from_slice(&col_sharp);
+    }
+    let sharp_rows: Vec<u8> = frames.iter().map(|fr| u8::from(fr.sharp)).collect();
+
+    let split_quads = append_tube(
+        mesh,
+        TubePlan {
+            rows: &tube_rows,
+            columns: cols,
+            u: &u,
+            v: &v,
+            sharp_columns: &sharp_columns,
+            sharp_rows: &sharp_rows,
+            caps: if spec.caps && !spec.closed {
+                Some(&cap_uvs)
+            } else {
+                None
+            },
+            closed: spec.closed,
+        },
+        tolerance,
+        attr,
+    )?;
+
+    Ok(SweepReport {
+        split_quads,
+        rows,
+        columns: cols,
+        start_x: frames[0].x,
+        end_x: frames[rows - 1].x,
+        holonomy_rad: holonomy,
+        total_length: total_len,
+    })
 }
 
 /// Sweep a closed 2D `[x, y]` section along an open or closed 3D polyline path with optional

@@ -116,7 +116,7 @@ fn _directionalReceiverDepthBias(layer : u32, normal : vec3<f32>, l : vec3<f32>)
 // Receiver-plane depth gradient (Isidoro 2006): normalized light depth change
 // per shadow texel along +u / +v on the receiver's tangent plane. PCF taps
 // correct individual texel references toward the light. The projected-plane
-// denominator is bounded at grazing angles, following UE directional PCSS.
+// denominator is bounded at grazing angles (Fernando 2005 directional PCSS).
 // Zero where the plane is not a valid lit receiver.
 fn _directionalReceiverPlaneGradient(layer : u32, normal : vec3<f32>, l : vec3<f32>) -> vec2<f32> {
   if (view.splitPlanes[0].w > 0.5 || !(dot(normal, l) > 0.0)) { return vec2<f32>(0.0); }
@@ -460,11 +460,11 @@ fn evalDirectionalNoShadowLobes(
   let nDotL = max(signedNDotL, 0.0);
   let signedNDotV = dot(normal, viewDir);
   let nDotV = max(signedNDotV, 1e-5);
-  // Unreal's View.MinRoughness: direct lighting only (SceneView.cpp:2921).
+  // Direct-lighting perceptual roughness floor (analytical lights only).
   let directAlpha = directLightingAlpha(alphaSq);
-  // Unreal BRDF.ush:24-31 N.H / V.H from dot products; with a sun disc
-  // (view.sunSourceRadius = sin(half angle) > 0) SphereMaxNoH and
-  // EnergyNormalization replace them (BRDF.ush:63-137, ShadingModels.ush:122-160).
+  // Direct half-vector N.H / V.H from dot products; with a finite sun disc
+  // (view.sunSourceRadius = sin(half angle) > 0), de Carpentier 2017 sphereMaxNoH
+  // and Karis 2013 energy normalization replace the point-light terms.
   // sunSourceRadius = 0 takes the point-light branch and is bit-identical to it.
   let viewDotLight = dot(viewDir, l);
   var vDotH : f32;

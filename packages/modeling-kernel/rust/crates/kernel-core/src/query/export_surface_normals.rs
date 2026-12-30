@@ -121,16 +121,6 @@ impl ExportDiagnostic {
     }
 }
 
-/// Diagnostic emitted when `{ mode: "surface" }` has recorded patches but zero render vertices
-/// lie within `SURFACE_TOLERANCE` of any patch (matching `finish.ts`).
-pub(super) fn off_patch_diagnostic(patch_count: usize, vertex_count: usize) -> ExportDiagnostic {
-    ExportDiagnostic {
-        severity: "info",
-        message: "no render vertex lies on a recorded patch: every normal is weighted (a transform after m.surface leaves the patches behind)".to_string(),
-        detail_json: format!("{{\"patches\":{patch_count},\"vertices\":{vertex_count}}}"),
-    }
-}
-
 /// Serialize a slice of `ExportDiagnostic` entries as a JSON array.
 pub(super) fn format_diagnostics_json(diagnostics: &[ExportDiagnostic]) -> String {
     let mut out = String::from("[");
@@ -218,22 +208,116 @@ pub(super) fn validate_surface_domain_attributes(
     Ok(())
 }
 
+/// Transparent hit/miss breakdown returned by [`surface_normals_with_stats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SurfaceNormalReport {
+    /// Corners whose smooth group resolved an exact analytic NURBS normal.
+    pub hit_corners: usize,
+    /// Corners that fell back to weighted normals.
+    pub miss_corners: usize,
+    /// Smooth corner groups that resolved a consistent exact normal.
+    pub hit_groups: usize,
+    /// Smooth corner groups that fell back to weighted normals.
+    pub miss_groups: usize,
+    /// Groups failed because the requested domain corner channel is absent.
+    pub missing_domain_channel: usize,
+    /// Groups failed because a corner lacked a domain attribute value.
+    pub missing_corner_domain: usize,
+    /// Groups failed because neither explicit `patchId` nor patch tags matched.
+    pub no_candidate_patch: usize,
+    /// Groups failed because explicit `patchId` was outside `surfaces`.
+    pub patch_not_found: usize,
+    /// Groups failed because normalized `(s, t)` lay outside `[0, 1]`.
+    pub domain_out_of_range: usize,
+    /// Groups failed because at least one corner deviated from its patch by > `SURFACE_TOLERANCE`.
+    pub off_patch: usize,
+    /// Groups failed because `exact_patch_normal` returned `None` (singular Jacobian/pole limit).
+    pub singular_normal: usize,
+    /// Groups failed because incident corners disagreed by more than `SEAM_ANGLE_DEG`.
+    pub normal_discontinuity: usize,
+}
+
+impl SurfaceNormalReport {
+    #[allow(dead_code)] // Re-exported when `export_mesh.rs` wires `exactNormalStats`.
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"hitCorners\":{},\"missCorners\":{},\"hitGroups\":{},\"missGroups\":{},\"reasons\":{{\"missingDomainChannel\":{},\"missingCornerDomain\":{},\"noCandidatePatch\":{},\"patchNotFound\":{},\"domainOutOfRange\":{},\"offPatch\":{},\"singularNormal\":{},\"normalDiscontinuity\":{}}}}}",
+            self.hit_corners,
+            self.miss_corners,
+            self.hit_groups,
+            self.miss_groups,
+            self.missing_domain_channel,
+            self.missing_corner_domain,
+            self.no_candidate_patch,
+            self.patch_not_found,
+            self.domain_out_of_range,
+            self.off_patch,
+            self.singular_normal,
+            self.normal_discontinuity,
+        )
+    }
+
+    #[allow(dead_code)] // Re-exported when `export_mesh.rs` wires `exactNormalStats`.
+    pub fn summary_diagnostic(
+        &self,
+        patch_count: usize,
+        vertex_count: usize,
+    ) -> Option<ExportDiagnostic> {
+        if patch_count == 0 {
+            return None;
+        }
+        if self.hit_groups == 0 {
+            return Some(ExportDiagnostic {
+                severity: "info",
+                message: "no render vertex lies on a recorded patch: every normal is weighted (a transform after m.surface leaves the patches behind)".to_string(),
+                detail_json: format!(
+                    "{{\"patches\":{patch_count},\"vertices\":{vertex_count},\"stats\":{}}}",
+                    self.to_json()
+                ),
+            });
+        }
+        if self.miss_groups > 0 {
+            return Some(ExportDiagnostic {
+                severity: "info",
+                message: "some corner groups fell back from exact surface normals to weighted normals".to_string(),
+                detail_json: format!(
+                    "{{\"patches\":{patch_count},\"vertices\":{vertex_count},\"stats\":{}}}",
+                    self.to_json()
+                ),
+            });
+        }
+        None
+    }
+}
+
 #[cfg(all(feature = "bake", feature = "nurbs"))]
-pub(super) fn surface_normals(
+pub fn surface_normals_with_stats(
     mesh: &EditMesh,
     faces: &[i32],
     face_normal_f64: &[f64],
     groups: &mut UnionFind,
     surfaces: &[RecordedPatch],
     domain: CornerChannelKind,
-) -> BTreeMap<usize, Vec3> {
+) -> (BTreeMap<usize, Vec3>, SurfaceNormalReport) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MissReason {
+        MissingDomainChannel,
+        MissingCornerDomain,
+        NoCandidatePatch,
+        PatchNotFound,
+        DomainOutOfRange,
+        SingularNormal,
+    }
+
     let patches: Vec<(&NurbsSurface, Vec<i32>)> = surfaces
         .iter()
         .map(|p| (&p.surface, patch_tags(mesh, &p.name)))
         .collect();
-    let mut failed: BTreeSet<usize> = BTreeSet::new();
+    let mut failed: BTreeMap<usize, MissReason> = BTreeMap::new();
     let mut found: BTreeMap<usize, Vec<Vec3>> = BTreeMap::new();
     let mut constraints: BTreeMap<usize, Vec<Vec3>> = BTreeMap::new();
+    let mut all_groups: BTreeSet<usize> = BTreeSet::new();
+    let mut corner_groups: Vec<usize> = Vec::new();
     let has_domain = mesh.channels[domain as usize].is_some();
 
     let mut candidates: Vec<usize> = Vec::new();
@@ -257,9 +341,11 @@ pub(super) fn surface_normals(
         let mut h = h0;
         loop {
             let root = groups.find(h as usize);
-            if !failed.contains(&root) {
+            all_groups.insert(root);
+            corner_groups.push(root);
+            if !failed.contains_key(&root) {
                 if !has_domain {
-                    failed.insert(root);
+                    failed.insert(root, MissReason::MissingDomainChannel);
                 } else if let Some(st) = mesh.corner(domain, h) {
                     let (explicit_pid, s, t) = if st.len() >= 3 {
                         (Some(st[0].round() as isize), st[1] as f64, st[2] as f64)
@@ -267,12 +353,13 @@ pub(super) fn surface_normals(
                         (None, st[0] as f64, st[1] as f64)
                     };
                     if explicit_pid.is_none() && candidates.is_empty() {
-                        failed.insert(root);
+                        failed.insert(root, MissReason::NoCandidatePatch);
                     } else if (-1e-9..=1.0 + 1e-9).contains(&s) && (-1e-9..=1.0 + 1e-9).contains(&t)
                     {
                         let p = mesh.position(mesh.h_vert[h as usize]);
                         let mut nearest: Option<&NurbsSurface> = None;
                         let mut offset = f64::INFINITY;
+                        let mut explicit_missing = false;
                         if let Some(pid) = explicit_pid {
                             if pid >= 0 && (pid as usize) < patches.len() {
                                 let surf = patches[pid as usize].0;
@@ -280,6 +367,8 @@ pub(super) fn surface_normals(
                                 let q = surface_point(surf, u0 + (u1 - u0) * s, v0 + (v1 - v0) * t);
                                 offset = length(sub(q, p));
                                 nearest = Some(surf);
+                            } else {
+                                explicit_missing = true;
                             }
                         } else {
                             for &idx in &candidates {
@@ -308,16 +397,18 @@ pub(super) fn surface_normals(
                                     found.entry(root).or_default().push(oriented);
                                 }
                             } else {
-                                failed.insert(root);
+                                failed.insert(root, MissReason::SingularNormal);
                             }
+                        } else if explicit_missing {
+                            failed.insert(root, MissReason::PatchNotFound);
                         } else {
-                            failed.insert(root);
+                            failed.insert(root, MissReason::NoCandidatePatch);
                         }
                     } else {
-                        failed.insert(root);
+                        failed.insert(root, MissReason::DomainOutOfRange);
                     }
                 } else {
-                    failed.insert(root);
+                    failed.insert(root, MissReason::MissingCornerDomain);
                 }
             }
             h = mesh.h_next[h as usize];
@@ -329,8 +420,10 @@ pub(super) fn surface_normals(
 
     let seam_cos = cos((SEAM_ANGLE_DEG * PI) / 180.0);
     let mut out: BTreeMap<usize, Vec3> = BTreeMap::new();
+    let mut discontinuous: BTreeSet<usize> = BTreeSet::new();
+    let mut report = SurfaceNormalReport::default();
     for (root, list) in found {
-        if failed.contains(&root) {
+        if failed.contains_key(&root) {
             continue;
         }
         let extra = constraints.get(&root).map(Vec::as_slice).unwrap_or(&[]);
@@ -345,21 +438,52 @@ pub(super) fn surface_normals(
                 sum = add(sum, v);
             }
             out.insert(root, sum);
+        } else {
+            discontinuous.insert(root);
         }
     }
-    out
+
+    for &root in &all_groups {
+        if out.contains_key(&root) {
+            report.hit_groups += 1;
+        } else {
+            report.miss_groups += 1;
+            if let Some(reason) = failed.get(&root) {
+                match reason {
+                    MissReason::MissingDomainChannel => report.missing_domain_channel += 1,
+                    MissReason::MissingCornerDomain => report.missing_corner_domain += 1,
+                    MissReason::NoCandidatePatch => report.no_candidate_patch += 1,
+                    MissReason::PatchNotFound => report.patch_not_found += 1,
+                    MissReason::DomainOutOfRange => report.domain_out_of_range += 1,
+                    MissReason::SingularNormal => report.singular_normal += 1,
+                }
+            } else if discontinuous.contains(&root) {
+                report.normal_discontinuity += 1;
+            } else if constraints.contains_key(&root) {
+                report.off_patch += 1;
+            }
+        }
+    }
+    for root in corner_groups {
+        if out.contains_key(&root) {
+            report.hit_corners += 1;
+        } else {
+            report.miss_corners += 1;
+        }
+    }
+    (out, report)
 }
 
 #[cfg(not(all(feature = "bake", feature = "nurbs")))]
-pub(super) fn surface_normals(
+pub fn surface_normals_with_stats(
     _mesh: &EditMesh,
     _faces: &[i32],
     _face_normal_f64: &[f64],
     _groups: &mut UnionFind,
     _surfaces: &[RecordedPatch],
     _domain: CornerChannelKind,
-) -> BTreeMap<usize, Vec3> {
-    BTreeMap::new()
+) -> (BTreeMap<usize, Vec3>, SurfaceNormalReport) {
+    (BTreeMap::new(), SurfaceNormalReport::default())
 }
 
 // ---------------------------------------------------------------------------
@@ -1390,6 +1514,7 @@ mod tests {
                 normals: NormalMode {
                     shading: NormalShading::Surface,
                     split: None,
+                    sharp_angle_deg: None,
                 },
                 compact: true,
                 surfaces: patches.clone(),
@@ -1406,6 +1531,7 @@ mod tests {
                         face_weight: BTreeMap::new(),
                     },
                     split: None,
+                    sharp_angle_deg: None,
                 },
                 compact: true,
                 ..Default::default()
@@ -1454,6 +1580,7 @@ mod tests {
                     normals: NormalMode {
                         shading: NormalShading::Surface,
                         split: None,
+                        sharp_angle_deg: None,
                     },
                     compact: true,
                     surfaces: patches,
@@ -1490,6 +1617,7 @@ mod tests {
                 normals: NormalMode {
                     shading: NormalShading::Surface,
                     split: None,
+                    sharp_angle_deg: None,
                 },
                 compact: true,
                 surfaces: patches.clone(),
@@ -1506,6 +1634,7 @@ mod tests {
                         face_weight: BTreeMap::new(),
                     },
                     split: None,
+                    sharp_angle_deg: None,
                 },
                 compact: true,
                 ..Default::default()
@@ -1533,6 +1662,7 @@ mod tests {
                 normals: NormalMode {
                     shading: NormalShading::Surface,
                     split: None,
+                    sharp_angle_deg: None,
                 },
                 compact: true,
                 surfaces: patches,
@@ -1589,6 +1719,7 @@ mod tests {
                 normals: NormalMode {
                     shading: NormalShading::Surface,
                     split: None,
+                    sharp_angle_deg: None,
                 },
                 compact: true,
                 surfaces: patches,
@@ -1626,6 +1757,7 @@ mod tests {
                 normals: NormalMode {
                     shading: NormalShading::Surface,
                     split: None,
+                    sharp_angle_deg: None,
                 },
                 compact: true,
                 surfaces: p2,
@@ -1672,6 +1804,7 @@ mod tests {
                 normals: NormalMode {
                     shading: NormalShading::Surface,
                     split: None,
+                    sharp_angle_deg: None,
                 },
                 compact: true,
                 surfaces: patches,
@@ -1948,6 +2081,77 @@ mod tests {
             EDGE_KIND_SEAM,
             EDGE_KIND_CREASE,
             NormalSplit::Seams,
+        );
+    }
+
+    #[test]
+    fn surface_normal_report_breaks_down_hit_and_miss_counts_disjointly() {
+        let cyl = cylinder_patch(0.3, 0.0, 0.2);
+        let (mesh, patches) = build_surface_mesh(&[("barrel", cyl)], 0.002);
+        let faces = mesh.faces();
+        let max_f = faces.iter().copied().max().unwrap_or(0) as usize + 1;
+        let mut f_normals = vec![0.0f64; max_f * 3];
+        for &f in &faces {
+            let n = crate::mesh::geom::face_normal(&mesh, f);
+            f_normals[(f as usize) * 3..(f as usize) * 3 + 3].copy_from_slice(&n);
+        }
+        let mut groups = UnionFind::new(mesh.half_high_water as usize);
+        let (_, report_ok) = surface_normals_with_stats(
+            &mesh,
+            &faces,
+            &f_normals,
+            &mut groups,
+            &patches,
+            CornerChannelKind::Domain,
+        );
+        assert_eq!(report_ok.miss_groups, 0);
+        assert_eq!(report_ok.miss_corners, 0);
+        assert!(report_ok.hit_groups > 0);
+        assert!(report_ok.summary_diagnostic(patches.len(), 1).is_none());
+
+        // Move the mesh off its recorded patch: all groups classified as off_patch.
+        let mut moved = mesh.clone();
+        translate_faces(&mut moved, &faces, [0.1, 0.0, 0.0]).unwrap();
+        let mut groups_moved = UnionFind::new(moved.half_high_water as usize);
+        let (map_moved, report_moved) = surface_normals_with_stats(
+            &moved,
+            &faces,
+            &f_normals,
+            &mut groups_moved,
+            &patches,
+            CornerChannelKind::Domain,
+        );
+        assert!(map_moved.is_empty());
+        assert_eq!(report_moved.hit_groups, 0);
+        assert_eq!(report_moved.off_patch, report_moved.miss_groups);
+        let diag = report_moved
+            .summary_diagnostic(patches.len(), report_moved.miss_corners)
+            .expect("summary diagnostic emitted when off patch");
+        assert_eq!(diag.severity, "info");
+        assert!(diag.detail_json.contains("\"offPatch\":"));
+
+        // Strip patch descriptors: every group reports patch_not_found cleanly.
+        let mut groups_missing = UnionFind::new(mesh.half_high_water as usize);
+        let (_, report_missing) = surface_normals_with_stats(
+            &mesh,
+            &faces,
+            &f_normals,
+            &mut groups_missing,
+            &[],
+            CornerChannelKind::Domain,
+        );
+        assert_eq!(report_missing.hit_groups, 0);
+        assert_eq!(report_missing.patch_not_found, report_missing.miss_groups);
+        assert_eq!(
+            report_missing.missing_domain_channel
+                + report_missing.missing_corner_domain
+                + report_missing.no_candidate_patch
+                + report_missing.patch_not_found
+                + report_missing.domain_out_of_range
+                + report_missing.off_patch
+                + report_missing.singular_normal
+                + report_missing.normal_discontinuity,
+            report_missing.miss_groups
         );
     }
 }

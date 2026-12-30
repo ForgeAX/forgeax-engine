@@ -1,5 +1,6 @@
 import type { MeshAsset } from '@forgeax/engine-types';
 import { kernelMat4Multiply } from '../../core-index.js';
+import { sourceCubemapAngleToQuat } from '../env-sync.js';
 import { readEnvironmentHandle, resolveEnvironmentHandle } from '../environment-handle.js';
 import {
   isIdentityMat4At,
@@ -295,20 +296,7 @@ function readWorldLighting(c: FeatureBridgeEcsComponents, w: unknown) {
     sq.value.forEach((row) => {
       if (skylight) return;
       if (read !== undefined) {
-        const hasRot = read.getArrayLength(row.entity, c.Skylight, 'rotation') !== undefined;
-        const rx = hasRot
-          ? Number(read.getArrayElement(row.entity, c.Skylight, 'rotation', 0) ?? 0)
-          : 0;
-        const ry = hasRot
-          ? Number(read.getArrayElement(row.entity, c.Skylight, 'rotation', 1) ?? 0)
-          : 0;
-        const rz = hasRot
-          ? Number(read.getArrayElement(row.entity, c.Skylight, 'rotation', 2) ?? 0)
-          : 0;
-        const rw = hasRot
-          ? Number(read.getArrayElement(row.entity, c.Skylight, 'rotation', 3) ?? 1)
-          : 1;
-        const rl = Math.hypot(rx, ry, rz, rw) || 1;
+        const angle = read.getFieldValue(row.entity, c.Skylight, 'sourceCubemapAngle');
         skylight = {
           color: [
             Number(read.getArrayElement(row.entity, c.Skylight, 'color', 0)),
@@ -316,7 +304,7 @@ function readWorldLighting(c: FeatureBridgeEcsComponents, w: unknown) {
             Number(read.getArrayElement(row.entity, c.Skylight, 'color', 2)),
           ],
           intensity: read.getFieldValue(row.entity, c.Skylight, 'intensity') ?? 0,
-          rotation: [rx / rl, ry / rl, rz / rl, rw / rl],
+          rotation: sourceCubemapAngleToQuat(angle),
           hasEquirect: readEnvironmentHandle(read, row.entity, c.Skylight) > 0,
         };
         return;
@@ -324,16 +312,11 @@ function readWorldLighting(c: FeatureBridgeEcsComponents, w: unknown) {
       const s = row.get<{
         readonly color: ArrayLike<number>;
         readonly intensity: number;
-        readonly rotation?: ArrayLike<number>;
+        readonly sourceCubemapAngle?: number;
         readonly equirect?: unknown;
         readonly generatedEquirect?: unknown;
       }>(c.Skylight);
-      const [rx, ry, rz, rw] = [
-        Number(s.rotation?.[0] ?? 0),
-        Number(s.rotation?.[1] ?? 0),
-        Number(s.rotation?.[2] ?? 0),
-        Number(s.rotation?.[3] ?? 1),
-      ];
+      const [rx, ry, rz, rw] = sourceCubemapAngleToQuat(s.sourceCubemapAngle);
       const rl = Math.hypot(rx, ry, rz, rw) || 1;
       skylight = {
         color: [Number(s.color[0]), Number(s.color[1]), Number(s.color[2])],

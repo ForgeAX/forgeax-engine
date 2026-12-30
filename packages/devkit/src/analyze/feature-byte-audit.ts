@@ -9,10 +9,10 @@ export const OPTIONAL_RENDER_FEATURE_IDS = [
   'ssr',
   'dof',
   'motion-blur',
-  'tsr',
+  'temporal-upscaler',
   'taa',
   'ssgi',
-  'lumen-hwrt',
+  'dynamic-gi',
   'volumetric-fog',
   'oit',
   'decals',
@@ -72,10 +72,14 @@ export const OPTIONAL_RENDER_FEATURE_FINGERPRINTS: Readonly<
       /forgeax\.render\.motion-blur/,
     ],
   },
-  tsr: {
-    id: 'tsr',
-    displayName: 'Temporal Super Resolution',
-    patterns: [/\bTsrDilateResult\b/, /\bTsrDilateExtended\b/, /forgeax\.render\.tsr/],
+  'temporal-upscaler': {
+    id: 'temporal-upscaler',
+    displayName: 'Temporal Upscaler',
+    patterns: [
+      /\bTemporalUpscalerDilateResult\b/,
+      /\bTemporalUpscalerDilateExtended\b/,
+      /forgeax\.render\.temporal-upscaler/,
+    ],
   },
   taa: {
     id: 'taa',
@@ -87,10 +91,10 @@ export const OPTIONAL_RENDER_FEATURE_FINGERPRINTS: Readonly<
     displayName: 'Screen-Space Global Illumination',
     patterns: [/\bSsgiTemporalUniforms\b/, /\bSsgiApplyUniforms\b/, /forgeax\.render\.ssgi/],
   },
-  'lumen-hwrt': {
-    id: 'lumen-hwrt',
+  'dynamic-gi': {
+    id: 'dynamic-gi',
     displayName: 'Hardware Ray Traced GI',
-    patterns: [/\bRtCustomHitRecord\b/, /\bRtEvalSurface\b/, /forgeax\.render\.lumen-hwrt/],
+    patterns: [/\bRtCustomHitRecord\b/, /\bRtEvalSurface\b/, /forgeax\.render\.dynamic-gi/],
   },
   'volumetric-fog': {
     id: 'volumetric-fog',

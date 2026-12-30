@@ -71,7 +71,7 @@ fn meterHistogram(localIndex: u32, workgroupId: vec3<u32>, numWorkgroups: vec3<u
   workgroupBarrier();
 
   // The device-wide sum needs more than 32 bits. Use the low/carry pair from
-  // Histogram.usf::InterlockedAddToTexture in a WebGPU storage buffer.
+  // Atomic 13.19 fixed-point histogram bin accumulation in a WebGPU storage buffer.
   if (localIndex < HISTOGRAM_SIZE) {
     let localCount = atomicLoad(&localHistogram[localIndex]);
     if (localCount > 0u) {

@@ -4,7 +4,7 @@ import { createMeshBuilder, createPlaneGeometry } from '@forgeax/engine-geometry
 import { validateCookedMaterialRecord } from '@forgeax/engine-pack';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import {
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Camera,
   DirectionalLight,
   Instances,
@@ -39,7 +39,7 @@ async function cookedForwardOnlyStandard(
   const packageId = definePackageId('019fca53-7400-7000-8000-0000000000a7');
   const guid = AssetGuid.format(AssetGuid.derive(packageId, 'material/forward-only'));
   // Only a Forward pass: the material shades in the forward lane of the Deferred
-  // path, so Deferred + TSR writes its scene data in `standard-scene-data`.
+  // path, so Deferred + TemporalUpscaler writes its scene data in `standard-scene-data`.
   const source: MaterialAsset = {
     kind: 'material',
     colorSpace: 'linear',
@@ -78,8 +78,8 @@ function drawAddress(work: WorkEntry): string {
     : `${work.kind}:${String(call.indexCount)}x${String(call.instanceCount)}`;
 }
 
-// UE's HISM draws every mesh pass of an instanced LOD chain from one per-instance
-// LOD selection. The Deferred + TSR scene-data producer drew a cooked forward-only
+// HISM draws every mesh pass of an instanced LOD chain from one per-instance
+// LOD selection. The Deferred + TemporalUpscaler scene-data producer drew a cooked forward-only
 // chain as one direct draw at LOD0 for every instance, under the colour pass's
 // GPU-selected levels: 111 ms against 2.7 ms for the same forest split by distance.
 it('draws the scene-data pass of a cooked instanced LOD chain from the GPU LOD selection', {
@@ -143,7 +143,7 @@ it('draws the scene-data pass of a cooked instanced LOD chain from the GPU LOD s
             aspect: 1,
             near: 0.1,
             far: 100,
-            antialias: ANTIALIAS_TSR,
+            antialias: ANTIALIAS_TEMPORAL_UPSCALER,
             tonemap: 1,
             bloom: 0,
             clearColor: [0, 0, 0, 1],

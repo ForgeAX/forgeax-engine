@@ -4,7 +4,8 @@ import { worldRead } from '@forgeax/engine-ecs/world-read';
 import {
   buildEditorAssistanceSourceFrame,
   computeOitAndSubsurfaceSyncState,
-  type EcsLumenAutowireConfig,
+  dynamicGiOptionsFromStandardGi,
+  type EcsDynamicGiAutowireConfig,
   type EditorAssistanceOverlayFeatureHandle,
   type EditorAssistanceSourceFrame,
   freezeSubmittedEditorAssistanceFrame,
@@ -16,12 +17,11 @@ import {
   KernelEnvSync,
   type KernelError,
   type KernelMeshAttributeWindowLike,
-  lumenOptionsFromStandardGi,
   type OitCompositeKernelFeatureHandle,
   type Result,
   type OitSubsurfaceSyncState as RK_OitSubsurfaceSyncState,
   type SubsurfaceScatterKernelFeatureHandle,
-  standardGiFromLumenConfig,
+  standardGiFromDynamicGiConfig,
 } from '@forgeax/engine-render-kernel';
 import { Children, GlobalTransform, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, MeshAsset } from '@forgeax/engine-types';
@@ -45,8 +45,8 @@ export {
   resolveKernelHwrtCapability,
 } from '@forgeax/engine-render-kernel';
 export { collectProjectedDecalInputs } from '../features/plan';
-export type { EcsLumenAutowireConfig };
-export { lumenOptionsFromStandardGi, standardGiFromLumenConfig };
+export type { EcsDynamicGiAutowireConfig };
+export { dynamicGiOptionsFromStandardGi, standardGiFromDynamicGiConfig };
 export type EcsAmbientOcclusionInput = KernelAmbientOcclusionInput;
 export type EcsAutowireHostAdapter = KernelAutowireHostAdapter<World>;
 export type OitSubsurfaceSyncState = RK_OitSubsurfaceSyncState;
@@ -64,7 +64,7 @@ const AUTOWIRE_COMPS: KernelAutowireComponents = {
   Transform,
   GlobalTransform,
   antialiasTaa: camC.ANTIALIAS_TAA,
-  antialiasTsr: camC.ANTIALIAS_TSR,
+  antialiasTemporalUpscaler: camC.ANTIALIAS_TEMPORAL_UPSCALER,
   antialiasSmaa: camC.ANTIALIAS_SMAA,
   exposureAuto: camC.CAMERA_EXPOSURE_MODE_AUTO,
   aoInherit: AMBIENT_OCCLUSION_INHERIT,
@@ -75,7 +75,7 @@ const AUTOWIRE_COMPS: KernelAutowireComponents = {
 };
 
 export class EcsAutowireSync extends KernelAutowireSync<World> {
-  constructor(cfg?: EcsLumenAutowireConfig, defaultAerialQuality: 'rgb' | 'fast' = 'rgb') {
+  constructor(cfg?: EcsDynamicGiAutowireConfig, defaultAerialQuality: 'rgb' | 'fast' = 'rgb') {
     super(AUTOWIRE_COMPS, cfg, defaultAerialQuality);
   }
 }

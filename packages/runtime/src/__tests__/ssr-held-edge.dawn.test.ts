@@ -2,7 +2,7 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import {
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Camera,
   DirectionalLight,
   Materials,
@@ -42,14 +42,14 @@ function temporalDeviation(frames: readonly Uint8Array[], x: number, y: number):
   return Math.sqrt(Math.max(0, squares / frames.length - mean * mean));
 }
 
-// ssr-lab's wet-floor shot under a held TSR camera. Where a reflection ends,
+// ssr-lab's wet-floor shot under a held TemporalUpscaler camera. Where a reflection ends,
 // the trace hits or misses per pixel by its jittered step offset; the offsets
 // rotate every frame and share one temporal mean, so the settled picture must
 // stop changing there. The raw per-pixel hit/miss pattern composed straight
-// into scene colour is rejected by TSR as shading change and stays a grain
+// into scene colour is rejected by TemporalUpscaler as shading change and stays a grain
 // that flickers frame to frame, and coarse hits that ignored thickness drew a
 // flickering lamp halo along the thin pole below it.
-it('settles the reflection edges of a held TSR camera on a wet floor', {
+it('settles the reflection edges of a held TemporalUpscaler camera on a wet floor', {
   timeout: 240_000,
 }, async () => {
   const identity = 'fixture:ssr-held-edge';
@@ -122,7 +122,7 @@ it('settles the reflection edges of a held TSR camera on a wet floor', {
             fov: Math.PI / 4,
             aspect: WIDTH / HEIGHT,
             tonemap: TONEMAP_LINEAR,
-            antialias: ANTIALIAS_TSR,
+            antialias: ANTIALIAS_TEMPORAL_UPSCALER,
             bloom: 0,
             clearColor: [0.08, 0.12, 0.2, 1],
           },

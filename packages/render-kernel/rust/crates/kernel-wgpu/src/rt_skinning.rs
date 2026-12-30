@@ -35,7 +35,7 @@ pub const SKINNED_POSE_RETIRE_FRAMES: u64 = 120;
 /// Minimum dynamic uniform offset stride for skinning parameter slots.
 pub const MIN_SKIN_PARAM_STRIDE_BYTES: u64 = 256;
 
-/// UE 5.9.0 `RayTracingDynamicGeometryCollection.cpp` periodic full-rebuild policy:
+/// Periodic full-rebuild threshold for dynamic BLAS updates:
 /// force a clean full BLAS rebuild after this many consecutive hardware refits so BVH
 /// traversal quality does not degrade on large skeletal/cloth/morph/WPO deformations.
 pub const MAX_BLAS_UPDATES_BEFORE_FULL_REBUILD: u32 = 64;
@@ -2365,7 +2365,7 @@ fn cs_probe() {
         );
         assert_eq!(st3.total_periodic_rebuilds, 0);
 
-        // UE 5.9.0 periodic full rebuild: after MAX_BLAS_UPDATES_BEFORE_FULL_REBUILD (64)
+        // Periodic full rebuild: after MAX_BLAS_UPDATES_BEFORE_FULL_REBUILD (64)
         // consecutive refits, the 65th update forces a clean full BLAS rebuild while tracking pose.
         let mut rev = 2u32;
         for step in 0..MAX_BLAS_UPDATES_BEFORE_FULL_REBUILD {

@@ -54,6 +54,17 @@ pub enum PanelTarget {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelClampMode {
+    /// Binary-search V/U groove depth down to the largest safe non-inverting value
+    /// above `2 * tolerance`, reporting `applied_depth`, `clamped`, `limited_faces`,
+    /// and `limit_reason`.
+    Clamp,
+    /// Reject any groove that would collapse or invert a face at the requested depth
+    /// without clamping, leaving `mesh` untouched.
+    Strict,
+}
+
 pub struct PanelLineOptions {
     pub width: f64,
     pub depth: f64,
@@ -68,6 +79,11 @@ pub struct PanelLineReport {
     pub off_depth_faces: usize,
     pub bent_end_faces: usize,
     pub volume_change_warn: Option<f64>,
+    pub requested_depth: f64,
+    pub applied_depth: f64,
+    pub clamped: bool,
+    pub limited_faces: Vec<i32>,
+    pub limit_reason: Option<&'static str>,
 }
 
 fn fmt_f64(v: f64) -> String {
@@ -639,10 +655,13 @@ fn open_ends(
         .collect())
 }
 
-pub fn panel_line_full(
+/// Single authoritative groove builder for both edge-chain and selected-face-plane targets,
+/// with explicit clamping vs strict rejection control and clamp diagnostics.
+pub fn panel_line_full_with_mode(
     mesh: &mut EditMesh,
     target: PanelTarget,
     opts: &PanelLineOptions,
+    clamp_mode: PanelClampMode,
     attr: Attribution,
 ) -> Result<PanelLineReport, BevelError> {
     if !opts.width.is_finite() || opts.width <= 0.0 {
@@ -661,6 +680,32 @@ pub fn panel_line_full(
             hint: None,
         });
     }
+    let backup = mesh.clone();
+    match panel_line_full_inner(mesh, target, opts, clamp_mode, attr) {
+        Ok(rep) => Ok(rep),
+        Err(err) => {
+            *mesh = backup;
+            Err(err)
+        }
+    }
+}
+
+pub fn panel_line_full(
+    mesh: &mut EditMesh,
+    target: PanelTarget,
+    opts: &PanelLineOptions,
+    attr: Attribution,
+) -> Result<PanelLineReport, BevelError> {
+    panel_line_full_with_mode(mesh, target, opts, PanelClampMode::Clamp, attr)
+}
+
+fn panel_line_full_inner(
+    mesh: &mut EditMesh,
+    target: PanelTarget,
+    opts: &PanelLineOptions,
+    clamp_mode: PanelClampMode,
+    attr: Attribution,
+) -> Result<PanelLineReport, BevelError> {
     let profile = opts.profile;
     let half = opts.width * 0.5;
     let tolerance = opts.tolerance;
@@ -745,6 +790,10 @@ pub fn panel_line_full(
     let mut role_of: BTreeMap<i32, &'static str> = BTreeMap::new();
     let mut neighbours: BTreeSet<i32> = BTreeSet::new();
     let mut off_depth_faces = 0usize;
+    let mut applied_depth = opts.depth;
+    let mut clamped = false;
+    let mut limited_faces: Vec<i32> = Vec::new();
+    let mut limit_reason: Option<&'static str> = None;
 
     let clamped_offset = |nrms: &[Vec3], d: f64| -> Vec3 {
         let limit = d.abs() * MITER_LIMIT;
@@ -841,30 +890,42 @@ pub fn panel_line_full(
                 }
             }
         }
-        let apply_and_valid = |mesh: &mut EditMesh, s: f64| -> (usize, usize) {
+        let apply_and_collect = |mesh: &mut EditMesh, s: f64| -> (Vec<i32>, usize, usize) {
             for &(v, p, mv) in &moves {
                 let q = add(p, scale(mv, s));
                 mesh.set_position(v, q[0], q[1], q[2]);
             }
-            let c = role_of
-                .keys()
-                .filter(|&&f| face_area(mesh, f) <= tolerance * tolerance)
-                .count();
-            let t = strip
-                .iter()
-                .enumerate()
-                .filter(|&(i, &f)| dot(face_normal(mesh, f), before[i]) <= 0.0)
-                .count();
-            (c, t)
+            let mut c = 0usize;
+            let mut t = 0usize;
+            let mut bad: BTreeSet<i32> = BTreeSet::new();
+            for &f in role_of.keys() {
+                if face_area(mesh, f) <= tolerance * tolerance {
+                    c += 1;
+                    bad.insert(f);
+                }
+            }
+            for (i, &f) in strip.iter().enumerate() {
+                if dot(face_normal(mesh, f), before[i]) <= 0.0 {
+                    t += 1;
+                    bad.insert(f);
+                }
+            }
+            (bad.into_iter().collect(), c, t)
         };
-        let (c0, t0) = apply_and_valid(mesh, 1.0);
+        let (bad0, c0, t0) = apply_and_collect(mesh, 1.0);
         if c0 > 0 || t0 > 0 {
+            let reason = match (c0 > 0, t0 > 0) {
+                (true, true) => "collapsed-and-inverted",
+                (true, false) => "collapsed",
+                (false, true) => "inverted",
+                _ => unreachable!(),
+            };
             // Clamp V/U groove depth smoothly to the largest non-inverting scale on curved/narrow strips.
             let mut lo = 0.0f64;
             let mut hi = 1.0f64;
             for _ in 0..14 {
                 let mid = 0.5 * (lo + hi);
-                let (cm, tm) = apply_and_valid(mesh, mid);
+                let (_, cm, tm) = apply_and_collect(mesh, mid);
                 if cm == 0 && tm == 0 {
                     lo = mid;
                 } else {
@@ -872,42 +933,70 @@ pub fn panel_line_full(
                 }
             }
             let safe_depth = opts.depth * lo;
-            if safe_depth <= tolerance * 2.0 {
+            if clamp_mode == PanelClampMode::Strict || safe_depth <= tolerance * 2.0 {
                 for &(v, p, _) in &moves {
                     mesh.set_position(v, p[0], p[1], p[2]);
                 }
+                let faces_json = bad0
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
                 return Err(BevelError {
                     code: "model-degenerate",
                     message: "every groove face keeps a non-zero area and its facing".to_string(),
                     detail_json: format!(
-                        "{{\"collapsed\":{c0},\"turned\":{t0},\"width\":{},\"depth\":{},\"safeDepth\":{}}}",
+                        "{{\"collapsed\":{c0},\"turned\":{t0},\"width\":{},\"depth\":{},\"requestedDepth\":{},\"safeDepth\":{},\"reason\":\"{reason}\",\"limitedFaces\":[{faces_json}]}}",
                         fmt_f64(opts.width),
+                        fmt_f64(opts.depth),
                         fmt_f64(opts.depth),
                         fmt_f64(safe_depth)
                     ),
                     hint: Some("reduce depth or widen the panel line".to_string()),
                 });
             }
-            let _ = apply_and_valid(mesh, lo);
+            let _ = apply_and_collect(mesh, lo);
+            applied_depth = safe_depth;
+            clamped = true;
+            limited_faces = bad0;
+            limit_reason = Some(reason);
         }
     }
 
-    let collapsed = role_of
-        .keys()
-        .filter(|&&f| face_area(mesh, f) <= tolerance * tolerance)
-        .count();
-    let turned = strip
-        .iter()
-        .enumerate()
-        .filter(|&(i, &f)| dot(face_normal(mesh, f), before[i]) <= 0.0)
-        .count();
+    let mut final_bad: BTreeSet<i32> = BTreeSet::new();
+    let mut collapsed = 0usize;
+    let mut turned = 0usize;
+    for &f in role_of.keys() {
+        if face_area(mesh, f) <= tolerance * tolerance {
+            collapsed += 1;
+            final_bad.insert(f);
+        }
+    }
+    for (i, &f) in strip.iter().enumerate() {
+        if dot(face_normal(mesh, f), before[i]) <= 0.0 {
+            turned += 1;
+            final_bad.insert(f);
+        }
+    }
     if collapsed > 0 || turned > 0 {
+        let reason = match (collapsed > 0, turned > 0) {
+            (true, true) => "collapsed-and-inverted",
+            (true, false) => "collapsed",
+            (false, true) => "inverted",
+            _ => unreachable!(),
+        };
+        let faces_json = final_bad
+            .iter()
+            .map(|f| f.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
         return Err(BevelError {
             code: "model-degenerate",
             message: "every groove face keeps a non-zero area and its facing".to_string(),
             detail_json: format!(
-                "{{\"collapsed\":{collapsed},\"turned\":{turned},\"width\":{},\"depth\":{}}}",
+                "{{\"collapsed\":{collapsed},\"turned\":{turned},\"width\":{},\"depth\":{},\"requestedDepth\":{},\"reason\":\"{reason}\",\"limitedFaces\":[{faces_json}]}}",
                 fmt_f64(opts.width),
+                fmt_f64(opts.depth),
                 fmt_f64(opts.depth)
             ),
             hint: Some("reduce depth or widen the panel line".to_string()),
@@ -926,6 +1015,17 @@ pub fn panel_line_full(
         .collect();
     to_split.extend_from_slice(&bent);
     let split = planarize_faces(mesh, &to_split)?;
+    let mut remapped_limited: BTreeSet<i32> = BTreeSet::new();
+    for f in limited_faces {
+        if let Some(pieces) = split.get(&f) {
+            for &p in pieces {
+                remapped_limited.insert(p);
+            }
+        } else {
+            remapped_limited.insert(f);
+        }
+    }
+    let limited_faces: Vec<i32> = remapped_limited.into_iter().collect();
     let mut assigned: Vec<(i32, &'static str)> = Vec::new();
     for (src, pieces) in split {
         if let Some(role) = role_of.remove(&src) {
@@ -981,5 +1081,10 @@ pub fn panel_line_full(
         off_depth_faces,
         bent_end_faces: bent.len(),
         volume_change_warn,
+        requested_depth: opts.depth,
+        applied_depth,
+        clamped,
+        limited_faces,
+        limit_reason,
     })
 }

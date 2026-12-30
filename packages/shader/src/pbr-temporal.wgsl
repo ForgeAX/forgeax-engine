@@ -16,7 +16,7 @@ fn resolvePbrTemporalReactive(
   return max(saturate(reactive), coverageReactive);
 }
 
-// SurfaceData.reactive (Unreal Responsive AA). Out-of-range values clamp to
+// SurfaceData.reactive (standard Responsive AA). Out-of-range values clamp to
 // [0, 1]; NaN and negative values keep the default history (0).
 fn surfaceTemporalReactive(reactive : f32) -> f32 {
   return select(0.0, saturate(reactive), reactive >= 0.0);

@@ -1,12 +1,13 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
-import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import { Camera, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { createToolApi } from '@forgeax/engine-tool-runtime';
 import { describe, expect, it } from 'vitest';
 import type { EngineWorkspaceRuntime } from '../workspace';
 import {
+  createShaderballGeometry,
   createWorkspaceMaterialPreview,
   type MaterialPreviewMesh,
 } from '../workspace-material-preview';
@@ -14,6 +15,104 @@ import { createEngineWorkspaceTools } from '../workspace-tools';
 import { publishWorkspaceAssets } from './workspace-asset-fixture';
 
 describe('material preview native ownership', () => {
+  it('builds a valid shaderball, switches backdrops, auto-selects checker for glass, and restores camera far', async () => {
+    const shaderball = createShaderballGeometry();
+    expect(shaderball.indices?.length).toBeGreaterThan(100);
+    expect(Array.from(shaderball.attributes.position as Float32Array).every(Number.isFinite)).toBe(
+      true,
+    );
+    expect(Array.from(shaderball.attributes.normal as Float32Array).every(Number.isFinite)).toBe(
+      true,
+    );
+    expect(Array.from(shaderball.attributes.uv as Float32Array).every(Number.isFinite)).toBe(true);
+    expect(Array.from(shaderball.attributes.tangent as Float32Array).every(Number.isFinite)).toBe(
+      true,
+    );
+
+    const assets = new AssetRegistry({});
+    publishWorkspaceAssets(assets, []);
+    const world = new World({ assets });
+    const original = assets.create(createBoxGeometry(2, 2, 2).unwrap()).unwrap();
+    const opaqueMat = assets.create(Materials.standard({ baseColor: [0.6, 0.6, 0.6, 1] })).unwrap();
+    const glassMat = assets
+      .create(Materials.standard({ baseColor: [0.9, 0.95, 1, 1], transmission: 0.92 }))
+      .unwrap();
+    const cameraEntity = world
+      .spawn(
+        { component: Transform, data: { pos: [0, 0, 5] } },
+        { component: Camera, data: { fov: Math.PI / 4, aspect: 1, near: 0.1, far: 7 } },
+      )
+      .unwrap();
+    const entity = world
+      .spawn(
+        { component: Transform, data: { pos: [0, 0, 0] } },
+        { component: MeshFilter, data: { assetHandle: original } },
+        { component: MeshRenderer, data: { materials: [opaqueMat] } },
+      )
+      .unwrap();
+    try {
+      const opaquePreview = await createWorkspaceMaterialPreview({ world, assets }, entity);
+      expect(await opaquePreview.material.get()).toMatchObject({
+        mesh: 'sphere',
+        backdrop: 'grey',
+      });
+      expect(world.get(cameraEntity, Camera).unwrap().far).toBe(7);
+
+      expect(
+        await opaquePreview.material.set({ mesh: 'shaderball', backdrop: 'checker' }),
+      ).toMatchObject({ mesh: 'shaderball', backdrop: 'checker' });
+      expect(world.get(cameraEntity, Camera).unwrap().far).toBeGreaterThanOrEqual(30);
+      expect([...world.query({ with: [MeshRenderer] }).unwrap()].length).toBe(2);
+
+      expect(await opaquePreview.material.set({ backdrop: 'dark' })).toMatchObject({
+        backdrop: 'dark',
+      });
+      expect([...world.query({ with: [MeshRenderer] }).unwrap()].length).toBe(2);
+
+      expect(() => opaquePreview.material.set({ backdrop: 'neon' as never })).toThrow();
+      expect(await opaquePreview.material.set({ backdrop: 'grey' })).toMatchObject({
+        backdrop: 'grey',
+      });
+      expect(world.get(cameraEntity, Camera).unwrap().far).toBe(7);
+      expect([...world.query({ with: [MeshRenderer] }).unwrap()].length).toBe(1);
+      await opaquePreview.close();
+
+      world.set(entity, MeshRenderer, { materials: [glassMat] }).unwrap();
+      const glassPreview = await createWorkspaceMaterialPreview({ world, assets }, entity);
+      expect(await glassPreview.material.get()).toMatchObject({ backdrop: 'checker' });
+      expect(world.get(cameraEntity, Camera).unwrap().far).toBeGreaterThanOrEqual(30);
+      await glassPreview.close();
+      expect(world.get(cameraEntity, Camera).unwrap().far).toBe(7);
+      expect([...world.query({ with: [MeshRenderer] }).unwrap()].length).toBe(1);
+
+      // Camera spawned AFTER createWorkspaceMaterialPreview (matching resource-presentation-source order)
+      // still has its far plane raised lazily so the radius-12 dome is never clipped.
+      world.despawn(cameraEntity).unwrap();
+      const lateGlassPreview = await createWorkspaceMaterialPreview({ world, assets }, entity);
+      const lateCamera = world
+        .spawn(
+          { component: Transform, data: { pos: [0, 0, 4.5] } },
+          { component: Camera, data: { fov: Math.PI / 4, aspect: 1, near: 0.01, far: 7 } },
+        )
+        .unwrap();
+      try {
+        expect(await lateGlassPreview.material.get()).toMatchObject({ backdrop: 'checker' });
+        expect(world.get(lateCamera, Camera).unwrap().far).toBeGreaterThanOrEqual(30);
+        await lateGlassPreview.close();
+        expect(world.get(lateCamera, Camera).unwrap().far).toBe(7);
+      } finally {
+        world.despawn(lateCamera).unwrap();
+      }
+    } finally {
+      world.despawn(entity).unwrap();
+      if (world.get(cameraEntity, Camera).ok) world.despawn(cameraEntity).unwrap();
+      assets.release(original).unwrap();
+      assets.release(opaqueMat).unwrap();
+      assets.release(glassMat).unwrap();
+      assets.dispose();
+    }
+  });
+
   it('switches four real meshes, rotates only the object, restores borrowed bindings and reinstalls', async () => {
     const assets = new AssetRegistry({});
     publishWorkspaceAssets(assets, []);

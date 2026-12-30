@@ -1,15 +1,15 @@
-import {
-  ClusterLodController,
-  isVirtualShadowMapPlanCurrent,
-  resolveClusterLodConfig,
-} from '@forgeax/engine-shader/kernel-srp';
+import { ClusterLodController } from '@forgeax/engine-shader/feature-cluster-lod';
 import {
   normalizeVirtualShadowMapDynamicBudgetOptions,
   type PrepareVirtualShadowMapFrameInput,
   VirtualShadowMapController,
   VsmDeferredBufferRetirementQueue,
   VsmDynamicBudgetFeedbackController,
-} from '@forgeax/engine-shader/srp-vsm';
+} from '@forgeax/engine-shader/feature-vsm';
+import {
+  isVirtualShadowMapPlanCurrent,
+  resolveClusterLodConfig,
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import type { FrameRecorder } from '../command-stream.js';
 import type { KernelAssetApi } from '../contract.js';

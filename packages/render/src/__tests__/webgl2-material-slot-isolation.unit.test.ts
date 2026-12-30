@@ -14,7 +14,7 @@ import {
   ok as kernelOk,
 } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { UNIFORM_PBR_FLAGS_ALL } from '@forgeax/engine-shader/kernel-srp';
+import { UNIFORM_PBR_FLAGS_ALL } from '@forgeax/engine-shader/kernel-frame';
 import { createMaterialPackCooker } from '@forgeax/engine-shader-compiler';
 import type { AssetHandle, MaterialAsset, MeshAsset } from '@forgeax/engine-types';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';

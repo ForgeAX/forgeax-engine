@@ -1,40 +1,22 @@
-// SI-metric (m) & ForgeaX RH Y-up implementation of WaterZone view window & tile grid:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterZoneActor.cpp (lines 94-101, 143-150, 430-433, 864-912)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterViewExtension.cpp (lines 24-29, 403-450, 584-605, 697-700)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterMeshComponent.cpp (lines 22-40, 205-211, 229-246, 589-608)
-// - Engine/Source/Runtime/Core/Public/Math/Box2D.h (IsInside, lines 353-356)
-// - Engine/Source/Runtime/Core/Public/Clang/ClangPlatformMath.h (CeilLogTwo / RoundUpToPowerOfTwo, lines 116-133)
+// WaterZone sliding-window view bounds, hysteresis recentering, and power-of-two tile grid sizing
+// in SI meters and ForgeaX right-handed Y-up (+X right, +Y up, -Z forward).
 
 import type { Vec2, Vec3 } from './contracts.js';
 import type { WaterZoneSnapshot } from './system.js';
 
-/**
- *  WaterZone::LocalTessellationExtent = FVector(51200., 51200., 10000.) cm -> [512, 100, 512] m
- * in ForgeaX RH Y-up (+X right, +Y vertical extent, +Z horizontal) (WaterZoneActor.cpp:101).
- */
+/** Default local tessellation window extent [spanX, spanY, spanZ] in meters. */
 export const WATER_LOCAL_TESSELLATION_EXTENT_M: Vec3 = Object.freeze([512.0, 100.0, 512.0]);
 
-/**
- *  r.Water.WaterMesh.LocalTessellation.UpdateMargin = 15000.0 cm -> 150.0 m
- * (WaterViewExtension.cpp:24-29).
- */
+/** Default recentering hysteresis margin in meters inside the sliding tessellation window. */
 export const WATER_LOCAL_TESSELLATION_UPDATE_MARGIN_M = 150.0;
 
-/**
- *  minimum UpdateExtents floor FVector2D(1., 1.) cm -> 0.01 m to avoid rebuilding every frame
- * when UpdateMargin >= SlidingWindowHalfExtent (WaterViewExtension.cpp:436-437).
- */
+/** Minimum hysteresis box half-extent in meters to prevent per-frame recentering oscillation. */
 export const WATER_LOCAL_TESSELLATION_MIN_UPDATE_EXTENT_M = 0.01;
 
-/**
- *  WaterMesh::TileSize = 2400.0f cm -> 24.0 m (WaterMeshComponent.h:109)
- * and ClampMin = 100.0 cm -> 1.0 m (WaterMeshComponent.h:108).
- */
+/** Default base LOD0 tile width in meters. */
 export const WATER_DEFAULT_TILE_SIZE_M = 24.0;
 
-/**
- *  r.Water.WaterMesh.MaxDimensionInTiles = 256 (WaterMeshComponent.cpp:37-40).
- */
+/** Maximum half-extent tile count along either horizontal axis before coarsening effective tile size. */
 export const WATER_MESH_MAX_DIMENSION_IN_TILES = 256;
 
 export interface WaterZoneBoundsXZ {
@@ -57,32 +39,28 @@ export interface WaterZoneViewWindow {
   readonly viewId: string;
   readonly generation: number;
   readonly localTessellation: boolean;
-  /** Dynamic WaterInfo capture center in world XZ meters (WaterViewExtension.cpp:427, 446). */
+  /** Active WaterInfo capture center in world XZ meters. */
   readonly centerXZ: Vec2;
-  /** Dynamic WaterInfo capture diameter in world XZ meters (WaterZoneActor.cpp:864-875). */
+  /** Active WaterInfo capture span in world XZ meters. */
   readonly extentXZ: Vec2;
-  /** Full WaterZone world XZ diameter (WaterZoneActor.cpp:430-433). */
+  /** Full WaterZone world XZ span in meters. */
   readonly zoneExtentXZ: Vec2;
-  /** Full WaterZone world XZ bounds around Actor location (WaterZoneActor.cpp:143-150). */
+  /** Full WaterZone world XZ bounds around zone origin. */
   readonly zoneBoundsXZ: WaterZoneBoundsXZ;
-  /** Dynamic WaterInfo world XZ bounds around centerXZ (WaterZoneActor.cpp:894-911). */
+  /** Active WaterInfo world XZ bounds around centerXZ. */
   readonly boundsXZ: WaterZoneBoundsXZ;
-  /**
-   * QuadTree grid origin in world XZ meters:
-   * - Local tessellation: identical single-GridSnap center as WaterInfo (WaterViewExtension.cpp:427, 700);
-   * - Global mode: GridSnap(ActorLocation, EffectiveTileSize) (WaterMeshComponent.cpp:205-211).
-   */
+  /** Tile-grid origin in world XZ meters aligned to the snapped grid cell. */
   readonly quadTreeCenterXZ: Vec2;
-  /** Authored world-space LOD0 tile size in meters (WaterMeshComponent.h:109). */
+  /** Authored world-space LOD0 tile size in meters. */
   readonly tileSizeM: number;
-  /** Effective LOD0 tile size after MaxDimensionInTiles bias (WaterMeshComponent.cpp:591-608). */
+  /** Effective LOD0 tile size after maximum tile-dimension capping. */
   readonly effectiveTileSizeM: number;
-  /** Half-extent in tiles [X, Z] passed to WaterQuadTree::InitTree (WaterMeshComponent.cpp:229-246, 608). */
+  /** Half-extent in tiles [X, Z] for the hierarchical tile grid. */
   readonly extentInTilesXZ: readonly [number, number];
-  /** Normalized horizontal Zone basis axes in world XZ (supports rotated WaterZones without 90-deg zero collapse). */
+  /** World-aligned horizontal zone basis axes in XZ. */
   readonly rightAxisXZ: Vec2;
   readonly forwardAxisXZ: Vec2;
-  /** Hysteresis trigger box in world XZ meters when localTessellation is enabled (WaterViewExtension.cpp:437-438). */
+  /** Hysteresis containment box in world XZ meters when localTessellation is enabled. */
   readonly updateBoundsXZ: WaterZoneBoundsXZ | undefined;
 }
 
@@ -90,31 +68,22 @@ function normalizeZero(value: number): number {
   return Object.is(value, -0) ? 0 : value;
 }
 
-/**
- * 1:1 FMath::GridSnap (cubic spline math):
- *   (Grid == 0) ? Location : Floor((Location + Grid / 2) / Grid) * Grid
- */
+/** Snaps a scalar world coordinate to the nearest integer multiple of gridM. */
 export function waterGridSnapM(locationM: number, gridM: number): number {
-  if (!Number.isFinite(locationM) || !Number.isFinite(gridM) || gridM <= 0) {
+  if (!Number.isFinite(locationM) || !Number.isFinite(gridM) || gridM <= 0.0) {
     return normalizeZero(locationM);
   }
   return normalizeZero(Math.floor((locationM + gridM * 0.5) / gridM) * gridM);
 }
 
-/**
- * 1:1 FPlatformMath::CeilLogTwo(uint32 Arg) (ClangPlatformMath.h:116-121, GenericPlatformMath.h:776-781):
- *   Note: CeilLogTwo(0) == 0, CeilLogTwo(1) == 0.
- */
+/** Computes ceil(log2(max(1, trunc(arg)))) for unsigned 32-bit integers. */
 export function waterCeilLogTwoU32(arg: number): number {
-  const truncated = Number.isFinite(arg) && arg > 0 ? Math.trunc(arg) >>> 0 : 0;
+  const truncated = Number.isFinite(arg) && arg > 0.0 ? Math.trunc(arg) >>> 0 : 0;
   const safeArg = truncated === 0 ? 1 : truncated;
   return 32 - Math.clz32((safeArg - 1) >>> 0);
 }
 
-/**
- * 1:1 FMath::RoundUpToPowerOfTwo(uint32 Arg) (ClangPlatformMath.h:130-133):
- *   Implicit C++ float/double -> uint32 truncation followed by (1u << CeilLogTwo(Arg)).
- */
+/** Rounds a non-negative integer value upward to the next power of two. */
 export function waterRoundUpToPowerOfTwoU32(arg: number): number {
   const shift = waterCeilLogTwoU32(arg);
   return shift >= 31 ? 0x80000000 : (1 << shift) >>> 0;
@@ -137,9 +106,8 @@ function normalizeFiniteCoordinate(value: number): number {
 }
 
 /**
- * Extracts world translation, 3D column-norm scales, and horizontal unit axes from a column-major 4x4 matrix.
- * Fixes V3-NEW-11: uses column vector norms hypot(m[0..2]) and hypot(m[8..10]) rather than diagonal m[0], m[10]
- * so a 90-degree Y-rotated WaterZone never collapses its world extent to [0, 0].
+ * Extracts world translation, column-norm axis scales, and world-aligned horizontal basis axes
+ * from a column-major 4x4 transform matrix. Using column norms preserves scale under yaw rotation.
  */
 export function extractWaterZoneScaleAndAxes(
   worldMatrixM: readonly number[],
@@ -161,10 +129,7 @@ export function extractWaterZoneScaleAndAxes(
   const scaleY = normalizePositiveAxisScale(Math.hypot(m4, m5, m6));
   const scaleZ = normalizePositiveAxisScale(Math.hypot(m8, m9, m10));
 
-  //  WaterZoneActor.cpp:143-151 (GetZoneBounds2D), WaterInfoRendering.cpp:324-334 & 562-574
-  // (FLookAtMatrix(..., FVector(0.f, -1.f, 0.f))), WaterMeshComponent.cpp:205-211, and
-  // WaterDataFunctions:32-38 (WaterZoneData): WaterZone bounds, WaterInfo capture, QuadTree,
-  // and UV sampling are strictly world-axis-aligned regardless of WaterZone yaw rotation.
+  // WaterZone capture, tile grid, and WaterInfo UV mapping remain world-axis-aligned in XZ.
   const rightAxisXZ: Vec2 = Object.freeze([1, 0]);
   const forwardAxisXZ: Vec2 = Object.freeze([0, 1]);
 
@@ -180,8 +145,8 @@ export function extractWaterZoneScaleAndAxes(
 }
 
 /**
- * 1:1 WaterMesh::GetExtentInTiles + WaterMesh::Update MaxDimensionInTiles bias
- * (WaterMeshComponent.cpp:229-246, 589-608).
+ * Resolves power-of-two tile grid half-extents and coarsens effective tile size when required
+ * to respect maxDimensionInTiles.
  */
 export function resolveWaterMeshTileGrid(
   dynamicExtentXZ: Vec2,
@@ -195,11 +160,11 @@ export function resolveWaterMeshTileGrid(
   readonly lodCountBiasFactor: number;
 } {
   const tileSizeM =
-    Number.isFinite(rawTileSizeM) && rawTileSizeM > 0
+    Number.isFinite(rawTileSizeM) && rawTileSizeM > 0.0
       ? Math.max(rawTileSizeM, 1e-3)
       : WATER_DEFAULT_TILE_SIZE_M;
-  const halfExtentX = Math.max(0, dynamicExtentXZ[0] * 0.5);
-  const halfExtentZ = Math.max(0, dynamicExtentXZ[1] * 0.5);
+  const halfExtentX = Math.max(0.0, dynamicExtentXZ[0] * 0.5);
+  const halfExtentZ = Math.max(0.0, dynamicExtentXZ[1] * 0.5);
 
   const baseHalfTilesX = Math.max(1, waterRoundUpToPowerOfTwoU32(halfExtentX / tileSizeM));
   const baseHalfTilesZ = Math.max(1, waterRoundUpToPowerOfTwoU32(halfExtentZ / tileSizeM));
@@ -224,9 +189,7 @@ export function resolveWaterMeshTileGrid(
   };
 }
 
-/**
- * 1:1 TBox2<T>::IsInside (Box2D.h:353-356): strict inequality on all 4 edges.
- */
+/** Strict open-interval containment test in world XZ meters. */
 function isPointStrictlyInsideBoundsXZ(pointXZ: Vec2, bounds: WaterZoneBoundsXZ): boolean {
   return (
     pointXZ[0] > bounds.minM[0] &&
@@ -275,8 +238,8 @@ function resolveDynamicViewExtentXZ(
   const localExtentX = asset.waterInfo.localExtentM?.[0] ?? WATER_LOCAL_TESSELLATION_EXTENT_M[0];
   const localExtentZ = asset.waterInfo.localExtentM?.[2] ?? WATER_LOCAL_TESSELLATION_EXTENT_M[2];
   return Object.freeze([
-    Math.max(0, localExtentX * transform.scaleX),
-    Math.max(0, localExtentZ * transform.scaleZ),
+    Math.max(0.0, localExtentX * transform.scaleX),
+    Math.max(0.0, localExtentZ * transform.scaleZ),
   ]);
 }
 
@@ -404,13 +367,11 @@ function buildLocalWaterZoneViewWindow(
   }
 
   const targetXZ = cameraXZ ?? transform.originXZ;
-  // WaterViewExtension.cpp:427: FVector SlidingWindowCenter = ViewLocation.GridSnap(TileSize);
   const slidingCenterXZ: Vec2 = Object.freeze([
     waterGridSnapM(targetXZ[0], grid.tileSizeM),
     waterGridSnapM(targetXZ[1], grid.tileSizeM),
   ]);
 
-  // WaterViewExtension.cpp:436-438: UpdateExtents = Max((0.01, 0.01), SlidingWindowHalfExtent - UpdateMargin)
   const updateHalfX = Math.max(
     WATER_LOCAL_TESSELLATION_MIN_UPDATE_EXTENT_M,
     extentXZ[0] * 0.5 - WATER_LOCAL_TESSELLATION_UPDATE_MARGIN_M,
@@ -451,16 +412,10 @@ function buildLocalWaterZoneViewWindow(
 }
 
 /**
- * Implementation of Water view orchestrator::SetupView + UpdateViewInfo (WaterViewExtension.cpp:403-450, 584-605)
- * and WaterZone::GetDynamicWaterInfoExtent / GetDynamicWaterInfoBounds (WaterZoneActor.cpp:864-912):
- * - When `localTessellation === true`:
- *   - Reuses `previousWindow` without allocating when `generation` and `viewId` match and `cameraXZ` remains
- *     strictly inside `previousWindow.updateBoundsXZ` (`UpdateMargin = 150.0 m`, min extent `0.01 m`);
- *   - Snaps the sliding window center ONCE via `GridSnap(ViewLocation, TileSize)` (eliminates double GridSnap);
- *   - Shares the exact same `centerXZ` with `quadTreeCenterXZ` (`WaterViewExtension.cpp:427, 700`).
- * - When `localTessellation === false`:
- *   - Uses unsnapped `WaterZone->GetActorLocation()` for `centerXZ` (`WaterViewExtension.cpp:446`);
- *   - Uses `GridSnap(ActorLocation, EffectiveTileSize)` for `quadTreeCenterXZ` (`WaterMeshComponent.cpp:205-211`).
+ * Resolves the active WaterInfo and tile-grid window for a WaterZone and observer view:
+ * - In local-tessellation mode, reuses the previous window while the camera stays strictly inside
+ *   its hysteresis update bounds and snaps the sliding center once to tileSizeM.
+ * - In global mode, centers WaterInfo at the zone origin and aligns the tile grid to effectiveTileSizeM.
  */
 export function createWaterZoneViewWindow(
   snapshot: WaterZoneSnapshot,
@@ -472,8 +427,8 @@ export function createWaterZoneViewWindow(
   const { asset, worldMatrixM } = snapshot;
   const transform = extractWaterZoneScaleAndAxes(worldMatrixM);
   const zoneExtentXZ: Vec2 = Object.freeze([
-    Math.max(0, asset.extentM.spanXM * transform.scaleX),
-    Math.max(0, asset.extentM.spanZM * transform.scaleZ),
+    Math.max(0.0, asset.extentM.spanXM * transform.scaleX),
+    Math.max(0.0, asset.extentM.spanZM * transform.scaleZ),
   ]);
   const zoneBoundsXZ = makeBoundsXZ(transform.originXZ, zoneExtentXZ);
   const localTessellation = asset.waterInfo.localTessellation === true;

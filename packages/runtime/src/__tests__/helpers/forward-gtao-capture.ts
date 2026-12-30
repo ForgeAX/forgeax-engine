@@ -590,7 +590,7 @@ export function recordedClusterOwnerWrite(
   transport: 'storage-buffer' | 'cpu-texture',
 ): ForwardGtaoRecordedOwnerWrite {
   const resourceKind = transport === 'storage-buffer' ? 'buffer' : 'texture';
-  const label = transport === 'storage-buffer' ? 'hdrp-light-data' : 'standard-cluster-tables';
+  const label = transport === 'storage-buffer' ? 'clustered-light-data' : 'standard-cluster-tables';
   const namedResources = model.resources.filter((resource) => {
     if (resource.kind !== resourceKind) return false;
     const resLabel = descriptorLabel(resource.descriptor);

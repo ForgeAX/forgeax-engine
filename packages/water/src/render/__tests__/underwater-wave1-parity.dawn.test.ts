@@ -348,10 +348,8 @@ describe('Underwater Wave 1 GPU shader parity & guardrail suite', () => {
       programs.deferredCompactWgsl,
     ]) {
       expect(wgsl).not.toContain('u_view.camera_pos_exposure.y <= slwCausticsWaterLevelY');
-      expect(wgsl).toContain('let _slw_underwater_back = !is_front;');
-      expect(wgsl).toContain(
-        'let _slw_cam_under = SLW_CAMERA_IS_UNDERWATER || _slw_underwater_back;',
-      );
+      expect(wgsl).toContain('let underwaterBack = !isFront;');
+      expect(wgsl).toContain('let camUnder = SLW_CAMERA_IS_UNDERWATER || underwaterBack;');
     }
 
     const testShader = `

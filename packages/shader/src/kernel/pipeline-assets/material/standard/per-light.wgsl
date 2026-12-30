@@ -26,7 +26,14 @@
     if (kind == 0u) {
       l = -light.direction_intensity.xyz;
       spec_l = l;
-      if (__FX_TPL_0__recv_shadow && u_view_skylight.flags.x > 0.5) {__FX_TPL_2__
+#ifdef STD_HAIR_MODEL
+      if (dot(n, l) > 0.0 && recv_shadow && u_view_skylight.flags.x > 0.5) {
+#else
+      if (recv_shadow && u_view_skylight.flags.x > 0.5) {
+#endif
+#ifdef STD_SHADOW_CATCHER
+        min_shadow_vis = min(min_shadow_vis, screen_vis.r);
+#endif
         atten = screen_vis.r;
       }
     } else {
@@ -50,7 +57,10 @@
       if (recv_shadow && atten > 0.0 && i < 64u) {
         let ch = (u_view_skylight.channels[i >> 4u][(i >> 2u) & 3u] >> ((i & 3u) * 8u)) & 0xffu;
         if (ch > 0u) {
-          let p_vis = select(select(screen_vis.r, screen_vis.g, ch == 2u), select(screen_vis.b, screen_vis.a, ch == 4u), ch >= 3u);__FX_TPL_3__
+          let p_vis = select(select(screen_vis.r, screen_vis.g, ch == 2u), select(screen_vis.b, screen_vis.a, ch == 4u), ch >= 3u);
+#ifdef STD_SHADOW_CATCHER
+          min_shadow_vis = min(min_shadow_vis, p_vis);
+#endif
           atten = atten * p_vis;
         }
       }
@@ -58,6 +68,6 @@
     if (atten > 0.0 && light.direction_intensity.w > 0.0) {
       let l_mod = screen_light_modulation(i, light, in.world_pos);
       let radiance = light.color_outer_cos.rgb * light.direction_intensity.w * atten * l_mod;
-__FX_TPL_1__
+STD_PER_LIGHT_DIRECT_STMT
     }
   }

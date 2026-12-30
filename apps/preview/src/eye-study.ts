@@ -85,9 +85,8 @@ export async function prepareEyeStudy(
       },
     })
     .unwrap();
-  const credit = document.createElement('a');
-  credit.href = 'https://github.com/benoit-bossavit/U2Eyes';
-  credit.textContent = 'U2Eyes · Porta et al. · ICCV Workshops 2019 · CC BY-NC-SA 4.0';
+  const credit = document.createElement('span');
+  credit.textContent = 'Eye shading study (local preview)';
   credit.style.cssText =
     'position:fixed;top:12px;left:12px;background:#211c1c;color:white;padding:5px;font:13px system-ui';
   document.body.append(credit);

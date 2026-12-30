@@ -15,7 +15,7 @@ export default defineFeature({
   catalog: 'Auto exposure',
   kind: 'visual',
   summary:
-    'Camera exposureMode = auto meters the same weighted 256-bin GPU histogram with native atomics or fragment integer reductions, then adapts exposure within rangeEv at the given up/down rates. Only completed frames publish history; unavailable capabilities retain the authored fallback.',
+    'Camera exposureMode = auto meters the same weighted 256-bin GPU histogram with native atomics or fragment integer reductions, then adapts exposure within [minBrightness, maxBrightness] at the given up/down rates. Only completed frames publish history; unavailable capabilities retain the authored fallback.',
   expect:
     'ON: the very dimly lit scene is brightened to a normal mid-grey exposure within a second or two. OFF (manual exposure 1): the same scene is almost black.',
   setup({ app, world, frames }) {
@@ -36,7 +36,8 @@ export default defineFeature({
         exposure: 1,
         exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
         compensationEv: 0,
-        rangeEv: [-8, 12],
+        minBrightness: -8,
+        maxBrightness: 12,
         rates: [20, 20],
       },
     });

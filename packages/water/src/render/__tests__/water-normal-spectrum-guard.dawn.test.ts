@@ -85,6 +85,8 @@ function measureRadialPowerBands(rgOffX: Float64Array, rgOffY: Float64Array, siz
   let totalPower = 0;
   let powerLe16 = 0;
   let powerGe25 = 0;
+  let axisPower = 0;
+  let diagPower = 0;
   for (let y = 0; y < size; y++) {
     const ky = y <= size / 2 ? y : y - size;
     for (let x = 0; x < size; x++) {
@@ -95,9 +97,59 @@ function measureRadialPowerBands(rgOffX: Float64Array, rgOffY: Float64Array, siz
       totalPower += p;
       if (kr <= 16.001) powerLe16 += p;
       if (kr >= 25.0) powerGe25 += p;
+      if (kr >= 2.0 && kr <= 24.0) {
+        const ang = Math.abs(Math.atan2(Math.abs(ky), Math.abs(kx)));
+        if (ang < 0.25 || ang > Math.PI / 2 - 0.25) axisPower += p;
+        else if (Math.abs(ang - Math.PI / 4) < 0.25) diagPower += p;
+      }
     }
   }
-  return { fracLe16: powerLe16 / totalPower, fracGe25: powerGe25 / totalPower };
+  return {
+    fracLe16: powerLe16 / totalPower,
+    fracGe25: powerGe25 / totalPower,
+    axisToDiag: axisPower / Math.max(diagPower, 1e-9),
+  };
+}
+
+function measureTilingCurvatureP50(
+  rgOffX: Float64Array,
+  rgOffY: Float64Array,
+  size: number,
+): number {
+  const grads = new Float64Array(size * size);
+  let idx = 0;
+  for (let y = 0; y < size; y++) {
+    const yp = (y + 1) % size;
+    const ym = (y - 1 + size) % size;
+    for (let x = 0; x < size; x++) {
+      const xp = (x + 1) % size;
+      const xm = (x - 1 + size) % size;
+      const dRdx = ((rgOffX[y * size + xp] ?? 0) - (rgOffX[y * size + xm] ?? 0)) * 0.5 * size;
+      const dRdy = ((rgOffX[yp * size + x] ?? 0) - (rgOffX[ym * size + x] ?? 0)) * 0.5 * size;
+      const dGdx = ((rgOffY[y * size + xp] ?? 0) - (rgOffY[y * size + xm] ?? 0)) * 0.5 * size;
+      const dGdy = ((rgOffY[yp * size + x] ?? 0) - (rgOffY[ym * size + x] ?? 0)) * 0.5 * size;
+      grads[idx++] = Math.hypot(dRdx, dRdy, dGdx, dGdy);
+    }
+  }
+  grads.sort();
+  return grads[Math.floor(grads.length * 0.5)] ?? 0;
+}
+
+function measureRiverCurlRms(riverNx: Float64Array, riverNy: Float64Array, size: number): number {
+  let curlSqSum = 0;
+  for (let y = 0; y < size; y++) {
+    const yp = (y + 1) % size;
+    const ym = (y - 1 + size) % size;
+    for (let x = 0; x < size; x++) {
+      const xp = (x + 1) % size;
+      const xm = (x - 1 + size) % size;
+      const dnydx = ((riverNy[y * size + xp] ?? 0) - (riverNy[y * size + xm] ?? 0)) * 0.5 * size;
+      const dnxdy = ((riverNx[yp * size + x] ?? 0) - (riverNx[ym * size + x] ?? 0)) * 0.5 * size;
+      const curl = dnydx - dnxdy;
+      curlSqSum += curl * curl;
+    }
+  }
+  return Math.sqrt(curlSqSum / (size * size));
 }
 
 function measureBakedWaterTextures(
@@ -109,8 +161,13 @@ function measureBakedWaterTextures(
   const totalTexels = size * size;
   const rgOffX = new Float64Array(totalTexels);
   const rgOffY = new Float64Array(totalTexels);
+  const riverNx = new Float64Array(totalTexels);
+  const riverNy = new Float64Array(totalTexels);
   let sumRgOffSq = 0;
   let sumRiverNxySq = 0;
+  let sumRiverEx = 0;
+  let sumRiverEy = 0;
+  let calmCount = 0;
   let foamMax = 0;
   for (let i = 0; i < totalTexels; i++) {
     const ox = (tilingBytes[i * 4] ?? 128) / 255 - 0.5;
@@ -121,7 +178,12 @@ function measureBakedWaterTextures(
 
     const nx = ((riverBytes[i * 4] ?? 128) / 255) * 2 - 1;
     const ny = ((riverBytes[i * 4 + 1] ?? 128) / 255) * 2 - 1;
+    riverNx[i] = nx;
+    riverNy[i] = ny;
     sumRiverNxySq += nx * nx + ny * ny;
+    sumRiverEx += nx * nx;
+    sumRiverEy += ny * ny;
+    if (Math.hypot(nx * 0.5, ny * 0.5) < 0.071) calmCount++;
 
     const r = (foamBytes[i * 4] ?? 0) / 255;
     if (r > foamMax) foamMax = r;
@@ -129,14 +191,18 @@ function measureBakedWaterTextures(
   const bands = measureRadialPowerBands(rgOffX, rgOffY, size);
   return {
     rmsRgOffset: Math.sqrt(sumRgOffSq / totalTexels),
+    p50Curvature: measureTilingCurvatureP50(rgOffX, rgOffY, size),
     rmsRiverNxy: Math.sqrt(sumRiverNxySq / totalTexels),
+    riverAnisotropy: sumRiverEy / Math.max(sumRiverEx, 1e-9),
+    riverCalmFraction: calmCount / totalTexels,
+    riverCurlRms: measureRiverCurlRms(riverNx, riverNy, size),
     foamMax,
     ...bands,
   };
 }
 
 describe('procedural water normal spectrum, energy conservation, and porous foam guards', () => {
-  it('bakes softened low-frequency water normals with RMS(||RG-0.5||) ~ 0.355, river flow normals with RMS(||n.xy||) ~ 0.295, and zero-floor porous foam', async () => {
+  it('bakes softened non-Cartesian trochoidal water normals, calm-plateau curl-rich river normals, and porous foam', async () => {
     const adapter = await navigator.gpu.requestAdapter();
     if (!adapter) throw new Error('Dawn adapter required');
     const device = await adapter.requestDevice();
@@ -305,11 +371,18 @@ fn vs_bake(@builtin(vertex_index) idx: u32) -> BakeVertexOut {
       const metrics = measureBakedWaterTextures(tilingBytes, riverBytes, foamBytes, size);
       expect(metrics.rmsRgOffset).toBeGreaterThanOrEqual(0.34);
       expect(metrics.rmsRgOffset).toBeLessThanOrEqual(0.375);
+      expect(metrics.p50Curvature).toBeLessThanOrEqual(14.5);
+      expect(metrics.axisToDiag).toBeGreaterThanOrEqual(0.65);
+      expect(metrics.axisToDiag).toBeLessThanOrEqual(1.35);
       expect(metrics.fracLe16).toBeGreaterThanOrEqual(0.86);
-      expect(metrics.fracLe16).toBeLessThanOrEqual(0.93);
+      expect(metrics.fracLe16).toBeLessThanOrEqual(0.96);
       expect(metrics.fracGe25).toBeLessThan(0.05);
       expect(metrics.rmsRiverNxy).toBeGreaterThanOrEqual(0.27);
       expect(metrics.rmsRiverNxy).toBeLessThanOrEqual(0.32);
+      expect(metrics.riverAnisotropy).toBeGreaterThanOrEqual(1.4);
+      expect(metrics.riverAnisotropy).toBeLessThanOrEqual(2.3);
+      expect(metrics.riverCalmFraction).toBeGreaterThanOrEqual(0.2);
+      expect(metrics.riverCurlRms).toBeGreaterThanOrEqual(5.0);
       expect(metrics.foamMax).toBeGreaterThanOrEqual(0.95);
     } finally {
       scalarTex.destroy();

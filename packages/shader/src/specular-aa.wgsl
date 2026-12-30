@@ -4,7 +4,7 @@
 // normals; a GGX lobe narrower than that range turns into a sub-pixel
 // highlight that point sampling misses or pops between pixels. Widening the
 // lobe by the pixel's normal spread keeps the highlight's energy on screen and
-// stable under motion. The measure is three.js getGeometryRoughness (UE's
+// stable under motion. The measure is three.js getGeometryRoughness (
 // NormalCurvatureToRoughness and Tokuyoshi-Kaplanyan filter the same screen
 // derivatives); half its weight is the strength that stays closer to an 8x
 // supersampled reference on well-resolved curvature than no filtering, while
@@ -13,7 +13,7 @@
 // The interpolated normal alone misses detail the material adds per pixel: a
 // normal map or a procedural normal (rain ripples) on a flat receiver has zero
 // geometric spread, so a glossy lobe under a punctual light turns single
-// pixels into fireflies hundreds of times brighter than their neighbours. UE's
+// pixels into fireflies hundreds of times brighter than their neighbours.
 // NormalCurvatureToRoughness measures the final pixel normal for that reason;
 // the shading normal's spread is folded in the same way.
 

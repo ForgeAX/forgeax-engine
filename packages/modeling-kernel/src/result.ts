@@ -16,19 +16,23 @@ export const KERNEL_ERROR_CODES = [
   'kernel-capability-unavailable',
   'kernel-internal',
   'kernel-op-no-effect',
+  'kernel-partial',
+  'kernel-solver-diverged',
 ] as const;
 
 export class KernelError extends Error {
   readonly code: KernelErrorCode;
   readonly field: string;
   readonly reason: string;
-  readonly detail?: Readonly<Record<string, number>>;
+  readonly detail?: Readonly<Record<string, unknown>>;
+  readonly hint?: string;
 
   constructor(
     code: KernelErrorCode,
     field: string,
     reason: string,
-    detail?: Readonly<Record<string, number>>,
+    detail?: Readonly<Record<string, unknown>>,
+    hint?: string,
   ) {
     super(`[KernelError ${code}] ${field}: ${reason}`);
     this.name = 'KernelError';
@@ -36,6 +40,7 @@ export class KernelError extends Error {
     this.field = field;
     this.reason = reason;
     if (detail !== undefined) this.detail = detail;
+    if (hint !== undefined && hint.length > 0) this.hint = hint;
   }
 }
 

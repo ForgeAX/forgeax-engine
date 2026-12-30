@@ -25,6 +25,7 @@ use crate::ops::path_extrude::{
     SharedVerticesMode,
 };
 use crate::ops::primitives::mark_role;
+use crate::ops::soft::OpBudget;
 
 const MAX_STRANDS: usize = 512;
 const MAX_REPORTED: usize = 32;
@@ -99,6 +100,31 @@ pub fn exec_strands(
     faces: &[i32],
     options: &StrandsOptions,
 ) -> OpPacketResult {
+    exec_strands_with_budget(mesh, faces, options, &OpBudget::default())
+}
+
+/// Non-destructive `strands` leaving `mesh` untouched for branching or on failure.
+pub fn exec_strands_copy(
+    mesh: &EditMesh,
+    faces: &[i32],
+    options: &StrandsOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, OpReportPacket), OpError> {
+    let mut copy = mesh.clone();
+    let report = exec_strands_with_budget(&mut copy, faces, options, budget)?;
+    Ok((copy, report))
+}
+
+/// Budgeted, cancellable `strands` with pre-allocation face-budget check and atomic rollback.
+pub fn exec_strands_with_budget(
+    mesh: &mut EditMesh,
+    faces: &[i32],
+    options: &StrandsOptions,
+    budget: &OpBudget<'_>,
+) -> OpPacketResult {
+    let map_kerr = |e: crate::error::KernelError| OpError::new(e.code.to_modeling_code(), e.reason);
+    budget.validate("strands").map_err(map_kerr)?;
+    budget.check_cancel("strands").map_err(map_kerr)?;
     if faces.is_empty() {
         return Err(OpError::new(
             "model-selection-empty",
@@ -150,6 +176,18 @@ pub fn exec_strands(
             "path is two or more [x, y, z] points",
         ));
     }
+    // Pre-allocation face budget guard before cloning or extruding strands.
+    let path_spans = options.path.len().saturating_sub(1);
+    let est_added = count
+        .saturating_mul(root_faces)
+        .saturating_mul(path_spans.saturating_mul(4).saturating_add(1));
+    budget
+        .check_faces("strands", mesh.face_count().saturating_add(est_added))
+        .map_err(map_kerr)?;
+    let mut work_spent = 0.0f64;
+    budget
+        .spend_work(&mut work_spent, "strands", est_added)
+        .map_err(map_kerr)?;
 
     if !options.comb[0].is_finite()
         || !options.comb[1].is_finite()
@@ -351,8 +389,11 @@ pub fn exec_strands(
     let mut report = OpReportPacket::new();
     let mut strand_faces: Vec<Vec<i32>> = Vec::with_capacity(groups.len());
     let mut comb_degenerate = 0usize;
+    let backup = mesh.clone();
 
+    let grow_result: Result<(), OpError> = (|| {
     for (i, rg) in groups.iter().enumerate() {
+        budget.check_cancel("strands").map_err(map_kerr)?;
         let normal = rg.normal;
         let center = rg.center;
         let a = ((random() * 2.0 - 1.0) * turn * PI) / 180.0;
@@ -457,6 +498,16 @@ pub fn exec_strands(
         report.add_role("strand", grown.walls.len() as u32);
         report.add_role("tip", grown.top.len() as u32);
     }
+    Ok(())
+    })();
+    if let Err(err) = grow_result {
+        *mesh = backup;
+        return Err(err);
+    }
+    budget.check_cancel("strands").map_err(|e| {
+        *mesh = backup;
+        map_kerr(e)
+    })?;
 
     if short > 0 {
         report.push_diag(

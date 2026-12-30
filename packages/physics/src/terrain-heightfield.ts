@@ -1,9 +1,15 @@
-import { Disabled, type EntityHandle, type World } from '@forgeax/engine-ecs';
-import { createStateProjection } from '@forgeax/engine-ecs/projection';
+import {
+  type Component,
+  type ComponentSchema,
+  Disabled,
+  type EntityHandle,
+  type World,
+} from '@forgeax/engine-ecs';
+import { createStateProjection, type StateProjection } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
-import { Terrain, terrainTranslationValid } from '@forgeax/engine-terrain';
-import type { TerrainAsset, TerrainError } from '@forgeax/engine-types';
+import type { AssetHandle, TerrainAsset, TerrainError } from '@forgeax/engine-types';
+import { terrainTranslationValid } from '@forgeax/engine-types/internal/terrain-bounds';
 import { RigidBody, RigidBodyTypeValue } from './components.js';
 
 export interface TerrainColliderOwner {
@@ -12,35 +18,81 @@ export interface TerrainColliderOwner {
   remove(entity: EntityHandle): void;
 }
 
+type TerrainComponentRef = Component<string, ComponentSchema>;
+
+function failTerrainPose(field: string, expected: string): never {
+  throw {
+    code: 'terrain-pose-unsupported',
+    expected,
+    hint: 'use a fixed Terrain with a static RigidBody and supported pose',
+    detail: { field },
+  } satisfies TerrainError;
+}
+
+function validateTerrainAssetHandle(
+  world: World,
+  rigidBodyType: number,
+  assetHandle: AssetHandle<'terrain', TerrainAsset>,
+  worldMatrix: Float32Array,
+): number {
+  if (rigidBodyType !== RigidBodyTypeValue.static) {
+    failTerrainPose('RigidBody', 'static terrain physics');
+  }
+  const assets = world.assets ?? failTerrainPose('asset', 'a loaded TerrainAsset');
+  const asset = assets.read<'terrain', TerrainAsset>(assetHandle).unwrap();
+  if (asset.kind !== 'terrain') failTerrainPose('asset', 'a loaded TerrainAsset');
+  if (!terrainTranslationValid(asset, worldMatrix)) {
+    failTerrainPose('Transform', 'finite world bounds, identity rotation and unit scale');
+  }
+  return Number(assetHandle);
+}
+
+function hasTerrainSyncPrerequisites(world: World): boolean {
+  return (
+    world.components.resolve('Transform') !== undefined &&
+    world.components.resolve('GlobalTransform') !== undefined
+  );
+}
+
+function hasNoTerrainWritesYet(world: World, terrainComponent: TerrainComponentRef): boolean {
+  const reader = world[worldRead];
+  return reader !== undefined && reader.getComponentEpoch(terrainComponent) === 0;
+}
+
 /** Lifecycle/pose work is driven only by the existing ECS mutation projection. */
 export function createTerrainHeightfieldSync(
   world: World,
   owner: TerrainColliderOwner,
 ): () => void {
-  const projection = createStateProjection(
-    world,
-    [Terrain, RigidBody, Transform, GlobalTransform, Disabled],
-    [Terrain],
-  );
-  const accepted = new Map<number, EntityHandle>();
-  const createQuery = () =>
-    world.query({ read: [Terrain, RigidBody, Transform, GlobalTransform] }).unwrap();
+  const buildProjection = (terrain: TerrainComponentRef): StateProjection =>
+    createStateProjection(
+      world,
+      [terrain, RigidBody, Transform, GlobalTransform, Disabled],
+      [terrain],
+    );
+  const createQuery = (terrain: TerrainComponentRef) =>
+    world.query({ read: [terrain, RigidBody, Transform, GlobalTransform] }).unwrap();
+
+  let terrainComponent = world.components.resolve('Terrain') as TerrainComponentRef | undefined;
+  let projection = terrainComponent === undefined ? undefined : buildProjection(terrainComponent);
   let query: ReturnType<typeof createQuery> | undefined;
+  const accepted = new Map<number, EntityHandle>();
+
   return () => {
-    const registered =
-      world.components.resolve('Terrain') !== undefined &&
-      world.components.resolve('Transform') !== undefined &&
-      world.components.resolve('GlobalTransform') !== undefined;
-    if (accepted.size === 0) {
-      if (!registered) return;
-      const reader = world[worldRead];
-      if (reader !== undefined && reader.getComponentEpoch(Terrain) === 0) return;
+    const resolvedTerrain = world.components.resolve('Terrain') as TerrainComponentRef | undefined;
+    if (resolvedTerrain !== undefined && terrainComponent === undefined) {
+      terrainComponent = resolvedTerrain;
+      projection = buildProjection(terrainComponent);
     }
-    if (registered && query === undefined) query = createQuery();
+    const registered = resolvedTerrain !== undefined && hasTerrainSyncPrerequisites(world);
+    if (accepted.size === 0) {
+      if (!registered || terrainComponent === undefined) return;
+      if (hasNoTerrainWritesYet(world, terrainComponent)) return;
+    }
+    if (terrainComponent === undefined || projection === undefined) return;
+    if (registered && query === undefined) query = createQuery(terrainComponent);
     const batch = projection.read();
-    const indices = batch.indices;
-    for (let i = 0; i < indices.length; i++) {
-      const index = indices[i] as number;
+    for (const index of batch.indices) {
       const entity = projection.entity(index);
       const previous = accepted.get(index);
       const row = entity === undefined || !registered ? undefined : query?.at(entity);
@@ -49,23 +101,13 @@ export function createTerrainHeightfieldSync(
         accepted.delete(index);
       }
       if (row === undefined) continue;
-      const fail = (field: string, expected: string): never => {
-        throw {
-          code: 'terrain-pose-unsupported',
-          expected,
-          hint: 'use a fixed Terrain with a static RigidBody and supported pose',
-          detail: { field },
-        } satisfies TerrainError;
-      };
-      if (row.get(RigidBody).type !== RigidBodyTypeValue.static)
-        fail('RigidBody', 'static terrain physics');
-      const handle = row.get(Terrain).asset;
-      const assets = world.assets ?? fail('asset', 'a loaded TerrainAsset');
-      const asset = assets.read<'terrain', TerrainAsset>(handle).unwrap();
-      if (asset.kind !== 'terrain') fail('asset', 'a loaded TerrainAsset');
-      if (!terrainTranslationValid(asset, row.get(GlobalTransform).world))
-        fail('Transform', 'finite world bounds, identity rotation and unit scale');
-      owner.replace(row.entity, Number(handle));
+      const assetHandle = validateTerrainAssetHandle(
+        world,
+        row.get(RigidBody).type,
+        row.get(terrainComponent).asset as AssetHandle<'terrain', TerrainAsset>,
+        row.get(GlobalTransform).world,
+      );
+      owner.replace(row.entity, assetHandle);
       accepted.set(index, row.entity);
     }
     batch.accept();

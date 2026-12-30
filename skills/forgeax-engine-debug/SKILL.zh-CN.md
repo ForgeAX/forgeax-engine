@@ -1,12 +1,12 @@
 # forgeax-engine-debug 中文参考
 
-### TSR 检查
+### TemporalUpscaler 检查
 
 | 路径 | 复现命令 | 核查内容 |
 |:--|:--|:--|
-| 浏览器渲染器 | `pnpm ci:focus --kind browser --select packages/runtime/src/__tests__/tsr-renderer.browser.test.ts` | 分别核对前向和延迟路径各 60 帧的完成回执和回放。 |
-| 渲染 Worker | `pnpm ci:focus --kind browser --select packages/app/__tests__/render-worker-tsr.browser.test.ts` | 在独立进程逐帧对照本地与 Worker 的五帧 HDR。排查关闭失败前，先核实提交、完成和缓冲归还次数。 |
-| 运动方向与遮挡解除 | `FORGEAX_CI_CORE_VALIDATION=1 node scripts/ci/local-gpu-lease.mjs --timeout-ms 230000 -- pnpm exec vitest run --config config/vitest.dawn.config.ts --project dawn --maxWorkers=1 packages/render/src/__tests__/tsr-feedback.dawn.test.ts` | 在 `[tsr-feedback-ci-ledger]` 中核对计算与光栅各自的完成帧数、读回次数和 CI 中的受测提交。 |
+| 浏览器渲染器 | `pnpm ci:focus --kind browser --select packages/runtime/src/__tests__/temporal-upscaler-renderer.browser.test.ts` | 分别核对前向和延迟路径各 60 帧的完成回执和回放。 |
+| 渲染 Worker | `pnpm ci:focus --kind browser --select packages/app/__tests__/render-worker-temporal-upscaler.browser.test.ts` | 在独立进程逐帧对照本地与 Worker 的五帧 HDR。排查关闭失败前，先核实提交、完成和缓冲归还次数。 |
+| 运动方向与遮挡解除 | `FORGEAX_CI_CORE_VALIDATION=1 node scripts/ci/local-gpu-lease.mjs --timeout-ms 230000 -- pnpm exec vitest run --config config/vitest.dawn.config.ts --project dawn --maxWorkers=1 packages/render/src/__tests__/temporal-upscaler-feedback.dawn.test.ts` | 在 `[temporal-upscaler-feedback-ci-ledger]` 中核对计算与光栅各自的完成帧数、读回次数和 CI 中的受测提交。 |
 
 ### 其他故障排查
 
@@ -133,7 +133,7 @@ Dawn 普遍慢比 CPUmodel/native binary/driver/pressure+quota，label/count 非
 
 missingdeclarationpreflight 看 JS 是否 clear dist/bundleentrydecl；共 tsup：tsc 全 declaration，JS 保留成功后仅 pruneobsoleteJS，不在 preflight 掩缺/加 timeout。actualconfig 复现丢、保留及 cachehit。Naga/compiler unit/type/6exactpublicationregistryJSON/runtime-publication.unit Focuspackageonly（rawWASM 不需 profile），source-row-transaction/nativeNode 保；fullShader/realconsumer 仍 Engine。compile 贵仅 exactsource 的 definition-independentNagaimportIR 复用 registrationprefix，changed suffix 重建保留 contiguousspan，不填 hole 替，optionconflict/fresh entry/autobinding/conditionalfallback 保。compose→reflection 重复 parse 仅 exactWGSLcheckedwriterownedIR 转交，portable normalize 后独立 reparse/validate/fullbufferABI；boundedoneshotwitness，changed fresh，publicphase/opaqueowner/renderentry/reflection 保。
 
-TSRfixture 共享与 temporalscale 独立的8xrasterreference，其 history/frame/motionstop/capture/pixel 保；inputtimeDevKit 真实 Unlitbox/browser 不无关 lights，改后实际 native Browser。unbudgeted12Waterappsize 诊断已 manifest 明确退，不为 missinginformational 重 build；packagesize/threshold/appacceptance 保。standalonecoldsourceFocus 同 capacitypreflight、heap headroom/4cap/小 explicit/原 deadline，留2worker889.57样本，新 default 完整 owner 验证非扩900。
+TemporalUpscaler fixture 共享与 temporalscale 独立的8xrasterreference，其 history/frame/motionstop/capture/pixel 保；inputtimeDevKit 真实 Unlitbox/browser 不无关 lights，改后实际 native Browser。unbudgeted12Waterappsize 诊断已 manifest 明确退，不为 missinginformational 重 build；packagesize/threshold/appacceptance 保。standalonecoldsourceFocus 同 capacitypreflight、heap headroom/4cap/小 explicit/原 deadline，留2worker889.57样本，新 default 完整 owner 验证非扩900。
 
 44046829101 coldglTF transmissionphysical、importedScriptableStandard、materialcook/GBuffer/static switch/pool 文件进原 Compiler/Packexclusive、历史 label 保/selfproducepackageonly；glTF 原 serialpublication 不新 coldchild，所有 case/portable/instrument/30-60-90-120s 保，4coverage+aggregate fresh。coldcoverageFocus 从 canonicalgroup 明确 prereq，DFG/Surface 自己产不先 unusedBASEPOINT，其余 Engine；instrumentbudget/test 保，cancelprepare 非 accept。
 
@@ -431,7 +431,7 @@ GI load 使用共享 ray budget 与较小 two-level multi-view grid；edit/rebui
 
 Dawn 时长须区分 static setup 与 temporal acceptance。未改 material/color fixture 复用 render-quality.json 的 static frame count；Surface optical/MSAA、Forward/Deferred parity、clipping、lighting-channel baseline、material MRT、framebuffer preparation 共用该预算。shadow-field 比较共用 map size 并保留不同 half/twice-size pair、全部十二断言、fresh host、varied/held pixel control。保留 cube-face completion、recovery window、pixel/replay falsifier。Lens sample 显式六帧并保持 composition window，维持 60 帧 fixture lifetime；convergence、async readiness、canonical 60 帧 smoke 不变。
 
-移除无成本界的 report-only GPU benchmark。GI 诊断与 pass-presence 通过 `renderer.inspect().gi` 与 `host.getFeatureDiagnostics().gi` 检查，保留逐帧 absence、数值阈值、replay、falsifier。Direct-light regression 与 HDRP producer 范围独立：pnpm test:dawn 拥有 regression，required color-lighting metrics 拥有与 Browser URP 联合的四份 native capture。producer 失败执行 `FORGEAX_DAWN_PARTITION_SCOPE=producer node scripts/ci/run-direct-light-dawn.mjs`，每份 live capture 直接复用于 artifact 检查，不重渲染。
+移除无成本界的 report-only GPU benchmark。GI 诊断与 pass-presence 通过 `renderer.inspect().gi` 与 `host.getFeatureDiagnostics().gi` 检查，保留逐帧 absence、数值阈值、replay、falsifier。Direct-light regression 与 Deferred producer 范围独立：pnpm test:dawn 拥有 regression，required color-lighting metrics 拥有与 Browser Forward 联合的四份 native capture。producer 失败执行 `FORGEAX_DAWN_PARTITION_SCOPE=producer node scripts/ci/run-direct-light-dawn.mjs`，每份 live capture 直接复用于 artifact 检查，不重渲染。
 
 Mesh interchange 保留不同 format/material/camera/skin route；重复 OBJ/GLB 性能 sample 归 opt-in fidelity benchmark。可选 Mesh、lighting-channel/GI、Wave 1 capture 仅失败上传；成功查看 check log，不能将可选 artifact 缺席视为缺验收，required producer artifact/receipt 仍必需。
 

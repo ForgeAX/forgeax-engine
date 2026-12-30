@@ -1,7 +1,7 @@
 import type {
   KernelStandardCameraInput,
   KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   addForwardDirectionalShadowRouteAPass,
   addForwardScreenData,
@@ -53,7 +53,7 @@ import {
   WGSL_FORWARD_SCREEN_DATA_BASEPASS_HELPERS,
   WGSL_FORWARD_SCREEN_SHADOW_RECEIVER,
   WGSL_FORWARD_SHADOW_PROJECTION,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it, vi } from 'vitest';
 import type { KernelAssetApi, KernelShaderProgramDesc, KernelTextureDesc } from '../contract.js';
 import { TEXTURE_FORMAT_RGBA32_FLOAT, TEXTURE_FORMAT_RGBA32_UINT } from '../dynamic-texture.js';
@@ -618,14 +618,14 @@ describe('Route A — 880B ScreenToShadow Layout, spotAtlasTile 0..3 Indexing, V
     expect(linearizeReverseZDepth(1.0, 1.0, 50.0, true)).toBeCloseTo(1.0, 6);
     expect(linearizeReverseZDepth(0.0, 1.0, 50.0, true)).toBeCloseTo(50.0, 6);
 
-    // UE view-size fade curve
+    // view-size fade curve
     expect(shadowViewFade(5, 'point')).toBe(0);
     expect(shadowViewFade(100, 'point')).toBe(1);
     expect(shadowViewFade(20, 'spot')).toBeGreaterThan(0);
     expect(shadowViewFade(20, 'spot')).toBeLessThan(1);
   });
 
-  it('enforces punctual discard, writeMask, Reverse-Z depth bounds, inline HDRP SSAO, and projectionPcf in WGSL & graph passes', () => {
+  it('enforces punctual discard, writeMask, Reverse-Z depth bounds, inline Screen SSAO, and projectionPcf in WGSL & graph passes', () => {
     expect(selectDirectionalDepthCompare(false)).toBe('less-equal');
     expect(selectDirectionalDepthCompare(true)).toBe('always');
     expect(selectDirectionalWriteMask('r8unorm')).toBe(0x1);

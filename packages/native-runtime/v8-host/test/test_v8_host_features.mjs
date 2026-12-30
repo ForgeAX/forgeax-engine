@@ -61,7 +61,7 @@ async function run() {
   // 4. Transferable ArrayBuffer + SharedArrayBuffer Atomics + Blob URL Worker
   const workerCode = `
     self.onmessage = (ev) => {
-      const { sab, transferred } = ev.data;
+      const { sab, transferred, nativeBytes } = ev.data;
       const i32 = new Int32Array(sab);
       Atomics.add(i32, 0, 7);
       const u8 = new Uint8Array(transferred);
@@ -69,9 +69,9 @@ async function run() {
       for (let i = 0; i < u8.length; i++) checksum += u8[i];
       const replyBuf = new ArrayBuffer(4);
       new Uint8Array(replyBuf).set([1, 2, 3, 4]);
-      self.postMessage({ checksum, replyBuf }, [replyBuf]);
+      self.postMessage({ checksum, replyBuf, nativeBytes }, [replyBuf, nativeBytes]);
       // Verify replyBuf was detached in worker after transfer
-      if (replyBuf.byteLength !== 0) throw new Error('worker replyBuf not detached');
+      if (replyBuf.byteLength !== 0 || nativeBytes.byteLength !== 0) throw new Error('worker replyBuf not detached');
     };
   `;
   const blobUrl = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }));
@@ -84,18 +84,22 @@ async function run() {
   const txBuf = new ArrayBuffer(8);
   new Uint8Array(txBuf).set([1, 2, 3, 4, 5, 6, 7, 8]); // sum = 36
 
+  // Transfer a Rust-owned backing store through a second isolate and back.
+  const nativeBytes = __forgeaxNative.ioGzipCompress(new Uint8Array(txBuf)).buffer;
   const workerResult = await new Promise((resolve, reject) => {
     worker.onmessage = (ev) => resolve(ev.data);
     worker.onerror = (ev) => reject(new Error(ev.message || 'worker error'));
-    worker.postMessage({ sab, transferred: txBuf }, [txBuf]);
+    worker.postMessage({ sab, transferred: txBuf, nativeBytes }, [txBuf, nativeBytes]);
     // Sender ArrayBuffer MUST be detached immediately after transfer!
-    if (txBuf.byteLength !== 0) {
-      reject(new Error(`Expected detached ArrayBuffer (byteLength=0), got ${txBuf.byteLength}`));
+    if (txBuf.byteLength !== 0 || nativeBytes.byteLength !== 0) {
+      reject(new Error(`Expected detached buffers, got ${txBuf.byteLength} and ${nativeBytes.byteLength}`));
     }
   });
   worker.terminate();
   URL.revokeObjectURL(blobUrl);
 
+  const decoded = __forgeaxNative.ioGzipDecompress(new Uint8Array(workerResult.nativeBytes));
+  assert(decoded.join(',') === '1,2,3,4,5,6,7,8', 'native bytes lost after Worker termination');
   const sabAfter = Atomics.load(sabView, 0);
   const replyBytes = Array.from(new Uint8Array(workerResult.replyBuf));
   assert(sabAfter === 42, `SharedArrayBuffer expected 42, got ${sabAfter}`);
@@ -105,14 +109,14 @@ async function run() {
     `[FEAT 4/6 PASS] Transferable ArrayBuffer (detached=0B, checksum=36) + SharedArrayBuffer Atomics (35+7=${sabAfter}) + Blob URL Worker`,
   );
 
-  // 5. External BackingStore memory stress (100x readbacks + GC stability)
+  // 5. Repeated external backing store readbacks
   const c = __forgeaxNative.canvas2dCreate(128, 128);
   for (let i = 0; i < 64; i++) {
     const px = __forgeaxNative.canvas2dGetImageData(c, 0, 0, 128, 128);
     assert(px.byteLength === 128 * 128 * 4, 'unexpected pixel len');
   }
   __forgeaxNative.canvas2dDispose(c);
-  console.log('[FEAT 5/6 PASS] 64x external BackingStore zero-copy allocations + symmetric release accounting');
+  console.log('[FEAT 5/6 PASS] 64 native backing store readbacks');
 
   // 6. Web Streams (ReadableStream / WritableStream / TransformStream) + Blob.stream() + Response(stream) + Layer 1 gzip
   const payloadText = 'ForgeAX Zero-Node Web Streams + Gzip roundtrip! '.repeat(64);

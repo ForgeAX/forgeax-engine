@@ -1,6 +1,4 @@
 
-__FX_TPL_0__
-
 struct ScreenParameters {
   size : vec4<u32>,
   enabled : vec4<u32>,

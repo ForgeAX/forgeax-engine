@@ -82,3 +82,47 @@ it('keeps a structured build throw structured across the isolated worker', async
     detail: { sourceKey: 'material/rockLight', suggestedSourceKey: 'material/rock-light' },
   });
 });
+
+it('preserves declaration.error when a live parameter Pack uses a non-literal packageId', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pack-live-declaration-error-'));
+  const source = join(root, 'dynamic-id.pack.ts');
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  await writeFile(
+    source,
+    `export default {
+  schemaVersion: '2.0.0',
+  packageId: new Uint8Array(16).fill(9),
+  parameters: [
+    { name: 'lensRoughness', type: 'f32', default: 0.2, apply: { asset: 'material/lens', path: ['values', 'roughness'] } },
+  ],
+  build() { return { ok: true, value: {} }; },
+};`,
+  );
+  const loaded = await loadScriptablePack(source);
+  expect(loaded.ok).toBe(false);
+  if (loaded.ok) return;
+  expect(JSON.stringify(loaded.error)).toContain('expected export default definePack');
+  const sourceWithDefinePack = join(root, 'non-literal-pkg.pack.ts');
+  await writeFile(
+    sourceWithDefinePack,
+    `const PKG_ID = '01900000-0000-7000-8000-000000000099';
+const definePack = (x) => x;
+const definePackageId = (id) => new Uint8Array(16).fill(9);
+export default definePack({
+  schemaVersion: '2.0.0',
+  packageId: definePackageId(PKG_ID),
+  parameters: [
+    { name: 'lensRoughness', type: 'f32', default: 0.2, apply: { asset: 'material/lens', path: ['values', 'roughness'] } },
+  ],
+  build() { return { ok: true, value: {} }; },
+});`,
+  );
+  const loadedDefine = await loadScriptablePack(sourceWithDefinePack);
+  expect(loadedDefine.ok).toBe(false);
+  if (loadedDefine.ok) return;
+  expect(loadedDefine.error.code).toBe('pack-source-mutation-unsupported');
+  expect(JSON.stringify(loadedDefine.error)).toContain('computed values cannot be edited');
+  expect(JSON.stringify(loadedDefine.error)).not.toContain(
+    'live parameters require an isolated literal declaration',
+  );
+});

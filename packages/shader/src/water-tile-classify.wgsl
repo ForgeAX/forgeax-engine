@@ -1,6 +1,5 @@
-// UE 5.8 SingleLayerWaterComposite.usf:283-387 & SingleLayerWaterRendering.cpp:1578-1660
 // 8x8 Single-Layer Water GBuffer tile classification for indirect tiled Water HZB SSR dispatch.
-// Matches waterTiledPixel unpacking in ssr-trace.wgsl:289-292: (tileX & 0xffffu) | ((tileY & 0xffffu) << 16u).
+// Matches waterTiledPixel unpacking in ssr-trace.wgsl: (tileX & 0xffffu) | ((tileY & 0xffffu) << 16u).
 
 const SLW_TILE_SIZE_XY : u32 = 8u;
 const SLW_TILE_THREAD_COUNT : u32 = 64u;

@@ -17,13 +17,17 @@ import {
   type PrimitiveTopology,
 } from '@forgeax/modeling-kernel/geometry';
 import {
-  ensureModelingKernelSolidWasm,
-  getLoadedModelingKernelTier,
-  loadModelingKernelSolid,
-  type ModelingKernelCoreWasmExports,
+  ensureModelingKernelWasm,
+  type KernelErrorCode,
+  type ModelingKernelPolyWasmExports,
   readSolidKernelError,
+  readSolidOpDiagnostics,
   SOLID_DIR,
-} from '@forgeax/modeling-kernel/wasm/solid';
+  SOLID_EXPORT_FLAG_HAS_BEVEL_BORROW,
+  SOLID_EXPORT_FLAG_HAS_SHARP_ANGLE,
+  SOLID_EXPORT_FLAG_SPLIT_SEAMS,
+} from '@forgeax/modeling-kernel/wasm/auto';
+import { type CatmullRomParametrization, sampleCatmullRomPoints } from '../curve';
 import { cos, hypot3, sin } from '../dmath';
 import {
   ModelingError,
@@ -36,9 +40,13 @@ import type {
   FaceDir,
   LoadModelingOptions,
   SolidAabb,
+  SolidClearanceCheck,
+  SolidDiagnostic,
   SolidInspection,
   SolidMeshExportOptions,
   SolidNormalMode,
+  SolidSpatialRelation,
+  SolidVolumeUnavailableReason,
   Vec2,
   Vec3,
 } from './types';
@@ -52,16 +60,29 @@ export const DEFAULT_ALMOST_TOUCH_RANGE: readonly [number, number] = [1e-4, 0.01
 export const DEFAULT_TOLERANCE = 1e-6;
 
 const DEG_TO_RAD = Math.PI / 180;
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+let cachedTextEncoder: TextEncoder | undefined;
+let cachedTextDecoder: TextDecoder | undefined;
 
-const CORE_UNAVAILABLE_HINT =
-  'call await loadModeling() before running composable Solid operations in browser or Worker code (use loadModelingFull() from @forgeax/engine/modeling/edit only for legacy model()/NURBS/bake)';
+function getTextEncoder(): TextEncoder {
+  cachedTextEncoder ??= new TextEncoder();
+  return cachedTextEncoder;
+}
 
-/** Load lean `modeling_kernel_core.wasm` on demand for composable `Solid` ops (0 B `modeling_kernel.wasm`). */
+function getTextDecoder(): TextDecoder {
+  cachedTextDecoder ??= new TextDecoder();
+  return cachedTextDecoder;
+}
+
+const KERNEL_UNAVAILABLE_HINT =
+  'call await loadModeling() before running composable Solid operations in browser or Worker code (or loadModelingKernelPoly() from @forgeax/engine/modeling/edit for the slim runtime-poly contract)';
+
+/** Load the unified `modeling_kernel.wasm` carrier on demand (shared with `loadModelingFull()`). */
 export async function loadModeling(_options: LoadModelingOptions = {}): Promise<void> {
   try {
-    await loadModelingKernelSolid();
+    // Dynamic import keeps `new URL('./modeling_kernel.wasm', import.meta.url)` out of Vite's
+    // static transform graph when callers only import zero-WASM helpers like createRibbonGeometry.
+    const { loadModelingKernel } = await import('@forgeax/modeling-kernel/wasm');
+    await loadModelingKernel();
   } catch (cause) {
     throw wrapLoaderError(cause);
   }
@@ -77,36 +98,25 @@ function wrapLoaderError(cause: unknown): ModelingError {
     { cause: message },
     isHandleBusy
       ? 'dispose active handles (exit modelingScope) before switching WASM tiers'
-      : CORE_UNAVAILABLE_HINT,
+      : KERNEL_UNAVAILABLE_HINT,
   );
 }
 
-/** Resolve the active `runtime-core` solid WASM exports or return a truthful structured error. */
-export function requireSolidWasm(): Result<ModelingKernelCoreWasmExports, ModelingError> {
-  const active = ensureModelingKernelSolidWasm();
+/** Resolve the active unified modeling WASM exports (full or slim poly) or return a structured error. */
+export function requireSolidWasm(): Result<ModelingKernelPolyWasmExports, ModelingError> {
+  const active = ensureModelingKernelWasm();
   if (active !== undefined) return ok(active);
-  const tier = getLoadedModelingKernelTier();
-  if (tier !== undefined) {
-    return err(
-      modelingError(
-        'model-capability-unavailable',
-        `composable Solid API requires the 'core' modeling WASM tier alongside '${tier}'`,
-        { field: 'tier', activeTier: tier },
-        `call await loadModeling() to load modeling_kernel_core.wasm alongside the active '${tier}' tier (no unload required)`,
-      ),
-    );
-  }
   return err(
     modelingError(
       'model-capability-unavailable',
-      'solid modeling WASM kernel is not initialized',
+      'modeling WASM kernel is not initialized',
       { field: 'wasm' },
-      CORE_UNAVAILABLE_HINT,
+      KERNEL_UNAVAILABLE_HINT,
     ),
   );
 }
 
-const KERNEL_CODE_MAP: Readonly<Record<string, ModelingErrorCode>> = {
+const KERNEL_CODE_MAP: Readonly<Record<KernelErrorCode, ModelingErrorCode>> = {
   'kernel-invalid-argument': 'model-invalid-argument',
   'kernel-invalid-value': 'model-invalid-argument',
   'kernel-invalid-handle': 'model-precondition',
@@ -117,13 +127,47 @@ const KERNEL_CODE_MAP: Readonly<Record<string, ModelingErrorCode>> = {
   'kernel-work-budget': 'model-work-budget',
   'kernel-cancelled': 'model-cancelled',
   'kernel-capability-unavailable': 'model-capability-unavailable',
+  'kernel-partial': 'model-partial',
+  'kernel-solver-diverged': 'model-solver-diverged',
   'kernel-internal': 'model-internal',
   'kernel-op-no-effect': 'model-op-no-effect',
 };
 
-/** Translate the last `runtime-core` kernel error and site tuple into a structured `ModelingError`. */
+const SCOPE_ERROR_SENTINEL = 0xffff_ffff;
+
+/**
+ * Execute a single synchronous WASM allocation call with an explicit owner scope ID.
+ * Restores the previous override immediately so interleaved async or nested scopes
+ * never misattribute handles to the global LIFO stack top.
+ */
+export function withOwnerScope<T>(
+  wasm: ModelingKernelPolyWasmExports,
+  scopeId: number,
+  op: string,
+  opIndex: number,
+  fn: () => T,
+): Result<T, ModelingError> {
+  const prev = wasm.mk_solid_scope_select(scopeId) >>> 0;
+  if (prev === SCOPE_ERROR_SENTINEL) {
+    return err(readSolidError(wasm, op, opIndex));
+  }
+  try {
+    return ok(fn());
+  } finally {
+    wasm.mk_solid_scope_select(prev);
+  }
+}
+
+/** Read structured diagnostics produced by the most recent modeling operation. */
+export function readSolidDiagnostics(
+  wasm: ModelingKernelPolyWasmExports,
+): readonly SolidDiagnostic[] | undefined {
+  return readSolidOpDiagnostics(wasm);
+}
+
+/** Translate the last kernel error, detail JSON, hint, and site tuple into a `ModelingError`. */
 export function readSolidError(
-  wasm: ModelingKernelCoreWasmExports,
+  wasm: ModelingKernelPolyWasmExports,
   op: string,
   opIndex: number,
   label?: string,
@@ -131,7 +175,7 @@ export function readSolidError(
   hint?: string,
 ): ModelingError {
   const kerr = readSolidKernelError(wasm);
-  const code = KERNEL_CODE_MAP[kerr.code] ?? 'model-internal';
+  const code = KERNEL_CODE_MAP[kerr.code];
   const detail: ModelingErrorDetail = {
     site: label === undefined ? { op, opIndex } : { op, opIndex, label },
     field: kerr.field,
@@ -139,7 +183,7 @@ export function readSolidError(
     ...(kerr.detail === undefined ? {} : kerr.detail),
     ...(extraDetail === undefined ? {} : extraDetail),
   };
-  return modelingError(code, kerr.reason, detail, hint);
+  return modelingError(code, kerr.reason, detail, hint ?? kerr.hint);
 }
 
 export function dirBit(dir: FaceDir): number {
@@ -184,22 +228,16 @@ export function regionModeId(region: 'merged' | 'perFace' | 'perIsland' | undefi
 }
 
 export function normalModeId(mode: SolidNormalMode | undefined): number {
-  return mode === 'flat' ? 0 : mode === 'smooth' ? 1 : 2;
-}
-
-export function mergeMaterialSlots(lists: readonly (readonly string[])[]): readonly string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const list of lists) {
-    for (const name of list) {
-      if (!seen.has(name)) {
-        seen.add(name);
-        out.push(name);
-      }
-    }
+  switch (mode) {
+    case 'flat':
+      return 0;
+    case 'smooth':
+      return 1;
+    case 'autoSmooth':
+      return 3;
+    default:
+      return 2;
   }
-  if (out.length === 0) out.push('Default');
-  return Object.freeze(out);
 }
 
 /**
@@ -207,7 +245,7 @@ export function mergeMaterialSlots(lists: readonly (readonly string[])[]): reado
  * Always call once before creating all typed-array views for a single FFI call so
  * memory growth never detaches an earlier pointer.
  */
-export function scratchAlloc(wasm: ModelingKernelCoreWasmExports, byteLength: number): number {
+export function scratchAlloc(wasm: ModelingKernelPolyWasmExports, byteLength: number): number {
   const safe = Math.max(8, (byteLength + 7) & ~7);
   return (wasm.mk_scratch_ensure(safe) + 7) & ~7;
 }
@@ -233,24 +271,41 @@ export function eulerDegToQuat(rot?: Vec3): readonly [number, number, number, nu
 }
 
 /** Unit quaternion `[qx, qy, qz, qw]` rotating `+Z` onto unit direction `dir`. */
-export function quatFromZTo(dir: Axis | Vec3): readonly [number, number, number, number] {
-  if (dir === 'z') return [0, 0, 0, 1];
-  if (dir === 'x') return eulerDegToQuat([0, 90, 0]);
-  if (dir === 'y') return eulerDegToQuat([-90, 0, 0]);
+export function quatFromZTo(
+  dir: Axis | Vec3,
+): Result<readonly [number, number, number, number], ModelingError> {
+  if (dir === 'z') return ok([0, 0, 0, 1] as const);
+  if (dir === 'x') return ok(eulerDegToQuat([0, 90, 0]));
+  if (dir === 'y') return ok(eulerDegToQuat([-90, 0, 0]));
+  if (!isFiniteVec3(dir)) {
+    return err(
+      modelingError('model-invalid-argument', 'axis direction must be a finite 3D vector', {
+        field: 'axis',
+        axis: dir,
+      }),
+    );
+  }
   const len = hypot3(dir[0], dir[1], dir[2]);
-  if (!(len > 1e-12) || !Number.isFinite(len)) return [0, 0, 0, 1];
+  if (!(len > 1e-12) || !Number.isFinite(len)) {
+    return err(
+      modelingError('model-invalid-argument', 'axis direction must be non-zero', {
+        field: 'axis',
+        axis: dir,
+      }),
+    );
+  }
   const tx = dir[0] / len;
   const ty = dir[1] / len;
   const tz = dir[2] / len;
   const dotZ = tz;
-  if (dotZ > 1 - 1e-12) return [0, 0, 0, 1];
-  if (dotZ < -1 + 1e-12) return [0, 1, 0, 0];
+  if (dotZ > 1 - 1e-12) return ok([0, 0, 0, 1] as const);
+  if (dotZ < -1 + 1e-12) return ok([0, 1, 0, 0] as const);
   // cross([0,0,1], [tx,ty,tz]) = [-ty, tx, 0]
   const qx = -ty;
   const qy = tx;
   const qw = 1 + dotZ;
   const qlen = hypot3(qx, qy, qw);
-  return [qx / qlen, qy / qlen, 0, qw / qlen];
+  return ok([qx / qlen, qy / qlen, 0, qw / qlen] as const);
 }
 
 export function mulQuat(
@@ -306,50 +361,31 @@ export function isVec3Array(value: Vec3 | readonly Vec3[]): value is readonly Ve
 }
 
 export function encodeUtf8ToScratch(
-  wasm: ModelingKernelCoreWasmExports,
+  wasm: ModelingKernelPolyWasmExports,
   text: string,
 ): { readonly ptr: number; readonly len: number } {
-  const encoded = textEncoder.encode(text);
+  const encoded = getTextEncoder().encode(text);
   const ptr = scratchAlloc(wasm, encoded.byteLength);
   new Uint8Array(wasm.memory.buffer, ptr, encoded.byteLength).set(encoded);
   return { ptr, len: encoded.byteLength };
 }
 
-/** Deterministic uniform Catmull-Rom spline sampling (`segments` samples per span). */
+/** Catmull-Rom spline sampling delegating to `curve.ts` (explicit `'centripetal'` or `'uniform'`). */
 export function sampleCatmullRom(
   points: readonly Vec3[],
   closed: boolean,
   segments: number,
-): Vec3[] {
-  const n = points.length;
-  if (n < 2) return [...points];
-  const spans = closed ? n : n - 1;
-  const segs = Math.max(1, Math.round(segments));
-  const at = (i: number): Vec3 => {
-    const idx = closed ? ((i % n) + n) % n : Math.max(0, Math.min(n - 1, i));
-    return points[idx] ?? [0, 0, 0];
-  };
-  const out: Vec3[] = [];
-  for (let s = 0; s < spans; s++) {
-    const p0 = at(s - 1);
-    const p1 = at(s);
-    const p2 = at(s + 1);
-    const p3 = at(s + 2);
-    const steps = s === spans - 1 && !closed ? segs + 1 : segs;
-    for (let k = 0; k < steps; k++) {
-      const t = k / segs;
-      const t2 = t * t;
-      const t3 = t2 * t;
-      const pt = (c: 0 | 1 | 2): number =>
-        0.5 *
-        (2 * p1[c] +
-          (-p0[c] + p2[c]) * t +
-          (2 * p0[c] - 5 * p1[c] + 4 * p2[c] - p3[c]) * t2 +
-          (-p0[c] + 3 * p1[c] - 3 * p2[c] + p3[c]) * t3);
-      out.push([pt(0), pt(1), pt(2)]);
-    }
+  parametrization: CatmullRomParametrization = 'centripetal',
+): Result<readonly Vec3[], ModelingError> {
+  if (points.length < 2) {
+    return ok(Object.freeze(points.map((p) => Object.freeze([p[0], p[1], p[2]] as const))));
   }
-  return out;
+  return sampleCatmullRomPoints(
+    points.map((p) => [p[0], p[1], p[2]] as [number, number, number]),
+    closed,
+    segments,
+    parametrization,
+  );
 }
 
 export function isFiniteVec2(p: Vec2): boolean {
@@ -369,34 +405,83 @@ export function makeAabb(min: Vec3, max: Vec3): SolidAabb {
   });
 }
 
-/** Run `mk_solid_inspect` directly against Rust without allocating extra handles. */
-export function runInspect(
-  wasm: ModelingKernelCoreWasmExports,
+/** Read live-face material slot names directly from Rust (matches exporter slot ordering). */
+export function readSolidMaterials(
+  wasm: ModelingKernelPolyWasmExports,
   handle: bigint,
-  materialSlots: readonly string[],
+  opIndex: number,
+): Result<readonly string[], ModelingError> {
+  const metaPtr = scratchAlloc(wasm, 12);
+  if (wasm.mk_solid_materials(handle, metaPtr) !== 0) {
+    return err(readSolidError(wasm, 'inspect', opIndex));
+  }
+  const meta = new Uint32Array(wasm.memory.buffer, metaPtr, 3);
+  const ptr = meta[0] as number;
+  const byteLen = meta[1] as number;
+  const count = meta[2] as number;
+  if (count === 0 || byteLen === 0) return ok(Object.freeze([]));
+  const bytes = new Uint8Array(wasm.memory.buffer, ptr, byteLen).slice();
+  const view = new DataView(bytes.buffer);
+  const names: string[] = [];
+  let offset = 0;
+  for (let i = 0; i < count && offset + 4 <= byteLen; i++) {
+    const len = view.getUint32(offset, true);
+    offset += 4;
+    names.push(getTextDecoder().decode(bytes.subarray(offset, offset + len)));
+    offset += len;
+  }
+  return ok(Object.freeze(names));
+}
+
+const VOLUME_UNAVAILABLE_REASONS: Readonly<Record<number, SolidVolumeUnavailableReason>> = {
+  1: 'open-shell',
+  2: 'non-manifold',
+  3: 'degenerate-faces',
+  4: 'non-positive-volume',
+  5: 'non-finite-volume',
+};
+
+const SPATIAL_RELATIONS: Readonly<Record<number, SolidSpatialRelation>> = {
+  1: 'disjoint',
+  2: 'penetrating',
+  3: 'touching',
+  4: 'contained',
+};
+
+/** Run `mk_solid_inspect`, `mk_solid_inspect_flags`, and `mk_solid_materials` directly against Rust without TS shadow state. */
+export function runInspect(
+  wasm: ModelingKernelPolyWasmExports,
+  handle: bigint,
   opIndex: number,
 ): Result<SolidInspection, ModelingError> {
   // 10 f64 (80 bytes) + 8 u32 (32 bytes) = 112 bytes
   const base = scratchAlloc(wasm, 112);
   const rc = wasm.mk_solid_inspect(handle, base, base + 80);
   if (rc !== 0) return err(readSolidError(wasm, 'inspect', opIndex));
+  const flags = wasm.mk_solid_inspect_flags(handle);
+  if (flags < 0) return err(readSolidError(wasm, 'inspect', opIndex));
   const f64 = new Float64Array(wasm.memory.buffer, base, 10);
   const u32 = new Uint32Array(wasm.memory.buffer, base + 80, 8);
   const min: Vec3 = [f64[0] as number, f64[1] as number, f64[2] as number];
   const max: Vec3 = [f64[3] as number, f64[4] as number, f64[5] as number];
+  const mats = readSolidMaterials(wasm, handle, opIndex);
+  if (!mats.ok) return mats;
+  const reason = VOLUME_UNAVAILABLE_REASONS[(flags >>> 8) & 0xf];
   return ok(
     Object.freeze({
       vertices: u32[0] as number,
       edges: u32[1] as number,
       triangles: u32[2] as number,
       faces: u32[3] as number,
-      watertight: (u32[4] as number) !== 0,
-      manifold: (u32[5] as number) !== 0,
+      watertight: (flags & 1) !== 0,
+      manifold: (flags & 2) !== 0,
+      validSolid: (flags & 4) !== 0,
       degenerateCount: u32[6] as number,
       eulerChar: (u32[7] as number) | 0,
       volume: f64[6] as number,
-      centroid: [f64[7] as number, f64[8] as number, f64[9] as number] as const,
-      materials: Object.freeze([...materialSlots]),
+      ...(reason === undefined ? {} : { volumeUnavailableReason: reason }),
+      areaCentroid: [f64[7] as number, f64[8] as number, f64[9] as number] as const,
+      materials: mats.value,
       bounds: makeAabb(min, max),
     }),
   );
@@ -404,47 +489,33 @@ export function runInspect(
 
 /** Run `mk_solid_clearance` directly against Rust. */
 export function runClearance(
-  wasm: ModelingKernelCoreWasmExports,
+  wasm: ModelingKernelPolyWasmExports,
   aH: bigint,
   bH: bigint,
   opIndex: number,
-): Result<
-  {
-    readonly distance: number;
-    readonly penetrating: boolean;
-    readonly pointA: Vec3;
-    readonly pointB: Vec3;
-  },
-  ModelingError
-> {
+): Result<SolidClearanceCheck, ModelingError> {
   const base = scratchAlloc(wasm, 7 * 8);
   const rc = wasm.mk_solid_clearance(aH, bH, base);
   if (rc < 0) return err(readSolidError(wasm, 'clearance', opIndex));
+  const relation = SPATIAL_RELATIONS[rc];
+  if (relation === undefined) {
+    return err(
+      modelingError('model-internal', `unknown spatial relation code ${rc}`, {
+        site: { op: 'clearance', opIndex },
+        statusCode: rc,
+      }),
+    );
+  }
   const f64 = new Float64Array(wasm.memory.buffer, base, 7);
   return ok(
     Object.freeze({
+      relation,
       distance: f64[0] as number,
-      penetrating: rc === 2,
+      penetrating: relation === 'penetrating',
       pointA: [f64[1] as number, f64[2] as number, f64[3] as number] as const,
       pointB: [f64[4] as number, f64[5] as number, f64[6] as number] as const,
     }),
   );
-}
-
-function formatByteLength(fmt: AttributeFormat): number {
-  switch (fmt) {
-    case 'unorm8x4':
-    case 'uint32':
-      return 4;
-    case 'float32x2':
-    case 'uint16x4':
-    case 'unorm16x4':
-      return 8;
-    case 'float32x3':
-      return 12;
-    case 'float32x4':
-      return 16;
-  }
 }
 
 /**
@@ -453,56 +524,35 @@ function formatByteLength(fmt: AttributeFormat): number {
  * and `mesh.attributes.uv` can never diverge.
  */
 function readMeshLayout(
-  wasm: ModelingKernelCoreWasmExports,
+  wasm: ModelingKernelPolyWasmExports,
   handle: bigint,
   metaPtr: number,
-): {
-  readonly layout: Array<{ readonly key: AttributeKey; readonly format: AttributeFormat }>;
-  readonly uvByteOffset: number;
-} {
+): readonly { readonly key: AttributeKey; readonly format: AttributeFormat }[] {
   const layoutLen = wasm.mk_mesh_built_layout_len(handle);
   const layout: Array<{ readonly key: AttributeKey; readonly format: AttributeFormat }> = [];
-  let uvByteOffset = -1;
-  let runningOffset = 0;
   for (let i = 0; i < layoutLen; i++) {
     wasm.mk_mesh_built_layout_entry(handle, i, metaPtr);
     const m = new Uint32Array(wasm.memory.buffer, metaPtr, 2);
     const key = CANONICAL_ATTRIBUTE_KEYS[m[0] as number] as AttributeKey;
     const format = ATTRIBUTE_FORMATS[m[1] as number] as AttributeFormat;
-    if (key === 'uv' && format === 'float32x2') uvByteOffset = runningOffset;
-    runningOffset += formatByteLength(format);
     layout.push({ key, format });
   }
-  return { layout, uvByteOffset };
+  return layout;
 }
 
 function readMeshAttributes(
-  wasm: ModelingKernelCoreWasmExports,
+  wasm: ModelingKernelPolyWasmExports,
   handle: bigint,
   metaPtr: number,
   storage: 'interleaved' | 'separate',
-  vertexCount: number,
-  arrayStride: number,
   channelCount: number,
-  vertices: Float32Array,
   layout: readonly { readonly key: AttributeKey; readonly format: AttributeFormat }[],
-  uvByteOffset: number,
-  boxUvScale: number,
 ): VertexAttributeMap {
   const attributes: VertexAttributeMap = {};
   if (storage === 'interleaved') {
     const empty = new ArrayBuffer(0);
     for (const entry of layout) {
       Reflect.set(attributes, entry.key, new (formatArrayCtor(entry.format))(empty));
-    }
-    if (boxUvScale !== 1 && uvByteOffset >= 0 && arrayStride > 0) {
-      const strideF = arrayStride / 4;
-      const uvF = uvByteOffset / 4;
-      for (let v = 0; v < vertexCount; v++) {
-        const base = v * strideF + uvF;
-        vertices[base] = (vertices[base] as number) * boxUvScale;
-        vertices[base + 1] = (vertices[base + 1] as number) * boxUvScale;
-      }
     }
     return attributes;
   }
@@ -513,16 +563,13 @@ function readMeshAttributes(
     const format = ATTRIBUTE_FORMATS[m[1] as number] as AttributeFormat;
     const copied = new Uint8Array(wasm.memory.buffer, m[2] as number, m[3] as number).slice();
     const view = new (formatArrayCtor(format))(copied.buffer);
-    if (boxUvScale !== 1 && key === 'uv' && view instanceof Float32Array) {
-      for (let k = 0; k < view.length; k++) view[k] = (view[k] as number) * boxUvScale;
-    }
     Reflect.set(attributes, key, view);
   }
   return attributes;
 }
 
 function readMeshSubmeshesAndSlots(
-  wasm: ModelingKernelCoreWasmExports,
+  wasm: ModelingKernelPolyWasmExports,
   handle: bigint,
   metaPtr: number,
   submeshCount: number,
@@ -558,7 +605,7 @@ function readMeshSubmeshesAndSlots(
           'model-precondition',
           `material slot ${i} name must be readable from Rust kernel`,
           { site: { op: 'toMeshAsset', opIndex }, slotIndex: i },
-          'rebuild modeling_kernel_core.wasm or ensure material slots are compacted before export',
+          'rebuild modeling_kernel.wasm or ensure material slots are compacted before export',
         ),
       );
     }
@@ -566,13 +613,13 @@ function readMeshSubmeshesAndSlots(
     const ptr = m[0] as number;
     const len = m[1] as number;
     const nameBytes = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-    materialSlots.push(Object.freeze({ slotName: textDecoder.decode(nameBytes) }));
+    materialSlots.push(Object.freeze({ slotName: getTextDecoder().decode(nameBytes) }));
   }
   return ok({ submeshes: Object.freeze(submeshes), materialSlots: Object.freeze(materialSlots) });
 }
 
 function readMeshIndices(
-  wasm: ModelingKernelCoreWasmExports,
+  wasm: ModelingKernelPolyWasmExports,
   indexKind: number,
   indexPtr: number,
   indexCount: number,
@@ -582,19 +629,56 @@ function readMeshIndices(
   return undefined;
 }
 
+function encodeExportArgs(
+  opts: SolidMeshExportOptions,
+  opIndex: number,
+): Result<
+  {
+    readonly modeId: number;
+    readonly sharpAngleDeg: number;
+    readonly bevelBorrowDeg: number;
+    readonly flags: number;
+  },
+  ModelingError
+> {
+  const modeId = normalModeId(opts.normals);
+  if (modeId === 3 && opts.sharpAngleDeg === undefined) {
+    return err(
+      modelingError(
+        'model-invalid-argument',
+        'autoSmooth requires an explicit sharpAngleDeg in [0, 180]',
+        { site: { op: 'toMeshAsset', opIndex }, field: 'sharpAngleDeg' },
+      ),
+    );
+  }
+  let flags = 0;
+  if (opts.split === 'seams') flags |= SOLID_EXPORT_FLAG_SPLIT_SEAMS;
+  if (opts.sharpAngleDeg !== undefined && modeId !== 3) flags |= SOLID_EXPORT_FLAG_HAS_SHARP_ANGLE;
+  if (opts.bevelBorrowDeg !== undefined) flags |= SOLID_EXPORT_FLAG_HAS_BEVEL_BORROW;
+  return ok({
+    modeId,
+    sharpAngleDeg: opts.sharpAngleDeg ?? Number.NaN,
+    bevelBorrowDeg: opts.bevelBorrowDeg ?? Number.NaN,
+    flags,
+  });
+}
+
 export function exportSolidToMeshAsset(
-  wasm: ModelingKernelCoreWasmExports,
+  wasm: ModelingKernelPolyWasmExports,
   handle: bigint,
-  boxUvScale: number,
   opts: SolidMeshExportOptions,
   opIndex: number,
 ): Result<MeshAsset, ModelingError> {
   const storage = opts.storage ?? 'interleaved';
-  const rc = wasm.mk_solid_export_render(
+  const args = encodeExportArgs(opts, opIndex);
+  if (!args.ok) return args;
+  const rc = wasm.mk_solid_export_render_ext(
     handle,
     storage === 'interleaved' ? 1 : 0,
-    normalModeId(opts.normals),
-    opts.sharpAngleDeg ?? DEFAULT_SHARP_ANGLE_DEG,
+    args.value.modeId,
+    args.value.sharpAngleDeg,
+    args.value.bevelBorrowDeg,
+    args.value.flags,
   );
   if (rc !== 0) return err(readSolidError(wasm, 'toMeshAsset', opIndex));
 
@@ -604,8 +688,6 @@ export function exportSolidToMeshAsset(
     return err(readSolidError(wasm, 'toMeshAsset', opIndex));
   }
   const metaU32 = new Uint32Array(wasm.memory.buffer, metaPtr, 16);
-  const vertexCount = metaU32[0] as number;
-  const arrayStride = metaU32[1] as number;
   const interleavedPtr = metaU32[3] as number;
   const interleavedBytes = metaU32[4] as number;
   const indexKind = metaU32[5] as number;
@@ -624,20 +706,8 @@ export function exportSolidToMeshAsset(
         )
       : new Float32Array(0);
   const indices = readMeshIndices(wasm, indexKind, indexPtr, indexCount);
-  const { layout, uvByteOffset } = readMeshLayout(wasm, handle, metaPtr);
-  const attributes = readMeshAttributes(
-    wasm,
-    handle,
-    metaPtr,
-    storage,
-    vertexCount,
-    arrayStride,
-    channelCount,
-    vertices,
-    layout,
-    uvByteOffset,
-    boxUvScale,
-  );
+  const layout = readMeshLayout(wasm, handle, metaPtr);
+  const attributes = readMeshAttributes(wasm, handle, metaPtr, storage, channelCount, layout);
   const slotsRes = readMeshSubmeshesAndSlots(wasm, handle, metaPtr, submeshCount, opIndex);
   if (!slotsRes.ok) return slotsRes;
   const { submeshes, materialSlots } = slotsRes.value;

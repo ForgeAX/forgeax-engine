@@ -281,7 +281,7 @@ fn shadeDeferredSurface(in : FullscreenOutput, surface : DeferredSurface, enviro
       {
         var receiverNormal = decodeStandardReceiverNormal(receiver.x);
         // A back-lit thin surface receives through its opposite face (Forward
-        // and Unreal TwoSidedBxDF flip the shadow receiver normal the same way).
+        // and standard two-sided foliage BTDF flip the shadow receiver normal the same way).
         receiverNormal = select(receiverNormal, -receiverNormal,
           transmits && dot(receiverNormal, -view.lightDir) < 0.0);
         shadow = evalDirectionalShadowFactorAtPixel(select(receiverNormal, normal, view.splitPlanes[0].w > 0.5 || (compact && receiver.x == 0u)),

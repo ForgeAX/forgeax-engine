@@ -4,11 +4,11 @@ import {
   buildGtaoHorizonWgsl,
   type GtaoNormalEncoding,
   gtaoNormalEncodingCode,
-  HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL,
-  HDRP_SSAO_DEPTH_CALC_MSAA_WGSL,
-  HDRP_SSAO_DEPTH_CALC_WGSL,
+  SCREEN_GTAO_NORMAL_RASTER_WGSL,
+  SSAO_DEPTH_CALC_MSAA_WGSL,
+  SSAO_DEPTH_CALC_WGSL,
   WGSL_KERNEL_SSAO_FULL_DEPTH,
-} from '@forgeax/engine-shader/srp-gtao';
+} from '@forgeax/engine-shader/feature-gtao';
 import { describe, expect, it } from 'vitest';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import {
@@ -222,7 +222,7 @@ describe('GTAO normal encoding unpack and independent radius/thickness gating', 
     expect(maxHaloDiff).toBeLessThanOrEqual(3);
   });
 
-  it('reconstructs GTAO and SSAO view positions via CPU-precomputed UE-style params at texel centers with >=1px step floor', () => {
+  it('reconstructs GTAO and SSAO view positions via CPU-precomputed params at texel centers with >=1px step floor', () => {
     for (const msaa of [false, true]) {
       const wgsl = buildGtaoHorizonWgsl(msaa);
       expect(wgsl).toContain('inv_device_z_to_view_z: vec4<f32>');
@@ -238,7 +238,7 @@ describe('GTAO normal encoding unpack and independent radius/thickness gating', 
       expect(wgsl).not.toContain('reconstruct_view_pos(uv1, d1)');
       expect(wgsl).not.toContain('reconstruct_view_pos(uv2, d2)');
     }
-    for (const ssao of [HDRP_SSAO_DEPTH_CALC_WGSL, HDRP_SSAO_DEPTH_CALC_MSAA_WGSL]) {
+    for (const ssao of [SSAO_DEPTH_CALC_WGSL, SSAO_DEPTH_CALC_MSAA_WGSL]) {
       expect(ssao).toContain('let position = aoViewPosition(gtaoTexelUv(pixel), depth);');
       expect(ssao).toContain(
         'let snappedUv = (vec2<f32>(samplePixel) + 0.5) / vec2<f32>(dimensions);',
@@ -253,7 +253,7 @@ describe('GTAO normal encoding unpack and independent radius/thickness gating', 
       'if (any(suv < vec2<f32>(0.0)) || any(suv >= vec2<f32>(1.0)))',
     );
     expect(WGSL_KERNEL_SSAO_FULL_DEPTH).toContain('if (all(spx == px))');
-    expect(HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL).toContain(
+    expect(SCREEN_GTAO_NORMAL_RASTER_WGSL).toContain(
       'let centerUv = (vec2f(pixel) + 0.5) / vec2f(sceneSize);',
     );
   });
@@ -468,7 +468,7 @@ describe('GTAO normal encoding unpack and independent radius/thickness gating', 
     }
   });
 
-  it('fixes GTAO horizon tangent-plane init, prior-horizon falloff, depth-aware bilateral upsample, and UE5 AOMultiBounce', async () => {
+  it('fixes GTAO horizon tangent-plane init, prior-horizon falloff, depth-aware bilateral upsample, and AOMultiBounce', async () => {
     // 1. Horizon shader contracts: normalized ortho_dir, tangent-plane lower bounds, prior-horizon falloff, 128px cap
     for (const msaa of [false, true]) {
       const hWgsl = buildGtaoHorizonWgsl(msaa);
@@ -491,7 +491,7 @@ describe('GTAO normal encoding unpack and independent radius/thickness gating', 
       );
     }
 
-    // 2. Analytic UE 5.x / Jimenez 2016 AOMultiBounce boundary & chromatic saturation invariants
+    // 2. Analytic.x / Jimenez 2016 AOMultiBounce boundary & chromatic saturation invariants
     const multiBounce = (ao: number, albedo: readonly [number, number, number]) => {
       const x = Math.max(0, Math.min(1, ao));
       return albedo.map((c) => {
@@ -615,7 +615,7 @@ describe('GTAO normal encoding unpack and independent radius/thickness gating', 
     expect(rLiftSum / count).toBeGreaterThan(bLiftSum / count + 4);
   });
 
-  it('uses Jimenez 2016 / UE 5.8.1 4x4 spatial direction+offset pattern and separable plane-aware 5-tap spatial filter', () => {
+  it('uses Jimenez 2016 / 4x4 spatial direction+offset pattern and separable plane-aware 5-tap spatial filter', () => {
     for (const msaa of [false, true]) {
       const hWgsl = buildGtaoHorizonWgsl(msaa);
       expect(hWgsl).toContain('fn gtao_spatial_direction(px: u32, py: u32) -> f32');

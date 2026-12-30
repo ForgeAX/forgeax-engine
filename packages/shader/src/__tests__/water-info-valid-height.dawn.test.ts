@@ -150,7 +150,7 @@ it('WaterInfo material sampling decodes hardware linear samples and pushes empty
     expect(mapping(0)[2]).toBeCloseTo(-2.56, 4);
     expect(mapping(0)[3]).toBeCloseTo(-33, 4);
 
-    // Hardware bilinear taps across valid texels (UE 5.8 WaterDataFunctions.ush:192-207)
+    // Hardware bilinear taps across valid texels
     expect(sample(1)[0]).toBeCloseTo(0.125, 3);
     expect(sample(1)[1]).toBeCloseTo(-2.2125, 3);
     expect(sample(1)[2]).toBe(1);

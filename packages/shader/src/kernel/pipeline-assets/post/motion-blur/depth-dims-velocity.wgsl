@@ -1,8 +1,10 @@
 
-__FX_TPL_0__
 @group(0) @binding(0) var<uniform> u_mb: MotionBlurUniform;
-@group(0) @binding(1) var t_depth: __FX_TPL_1__;
-__FX_TPL_2__
+#ifdef MSAA_DEPTH
+@group(0) @binding(1) var t_depth: texture_depth_multisampled_2d;
+#else
+@group(0) @binding(1) var t_depth: texture_depth_2d;
+#endif
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
@@ -19,7 +21,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   if (corner_mask == 0u && !camera_moving) {
     return vec4<f32>(0.0, 0.0, 0.0, 1.0);
   }
-  let d_dims = __FX_TPL_3__;
+#ifdef MSAA_DEPTH
+  let d_dims = vec2<i32>(textureDimensions(t_depth));
+#else
+  let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
+#endif
   var best_vel = vec2<f32>(0.0);
   var best_speed = 0.0;
   let step_uv = span_uv * 0.25;

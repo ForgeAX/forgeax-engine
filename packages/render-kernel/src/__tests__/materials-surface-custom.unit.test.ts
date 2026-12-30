@@ -15,7 +15,7 @@ import {
   packMaterialParams,
   type SceneShaderSource,
   sceneObjectFlags,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { MaterialParameter, MaterialValue } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { ok as success } from '../errors.js';

@@ -1,1 +1,1 @@
-  @location(__FX_TPL_0__) v_color: vec4<f32>,
+  @location(KERNEL_VERTEX_LOCATION) v_color: vec4<f32>,

@@ -86,7 +86,7 @@ export async function restoreCoreCompiler(root, extracted) {
 
 export function restoreCoreBaseShader(root, extracted) {
   assertCoreSource(root, extracted);
-  const fingerprint = sharedShaderInputFingerprint(root, { pointShadows: false, hdrpSsao: true });
+  const fingerprint = sharedShaderInputFingerprint(root, { pointShadows: false, screenSsao: true });
   // Core, shared transfer and paired View builds retain independent BASE
   // receipts in their producer locations. POINT cannot satisfy admission.
   let admitted;

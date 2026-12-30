@@ -17,7 +17,7 @@ const digestOf = (d: unknown): { readonly digest?: string } =>
     : {};
 
 function validMaterialDeclaration(v: Record<string, unknown>): boolean {
-  if (v.domain !== undefined || v.lightFunction !== undefined) {
+  if (v.parent !== undefined || v.domain !== undefined || v.lightFunction !== undefined) {
     try {
       const { cooked: _c, ...decl } = v;
       T.assertMaterialAsset(decl);
@@ -31,7 +31,6 @@ function validMaterialDeclaration(v: Record<string, unknown>): boolean {
 
 function validMaterial(v: unknown): v is T.MaterialAsset {
   if (!isRec(v) || v.kind !== 'material') return false;
-  if (Object.hasOwn(v, 'parent') && v.parent !== undefined) return false;
   if (v.staticSwitches !== undefined && !T.isMaterialStaticSwitches(v.staticSwitches)) return false;
   if (!validMaterialDeclaration(v)) return false;
   if (v.passes !== undefined && !Array.isArray(v.passes)) return false;
@@ -126,16 +125,31 @@ function resolveWireValuesMap(
   return T.ok(mut ? Object.fromEntries(mut) : vals);
 }
 
+function resolveWireParent(
+  val: unknown,
+  refs: readonly string[],
+  guid: string,
+): T.AssetDecoderResult<unknown> {
+  if (!isRec(val) || !Object.hasOwn(val, 'parent') || typeof val.parent !== 'number') {
+    return T.ok(val);
+  }
+  const resolved = resolveRef(val.parent, refs, 'parent', guid);
+  if (!resolved.ok) return resolved;
+  return T.ok({ ...val, parent: resolved.value });
+}
+
 function resolveWireRefs(
   val: T.MaterialAsset,
   refs: readonly string[],
   guid: string,
+  resolvedParameters?: readonly T.MaterialParameter[],
 ): T.AssetDecoderResult<T.MaterialAsset> {
   if (refs.length === 0 || !val.values) return T.ok(val);
+  const params = val.parameters ?? resolvedParameters;
   const texParams = new Set(
-    (val.parameters ?? [])
-      .filter((p) => T.isMaterialTextureParameterType(p.type))
-      .map((p) => p.name),
+    params === undefined
+      ? T.MATERIAL_TEXTURE_SLOTS
+      : params.filter((p) => T.isMaterialTextureParameterType(p.type)).map((p) => p.name),
   );
   const vr = resolveWireValuesMap(val.values, texParams, refs, guid);
   if (!vr.ok) return vr;
@@ -164,9 +178,17 @@ async function decodeTemplate(
   if (!bytes.ok) return bytes;
   const mods = cook.readMaterialTemplateSources(bytes.value, digest);
   if (!mods.ok) return fail(mods.error);
-  const { template: _t, ...authored } = payload;
+  const { template: _t, ...rawAuthored } = payload;
+  const resolvedAuthored = resolveWireParent(rawAuthored, envelope.refs, envelope.guid);
+  if (!resolvedAuthored.ok) return resolvedAuthored;
+  const authored = resolvedAuthored.value;
   if (!validMaterial(authored)) return fail('material owner validation failed');
-  const res = resolveWireRefs(authored, envelope.refs, envelope.guid);
+  const res = resolveWireRefs(
+    authored,
+    envelope.refs,
+    envelope.guid,
+    src.value.resolved.parameters,
+  );
   return res.ok
     ? T.ok({ ...res.value, materialTemplate: { publication: src.value, sources: mods.value } })
     : res;
@@ -200,7 +222,12 @@ async function decodeCookedV6(
       sp.error.expected,
       sp.error.detail.field ?? 'invalid source material',
     );
-  return resolveWireRefs({ ...payload, ...sp } as T.MaterialAsset, envelope.refs, envelope.guid);
+  return resolveWireRefs(
+    { ...payload, ...sp } as T.MaterialAsset,
+    envelope.refs,
+    envelope.guid,
+    cmp.value.resolved.parameters,
+  );
 }
 
 function collectHydrationRequests(
@@ -295,7 +322,9 @@ const materialAssetContribution: T.AssetDecoderContribution<T.MaterialAsset, 'ma
         return decodeTemplate(envelope.payload, input);
       const hyd = await hydratePrograms(envelope, artifacts);
       if (!hyd.ok) return hyd;
-      let payload = hyd.value;
+      const resolvedParent = resolveWireParent(hyd.value, envelope.refs, envelope.guid);
+      if (!resolvedParent.ok) return resolvedParent;
+      let payload = resolvedParent.value;
       if (!validMaterial(payload))
         return invalid(envelope.guid, 'valid material payload', 'material owner validation failed');
       if (isRec(payload) && payload.cooked !== undefined) {
@@ -336,6 +365,12 @@ const materialAssetContribution: T.AssetDecoderContribution<T.MaterialAsset, 'ma
             detail: { guid: envelope.guid, kind: 'material', cause: ready.error },
           });
         payload = { ...payload, cooked: ready.record };
+        return resolveWireRefs(
+          payload as T.MaterialAsset,
+          envelope.refs,
+          envelope.guid,
+          ready.record.resolved.parameters,
+        );
       }
       return resolveWireRefs(payload as T.MaterialAsset, envelope.refs, envelope.guid);
     },

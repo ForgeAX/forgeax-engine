@@ -4,7 +4,7 @@ import { halfFloat } from '@forgeax/engine-math';
 import {
   ANTIALIAS_NONE,
   ANTIALIAS_TAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Camera,
   DEFAULT_STANDARD_PROFILE,
   DirectionalLight,
@@ -35,12 +35,12 @@ function value<T>(result: { ok: true; value: T } | { ok: false; error: unknown }
   return result.value;
 }
 
-// tsr_dilate writes dilated motion (rgba16float) at binding 3 (sampled input, sampler, params).
-const TSR_DILATE_OUTPUT_BINDING = 3;
+// temporal_upscaler_dilate writes dilated motion (rgba16float) at binding 3 (sampled input, sampler, params).
+const TEMPORAL_UPSCALER_DILATE_OUTPUT_BINDING = 3;
 const temporalModes = [
   { antialias: ANTIALIAS_TAA, scale: 1, name: 'TAA' },
   { antialias: ANTIALIAS_TAA, scale: 0.75, name: 'TAAU' },
-  { antialias: ANTIALIAS_TSR, scale: 1, name: 'TSR' },
+  { antialias: ANTIALIAS_TEMPORAL_UPSCALER, scale: 1, name: 'TemporalUpscaler' },
 ] as const;
 
 it.each([
@@ -115,7 +115,7 @@ it.each([
       },
       {
         shaderManifestUrl: shaderPublicationUrl(
-          await buildEngineShaderTemplateManifest({ hdrpSsao: false }),
+          await buildEngineShaderTemplateManifest({ screenSsao: false }),
         ),
       },
     ),
@@ -265,20 +265,21 @@ it.each([
         (shader) =>
           (renderPath === 'forward'
             ? shader.source?.includes('fn fs_taa_resolve') ||
-              shader.entryPoint === 'tsr_reconstruct'
-            : shader.entryPoint === 'tsr_reconstruct' ||
+              shader.entryPoint === 'temporal_upscaler_reconstruct'
+            : shader.entryPoint === 'temporal_upscaler_reconstruct' ||
               shader.source?.includes('fn sceneTemporalFromVelocity')) &&
-          (shader.entryPoint === 'fs_main' || shader.entryPoint === 'tsr_reconstruct'),
+          (shader.entryPoint === 'fs_main' ||
+            shader.entryPoint === 'temporal_upscaler_reconstruct'),
       ),
     );
     const dilatedVelocity = model.works.find((work) =>
       work.pipeline.shaders.some(
         (shader) =>
-          shader.entryPoint === 'tsr_dilate' &&
+          shader.entryPoint === 'temporal_upscaler_dilate' &&
           (renderPath === 'forward' || shader.source?.includes('fn sceneTemporalFromVelocity')),
       ),
     );
-    if (renderPath === 'deferred' && antialias === ANTIALIAS_TSR)
+    if (renderPath === 'deferred' && antialias === ANTIALIAS_TEMPORAL_UPSCALER)
       expect(dilatedVelocity).toBeDefined();
     expect(raw).toBeDefined();
     if (antialias !== ANTIALIAS_NONE) expect(resolved).toBeDefined();
@@ -335,8 +336,8 @@ it.each([
       expect(Math.abs(packedX(word) - expectedX(0.1875))).toBeLessThanOrEqual(1);
       if (resolved !== undefined) {
         const motion =
-          antialias === ANTIALIAS_TSR
-            ? await read(dilatedVelocity, 0, TSR_DILATE_OUTPUT_BINDING)
+          antialias === ANTIALIAS_TEMPORAL_UPSCALER
+            ? await read(dilatedVelocity, 0, TEMPORAL_UPSCALER_DILATE_OUTPUT_BINDING)
             : await read(resolved, 1);
         expect(motion(34, 0)).toBeCloseTo(-0.03125, 4);
         expect(motion(47, 0)).toBeCloseTo(0.09375, 4);

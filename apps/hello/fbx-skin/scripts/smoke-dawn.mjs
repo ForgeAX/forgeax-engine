@@ -141,7 +141,7 @@ gpu.getPreferredCanvasFormat = () => 'rgba8unorm';
   // dawn render path has a ~1200px frame-to-frame nondeterminism floor even with
   // zero state change, which would swamp a per-sample colour delta. The pixel
   // readback below is kept only as a coarse "the humanoid actually renders
-  // non-black" proof (AGENTS.md LO 5.1 black-screen lesson).
+  // non-black" proof (black-screen regression guard).
   // Joint uploads land in the kernel's shared skin buffer; the two older labels are kept as in hello-skin.
   const SKIN_INPUT_LABELS = new Set(['gpu-scene-shared-inputs', 'skin-task-data', 'kernel.4bgl.skin-joints']);
   const skinPaletteWrites = [];

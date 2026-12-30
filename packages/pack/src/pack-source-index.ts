@@ -95,7 +95,21 @@ async function readPackSources(
     if (sources !== undefined)
       revision = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
     if (format === 'pack.ts') {
-      visit?.(sourcePath, bytes.toString('utf8'));
+      const source = bytes.toString('utf8');
+      visit?.(sourcePath, source);
+      if (revision !== undefined) {
+        const parsed = readPackAuthoringDeclaration(sourcePath, source);
+        if (parsed.ok) {
+          sources?.push({
+            sourcePath,
+            revision,
+            format,
+            packageId: parsed.value.packageId,
+            outputs: [],
+          });
+          continue;
+        }
+      }
       report(
         'pack-source-unmaterialized',
         'Scriptable Pack metadata is resolved by an explicit Pack inspect.',

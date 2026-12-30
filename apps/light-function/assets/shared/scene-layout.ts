@@ -436,8 +436,7 @@ export const DEFAULT_CAMERA_ID: CameraPresetId = 'cam1';
 
 /**
  * Default fade distance in meters for local courtyard light functions (matches
- * `LightFunction.fadeDistance` default 1000m / UE `ULightComponent::LightFunctionFadeDistance`
- * 100000 cm), keeping local fixtures sharp at any overview distance while `D1` moonlight retains
+ * `LightFunction.fadeDistance` default 1000m), keeping local fixtures sharp at any overview distance while `D1` moonlight retains
  * an explicit 32m fade distance for the `cam6` 40m Distance Fade Ruler demonstration.
  */
 export const LOCAL_LIGHT_FUNCTION_FADE_DISTANCE = 1000;

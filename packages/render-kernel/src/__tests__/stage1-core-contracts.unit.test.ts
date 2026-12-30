@@ -5,10 +5,10 @@ import {
   Float32SlabTable,
   INVALID_SLAB_SLOT,
   MAT4_FLOATS,
+  RENDER_PATH_ORDER,
+  RenderPathComposer,
+  type RenderPathPassRecord,
   SceneSlabSet,
-  SRP_ORDER,
-  type SrpPassRecord,
-  SrpPipelineComposer,
 } from '../index.js';
 
 describe('Stage 1 universal core contracts', () => {
@@ -101,15 +101,15 @@ describe('Stage 1 universal core contracts', () => {
     expect(a.dynamicUniformIndices).toEqual([0]);
   });
 
-  it('SrpPipelineComposer orders features deterministically and skips disabled features with zero setup calls', () => {
-    const passes: SrpPassRecord[] = [];
-    const composer = new SrpPipelineComposer('mobile-1pass-forward');
+  it('RenderPathComposer orders features deterministically and skips disabled features with zero setup calls', () => {
+    const passes: RenderPathPassRecord[] = [];
+    const composer = new RenderPathComposer('mobile-1pass-forward');
     let waterSetupCalls = 0;
 
     composer
       .register({
         id: 'native-ui',
-        order: SRP_ORDER.UI_COMPOSITE,
+        order: RENDER_PATH_ORDER.UI_COMPOSITE,
         setup(ctx) {
           ctx.graph.addPass({
             id: 'vello-ui-fused',
@@ -121,7 +121,7 @@ describe('Stage 1 universal core contracts', () => {
       })
       .register({
         id: 'forward-direct',
-        order: SRP_ORDER.OPAQUE,
+        order: RENDER_PATH_ORDER.OPAQUE,
         setup(ctx) {
           ctx.graph.addPass({
             id: 'standard-forward-direct',
@@ -133,7 +133,7 @@ describe('Stage 1 universal core contracts', () => {
       })
       .register({
         id: 'water-opt-in',
-        order: SRP_ORDER.TRANSPARENT,
+        order: RENDER_PATH_ORDER.TRANSPARENT,
         isEnabled: () => false,
         setup() {
           waterSetupCalls += 1;

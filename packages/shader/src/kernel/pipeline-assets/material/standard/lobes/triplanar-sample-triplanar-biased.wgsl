@@ -17,7 +17,7 @@ fn sample_triplanar_biased(
   return sx * w.x + sy * w.y + sz * w.z;
 }
 
-// UE 5.8 WorldAlignedNormal (Whiteout triplanar normal blending) in world space.
+// WorldAlignedNormal (Whiteout triplanar normal blending) in world space.
 fn sample_triplanar_normal_biased(
   tex: texture_2d<f32>,
   smp: sampler,

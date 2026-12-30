@@ -1,5 +1,5 @@
 import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
-import { createFroxelVolumetricFogFeature } from '@forgeax/engine-shader/srp-volumetric-fog';
+import { createFroxelVolumetricFogFeature } from '@forgeax/engine-shader/feature-volumetric-fog';
 import type {} from '../graph/render-plugin-host.js';
 
 export const volumetricFogPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

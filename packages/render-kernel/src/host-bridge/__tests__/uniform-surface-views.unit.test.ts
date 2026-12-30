@@ -5,7 +5,7 @@ import {
   getOrRegisterFallbackBiasedOrCustomShader,
   type KernelSceneSource,
   type KernelUniformFallbackSurfaceSpec,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
 import { KernelCustomSurfaceSync } from '../custom-surface-sync.js';

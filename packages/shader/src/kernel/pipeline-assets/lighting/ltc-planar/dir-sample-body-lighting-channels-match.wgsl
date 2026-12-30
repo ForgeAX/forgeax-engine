@@ -1,6 +1,4 @@
 
-__FX_CHANNELS_MATCH__
-
 const SHADOW_VOGEL_OFFSETS = array<vec2<f32>, 5>(
   vec2<f32>(0.3162277660, 0.0000000000),
   vec2<f32>(-0.4038735677, 0.3699812715),
@@ -20,16 +18,17 @@ const SHADOW_PCSS_DISK_OFFSETS = array<vec2<f32>, 32>(
   vec2<f32>(-0.977, -0.117), vec2<f32>(0.271, 0.589), vec2<f32>(0.819, -0.719), vec2<f32>(-0.472, -0.409),
 );
 
-__FX_TPL_0__
-__FX_TPL_1__
-
 fn shadow_sample_compare_2d_array(
   shadow_map: texture_depth_2d_array,
   uv: vec2<f32>,
   layer: i32,
   depth_ref: f32,
 ) -> f32 {
-  return __FX_TPL_2__;
+#ifdef SHADOW_MANUAL_COMPARE_2D_ARRAY
+  return shadow_sample_compare_2d_array_manual(shadow_map, uv, layer, depth_ref);
+#else
+  return SHADOW_COMPARE_FN(shadow_map, s_shadow, uv, layer, depth_ref);
+#endif
 }
 
 fn shadow_biased_receiver_depth(
@@ -47,8 +46,6 @@ fn shadow_vogel_rotation(pixel: vec2<f32>) -> vec2<f32> {
   return vec2<f32>(cos(angle), sin(angle));
 }
 
-__FX_TPL_6__
-
 fn decode_light_shadow_params(extra: vec4<f32>) -> vec3<f32> {
   if (extra.z < -0.5) {
     let packed = u32(round(-extra.z) - 1.0);
@@ -58,8 +55,6 @@ fn decode_light_shadow_params(extra: vec4<f32>) -> vec3<f32> {
   }
   return vec3<f32>(saturate(extra.z), u_view.ground_color_bias.w, u_view.clip_meta.y);
 }
-
-__FX_TPL_7__
 
 // Perspective Isidoro 2006 receiver-plane depth gradient (d_ndc_z / d_layer_uv) in Reverse-Z [1, 0].
 fn calc_spot_receiver_plane_gradient(
@@ -143,10 +138,6 @@ fn sample_spot_shadow_pcf(
   }
   return vec2<f32>(sum * 0.2, select(0.0, 1.0, in_bounds));
 }
-
-__FX_TPL_5__
-
-__FX_TPL_8__
 
 // Cube shadow of one light: [cube layer 0..3 (or -1), base slot, near, far].
 fn point_shadow_for(light_idx: u32) -> vec4<f32> {

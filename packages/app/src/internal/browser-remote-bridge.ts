@@ -41,7 +41,7 @@ export interface BrowserRemoteBridgeDeps
   /** Remote root `assets` is the App's AssetRegistry, not the render service. */
   readonly assets: AssetRegistry;
   /** The host's already-loaded runtime namespace; preserves component-token identity. */
-  readonly runtimeModule: unknown;
+  readonly runtimeModule?: unknown;
   /** Relay port. */
   readonly port: string;
 }
@@ -412,7 +412,11 @@ export async function installBrowserRemoteBridge(
     // Vite can otherwise serve `/@id/@forgeax/engine-runtime` as a second
     // module graph entry, so `world.get(entity, Transform)` sees a different
     // Component id even though the token has the same name and schema.
-    if (specifier === '@forgeax/engine-runtime') return Promise.resolve(deps.runtimeModule);
+    if (specifier === '@forgeax/engine-runtime') {
+      return deps.runtimeModule !== undefined
+        ? Promise.resolve(deps.runtimeModule)
+        : import('@forgeax/engine-runtime');
+    }
     const browserSpecifier = specifier.startsWith('@') ? `/@id/${specifier}` : specifier;
     return import(/* @vite-ignore */ browserSpecifier);
   };

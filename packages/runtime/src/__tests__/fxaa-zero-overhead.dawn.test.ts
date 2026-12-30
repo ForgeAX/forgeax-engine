@@ -69,8 +69,8 @@ describe('feat-20260528-fxaa-post-processing M3 w14: AC-02 zero-overhead pixel t
       'bloom-horizontal',
       'bloom-vertical',
       'bloom-composite',
-      'hdrp-ssao',
-      'hdrp-gtao-compute',
+      'screen-ssao',
+      'screen-gtao-compute',
     ]);
     const preparedOptionalModules: string[] = [];
     const originalRequestAdapter = globalThis.navigator.gpu.requestAdapter.bind(

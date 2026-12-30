@@ -16,6 +16,19 @@ it('indexes zero-output and bad Pack siblings without executing scriptable sourc
   await writeFile(join(root, 'assets', 'bad.pack.json'), '{ bad json');
   await writeFile(join(root, 'assets', 'script.pack.ts'), 'throw new Error("must not execute");');
   await writeFile(
+    join(root, 'assets', 'declared.pack.ts'),
+    `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
+export default definePack({
+  schemaVersion: '2.0.0',
+  packageId: definePackageId('01900000-0000-7000-8000-0000000c9001'),
+  parameters: [
+    { name: 'bevelWidth', type: 'f32', default: 0.024 },
+    { name: 'lensRoughness', type: 'f32', default: 0.14, apply: { asset: 'material/lens', path: ['values', 'roughness'] } },
+  ],
+  build() { throw new Error('must not execute'); },
+});`,
+  );
+  await writeFile(
     join(root, 'assets', 'instance.pack.json'),
     JSON.stringify({
       schemaVersion: '3.0.0',
@@ -27,16 +40,20 @@ it('indexes zero-output and bad Pack siblings without executing scriptable sourc
   const rows = (await listPackSources(root)).sources;
   expect(rows.map((row) => row.sourcePath)).toEqual([
     'assets/bad.pack.json',
+    'assets/declared.pack.ts',
     'assets/empty.pack.json',
     'assets/instance.pack.json',
     'assets/script.pack.ts',
   ]);
   expect(rows[0]?.diagnostic).toBeDefined();
-  expect(rows[1]?.outputs).toEqual([]);
   expect(rows[1]?.diagnostic).toBeUndefined();
+  expect(rows[1]?.packageId).toBe('01900000-0000-7000-8000-0000000c9001');
+  expect(rows[1]?.outputs).toEqual([]);
+  expect(rows[2]?.outputs).toEqual([]);
   expect(rows[2]?.diagnostic).toBeUndefined();
-  expect(rows[2]?.packageId).toBe('01900000-0000-7000-8000-000000000809');
-  expect(rows[3]?.diagnostic?.code).toBe('pack-source-unmaterialized');
+  expect(rows[3]?.diagnostic).toBeUndefined();
+  expect(rows[3]?.packageId).toBe('01900000-0000-7000-8000-000000000809');
+  expect(rows[4]?.diagnostic?.code).toBe('pack-source-unmaterialized');
   expect(rows.every((row) => row.revision?.startsWith('sha256:'))).toBe(true);
 });
 

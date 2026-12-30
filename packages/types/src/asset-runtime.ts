@@ -90,6 +90,12 @@ export interface AssetDecoderInput<P> {
 
 export interface AssetDecoder<P> {
   readonly references?: 'eager' | 'deferred';
+  /**
+   * Optional idempotent realm-local hook installer executed whenever this decoder
+   * is registered on an AssetRegistry (for example, domain asset validation or
+   * payload preparers needed when runtime/published assets arrive without `decode`).
+   */
+  onInstall?(): void;
   decode(input: AssetDecoderInput<P>): Promise<AssetDecoderResult<P>>;
   /** Synchronous runtime admission. The returned value is captured before commit. */
   prepare?(value: P, context: AssetPreparationContext): Result<P, AssetError>;

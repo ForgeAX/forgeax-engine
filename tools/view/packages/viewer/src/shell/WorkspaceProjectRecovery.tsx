@@ -148,6 +148,33 @@ function useWorkspaceRecovery(client?: WorkspaceRecoveryClient) {
   };
 }
 
+function resolveProjectPillPresentation(input: {
+  snapshot: WorkspaceSnapshot;
+  browserOnline: boolean;
+  offline: boolean;
+  viewportHealthKind?: string;
+  t: (key: string) => string;
+}) {
+  const projectPhase = input.snapshot.projectStatus?.phase ?? input.snapshot.projectPhase;
+  const playPhase = input.snapshot.play?.phase;
+  const displayProjectPhase = projectPhase === 'running'
+    ? (playPhase === 'running' ? 'running' : 'ready')
+    : projectPhase;
+  const degradedPhaseLabel = !input.browserOnline || input.offline
+    ? input.t('view.hostConnection.disconnectedShort')
+    : input.viewportHealthKind === 'device-lost'
+      ? input.t('view.deviceLost.short')
+      : input.viewportHealthKind === 'play-failed'
+        ? input.t('view.playFailed.short')
+        : undefined;
+  const phaseLabel = degradedPhaseLabel
+    ?? (displayProjectPhase ? input.t(`view.projectPhase.${displayProjectPhase}`) : undefined);
+  const failed = Boolean(degradedPhaseLabel || projectPhase === 'failed');
+  const projectName = input.snapshot.project?.name ?? '';
+  const title = phaseLabel ? `${projectName} · ${phaseLabel}` : projectName;
+  return { phaseLabel, failed, title };
+}
+
 /** One chooser for unbound startup, explicit switching and service recovery. */
 export function WorkspaceProjectChooser({ client, connection, launcher, requiresProject }: {
   client?: WorkspaceRecoveryClient;
@@ -251,29 +278,27 @@ export function WorkspaceProjectChooser({ client, connection, launcher, requires
   };
   const visibleProjects = (scope === 'recent' ? projects.slice(0, 8) : projects)
     .filter(project => `${project.name} ${project.root}`.toLowerCase().includes(filter.toLowerCase()));
-  const projectPhase = snapshot.projectStatus?.phase ?? snapshot.projectPhase;
   const hasProject = Boolean(snapshot.project?.root);
-  const degradedPhaseLabel = !browserOnline || offline
-    ? t('view.hostConnection.disconnectedShort')
-    : viewportHealth?.kind === 'device-lost'
-      ? t('view.deviceLost.short')
-      : viewportHealth?.kind === 'play-failed'
-        ? t('view.playFailed.short')
-        : undefined;
-  const projectPillPhaseLabel = degradedPhaseLabel
-    ?? (projectPhase ? t(`view.projectPhase.${projectPhase}`) : undefined);
-  const projectPillFailed = Boolean(degradedPhaseLabel || projectPhase === 'failed');
+  const { phaseLabel: projectPillPhaseLabel, failed: projectPillFailed, title: projectPillTitle } =
+    resolveProjectPillPresentation({
+      snapshot,
+      browserOnline,
+      offline,
+      viewportHealthKind: viewportHealth?.kind,
+      t,
+    });
 
   return <>
     {hasProject && <Button
       variant="secondary"
       size="compact"
-      className={projectPillFailed ? 'fx-view-project-pill--degraded' : undefined}
+      className={projectPillFailed ? 'fx-view-project-pill fx-view-project-pill--degraded' : 'fx-view-project-pill'}
       data-health={projectPillFailed ? 'failed' : 'ok'}
+      title={projectPillTitle}
       leadingIcon={<FolderOpen className="fx-icon" aria-hidden />}
       onClick={() => { setOpened(true); setError(null); setPath(snapshot.project?.root ?? ''); }}
     >
-      {snapshot.project?.name}{projectPillPhaseLabel && <> · {projectPillPhaseLabel}</>}
+      <span>{snapshot.project?.name}{projectPillPhaseLabel && <> · {projectPillPhaseLabel}</>}</span>
     </Button>}
     {show && <Dialog open modal={false} dismissible={bound} closeLabel={t('view.close')} onClose={() => { setOpened(false); setListing(undefined); }}
       className="fx-view-project-open" title={offline ? t('view.projectChooser.offlineTitle') : t('view.projectOpen.title')} initialFocusRef={inputRef}>

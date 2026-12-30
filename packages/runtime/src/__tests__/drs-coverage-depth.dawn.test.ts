@@ -209,7 +209,7 @@ it('depth-tests DRS standard-scene-coverage so later far draws cannot overwrite 
             (shader) =>
               shader.stage === 'fragment' &&
               (shader.source?.includes('struct TaaUniform') === true ||
-                shader.source?.includes('struct TsrUniform') === true),
+                shader.source?.includes('struct TemporalUpscalerUniform') === true),
           ),
         );
         const depthBinding = taaWork?.bindings.find(

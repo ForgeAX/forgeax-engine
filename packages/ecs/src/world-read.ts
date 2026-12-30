@@ -93,4 +93,10 @@ export interface WorldRead {
     fieldName: string,
     target: TypedArrayFor<ScalarFieldType> | number[],
   ) => number | undefined;
+  /**
+   * Resolve a component token by name without requiring a static cross-package import:
+   * returns the World's registered catalog entry first, otherwise scans live non-empty
+   * archetypes for an attached component with that name.
+   */
+  readonly findAttachedComponent: (name: string) => Component | undefined;
 }

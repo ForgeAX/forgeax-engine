@@ -49,7 +49,7 @@ fn bilinear(prior_uv : vec2<f32>, size : vec2<u32>, expected : f32, support : f3
   return center;
 }
 
-// UE's FixupHistoryUV rejects occluded taps before filtering the scattering
+// FixupHistoryUV rejects occluded taps before filtering the scattering
 // field. Here each tap already includes the entire integral to a receiver.
 // Reject shorter AND longer paths or a disocclusion will import distant fog.
 fn reproject_history(uv : vec2<f32>, size : vec2<u32>, radius : f32, center : vec4<f32>) -> vec4<f32> {

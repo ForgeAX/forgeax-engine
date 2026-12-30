@@ -37,7 +37,7 @@ fn fs_shadow(in: VsOut, @builtin(front_facing) is_front: bool) {
   var emissive = u_mat.emissive_occ.rgb * emissive_tex;
   let _unused_shadow_refs = vec4<f32>(n.x + roughness + metallic + specular_intensity + ao + emissive.x + n_sample_raw.x + dpos_dx.x + dpos_dy.x + duv_dx.x + duv_dy.x, 0.0, 0.0, 0.0);
   if (_unused_shadow_refs.w > 1e30) { discard; }
-__FX_TPL_0__
+CUSTOM_SHADOW_SURFACE_HOOK
   if (alpha <= alpha_cutoff) {
     discard;
   }

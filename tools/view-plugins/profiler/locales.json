@@ -1,12 +1,40 @@
 {
   "en": {
     "liveRecordBusy": "Another live diagnostic capture is in progress",
+    "startPlayAndRecord": "Start Play & Record",
+    "startingPlayAndRecord": "Starting Play & recording…",
+    "sourceViewPlay": "View Play",
+    "sourceLiveDev": "Live dev",
     "budget60Fps": "16.6ms (60fps)",
-    "crossThreadSelfNote": "Self sums exclusive phase durations across threads (App + Render) and may exceed frame wall time."
+    "crossThreadSelfNote": "Self sums exclusive phase durations across sources (App + Render) and may exceed frame wall time.",
+    "exportJson": "Export JSON",
+    "filterPhases": "Filter phases…",
+    "clearFilter": "Clear",
+    "noMatchingPhases": "No matching phases",
+    "cliFallback": "CLI command",
+    "statusPlayRunning": "Play: Running",
+    "statusPlayStopped": "Play: Stopped",
+    "statusRhiArmed": "RHI: Armed",
+    "statusRhiOff": "RHI: Off",
+    "refreshStatus": "Refresh status"
   },
   "zh": {
     "liveRecordBusy": "另一项在线诊断正在进行",
+    "startPlayAndRecord": "启动 Play 并录制",
+    "startingPlayAndRecord": "正在启动 Play 并录制…",
+    "sourceViewPlay": "View 运行态",
+    "sourceLiveDev": "独立开发会话",
     "budget60Fps": "16.6ms (60fps)",
-    "crossThreadSelfNote": "独占耗时按跨线程（App + Render）阶段独占累加，可能略大于单帧墙钟总耗时。"
+    "crossThreadSelfNote": "独占耗时按多源（App + Render）阶段独占累加，可能略大于单帧墙钟总耗时。",
+    "exportJson": "导出 JSON",
+    "filterPhases": "筛选阶段…",
+    "clearFilter": "清除",
+    "noMatchingPhases": "没有匹配的阶段",
+    "cliFallback": "CLI 命令",
+    "statusPlayRunning": "Play：运行中",
+    "statusPlayStopped": "Play：已停止",
+    "statusRhiArmed": "RHI：已就绪",
+    "statusRhiOff": "RHI：未开启",
+    "refreshStatus": "刷新状态"
   }
 }

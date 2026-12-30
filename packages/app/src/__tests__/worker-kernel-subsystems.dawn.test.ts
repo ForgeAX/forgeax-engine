@@ -50,7 +50,7 @@ import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixt
 import { definePackageId } from '../../../pack/src/pack-authoring';
 import {
   AmbientOcclusion,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Atmosphere,
   CAMERA_EXPOSURE_MODE_AUTO,
   Camera,
@@ -350,7 +350,7 @@ describe('Wave 1A P0 Render Worker subsystem parity (Dawn Metal GPU)', () => {
     expect(cyanCount).toBeGreaterThan(200);
   }, 60_000);
 
-  it('renders WaterBodyInstance + WaterZoneInstance with Stage-2 UE 5.8 water assets through Worker bridge', async () => {
+  it('renders WaterBodyInstance + WaterZoneInstance with Stage-2 Single-Layer Water assets through Worker bridge', async () => {
     const renderWaterWorker = async (
       absorptionPerM: readonly [number, number, number],
     ): Promise<readonly [number, number, number]> => {
@@ -801,7 +801,7 @@ describe('Wave 1A P0 Render Worker subsystem parity (Dawn Metal GPU)', () => {
           data: {
             ...perspective({ fov: Math.PI / 3, aspect: 1, near: 0.2, far: 200 }),
             postProcessing: true,
-            antialias: ANTIALIAS_TSR,
+            antialias: ANTIALIAS_TEMPORAL_UPSCALER,
             exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
             clearColor: new Float32Array([0.02, 0.02, 0.03, 1]),
           },
@@ -845,7 +845,7 @@ describe('Wave 1A P0 Render Worker subsystem parity (Dawn Metal GPU)', () => {
     expect(passes.some((p) => p.includes('ssao') || p.includes('gtao'))).toBe(true);
     expect(passes.some((p) => p.includes('ssr'))).toBe(true);
     expect(passes.some((p) => p.includes('auto-exposure'))).toBe(true);
-    expect(passes.some((p) => p.includes('tsr'))).toBe(true);
+    expect(passes.some((p) => p.includes('temporal-upscaler'))).toBe(true);
     expect(passes).toContain('light-shaft-occlusion-blur-2');
     expect(passes).toContain('light-shaft-bloom-apply');
     expect(inspection).toMatchObject({

@@ -292,7 +292,7 @@ function oracleMesh(
       );
   }
   // VS slope bias consumes the source vertex normal before material displacement,
-  // as UE's WPO path does. Keep that input equal in the independent depth oracle;
+  // as WPO path does. Keep that input equal in the independent depth oracle;
   // retain the face-normal oracle separately for the lighting comparison.
   if (normalMode === 'source') {
     const sourceNormal = source.normal as Float32Array;

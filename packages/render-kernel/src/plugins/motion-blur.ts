@@ -4,7 +4,7 @@ import {
   MOTION_BLUR_COMPUTE_SCENE_VELOCITY_WGSL,
   MotionBlurResources,
   setMotionBlurComputeSceneVelocityWgsl,
-} from '@forgeax/engine-shader/srp-scene-velocity';
+} from '@forgeax/engine-shader/feature-scene-velocity';
 import type {} from '../graph/render-plugin-host.js';
 
 export const motionBlurPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

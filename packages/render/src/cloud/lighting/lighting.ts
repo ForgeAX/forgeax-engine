@@ -10,7 +10,7 @@ import {
   type Result,
 } from '@forgeax/engine-render-kernel';
 import { RENDER_CLOUD_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-cloud';
-import { readGraphAtmosphereBundle } from '@forgeax/engine-shader/kernel-srp';
+import { readGraphAtmosphereBundle } from '@forgeax/engine-shader/kernel-frame';
 import type {
   CloudKernelFeatureOptions,
   CloudKernelLayer,
@@ -24,7 +24,7 @@ import { cloudLightingKey, type LightingBindings, lightingBindings } from './wgs
 
 export const CLOUD_LIGHT_FLOATS = 188;
 export const CLOUD_AERIAL_FLOATS = CLOUD_LIGHT_FLOATS + 20;
-export const CLOUD_FOG_FLOATS = 48;
+export const CLOUD_FOG_FLOATS = 52;
 
 type Frame = KernelStandardPipelineFrame;
 type Capture = Parameters<CloudKernelSkyCaptureSource['prepare']>[2];
@@ -208,6 +208,30 @@ export class CloudLighting {
     return [...bindings.textures.values()];
   }
 
+  private packHeightFogSun(
+    data: Float32Array,
+    sun: NonNullable<CloudKernelLayer['lighting']['sun'][number]>,
+    second: CloudKernelLayer['lighting']['sun'][number],
+    fog: NonNullable<Frame['fog']>,
+  ): void {
+    data.set(sun.direction, 28);
+    data[31] = 1;
+    data.set(sun.ground, 32);
+    data[39] = Math.min(1000, Math.max(1e-6, fog.directionalInscatteringExponent ?? 4));
+    data[43] = Math.max(0, fog.directionalInscatteringStartDistance ?? 100);
+    const sunLum = 0.2126 * sun.outer[0] + 0.7152 * sun.outer[1] + 0.0722 * sun.outer[2];
+    const dirLum = fog.directionalInscatteringLuminance;
+    if (dirLum !== undefined && fog.mode === 'exp') {
+      data[44] = Math.max(0, dirLum[0]) * sunLum;
+      data[45] = Math.max(0, dirLum[1]) * sunLum;
+      data[46] = Math.max(0, dirLum[2]) * sunLum;
+    }
+    if (second) {
+      data.set(second.direction, 36);
+      data.set(second.ground, 40);
+    }
+  }
+
   private packHeightFog(
     aerial: Frame['atmosphereAerial'],
     fog: NonNullable<Frame['fog']>,
@@ -226,26 +250,15 @@ export class CloudLighting {
         : 1);
     data[20] = falloff;
     data[21] = fog.maxOpacity ?? 1;
-    data[22] = fog.near ?? 0;
+    data[22] = fog.mode === 'exp' ? Math.max(0, fog.startDistance ?? 0) : (fog.near ?? 0);
     data[23] = fog.far ?? 100;
     data[24] = fog.cutoffDistance ?? 0;
-    const ambient =
+    data[35] =
       layout.textures.has(12) && aerial?.skyAtmosphereAffectsHeightFog !== false
         ? Math.max(0, aerial?.heightFogContribution ?? 1)
         : 0;
-    data[35] = ambient;
-    data[44] = fog.mode === 'exp' ? 1 : fog.mode === 'exp2' ? 2 : 3;
-    if (sun) {
-      data.set(sun.direction, 28);
-      data[31] = Math.max(0, fog.sunScatter ?? 0);
-      data.set(sun.ground, 32);
-      data[39] = Math.min(1000, Math.max(1e-6, fog.directionalInscatteringExponent ?? 4));
-      data[43] = Math.max(0, fog.directionalInscatteringStartDistance ?? 100);
-      if (suns?.[1]) {
-        data.set(suns[1].direction, 36);
-        data.set(suns[1].ground, 40);
-      }
-    }
+    data[48] = fog.mode === 'exp' ? 1 : fog.mode === 'exp2' ? 2 : 3;
+    if (sun) this.packHeightFogSun(data, sun, suns?.[1], fog);
   }
 
   private bindFogFrame(
@@ -278,7 +291,7 @@ export class CloudLighting {
         typeof getExclusion === 'function' && fog?.sourceEntity !== undefined
           ? getExclusion(fog.sourceEntity)
           : 0;
-      data[45] = +(frame.camera.projection === 'orthographic');
+      data[49] = +(frame.camera.projection === 'orthographic');
     }
     const slice = res.writeUniform(data);
     set.bindUniformSlice(16, slice.offset, slice.length);

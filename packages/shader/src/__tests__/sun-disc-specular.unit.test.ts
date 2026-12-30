@@ -1,6 +1,6 @@
 // Sun-disc direct specular: JS reference of the WGSL port in brdf.wgsl
-// (Unreal SphereMaxNoH BRDF.ush:63-137, New_a2 / EnergyNormalization
-// ShadingModels.ush:122-160) plus text checks that the WGSL keeps that shape.
+// (standard SphereMaxNoH, New_a2 / EnergyNormalization
+//) plus text checks that the WGSL keeps that shape.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -150,7 +150,7 @@ describe('sun disc specular math reference', () => {
         expect(e).toBeLessThanOrEqual(1);
       }
     }
-    // Energy is exactly a2 / New_a2 (ShadingModels.ush:147).
+    // Energy normalization is alpha^2 / sphereNewA2 (Karis 2013).
     const a = 0.04;
     const s = 0.02;
     expect(sphereEnergy(a, s, 0.7)).toBeCloseTo(
@@ -159,19 +159,19 @@ describe('sun disc specular math reference', () => {
     );
   });
 
-  it('disc radius shrinks with roughness (CapsuleLightIntegrate.ush:98)', () => {
+  it('disc radius shrinks with roughness', () => {
     expect(sunDisc(0.6, 0.7, 0.2, sun, 1).energy).toBe(1);
   });
 });
 
 describe('sun disc specular WGSL wiring', () => {
-  it('ports the Unreal functions with source citations', () => {
+  it('implements representative-point disc specular with academic citations', () => {
     expect(brdf).toMatch(/fn sphereMaxNoH\(/);
-    expect(brdf).toMatch(/BRDF\.ush:63-137/);
+    expect(brdf).toMatch(/de Carpentier 2017/);
     expect(brdf).toMatch(/fn sphereNewA2\(/);
-    expect(brdf).toMatch(/ShadingModels\.ush:122-126/);
+    expect(brdf).toMatch(/Karis 2013/);
     expect(brdf).toMatch(/0\.25 \* sinAlpha \* \(3\.0 \* alpha \+ sinAlpha\)/);
-    expect(brdf).toMatch(/CapsuleLightIntegrate\.ush:98/);
+    expect(brdf).toMatch(/fn sunDiscSpecularTerms\(/);
     expect(brdf).toMatch(/saturate\(sunSinAlpha \* \(1\.0 - alpha\)\)/);
   });
 

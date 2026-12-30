@@ -25,7 +25,7 @@ interface WorldCell {
   readonly objects?: string;
 }
 
-interface WorldPartition {
+interface WorldCellGrid {
   readonly layers: readonly {
     readonly name: string;
     readonly activeRadius: number;
@@ -43,7 +43,7 @@ function assetGuid(n: number): string {
  * The cooked form of a test world. Every cell holds one asset of its own that weighs 100 bytes;
  * with `shared`, every cell also holds one common asset of that weight.
  */
-function manifest(partition: WorldPartition, shared?: number): WorldAsset {
+function manifest(partition: WorldCellGrid, shared?: number): WorldAsset {
   const own = partition.cells.map((_, index) => ({ guid: assetGuid(index + 1), bytes: 100 }));
   return {
     kind: 'world',
@@ -247,7 +247,7 @@ async function run(
   }
 }
 
-function gridPartition(): WorldPartition {
+function gridPartition(): WorldCellGrid {
   const cells: WorldCell[] = [];
   for (let x = 0; x < 5; x++) {
     for (let z = 0; z < 5; z++) {
@@ -488,7 +488,7 @@ describe('WorldStreaming scheduling', () => {
   });
 });
 
-function proxyPartition(): WorldPartition {
+function proxyPartition(): WorldCellGrid {
   return {
     layers: [
       { name: 'detail', activeRadius: 100, preparedRadius: 250, hysteresis: 40 },

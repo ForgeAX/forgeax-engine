@@ -364,7 +364,7 @@ describe('runtime Registry content', () => {
     }
   });
 
-  test('rejects legacy material parent inheritance explicitly at runtime create', async () => {
+  test('resolves parent-bearing child materials at runtime create', async () => {
     const assets = new AssetRegistry();
     publishRuntimeAssets(assets, [{ guid, asset: material() }]);
     (await assets.load(guid, 'material')).unwrap();
@@ -372,10 +372,14 @@ describe('runtime Registry content', () => {
     if (!parsed.ok) throw parsed.error;
     const child = assets.create({
       kind: 'material',
-      parent: parsed.value as never,
+      parent: parsed.value,
       values: { roughness: 0.2 },
     });
-    expect(child).toMatchObject({ ok: false, error: { code: 'material-parent-unsupported' } });
+    expect(child.ok).toBe(true);
+    if (!child.ok) return;
+    const content = assets.read(child.value).unwrap();
+    expect(content.values?.roughness).toBe(0.2);
+    expect(content.passes).toHaveLength(1);
   });
 
   test('source adoption captures the versions of resource dependencies', async () => {

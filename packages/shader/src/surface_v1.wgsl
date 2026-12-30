@@ -27,14 +27,14 @@ struct SurfaceInput {
   objectToWorld : mat3x3<f32>,
   // Renderer frame elapsed seconds; ray hit shading without a View uses zero.
   frameTime : f32,
-  // Automatic surface texture mip bias (UE View.MaterialTextureMipBias). Raster
+  // Automatic surface texture mip bias for temporal upsampling; raster
   // sampling adds it; shadow, card and ray hit shading supply zero.
   materialTextureMipBias : f32,
-  // UE 5.9 PerInstanceRandom in [0, 1); 0.0 for non-instanced objects.
+  // Deterministic per-instance random in [0, 1); 0.0 for non-instanced objects.
   instanceRandom : f32,
   // Per-instance linear RGB tint from Instances.colors (default vec3(1.0)).
   instanceColor : vec3<f32>,
-  // UE 5.9 PerInstanceCustomData count & payload offset (read via surfaceInstanceCustomData).
+  // Per-instance custom float data count & payload offset (read via surfaceInstanceCustomData).
   instanceCustomDataCount : u32,
   instanceCustomDataOffset : u32,
 };
@@ -67,7 +67,7 @@ struct SurfaceData {
   occlusion : f32,
   opacity : f32,
   alphaClipThreshold : f32,
-  // Temporal responsiveness in [0, 1] (Unreal's Responsive AA, per pixel).
+  // Temporal responsiveness in [0, 1] (per-pixel reactive anti-aliasing mask).
   // Raise it where the Surface animates without geometric motion, such as
   // scrolling or rippling normals: TAA keeps less color history there. It is
   // max-combined with the instance and coverage reactive lanes; 0 keeps them.
@@ -136,9 +136,9 @@ struct SurfaceVertexInput {
   uv7 : vec2<f32>,
   // Renderer frame elapsed seconds, as SurfaceInput.frameTime.
   frameTime : f32,
-  // UE 5.9 PerInstanceRandom in [0, 1); 0.0 for non-instanced objects.
+  // Deterministic per-instance random in [0, 1); 0.0 for non-instanced objects.
   instanceRandom : f32,
-  // UE 5.9 PerInstanceCustomData count & payload offset (read via surfaceVertexInstanceCustomData).
+  // Per-instance custom float data count & payload offset (read via surfaceVertexInstanceCustomData).
   instanceCustomDataCount : u32,
   instanceCustomDataOffset : u32,
 };
@@ -175,7 +175,7 @@ fn _fx_instance_meta(obj_idx : u32) -> vec3<u32> {
 }
 #endif
 
-// UE 5.9 GetPerInstanceCustomData(Parameters, Index, DefaultValue).
+// Per-instance custom float lookup with out-of-range fallback value.
 fn surfaceInstanceCustomData(input : SurfaceInput, index : u32, defaultValue : f32) -> f32 {
 #ifdef KERNEL_INSTANCE_PAYLOAD_AVAILABLE
   if (index < input.instanceCustomDataCount) {
@@ -185,7 +185,7 @@ fn surfaceInstanceCustomData(input : SurfaceInput, index : u32, defaultValue : f
   return defaultValue;
 }
 
-// UE 5.9 GetPerInstanceCustomData3Vector(Parameters, Index, DefaultValue).
+// Per-instance 3-float vector custom data lookup with out-of-range fallback.
 fn surfaceInstanceCustomData3(
   input : SurfaceInput,
   index : u32,
@@ -198,7 +198,7 @@ fn surfaceInstanceCustomData3(
   );
 }
 
-// UE 5.9 vertex-stage GetPerInstanceCustomData for deform_vertex.
+// Vertex-stage per-instance custom float lookup for deform_vertex.
 fn surfaceVertexInstanceCustomData(
   input : SurfaceVertexInput,
   index : u32,
@@ -232,14 +232,14 @@ struct SurfaceLighting {
   emissive : vec3<f32>,
 };
 
-// UE 5.9-aligned triplanar projection weights from a world- or object-space normal.
+// Smooth normalized triplanar projection weights from a world- or object-space normal.
 fn surfaceTriplanarWeights(normal : vec3<f32>, sharpness : f32) -> vec3<f32> {
   let p = max(sharpness, 0.001);
   let w = pow(max(abs(normal), vec3<f32>(1e-5)), vec3<f32>(p));
   return w / max(w.x + w.y + w.z, 1e-5);
 }
 
-// UE 5.9 PerturbNormalHQ / Mikkelsen screen-space bump normal perturbation from a
+// Screen-space derivative bump-map normal perturbation (Mikkelsen 2010, "Bump Mapping Unparametrized Surfaces") from a
 // procedural scalar height field (UV-free, tangent-projected, handedness-invariant).
 // Evaluates derivatives in uniform control flow; in non-fragment stages (vertex,
 // compute, ray-hit) returns the normalized input normal unchanged.

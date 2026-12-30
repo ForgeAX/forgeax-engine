@@ -126,14 +126,14 @@ vi.mock('@forgeax/engine-audio/webaudio', () => ({
 }));
 
 function giDiagnosticsForProfile(profile: RenderProfile): GiDiagnostics {
-  if (profile.gi?.mode === 'lumen-hwrt') {
+  if (profile.gi?.mode === 'dynamic-gi') {
     return {
-      requestedMode: 'lumen-hwrt',
-      effectiveMode: 'lumen-hwrt',
+      requestedMode: 'dynamic-gi',
+      effectiveMode: 'dynamic-gi',
       gather: profile.gi.gather ?? 'screen-probe',
       fallbackReason: null,
       active: true,
-      activePasses: ['lumen-hwrt.probe-trace', 'lumen-hwrt.refl-trace', 'lumen-hwrt.refl-denoise'],
+      activePasses: ['dynamic-gi.probe-trace', 'dynamic-gi.refl-trace', 'dynamic-gi.refl-denoise'],
     };
   }
   return {
@@ -154,7 +154,7 @@ const GI_PROJECT_DEFINITION: EngineConfigurationDefinition = {
       renderPath: 'deferred',
       pbr: true,
       gi: {
-        mode: 'lumen-hwrt',
+        mode: 'dynamic-gi',
         gather: 'screen-probe',
         reflectionsEnabled: true,
         raysPerProbe: 2,
@@ -169,7 +169,7 @@ describe('Engine Worker GI diagnostics projection & runtime toggle under workers
     vi.stubGlobal('cancelAnimationFrame', vi.fn());
   });
 
-  it('projects RenderInspection.gi and toggles lumen-hwrt <-> off from inside the Engine Worker under default workers: auto', async () => {
+  it('projects RenderInspection.gi and toggles dynamic-gi <-> off from inside the Engine Worker under default workers: auto', async () => {
     const capabilities = executionFacts();
     // Default workers: {} (omitted -> 'auto') selects Engine + Render Workers.
     const selection = selectExecutionWorkers({ workers: {}, capabilities }).unwrap();
@@ -266,15 +266,15 @@ describe('Engine Worker GI diagnostics projection & runtime toggle under workers
     try {
       // 1. Initial GI diagnostics are readable synchronously and via inspectRenderer.
       expect(app.execution.readGiDiagnostics?.()).toEqual({
-        requestedMode: 'lumen-hwrt',
-        effectiveMode: 'lumen-hwrt',
+        requestedMode: 'dynamic-gi',
+        effectiveMode: 'dynamic-gi',
         gather: 'screen-probe',
         fallbackReason: null,
         active: true,
         activePasses: [
-          'lumen-hwrt.probe-trace',
-          'lumen-hwrt.refl-trace',
-          'lumen-hwrt.refl-denoise',
+          'dynamic-gi.probe-trace',
+          'dynamic-gi.refl-trace',
+          'dynamic-gi.refl-denoise',
         ],
       });
       const initialInspected = await app.execution.inspectRenderer?.({ fields: ['gi'] });
@@ -282,8 +282,8 @@ describe('Engine Worker GI diagnostics projection & runtime toggle under workers
         ok: true,
         value: {
           gi: expect.objectContaining({
-            requestedMode: 'lumen-hwrt',
-            effectiveMode: 'lumen-hwrt',
+            requestedMode: 'dynamic-gi',
+            effectiveMode: 'dynamic-gi',
             fallbackReason: null,
             active: true,
           }),
@@ -308,20 +308,20 @@ describe('Engine Worker GI diagnostics projection & runtime toggle under workers
         activePasses: [],
       });
 
-      // 3. Engine Worker plugin toggles GI back -> 'high' (lumen-hwrt).
+      // 3. Engine Worker plugin toggles GI back -> 'high' (dynamic-gi).
       const onResult = await workerConfiguration.setQuality({
         base: { kind: 'preset', preset: 'high' },
         groups: { globalIllumination: 'high' },
       });
       expect(onResult.ok).toBe(true);
       expect(renderWorkerPlan.rendering.profile.gi).toMatchObject({
-        mode: 'lumen-hwrt',
+        mode: 'dynamic-gi',
         gather: 'screen-probe',
         raysPerProbe: 2,
       });
       expect(app.execution.readGiDiagnostics?.()).toMatchObject({
-        requestedMode: 'lumen-hwrt',
-        effectiveMode: 'lumen-hwrt',
+        requestedMode: 'dynamic-gi',
+        effectiveMode: 'dynamic-gi',
         fallbackReason: null,
         active: true,
       });

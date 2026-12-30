@@ -6,4 +6,4 @@ export {
   getOrRegisterFallbackBiasedOrCustomShader,
   packCustomSurfaceUniformBytes,
   resolveEffectiveCustomSurfaceVariantFlags,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';

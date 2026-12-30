@@ -12,7 +12,7 @@ const STANDARD_GBUFFER_SCREEN_TRACE_BACKFACE_DIFFUSE_BIT : u32 = 0x00020000u;
 const STANDARD_GBUFFER_SCREEN_TRACE_MASK : u32 =
   STANDARD_GBUFFER_SCREEN_TRACE_CLASSIFIED_BIT | STANDARD_GBUFFER_SCREEN_TRACE_BACKFACE_DIFFUSE_BIT;
 
-// Diffuse transmission (Unreal Two-Sided Foliage): the full layout stores the
+// Diffuse transmission (standard Two-Sided Foliage): the full layout stores the
 // factor in normal_roughness.y bits 24..31 and the tint in the custom-data
 // word (lighting_context.y) with a zero subsurface weight byte, so subsurface
 // readers never see it. A subsurface profile or the ordinary Subsurface
@@ -141,7 +141,7 @@ fn decodeStandardReceiverNormal(packed : u32) -> vec3<f32> {
   return normalize(normal);
 }
 
-// Allocate more UNORM codes to dark reflectance, as with UE's encoded base
+// Allocate more UNORM codes to dark reflectance, as with encoded base
 // color. Alpha is an independent linear material scalar.
 fn encodeStandardReflectance(rgb : vec3<f32>, alpha : f32) -> u32 {
   return pack4x8unorm(vec4<f32>(sqrt(saturate(rgb)), alpha));
@@ -175,7 +175,7 @@ fn projectDeferredReceiverChannels(raw : u32, mapping : u32) -> u32 {
   let maskLimit = (1u << ((mapping >> 15u) & 3u)) - 1u;
   return (channels.x | (channels.y << 1u) | (channels.z << 2u)) & maskLimit;
 }
-// UE 5.8.1 desktop legacy Default Lit with dynamic lighting and no velocity MRT.
+// desktop legacy Default Lit with dynamic lighting and no velocity MRT.
 // R32Uint retains the logical channel widths without increasing WebGPU MRT cost.
 const COMPACT_DEFAULT_LIT : u32 = 1u;
 const COMPACT_SUBSURFACE : u32 = 2u;
@@ -193,10 +193,10 @@ const STANDARD_GBUFFER_WATER_REFLECTIONS_BIT : u32 = 1u << 21u;
 // Reuses bit 21 when STANDARD_GBUFFER_SINGLE_LAYER_WATER_BIT is 0 (mutually exclusive shading models).
 const STANDARD_GBUFFER_CLEAR_COAT_BIT : u32 = 1u << 21u;
 const STANDARD_GBUFFER_WATER_SSR_BIT : u32 = 1u << 22u;
-// Bit 23 distinguishes UE 5.9 Two-Sided Foliage (full front DiffuseColor + TwoSidedBxDF wrap/scatter)
+// Bit 23 distinguishes Two-Sided Foliage (full front DiffuseColor + wrapped GGX backscatter)
 // from glTF KHR_materials_diffuse_transmission (energy-conserving (1 - dt) front diffuse + Lambert BTDF).
 const STANDARD_GBUFFER_TWO_SIDED_FOLIAGE_BIT : u32 = 1u << 23u;
-const COMPACT_TWO_SIDED_FOLIAGE_UE5_BIT : u32 = 16u;
+const COMPACT_TWO_SIDED_FOLIAGE_WRAP_BIT : u32 = 16u;
 const COMPACT_SKIP_PRECOMPUTED_SHADOW : u32 = 32u;
 const COMPACT_SKIP_VELOCITY : u32 = 128u;
 
@@ -208,7 +208,7 @@ fn encodeCompactGBuffer(normal : vec3<f32>, metallic : f32, dielectricF0 : f32,
   return vec3<u32>(a, b, encodeCompactBaseColor(baseColor, ao));
 }
 
-// UE 5.8 SingleLayerWater ShadingModel ID 10 in Compact GBuffer A + B.
+// SingleLayerWater ShadingModel ID 10 in Compact GBuffer A + B.
 // GBuffer A bits 30..31 carry reflection/SSR admission flags; GBuffer B byte 0 carries coverage.
 fn encodeCompactWaterGBuffer(normal : vec3<f32>, coverage : f32, dielectricF0 : f32,
   roughness : f32, waterFlags : u32) -> vec2<u32> {

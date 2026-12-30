@@ -21,7 +21,7 @@ import {
   type Tape,
   usesAccelerationStructures,
 } from '@forgeax/engine-rhi-debug';
-import { createLumenHwrtKernelFeature } from '@forgeax/engine-shader/srp-lumen-hwrt';
+import { createDynamicGiKernelFeature } from '@forgeax/engine-shader/feature-dynamic-gi';
 import { describe, expect, it } from 'vitest';
 import { runCliRhiDebugOperation } from '../rhi-debug/cli-context';
 
@@ -232,8 +232,8 @@ describe('NativeRenderKernel.captureRhiFrame -> pure-Rust rhi-tape-replayer CLI 
         expect(hwrtSupported).toBe(true);
       }
       const historyPool = new TemporalHistoryPool(kernel.assets);
-      const lumen = hwrtSupported
-        ? createLumenHwrtKernelFeature(kernel.assets, {
+      const dynamicGi = hwrtSupported
+        ? createDynamicGiKernelFeature(kernel.assets, {
             historyPool,
             giEnabled: true,
             mode: 'screen-probe',
@@ -244,8 +244,8 @@ describe('NativeRenderKernel.captureRhiFrame -> pure-Rust rhi-tape-replayer CLI 
             skyIntensity: 0,
           }).unwrap()
         : null;
-      if (lumen !== null) {
-        expect(renderer.registerFeature(lumen.feature).ok).toBe(true);
+      if (dynamicGi !== null) {
+        expect(renderer.registerFeature(dynamicGi.feature).ok).toBe(true);
       }
 
       renderer.ensureMesh({ key: 'wall', ...createBoxMesh(1.4, 1.2, 0.2) }).unwrap();
@@ -384,7 +384,7 @@ describe('NativeRenderKernel.captureRhiFrame -> pure-Rust rhi-tape-replayer CLI 
         liveWitness.image.pixels,
       );
 
-      lumen?.dispose();
+      dynamicGi?.dispose();
       historyPool.dispose();
     } finally {
       sessionRes.value.dispose();

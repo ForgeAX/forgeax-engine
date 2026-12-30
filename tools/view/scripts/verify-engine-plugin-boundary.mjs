@@ -301,6 +301,11 @@ try {
   await meshInspector.waitFor();
   const meshInspection = await live.workspaceCore.invoke('entity.inspect', { targetId, targetGeneration, entityId: meshEntity.entityId });
   await meshInspector.getByTestId('insp-component-list').waitFor();
+  const internalToggle = meshInspector.getByTestId('insp-toggle-internal-ecs');
+  if (await internalToggle.count()) {
+    assert.ok(await meshInspector.getByTestId('insp-component-list').locator('button').count() < meshInspection.components.length);
+    await internalToggle.click();
+  }
   assert.equal(await meshInspector.getByTestId('insp-component-list').locator('button').count(), meshInspection.components.length);
   assert.equal(await meshInspector.getByTestId('insp-group-common').getAttribute('aria-checked'), 'true');
   assert.deepEqual(await meshInspector.locator('.insp-detail-section').evaluateAll(sections =>

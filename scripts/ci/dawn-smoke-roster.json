@@ -343,12 +343,12 @@
       ]
     },
     {
-      "package": "@forgeax/hello-hdrp-lighting",
-      "path": "apps/hello/hdrp-lighting/package.json",
+      "package": "@forgeax/hello-deferred-lighting",
+      "path": "apps/hello/deferred-lighting/package.json",
       "classification": "run",
       "gates": [
         {
-          "gateId": "hello-hdrp-lighting/smoke",
+          "gateId": "hello-deferred-lighting/smoke",
           "commandId": "smoke",
           "executionClass": "independent",
           "oracle": "frameReceipt"

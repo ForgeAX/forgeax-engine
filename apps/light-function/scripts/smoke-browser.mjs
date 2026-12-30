@@ -197,7 +197,7 @@ export default async function smokeBrowser(play) {
   const matrix = await play.step('verify-formats-lanes-and-eviction', async () => {
     await setCamera(play, 'cam1');
 
-    // r8unorm grayscale mode (UE5 Figure 1 monochrome contrast comparison)
+    // r8unorm grayscale mode (monochrome contrast comparison)
     const sR8 = await setAtlas(play, { format: 'r8unorm', debugPreview: true });
     assert.equal(sR8.atlas.format, 'r8unorm');
     shots.cam1R8 = await play.screenshot('cam1-r8-grayscale');

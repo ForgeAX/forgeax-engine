@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { createDefaultCloudCookers } from '@forgeax/engine-devkit';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
+import { createTextureGeneratorPackCooker } from '@forgeax/engine-shader-compiler';
 import {
   linearChannelToSrgb,
   type MeshAsset,
@@ -33,8 +34,8 @@ import {
   ENGINE_CONTENT_MANIFEST,
   EngineBaseContent,
   EngineContent,
-  SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS,
-  SIMPLE_VOLUMETRIC_CLOUD_PRESETS,
+  VOLUMETRIC_CLOUD_PARAMETERS,
+  VOLUMETRIC_CLOUD_PRESETS,
 } from '../index';
 
 import { impulseNoiseReference } from './impulse-noise-reference';
@@ -105,7 +106,7 @@ describe('Engine Content', () => {
     }
   });
 
-  it('publishes procedural foam and flat UE 5.8 stock materials through Water Content', async () => {
+  it('publishes procedural foam and flat stock materials through Water Content', async () => {
     const texture = textureOutputs.get(FullEngineContent.water.textures['foam-tiled']);
     expect(texture).toMatchObject({
       kind: 'gpu-texture',
@@ -150,35 +151,82 @@ describe('Engine Content', () => {
     );
   });
 
-  it('splits the 28 base GUIDs cleanly from Water with zero top-level water imports', async () => {
-    const baseIds = Object.values(EngineBaseContent).flatMap((group) => Object.values(group));
-    expect(baseIds).toHaveLength(28);
+  it('splits the 36 base GUIDs cleanly from Water with zero top-level water imports', async () => {
+    const collectGuids = (value: unknown): string[] =>
+      typeof value === 'string'
+        ? [value]
+        : Object.values(value as Record<string, unknown>).flatMap(collectGuids);
+    const baseIds = collectGuids(EngineBaseContent);
+    expect(baseIds).toHaveLength(36);
+    expect(new Set(baseIds).size).toBe(36);
     expect(EngineContent).toBe(EngineBaseContent);
     expect('water' in EngineContent).toBe(false);
     expect(ENGINE_CONTENT_MANIFEST.basePacks).toEqual(BASE_CONTENT_ASSET_PACKS);
     expect(ENGINE_CONTENT_MANIFEST.optionalDomains.water.owner).toBe(
       '@forgeax/engine-water/content',
     );
-    for (const file of ['ids.ts', 'manifest.ts', 'index.ts']) {
+    for (const file of ['ids.ts', 'clouds.ts', 'manifest.ts', 'index.ts']) {
       const source = await readFile(resolve(import.meta.dirname, '..', file), 'utf8');
       expect(source, file).not.toMatch(/(?:from|import\s*\()\s*['"]@forgeax\/engine-water/);
     }
   });
 
-  it('publishes built-in procedural volumetric cloud material and presets through EngineContent.clouds', async () => {
+  it('publishes built-in four-texture volumetric cloud material, GPU textures, and presets through EngineContent.clouds', async () => {
     const clouds = await outputs(cloudsPack);
-    expect([...clouds.keys()].sort()).toEqual(Object.values(EngineContent.clouds).sort());
+    const expectedCloudGuids = [
+      EngineContent.clouds.material,
+      ...Object.values(EngineContent.clouds.generators),
+      ...Object.values(EngineContent.clouds.textures),
+      ...CONTENT_CLOUD_PRESET_NAMES.map((name) => EngineContent.clouds[name]),
+    ];
+    expect([...clouds.keys()].sort()).toEqual(expectedCloudGuids.sort());
     const material = clouds.get(EngineContent.clouds.material);
     expect(material).toMatchObject({
       kind: 'cloud-material',
       execution: 'cooked',
       source: {
         version: 2,
-        source: 'simple-volumetric-cloud.wgsl',
-        settings: { overrideAO: true },
-        parameters: SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS,
+        source: 'volumetric-cloud.wgsl',
+        settings: {
+          advanced: true,
+          conservative: true,
+          overrideAO: true,
+          octaves: 2,
+          raymarchShadow: true,
+        },
+        parameters: VOLUMETRIC_CLOUD_PARAMETERS,
       },
     });
+    const baseTextures = [
+      ['layoutPattern', 'layout-pattern', '2d', { width: 512, height: 512 }, 'rgba16float'],
+      ['layoutMask', 'layout-mask', '2d', { width: 512, height: 512 }, 'rgba8unorm'],
+      ['heightProfile', 'height-profile', '2d', { width: 256, height: 256 }, 'rgba16float'],
+      ['bodyNoise', 'body-noise', '3d', { width: 128, height: 128, depth: 128 }, 'rgba8unorm'],
+    ] as const;
+    for (const [key, output, viewDimension, extent, format] of baseTextures) {
+      expect(clouds.get(EngineContent.clouds.textures[key]), key).toEqual({
+        kind: 'gpu-texture',
+        shape: { viewDimension, extent },
+        format,
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        source: { kind: 'generated', generator: EngineContent.clouds.generators.base, output },
+      });
+    }
+    const cirrusTextures = [
+      ['layoutCirrus', 'layout-cirrus', { width: 512, height: 512 }],
+      ['profileCirrus', 'profile-cirrus', { width: 256, height: 256 }],
+    ] as const;
+    for (const [key, output, extent] of cirrusTextures) {
+      expect(clouds.get(EngineContent.clouds.textures[key]), key).toEqual({
+        kind: 'gpu-texture',
+        shape: { viewDimension: '2d', extent },
+        format: 'rgba16float',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        source: { kind: 'generated', generator: EngineContent.clouds.generators.cirrus, output },
+      });
+    }
     for (const preset of CONTENT_CLOUD_PRESET_NAMES) {
       expect(clouds.get(EngineContent.clouds[preset]), preset).toMatchObject({
         kind: 'cloud-material-instance',
@@ -186,44 +234,73 @@ describe('Engine Content', () => {
         source: {
           version: 2,
           material: EngineContent.clouds.material,
-          overrides: SIMPLE_VOLUMETRIC_CLOUD_PRESETS[preset],
-          parameters: SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS,
+          overrides: VOLUMETRIC_CLOUD_PRESETS[preset],
+          parameters: VOLUMETRIC_CLOUD_PARAMETERS,
         },
       });
     }
   });
 
-  it('cooks both built-in Volume permutations and every instance against the same parameters', async () => {
+  it('cooks both built-in cloud GPU texture generators, Volume permutations, and every preset', async () => {
     const registry = new NativeCookerRegistry();
     for (const cooker of createDefaultCloudCookers()) registry.register(cooker);
+    registry.register(createTextureGeneratorPackCooker());
     const sourcePath = resolve(import.meta.dirname, '../../../content/assets/clouds.pack.ts');
     const clouds = await outputs(cloudsPack);
     const cook = async (kind: string, guid: string) =>
       (
-        await registry.runDraft<{ parameterIdentity: string }>(kind, {
-          guid,
-          sourcePath,
-          source: clouds.get(guid)?.source,
-        })
+        await registry.runDraft<{ parameterIdentity: string; programs?: { entries: unknown[] } }>(
+          kind,
+          {
+            guid,
+            sourcePath,
+            source: clouds.get(guid)?.source ?? clouds.get(guid),
+          },
+        )
       ).unwrap();
+    const baseGenerator = await cook('texture-generator', EngineContent.clouds.generators.base);
+    expect(baseGenerator.payload.programs?.entries).toHaveLength(4);
+    const cirrusGenerator = await cook('texture-generator', EngineContent.clouds.generators.cirrus);
+    expect(cirrusGenerator.payload.programs?.entries).toHaveLength(2);
     const material = await cook('cloud-material', EngineContent.clouds.material);
     expect(material.payload).toMatchObject({
       version: 3,
-      settings: { overrideAO: true },
-      variants: [{ staticValues: { detail: false } }, { staticValues: { detail: true } }],
+      settings: {
+        advanced: true,
+        conservative: true,
+        overrideAO: true,
+        octaves: 2,
+        raymarchShadow: true,
+      },
+      variants: [{ staticValues: { useDetail: false } }, { staticValues: { useDetail: true } }],
     });
     expect(Object.values(material.artifacts).map((a) => a.mediaType)).toEqual([
       'text/wgsl',
       'text/wgsl',
     ]);
-    expect(material.refs).toEqual([]);
+    expect(material.refs).toEqual(
+      [
+        EngineContent.clouds.textures.layoutPattern,
+        EngineContent.clouds.textures.layoutMask,
+        EngineContent.clouds.textures.heightProfile,
+        EngineContent.clouds.textures.bodyNoise,
+      ].sort(),
+    );
     for (const preset of CONTENT_CLOUD_PRESET_NAMES) {
       const instance = await cook('cloud-material-instance', EngineContent.clouds[preset]);
-      expect(instance.refs).toEqual([material.guid]);
+      const expectedRefs =
+        preset === 'wispy'
+          ? [
+              material.guid,
+              EngineContent.clouds.textures.layoutCirrus,
+              EngineContent.clouds.textures.profileCirrus,
+            ].sort()
+          : [material.guid];
+      expect(instance.refs, preset).toEqual(expectedRefs);
       expect(instance.payload.parameterIdentity).toBe(material.payload.parameterIdentity);
       expect(instance.payload).toMatchObject({
         version: 2,
-        overrides: SIMPLE_VOLUMETRIC_CLOUD_PRESETS[preset],
+        overrides: VOLUMETRIC_CLOUD_PRESETS[preset],
       });
     }
   });
@@ -241,7 +318,10 @@ describe('Engine Content', () => {
       ...Object.values(FullEngineContent.textures),
       ...Object.values(FullEngineContent.samplers),
       ...Object.values(FullEngineContent.materials),
-      ...Object.values(FullEngineContent.clouds),
+      FullEngineContent.clouds.material,
+      ...Object.values(FullEngineContent.clouds.generators),
+      ...Object.values(FullEngineContent.clouds.textures),
+      ...CONTENT_CLOUD_PRESET_NAMES.map((name) => FullEngineContent.clouds[name]),
       ...Object.values(FullEngineContent.water.textures),
       ...Object.values(FullEngineContent.water.materials),
       FullEngineContent.water.sampler,

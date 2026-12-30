@@ -41,7 +41,7 @@ afterEach(() => vi.restoreAllMocks());
       expect(componentFieldDefault(Camera, 'bloom')).toBe(0);
     });
 
-    it('Camera defaults bloomThreshold to -1 (no threshold, as Unreal)', () => {
+    it('Camera defaults bloomThreshold to -1 (no threshold, as standard)', () => {
       expect(componentFieldDefault(Camera, 'bloomThreshold')).toBe(-1);
     });
 

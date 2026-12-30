@@ -107,4 +107,116 @@ describe('analyzeProject integration', () => {
       await rm(root, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it('maps assets/bundles/<sha>.bin topModules from both plain and zstd-encoded pack-index.json / *.runtime-pack.json', async () => {
+    const { encodeDeliveryDocument } = await import('../../delivery-documents.js');
+    const { collectBundleTopAssets } = await import('../index.js');
+    const root = await mkdtemp(resolve(tmpdir(), 'forgeax-analyze-bundles-'));
+    try {
+      const bundleRel = 'assets/bundles/abc123.bin';
+      const packRel = 'assets/019a50a5-0000-7000-8000-000000000001.deadbeef.runtime-pack.json';
+      await mkdir(resolve(root, 'assets/bundles'), { recursive: true });
+      await writeFile(resolve(root, bundleRel), Buffer.alloc(16));
+      const indexJson = JSON.stringify([
+        {
+          guid: '019a50a5-0000-7000-8000-000000000001',
+          packageUrl: `./${packRel}`,
+          kind: 'texture',
+          sourcePath: 'assets/clouds/noise.pack.json',
+          name: 'Cloud Noise',
+        },
+      ]);
+      const packJson = JSON.stringify({
+        assets: [
+          {
+            guid: '019a50a5-0000-7000-8000-000000000001',
+            kind: 'texture',
+            name: 'Cloud Noise 3D',
+            artifacts: {
+              volume: {
+                path: 'bundles/abc123.bin',
+                byteRange: { offset: 0, length: 900_000, bundleDigest: 'sha256:abc123' },
+              },
+              preview: {
+                path: 'bundles/abc123.bin',
+                byteRange: { offset: 900_000, length: 120_000, bundleDigest: 'sha256:abc123' },
+              },
+              mip0: {
+                path: 'bundles/abc123.bin',
+                byteRange: { offset: 1_020_000, length: 80_000, bundleDigest: 'sha256:abc123' },
+              },
+              mip1: {
+                path: 'bundles/abc123.bin',
+                byteRange: { offset: 1_100_000, length: 40_000, bundleDigest: 'sha256:abc123' },
+              },
+              mip2: {
+                path: 'bundles/abc123.bin',
+                byteRange: { offset: 1_140_000, length: 20_000, bundleDigest: 'sha256:abc123' },
+              },
+              mip3: {
+                path: 'bundles/abc123.bin',
+                byteRange: { offset: 1_160_000, length: 10_000, bundleDigest: 'sha256:abc123' },
+              },
+            },
+          },
+        ],
+      });
+      await writeFile(resolve(root, 'pack-index.json'), indexJson);
+      await writeFile(resolve(root, packRel), packJson);
+
+      const plainMap = await collectBundleTopAssets(root, ['pack-index.json', packRel, bundleRel]);
+      expect(plainMap.get(bundleRel)).toHaveLength(5);
+      expect(plainMap.get(bundleRel)?.[0]?.rawBytes).toBe(900_000);
+      expect(plainMap.get(bundleRel)?.[0]?.id).toContain('Cloud Noise 3D');
+      expect(plainMap.get(bundleRel)?.[0]?.id).toContain('volume');
+
+      // prepareDist zstd-compresses delivery JSON documents in real builds.
+      await writeFile(
+        resolve(root, 'pack-index.json'),
+        await encodeDeliveryDocument('pack-index.json', Buffer.from(indexJson)),
+      );
+      await writeFile(
+        resolve(root, packRel),
+        await encodeDeliveryDocument(packRel, Buffer.from(packJson)),
+      );
+      const zstdMap = await collectBundleTopAssets(root, ['pack-index.json', packRel, bundleRel]);
+      expect(zstdMap.get(bundleRel)).toEqual(plainMap.get(bundleRel));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('classifies compressed .wasm.br/.wasm.gz and shaders/manifest.json, and summarizes repeated runtime URLs', async () => {
+    const { classifyFileCategory, summarizeRepeatedUrls } = await import('../index.js');
+    expect(classifyFileCategory('payload/wasm/wgpu.wasm.br')).toBe('wasm');
+    expect(classifyFileCategory('assets/modeling_kernel-Bh5Otv8F.wasm.gz')).toBe('wasm');
+    expect(classifyFileCategory('shaders/manifest.json')).toBe('shader');
+    expect(classifyFileCategory('payload/shaders/manifest.json.br')).toBe('shader');
+    expect(classifyFileCategory('assets/data.bin.br')).toBe('asset');
+    expect(classifyFileCategory('pack-index.json')).toBe('other');
+
+    const repeated = summarizeRepeatedUrls(
+      new Map([
+        ['assets/once.js', { count: 1, unitBytes: 500_000, totalRawBytes: 500_000 }],
+        ['assets/shared.js', { count: 3, unitBytes: 100_000, totalRawBytes: 300_000 }],
+        ['assets/wasm.wasm', { count: 2, unitBytes: 1_000_000, totalRawBytes: 2_000_000 }],
+      ]),
+    );
+    expect(repeated).toEqual([
+      {
+        url: 'assets/wasm.wasm',
+        count: 2,
+        unitBytes: 1_000_000,
+        totalRawBytes: 2_000_000,
+        repeatedRawBytes: 1_000_000,
+      },
+      {
+        url: 'assets/shared.js',
+        count: 3,
+        unitBytes: 100_000,
+        totalRawBytes: 300_000,
+        repeatedRawBytes: 200_000,
+      },
+    ]);
+  });
 });

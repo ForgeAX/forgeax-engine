@@ -107,7 +107,7 @@ export interface OrthonormalBasis3 {
   readonly z: Vec3Point;
 }
 
-function createMulberry32(seed: number): () => number {
+export function createMulberry32(seed: number): () => number {
   let state = Math.trunc(seed) >>> 0 || 1;
   return () => {
     state = (state + 0x6d2b79f5) | 0;

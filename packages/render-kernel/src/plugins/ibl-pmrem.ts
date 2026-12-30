@@ -5,7 +5,7 @@ import {
   pmremCubeUvExtent,
   prefilterEnvironmentCubemapRgb32f,
   prefilterEnvironmentCubemapRgba16f,
-} from '@forgeax/engine-shader/srp-ibl-pmrem';
+} from '@forgeax/engine-shader/feature-ibl-pmrem';
 import type {} from '../graph/render-plugin-host.js';
 
 /** Pure-ESM Cordis plugin supplying GGX PMREM prefiltering WGSL and CPU equirect fallback. */

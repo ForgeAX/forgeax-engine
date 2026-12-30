@@ -1,5 +1,5 @@
 #define_import_path forgeax_view::volume_inject_3d
-// UE 5.9 VolumetricFog MaterialSetupCS equivalent:
+// VolumetricFog MaterialSetupCS equivalent:
 // Evaluates up to 11 volumetric media owners (density 3D textures, procedural grain,
 // exponential height falloff, and bounded AABBs) into 3D VBufferA (sigma_s.rgb, sigma_t)
 // and VBufferB (emission.rgb, extinction-weighted phaseG). Uses 11/16 sampled textures.

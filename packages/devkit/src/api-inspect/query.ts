@@ -104,13 +104,42 @@ const OPAQUE_CORE_TYPE_NAMES = new Set([
 
 export interface IndexStore {
   readonly fileTable: readonly string[];
-  readonly files: readonly IndexedFileRecord[];
+  readonly files?: readonly IndexedFileRecord[];
+  /** Lazy bucket-backed file record reader; falls back to `files[fileId]` when absent. */
+  readonly getFile?: (fileId: number) => IndexedFileRecord | undefined;
+  /** Pre-extracted public member names keyed by `${fileId}:${localName}` for zero-bucket `--search`. */
+  readonly publicMembers?: Readonly<Record<string, readonly string[]>>;
+  /** Cached WGSL contracts to avoid disk walks during `--search` and miss fallback. */
+  readonly wgslContracts?: readonly WgslContractEntry[];
+  /** Lazy reader for sharded WGSL contracts (`.wgsl.json`). */
+  readonly getWgslContracts?: () => readonly WgslContractEntry[] | undefined;
   /** Cached ECS Component field defaults keyed by `${facade}::${rootSymbol}`. */
   readonly componentDefaults?: Readonly<Record<string, CachedComponentFields>>;
   /** Called once after a query when new Component defaults were extracted from runtime `.mjs`. */
   readonly onComponentDefaultsExtracted?: (
     updates: Readonly<Record<string, CachedComponentFields>>,
   ) => void;
+}
+
+function getFileRecord(store: IndexStore, fileId: number): IndexedFileRecord | undefined {
+  return store.getFile ? store.getFile(fileId) : store.files?.[fileId];
+}
+
+function getPublicMemberNames(
+  store: IndexStore,
+  fileId: number,
+  localName: string,
+): readonly string[] | undefined {
+  if (store.publicMembers !== undefined) {
+    return store.publicMembers[`${fileId}:${localName}`];
+  }
+  const members = getFileRecord(store, fileId)?.locals?.[localName]?.members;
+  if (!members) return undefined;
+  const out: string[] = [];
+  for (const [member, span] of Object.entries(members)) {
+    if (!span.nonPublic) out.push(member);
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 interface UnpackedSymbol {
@@ -259,7 +288,7 @@ function resolveExportInFile(
 ): ExportTarget | undefined {
   if (visited.has(fileId)) return undefined;
   visited.add(fileId);
-  const rec = store.files[fileId];
+  const rec = getFileRecord(store, fileId);
   if (!rec) return undefined;
   const local = rec.locals?.[exportName];
   if (local) return { fileId, localName: exportName, kind: local.kind };
@@ -286,7 +315,7 @@ function collectAllExportsInFile(
 ): Map<string, ExportTarget> {
   if (visited.has(fileId)) return out;
   visited.add(fileId);
-  const rec = store.files[fileId];
+  const rec = getFileRecord(store, fileId);
   if (!rec) return out;
   for (const [name, local] of Object.entries(rec.locals ?? {})) {
     if (!out.has(name)) out.set(name, { fileId, localName: name, kind: local.kind });
@@ -314,7 +343,7 @@ function sliceLocal(
   store: IndexStore,
   textCache: TextCache,
 ): ResolvedDeclRef | undefined {
-  const local = store.files[fileId]?.locals?.[localName];
+  const local = getFileRecord(store, fileId)?.locals?.[localName];
   const filePath = store.fileTable[fileId];
   if (!local || !filePath) return undefined;
   const text = textCache.sliceSpans(filePath, local.start, local.end, local.extraSpans);
@@ -328,7 +357,7 @@ function resolveIdentifierInStore(
   textCache: TextCache,
   namespaceAlias?: string,
 ): ResolvedDeclRef | undefined {
-  const fileRec = store.files[fromFileId];
+  const fileRec = getFileRecord(store, fromFileId);
   if (!fileRec) return undefined;
   if (!namespaceAlias) {
     const direct = sliceLocal(fromFileId, identName, store, textCache);
@@ -838,10 +867,9 @@ function addSymbolSearchHits(
         });
       }
     }
-    const members = store.files[sym.fileId]?.locals?.[sym.localName]?.members;
+    const members = getPublicMemberNames(store, sym.fileId, sym.localName);
     if (!members) continue;
-    for (const [member, span] of Object.entries(members)) {
-      if (span.nonPublic) continue;
+    for (const member of members) {
       const mLower = member.toLowerCase();
       const fullLower = `${lower}.${mLower}`;
       if (!mLower.includes(needle) && !fullLower.includes(needle)) continue;
@@ -927,8 +955,9 @@ function addWgslSearchHits(
   needle: string,
   enginePkgPath: string,
   hits: RankedSearchHit[],
+  cachedContracts?: readonly WgslContractEntry[],
 ): void {
-  const contracts = loadWgslContracts(enginePkgPath);
+  const contracts = cachedContracts ?? loadWgslContracts(enginePkgPath);
   const matches = findPartialWgslContracts(search, contracts, contracts.length);
   const seen = new Set<string>();
   for (const entry of matches) {
@@ -970,7 +999,8 @@ export function searchIndex(
     addAugmentationSearchHits(facadeName, record, needle, seenMembers, hits);
   }
   if (enginePkgPath !== undefined) {
-    addWgslSearchHits(search, needle, enginePkgPath, hits);
+    const cachedWgsl = store.getWgslContracts?.() ?? store.wgslContracts;
+    addWgslSearchHits(search, needle, enginePkgPath, hits, cachedWgsl);
   }
   hits.sort(
     (a, b) =>
@@ -1181,7 +1211,7 @@ function resolveObjectConstFromStore(
   store: IndexStore,
   textCache: TextCache,
 ): MemberResolveOutcome | undefined {
-  const local = store.files[sym.fileId]?.locals?.[sym.localName];
+  const local = getFileRecord(store, sym.fileId)?.locals?.[sym.localName];
   const filePath = store.fileTable[sym.fileId];
   if (!local || !filePath || local.kind !== 'const' || !hasTypeofTargetMember(local.members)) {
     return undefined;
@@ -1214,7 +1244,7 @@ function resolveMemberFromStore(
   textCache: TextCache,
   includeNonPublic = false,
 ): MemberResolveOutcome | undefined {
-  const local = store.files[sym.fileId]?.locals?.[sym.localName];
+  const local = getFileRecord(store, sym.fileId)?.locals?.[sym.localName];
   const filePath = store.fileTable[sym.fileId];
   if (!local || !filePath) return undefined;
   let currentMembers = local.members;
@@ -1416,10 +1446,9 @@ function suggestMemberHits(
       const isObjectLike =
         sym.kind === 'const' || sym.kind === 'namespace' || sym.nsTargetFileId !== undefined;
       if (objectLikeOnly !== isObjectLike) continue;
-      const members = store.files[sym.fileId]?.locals?.[sym.localName]?.members;
+      const members = getPublicMemberNames(store, sym.fileId, sym.localName);
       if (!members) continue;
-      for (const [member, span] of Object.entries(members)) {
-        if (span.nonPublic) continue;
+      for (const member of members) {
         const fullLower = `${ownerName}.${member}`.toLowerCase();
         if (!member.toLowerCase().includes(needle) && !fullLower.includes(needle)) continue;
         const label = `${facadeName}:${ownerName}.${member}`;
@@ -1491,10 +1520,11 @@ async function resolveUnqualifiedObjectMemberFallback(
         const hasMember =
           sym.nsTargetFileId !== undefined
             ? resolveExportInFile(sym.nsTargetFileId, rawQuery, store) !== undefined
-            : (() => {
-                const span = store.files[sym.fileId]?.locals?.[sym.localName]?.members?.[rawQuery];
-                return span !== undefined && (!span.nonPublic || includeNonPublic);
-              })();
+            : includeNonPublic
+              ? getFileRecord(store, sym.fileId)?.locals?.[sym.localName]?.members?.[rawQuery] !==
+                undefined
+              : (getPublicMemberNames(store, sym.fileId, sym.localName)?.includes(rawQuery) ??
+                false);
         if (!hasMember) continue;
         const dedupeKey = `${sym.fileId}\0${sym.localName}\0${rawQuery}`;
         const existing = dedupeMap.get(dedupeKey);
@@ -1882,7 +1912,12 @@ async function queryExactFromIndex(
       recordedOrigins,
     );
   }
-  return completeCommand({ query: rawQuery, matchCount: results.length, matches: results });
+  return completeCommand({
+    query: rawQuery,
+    matchCount: results.length,
+    matches: results,
+    ...(includeDocs ? { docs: true } : {}),
+  });
 }
 
 function seedBatchQueriedSymbols(
@@ -2184,9 +2219,9 @@ export async function querySymbolsFromIndex(
 ): Promise<CommandResult<unknown>> {
   const textCache = new TextCache(includeDocs, expand);
   const defaultsCtx = createComponentDefaultsContext(store);
-  let cachedWgsl: readonly WgslContractEntry[] | undefined;
+  let cachedWgsl: readonly WgslContractEntry[] | undefined = store.wgslContracts;
   const getWgslContracts = (): readonly WgslContractEntry[] => {
-    cachedWgsl ??= loadWgslContracts(enginePkgPath);
+    cachedWgsl ??= store.getWgslContracts?.() ?? loadWgslContracts(enginePkgPath);
     return cachedWgsl;
   };
   const flushDefaults = (): void => {
@@ -2214,6 +2249,9 @@ export async function querySymbolsFromIndex(
       expand,
     );
     flushDefaults();
+    if (res.ok && expand && res.value !== null && typeof res.value === 'object') {
+      return completeCommand({ ...(res.value as Record<string, unknown>), expanded: true });
+    }
     return res;
   }
   const sharedEmitted = new Set<string>();

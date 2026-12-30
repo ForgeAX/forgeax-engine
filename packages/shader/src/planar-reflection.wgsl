@@ -126,8 +126,8 @@ fn samplePlanarReflection(planar : PlanarReflectionUniform, reflection : texture
   if (weight <= 0.0) { return vec4<f32>(0.0); }
 
   // Approximate the intersection by projecting the reflected ray at the
-  // authored sphere radius in the capture's mirrored camera space (UE 5.9
-  // PlanarReflectionShared.ush:37-51). Smoothstep the normal-tilt quantization
+  // authored virtual sphere radius in the capture's mirrored camera space.
+  // Smoothstep the normal-tilt quantization
   // guard just above 10-bit G-Buffer `(0,1,0)` quantization error (`~1.91e-6`)
   // so flat Deferred mirrors remain jitter-free while subtle water ripples
   // perturb the reflection smoothly without a binary cliff.

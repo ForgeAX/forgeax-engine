@@ -1,10 +1,6 @@
-// SI-metric (m, m/s, m/s^2) & ForgeaX RH Y-up RenderGraph implementation of OceanFFT:
-// - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Public/FFTOceanPatchSubsystem.h:15-36
-// - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/FFTOceanPatchSubsystem.cpp:89-138
-//   (V7 binary truth: 512x512, OceanLengthScale = 250 cm -> 2.50 m, OceanDomainSize = 150 cm -> 1.50 m,
-//    gravity = 980 cm/s^2 -> 9.80 m/s^2, windSpeed = 55 cm/s -> 0.55 m/s, windAngle = 180 deg,
-//    windAlignement = 0 -> clamped 1, TimeScale = 2.5, PhillipsAmplitude = 3.0, Slosh = 1.0,
-//    NormalRT = RTF_RGBA16f + PostSimulate MipMapGeneration)
+// SI-metric (m, m/s, m/s^2) & ForgeAX RH Y-up RenderGraph spectral ocean FFT synthesis feature:
+//   - Phillips wave spectrum + Stockham radix-2 row/column inverse FFT + finite-difference normals
+//   - Default 512x512 RGBA16F normal/height texture with automatic post-synthesis mipmap generation
 
 import type * as RK from '@forgeax/engine-render-kernel';
 import {
@@ -38,17 +34,11 @@ export const MAX_OCEAN_FFT_RESOLUTION = 2048;
 export const DEFAULT_OCEAN_FFT_RESOLUTION = 512;
 
 /**
- * Verbatim SI-metric defaults decoded from Grid2D_OceanPatch (OceanSurfaceEmitter_2):
- * - NumCellsX / NumCellsY = 512 (@ 0x6ae7c, 0x24a902)
- * - OceanLengthScale = 250.0 cm -> 2.50 m (@ 0x24a916, 0x2fdb04)
- * - ScratchModule005.OceanDomainSize = 150.0 cm -> 1.50 m (@ 0x24f6b1, 0x2cbc3d)
- * - gravity = 980.0 cm/s^2 -> 9.80 m/s^2 (@ 0x24a90e, 0x2fdafc)
- * - windSpeed = 55.0 cm/s -> 0.55 m/s (@ 0x24a92a, 0x2fdb18)
- * - windAngle = 180.0 deg (@ 0x24a90a, 0x2fdaf8)
- * - windAlignement = 0 -> shader clamp [1, 20] = 1 (@ 0x24a91a)
- * - TimeScale = 2.5 (@ 0x24a912, 0x2fdb00)
- * - PhillipsAmplitude = 3.0 (@ 0x24a91e, 0x2fdb0c)
- * - Slosh = 1.0 (@ 0x24a926)
+ * Default SI-metric parameters for spectral ocean normal-patch synthesis:
+ * - 512x512 power-of-two FFT grid
+ * - domainLengthM = 2.50 m, normalDomainSizeM = 1.50 m
+ * - gravityMPerSec2 = 9.80 m/s^2, windSpeedMPerSec = 0.55 m/s, windAngleDegrees = 180 deg
+ * - windAlignment = 1 (clamped to [1, 20]), timeScale = 2.5, phillipsAmplitude = 3.0, slosh = 1.0
  */
 export const OCEAN_PATCH_DEFAULTS = Object.freeze({
   fftResolution: DEFAULT_OCEAN_FFT_RESOLUTION,
@@ -224,9 +214,8 @@ export function specializeOceanFftStageWgsl(baseSource: string, fftResolution: n
 }
 
 /**
- * Generates a deterministic 64x64 procedural tiling high-frequency grayscale noise texture
- * using /Engine/EngineMaterials/Good64x64TilingNoiseHighFreq (64x64, TA_Wrap,
- * TC_Grayscale, SRGB=false) with zero external disk binary dependencies.
+ * Generates a deterministic 64x64 procedural tiling high-frequency linear grayscale noise texture
+ * (wrap addressing, linear rgba8unorm) with zero external disk binary dependencies.
  */
 function buildProceduralTilingNoise64Rgba8(): Uint8Array {
   const pixels = new Uint8Array(PROCEDURAL_NOISE_SIZE_PX * PROCEDURAL_NOISE_SIZE_PX * 4);
@@ -721,7 +710,7 @@ export function createWaterOceanFftKernelFeature(
       });
       if (!fieldPassRes.ok) return fieldPassRes;
 
-      //  Grid2D_OceanPatch Exp[122] (@ 0x69eca): post-simulate mipmap generation
+      // Generate mipmap chain for filtered distance sampling after each FFT update.
       return builder.addMipGenPass(`${name}.normal-mipgen`, normalRt, () => {
         if (!pendingMipGen || allocatedMipLevelCount <= 1 || disposed || !supported) return false;
         pendingMipGen = false;

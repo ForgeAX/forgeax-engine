@@ -1,1 +1,1 @@
-  @location(__FX_TPL_0__) uv_pair__FX_TPL_1__: vec4<f32>,
+  @location(KERNEL_VERTEX_LOCATION) KERNEL_UV_PAIR_FIELD: vec4<f32>,

@@ -15,6 +15,7 @@ import { hostStartupScript, nativeStartupDocument } from '../host/startup-source
 import { type HostVersions, hostVersions } from '../host/versions.js';
 import type { DevKitAppOptions } from '../plugin-build.js';
 import type { BuildOptions, ProjectFacts } from '../types.js';
+import { resolveProjectBuildClosure } from './closure.js';
 import { desktopAddon } from './desktop-addon.js';
 import { preflightDesktopStartup } from './desktop-configuration.js';
 import { staticPackTaskUrlSpecifier } from './execution-workers.js';
@@ -186,7 +187,20 @@ serveTaskWorker(parentPort, runtimePackTaskKinds);
     ),
     writeFile(
       resolve(generated, 'desktop-game.ts'),
-      nativeGameSource('desktop', dimensions, facts),
+      nativeGameSource(
+        'desktop',
+        dimensions,
+        facts,
+        resolveProjectBuildClosure({
+          projectRoot: facts.root,
+          target: 'native',
+          serving: false,
+          appOptions: options,
+          facts,
+          sourceInventory: inventory,
+          authoredPacks: destination.authoredPacks,
+        }),
+      ),
     ),
     writeFile(
       resolve(generated, 'desktop-programs.ts'),

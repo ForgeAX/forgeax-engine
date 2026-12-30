@@ -1,3 +1,4 @@
+import { EngineContent } from '@forgeax/engine/content';
 import { AssetGuid, definePackageId } from '@forgeax/engine/pack/source';
 
 export const PACKAGE_IDS = {
@@ -17,14 +18,15 @@ export const ROOT_GUIDS = {
 } as const;
 
 export const CLOUD_GUIDS = {
-  generator: cloudAssetGuid('generator/hero-clouds'),
-  layoutPattern: cloudAssetGuid('gpu-texture/hero-clouds/layout-pattern'),
-  layoutMask: cloudAssetGuid('gpu-texture/hero-clouds/layout-mask'),
-  heightProfile: cloudAssetGuid('gpu-texture/hero-clouds/height-profile'),
-  bodyNoise: cloudAssetGuid('gpu-texture/hero-clouds/body-noise'),
-  layoutCirrus: cloudAssetGuid('gpu-texture/hero-clouds/layout-cirrus'),
-  profileCirrus: cloudAssetGuid('gpu-texture/hero-clouds/profile-cirrus'),
-  material: cloudAssetGuid('material/hero-clouds'),
+  generator: EngineContent.clouds.generators.base,
+  cirrusGenerator: EngineContent.clouds.generators.cirrus,
+  layoutPattern: EngineContent.clouds.textures.layoutPattern,
+  layoutMask: EngineContent.clouds.textures.layoutMask,
+  heightProfile: EngineContent.clouds.textures.heightProfile,
+  bodyNoise: EngineContent.clouds.textures.bodyNoise,
+  layoutCirrus: EngineContent.clouds.textures.layoutCirrus,
+  profileCirrus: EngineContent.clouds.textures.profileCirrus,
+  material: EngineContent.clouds.material,
   beerMaterial: cloudAssetGuid('material/hero-clouds-beer'),
   instances: {
     'golden-cumulus': cloudAssetGuid('instance/golden-cumulus'),
@@ -86,8 +88,8 @@ export interface SkyPresetSpec {
   readonly defaultCamera: CameraPresetId;
 }
 
-// See VolumetricCloudRendering.cpp (GetVolumetricCloudShadowmapResolution,
-// CloudShadowRayMapSampleCount). The presets specify the full projected width.
+// Shadow-map resolution and ray-sample scales normalize against 512 px and 16 samples.
+// The presets specify the full projected width.
 export function cloudPresetInputs({ layer, windVelocity }: SkyPresetSpec) {
   const {
     phaseG, phaseG2, phaseBlend, msContribution, msOcclusion, msEccentricity,

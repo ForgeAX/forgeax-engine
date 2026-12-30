@@ -1,6 +1,6 @@
 import { createPlaneGeometry, createPrimitiveMesh } from '@forgeax/engine-geometry';
 import {
-  ANTIALIAS_NONE, ANTIALIAS_TAA, ANTIALIAS_TSR, Camera, DirectionalLight, DynamicResolution, Materials, MeshFilter, MeshRenderer,
+  ANTIALIAS_NONE, ANTIALIAS_TAA, ANTIALIAS_TEMPORAL_UPSCALER, Camera, DirectionalLight, DynamicResolution, Materials, MeshFilter, MeshRenderer,
   ReflectionProbe, ScreenSpaceReflection, Skylight, perspective,
 } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
@@ -9,7 +9,7 @@ import { createReflectionTexture } from './reflection-texture.mjs';
 
 // Browser, Dawn correctness, and performance share this authored scene.
 export const SSR_FIXTURE_REVISION = 'textured-reflection-scenes-v9';
-export const SSR_ANTIALIAS_MODES = Object.freeze(['none', 'taa', 'taau', 'taa-dynamic', 'tsr']);
+export const SSR_ANTIALIAS_MODES = Object.freeze(['none', 'taa', 'taau', 'taa-dynamic', 'temporal-upscaler']);
 export const SSR_FIXTURES = Object.freeze(['cube', 'tiles', 'objects', 'no-hit', 'probe-updates', 'underside', 'atmosphere']);
 export const SSR_PARAMETERS = Object.freeze({ maxDistance: 12, thickness: 0.2, maxRoughness: 0.6 });
 
@@ -20,7 +20,7 @@ export function resolveSsrFixture(value = 'tiles') {
 
 function reflectionCameraAntialias(mode) {
   if (mode === 'none') return ANTIALIAS_NONE;
-  if (mode === 'tsr') return ANTIALIAS_TSR;
+  if (mode === 'temporal-upscaler') return ANTIALIAS_TEMPORAL_UPSCALER;
   return ANTIALIAS_TAA;
 }
 

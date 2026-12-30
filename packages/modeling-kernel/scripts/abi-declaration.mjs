@@ -33,9 +33,9 @@ function collectFromFile(srcDir, file, fnPattern, target) {
 }
 
 export function collectTieredAbiDeclarations() {
-  const core = new Map();
   const poly = new Map();
   const bake = new Map();
+  const seen = new Map();
   const srcDir = new URL('../rust/crates/kernel-wasm/src/', import.meta.url);
   const files = readdirSync(srcDir)
     .filter((file) => file.endsWith('.rs') && file !== 'lib.rs')
@@ -43,21 +43,20 @@ export function collectTieredAbiDeclarations() {
   const fnPattern =
     /((?:#\[[^\]]*\]\s*)*)pub\s+extern\s+"C"\s+fn\s+(mk_\w+)\s*\(([^()]*)\)\s*(?:->\s*(\w+)\s*)?\{/g;
   for (const file of files) {
-    if (file === 'solid_abi.rs') {
-      collectFromFile(srcDir, file, fnPattern, (name, signature) => {
-        core.set(name, signature);
-      });
-    } else {
-      collectFromFile(srcDir, file, fnPattern, (name, signature, attrs) => {
-        if (/cfg\s*\(\s*feature\s*=\s*"bake"\s*\)/.test(attrs)) {
-          bake.set(name, signature);
-        } else {
-          poly.set(name, signature);
-        }
-      });
-    }
+    collectFromFile(srcDir, file, fnPattern, (name, signature, attrs) => {
+      const prev = seen.get(name);
+      if (prev !== undefined) {
+        throw new Error(`Duplicate modeling kernel ABI symbol '${name}' in ${prev} and ${file}`);
+      }
+      seen.set(name, file);
+      if (/cfg\s*\(\s*feature\s*=\s*"bake"\s*\)/.test(attrs)) {
+        bake.set(name, signature);
+      } else {
+        poly.set(name, signature);
+      }
+    });
   }
-  return { core, poly, bake };
+  return { poly, bake };
 }
 
 function validateWasmExports(module, expectedMap, tier) {
@@ -81,26 +80,20 @@ function validateWasmExports(module, expectedMap, tier) {
 
 export function abiDeclaration(module, options = {}) {
   const tier = options.tier ?? 'full';
-  if (tier !== 'core' && tier !== 'poly' && tier !== 'full') {
+  if (tier !== 'poly' && tier !== 'full') {
     throw new Error(`Unsupported modeling WASM tier: ${String(tier)}`);
   }
-  const { core, poly, bake } = collectTieredAbiDeclarations();
+  const { poly, bake } = collectTieredAbiDeclarations();
   const full = new Map([...poly, ...bake]);
   if (module) {
-    const expected = tier === 'core' ? core : tier === 'poly' ? poly : full;
+    const expected = tier === 'poly' ? poly : full;
     validateWasmExports(module, expected, tier);
   }
-  const coreNames = [...core.keys()].sort();
   const polyNames = [...poly.keys()].sort();
   const bakeNames = [...bake.keys()].sort();
   return [
     '// Generated from the modeling kernel Rust C ABI. Run pnpm build:wasm to update.',
-    "export type ModelingKernelWasmTier = 'core' | 'poly' | 'partial' | 'full';",
-    '',
-    'export interface ModelingKernelCoreWasmExports {',
-    '  readonly memory: WebAssembly.Memory;',
-    ...coreNames.map((name) => core.get(name)),
-    '}',
+    "export type ModelingKernelWasmTier = 'poly' | 'partial' | 'full';",
     '',
     'export interface ModelingKernelPolyWasmExports {',
     '  readonly memory: WebAssembly.Memory;',

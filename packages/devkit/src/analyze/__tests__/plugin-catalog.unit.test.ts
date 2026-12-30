@@ -37,13 +37,13 @@ describe('plugin-catalog discovery and classification', () => {
     expect(catalog.plugins.some((p) => p.id === 'forgeax.pack.runtime')).toBe(true);
     expect(catalog.plugins.some((p) => p.id === 'forgeax.modeling-kernel.wasm')).toBe(true);
 
-    const lumen = catalog.plugins.find((p) => p.id === 'forgeax.render.lumen-hwrt');
-    expect(lumen).toBeDefined();
-    expect(lumen?.capabilities).toEqual(['webgpu', 'ray-query']);
-    expect(lumen?.fallbackGroup).toBe('gi');
-    expect(lumen?.priority).toBe(100);
-    expect(lumen?.domain).toBe('render');
-    expect(lumen?.packageName).toBe('@forgeax/engine-render-kernel');
+    const dynamicGi = catalog.plugins.find((p) => p.id === 'forgeax.render.dynamic-gi');
+    expect(dynamicGi).toBeDefined();
+    expect(dynamicGi?.capabilities).toEqual(['webgpu', 'ray-query']);
+    expect(dynamicGi?.fallbackGroup).toBe('gi');
+    expect(dynamicGi?.priority).toBe(100);
+    expect(dynamicGi?.domain).toBe('render');
+    expect(dynamicGi?.packageName).toBe('@forgeax/engine-render-kernel');
 
     const ssao = catalog.plugins.find((p) => p.id === 'forgeax.render.ssao');
     expect(ssao?.dependsOn).toContain('forgeax.render.hzb');
@@ -128,8 +128,8 @@ describe('plugin-catalog discovery and classification', () => {
     expect(byId.get('forgeax.render.ssao')?.rawBytes).toBe(8800);
     expect(byId.get('forgeax.render.ssao')?.pullChain?.dynamic).toBe(true);
 
-    expect(byId.get('forgeax.render.lumen-hwrt')?.status).toBe('unsupported');
-    expect(byId.get('forgeax.render.lumen-hwrt')?.unsupportedCapabilities).toEqual(['ray-query']);
+    expect(byId.get('forgeax.render.dynamic-gi')?.status).toBe('unsupported');
+    expect(byId.get('forgeax.render.dynamic-gi')?.unsupportedCapabilities).toEqual(['ray-query']);
 
     expect(byId.get('forgeax.render.stereo-xr')?.status).toBe('unsupported');
     expect(byId.get('forgeax.render.stereo-xr')?.unsupportedCapabilities).toEqual(['xr']);
@@ -149,7 +149,7 @@ describe('plugin-catalog discovery and classification', () => {
     const unsupportedIds = architecture.plugins
       .filter((entry) => entry.status === 'unsupported')
       .map((entry) => entry.id);
-    expect(unsupportedIds).toContain('forgeax.render.lumen-hwrt');
+    expect(unsupportedIds).toContain('forgeax.render.dynamic-gi');
     expect(unsupportedIds).toContain('forgeax:xr');
 
     expect(architecture.targetMatrix.map((row) => row.target)).toEqual([
@@ -160,13 +160,13 @@ describe('plugin-catalog discovery and classification', () => {
       'openxr',
     ]);
     const browserRow = architecture.targetMatrix.find((r) => r.target === 'browser-webgpu');
-    expect(browserRow?.prunedPluginIds).toContain('forgeax.render.lumen-hwrt');
+    expect(browserRow?.prunedPluginIds).toContain('forgeax.render.dynamic-gi');
     expect(browserRow?.prunedPluginIds).toContain('forgeax.render.stereo-xr');
     const wechatRow = architecture.targetMatrix.find((r) => r.target === 'wechat');
-    expect(wechatRow?.prunedPluginIds).toContain('forgeax.render.lumen-hwrt');
+    expect(wechatRow?.prunedPluginIds).toContain('forgeax.render.dynamic-gi');
     expect(wechatRow?.prunedPluginIds).toContain('forgeax.render.volumetric-fog');
     const nativeRow = architecture.targetMatrix.find((r) => r.target === 'native-desktop');
-    expect(nativeRow?.prunedPluginIds).not.toContain('forgeax.render.lumen-hwrt');
+    expect(nativeRow?.prunedPluginIds).not.toContain('forgeax.render.dynamic-gi');
     expect(nativeRow?.prunedPluginIds).toContain('forgeax.render.stereo-xr');
     const openxrRow = architecture.targetMatrix.find((r) => r.target === 'openxr');
     expect(openxrRow?.prunedPluginIds).toEqual(
@@ -391,5 +391,95 @@ export const ecsDomainPlugin = definePlugin(
     } finally {
       await rm(temp, { recursive: true, force: true });
     }
+  });
+
+  it('scopes dist/index.mjs matching to its owning package, deduplicates shared module bytes, and keeps bundled L0 & single-plugin packages active when IDs are tree-shaken', () => {
+    const catalog = getWorkspaceCatalog();
+    const renderKernelEntry = '/repo/node_modules/@forgeax/engine-render-kernel/dist/index.mjs';
+    const ecsEntry = '/repo/node_modules/@forgeax/engine-ecs/dist/index.mjs';
+    const sceneEntry = '/repo/node_modules/@forgeax/engine-scene/dist/index.mjs';
+    const rhiDebugEntry = '/repo/node_modules/@forgeax/engine-rhi-debug/dist/index.mjs';
+    const assetsRuntimeChunk = catalog.plugins
+      .find((p) => p.id === 'forgeax.kernel.assets-runtime')
+      ?.matchPaths.find((p) => p.includes('/chunk-'));
+    const appKernelChunk = catalog.plugins
+      .find((p) => p.id === 'forgeax.app.browser-kernel')
+      ?.matchPaths.find((p) => p.includes('/chunk-'));
+    expect(assetsRuntimeChunk).toBeDefined();
+    expect(appKernelChunk).toBeDefined();
+    if (!assetsRuntimeChunk || !appKernelChunk) return;
+
+    const projectRoot = '/repo/game';
+    const entryId = `${projectRoot}/src/main.ts`;
+    const architecture = classifyCatalogAgainstBuild({
+      catalog,
+      projectRoot,
+      target: 'browser',
+      modules: [
+        {
+          id: entryId,
+          isEntry: true,
+          importedIds: [
+            renderKernelEntry,
+            ecsEntry,
+            sceneEntry,
+            assetsRuntimeChunk,
+            appKernelChunk,
+          ],
+          dynamicallyImportedIds: [rhiDebugEntry],
+        },
+        { id: renderKernelEntry, isEntry: false, importedIds: [], dynamicallyImportedIds: [] },
+        { id: ecsEntry, isEntry: false, importedIds: [], dynamicallyImportedIds: [] },
+        { id: sceneEntry, isEntry: false, importedIds: [], dynamicallyImportedIds: [] },
+        { id: assetsRuntimeChunk, isEntry: false, importedIds: [], dynamicallyImportedIds: [] },
+        { id: appKernelChunk, isEntry: false, importedIds: [], dynamicallyImportedIds: [] },
+        { id: rhiDebugEntry, isEntry: false, importedIds: [], dynamicallyImportedIds: [] },
+      ],
+      chunks: [
+        {
+          fileName: 'assets/engine.js',
+          isEntry: true,
+          modules: [
+            { id: renderKernelEntry, renderedLength: 2_700_000 },
+            { id: ecsEntry, renderedLength: 100_000 },
+            { id: sceneEntry, renderedLength: 50_000 },
+            { id: assetsRuntimeChunk, renderedLength: 400_000 },
+            { id: appKernelChunk, renderedLength: 200_000 },
+          ],
+          emittedPluginIds: ['forgeax.ecs.world', 'forgeax.scene'],
+        },
+        {
+          fileName: 'assets/rhi-debug.js',
+          isEntry: false,
+          modules: [{ id: rhiDebugEntry, renderedLength: 440_000 }],
+          emittedPluginIds: [],
+        },
+      ],
+      packages: [],
+    });
+
+    const byId = new Map(architecture.plugins.map((p) => [p.id, p]));
+    expect(byId.get('forgeax.ecs.world')?.rawBytes).toBe(100_000);
+    expect(byId.get('forgeax.scene')?.rawBytes).toBe(50_000);
+    expect(byId.get('forgeax.kernel.render-host')?.status).toBe('pruned');
+    expect(byId.get('forgeax.kernel.render-host')?.rawBytes).toBe(0);
+
+    // Tree-shaken ID strings in bundled L0 kernel chunks and unique single-plugin packages stay active.
+    expect(byId.get('forgeax.kernel.assets-runtime')?.status).toBe('kernel');
+    expect(byId.get('forgeax.kernel.assets-runtime')?.rawBytes).toBe(400_000);
+    expect(byId.get('forgeax.app.browser-kernel')?.status).toBe('kernel');
+    expect(byId.get('forgeax.app.worker-execution')?.status).toBe('kernel');
+    expect(byId.get('forgeax:rhi-debug')?.status).toBe('bundled-lazy');
+    expect(byId.get('forgeax:rhi-debug')?.rawBytes).toBe(440_000);
+
+    // Domain plugin sharing appKernelChunk must remain pruned when its ID is not emitted.
+    expect(byId.get('forgeax.app.saves')?.status).toBe('pruned');
+
+    // No double counting across plugins sharing a module (sum === coverage.pluginBytes).
+    const summedPluginBytes = architecture.plugins.reduce((sum, p) => sum + p.rawBytes, 0);
+    expect(summedPluginBytes).toBe(architecture.coverage.pluginBytes);
+    expect(architecture.coverage.pluginBytes).toBeLessThanOrEqual(
+      2_700_000 + 100_000 + 50_000 + 400_000 + 200_000 + 440_000,
+    );
   });
 });

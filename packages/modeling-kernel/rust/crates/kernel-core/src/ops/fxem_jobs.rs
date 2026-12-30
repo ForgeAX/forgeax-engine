@@ -77,6 +77,8 @@ impl FxemJobError {
             }
             KernelErrorCode::Internal => ("model-internal", "kernel-internal"),
             KernelErrorCode::OpNoEffect => ("model-op-no-effect", "kernel-op-no-effect"),
+            KernelErrorCode::Partial => ("model-partial", "kernel-partial"),
+            KernelErrorCode::SolverDiverged => ("model-solver-diverged", "kernel-solver-diverged"),
         };
         let detail_json = format!(
             "{{\"field\":{},\"kernelCode\":{}}}",

@@ -4,7 +4,7 @@ import { cloudSyncPlugin } from '@forgeax/engine-render/cloud';
 import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
-import { EngineContent, SIMPLE_VOLUMETRIC_CLOUD_PRESETS } from '../content/index';
+import { EngineContent, VOLUMETRIC_CLOUD_PRESETS } from '../content/index';
 import { cloudTiersPlugin } from './cloud-tiers.fixture';
 
 interface FeatureDiagnostic {
@@ -108,8 +108,8 @@ async function rendersCloudLayer(tier: Tier): Promise<void> {
     expect(view?.frame).toBeGreaterThan(0);
     expect(view?.materialGuid).toBe(EngineContent.clouds.material);
     expect(view?.instanceGuid).toBe(EngineContent.clouds.stratocumulus);
-    expect(view?.materialValues.coverage).toBe(
-      SIMPLE_VOLUMETRIC_CLOUD_PRESETS.stratocumulus.coverage,
+    expect(view?.materialValues.coverageBias).toBe(
+      VOLUMETRIC_CLOUD_PRESETS.stratocumulus.coverageBias,
     );
     expect(errors).toEqual([]);
   } finally {

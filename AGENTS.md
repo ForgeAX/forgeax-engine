@@ -20,6 +20,15 @@ Use the [ForgeAX Engine principles](PRINCIPLES.md) for scope decisions. Compare 
 - Never switch the primary checkout's branch. Commit in an isolated `.worktrees/<branch>` worktree; preserve unrelated changes, active sessions and shared resources. Remove your clean worktree after delivery.
 - Keep this entry brief. Maintain the principles and working rules alongside Engine source in English and Simplified Chinese. Keep required guidance and links within this repository. Document each module in its owning README. Omit feature histories, package inventories and deployment logs from entry points.
 
+## Clean-room and IP governance
+
+ForgeAX Engine is Apache-2.0 licensed open-source software. Every contributor and AI agent must preserve clean-room provenance across source, shaders, assets, tests, skills and documentation:
+
+- **Allowed technical references:** public academic papers (SIGGRAPH, GDC, HPG, EGSR), public graphics and platform specifications (WebGPU, WGSL, Vulkan, glTF, OpenXR), permissive open-source projects (MIT, Apache-2.0, BSD) with mandatory [NOTICE](NOTICE) attribution for any adapted algorithm or data table, and first-principles math/physics derivation.
+- **No proprietary or source-available engine code:** never mount, read, quote or translate proprietary or source-available game engines, renderers or commercial DCC/asset tools (such as Unity, Unreal Engine, CryEngine, Frostbite, commercial Autodesk/Adobe tools or other EULA-restricted codebases). Never cite external proprietary source paths, line numbers, console variables or vendor-specific internal symbol prefixes in code, shaders, comments, tests or documentation.
+- **Vendor-neutral naming:** never adopt third-party engine, renderer or commercial DCC product trademarks as ForgeAX Engine feature, module, API, file path or render-pass names. Use neutral, industry-standard graphics and engineering terminology (for example `DynamicGI`, `TemporalUpscaler`, `VirtualShadowMap`, `ClusterLod`, `SurfaceCache`, `RadianceCache`, `ScreenProbe`).
+- **Genuine clean-room implementation and verified assets:** never bundle unverified or EULA-restricted binary or media assets, and never substitute superficial comment-stripping or symbol renaming on translated code for genuine clean-room implementation. Keep [NOTICE](NOTICE) and `THIRD_PARTY_LICENSES/` accurate and verify license and IP compliance before delivery.
+
 ## Runtime architecture and performance
 
 - Design for continuous partial change. Every admitted frame runs its normal stages for zero, sparse and dense edits. Reject scene-wide or subsystem-wide unchanged shortcuts. Process known edits at their source by row, range and affected consumers, or use a bounded sequential traversal. Count the cost of discovering changes, including compatibility observers during gameplay writes. Verify the same changing scene through its actual local or Worker entry and identify which thread paid each cost.
@@ -49,7 +58,7 @@ Use the [ForgeAX Engine principles](PRINCIPLES.md) for scope decisions. Compare 
 - Chromium launches start with `chromiumSandbox: true`. DevKit owns the one retry with sandboxing disabled after a confirmed sandbox failure. Keep other launchers on the sandboxed path. Use the user's exact SSH endpoint for a runner target, without guessing a nested container.
 - CI runs a lean build-once / fan-out pipeline on the self-hosted Linux runner fleet with a 15-minute PR execution target (queueing reported separately). Validate candidate repairs locally with relevant `pnpm ci:focus` checks before pushing. Never push directly to main. CI changes update [CI operations](scripts/ci/README.md) and affected skill routes.
 - Start with relevant build/type/unit/lint checks; shortcuts do not replace required acceptance. Use `pnpm test:layout` for moved/added tests. Metrics follow `schemas/forgeax-metrics.schema.json`; quality ratchets and full commands live in the [CI guide](scripts/ci/README.md) and [workspace scripts](package.json).
-- Do not commit any `reports` directory or upload one as a CI artifact. Executable templates, test fixtures and required licensing and provenance remain source assets. Keep raw measurements outside the source checkout. Before committing run `pnpm check:no-reports` and `node scripts/ci/check-root-docs.mjs`.
+- Do not commit any `reports` directory or upload one as a CI artifact. Executable templates, test fixtures and required licensing and provenance remain source assets. Keep raw measurements outside the source checkout. Before committing run `pnpm check:ip-compliance`, `pnpm check:no-reports` and `node scripts/ci/check-root-docs.mjs`.
 
 ## Read details only when needed
 

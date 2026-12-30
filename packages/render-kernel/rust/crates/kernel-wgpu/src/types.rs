@@ -910,9 +910,8 @@ pub fn format_has_stencil(format: wgpu::TextureFormat) -> bool {
     )
 }
 
-/// Resolves `wgpu::SamplerDescriptor::anisotropy_clamp` from a `NativeSamplerDesc`.
-/// Matches UE 5.8.1 `RHIUtilities.h::ComputeAnisotropyRT` (`Clamp(..., 1, 16)`) and
-/// `RHI.h::FSamplerStateInitializerRHI::MaxAnisotropy`, plus the WebGPU/wgpu rule that
+/// Resolves `wgpu::SamplerDescriptor::anisotropy_clamp` from a `NativeSamplerDesc`, clamping
+/// requested anisotropy to `[1, 16]` and enforcing the WebGPU/wgpu rule that
 /// `anisotropy_clamp > 1` requires mag, min and mipmap filters to all be Linear.
 pub fn resolve_sampler_anisotropy_clamp(
     max_anisotropy: Option<u16>,

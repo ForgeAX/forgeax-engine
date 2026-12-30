@@ -49,6 +49,7 @@ import {
   validatePackDefinition,
   validatePluginAssetSource,
 } from '@forgeax/engine-pack/source';
+import { isEngineMaterial } from '@forgeax/engine-shader/internal/material-identity';
 import type { ToolCommandContract } from '@forgeax/engine-tool-runtime';
 import {
   type Asset,
@@ -783,11 +784,7 @@ async function contentFromOutputs(
       'execution' in asset
     )
       throw new TypeError('runtime outputs must be prepared assets, not build-only source');
-    if (
-      asset.kind === 'material' &&
-      Array.isArray(asset.passes) &&
-      !(await import('@forgeax/engine-shader')).isEngineMaterial(asset)
-    )
+    if (asset.kind === 'material' && Array.isArray(asset.passes) && !isEngineMaterial(asset))
       throw new TypeError('authored material programs require build-time Cook');
     const guid = AssetGuid.format(AssetGuid.derive(definePackageId(packageId), sourceKey));
     const producer = need(producers.get(asset.kind), `no runtime asset producer for ${asset.kind}`);

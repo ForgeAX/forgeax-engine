@@ -357,6 +357,17 @@ export class World {
     },
     copyArray: (entity, component, fieldName, target) =>
       this.copyArrayTo(entity, component, fieldName, target),
+    findAttachedComponent: (name) => {
+      const registered = this.components.resolve(name);
+      if (registered !== undefined) return registered;
+      for (const arch of this.graph.archetypes) {
+        if (!arch || arch.size === 0) continue;
+        for (const component of arch.components) {
+          if (component.name === name) return component;
+        }
+      }
+      return undefined;
+    },
   };
   // ── Internal state ──
 

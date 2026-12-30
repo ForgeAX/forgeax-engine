@@ -349,3 +349,16 @@ it('forwards resolveTarget and finishPreviewCamera to the asset preview presenta
   await live.finishPreviewCamera({ targetId: 'mesh' });
   assert.equal(seen.at(-1).targetId, 'mesh');
 });
+
+it('keeps owner-placed workspace iframe visible while Play target is active', async () => {
+  const { ViewWorkspaceShell } = await import('../packages/view-plugin-viewport/src/workspace-shell.ts');
+  const surface = { hidden: false, style: { display: '' }, dataset: {} };
+  const shell = Object.create(ViewWorkspaceShell.prototype);
+  shell.applyTargetSurfaceVisibility({ surfacePlacement: 'owner', surface }, 'workspace', false);
+  assert.equal(surface.hidden, false);
+  assert.equal(surface.style.display, '');
+
+  shell.applyTargetSurfaceVisibility({ surfacePlacement: 'shell', surface }, 'workspace', false);
+  assert.equal(surface.hidden, true);
+  assert.equal(surface.style.display, 'none');
+});

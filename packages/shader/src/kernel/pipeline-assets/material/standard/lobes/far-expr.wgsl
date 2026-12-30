@@ -1,8 +1,15 @@
 
-  var _ds_ref = __FX_TPL_0__;
-  var _ds_near = __FX_TPL_1__;
-  var _ds_far = __FX_TPL_2__;
-  if (!(__FX_TPL_3__)) {
+#ifdef STD_TIER1
+  var _ds_ref = u_mat.extra[7].xyz;
+  var _ds_near = u_mat.extra[8].x;
+  var _ds_far = u_mat.extra[8].y;
+  if (!(u_mat.extra[7].w > 0.5)) {
+#else
+  var _ds_ref = u_view.camera_pos_exposure.xyz;
+  var _ds_near = 0.1;
+  var _ds_far = 100.0;
+  if (!(false)) {
+#endif
     _ds_ref = u_view.camera_pos_exposure.xyz;
     for (var _li: u32 = 0u; _li < min(u_view.light_meta.x, 32u); _li = _li + 1u) {
       let _lt = s_lights[_li];

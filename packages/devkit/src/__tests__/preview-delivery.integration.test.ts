@@ -41,6 +41,7 @@ it('previews the selected player bytes and validator instead of the diagnostic d
     expect(value.serves).toBe(player);
     const url = value.urls.local[0];
     if (!url) throw new Error('preview URL');
+    expect(new URL(url).hostname).toBe('127.0.0.1');
     const response = await fetch(new URL('pack-index.json', url));
     const bytes = Buffer.from(await response.arrayBuffer());
     expect(bytes).toEqual(await readFile(join(player, 'pack-index.json')));
@@ -83,6 +84,7 @@ it('previews the selected player bytes and validator instead of the diagnostic d
       expect(envelope.ok, stderr).toBe(true);
       const address = envelope.value.urls.local[0];
       if (!address) throw new Error('CLI preview URL');
+      expect(new URL(address).hostname).toBe('127.0.0.1');
       // The startup JSON is not a terminal result: subsequent HTTP reads still
       // belong to this foreground process until its caller stops it.
       for (let request = 0; request < 3; request++) {

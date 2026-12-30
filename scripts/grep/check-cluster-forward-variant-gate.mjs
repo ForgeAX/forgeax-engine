@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// feat-20260609-hdrp-cluster-fragment-ggx M1 / w3 (AC-04) + M2 / w11 (AC-08)
+// feat-20260609-cluster-fragment-ggx M1 / w3 (AC-04) + M2 / w11 (AC-08)
 // + M4 / w18 (AC-07) + M4 / w34 (grep: variant resolution references).
 //
 // Grep gate: assert that default-standard-pbr.wgsl carries BOTH
@@ -32,7 +32,7 @@
 //   - render assembly: `findVariantByKey` is called within
 //     `getMaterialShaderPipeline` (the variant WGSL resolution path).
 //   - record/ cluster: the concrete prepared bind-group fact
-//     (`hdrpClusterBindGroup !== null`) feeds `standardCapabilityVariantSet`,
+//     (`clusterBindGroup !== null`) feeds `standardCapabilityVariantSet`,
 //     confirming the record stage passes the same clustered decision to the
 //     PSO builder rather than reading a second frame-state mirror.
 //
@@ -237,7 +237,7 @@ if (hits.length > 0) {
     console.error(`  - ${h}`);
   }
   console.error(
-    '\nfeat-20260609-hdrp-cluster-fragment-ggx requires:\n' +
+    '\nClustered fragment GGX lighting requires:\n' +
       '  AC-04: #pragma variant_axis CLUSTER_FORWARD_AVAILABLE + #import standard cluster accessor\n' +
       '  AC-07: typed Standard clustered lane writes the HDR scene color (M4)\n' +
       '  AC-08: frag_coord / 800u / 600u absent from standard-cluster.wgsl\n' +

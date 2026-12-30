@@ -75,10 +75,10 @@ const SPOT_SHADOW_HEAVY_TEST_TIMEOUT_MS = process.env.FORGEAX_DAWN_PARTITION ===
   : 600_000;
 const lightCaseNames = ['directional', 'point', 'spot', 'khr-spot'] as const;
 const casePaths = lightCaseNames.map((name) =>
-  resolve(import.meta.dirname, `../cases/${name}-urp.json`),
+  resolve(import.meta.dirname, `../cases/${name}-forward.json`),
 );
-const hdrpCasePaths = lightCaseNames.map((name) =>
-  resolve(import.meta.dirname, `../cases/${name}-hdrp.json`),
+const deferredCasePaths = lightCaseNames.map((name) =>
+  resolve(import.meta.dirname, `../cases/${name}-deferred.json`),
 );
 const validate = new Ajv2020({ allErrors: true, strict: false }).compile(sceneCaseSchema);
 
@@ -226,19 +226,16 @@ function createDawnSurface(width: number, height: number): DawnSurface {
   };
 }
 
-function spawnHdrpScene(
+function spawnDeferredCameraAndFloor(
   world: World,
   assets: AssetRegistry,
   sceneCase: SceneCase,
-  spotScene?: SpotShadowScene,
-  falsifier?: SpotShadowFalsifierId,
-  receiver: SpotShadowReceiverVariant = 'base',
-  projectorEnabled = false,
+  spotScene: SpotShadowScene | undefined,
+  receiver: SpotShadowReceiverVariant,
 ): void {
-  const light = sceneCase.light;
-  if (light === undefined) throw new Error(`HDRP case ${sceneCase.caseId} is missing light metadata`);
-  const plane = createPlaneGeometry(spotScene?.floor.size[0] ?? 2.8, spotScene?.floor.size[1] ?? 2.8);
-  if (!plane.ok) throw new Error(`HDRP plane creation failed: ${plane.error.code}`);
+  const floorSize = spotScene?.floor.size ?? [2.8, 2.8];
+  const plane = createPlaneGeometry(floorSize[0], floorSize[1]);
+  if (!plane.ok) throw new Error(`deferred plane creation failed: ${plane.error.code}`);
   const meshHandle = assets.create(plane.value).unwrap();
   const materialHandle = assets.create(Materials.standard({
     baseColor: [0.55, 0.55, 0.6, 1],
@@ -246,19 +243,21 @@ function spawnHdrpScene(
     roughness: 0.9,
     ...(receiver === 'clearcoat' ? { clearcoat: 1, clearcoatRoughness: 0.2 } : {}),
   })).unwrap();
+  const camera = spotScene?.camera;
+  const dims = spotScene?.scene ?? sceneCase.scene;
   world.spawn(
     {
       component: Transform,
       data: {
-        pos: spotScene?.camera.position ?? [0, 0, 3],
-        quat: spotScene?.camera.rotation ?? [0, 0, 0, 1],
+        pos: camera?.position ?? [0, 0, 3],
+        quat: camera?.rotation ?? [0, 0, 0, 1],
       },
     },
     {
       component: Camera,
       data: {
-        fov: ((spotScene?.camera.fovDeg ?? 45) * Math.PI) / 180,
-        aspect: (spotScene?.scene.width ?? sceneCase.scene.width) / (spotScene?.scene.height ?? sceneCase.scene.height),
+        fov: ((camera?.fovDeg ?? 45) * Math.PI) / 180,
+        aspect: dims.width / dims.height,
         near: 0.1,
         far: 100,
         tonemap: TONEMAP_ACES_FILMIC,
@@ -276,39 +275,42 @@ function spawnHdrpScene(
     { component: MeshFilter, data: { assetHandle: meshHandle } },
     { component: MeshRenderer, data: { materials: [materialHandle] } },
   ).unwrap();
+}
 
-  if (spotScene !== undefined && falsifier !== 'no-caster') {
-    const occluderMaterial = assets.create(Materials.standard({
-      baseColor: [0.85, 0.5, 0.25, 1],
-      metallic: 0,
-      roughness: 0.6,
-    })).unwrap();
-    const occluderPosition = falsifier === 'reverse-occlusion'
-      ? ( [
-        spotScene.occluder.position[0],
-        spotScene.floor.position[1] - spotScene.occluder.size[1],
-        spotScene.occluder.position[2],
-      ] as const)
-        : spotScene.occluder.position;
-    world.spawn(
-      { component: Transform, data: { pos: occluderPosition } },
-      { component: MeshFilter, data: { assetHandle: assets.create(createPrimitiveMesh('cube').unwrap()).unwrap() } },
-      { component: MeshRenderer, data: { materials: [occluderMaterial] } },
-    ).unwrap();
-  }
+function spawnDeferredOccluder(
+  world: World,
+  assets: AssetRegistry,
+  spotScene: SpotShadowScene,
+  falsifier?: SpotShadowFalsifierId,
+): void {
+  const occluderMaterial = assets.create(Materials.standard({
+    baseColor: [0.85, 0.5, 0.25, 1],
+    metallic: 0,
+    roughness: 0.6,
+  })).unwrap();
+  const occluderPosition = falsifier === 'reverse-occlusion'
+    ? ([
+      spotScene.occluder.position[0],
+      spotScene.floor.position[1] - spotScene.occluder.size[1],
+      spotScene.occluder.position[2],
+    ] as const)
+    : spotScene.occluder.position;
+  world.spawn(
+    { component: Transform, data: { pos: occluderPosition } },
+    { component: MeshFilter, data: { assetHandle: assets.create(createPrimitiveMesh('cube').unwrap()).unwrap() } },
+    { component: MeshRenderer, data: { materials: [occluderMaterial] } },
+  ).unwrap();
+}
 
-  const color = [light.color[0], light.color[1], light.color[2]] as [number, number, number];
-  if (light.kind === 'directional') {
-    world.spawn({ component: DirectionalLight, data: { direction: light.direction ?? [0, 0, -1], color, intensity: light.intensity, castShadow: false } }).unwrap();
-    return;
-  }
-  if (light.kind === 'point') {
-    world.spawn(
-      { component: Transform, data: { pos: [0, 0, 2] } },
-      { component: PointLight, data: { color, intensity: light.intensity, range: light.range ?? 10 } },
-    ).unwrap();
-    return;
-  }
+function spawnDeferredSpotAndClusterLights(
+  world: World,
+  assets: AssetRegistry,
+  light: NonNullable<SceneCase['light']>,
+  color: [number, number, number],
+  spotScene: SpotShadowScene | undefined,
+  falsifier: SpotShadowFalsifierId | undefined,
+  projectorEnabled: boolean,
+): void {
   const spot = spotScene?.light;
   const projectorHandle = projectorEnabled
     ? assets.create(projectorTexture()).unwrap()
@@ -333,41 +335,62 @@ function spawnHdrpScene(
     component: DirectionalLight,
     data: { direction: [-0.2, -1, -0.3], color: [1, 1, 1], intensity: 0.5, castShadow: false },
   }).unwrap();
-  const pointLightPositions = [
-    [0.7, 0.2, 2],
-    [2.3, -3.3, -4],
-    [-4, 2, -12],
-    [0, 0, -3],
-  ] as const;
-  const pointLightColors = [
-    [1, 1, 1],
-    [1, 0, 0],
-    [0, 1, 0],
-    [0, 0, 1],
-  ] as const;
-  for (let index = 0; index < pointLightPositions.length; index += 1) {
-    const position = pointLightPositions[index];
-    const color = pointLightColors[index];
-    if (position === undefined || color === undefined) continue;
+  const clusterPoints: readonly (readonly [readonly [number, number, number], readonly [number, number, number]])[] = [
+    [[0.7, 0.2, 2], [1, 1, 1]],
+    [[2.3, -3.3, -4], [1, 0, 0]],
+    [[-4, 2, -12], [0, 1, 0]],
+    [[0, 0, -3], [0, 0, 1]],
+  ];
+  for (const [position, pointColor] of clusterPoints) {
     world.spawn(
       { component: Transform, data: { pos: position } },
-      { component: PointLight, data: { color, intensity: 100, range: 50 } },
+      { component: PointLight, data: { color: pointColor, intensity: 100, range: 50 } },
     ).unwrap();
   }
 }
 
-async function readHdrpEvidence(
+function spawnDeferredScene(
+  world: World,
+  assets: AssetRegistry,
+  sceneCase: SceneCase,
+  spotScene?: SpotShadowScene,
+  falsifier?: SpotShadowFalsifierId,
+  receiver: SpotShadowReceiverVariant = 'base',
+  projectorEnabled = false,
+): void {
+  const light = sceneCase.light;
+  if (light === undefined) throw new Error(`deferred case ${sceneCase.caseId} is missing light metadata`);
+  spawnDeferredCameraAndFloor(world, assets, sceneCase, spotScene, receiver);
+  if (spotScene !== undefined && falsifier !== 'no-caster') {
+    spawnDeferredOccluder(world, assets, spotScene, falsifier);
+  }
+  const color: [number, number, number] = [light.color[0], light.color[1], light.color[2]];
+  if (light.kind === 'directional') {
+    world.spawn({ component: DirectionalLight, data: { direction: light.direction ?? [0, 0, -1], color, intensity: light.intensity, castShadow: false } }).unwrap();
+    return;
+  }
+  if (light.kind === 'point') {
+    world.spawn(
+      { component: Transform, data: { pos: [0, 0, 2] } },
+      { component: PointLight, data: { color, intensity: light.intensity, range: light.range ?? 10 } },
+    ).unwrap();
+    return;
+  }
+  spawnDeferredSpotAndClusterLights(world, assets, light, color, spotScene, falsifier, projectorEnabled);
+}
+
+async function readDeferredEvidence(
   legacyHost: KernelCompatDebugDrawHost,
   sceneCase: SceneCase,
   expectedPipelineId: 'forgeax::standard',
 ): Promise<CapturedProducerEvidence> {
   const linearResult = await legacyHost.observeCurrentFrame({ semantic: 'linear-hdr' });
-  if (!linearResult.ok) throw new Error(`HDRP linear readback failed: ${linearResult.error.code}`);
+  if (!linearResult.ok) throw new Error(`deferred linear readback failed: ${linearResult.error.code}`);
   if (linearResult.value.metadata.pipelineId !== 'forgeax::standard') {
-    throw new Error(`HDRP producer identity mismatch: ${linearResult.value.metadata.pipelineId}`);
+    throw new Error(`deferred producer identity mismatch: ${linearResult.value.metadata.pipelineId}`);
   }
   const finalResult = await legacyHost.observeCurrentFrame({ semantic: 'final-display' });
-  if (!finalResult.ok) throw new Error(`HDRP display readback failed: ${finalResult.error.code}`);
+  if (!finalResult.ok) throw new Error(`deferred display readback failed: ${finalResult.error.code}`);
   const finalBytes = finalResult.value.bytes;
   const evidence = {
     linearHdr: projectObservation('linearHdr', {
@@ -433,19 +456,19 @@ async function capturePipelineEvidence(
     const worldAttachment1 = renderer.attach(world);
     if (!worldAttachment1.ok) throw worldAttachment1.error;
     lease = worldAttachment1.value;
-    const spotScene = sceneCase.caseId === 'direct-spot-urp'
-      ? SPOT_SHADOW_SCENES.urp
-      : sceneCase.caseId === 'direct-spot-hdrp'
-        ? SPOT_SHADOW_SCENES.hdrp
+    const spotScene = sceneCase.caseId === 'direct-spot-forward'
+      ? SPOT_SHADOW_SCENES.forward
+      : sceneCase.caseId === 'direct-spot-deferred'
+        ? SPOT_SHADOW_SCENES.deferred
         : undefined;
-    spawnHdrpScene(world, constructed.value.assets, sceneCase, spotScene, falsifier, receiver, projectorEnabled);
+    spawnDeferredScene(world, constructed.value.assets, sceneCase, spotScene, falsifier, receiver, projectorEnabled);
     world.update().unwrap();
     for (let frame = 0; frame < captureFrames; frame += 1) {
       await drawReadyFrame(renderer, { source: lease });
       if (frame + 1 < captureFrames) world.update().unwrap();
     }
     return {
-      ...(await readHdrpEvidence(legacyHost, sceneCase, pipelineId)),
+      ...(await readDeferredEvidence(legacyHost, sceneCase, pipelineId)),
       errorCodes,
     };
   } finally {
@@ -474,7 +497,7 @@ function producerArtifactPath(basePath: string, caseId: string): string {
     : `${basePath}-${caseId}.json`;
 }
 
-async function createHdrpArtifact(
+async function createDeferredArtifact(
   sceneCase: SceneCase,
   capture: CapturedProducerEvidence,
 ): Promise<Awaited<ReturnType<typeof createPipelineEvidenceArtifact>>> {
@@ -489,7 +512,7 @@ async function createHdrpArtifact(
     || finalDisplay.bytes === undefined
     || finalDisplay.format === undefined
     || finalDisplay.size === undefined
-  ) throw new Error(`HDRP producer evidence is incomplete for ${sceneCase.caseId}`);
+  ) throw new Error(`deferred producer evidence is incomplete for ${sceneCase.caseId}`);
   return createPipelineEvidenceArtifact({
     invocationId: process.env.FORGEAX_PARITY_INVOCATION_ID ?? 'm4-dawn-artifact-contract',
     sceneCase,
@@ -503,7 +526,7 @@ async function createHdrpArtifact(
       implementation: 'forgeax',
       version: 'workspace',
       renderer: 'dawn',
-      adapterId: 'forgeax-dawn-hdrp',
+      adapterId: 'forgeax-dawn-deferred',
     },
     normalization: {
       authorityId: 'threeR184SquaredWindow',
@@ -517,61 +540,61 @@ async function createHdrpArtifact(
 }
 
 describe('direct-light Dawn evidence contract', () => {
-  it('captures one fixed spot-shadow scene through paired URP and HDRP Dawn producers', async () => {
+  it('captures one fixed spot-shadow scene through paired forward and deferred Dawn producers', async () => {
     if (!dawnReady) throw new Error('dawn-node navigator.gpu is required for spot-shadow paired evidence');
-    const scene = SPOT_SHADOW_SCENES.hdrp;
+    const scene = SPOT_SHADOW_SCENES.deferred;
     for (const receiver of ['base', 'clearcoat'] as const) {
-      const urpCapture = await capturePipelineEvidence(
-        asSceneCase(SPOT_SHADOW_SCENES.urp, 'urp'),
+      const forwardCapture = await capturePipelineEvidence(
+        asSceneCase(SPOT_SHADOW_SCENES.forward, 'forward'),
         'forgeax::standard',
         undefined,
         receiver,
       );
-      const hdrpCapture = await capturePipelineEvidence(
-        asSceneCase(scene, 'hdrp'),
+      const deferredCapture = await capturePipelineEvidence(
+        asSceneCase(scene, 'deferred'),
         'forgeax::standard',
         undefined,
         receiver,
       );
-      const urpBytes = urpCapture.evidence.linearHdr.bytes;
-      const hdrpBytes = hdrpCapture.evidence.linearHdr.bytes;
-      if (!(urpBytes instanceof Uint8Array) || !(hdrpBytes instanceof Uint8Array)) {
+      const forwardBytes = forwardCapture.evidence.linearHdr.bytes;
+      const deferredBytes = deferredCapture.evidence.linearHdr.bytes;
+      if (!(forwardBytes instanceof Uint8Array) || !(deferredBytes instanceof Uint8Array)) {
         throw new Error(`spot-shadow ${receiver} paired linear HDR bytes are unavailable`);
       }
-      const urpMetrics = measureSpotShadowDelta(urpBytes, SPOT_SHADOW_SCENES.urp);
-      const hdrpMetrics = measureSpotShadowDelta(hdrpBytes, scene);
+      const forwardMetrics = measureSpotShadowDelta(forwardBytes, SPOT_SHADOW_SCENES.forward);
+      const deferredMetrics = measureSpotShadowDelta(deferredBytes, scene);
 
-      expect(urpCapture.pipelineId).toBe('forgeax::standard');
-      expect(hdrpCapture.pipelineId).toBe('forgeax::standard');
-      expect(urpCapture.evidence.linearHdr.status).toBe('ready');
-      expect(hdrpCapture.evidence.linearHdr.status).toBe('ready');
-      expect(urpMetrics.delta, `${receiver} URP metrics`).toBeGreaterThan(scene.threshold.shadowDelta);
-      expect(hdrpMetrics.delta, JSON.stringify({ receiver, urpMetrics, hdrpMetrics })).toBeGreaterThan(scene.threshold.shadowDelta);
-      expect(Math.abs(urpMetrics.delta - hdrpMetrics.delta), `${receiver} cross-pipeline metrics`).toBeLessThanOrEqual(scene.threshold.pipelineEpsilon);
+      expect(forwardCapture.pipelineId).toBe('forgeax::standard');
+      expect(deferredCapture.pipelineId).toBe('forgeax::standard');
+      expect(forwardCapture.evidence.linearHdr.status).toBe('ready');
+      expect(deferredCapture.evidence.linearHdr.status).toBe('ready');
+      expect(forwardMetrics.delta, `${receiver} forward metrics`).toBeGreaterThan(scene.threshold.shadowDelta);
+      expect(deferredMetrics.delta, JSON.stringify({ receiver, forwardMetrics, deferredMetrics })).toBeGreaterThan(scene.threshold.shadowDelta);
+      expect(Math.abs(forwardMetrics.delta - deferredMetrics.delta), `${receiver} cross-pipeline metrics`).toBeLessThanOrEqual(scene.threshold.pipelineEpsilon);
       const record = createDirectLightPairedRecord({
         exactSha: currentDirectLightExactSha(),
         scene,
         receiver,
-        legacyProjectedExpected: urpMetrics,
+        legacyProjectedExpected: forwardMetrics,
         dawn: {
-          ...directLightCarrierIdentity('dawn', hdrpCapture.evidence.linearHdr.backendId ?? 'unavailable-by-api'),
-          observed: hdrpMetrics,
-          provenance: await dawnProvenance(hdrpCapture.evidence.linearHdr.backendId ?? 'unavailable-by-api'),
+          ...directLightCarrierIdentity('dawn', deferredCapture.evidence.linearHdr.backendId ?? 'unavailable-by-api'),
+          observed: deferredMetrics,
+          provenance: await dawnProvenance(deferredCapture.evidence.linearHdr.backendId ?? 'unavailable-by-api'),
         },
       });
       console.log(`DIRECT_LIGHT_PAIRED_RECORD ${JSON.stringify(record)}`);
     }
   }, SPOT_SHADOW_HEAVY_TEST_TIMEOUT_MS);
 
-  it('reports HDRP spot-shadow falsifier pixels for an external baseline comparison', async () => {
+  it('reports deferred spot-shadow falsifier pixels for an external baseline comparison', async () => {
     if (process.env.FORGEAX_DAWN_SPOT_SHADOW_METRICS !== '1') return;
     const falsifier = process.env.FORGEAX_DAWN_SPOT_SHADOW_FALSIFIER;
     if (falsifier !== undefined && falsifier !== 'tile-minus-one' && falsifier !== 'wrong-tile' && falsifier !== 'eval-spot') {
-      throw new Error(`unknown HDRP spot-shadow falsifier ${falsifier}`);
+      throw new Error(`unknown deferred spot-shadow falsifier ${falsifier}`);
     }
     if (!dawnReady) throw new Error('dawn-node navigator.gpu is required for shader falsifiers');
-    const metricPipeline = process.env.FORGEAX_DAWN_SPOT_SHADOW_PIPELINE === 'urp' ? 'urp' : 'hdrp';
-    const scene = metricPipeline === 'urp' ? SPOT_SHADOW_SCENES.urp : SPOT_SHADOW_SCENES.hdrp;
+    const metricPipeline = process.env.FORGEAX_DAWN_SPOT_SHADOW_PIPELINE === 'forward' ? 'forward' : 'deferred';
+    const scene = metricPipeline === 'forward' ? SPOT_SHADOW_SCENES.forward : SPOT_SHADOW_SCENES.deferred;
     const sceneFalsifier = process.env.FORGEAX_DAWN_SPOT_SHADOW_SCENE_FALSIFIER as
       | SpotShadowFalsifierId | undefined;
     const capture = await capturePipelineEvidence(
@@ -607,8 +630,8 @@ describe('direct-light Dawn evidence contract', () => {
   }, 120_000);
 
   for (const pipelineCase of [
-    { scene: SPOT_SHADOW_SCENES.urp, pipeline: 'urp' as const, pipelineId: 'forgeax::standard' as const },
-    { scene: SPOT_SHADOW_SCENES.hdrp, pipeline: 'hdrp' as const, pipelineId: 'forgeax::standard' as const },
+    { scene: SPOT_SHADOW_SCENES.forward, pipeline: 'forward' as const, pipelineId: 'forgeax::standard' as const },
+    { scene: SPOT_SHADOW_SCENES.deferred, pipeline: 'deferred' as const, pipelineId: 'forgeax::standard' as const },
   ]) {
     for (const receiver of ['base', 'clearcoat'] as const) {
       it(`keeps no-caster and no-shadow-allocation as real-pixel falsifiers (${pipelineCase.pipeline}/${receiver})`, async () => {
@@ -738,17 +761,17 @@ describe('direct-light Dawn evidence contract', () => {
   });
 
   for (const [index, lightKind] of lightCaseNames.entries()) {
-    it(`captures independent HDRP producer evidence (${lightKind})`, async () => {
-      if (!dawnReady) throw new Error('dawn-node navigator.gpu is required for HDRP producer evidence');
-      const result = await loadSceneCase(hdrpCasePaths[index]!);
+    it(`captures independent deferred producer evidence (${lightKind})`, async () => {
+      if (!dawnReady) throw new Error('dawn-node navigator.gpu is required for deferred producer evidence');
+      const result = await loadSceneCase(deferredCasePaths[index]!);
       expect(result.ok).toBe(true);
       if (!result.ok) throw new Error(result.error.hint);
       const sceneCase = result.value;
       expect(sceneCase.pipeline?.identity).toBe('standard');
       expect(sceneCase.pipeline?.engineId).toBe('forgeax::standard');
       expect(sceneCase.pipeline?.renderPath).toBe('deferred');
-      const hdrpCapture = await capturePipelineEvidence(sceneCase, 'forgeax::standard');
-      const evidence = hdrpCapture.evidence;
+      const deferredCapture = await capturePipelineEvidence(sceneCase, 'forgeax::standard');
+      const evidence = deferredCapture.evidence;
       const evidenceValidation = validateAttachmentEvidence(evidence, 'forgeax::standard');
       expect(evidenceValidation.ok).toBe(true);
       expect(evidence.linearHdr.status).toBe('ready');
@@ -764,14 +787,14 @@ describe('direct-light Dawn evidence contract', () => {
       const linearBytes = evidence.linearHdr.bytes;
       const finalBytes = evidence.finalDisplay.bytes;
       if (!(linearBytes instanceof Uint8Array) || !(finalBytes instanceof Uint8Array)) {
-        throw new Error(`HDRP evidence bytes are unavailable for ${sceneCase.caseId}`);
+        throw new Error(`deferred evidence bytes are unavailable for ${sceneCase.caseId}`);
       }
       const forgeaxConfig: CaptureConfig = {
         width: sceneCase.scene.width,
         height: sceneCase.scene.height,
         colorDomain: sceneCase.colorDomain,
         background: sceneCase.scene.background,
-        pipeline: 'hdrp',
+        pipeline: 'standard',
         readback: {
           source: 'rhi-debug',
           linearReadback: true,
@@ -786,7 +809,7 @@ describe('direct-light Dawn evidence contract', () => {
         height: sceneCase.scene.height,
         colorDomain: sceneCase.colorDomain,
         background: sceneCase.scene.background,
-        pipeline: 'hdrp',
+        pipeline: 'standard',
         readback: probeReadback({
           finalReadbackAvailable: true,
           linearReadbackAvailable: false,
@@ -813,12 +836,12 @@ describe('direct-light Dawn evidence contract', () => {
       const sourceCaseResult = await loadSceneCase(casePaths[index]!);
       expect(sourceCaseResult.ok).toBe(true);
       if (!sourceCaseResult.ok) throw new Error(sourceCaseResult.error.hint);
-      const artifact = await createHdrpArtifact(sourceCaseResult.value, hdrpCapture);
+      const artifact = await createDeferredArtifact(sourceCaseResult.value, deferredCapture);
       expect(artifact.pipelineId).toBe('forgeax::standard');
       expect(artifact.runtimeId).toBe('dawn');
       expect(artifact.source).toBe('live-producer');
       expect(artifact.linearHdr.bytes).toEqual(Array.from(linearBytes));
-      const outputPath = process.env.FORGEAX_PARITY_HDRP_ARTIFACT;
+      const outputPath = process.env.FORGEAX_PARITY_DEFERRED_ARTIFACT;
       if (outputPath !== undefined) {
         await writePipelineEvidence(
           producerArtifactPath(outputPath, sourceCaseResult.value.caseId),

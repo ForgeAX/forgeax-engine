@@ -142,7 +142,24 @@ const PHYSICS_IDENTIFIERS = new Set([
   'ColliderShapeValue',
   'RigidBodyTypeValue',
 ]);
-const TERRAIN_IDENTIFIERS = new Set(['Terrain', 'terrainContribution']);
+const TERRAIN_IDENTIFIERS = new Set([
+  'Terrain',
+  'terrainContribution',
+  'createTerrainContribution',
+  'terrainAssetPlugin',
+  'terrainCorePlugin',
+  'terrainRenderPlugin',
+  'installTerrainAssetHooks',
+  'installTerrainRenderHostBridge',
+  'terrainSampleWorld',
+  'terrainSampleHeight',
+  'terrainHeight',
+  'terrainNormal',
+  'terrainSlope',
+  'scatterOnTerrain',
+  'buildTerrainAssets',
+  'querySubmittedTerrainHeight',
+]);
 const WATER_IDENTIFIERS = new Set([
   'WaterBodyInstance',
   'WaterZoneInstance',
@@ -176,7 +193,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function isProjectOwnedPath(projectRoot: string, filePath: string): boolean {
+function isProjectOwnedPath(projectRoot: string, filePath: string | undefined): boolean {
+  if (typeof filePath !== 'string' || filePath.length === 0) return false;
   const rel = relative(projectRoot, filePath);
   if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
   return !filePath.replaceAll('\\', '/').includes('/node_modules/');
@@ -492,6 +510,10 @@ function scanAuthoredPacksClosure(
     for (const specifier of Object.keys(pack.program.imports ?? {})) {
       scanEngineSpecifier(closure, specifier);
     }
+    for (const kind of Object.values(pack.source.runtime?.outputs ?? {})) {
+      scanAssetKind(closure, kind);
+    }
+    scanSceneComponentDeclarations(closure, pack.source.sceneComponents);
   }
 }
 
@@ -543,16 +565,18 @@ function collectInventoryCandidates(
   candidateFiles: Set<string>,
 ): void {
   if (!sourceInventory) return;
-  for (const path of sourceInventory.sourceInputs.keys()) {
+  for (const path of sourceInventory.sourceInputs?.keys() ?? []) {
     if (isProjectOwnedPath(projectRoot, path) && isSourceCodeFile(path)) candidateFiles.add(path);
   }
-  for (const [guid, record] of sourceInventory.assets.entries()) {
+  for (const [guid, record] of sourceInventory.assets?.entries() ?? []) {
     if (!isProjectOwnedPath(projectRoot, record.sourcePath) && !rootGuids.has(guid)) continue;
-    scanEngineSpecifier(closure, record.module);
-    scanAppOptionsObject(closure, record.source.config);
-    if (record.module.startsWith('/') && isSourceCodeFile(record.module)) {
-      candidateFiles.add(record.module);
+    if (typeof record.module === 'string') {
+      scanEngineSpecifier(closure, record.module);
+      if (record.module.startsWith('/') && isSourceCodeFile(record.module)) {
+        candidateFiles.add(record.module);
+      }
     }
+    scanAppOptionsObject(closure, record.source?.config);
   }
 }
 

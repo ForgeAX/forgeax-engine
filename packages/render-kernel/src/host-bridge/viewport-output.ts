@@ -1,3 +1,4 @@
+import { composeWgslModules, preprocessWgsl } from '@forgeax/engine-shader';
 import { RENDER_CORE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-core';
 import {
   applyPassViewportScissor,
@@ -18,7 +19,7 @@ import {
   SORT_MATERIAL_PSO,
   WGSL_KERNEL_4BGL_GBUFFER_EMISSIVE,
   WGSL_KERNEL_4BGL_GBUFFER_EMISSIVE_SKINNED,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { RhiCaps, RhiRayQueryCaps } from '@forgeax/engine-types/internal/rhi';
 import type {
   KernelAssetApi,
@@ -200,19 +201,12 @@ export interface ViewportOutputFrameParams {
 }
 
 const MODE_ORDER =
-  'lit base-color world-normal geometric-normal metallic roughness material-ao screen-ao emissive depth lighting-only overview indirect-gi reflections screen-probes radiance-cache gi-history velocity radiance-cache-surface radiance-cache-atlas lumen-overview lumen-performance-overview'.split(
+  'lit base-color world-normal geometric-normal metallic roughness material-ao screen-ao emissive depth lighting-only overview indirect-gi reflections screen-probes radiance-cache gi-history velocity radiance-cache-surface radiance-cache-atlas dynamic-gi-overview dynamic-gi-performance-overview'.split(
     ' ',
   );
 
-function injectDepthTemplate(source: string, msaaDepth: boolean): string {
-  return source
-    .replaceAll('__FX_RTPL_0__', msaaDepth ? 'texture_depth_multisampled_2d' : 'texture_depth_2d')
-    .replaceAll(
-      '__FX_RTPL_1__',
-      msaaDepth
-        ? 'vec2<i32>(textureDimensions(t_depth))'
-        : 'vec2<i32>(textureDimensions(t_depth, 0))',
-    );
+function preprocessDepthVariant(source: string, msaaDepth: boolean): string {
+  return preprocessWgsl(source, { defines: { MSAA_DEPTH: msaaDepth } });
 }
 
 type OwnedRes = NonNullable<ReturnType<typeof createOwnedRes>>;
@@ -260,13 +254,12 @@ function registerScGeomShaders(
     };
   }
   const scDirectCommon = surfaceCacheWgsl.directCommon;
-  const obbBase = RENDER_WGSL_ASSETS['viewport-output/sc-card-bounds-obb'].replaceAll(
-    '__FX_RTPL_SC_DIRECT_COMMON__',
-    scDirectCommon,
-  );
   const regObb = (msaa: boolean, tag: string) => {
     const r = assets.registerShaderProgram({
-      code: injectDepthTemplate(obbBase, msaa),
+      code: composeWgslModules(
+        [scDirectCommon, RENDER_WGSL_ASSETS['viewport-output/sc-card-bounds-obb']],
+        { defines: { MSAA_DEPTH: msaa } },
+      ),
       vertexEntryPoint: 'vs_main',
       fragmentEntryPoint: 'fs_main',
       layoutFamilyId: 0,
@@ -277,10 +270,10 @@ function registerScGeomShaders(
     if (r.ok) shIds.push(r.value);
     return r.ok ? r.value : undefined;
   };
-  const c3dBuildCode = RENDER_WGSL_ASSETS['viewport-output/sc-card-quads-build'].replaceAll(
-    '__FX_RTPL_SC_DIRECT_COMMON__',
+  const c3dBuildCode = composeWgslModules([
     scDirectCommon,
-  );
+    RENDER_WGSL_ASSETS['viewport-output/sc-card-quads-build'],
+  ]);
   const scCards3dClear = assets.registerShaderProgram({
     code: c3dBuildCode,
     computeEntryPoint: 'cs_clear',
@@ -295,10 +288,10 @@ function registerScGeomShaders(
     label: `${FEATURE_VIEWPORT_OUTPUT}.sc-cards3d-build`,
   });
   if (scCards3dBuild.ok) shIds.push(scCards3dBuild.value);
-  const c3dDrawCode = RENDER_WGSL_ASSETS['viewport-output/sc-card-quads-draw'].replaceAll(
-    '__FX_RTPL_SC_DIRECT_COMMON__',
+  const c3dDrawCode = composeWgslModules([
     scDirectCommon,
-  );
+    RENDER_WGSL_ASSETS['viewport-output/sc-card-quads-draw'],
+  ]);
   const scCards3dDraw = assets.registerShaderProgram({
     code: c3dDrawCode,
     vertexEntryPoint: 'vs_main',
@@ -324,6 +317,7 @@ function createOwnedRes(
   hdrFormat: GPUTextureFormat,
   supportsRayQuery = false,
   surfaceCacheWgsl?: SurfaceCacheDebugWgsl,
+  buildClusterVisibilityWgsl?: (clusterTriangles?: boolean) => string,
 ) {
   const shIds: ShaderProgramId[] = [];
   const txIds: TextureId[] = [];
@@ -341,7 +335,7 @@ function createOwnedRes(
     depth: boolean,
   ) => {
     const r = assets.registerShaderProgram({
-      code: injectDepthTemplate(RENDER_WGSL_ASSETS[k], msaa),
+      code: preprocessDepthVariant(RENDER_WGSL_ASSETS[k], msaa),
       vertexEntryPoint: 'vs_main',
       fragmentEntryPoint: 'fs_main',
       layoutFamilyId: 0,
@@ -391,10 +385,7 @@ function createOwnedRes(
   const sc3d =
     supportsRayQuery && surfaceCacheWgsl?.cards3dVis !== undefined
       ? assets.registerShaderProgram({
-          code: surfaceCacheWgsl.cards3dVis.replaceAll(
-            '__FX_RTPL_SC_COMMON__',
-            surfaceCacheWgsl.common,
-          ),
+          code: composeWgslModules([surfaceCacheWgsl.cards3dVis, surfaceCacheWgsl.common]),
           vertexEntryPoint: 'vs_main',
           fragmentEntryPoint: 'fs_main_masked',
           layoutFamilyId: 0,
@@ -425,7 +416,7 @@ function createOwnedRes(
   aeInit[0] = 1;
   aeInit[2] = 0.18;
   for (const [bytes, usage, tag] of [
-    // UNIFORM (0x40) | COPY_DST (0x08) | COPY_SRC (0x04): TSR's `tsr-opaque-exposure-sync`
+    // UNIFORM (0x40) | COPY_DST (0x08) | COPY_SRC (0x04): TemporalUpscaler's `temporal-upscaler-opaque-exposure-sync`
     // copies the leading exposure float via CopyBufferToBuffer when viewport debug modes
     // substitute `neutral-ae` into `auto-exposure-candidate`.
     [new Uint8Array(aeInit.buffer), 0x4c, 'neutral-ae'],
@@ -458,8 +449,16 @@ function createOwnedRes(
   });
   if (!scCardVisTexels.ok) return rollback();
   bfIds.push(scCardVisTexels.value);
-  const cvOwned = createClusterVisibilityVisResources(assets, hdrFormat, FEATURE_VIEWPORT_OUTPUT);
-  if (cvOwned === undefined) return rollback();
+  const cvOwned =
+    buildClusterVisibilityWgsl !== undefined
+      ? createClusterVisibilityVisResources(
+          assets,
+          hdrFormat,
+          FEATURE_VIEWPORT_OUTPUT,
+          buildClusterVisibilityWgsl,
+        )
+      : undefined;
+  if (buildClusterVisibilityWgsl !== undefined && cvOwned === undefined) return rollback();
   return {
     cvOwned,
     vis: vis.value,
@@ -495,9 +494,9 @@ function resolveExtraBuffers(
   const rcH: KernelGraphBufferHandle[] = [];
   const rcR: (() => BufferId)[] = [];
   for (const [slot, tag, fb] of [
-    ['lumenRcParams', 'dummy-rc-params', owned.dummyRc[0]],
-    ['lumenRcIndir', 'dummy-rc-indir', owned.dummyRc[1]],
-    ['lumenRcMeta', 'dummy-rc-meta', owned.dummyRc[2]],
+    ['dynamicGiRcParams', 'dummy-rc-params', owned.dummyRc[0]],
+    ['dynamicGiRcIndir', 'dummy-rc-indir', owned.dummyRc[1]],
+    ['dynamicGiRcMeta', 'dummy-rc-meta', owned.dummyRc[2]],
   ] as const) {
     const h = targets.extraBuffers?.[slot];
     const r = targets.extraBufferResolvers?.[slot];
@@ -530,9 +529,9 @@ function resolveExtras(
   owned: OwnedRes,
 ) {
   const ex = targets.extras;
-  const aoH = ex?.lumenHzb ?? ex?.deferredAoWritten ?? ex?.['ssgi-ao'];
-  const isReflActive = targets.extraMeta?.lumenReflectionsActive as (() => boolean) | undefined;
-  const getSpDownsampleFactor = targets.extraMeta?.lumenSpDownsampleFactor as
+  const aoH = ex?.dynamicGiHzb ?? ex?.deferredAoWritten ?? ex?.['ssgi-ao'];
+  const isReflActive = targets.extraMeta?.dynamicGiReflectionsActive as (() => boolean) | undefined;
+  const getSpDownsampleFactor = targets.extraMeta?.dynamicGiSpDownsampleFactor as
     | (() => number)
     | undefined;
   let dummyF16: KernelGraphTextureHandle | undefined;
@@ -551,14 +550,14 @@ function resolveExtras(
   };
   const f16: KernelGraphTextureHandle[] = [];
   for (const h of [
-    ex?.lumenGiHistory,
-    ex?.lumenReflHistory,
-    ex?.lumenRoughSpec,
-    ex?.lumenSpOct,
-    ex?.lumenRcSh,
-    ex?.lumenRcOct,
-    ex?.lumenRcOcc,
-    ex?.lumenGiGeom,
+    ex?.dynamicGiGiHistory,
+    ex?.dynamicGiReflHistory,
+    ex?.dynamicGiRoughSpec,
+    ex?.dynamicGiSpOct,
+    ex?.dynamicGiRcSh,
+    ex?.dynamicGiRcOct,
+    ex?.dynamicGiRcOcc,
+    ex?.dynamicGiGiGeom,
     aoH,
   ]) {
     if (h !== undefined) {
@@ -600,7 +599,7 @@ function resolveExtras(
     dummyF16,
     isReflActive,
     getSpDownsampleFactor,
-    aoCh: ex?.lumenHzb !== undefined ? 2 : 0,
+    aoCh: ex?.dynamicGiHzb !== undefined ? 2 : 0,
     hasRealAo: aoH !== undefined,
     ...bufs.value,
     reads,
@@ -939,13 +938,20 @@ export class KernelViewportOutputController {
     host: ViewportOutputHostAdapter,
     supportsRayQuery = false,
     surfaceCacheWgsl?: SurfaceCacheDebugWgsl,
+    buildClusterVisibilityWgsl?: (clusterTriangles?: boolean) => string,
   ): ViewportOutputInspection {
     this.mode = mode;
     const want = mode !== 'lit';
     if (
       want &&
       !this.installed &&
-      this.installFeature(assets, host, supportsRayQuery, surfaceCacheWgsl)
+      this.installFeature(
+        assets,
+        host,
+        supportsRayQuery,
+        surfaceCacheWgsl,
+        buildClusterVisibilityWgsl,
+      )
     ) {
       this.installed = true;
       this.enabled = true;
@@ -1023,13 +1029,44 @@ export class KernelViewportOutputController {
     s[26] = f.exposure;
   }
 
+  private installStandaloneClusterVisibilityPass(
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    targets: KernelPipelineTargets,
+    owned: OwnedRes,
+  ): Result<void, KernelError> {
+    if (!isClusterOrVisibilityViewportMode(this.mode) || owned.cvOwned === undefined) {
+      return ok(undefined);
+    }
+    const cvOut = builder.createTexture(`${FEATURE_VIEWPORT_OUTPUT}.output`, {
+      format: this.hdrFormat,
+    });
+    if (!cvOut.ok) return cvOut;
+    return installClusterVisibilityVisPass({
+      builder,
+      targets,
+      outHandle: cvOut.value,
+      cvOwned: owned.cvOwned,
+      featureName: FEATURE_VIEWPORT_OUTPUT,
+      getMode: () => this.mode,
+      getExposureAndPlanes: () => this.fp,
+      standaloneNeutralAe: { slot: AUTO_EXPOSURE_SLOT, buffer: owned.neutralAe },
+    });
+  }
+
   private installFeature(
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: ViewportOutputHostAdapter,
     supportsRayQuery = false,
     surfaceCacheWgsl?: SurfaceCacheDebugWgsl,
+    buildClusterVisibilityWgsl?: (clusterTriangles?: boolean) => string,
   ): boolean {
-    const owned = createOwnedRes(assets, this.hdrFormat, supportsRayQuery, surfaceCacheWgsl);
+    const owned = createOwnedRes(
+      assets,
+      this.hdrFormat,
+      supportsRayQuery,
+      surfaceCacheWgsl,
+      buildClusterVisibilityWgsl,
+    );
     if (owned === undefined) return false;
     this.ownedAssets = assets;
     this.owned = owned;
@@ -1056,21 +1093,7 @@ export class KernelViewportOutputController {
         const gD = targets.extras?.gbufDiffuse;
         const gMr = targets.extras?.gbufMetalRough;
         if (!gN || !gD || !gMr) {
-          if (!isClusterOrVisibilityViewportMode(this.mode)) return ok(undefined);
-          const cvOut = builder.createTexture(`${FEATURE_VIEWPORT_OUTPUT}.output`, {
-            format: this.hdrFormat,
-          });
-          if (!cvOut.ok) return cvOut;
-          return installClusterVisibilityVisPass({
-            builder,
-            targets,
-            outHandle: cvOut.value,
-            cvOwned: owned.cvOwned,
-            featureName: FEATURE_VIEWPORT_OUTPUT,
-            getMode: () => this.mode,
-            getExposureAndPlanes: () => this.fp,
-            standaloneNeutralAe: { slot: AUTO_EXPOSURE_SLOT, buffer: owned.neutralAe },
-          });
+          return this.installStandaloneClusterVisibilityPass(builder, targets, owned);
         }
         const src = targets.currentColor ?? targets.sceneColor;
         const depthV = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
@@ -1226,16 +1249,18 @@ export class KernelViewportOutputController {
           },
         });
         if (!passRes.ok) return passRes;
-        const cvPass = installClusterVisibilityVisPass({
-          builder,
-          targets,
-          outHandle: outRes.value,
-          cvOwned: owned.cvOwned,
-          featureName: FEATURE_VIEWPORT_OUTPUT,
-          getMode: () => this.mode,
-          getExposureAndPlanes: () => this.fp,
-        });
-        if (!cvPass.ok) return cvPass;
+        if (owned.cvOwned !== undefined) {
+          const cvPass = installClusterVisibilityVisPass({
+            builder,
+            targets,
+            outHandle: outRes.value,
+            cvOwned: owned.cvOwned,
+            featureName: FEATURE_VIEWPORT_OUTPUT,
+            getMode: () => this.mode,
+            getExposureAndPlanes: () => this.fp,
+          });
+          if (!cvPass.ok) return cvPass;
+        }
         let sphBgId = 0;
         const rcOct = ex.f16[5] as KernelGraphTextureHandle;
         const sphPass = builder.addRasterPass('viewport-output-rc-spheres', {
@@ -1269,7 +1294,7 @@ export class KernelViewportOutputController {
           },
         });
         if (!sphPass.ok) return sphPass;
-        if (targets.extraMeta?.lumenSurfaceCacheEnabled === true) {
+        if (targets.extraMeta?.dynamicGiSurfaceCacheEnabled === true) {
           const scRes = addSurfaceCacheVisPasses(
             builder,
             outRes.value,
@@ -1319,7 +1344,7 @@ export class KernelViewportOutputController {
         o.scCards3dDraw,
       ])
         if (s) a.destroyShaderProgram(s);
-      destroyClusterVisibilityVisResources(a, o.cvOwned);
+      if (o.cvOwned !== undefined) destroyClusterVisibilityVisResources(a, o.cvOwned);
       a.destroyTexture(o.dummyF16);
       a.destroyTexture(o.dummyU32);
       for (const b of [o.neutralAe, ...o.dummyRc, o.scCardDrawArgs, o.scCardVisTexels])
@@ -1338,8 +1363,10 @@ export function isMultisampleAntialias(value: string | undefined): value is 'msa
   return value === 'msaa' || value === 'msaa-fxaa';
 }
 
-export function isTemporalAntialias(value: Antialias | undefined): value is 'taa' | 'tsr' {
-  return value === 'taa' || value === 'tsr';
+export function isTemporalAntialias(
+  value: Antialias | undefined,
+): value is 'taa' | 'temporal-upscaler' {
+  return value === 'taa' || value === 'temporal-upscaler';
 }
 
 function isSurfaceCacheViewportMode(mode: ViewportOutputMode): boolean {
@@ -1362,8 +1389,8 @@ function isSurfaceCacheViewportMode(mode: ViewportOutputMode): boolean {
 function topologyBucketForMode(mode: ViewportOutputMode): ViewportOutputTopologyBucket | undefined {
   if (isSurfaceCacheViewportMode(mode)) return 'lighting-only';
   const modeStr = mode as string;
-  if (modeStr === 'lumen-overview') return 'overview';
-  if (modeStr === 'lumen-performance-overview') return 'lighting-only';
+  if (modeStr === 'dynamic-gi-overview') return 'overview';
+  if (modeStr === 'dynamic-gi-performance-overview') return 'lighting-only';
   switch (mode) {
     case 'lit':
       return undefined;

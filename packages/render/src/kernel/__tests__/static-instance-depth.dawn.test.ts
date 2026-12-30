@@ -50,7 +50,7 @@ async function uncover(draw: boolean) {
   const assets = new AssetRegistry();
   const world = new World({ assets });
   try {
-    host.enableTsr({ renderScale: 0.5 }).unwrap();
+    host.enableTemporalUpscaler({ renderScale: 0.5 }).unwrap();
     host.enableOcclusionCull({ draw: true }).unwrap();
     world
       .spawn(

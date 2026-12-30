@@ -4,7 +4,7 @@
 //! Mirrors `@forgeax/engine-render-kernel` `pipeline/env-pmrem.ts` mathematically:
 //! - Optional separable Gaussian pre-blur (`sigma > 0`) on the 6 base cubemap faces
 //! - Mips `0 ..= spec_max_mip`: Cauchy-angle polar GGX quadrature (`r < 0.30`) and
-//!   antipodal-paired solid-angle GGX integration (`r >= 0.30`) using the UE 5.8.1
+//!   antipodal-paired solid-angle GGX integration (`r >= 0.30`) using the quadratic
 //!   roughness-to-mip curve `t = r * (1.7 - 0.7 * r)`.
 //! - Mip `spec_max_mip + 1` (`irr_mip`): cosine-weighted Lambertian irradiance `E(N) / pi`.
 //!

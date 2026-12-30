@@ -1,10 +1,5 @@
-// SI-metric (m, m/s) & ForgeaX RH Y-up ECS Scene Plugin for Water lifecycle:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterSubsystem.cpp (lines 179-386, 417-456, 632-767)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterZoneActor.cpp (lines 94-101, 277-451, 724-750)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyComponent.cpp (lines 387-490)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyExclusionVolume.cpp (lines 33-141)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterTerrainComponent.cpp (lines 12-88)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/BuoyancyManager.cpp (lines 106-389)
+// SI-metric (m, m/s) & ForgeAX RH Y-up ECS Scene Plugin for water lifecycle, zone/body
+// reconciliation, terrain provider discovery, exclusion filtering, collision, and buoyancy.
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import {
@@ -54,7 +49,6 @@ import {
   PropagateTransformsFixed,
   Transform,
 } from '@forgeax/engine-scene';
-import { Terrain } from '@forgeax/engine-terrain';
 import {
   type AssetKind,
   type AssetReferenceOwner,
@@ -121,6 +115,7 @@ import {
   isValidRawEntityNumber,
   readAssetHandleVersion,
   readEntityWorldMatrix,
+  resolveWorldComponent,
 } from './ecs-helpers.js';
 import { installWaterBuoyancy, subscribeWaterBuoyancyEvents } from './water-buoyancy.js';
 import {
@@ -412,9 +407,9 @@ export function registryWaterMaterialReference(
 
   const mat = stored.value;
   const passes = extractMaterialPassNames(mat);
-  const form: 'root' | 'child' =
-    (mat as { readonly parent?: unknown }).parent !== undefined ? 'child' : 'root';
+  const form: 'root' | 'child' = mat.parent !== undefined ? 'child' : 'root';
   const supported = isMaterialSlotAbiSupported(slot, mat, passes);
+  const surface = mat.parent === undefined ? (mat.surface as unknown) : undefined;
 
   return Object.freeze({
     slot,
@@ -422,7 +417,7 @@ export function registryWaterMaterialReference(
     reference: 'valid',
     material: Object.freeze({
       form,
-      ...(typeof mat.surface === 'string' ? { surfaceModel: mat.surface } : {}),
+      ...(typeof surface === 'string' ? { surfaceModel: surface } : {}),
       passes,
     }),
     waterAbi: supported ? 'supported' : 'unsupported',
@@ -727,9 +722,7 @@ interface CollisionBodyRecord {
  */
 /**
  * Ensures every active collision-enabled `WaterBodyInstance` entity owns a static `RigidBody`
- * host (`Transform` + `RigidBody(static)`) when a `PhysicsWorld` is present, using
- * `ocean WaterBody` / `lake WaterBody` / `river WaterBody` / `custom WaterBody` out-of-the-box
- * collision components (`WaterBodyComponent.cpp:108`, `WaterBodyOceanComponent.cpp:595-675`).
+ * host (`Transform` + `RigidBody(static)`) when a `PhysicsWorld` is present.
  */
 function ensureWaterCollisionHostRigidBodies(world: World): void {
   if (!world.hasResource(PhysicsWorldResource)) {
@@ -1088,9 +1081,8 @@ function estimateBodyFootprintXZ(body: DiscoveredBodyEntity): WaterZoneBoundsXZ 
 }
 
 /**
- * Synthesizes an implicit default `WaterZone` using C++ defaults
- * (`WaterZoneActor.cpp:94-101`) whenever the scene contains QuadTree-eligible water bodies
- * without any authored `WaterZoneInstance`.
+ * Synthesizes an implicit default `WaterZone` whenever the scene contains tile-tree-eligible
+ * water bodies without any explicitly authored `WaterZoneInstance`.
  */
 function buildImplicitDefaultZone(
   bodies: readonly DiscoveredBodyEntity[],
@@ -1279,9 +1271,8 @@ function expandProviderSubtreeEntities(
 }
 
 /**
- * 1:1 `WaterTerrainProvider::GetTerrainPrimitives` (`WaterTerrainComponent.cpp:12-44`) +
- * `WaterZone::bAutoIncludeLandscapesAsTerrain = true` (`WaterZoneActor.cpp:724-750`).
- * Recursively traverses `ChildOf` / `Children` subtrees under every `WaterTerrainProvider`.
+ * Collects ground terrain and static-mesh primitives from explicit `WaterTerrainProvider`
+ * subtrees (recursively across `Children`) and automatically included `Terrain` entities.
  */
 function collectSceneGroundProviders(
   world: World,
@@ -1354,8 +1345,7 @@ function collectSceneGroundProviders(
 
   const meshFilterComp =
     (world.components.resolve('MeshFilter') as Component | undefined) ?? MeshFilter;
-  const terrainComp =
-    (world.components.resolve('Terrain') as typeof Terrain | undefined) ?? Terrain;
+  const terrainComp = resolveWorldComponent(world, 'Terrain');
 
   const providerQuery = world.query({ read: [WaterTerrainProvider] });
   if (providerQuery.ok) {
@@ -1382,7 +1372,7 @@ function collectSceneGroundProviders(
         const memberNum = Number(member);
         const memberMatrix = readEntityWorldMatrix(world, member);
 
-        if (world.hasComponent(member, terrainComp)) {
+        if (terrainComp !== undefined && world.hasComponent(member, terrainComp)) {
           const trRead = world.get(member, terrainComp);
           if (trRead.ok) {
             admitTerrainHandle(
@@ -1408,21 +1398,23 @@ function collectSceneGroundProviders(
     });
   }
 
-  //  WaterZone::bAutoIncludeLandscapesAsTerrain = true (WaterZoneActor.cpp:724-750).
-  const autoTerrainQuery = world.query({ read: [terrainComp] });
-  if (autoTerrainQuery.ok) {
-    autoTerrainQuery.value.forEach((row) => {
-      if (!isEntityActiveInScene(world, row.entity, visibility)) return;
-      const trRead = world.get(row.entity, terrainComp);
-      if (!trRead.ok) return;
-      const handle = Number((trRead.value as { readonly asset?: unknown }).asset ?? 0);
-      admitTerrainHandle(
-        Number(row.entity),
-        handle,
-        readEntityWorldMatrix(world, row.entity),
-        undefined,
-      );
-    });
+  // Automatically include scene Terrain entities as ground providers for overlapping water zones.
+  if (terrainComp !== undefined) {
+    const autoTerrainQuery = world.query({ read: [terrainComp] });
+    if (autoTerrainQuery.ok) {
+      autoTerrainQuery.value.forEach((row) => {
+        if (!isEntityActiveInScene(world, row.entity, visibility)) return;
+        const trRead = world.get(row.entity, terrainComp);
+        if (!trRead.ok) return;
+        const handle = Number((trRead.value as { readonly asset?: unknown }).asset ?? 0);
+        admitTerrainHandle(
+          Number(row.entity),
+          handle,
+          readEntityWorldMatrix(world, row.entity),
+          undefined,
+        );
+      });
+    }
   }
 
   return Object.freeze(collected);

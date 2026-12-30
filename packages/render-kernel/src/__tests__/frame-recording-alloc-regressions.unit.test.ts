@@ -4,12 +4,12 @@ import type {
   KernelStandardGraphTopology,
   KernelStandardPipelineFrame,
   KernelUniformFallbackDraw,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import { ok } from '../errors.js';

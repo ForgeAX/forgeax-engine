@@ -935,14 +935,14 @@ pub fn cavity_fault(
 // ---- Welder, Segment Insertions, CloseSoup, Assemble ----
 
 #[inline]
-fn cell_key(ix: i32, iy: i32, iz: i32) -> i32 {
+fn cell_key(ix: i64, iy: i64, iz: i64) -> i64 {
     ix.wrapping_mul(73_856_093) ^ iy.wrapping_mul(19_349_663) ^ iz.wrapping_mul(83_492_791)
 }
 
 struct Welder {
     positions: Vec<Vec3>,
     parent: Vec<usize>,
-    cells: HashMap<i32, Vec<usize>>,
+    cells: HashMap<i64, Vec<usize>>,
     ids: HashMap<(u64, u64, u64), usize>,
     merged: usize,
     eps: f64,
@@ -979,18 +979,18 @@ impl Welder {
             return;
         }
         let size = self.eps * 4.0;
-        let ix = (p[0] / size).floor() as i32;
-        let iy = (p[1] / size).floor() as i32;
-        let iz = (p[2] / size).floor() as i32;
+        let ix = (p[0] / size).floor() as i64;
+        let iy = (p[1] / size).floor() as i64;
+        let iz = (p[2] / size).floor() as i64;
         let id = self.positions.len();
         self.positions.push(p);
         self.parent.push(id);
         self.ids.insert(bits, id);
         let eps2 = self.eps * self.eps;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let key = cell_key(ix + dx, iy + dy, iz + dz);
+        for dx in -1i64..=1 {
+            for dy in -1i64..=1 {
+                for dz in -1i64..=1 {
+                    let key = cell_key(ix.wrapping_add(dx), iy.wrapping_add(dy), iz.wrapping_add(dz));
                     if let Some(bucket) = self.cells.get(&key) {
                         let cands: Vec<usize> = bucket.clone();
                         for other in cands {
@@ -1232,6 +1232,107 @@ pub struct CloseSoupResult {
     pub collapsed: usize,
 }
 
+fn duplicate_edges_of(loops: &[(Vec<usize>, usize)]) -> HashSet<(usize, usize)> {
+    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut dups: HashSet<(usize, usize)> = HashSet::new();
+    for (lp, _) in loops {
+        for i in 0..lp.len() {
+            let e = (lp[i], lp[(i + 1) % lp.len()]);
+            if !seen.insert(e) {
+                dups.insert(e);
+            }
+        }
+    }
+    dups
+}
+
+fn point_on_open_segment(p: Vec3, a: Vec3, b: Vec3, eps: f64) -> bool {
+    let d = sub(b, a);
+    let len2 = dot(d, d);
+    if len2 <= 0.0 {
+        return false;
+    }
+    let r = sub(p, a);
+    let s = dot(r, d) / len2;
+    if s <= 0.0 || s >= 1.0 {
+        return false;
+    }
+    let e = [r[0] - d[0] * s, r[1] - d[1] * s, r[2] - d[2] * s];
+    dot(e, e) <= eps * eps
+}
+
+/// Remove hairpin spike corners introduced on grazing coplanar splits when the spike
+/// causes a duplicate directed edge and the opposite corner lies strictly on the spike's
+/// adjacent segment within `eps`. Leaves already-manifold loops untouched.
+fn trim_duplicate_hairpins(
+    mut loops: Vec<(Vec<usize>, usize)>,
+    positions: &[Vec3],
+    eps: f64,
+) -> (Vec<(Vec<usize>, usize)>, usize) {
+    let eps2 = eps * eps;
+    let mut trimmed = 0usize;
+    for _pass in 0..4 {
+        let mut counts: HashMap<(usize, usize), usize> = HashMap::new();
+        for (lp, _) in &loops {
+            for i in 0..lp.len() {
+                *counts.entry((lp[i], lp[(i + 1) % lp.len()])).or_insert(0) += 1;
+            }
+        }
+        if counts.values().all(|&c| c <= 1) {
+            break;
+        }
+        let mut changed = false;
+        for (lp, _) in &mut loops {
+            let n = lp.len();
+            if n < 4 {
+                continue;
+            }
+            for i in 0..n {
+                let prev = lp[(i + n - 1) % n];
+                let cur = lp[i];
+                let next = lp[(i + 1) % n];
+                if counts.get(&(prev, cur)).copied().unwrap_or(0) < 2
+                    && counts.get(&(cur, next)).copied().unwrap_or(0) < 2
+                {
+                    continue;
+                }
+                if counts.contains_key(&(prev, next)) {
+                    continue;
+                }
+                let p_prev = positions[prev];
+                let p_cur = positions[cur];
+                let p_next = positions[next];
+                let is_hairpin = point_on_open_segment(p_prev, p_cur, p_next, eps)
+                    || point_on_open_segment(p_next, p_cur, p_prev, eps);
+                if !is_hairpin {
+                    continue;
+                }
+                let candidate: Vec<usize> = lp
+                    .iter()
+                    .enumerate()
+                    .filter(|&(k, _)| k != i)
+                    .map(|(_, &v)| v)
+                    .collect();
+                let pts: Vec<Vec3> = candidate.iter().map(|&v| positions[v]).collect();
+                if length(newell(&pts)) * 0.5 <= eps2 {
+                    continue;
+                }
+                *lp = candidate;
+                trimmed += 1;
+                changed = true;
+                break;
+            }
+            if changed {
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (loops, trimmed)
+}
+
 pub fn close_soup(
     ids: &[Vec<usize>],
     sources: &[usize],
@@ -1256,6 +1357,7 @@ pub fn close_soup(
     let mut best_inserted = 0usize;
     let mut best_collapsed = 0usize;
     let mut best_open = usize::MAX;
+    let mut best_dup = usize::MAX;
     let mut base_parent: Option<Vec<usize>> = None;
 
     for &radius in &[0.0, eps * 4.0, eps * 16.0] {
@@ -1308,11 +1410,13 @@ pub fn close_soup(
         let (cleaned, sl) = clean_loops(ids, sources, positions, &mut iter_parent, eps);
         let raw_loops: Vec<Vec<usize>> = cleaned.iter().map(|(l, _)| l.clone()).collect();
         let (seg_loops, ins) = segment_insertions(raw_loops, positions, eps);
-        let cur_loops: Vec<(Vec<usize>, usize)> = seg_loops
+        let joined: Vec<(Vec<usize>, usize)> = seg_loops
             .into_iter()
             .zip(cleaned.into_iter().map(|(_, s)| s))
             .collect();
+        let (cur_loops, _) = trim_duplicate_hairpins(joined, positions, eps);
         let cur_open = open_edges_of(&cur_loops).len();
+        let cur_dup = duplicate_edges_of(&cur_loops).len();
         if radius == 0.0 {
             base_parent = Some(iter_parent);
             best_loops = cur_loops;
@@ -1320,10 +1424,11 @@ pub fn close_soup(
             best_inserted = ins;
             best_collapsed = 0;
             best_open = cur_open;
-            if best_open == 0 {
+            best_dup = cur_dup;
+            if best_open == 0 && best_dup == 0 {
                 break;
             }
-        } else if cur_open < best_open {
+        } else if (cur_open, cur_dup) < (best_open, best_dup) {
             // Keep the best strictly improved seam closure so larger weld radii never worsen openings.
             base_parent = Some(iter_parent);
             best_loops = cur_loops;
@@ -1331,7 +1436,8 @@ pub fn close_soup(
             best_inserted = ins;
             best_collapsed += iter_collapsed;
             best_open = cur_open;
-            if best_open == 0 {
+            best_dup = cur_dup;
+            if best_open == 0 && best_dup == 0 {
                 break;
             }
         }
@@ -1533,7 +1639,7 @@ fn assemble(
             Ok(fid) => {
                 face_source.insert(fid, *src_i);
             }
-            Err(_) => {
+            Err(_err) => {
                 non_manifold += 1;
                 if locations.len() < BOOLEAN_MAX_LOCATIONS {
                     locations.push(BooleanLocation {
@@ -1585,12 +1691,17 @@ fn assemble(
     })
 }
 
-const ATTEMPTS: [(f64, bool); 10] = [
+// Try progressively finer tolerances (down to 1/16384, gated by eps_floor) before widening
+// to 4.0 so slivered thin shells resolve cleanly without collapsing adjacent strips.
+const ATTEMPTS: [(f64, bool); 13] = [
     (1.0, true),
     (0.25, true),
     (0.0625, true),
     (0.015625, true),
     (0.00390625, true),
+    (0.0009765625, true),
+    (0.000244140625, true),
+    (0.00006103515625, true),
     (4.0, true),
     (1.0, false),
     (0.25, false),

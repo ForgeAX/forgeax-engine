@@ -3,5 +3,8 @@ struct MaterialUniform {
   uv_xform0: vec4<f32>, uv_xform1: vec4<f32>,
   physical0: vec4<f32>, physical1: vec4<f32>, physical2: vec4<f32>, physical3: vec4<f32>,
   clip_control: vec4<f32>, clip_planes: array<vec4<f32>, 6>,
-  transmission0: vec4<f32>, transmission1: vec4<f32>, subsurface: vec4<f32>,__FX_TPL_0__
+  transmission0: vec4<f32>, transmission1: vec4<f32>, subsurface: vec4<f32>,
+#ifdef FORWARD_MATERIAL_HAS_EXTRA
+  extra: array<vec4<f32>, FORWARD_MATERIAL_EXTRA_VEC4_COUNT>,
+#endif
 };

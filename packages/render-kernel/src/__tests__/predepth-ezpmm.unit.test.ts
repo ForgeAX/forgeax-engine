@@ -1,7 +1,11 @@
+import {
+  addDeferredForwardOpaquePass,
+  addDeferredGBufferPass,
+} from '@forgeax/engine-shader/feature-deferred';
 import type {
   KernelStandardMaterialInput,
   KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   addForwardScreenShadowOpaquePass,
   addOpaqueScenePass,
@@ -9,11 +13,7 @@ import {
   addUnifiedDepthPrepass,
   WGSL_FORWARD_DEPTH_PREPASS_MASKED,
   WGSL_FORWARD_DEPTH_PREPASS_MASKED_SKINNED,
-} from '@forgeax/engine-shader/kernel-srp';
-import {
-  addDeferredForwardOpaquePass,
-  addDeferredGBufferPass,
-} from '@forgeax/engine-shader/srp-deferred';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import {
   DRAW_FLAG_DYNAMIC_ONLY,

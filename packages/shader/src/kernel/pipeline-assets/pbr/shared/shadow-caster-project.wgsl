@@ -1,6 +1,3 @@
-
-__FX_TPL_0__
-
 fn shadow_transform_normal(m: mat4x4<f32>, n: vec3<f32>) -> vec3<f32> {
   let c0 = m[0].xyz;
   let c1 = m[1].xyz;

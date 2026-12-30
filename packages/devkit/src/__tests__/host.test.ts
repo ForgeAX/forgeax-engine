@@ -31,6 +31,7 @@ import { discoverPluginAssets } from '../build/plugin-assets.js';
 import { gameProjectionSource } from '../host/game-projection-source.js';
 import type { StartupUiOptions } from '../host/startup-ui.js';
 import { createViteConfig, devKitDdcRoots, ignoreDevKitCatalogPath } from '../host.js';
+import { DevKitProjectPages } from '../host-binding.js';
 import { readLiveProjectInputs } from '../live-project-inputs.js';
 import { readProjectFacts } from '../project.js';
 import { generatedPlayerQueries } from './generated-player-queries.js';
@@ -897,6 +898,80 @@ describe('standalone host', () => {
         expect(attachment.dispose).toHaveBeenCalledOnce();
         expect(attachment.captureFrames.mock.calls[0]?.[1].signal.aborted).toBe(true);
       }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('mounts passive RHI-debug transport on workspace serve hosts with FORGEAX_ENGINE_RHI_DEBUG="0"', async () => {
+    const root = await mkdtemp(resolve(tmpdir(), 'forgeax-devkit-ws-rhi-'));
+    try {
+      await mkdir(resolve(root, 'assets'));
+      await Promise.all([
+        writeFile(
+          resolve(root, 'forge.json'),
+          `${JSON.stringify({
+            id: 'ws-rhi-game',
+            name: 'WS RHI Game',
+            schemaVersion: '3.0.0',
+            roots: {},
+          })}\n`,
+        ),
+        writeFile(resolve(root, 'package.json'), '{"name":"ws-rhi-game"}\n'),
+        writeFile(resolve(root, 'main.ts'), 'export default () => undefined;\n'),
+      ]);
+      const facts = await readProjectFacts(root);
+      expect(facts.ok).toBe(true);
+      if (!facts.ok) return;
+
+      const ordinary = await createViteConfig(facts.value, 'serve');
+      expect(hasPluginNamed(ordinary.plugins, 'forgeax:rhi-debug')).toBe(false);
+
+      const workspaceServe = await createViteConfig(facts.value, 'serve', '/', {
+        host: {
+          backend: {
+            context: { get: () => undefined },
+            assembly: { current: { sessionGeneration: 1, services: [], plugins: [] } },
+            subscribeDispose: () => () => {},
+          } as never,
+          workspace: {
+            sessionId: 'ws-session-1',
+            targetId: 'ws-target-1',
+            admissionToken: 'ws-token-1',
+            execution: 'preview',
+          },
+          pages: new DevKitProjectPages(),
+        },
+      });
+      expect(hasPluginNamed(workspaceServe.plugins, 'forgeax:rhi-debug')).toBe(true);
+      const plugin = workspaceServe.plugins?.find(
+        (value) =>
+          value &&
+          typeof value === 'object' &&
+          'name' in value &&
+          value.name === 'forgeax:rhi-debug',
+      );
+      if (
+        !plugin ||
+        typeof plugin !== 'object' ||
+        !('config' in plugin) ||
+        typeof plugin.config !== 'function'
+      )
+        throw new Error('Workspace RHI transport config missing');
+      const configured = await Reflect.apply(plugin.config, {}, [
+        {},
+        { command: 'serve', mode: 'test' },
+      ]);
+      expect(configured?.define?.['import.meta.env.FORGEAX_ENGINE_RHI_DEBUG']).toBe('"0"');
+
+      const workspaceBuild = await createViteConfig(facts.value, 'build');
+      expect(hasPluginNamed(workspaceBuild.plugins, 'forgeax:rhi-debug')).toBe(false);
+
+      const workspaceMain = await readFile(resolve(workspaceServe.root ?? '', 'main.ts'), 'utf8');
+      expect(workspaceMain).toContain(
+        'import.meta.env.DEV && !workerExecution && rhiCaptureRequested',
+      );
+      expect(workspaceMain).toContain('attachGpuDeviceRecorder: async');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

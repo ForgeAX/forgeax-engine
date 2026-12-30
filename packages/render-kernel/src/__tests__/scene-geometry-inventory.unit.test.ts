@@ -4,8 +4,8 @@ import type {
   ClusterLodPreparedInstanceDraw,
   ClusterLodPreparedViewPlan,
   DirectRowIndirectObjectInfo,
-} from '@forgeax/engine-shader/kernel-srp';
-import { CLUSTER_LOD_OPAQUE_QUEUE, OBJ_FLAG_VISIBLE } from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
+import { CLUSTER_LOD_OPAQUE_QUEUE, OBJ_FLAG_VISIBLE } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import {
   buildBenchmarkSchedule,

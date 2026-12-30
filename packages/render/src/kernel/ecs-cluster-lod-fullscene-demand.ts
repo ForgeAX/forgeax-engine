@@ -20,7 +20,7 @@ import {
   type ClusterLodDualViewSpec,
   decodeDualViewGpuStreamingPageRequests,
   evaluateDualViewCpuStreamingPageRequests,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/feature-cluster-lod';
 import type {
   EcsClusterLodPageRequestHandle,
   EcsClusterLodStreamedAssetDiagnostics,
@@ -2225,4 +2225,4 @@ export {
   CLUSTER_LOD_VIEW_BIT_MAIN,
   CLUSTER_LOD_VIEW_BIT_SHADOW,
   type ClusterLodDualViewSpec,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/feature-cluster-lod';

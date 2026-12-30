@@ -3,7 +3,7 @@ import {
   addLocalExposurePasses,
   createAutoExposureKernelFeature,
   LocalExposureResources,
-} from '@forgeax/engine-shader/srp-auto-exposure';
+} from '@forgeax/engine-shader/feature-auto-exposure';
 import type {} from '../graph/render-plugin-host.js';
 
 export const autoExposurePlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

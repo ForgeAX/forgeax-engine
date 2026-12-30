@@ -10,7 +10,7 @@ import {
 } from '../write-pipeline-evidence';
 
 const sceneCase = {
-  caseId: 'direct-directional-urp',
+  caseId: 'direct-directional-forward',
   required: true,
   colorDomain: 'linearHdr',
   pipeline: { identity: 'standard', engineId: 'forgeax::standard', renderPath: 'forward' },
@@ -78,7 +78,7 @@ describe('PipelineEvidence artifact writer', () => {
 
   it('writes explicit JSON bytes that the merge reader can consume', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'forgeax-pipeline-evidence-'));
-    const path = join(directory, 'browser-urp.json');
+    const path = join(directory, 'browser-forward.json');
     const artifact = await makeArtifact();
     await writePipelineEvidence(path, artifact);
     const parsed = JSON.parse(await readFile(path, 'utf8')) as typeof artifact;

@@ -1341,4 +1341,95 @@ describe('forgeax api inspector', () => {
       expect(detail.suggestions).toContain('render:GpuTextures.bakeStudioEnvironment');
     }
   }, 30_000);
+
+  it('supports space-separated multi-symbol queries, compacts single-symbol output, shards disk cache, and tags Result-returning functions', async () => {
+    // Space-separated positional symbols join cleanly into a comma-separated batch query.
+    expect(
+      parseApiFastPathArgs(['api', 'Atmosphere', 'Fog', 'PlanarReflection', '--root', REPO_ROOT]),
+    ).toMatchObject({
+      options: { query: 'Atmosphere,Fog,PlanarReflection', root: REPO_ROOT },
+    });
+
+    // Default single-symbol output for large option surfaces is compacted (~40-50% smaller); --expand restores full text.
+    const compactStd = await apiInspectCommand({ root: REPO_ROOT, query: 'Materials.standard' });
+    const expandedStd = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: 'Materials.standard',
+      expand: true,
+    });
+    expect(compactStd.ok).toBe(true);
+    expect(expandedStd.ok).toBe(true);
+    if (compactStd.ok && expandedStd.ok) {
+      const compactText = formatApiInspectOutput(compactStd.value);
+      const expandedText = formatApiInspectOutput(expandedStd.value);
+      expect(Buffer.byteLength(compactText, 'utf8')).toBeLessThanOrEqual(6_100);
+      expect(Buffer.byteLength(compactText, 'utf8')).toBeLessThan(
+        Buffer.byteLength(expandedText, 'utf8') * 0.72,
+      );
+      expect(compactText).toContain('export interface StandardOpts');
+      expect(compactText).toContain('baseColor');
+      expect(compactText).not.toContain('returns Result');
+    }
+
+    // Functions returning Result<T, E> are explicitly tagged so callers do not forget .ok / .unwrap().
+    const boxRes = await apiInspectCommand({ root: REPO_ROOT, query: 'createBoxGeometry' });
+    expect(boxRes.ok).toBe(true);
+    if (boxRes.ok) {
+      expect(formatApiInspectOutput(boxRes.value)).toContain(
+        '// returns Result — check r.ok or call r.unwrap()',
+      );
+    }
+    const resultType = await apiInspectCommand({ root: REPO_ROOT, query: 'Result' });
+    expect(resultType.ok).toBe(true);
+    if (resultType.ok) {
+      expect(formatApiInspectOutput(resultType.value)).not.toContain('// returns Result');
+    }
+    const batcherRes = await apiInspectCommand({ root: REPO_ROOT, query: 'GeometryBatcher' });
+    expect(batcherRes.ok).toBe(true);
+    if (batcherRes.ok) {
+      const batcherText = formatApiInspectOutput(batcherRes.value);
+      expect(batcherText).toContain('// Result-returning methods (check .ok / .unwrap()):');
+      expect(batcherText).toContain('addTransformed');
+      expect(batcherText).toContain('build');
+    }
+
+    // Sharded disk cache writes hot api-inspect-v1.json without full files array plus sibling .b0.json bucket.
+    const projRoot = mkdtempSync(join(tmpdir(), 'forgeax-api-sharded-'));
+    tempDirs.push(projRoot);
+    const engineDir = join(projRoot, 'node_modules/@forgeax/engine');
+    mkdirSync(join(engineDir, 'dist/facades'), { recursive: true });
+    writeFileSync(
+      join(engineDir, 'package.json'),
+      JSON.stringify({
+        name: '@forgeax/engine',
+        version: '4.0.0-sharded',
+        exports: { './*': { types: './dist/facades/*.d.ts' } },
+      }),
+    );
+    writeFileSync(
+      join(engineDir, 'dist/facades/core.d.ts'),
+      'export interface DemoBox { readonly width: number; }\nexport declare function makeBox(): Result<DemoBox, Error>;\n',
+    );
+    const cold = await apiInspectCommand({ root: projRoot, query: 'makeBox' });
+    expect(cold.ok).toBe(true);
+    if (cold.ok) {
+      expect(formatApiInspectOutput(cold.value)).toContain(
+        '// returns Result — check r.ok or call r.unwrap()',
+      );
+    }
+    const hotPath = join(projRoot, '.forgeax/cache/api-inspect-v1.json');
+    const bucket0Path = join(projRoot, '.forgeax/cache/api-inspect-v1.b0.json');
+    expect(existsSync(hotPath)).toBe(true);
+    expect(existsSync(bucket0Path)).toBe(true);
+    const hotJson = JSON.parse(readFileSync(hotPath, 'utf8')) as {
+      schemaVersion: number;
+      files?: unknown;
+      fileBucketCount?: number;
+      publicMembers?: Record<string, readonly string[]>;
+    };
+    expect(hotJson.schemaVersion).toBe(6);
+    expect(hotJson.files).toBeUndefined();
+    expect(hotJson.fileBucketCount).toBeGreaterThanOrEqual(1);
+    expect(hotJson.publicMembers).toBeDefined();
+  }, 30_000);
 });

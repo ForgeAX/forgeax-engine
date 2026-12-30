@@ -1,12 +1,8 @@
-
-__FX_RTPL_0__
 struct VolumeSliceParams {
   extent: vec3<u32>,
   slice: u32,
 };
 @group(0) @binding(0) var<uniform> u_slice: VolumeSliceParams;
-
-__FX_RTPL_1__
 
 @fragment
 fn fs_volume_slice(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {

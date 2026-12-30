@@ -14,6 +14,25 @@ import {
 import type { HostConnection } from './HostConnectionIndicator';
 import type { WorkspaceRecoveryClient } from './WorkspaceProjectRecovery';
 
+function shouldHideCornerPreparationCard(input: {
+  connected: boolean;
+  activePageType?: string;
+  hasProjectRoot: boolean;
+  failed: boolean;
+  liveHotReloadPackSyntaxError: boolean;
+  hasActiveScene: boolean;
+  playRunning: boolean;
+  statusPhase: string;
+  active: boolean;
+}): boolean {
+  if (!input.connected || input.activePageType !== VIEW_PAGE_TYPES.scene || !input.hasProjectRoot) {
+    return false;
+  }
+  if (input.failed) return !input.liveHotReloadPackSyntaxError;
+  if (input.hasActiveScene || input.playRunning) return false;
+  return input.statusPhase === 'preparing' || input.statusPhase === 'starting' || input.active;
+}
+
 /** Shell-owned feedback remains visible before the project document exists. */
 export function WorkspacePreparationStatus({ client, connection, activePageType }: {
   client?: WorkspaceRecoveryClient;
@@ -60,16 +79,20 @@ export function WorkspacePreparationStatus({ client, connection, activePageType 
     && workspace?.workspaceTargetLost !== true
     && status.phase === 'running'
     && (hasActiveScene || playRunning);
-  // When the Scene viewport already presents a full project-failed overlay
-  // (fatal failure OR empty-scene Pack preparation failure), avoid stacking a
-  // duplicate error card in the bottom-right corner.
-  if (
-    failed
-    && !liveHotReloadPackSyntaxError
-    && connected
-    && activePageType === VIEW_PAGE_TYPES.scene
-    && Boolean(workspace?.project?.root)
-  ) {
+  // When the Scene viewport already presents a full overlay (fatal failure,
+  // empty-scene Pack preparation failure, or cold-start preparing progress),
+  // avoid stacking a duplicate card in the bottom-right corner.
+  if (shouldHideCornerPreparationCard({
+    connected,
+    activePageType,
+    hasProjectRoot: Boolean(workspace?.project?.root),
+    failed,
+    liveHotReloadPackSyntaxError,
+    hasActiveScene,
+    playRunning,
+    statusPhase: status.phase,
+    active,
+  })) {
     return null;
   }
   const stage = !connected ? 'offline' : failed ? 'failed' : progress?.stage === 'ready' || progress?.operation === 'scene-connection' || (!progress && status.phase === 'starting')

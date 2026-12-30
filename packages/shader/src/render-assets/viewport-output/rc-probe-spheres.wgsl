@@ -1,5 +1,5 @@
 
-// UE 5.8.1 LumenVisualizeRadianceCache-style 3D world-space sparse probe sphere overlay.
+// DynamicGiVisualizeRadianceCache-style 3D world-space sparse probe sphere overlay.
 // Renders instanced camera-facing billboard quads directly from the physical sparse probe pool
 // (`rc_meta[0..maxProbes]`), culling free/invalid probes, applying exact analytic ray-sphere
 // intersection, Reverse-Z scene depth occlusion, and hardware depth write for sphere-vs-sphere occlusion.
@@ -48,7 +48,11 @@ struct FsOut {
 @group(0) @binding(0) var<uniform> u_sp: RcSpheresUniforms;
 @group(0) @binding(1) var<uniform> u_rc: RcParamsUniform;
 @group(0) @binding(2) var<uniform> u_ae: vec4<f32>;
-@group(0) @binding(3) var t_depth: __FX_RTPL_0__;
+#ifdef MSAA_DEPTH
+@group(0) @binding(3) var t_depth: texture_depth_multisampled_2d;
+#else
+@group(0) @binding(3) var t_depth: texture_depth_2d;
+#endif
 @group(0) @binding(4) var<storage, read> rc_meta: array<RcProbeMeta>;
 @group(0) @binding(5) var t_rc_final_rad: texture_2d<f32>;
 
@@ -180,7 +184,11 @@ fn fs_main(in: VsOut) -> FsOut {
     discard;
   }
 
-  let d_dims = __FX_RTPL_1__;
+#ifdef MSAA_DEPTH
+  let d_dims = vec2<i32>(textureDimensions(t_depth));
+#else
+  let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
+#endif
   let uv = in.pos.xy / max(u_sp.dims_exposure.xy, vec2<f32>(1.0));
   let d_px = clamp(vec2<i32>(floor(uv * vec2<f32>(d_dims))), vec2<i32>(0), d_dims - vec2<i32>(1));
   let scene_z = textureLoad(t_depth, d_px, 0);

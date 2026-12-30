@@ -1,12 +1,12 @@
-// @perf-budget-skip: real modeling_kernel_core.wasm functional verification suite for PR 4b core ops and material slots.
+// @perf-budget-skip: real unified modeling_kernel.wasm functional verification suite for PR 4b core ops and material slots.
 import { validateMeshPayload } from '@forgeax/engine-geometry';
 import { loadModeling, modelingScope, type Vec3 } from '@forgeax/engine-modeling';
 import type { MeshAsset } from '@forgeax/engine-types';
-import { getModelingKernelSolidWasm } from '@forgeax/modeling-kernel/wasm/solid';
+import { getModelingKernelWasm } from '@forgeax/modeling-kernel/wasm';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 function liveSolids(): number {
-  const wasm = getModelingKernelSolidWasm();
+  const wasm = getModelingKernelWasm();
   return wasm === undefined ? 0 : wasm.mk_solid_live_count();
 }
 

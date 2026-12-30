@@ -6,7 +6,7 @@ import {
   type TemporalHistoryPool,
   type TemporalHistorySlot,
 } from '@forgeax/engine-render-kernel';
-import type { TemporalHistoryCommitContext } from '@forgeax/engine-shader/kernel-srp';
+import type { TemporalHistoryCommitContext } from '@forgeax/engine-shader/kernel-frame';
 import { CLOUD_KERNEL_FEATURE, type CloudKernelLayer } from '../kernel-types';
 import { type CloudFrameState, CloudFrameUniform, captureCloudCamera } from './frame';
 import { cloudRayBudget, cloudTraceControls } from './policy';
@@ -205,7 +205,7 @@ export class CloudViewHistory {
         this.pool.unmarkTouched({ viewKeys: [view.scope] });
         return false;
       }
-      // Like TSR, read the last submitted extent during a staged resolution change.
+      // Like TemporalUpscaler, read the last submitted extent during a staged resolution change.
       const slot = allocated.value;
       const previous = slot.historyValid ? undefined : this.pool.peek(name, view.scope);
       view.slots[i] = previous?.historyValid

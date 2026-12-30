@@ -2,7 +2,7 @@
 // cubemap half-float box blur & hemisphere irradiance integration, viewport/scissor Y-flip,
 // direct target clearing, and volumetric medium light-vector extraction (zero Three.js dependency).
 
-import { float32ToHalf, halfToFloat32 } from '@forgeax/engine-shader/kernel-srp';
+import { float32ToHalf, halfToFloat32 } from '@forgeax/engine-shader/kernel-frame';
 import { stripUndefinedProps } from './asset-primitives.js';
 import type {
   KernelAssetApi,
@@ -656,7 +656,7 @@ import type {
   KernelStandardCameraInput,
   KernelStandardExternalSceneFrameInput,
   KernelStandardOutputEffectsInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { LooseProps } from './asset-primitives.js';
 import type { FrameSubmitReceipt } from './contract.js';
 

@@ -33,7 +33,7 @@ fn fs_pbr(uv: vec2<f32>, h: vec4<f32>, n: vec3<f32>, ao: f32, curv: f32) -> GpuP
 `;
 
 describe('GpuTextures procedural PBR builder (unit)', () => {
-  it('builds a complete Substance height-first DAG with SlopeBlur, Gaussian blur, AO, curvature, and Toksvig co-mipmaps', () => {
+  it('builds a complete height-first procedural PBR DAG with SlopeBlur, Gaussian blur, AO, curvature, and Toksvig co-mipmaps', () => {
     const assets = new AssetRegistry();
     const res = GpuTextures.bakePbr(assets, {
       size: 256,

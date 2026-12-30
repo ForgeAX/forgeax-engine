@@ -3,10 +3,11 @@ import {
   eligibleDepthStream,
   type StaticDepthEntry,
   StaticInstanceDepth,
-} from '../kernel-srp/cluster-lod/static-instance-depth';
-import type { SceneVelocityDrawItem } from '../kernel-srp/features/scene-velocity-feature';
-import type { KernelAssetApi, KernelGraphFrameResources } from '../kernel-srp/kernel-interfaces';
-import type { BufferId } from '../kernel-srp/kernel-primitives';
+} from '../kernel-frame/cluster-lod/static-instance-depth';
+import { STATIC_INSTANCE_DEPTH } from '../kernel-frame/cluster-lod/static-instance-depth-wgsl';
+import type { SceneVelocityDrawItem } from '../kernel-frame/features/scene-velocity-feature';
+import type { KernelAssetApi, KernelGraphFrameResources } from '../kernel-frame/kernel-interfaces';
+import type { BufferId } from '../kernel-frame/kernel-primitives';
 
 function entry(count: number): StaticDepthEntry {
   return {
@@ -95,4 +96,10 @@ it('bounds scratch including growth, reuses smaller slots and retires unused row
   expect(h.depth.allocatedBytes).toBe(0);
   expect(h.destroyBuffer).toHaveBeenCalledTimes(8);
   h.depth.dispose();
+});
+it('uses workgroup-parallel ballot compaction and coalesced vec4 pose copy in WGSL', () => {
+  expect(STATIC_INSTANCE_DEPTH).toContain('atomicOr(&mask[lane >> 5u]');
+  expect(STATIC_INSTANCE_DEPTH).toContain('countOneBits(');
+  expect(STATIC_INSTANCE_DEPTH).toContain('t < chunkCount * 8u; t += 64u');
+  expect(STATIC_INSTANCE_DEPTH).not.toContain('for (var j=0u;j<64u;j++)');
 });

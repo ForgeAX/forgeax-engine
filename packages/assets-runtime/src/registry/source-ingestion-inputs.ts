@@ -6,6 +6,7 @@ import {
   type AssetHandle,
   type AssetPublicationEnvelope,
   err,
+  materialGuidText,
   ok,
   type Result,
   type SceneAsset,
@@ -17,6 +18,7 @@ import type { DecoderRegistry } from '../internal/decoder-registry';
 /** Immutable source inputs and scalar selections of one short-lived ingestion. */
 export interface SourceIngestionEntry extends Omit<SourceEntry, 'value'> {
   readonly inputReferences: readonly string[];
+  readonly parent: string | undefined;
   readonly programKey: string | undefined;
 }
 
@@ -34,6 +36,8 @@ export function sourceInputReferences(entry: SourceEntry): readonly string[] {
   if (entry.references === 'deferred') return [];
   const asset = entry.value as Asset;
   const refs = new Set(entry.refs.map((guid) => guid.toLowerCase()));
+  if (asset?.kind === 'material' && asset.parent !== undefined)
+    refs.add(materialGuidText(asset.parent).toLowerCase());
   if (asset?.kind === 'material' && asset.subsurfaceProfile)
     refs.add(asset.subsurfaceProfile.toLowerCase());
   if (asset?.kind === 'mesh') {
@@ -115,6 +119,10 @@ export function captureSourceIngestionInputs(
       ...metadata,
       refs: Object.freeze([...entry.refs]),
       inputReferences,
+      parent:
+        asset?.kind === 'material' && asset.parent !== undefined
+          ? materialGuidText(asset.parent).toLowerCase()
+          : undefined,
       programKey: asset?.kind === 'material' ? programKey(asset) : undefined,
     });
     revisions.set(key, source.revision(key));

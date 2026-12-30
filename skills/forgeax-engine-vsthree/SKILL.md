@@ -7,7 +7,7 @@ description: Controlled multi-theme A/B visual quality, token, and latency bench
 
 [Simplified Chinese](SKILL.zh-CN.md)
 
-Use this skill to run fair, repeatable, blind-reviewed A/B experiments comparing **ForgeAX Engine native authoring** directly against **upstream vanilla `three` (e.g. `three@0.187.0`, with no ForgeAX compatibility layer)** on identical high-ceiling 3D visual scene briefs, diagnose visual and efficiency root causes against local UE 5.9.0 source and `rhi-debug` evidence, iterate the Engine cleanly, and verify generalization in subsequent unguided blind rounds.
+Use this skill to run fair, repeatable, blind-reviewed A/B experiments comparing **ForgeAX Engine native authoring** directly against **upstream vanilla `three` (e.g. `three@0.187.0`, with no ForgeAX compatibility layer)** on identical high-ceiling 3D visual scene briefs, diagnose visual and efficiency root causes against published physically-based graphics literature and `rhi-debug` evidence, iterate the Engine cleanly, and verify generalization in subsequent unguided blind rounds.
 
 ## 1. Control the baseline, packing, and scaffolding
 
@@ -95,9 +95,10 @@ Once the reviewer delivers their blind verdict and critique:
    - **CLI / DevKit efficiency & shell overhead** (slow cold-frame floors, CLI startup latency, `forgeax api` / `dev look` friction, repeated tool failures). Always verify suspected DevKit wall-clock regressions with a quick **idle-host control probe** on a delivered project before rewriting startup paths, so parallel multi-agent host contention is separated from true load-invariant overhead (turns, pre-code context, error-envelope bloat, redundant cold restarts).
    - **Feature Tree & documentation gaps** (missing factual contracts, unit ambiguities, missing built-in asset pointers or opt-in switches).
    - Separate one-off agent layout mistakes from systematic Engine gaps.
-2. **UE 5.9.0 source grounding, clean naming & strategy deduplication**:
-   - Distinguish **new-project defaults** vs **bare CVar defaults**, **scalability preset tables** vs **manual override ranges**, and **deprecated constants** vs active runtime math.
-   - When near-equivalent strategies exist, converge on **one canonical aligned strategy** (avoid parallel duplicates while respecting published numeric/wire version boundaries) and **never embed `UE`/`Ue`/`ue-` prefixes in public or internal identifiers, constants, presets, or filenames** (source-provenance comments are fine).
+2. **Clean-room physically-based grounding, neutral naming & strategy deduplication**:
+   - Ground rendering, lighting, exposure, scalability, water, fog, and cloud math in published graphics literature, ForgeAX architecture contracts, and verified `rhi-debug` GPU captures (never inspect or cite proprietary third-party engine source).
+   - Distinguish **new-project defaults** vs **low-level kernel defaults**, **scalability preset tables** vs **manual override ranges**, and **deprecated constants** vs active runtime math.
+   - When near-equivalent strategies exist, converge on **one canonical strategy** (avoid parallel duplicates while respecting published numeric/wire version boundaries) and keep public and internal identifiers, constants, presets, filenames, and comments free of third-party engine branding.
 3. **Mandatory `rhi-debug` GPU proof**:
    - For visual defects or multi-pass timing, capture `.rhitape` in single-threaded headless mode (`forgeax dev start --headless true --workers '{"engine":false,"render":false,"kernels":false}' --rhi-capture true` → `forgeax rhi capture`), inspect real pass bindings, uniforms, and RT outputs (`rhi summary --passes`, `rhi inspect`, `rhi read`), and avoid deferred mega-shader loops that blow Lavapipe/llvmpipe CI budgets.
 4. **Composable atomic primitives & pre-blind dogfooding**:

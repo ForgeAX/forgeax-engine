@@ -9,10 +9,11 @@ import type {
 import { buildKernel4BglCustomSurfaceWgsl } from '@forgeax/engine-render-kernel';
 import {
   createMaterialProgramArtifactReceipt,
+  preprocessWgsl,
   retainMaterialRuntimeArtifact,
 } from '@forgeax/engine-shader';
 import { RENDER_MEDIUM_SURFACE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-medium-surface';
-import { KERNEL_PLANAR_REFLECTION_FUNCS_WGSL } from '@forgeax/engine-shader/kernel-srp';
+import { KERNEL_PLANAR_REFLECTION_FUNCS_WGSL } from '@forgeax/engine-shader/kernel-frame';
 import {
   deriveMaterialDynamicInputLayout,
   type MaterialAsset,
@@ -41,13 +42,19 @@ export const MEDIUM_EXTRA_GROUP1_LAYOUT: readonly KernelCustomMaterialLayoutEntr
   { binding: MEDIUM_PLANAR_TEXTURE_BINDING, visibility: 'fragment', kind: 'texture-2d' },
   { binding: MEDIUM_PLANAR_UNIFORM_BINDING, visibility: 'fragment', kind: 'uniform-buffer' },
 ];
-export const MEDIUM_EXTRA_GROUP1_WGSL = RENDER_WGSL_ASSETS['ecs/medium-surface/medium-extra-group1']
-  .replaceAll('__FX_RTPL_0__', String(MEDIUM_OPAQUE_DEPTH_BINDING))
-  .replaceAll('__FX_RTPL_1__', String(MEDIUM_DYN_RECORDS_BINDING))
-  .replaceAll('__FX_RTPL_2__', String(MEDIUM_FRAME_UNIFORM_BINDING))
-  .replaceAll('__FX_RTPL_3__', String(MEDIUM_DYN_RANGES_BINDING))
-  .replaceAll('__FX_RTPL_4__', String(MEDIUM_PLANAR_TEXTURE_BINDING))
-  .replaceAll('__FX_RTPL_5__', String(MEDIUM_PLANAR_UNIFORM_BINDING));
+export const MEDIUM_EXTRA_GROUP1_WGSL = preprocessWgsl(
+  RENDER_WGSL_ASSETS['ecs/medium-surface/medium-extra-group1'],
+  {
+    macros: {
+      MEDIUM_OPAQUE_DEPTH_BINDING,
+      MEDIUM_DYN_RECORDS_BINDING,
+      MEDIUM_FRAME_UNIFORM_BINDING,
+      MEDIUM_DYN_RANGES_BINDING,
+      MEDIUM_PLANAR_TEXTURE_BINDING,
+      MEDIUM_PLANAR_UNIFORM_BINDING,
+    },
+  },
+);
 interface MediumSurfaceAssetShape {
   readonly surface?: {
     readonly model?: string | undefined;
@@ -159,19 +166,18 @@ export function buildMediumDynamicInputStubWgsl(asset: MaterialAsset, rawWgsl: s
         readArgs.push(`${mapped.wgslType}(${comps.join(', ')})`);
       }
     }
-    return RENDER_WGSL_ASSETS['ecs/medium-surface/comps']
-      .replaceAll('__FX_RTPL_0__', String(structName))
-      .replaceAll('__FX_RTPL_1__', String(structFields.join('\n')))
-      .replaceAll('__FX_RTPL_2__', String(name))
-      .replaceAll('__FX_RTPL_3__', String(structName))
-      .replaceAll('__FX_RTPL_4__', String(strideWords))
-      .replaceAll('__FX_RTPL_5__', String(structName))
-      .replaceAll(
-        '__FX_RTPL_6__',
-        String(derived.value.fields.map((f) => wgslTypeForDynamicField(f.type).zero).join(', ')),
-      )
-      .replaceAll('__FX_RTPL_7__', String(structName))
-      .replaceAll('__FX_RTPL_8__', String(readArgs.join(', ')));
+    return preprocessWgsl(RENDER_WGSL_ASSETS['ecs/medium-surface/comps'], {
+      macros: {
+        DYN_STRUCT_NAME: structName,
+        DYN_STRUCT_FIELDS: structFields.join('\n'),
+        DYN_READ_FN: `read_${name}`,
+        DYN_STRIDE_WORDS: `${strideWords}u`,
+        DYN_ZERO_ARGS: derived.value.fields
+          .map((f) => wgslTypeForDynamicField(f.type).zero)
+          .join(', '),
+        DYN_READ_ARGS: readArgs.join(', '),
+      },
+    });
   }
   const structFields: string[] = [];
   const zeroArgs: string[] = [];
@@ -180,13 +186,14 @@ export function buildMediumDynamicInputStubWgsl(asset: MaterialAsset, rawWgsl: s
     structFields.push(`  ${f.name}: ${mapped.wgslType},`);
     zeroArgs.push(mapped.zero);
   }
-  return RENDER_WGSL_ASSETS['ecs/medium-surface/mapped']
-    .replaceAll('__FX_RTPL_0__', String(structName))
-    .replaceAll('__FX_RTPL_1__', String(structFields.join('\n')))
-    .replaceAll('__FX_RTPL_2__', String(name))
-    .replaceAll('__FX_RTPL_3__', String(structName))
-    .replaceAll('__FX_RTPL_4__', String(structName))
-    .replaceAll('__FX_RTPL_5__', String(zeroArgs.join(', ')));
+  return preprocessWgsl(RENDER_WGSL_ASSETS['ecs/medium-surface/mapped'], {
+    macros: {
+      DYN_STRUCT_NAME: structName,
+      DYN_STRUCT_FIELDS: structFields.join('\n'),
+      DYN_READ_FN: `read_${name}`,
+      DYN_ZERO_ARGS: zeroArgs.join(', '),
+    },
+  });
 }
 const SINGLE_LAYER_MEDIUM_V1_PREAMBLE_WGSL =
   RENDER_WGSL_ASSETS['ecs/medium-surface/single-layer-medium-v1-preamble'];

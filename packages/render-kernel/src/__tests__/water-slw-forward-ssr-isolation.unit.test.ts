@@ -1,7 +1,7 @@
 import type {
   KernelStandardGraphTopology,
   KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import { ok } from '../errors.js';
@@ -24,11 +24,11 @@ import type {
 } from '../handles.js';
 import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
 import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
-import { addSrpMidAndTransparentPhase } from '../srp/stages/common-passes.js';
+import { addRenderPathMidAndTransparentPhase } from '../render-paths/stages/common-passes.js';
 import {
   allocateDesktopForwardTargets,
   type KernelStandardPipelineRuntimeDeps,
-} from '../srp/stages/targets.js';
+} from '../render-paths/stages/targets.js';
 
 const VIEW_UNIFORM_BYTES = 2048;
 const SSR_PARAMS_X_F32_OFFSET = 468;
@@ -45,12 +45,12 @@ interface CapturedSlwPass {
 function buildForwardSlwMidPhase(opts: {
   readonly slwDeferredQueues?: KernelStandardPipelineRuntimeDeps['slwDeferredQueues'];
   readonly forwardInlineSsr?: boolean;
-  readonly withLumenGi?: boolean;
-  readonly withLumenSecInstaller?: boolean;
-  readonly isLumenReflActive?: () => boolean;
+  readonly withDynamicGiGi?: boolean;
+  readonly withDynamicGiSecInstaller?: boolean;
+  readonly isDynamicGiReflActive?: () => boolean;
 }): {
   readonly captured: CapturedSlwPass;
-  readonly lumenGiTex: KernelGraphTextureHandle | undefined;
+  readonly dynamicGiGiTex: KernelGraphTextureHandle | undefined;
   readonly secFrontDepthTex: KernelGraphTextureHandle;
   readonly secReflTex: KernelGraphTextureHandle;
   readonly secInstallCount: () => number;
@@ -96,26 +96,30 @@ function buildForwardSlwMidPhase(opts: {
     .createTexture('test-water-backdrop', { format: 'rgba16float' })
     .unwrap();
   const secFrontDepthTex = proxy
-    .createTexture('test-lumen-sec-front-depth', { format: 'r32float' })
+    .createTexture('test-dynamic-gi-sec-front-depth', { format: 'r32float' })
     .unwrap();
-  const secReflTex = proxy.createTexture('test-lumen-sec-refl', { format: 'rgba16float' }).unwrap();
+  const secReflTex = proxy
+    .createTexture('test-dynamic-gi-sec-refl', { format: 'rgba16float' })
+    .unwrap();
 
-  let lumenGiTex: KernelGraphTextureHandle | undefined;
-  if (opts.withLumenGi === true) {
-    lumenGiTex = proxy.createTexture('test-lumen-tr-gi', { format: 'rgba16float' }).unwrap();
-    allocated.targets.setExtra?.('lumenTranslucencyGi', lumenGiTex);
+  let dynamicGiGiTex: KernelGraphTextureHandle | undefined;
+  if (opts.withDynamicGiGi === true) {
+    dynamicGiGiTex = proxy
+      .createTexture('test-dynamic-gi-tr-gi', { format: 'rgba16float' })
+      .unwrap();
+    allocated.targets.setExtra?.('dynamicGiTranslucencyGi', dynamicGiGiTex);
   }
 
   let installCount = 0;
   const extraMeta: Record<string, unknown> = {};
-  if (opts.withLumenSecInstaller === true) {
-    extraMeta.lumenSecondaryReflInstaller = () => {
+  if (opts.withDynamicGiSecInstaller === true) {
+    extraMeta.dynamicGiSecondaryReflInstaller = () => {
       installCount += 1;
       return ok({ reflTex: secReflTex, frontDepthTex: secFrontDepthTex });
     };
   }
-  if (opts.isLumenReflActive !== undefined) {
-    extraMeta.lumenReflectionsActive = opts.isLumenReflActive;
+  if (opts.isDynamicGiReflActive !== undefined) {
+    extraMeta.dynamicGiReflectionsActive = opts.isDynamicGiReflActive;
   }
   if (Object.keys(extraMeta).length > 0) {
     (
@@ -125,7 +129,7 @@ function buildForwardSlwMidPhase(opts: {
     ).extraMeta = extraMeta;
   }
 
-  const midRes = addSrpMidAndTransparentPhase({
+  const midRes = addRenderPathMidAndTransparentPhase({
     builder: proxy,
     topology,
     features: [],
@@ -151,7 +155,7 @@ function buildForwardSlwMidPhase(opts: {
       contactMask,
       forwardHzb,
     },
-    lumenGiTex,
+    dynamicGiGiTex,
     secFrontDepthTex,
     secReflTex,
     secInstallCount: () => installCount,
@@ -261,41 +265,41 @@ describe('R29-05 Defect #1 — Forward SLW pre-water HZB inline-SSR & bitmask is
     expect(run.boundSlots.get(4)).toBe(captured.waterBackdrop);
   });
 
-  it('protects Stage-2 Slot 4 waterBackdrop from Lumen secondary reflection overwrite while preserving Lumen Translucency GI (1u | 16u)', () => {
-    const { captured, lumenGiTex, secInstallCount } = buildForwardSlwMidPhase({
+  it('protects Stage-2 Slot 4 waterBackdrop from DynamicGi secondary reflection overwrite while preserving DynamicGi Translucency GI (1u | 16u)', () => {
+    const { captured, dynamicGiGiTex, secInstallCount } = buildForwardSlwMidPhase({
       slwDeferredQueues: [{ queue: 2550, shaderId: 901 as ShaderProgramId }],
       forwardInlineSsr: true,
-      withLumenGi: true,
-      withLumenSecInstaller: true,
-      isLumenReflActive: () => true,
+      withDynamicGiGi: true,
+      withDynamicGiSecInstaller: true,
+      isDynamicGiReflActive: () => true,
     });
 
-    // Stage-2 slwDeferredQueues mutual exclusion skips legacy queue-2550 Lumen secondary reflection installer
+    // Stage-2 slwDeferredQueues mutual exclusion skips legacy queue-2550 DynamicGi secondary reflection installer
     expect(secInstallCount()).toBe(0);
 
-    // Base view uniform carries full Lumen ownership bits (1 | 2 | 4 | 8 = 15) + ssr_params.x = 1
+    // Base view uniform carries full DynamicGi ownership bits (1 | 2 | 4 | 8 = 15) + ssr_params.x = 1
     const run = executeCapturedSlwPrepare(captured.desc, 1.0, 0.8, 1 | 2 | 4 | 8);
 
     expect(run.boundSlots.get(2)).toBe(captured.contactMask);
     expect(run.boundSlots.get(4)).toBe(captured.waterBackdrop);
-    expect(run.boundSlots.get(5)).toBe(lumenGiTex);
-    // Inline SSR remains strictly disabled while Lumen Translucency GI (1u | 16u) and real opaque GI bit (4u) remain intact
+    expect(run.boundSlots.get(5)).toBe(dynamicGiGiTex);
+    // Inline SSR remains strictly disabled while DynamicGi Translucency GI (1u | 16u) and real opaque GI bit (4u) remain intact
     expect(run.patchedF32[SSR_PARAMS_X_F32_OFFSET]).toBe(0);
     expect(run.patchedU32[SUBSURFACE_META_W_U32_OFFSET]).toBe(1 | 4 | 16);
   });
 
-  it('gates legacy queue-2550 custom SLW secondary reflections dynamically on runtime lumenReflectionsActive()', () => {
+  it('gates legacy queue-2550 custom SLW secondary reflections dynamically on runtime dynamicGiReflectionsActive()', () => {
     let reflActive = false;
     const { captured, secFrontDepthTex, secReflTex, secInstallCount } = buildForwardSlwMidPhase({
       slwDeferredQueues: [],
       forwardInlineSsr: false,
-      withLumenSecInstaller: true,
-      isLumenReflActive: () => reflActive,
+      withDynamicGiSecInstaller: true,
+      isDynamicGiReflActive: () => reflActive,
     });
 
     expect(secInstallCount()).toBe(1);
 
-    // Runtime lumenReflectionsActive() === false: never bind unwritten transient pool textures, clear Bit 3 (8u)
+    // Runtime dynamicGiReflectionsActive() === false: never bind unwritten transient pool textures, clear Bit 3 (8u)
     const inactiveRun = executeCapturedSlwPrepare(captured.desc, 1.0, 1.0, 2 | 8);
     expect(inactiveRun.boundSlots.get(2)).toBe(captured.contactMask);
     expect(inactiveRun.boundSlots.get(3)).toBe(captured.forwardHzb);
@@ -303,7 +307,7 @@ describe('R29-05 Defect #1 — Forward SLW pre-water HZB inline-SSR & bitmask is
     expect(inactiveRun.patchedF32[SSR_PARAMS_X_F32_OFFSET]).toBe(0);
     expect(inactiveRun.patchedU32[SUBSURFACE_META_W_U32_OFFSET]).toBe(0);
 
-    // Runtime lumenReflectionsActive() === true: bind secondary frontDepth + reflTex, set Bit 3 (8u), keep Bit 4 (16u) cleared
+    // Runtime dynamicGiReflectionsActive() === true: bind secondary frontDepth + reflTex, set Bit 3 (8u), keep Bit 4 (16u) cleared
     reflActive = true;
     const activeRun = executeCapturedSlwPrepare(captured.desc, 1.0, 1.0, 2);
     expect(activeRun.boundSlots.get(2)).toBe(captured.waterBackdrop);
@@ -442,7 +446,7 @@ describe('R29-05 Defect #1 — Forward SLW pre-water HZB inline-SSR & bitmask is
     }
   });
 
-  it('omits KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT without forwardInlineSsr and never binds unwritten front-layer textures when disabled', () => {
+  it('omits KERNEL_VIEW_DYNAMIC_GI_TRANSLUCENCY_SSR_BIT without forwardInlineSsr and never binds unwritten front-layer textures when disabled', () => {
     for (const hasTransmission of [false, true]) {
       const inner = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
       let transparentDesc: KernelRasterPassDescriptor<KernelStandardPipelineFrame> | undefined;
@@ -476,14 +480,16 @@ describe('R29-05 Defect #1 — Forward SLW pre-water HZB inline-SSR & bitmask is
         surfaceHeight: 128,
       };
       const allocated = allocateDesktopForwardTargets(proxy, topology, [], {}).unwrap();
-      const lumenHzb = proxy.createTexture('test-lumen-hzb', { format: 'rgba16float' }).unwrap();
+      const dynamicGiHzb = proxy
+        .createTexture('test-dynamic-gi-hzb', { format: 'rgba16float' })
+        .unwrap();
       const frontDepth = proxy.createTexture('test-fl-depth', { format: 'r32float' }).unwrap();
       const frontRefl = proxy.createTexture('test-fl-refl', { format: 'rgba16float' }).unwrap();
       let reflOn = true;
       let frontLayerOn = false;
-      allocated.targets.setExtra?.('lumenHzbRaw', lumenHzb);
-      allocated.targets.setExtraMeta?.('lumenReflectionsActive', () => reflOn);
-      allocated.targets.setExtraMeta?.('lumenSecondaryReflInstaller', () =>
+      allocated.targets.setExtra?.('dynamicGiHzbRaw', dynamicGiHzb);
+      allocated.targets.setExtraMeta?.('dynamicGiReflectionsActive', () => reflOn);
+      allocated.targets.setExtraMeta?.('dynamicGiSecondaryReflInstaller', () =>
         ok({
           reflTex: frontRefl,
           frontDepthTex: frontDepth,
@@ -492,7 +498,7 @@ describe('R29-05 Defect #1 — Forward SLW pre-water HZB inline-SSR & bitmask is
       );
 
       expect(
-        addSrpMidAndTransparentPhase({
+        addRenderPathMidAndTransparentPhase({
           builder: proxy,
           topology,
           features: [],
@@ -544,7 +550,7 @@ describe('R29-05 Defect #1 — Forward SLW pre-water HZB inline-SSR & bitmask is
       expect(flOn.get(4)).toBe(frontRefl);
     }
 
-    // Verify KernelStandardSceneRenderer omits Bit 1 (KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT) on deferred Lumen without forwardInlineSsr.
+    // Verify KernelStandardSceneRenderer omits Bit 1 (KERNEL_VIEW_DYNAMIC_GI_TRANSLUCENCY_SSR_BIT) on deferred DynamicGi without forwardInlineSsr.
     let nextId = 10;
     let lastUniformBytes = new Uint8Array(0);
     const assets = {
@@ -591,7 +597,7 @@ describe('R29-05 Defect #1 — Forward SLW pre-water HZB inline-SSR & bitmask is
     try {
       expect(
         renderer.registerFeature({
-          name: 'kernel.lumen-hwrt',
+          name: 'kernel.dynamic-gi',
           stage: 'after-opaque',
           install: () => ok(undefined),
           getOpaqueIndirectOwnership: () => ({ diffuse: true, specular: true }),

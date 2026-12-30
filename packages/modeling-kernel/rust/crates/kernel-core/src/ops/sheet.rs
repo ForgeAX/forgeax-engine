@@ -133,6 +133,8 @@ fn kernel_err_to_op_error(err: KernelError) -> OpError {
         KernelErrorCode::Cancelled => "model-cancelled",
         KernelErrorCode::CapabilityUnavailable => "model-capability-unavailable",
         KernelErrorCode::OpNoEffect => "model-op-no-effect",
+        KernelErrorCode::Partial => "model-partial",
+        KernelErrorCode::SolverDiverged => "model-solver-diverged",
         KernelErrorCode::InvalidHandle | KernelErrorCode::Internal => "model-internal",
     };
     OpError::new(code, err.reason)

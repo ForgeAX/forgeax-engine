@@ -5,9 +5,9 @@ import { testAssets } from './helpers/runtime-assets';
 // stencil-outline-pixel.dawn.test.ts -- bug-20260611-stencil-testing-outline-regression.
 //
 // Regression tripwire for PR #344 (pipeline-driven pass selector + ShadowCaster
-// via material tags). Before #344 the URP main scene pass had no selector so
+// via material tags). Before #344 the forward main scene pass had no selector so
 // every material pass was drawn; #344 added selector `{LightMode:['Forward']}`
-// and silently filtered out passes whose tags did not match. The LO 4.2
+// and silently filtered out passes whose tags did not match. The stencil outline
 // stencil-testing demo carried `LightMode:'ForwardOutline'` on its outline
 // pass and the entire outline disappeared without warning. The frame still
 // rendered visible cubes, so the existing dawn smoke greenlit the regression.
@@ -16,7 +16,7 @@ import { testAssets } from './helpers/runtime-assets';
 //   - cube at origin with PBR Forward pass that writes stencil ref=1
 //   - scaled-1.1 cube at origin with custom unlit shader, stencil compare
 //     not-equal ref=1, depthWriteEnabled=false, queue Geometry+1
-//   - assert >= 100 cyan-green pixels in the readback (LO 4.2 outline color
+//   - assert >= 100 cyan-green pixels in the readback (stencil outline color
 //     0.04 / 0.28 / 0.26 has the unique signature G > R + 0.05 && B > R + 0.03;
 //     the rest of the frame is clearColor + lit cube, both grayscale-ish)
 //   - assert the cube center stays free of the outline color on every frame:
@@ -25,14 +25,14 @@ import { testAssets } from './helpers/runtime-assets';
 //     floods its interior (render bundles replay from the third frame)
 //
 // Falsifiable: change the outline pass tags to `LightMode:'ForwardOutline'`
-// (the bug shape) -> URP main pass selector drops the pass -> 0 cyan-green
+// (the bug shape) -> forward main pass selector drops the pass -> 0 cyan-green
 // pixels -> red. Equally, deleting the outline material's stencil compare
 // or the cube's stencilWriteMask=0xFF removes the outline band the same way.
 //
 // Boilerplate (canvas mock + device capture + pixel readback) follows
 // fxaa-pixel-diff.dawn.test.ts. The outline material uses the engine
 // builtin `forgeax::default-unlit` shader -- baseColor passes through
-// without lighting, giving the LO 4.2 cyan-green tint regardless of
+// without lighting, giving the stencil-outline cyan-green tint regardless of
 // lighting setup, and the test scene needs no DirectionalLight.
 
 import { World } from '@forgeax/engine-ecs';
@@ -109,7 +109,7 @@ function countOutlinePixels(bytes: Uint8Array): {
 }
 
 describe('bug-20260611 stencil-outline pixel-presence (dawn)', () => {
-  it('outline pass produces cyan-green pixels (LO 4.2 outline color signature)', async () => {
+  it('outline pass produces cyan-green pixels (stencil outline color signature)', async () => {
     const dawnAvailable = typeof globalThis.navigator?.gpu?.requestAdapter === 'function';
     if (!dawnAvailable)
       throw new Error('dawn-node navigator.gpu not injected; vitest.setup-webgpu.ts regressed');
@@ -211,7 +211,7 @@ describe('bug-20260611 stencil-outline pixel-presence (dawn)', () => {
       .unwrap();
 
     // Outline material (stencil-test only, unlit cyan-green).
-    // Tag MUST be LightMode='Forward' to be picked by URP main pass selector;
+    // Tag MUST be LightMode='Forward' to be picked by forward main pass selector;
     // pre-fix the demo set 'ForwardOutline' which silently dropped the pass.
     const outlineMatHandle = testAssets(world)
       .create({

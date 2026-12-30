@@ -63,7 +63,7 @@ function iblProducer(): IblAuxiliaryProducer {
 describe('auxiliary CaseReport authority', () => {
   it('persists a schema-valid transparent browser/Dawn report', () => {
     const report = createAuxiliaryCaptureCaseReport({
-      caseId: 'transparent-ldr-urp',
+      caseId: 'transparent-ldr-forward',
       required: true,
       invocationId: 'test-invocation',
       sourceHash: 'd'.repeat(64),
@@ -75,7 +75,7 @@ describe('auxiliary CaseReport authority', () => {
       dawn: {
         status: 'pass',
         observations: [{
-          caseId: 'transparent-ldr-urp',
+          caseId: 'transparent-ldr-forward',
           pipelineId: 'forgeax::standard',
           backendId: 'dawn',
           frameId: 0,

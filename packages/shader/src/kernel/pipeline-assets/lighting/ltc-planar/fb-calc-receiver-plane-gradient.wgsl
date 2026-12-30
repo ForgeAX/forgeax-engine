@@ -1,11 +1,4 @@
 
-__FX_TPL_0__
-__FX_TPL_2__
-
-__FX_RECEIVER_GRADIENT__
-
-__FX_DIR_PCSS__
-
 fn fb_shadow_view_depth(world_pos: vec3<f32>) -> f32 {
   let vz_row = vec3<f32>(u_scene.view_mat[0].z, u_scene.view_mat[1].z, u_scene.view_mat[2].z);
   if (dot(vz_row, vz_row) < 1e-6) {
@@ -14,8 +7,6 @@ fn fb_shadow_view_depth(world_pos: vec3<f32>) -> f32 {
   let view_z = (u_scene.view_mat * vec4<f32>(world_pos, 1.0)).z;
   return max(-view_z, 0.0);
 }
-
-__FX_DIR_CASCADE__
 
 fn fb_sample_spot_shadow(slot_idx: u32, world_pos: vec3<f32>, geom_n: vec3<f32>) -> f32 {
   let m_sh = u_scene.cascade_vp[slot_idx];
@@ -50,12 +41,22 @@ fn fb_sample_spot_shadow(slot_idx: u32, world_pos: vec3<f32>, geom_n: vec3<f32>)
     } else if (tap == 4u) {
       tap_uv = clamp(suv - vec2<f32>(0.0, texel.y), min_uv, max_uv);
     }
-    lit = lit + shadow_sample_compare_2d_array_manual(__FX_SPOT_MAP_ARG__tap_uv, layer, ref_d);
+#ifdef SHADOW_GATHER_CSM
+    lit = lit + shadow_sample_compare_2d_array_manual(tap_uv, layer, ref_d);
+#else
+    lit = lit + shadow_sample_compare_2d_array_manual(t_shadow_spot, tap_uv, layer, ref_d);
+#endif
   }
   return lit * 0.2;
 }
 
-__FX_CASCADE_LAYER__
 fn fb_sample_dir_shadow(world_pos: vec3<f32>, geom_n: vec3<f32>, pixel_xy: vec2<f32>) -> f32 {
-__FX_CASCADE_BODY__
+#ifdef SHADOW_UNIFORM_NO_CSM
+  return 1.0;
+#elif SHADOW_UNIFORM_SINGLE_CSM
+  let first = fb_sample_dir_cascade(0u, world_pos, geom_n, pixel_xy);
+  return select(1.0, first.x, first.y > 0.5);
+#else
+SHADOW_FB_CASCADE_MULTI_BODY
+#endif
 }

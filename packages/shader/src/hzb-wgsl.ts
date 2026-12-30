@@ -244,7 +244,7 @@ const DEPTH_SEED_BATCH_ENTRIES_WGSL = ([2, 3, 4] as const)
   .join('\n\n');
 
 /**
- * UE 5.9 `FHZBBuildCS` 4-mip-per-batch LDS compute HZB seed
+ * `FHZBBuildCS` 4-mip-per-batch LDS compute HZB seed
  * (`depth_pyramid_seed_{furthest,closest}_batch{2,3,4}`).
  * Dense bindings: 0=sourceDepth(depth), 1=pyramidOutput(mip0), 2=view(uniform),
  * 3=pyramidOutput1(mip1), 4=pyramidOutput2(mip2), 5=pyramidOutput3(mip3).
@@ -288,7 +288,7 @@ const DEPTH_REDUCE_BATCH4_ENTRIES_WGSL = ([2, 3, 4] as const)
   .join('\n\n');
 
 /**
- * UE 5.9 `FHZBBuildCS` 4-mip-per-batch LDS compute HZB reduce
+ * `FHZBBuildCS` 4-mip-per-batch LDS compute HZB reduce
  * (`depth_pyramid_reduce_{furthest,closest}_batch{2,3,4}`).
  * Dense bindings: 0=sourcePyramid(f32), 1=pyramidOutput(mip+0),
  * 2=pyramidOutput1(mip+1), 3=pyramidOutput2(mip+2), 4=pyramidOutput3(mip+3).

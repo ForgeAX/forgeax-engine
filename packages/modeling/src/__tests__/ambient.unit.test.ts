@@ -60,11 +60,14 @@ const EXACT_MATH = new Set([
 // Uses per file: the guarded `performance.now()` read of the journal clock names it twice;
 // the capture registry is one realm-wide slot (a bundler may load the kernel twice);
 // `process` in bom.ts is the manufacturing-process field of a BOM item and row, not the host object.
+// `composable/runtime.ts` uses one dynamic `import()` strictly for lazy WASM tier loading so pure
+// foliage helpers avoid pulling `new URL('./modeling_kernel.wasm', import.meta.url)` into bundles.
 const ALLOWED: Readonly<Record<string, number>> = {
   'model.ts:performance': 2,
   'capture.ts:globalThis': 1,
   'bom.ts:process': 3,
 };
+const ALLOWED_DYNAMIC_IMPORTS = new Set(['composable/runtime.ts']);
 
 /**
  * Source text with comments and string literals blanked out; template literals keep
@@ -90,7 +93,9 @@ export function ambientUses(file: string, text: string): string[] {
     const uses = code.match(new RegExp(`(?<![.\\w$])${name}\\b`, 'g'))?.length ?? 0;
     for (let i = ALLOWED[`${file}:${name}`] ?? 0; i < uses; i++) found.push(`${file}: ${name}`);
   }
-  if (/(?<![.\w$])import\s*\(/.test(code)) found.push(`${file}: import()`);
+  if (/(?<![.\w$])import\s*\(/.test(code) && !ALLOWED_DYNAMIC_IMPORTS.has(file)) {
+    found.push(`${file}: import()`);
+  }
   if (/\.toLocale\w*\s*\(/.test(code)) found.push(`${file}: toLocale*`);
   if (/\*\*/.test(code)) found.push(`${file}: ** (approximated exponentiation)`);
   // Aliasing, destructuring or bracket access would hide which member is used.

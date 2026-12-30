@@ -30,6 +30,8 @@ function toPosixPath(id: string): string {
   return posix.normalize(process.platform === 'win32' ? id.replaceAll(win32.sep, posix.sep) : id);
 }
 
+const BROWSER_SCAN_SUBPATHS = ['./program', './workspace', './runtime-browser', './app'] as const;
+
 /** Browser entrypoints of the Engine closure; Node-only exports never enter Vite's scan. */
 export async function runtimeDependencyEntries(manifest: string): Promise<string[]> {
   const seen = new Set<string>();
@@ -47,10 +49,14 @@ export async function runtimeDependencyEntries(manifest: string): Promise<string
       readonly exports?: Readonly<Record<string, unknown>>;
       readonly dependencies?: Readonly<Record<string, string>>;
     };
-    const specifiers =
-      packageExports !== null && typeof packageExports === 'object' && './program' in packageExports
-        ? [name, `${name}/program`]
-        : [name];
+    const specifiers = [
+      name,
+      ...(packageExports !== null && typeof packageExports === 'object'
+        ? BROWSER_SCAN_SUBPATHS.filter((sub) => sub in packageExports).map(
+            (sub) => `${name}${sub.slice(1)}`,
+          )
+        : []),
+    ];
     for (const specifier of specifiers) {
       try {
         entries.push(

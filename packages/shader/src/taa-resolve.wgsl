@@ -31,7 +31,7 @@ struct TaaResolveParams {
   hasSecondaryReactivity : u32,
   hasOutputTemporal : u32,
   hasSecondaryRows : u32,
-  // Unreal TSR flickering temporal analysis (r.TSR.ShadingRejection.Flickering).
+  // Temporal flicker / moire suppression analysis enabled flag.
   flickerEnabled : u32,
   // TotalVariationCountInvThreshold = 1 - (1 - 0.05)^FlickeringFramePeriod.
   flickerInvThreshold : f32,
@@ -288,15 +288,11 @@ fn taaNeighborhood(uv : vec2<f32>, current : vec3<f32>, settled : bool) -> TaaBo
 }
 
 // ---------------------------------------------------------------------------
-// Flickering temporal analysis, ported from Unreal Engine 5 TSR
-// (Shaders/Private/TemporalSuperResolution/TSRShadingAnalysis.ush
-// ComputeMoireError, lines 213-491, and the StableFilteredBox in
-// MeasureRejection, lines 570-616). It runs on one luma channel in UE's
-// Shading Measurement Color Space (SMCS(L) = (L / (L + 0.17))^2, TSRColorSpace.ush)
-// and watches whether the history gradient flips sign over time. A pixel that
-// keeps flipping is a sub-pixel flicker (sun glints on a rough wet surface):
-// the clip box is then widened by the measured error so history may ghost
-// inside it instead of following every jitter phase.
+// Flickering temporal variance analysis: tracks sign reversals in the temporal
+// history luma gradient in squared perceptual guide space `(L / (L + 0.17))^2`.
+// Pixels whose gradient repeatedly flips sign indicate sub-pixel specular flicker
+// (e.g., sun glints on rough surfaces): the neighborhood clamp box is widened by
+// the measured variance so history stabilizes instead of oscillating per jitter phase.
 const FLICKER_MIN_BLEND : f32 = 0.05;
 const FLICKER_ENCODING_ERROR : f32 = 0.007874016; // 1 / 127
 const FLICKER_MAX_COUNT : f32 = 20.0;
@@ -353,7 +349,7 @@ fn taaFlickerAnalysis(
     }
   }
   // Unpack history (GCS luma, gradient, total variation, count) and rescale
-  // GCS luma into the current PreExposure domain (UE TSRColorSpace.ush PreExposureCorrectGCS).
+  // Rescale stored guide-space luma into the current PreExposure domain.
   let gOld = clamp(max(previous.r, 0.0), 0.0, 1.0);
   let gScaled = gOld * preExpCorr;
   let gCorr = clamp(gScaled / max(gScaled + (1.0 - gOld), 1e-6), 0.0, 1.0);
@@ -418,7 +414,7 @@ fn taaStabilizeBounds(bounds : TaaBounds, error : f32) -> TaaBounds {
   return stable;
 }
 
-// IsMovingMask of TSRDilateVelocity.usf (333-365), from screen velocity:
+// Motion-activity mask in [0, 1] derived from screen-space pixel velocity:
 // the parallax term saturates at MaxParallaxVelocity, the world term at two
 // pixels of displacement; any reactive pixel counts as animated.
 fn taaFlickerIsStatic(velocityPixels : f32, reactive : f32) -> f32 {

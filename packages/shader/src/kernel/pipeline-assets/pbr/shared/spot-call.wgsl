@@ -19,14 +19,24 @@
             let p_has_bias = light.direction_intensity.z > 0.5;
             let p_bias = select(u_view.ground_color_bias.w, light.direction_intensity.x, p_has_bias);
             let p_nbias = select(0.04, max(light.direction_intensity.y, 0.0), p_has_bias);
-            __FX_TPL_0__
+#ifdef KERNEL_TYPED_SHADOW_ARRAYS
+            let p_layer = u32(p_cast.x);
+            let p_sh = sample_point_shadow_pcf(p_layer, light.position_range.xyz, p_near, p_far, _sh_world_pos, geom_n, p_bias, p_nbias, in.pos.xy);
+#else
+            let p_slot = u32(p_cast.y);
+            let p_sh = sample_point_shadow_pcf(p_slot, light.position_range.xyz, p_near, p_far, _sh_world_pos, geom_n, p_bias, p_nbias);
+#endif
             atten = atten * mix(1.0, p_sh, p_sh_int);
           }
         } else if (kind == 2u) {
           let spot_slot = spot_shadow_for(i);
           if (spot_slot >= 0) {
             let sp_sh = decode_light_shadow_params(extra);
-            __FX_TPL_1__
+#ifdef KERNEL_TYPED_SHADOW_ARRAYS
+            let sp = sample_spot_shadow_pcf(u32(spot_slot), _sh_world_pos, geom_n, l, sp_sh.y, sp_sh.z, in.pos.xy);
+#else
+            let sp = sample_spot_shadow_pcf(u32(spot_slot), _sh_world_pos, geom_n, l, sp_sh.y, sp_sh.z);
+#endif
             if (sp.y > 0.5) {
               atten = atten * mix(1.0, sp.x, sp_sh.x);
             }

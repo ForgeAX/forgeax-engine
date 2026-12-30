@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import directionalCase from '../cases/directional-urp.json' with { type: 'json' };
-import pointCase from '../cases/point-urp.json' with { type: 'json' };
-import khrSpotCase from '../cases/khr-spot-urp.json' with { type: 'json' };
+import directionalCase from '../cases/directional-forward.json' with { type: 'json' };
+import pointCase from '../cases/point-forward.json' with { type: 'json' };
+import khrSpotCase from '../cases/khr-spot-forward.json' with { type: 'json' };
 import { captureThree, createForgeaxCaptureSession } from '../../../src/main';
 import type { SceneCase } from '../../../src/contracts/types';
 import {
@@ -63,7 +63,7 @@ async function browserProvenance(backend: string): Promise<DirectLightProvenance
   };
 }
 
-describe('direct-light URP browser producer evidence', () => {
+describe('direct-light forward browser producer evidence', () => {
   let captureSession: Awaited<ReturnType<typeof createForgeaxCaptureSession>>;
 
   async function captureBrowser(scene: SceneCase, receiver: SpotShadowReceiverVariant = 'base') {
@@ -71,33 +71,33 @@ describe('direct-light URP browser producer evidence', () => {
   }
 
   async function assertSpotShadowReceiverParity(receiver: SpotShadowReceiverVariant) {
-    const urpScene = SPOT_SHADOW_SCENES.urp;
-    const hdrpScene = SPOT_SHADOW_SCENES.hdrp;
-    const urpCapture = await captureBrowser(asSceneCase(urpScene, 'urp'), receiver);
-    const hdrpCapture = await captureBrowser(asSceneCase(hdrpScene, 'hdrp'), receiver);
-    const urpObservation = urpCapture.observations?.linearHdr;
-    const hdrpObservation = hdrpCapture.observations?.linearHdr;
-    expect(urpObservation?.pipelineId).toBe('forgeax::standard');
-    expect(hdrpObservation?.pipelineId).toBe('forgeax::standard');
-    if (!(urpObservation?.bytes instanceof Uint8Array) || !(hdrpObservation?.bytes instanceof Uint8Array)) {
+    const forwardScene = SPOT_SHADOW_SCENES.forward;
+    const deferredScene = SPOT_SHADOW_SCENES.deferred;
+    const forwardCapture = await captureBrowser(asSceneCase(forwardScene, 'forward'), receiver);
+    const deferredCapture = await captureBrowser(asSceneCase(deferredScene, 'deferred'), receiver);
+    const forwardObservation = forwardCapture.observations?.linearHdr;
+    const deferredObservation = deferredCapture.observations?.linearHdr;
+    expect(forwardObservation?.pipelineId).toBe('forgeax::standard');
+    expect(deferredObservation?.pipelineId).toBe('forgeax::standard');
+    if (!(forwardObservation?.bytes instanceof Uint8Array) || !(deferredObservation?.bytes instanceof Uint8Array)) {
       throw new Error(`spot-shadow ${receiver} browser linear HDR bytes are unavailable`);
     }
-    const urpMetrics = measureSpotShadowDelta(urpObservation.bytes, urpScene);
-    const hdrpMetrics = measureSpotShadowDelta(hdrpObservation.bytes, hdrpScene);
-    expect(urpMetrics.delta, `${receiver} URP metrics`).toBeGreaterThan(hdrpScene.threshold.shadowDelta);
-    expect(hdrpMetrics.delta, `${receiver} HDRP metrics`).toBeGreaterThan(hdrpScene.threshold.shadowDelta);
-    expect(Math.abs(urpMetrics.delta - hdrpMetrics.delta), `${receiver} cross-pipeline metrics`).toBeLessThanOrEqual(
-      hdrpScene.threshold.pipelineEpsilon,
+    const forwardMetrics = measureSpotShadowDelta(forwardObservation.bytes, forwardScene);
+    const deferredMetrics = measureSpotShadowDelta(deferredObservation.bytes, deferredScene);
+    expect(forwardMetrics.delta, `${receiver} forward metrics`).toBeGreaterThan(deferredScene.threshold.shadowDelta);
+    expect(deferredMetrics.delta, `${receiver} deferred metrics`).toBeGreaterThan(deferredScene.threshold.shadowDelta);
+    expect(Math.abs(forwardMetrics.delta - deferredMetrics.delta), `${receiver} cross-pipeline metrics`).toBeLessThanOrEqual(
+      deferredScene.threshold.pipelineEpsilon,
     );
     const record = createDirectLightPairedRecord({
       exactSha: currentDirectLightExactSha(),
-      scene: hdrpScene,
+      scene: deferredScene,
       receiver,
-      legacyProjectedExpected: urpMetrics,
+      legacyProjectedExpected: forwardMetrics,
       browser: {
-        ...directLightCarrierIdentity('browser', urpObservation.backendId ?? 'unavailable-by-api'),
-        observed: hdrpMetrics,
-        provenance: await browserProvenance(urpObservation.backendId ?? 'unavailable-by-api'),
+        ...directLightCarrierIdentity('browser', forwardObservation.backendId ?? 'unavailable-by-api'),
+        observed: deferredMetrics,
+        provenance: await browserProvenance(forwardObservation.backendId ?? 'unavailable-by-api'),
       },
     });
     console.log(`DIRECT_LIGHT_PAIRED_RECORD ${JSON.stringify(record)}`);
@@ -148,8 +148,8 @@ describe('direct-light URP browser producer evidence', () => {
   });
 
   it('uses the same fixed spot-shadow scene authority and exposes the baseline RED', async () => {
-    const scene = SPOT_SHADOW_SCENES.urp;
-    const capture = await captureBrowser(asSceneCase(scene, 'urp'));
+    const scene = SPOT_SHADOW_SCENES.forward;
+    const capture = await captureBrowser(asSceneCase(scene, 'forward'));
     const observation = capture.observations?.linearHdr;
     expect(observation?.status).toBe('ready');
     if (!(observation?.bytes instanceof Uint8Array)) {
@@ -161,13 +161,13 @@ describe('direct-light URP browser producer evidence', () => {
     expect(metrics.delta).toBeGreaterThan(scene.threshold.shadowDelta);
   }, 120_000);
 
-  it('captures the fixed HDRP spot-shadow scene through the browser producer', async () => {
-    const scene = SPOT_SHADOW_SCENES.hdrp;
-    const capture = await captureBrowser(asSceneCase(scene, 'hdrp'));
+  it('captures the fixed deferred spot-shadow scene through the browser producer', async () => {
+    const scene = SPOT_SHADOW_SCENES.deferred;
+    const capture = await captureBrowser(asSceneCase(scene, 'deferred'));
     const observation = capture.observations?.linearHdr;
     expect(observation?.status).toBe('ready');
     if (!(observation?.bytes instanceof Uint8Array)) {
-      throw new Error('spot-shadow HDRP browser linear HDR bytes are unavailable');
+      throw new Error('spot-shadow deferred browser linear HDR bytes are unavailable');
     }
     const metrics = measureSpotShadowDelta(observation.bytes, scene);
     expect(observation.pipelineId).toBe('forgeax::standard');
@@ -176,14 +176,14 @@ describe('direct-light URP browser producer evidence', () => {
   }, 120_000);
 
   it.each(['base', 'clearcoat'] as const satisfies readonly SpotShadowReceiverVariant[])(
-    'compares %s spot-shadow ROIs across live URP and HDRP producers',
+    'compares %s spot-shadow ROIs across live forward and deferred producers',
     assertSpotShadowReceiverParity,
     120_000,
   );
 
   it('rejects a perturbed expected spot-shadow ROI oracle', async () => {
-    const scene = SPOT_SHADOW_SCENES.urp;
-    const capture = await captureBrowser(asSceneCase(scene, 'urp'));
+    const scene = SPOT_SHADOW_SCENES.forward;
+    const capture = await captureBrowser(asSceneCase(scene, 'forward'));
     const observation = capture.observations?.linearHdr;
     expect(observation?.status).toBe('ready');
     if (!(observation?.bytes instanceof Uint8Array)) {

@@ -1,6 +1,4 @@
 
-__FX_TPL_0__
-
 struct FullscreenOutput {
   @builtin(position) position: vec4<f32>,
 };
@@ -16,9 +14,6 @@ fn vs_ray_diffuse(@builtin(vertex_index) index: u32) -> FullscreenOutput {
 @group(0) @binding(0) var<uniform> u_baked: BakedViewUniform;
 @group(0) @binding(1) var<storage, read> irradianceOut: array<vec4<f32>>;
 @group(0) @binding(2) var gbufferDepth: texture_depth_2d;
-__FX_TPL_1__
-
-__FX_TPL_2__
 
 @fragment
 fn fs_ray_diffuse_reconstructed_replace(in: FullscreenOutput) -> @location(0) vec4<f32> {
@@ -31,7 +26,67 @@ fn fs_ray_diffuse_reconstructed_replace(in: FullscreenOutput) -> @location(0) ve
     return vec4<f32>(0.0);
   }
   let depth = textureLoad(gbufferDepth, vec2<i32>(pixel), 0);
-__FX_TPL_3__
+#ifdef BAKED_FIELD_GBUFFER_PACKED_COMPACT
+  let gbA = textureLoad(gbufferNormalPacked, vec2<i32>(pixel), 0).r;
+  let gbB = textureLoad(gbufferSpecularPacked, vec2<i32>(pixel), 0).r;
+  if (!(depth > 0.0 && depth <= 1.0) || gbA == 0u || !compactGBufferLit(gbB)) { return vec4<f32>(0.0); }
+  let position = receiverWorldPosition(pixel, depth, extent, u_baked.inv_view_proj);
+  let n = decodeStandardGBufferNormal(vec2<u32>(gbA, 0u)).xyz;
+  let b = unpack4x8unorm(gbB);
+  let c = unpack4x8unorm(textureLoad(gbufferAlbedoPacked, vec2<i32>(pixel), 0).r);
+  let base = decodeCompactBaseColor(c.rgb);
+  let metallic = saturate(b.r);
+  let roughness = clamp(b.b, 0.04, 1.0);
+  let ao = saturate(c.a);
+  let toView = u_baked.cam_pos_normal_mode.xyz - position;
+  let vLen2 = dot(toView, toView);
+  if (!(vLen2 > 0.0)) { return vec4<f32>(0.0); }
+  let v = toView * inverseSqrt(vLen2);
+  let ndotv = max(dot(n, v), 0.0);
+  let f0_dielectric = vec3<f32>(b.g * 0.08);
+  let dielectric_f90 = saturate(f0_dielectric.g * 50.0);
+#elif BAKED_FIELD_GBUFFER_PACKED_FULL
+  let packedN = textureLoad(gbufferNormalPacked, vec2<i32>(pixel), 0).rg;
+  if (!(depth > 0.0 && depth <= 1.0) || !standardGBufferValid(packedN)) { return vec4<f32>(0.0); }
+  let position = receiverWorldPosition(pixel, depth, extent, u_baked.inv_view_proj);
+  let nr = decodeStandardGBufferNormal(packedN);
+  let n = nr.xyz;
+  let roughness = clamp(nr.w, 0.04, 1.0);
+  let ao = saturate(standardGBufferOcclusion(packedN));
+  let toView = u_baked.cam_pos_normal_mode.xyz - position;
+  let vLen2 = dot(toView, toView);
+  if (!(vLen2 > 0.0)) { return vec4<f32>(0.0); }
+  let v = toView * inverseSqrt(vLen2);
+  let ndotv = max(dot(n, v), 0.0);
+
+  let albedo_metallic = decodeStandardReflectance(textureLoad(gbufferAlbedoPacked, vec2<i32>(pixel), 0).r);
+  let base = albedo_metallic.rgb;
+  let metallic = saturate(albedo_metallic.a);
+  let refl = decodeStandardGBufferReflectance(albedo_metallic, textureLoad(gbufferSpecularPacked, vec2<i32>(pixel), 0).r, packedN);
+  let f0_dielectric = refl.dielectricSpecular.rgb;
+  let dielectric_f90 = refl.dielectricSpecular.a;
+#else
+  let rawN = textureLoad(gbufferNormal, vec2<i32>(pixel), 0);
+  if (!(depth > 0.0 && depth <= 1.0) || rawN.w < 0.5) { return vec4<f32>(0.0); }
+  let position = receiverWorldPosition(pixel, depth, extent, u_baked.inv_view_proj);
+  let normalMode = u32(max(u_baked.cam_pos_normal_mode.w, 0.0) + 0.5);
+  let n = decodeKernelGBufferNormal(rawN.xyz, normalMode, u_baked.inv_view);
+  let toView = u_baked.cam_pos_normal_mode.xyz - position;
+  let vLen2 = dot(toView, toView);
+  if (!(vLen2 > 0.0)) { return vec4<f32>(0.0); }
+  let v = toView * inverseSqrt(vLen2);
+  let ndotv = max(dot(n, v), 0.0);
+
+  let base = textureLoad(gbufferDiffuse, vec2<i32>(pixel), 0).rgb;
+  let mr = textureLoad(gbufferMetalRough, vec2<i32>(pixel), 0);
+  let metallic = saturate(mr.r);
+  let roughness = clamp(mr.g, 0.04, 1.0);
+  let ao = saturate(mr.b);
+  let f0_scalar = mr.a * 0.16;
+  let spec_i = textureLoad(gbufferRoughness, vec2<i32>(pixel), 0).a;
+  let f0_dielectric = vec3<f32>(f0_scalar);
+  let dielectric_f90 = saturate(spec_i);
+#endif
   let kd = eval_dielectric_diffuse_kd(f0_dielectric, dielectric_f90, roughness, metallic, ndotv);
 
   let hemi_dir = u_baked.hemi_dir_pad.xyz;

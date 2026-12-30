@@ -1,4 +1,5 @@
-import { packStandardViewTailUniforms } from '@forgeax/engine-shader/kernel-srp';
+import { canUseStandardVsmRasterForCustomShadow } from '@forgeax/engine-shader/feature-vsm';
+import { packStandardViewTailUniforms } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { reinterleaveStandardMeshStreams } from '../desktop/core.js';
 import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
@@ -44,6 +45,7 @@ import {
   VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET,
 } from '../index.js';
 import { KernelViewUniform } from '../pipeline/shared-shaders.js';
+import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
 import {
   StandardRendererPasses,
   type StandardRendererPassHost,
@@ -502,4 +504,86 @@ it('packs active typed cascade scales from the current VP without changing legac
   expect([...view.f32.subarray(84, 92)]).toEqual([5, 7, 2, -0.5, 0.5, 0, 0.5, 0.5]);
   view.atlasGrid(2, 2, 1 / 2048, 1 / 2048);
   expect([...view.f32.subarray(84, 88)]).toEqual([0, 0, 0.5, 0.5]);
+});
+
+it('keeps Wave E standard-shadow marking private and clears marker on same-key replace or reload', () => {
+  expect('markSynthesizedStandardShadow' in KernelStandardSceneRenderer.prototype).toBe(false);
+
+  let nextProg = 1;
+  const customShaders = new Map<
+    string,
+    {
+      source?: string;
+      code: string;
+      passVariant?: boolean;
+      options: { customMaterialLayout?: readonly unknown[]; lazy?: boolean };
+      skinned: boolean;
+      compiledShaderId?: number;
+      resolutionState: string;
+      synthesizedStandardShadow?: boolean;
+    }
+  >();
+  const fakeRenderer = Object.create(KernelStandardSceneRenderer.prototype) as {
+    customShaders: typeof customShaders;
+    materials: Map<unknown, unknown>;
+    resources: { linkSceneProgram(src: string): { code: string; passVariant: boolean } };
+    assets: { destroyShaderProgram(id: number): void };
+    compileCustomShader(key: string, code: string): { ok: true; value: number };
+    registerCustomShader: KernelStandardSceneRenderer['registerCustomShader'];
+    reloadCustomShader: KernelStandardSceneRenderer['reloadCustomShader'];
+  };
+  fakeRenderer.customShaders = customShaders;
+  fakeRenderer.materials = new Map();
+  fakeRenderer.resources = {
+    linkSceneProgram: (src: string) => ({ code: src, passVariant: false }),
+  };
+  fakeRenderer.assets = { destroyShaderProgram() {} };
+  fakeRenderer.compileCustomShader = () => ok(nextProg++);
+
+  const customLayout = buildTier1CustomMaterialLayout([StandardMaterialTextureSlot.Albedo]);
+
+  // Unmarked user record sharing Wave E key prefix is rejected.
+  fakeRenderer.registerCustomShader('__wave_e_shd_user', 'fn vs_main() {}', {
+    customMaterialLayout: customLayout,
+  });
+  expect(
+    canUseStandardVsmRasterForCustomShadow(
+      { key: 'm-user', customShadowShaderKey: '__wave_e_shd_user' },
+      customShaders.get('__wave_e_shd_user') as never,
+    ),
+  ).toBe(false);
+
+  // Even if a record was previously marked synthesized, same-key replacement or reload clears the marker.
+  const rec = customShaders.get('__wave_e_shd_user');
+  if (rec) rec.synthesizedStandardShadow = true;
+  expect(
+    canUseStandardVsmRasterForCustomShadow(
+      { key: 'm-user', customShadowShaderKey: '__wave_e_shd_user' },
+      customShaders.get('__wave_e_shd_user') as never,
+    ),
+  ).toBe(true);
+
+  fakeRenderer.registerCustomShader('__wave_e_shd_user', 'fn vs_main_v2() {}', {
+    customMaterialLayout: customLayout,
+  });
+  expect(customShaders.get('__wave_e_shd_user')?.synthesizedStandardShadow).toBeUndefined();
+  expect(
+    canUseStandardVsmRasterForCustomShadow(
+      { key: 'm-user', customShadowShaderKey: '__wave_e_shd_user' },
+      customShaders.get('__wave_e_shd_user') as never,
+    ),
+  ).toBe(false);
+
+  const rec2 = customShaders.get('__wave_e_shd_user');
+  if (rec2) rec2.synthesizedStandardShadow = true;
+  fakeRenderer.reloadCustomShader('__wave_e_shd_user', 'fn vs_main_v3() {}', {
+    customMaterialLayout: customLayout,
+  });
+  expect(customShaders.get('__wave_e_shd_user')?.synthesizedStandardShadow).toBeUndefined();
+  expect(
+    canUseStandardVsmRasterForCustomShadow(
+      { key: 'm-user', customShadowShaderKey: '__wave_e_shd_user' },
+      customShaders.get('__wave_e_shd_user') as never,
+    ),
+  ).toBe(false);
 });

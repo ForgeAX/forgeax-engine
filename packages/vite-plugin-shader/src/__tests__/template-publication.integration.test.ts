@@ -32,7 +32,7 @@ it('publishes native Engine sources through Vite with one prepared Cluster layou
     expect(wire.entries.length).toBeGreaterThan(50);
     expect(
       wire.materialShaders.some(
-        (row: { identifier: string }) => row.identifier === 'learn_render::alpha_test',
+        (row: { identifier: string }) => row.identifier === 'custom_fixture::alpha_test',
       ),
     ).toBe(false);
     expect(JSON.stringify(wire)).not.toContain('composedWgsl');
@@ -128,7 +128,7 @@ it('uses templates by default while preserving authored material programs and th
     expect(wire.templates.entries.length).toBeGreaterThan(50);
     expect(
       wire.cooked.materialShaders.map((row: { identifier: string }) => row.identifier),
-    ).toEqual(['learn_render::alpha_test']);
+    ).toEqual(['custom_fixture::alpha_test']);
     const device = { createShaderModule: () => ({ ok: true, value: {} }) as never };
     const programCompiler = (await prepareShaderProgramCompiler()).unwrap();
     const registryFor = (publication: unknown) =>
@@ -141,7 +141,7 @@ it('uses templates by default while preserving authored material programs and th
     const registry = registryFor(wire);
     (await registry.loadManifest()).unwrap();
     expect(registry.programTemplateInspection().selections).toBe(0);
-    const materialId = 'learn_render::alpha_test';
+    const materialId = 'custom_fixture::alpha_test';
     const variant = registry.materialShaderManifestEntry(materialId);
     expect(variant?.composedWgsl).toContain('fn');
     const recovered = registry.forkForDevice(device);

@@ -1,4 +1,4 @@
-// hello-gi Dawn smoke: verifies the unified StandardProfile.gi -> LumenHwrt
+// hello-gi Dawn smoke: verifies the unified StandardProfile.gi -> DynamicGI
 // contract over 60 completed frames on the Cornell scene, including honest
 // no-HWRT fallback, live ON/OFF/gather toggling on the same scene, and direct
 // lighting stability.
@@ -79,11 +79,11 @@ check(
 const on = await render({ mode: 'screen-probe', light: true, emissive: false, frames: FRAMES });
 const onDiag = renderer.inspect().gi;
 check(
-  onDiag.requestedMode === 'lumen-hwrt' &&
+  onDiag.requestedMode === 'dynamic-gi' &&
     onDiag.gather === 'screen-probe' &&
     framesObserved >= FRAMES &&
     (onDiag.active
-      ? onDiag.effectiveMode === 'lumen-hwrt' && onDiag.activePasses.length > 0
+      ? onDiag.effectiveMode === 'dynamic-gi' && onDiag.activePasses.length > 0
       : onDiag.effectiveMode === 'off' && onDiag.fallbackReason !== null),
   `AC-1 ${framesObserved} frames, GI diagnostics ${JSON.stringify(onDiag)}`,
 );
@@ -96,7 +96,7 @@ const field = await render({
 });
 const fieldDiag = renderer.inspect().gi;
 check(
-  fieldDiag.requestedMode === 'lumen-hwrt' && fieldDiag.gather === 'irradiance-field',
+  fieldDiag.requestedMode === 'dynamic-gi' && fieldDiag.gather === 'irradiance-field',
   `GI irradiance-field toggle on same scene: ${JSON.stringify(fieldDiag)}`,
 );
 

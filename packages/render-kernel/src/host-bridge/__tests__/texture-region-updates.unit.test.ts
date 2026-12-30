@@ -12,7 +12,7 @@ import {
   TEXTURE_FORMAT_R8_UNORM,
   TEXTURE_FORMAT_RGBA8_UNORM_SRGB,
   TEXTURE_FORMAT_RGBA16_FLOAT,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { AssetHandle, TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import type { TextureId } from '../../handles.js';

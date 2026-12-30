@@ -1,6 +1,6 @@
 {
   "id": "light-shaft-demo",
-  "name": "ForgeaX 光轴效果展示 (UE 5.7 参考)",
+  "name": "ForgeaX 光轴效果展示",
   "schemaVersion": "3.0.0",
   "assetRoots": [
     "assets"

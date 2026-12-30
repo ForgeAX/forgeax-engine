@@ -25,17 +25,19 @@ import {
   type IDockviewPanelProps,
 } from 'dockview';
 import { flushSync } from 'react-dom';
-import { Box, LayoutPanelLeft, Monitor, Moon, Pin, RotateCcw, Sun, X } from 'lucide-react';
+import { Box, ChevronsRight, LayoutPanelLeft, Minus, Monitor, Moon, Pin, Plus, RotateCcw, Sun, X } from 'lucide-react';
 import {
+  ContextMenu,
   IconButton,
   MenuDropdown,
-  PageTabStrip,
   Text,
   type MenuItem,
   type PageTabItem,
+  type PageTabNewTypeOption,
+  type PageTabStripLabels,
 } from '@forgeax/view-components';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import type { DragEvent as ReactDragEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import type { DragEvent as ReactDragEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import 'dockview/dist/styles/dockview.css';
 
 import { useTheme } from '@forgeax/view-components/theme';
@@ -95,11 +97,252 @@ import {
 import { WorkspaceCommandErrorHost } from './WorkspaceCommandErrorHost';
 import { WorkspacePreparationStatus } from './WorkspacePreparationStatus';
 import { SceneEmptyViewportOverlay } from './SceneEmptyViewportOverlay';
+import { EnvironmentOverridePopover } from './EnvironmentOverridePopover';
+import { createWorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
 import {
   clampPageReorderIndex,
-  computePinnedTabOffsets,
+  isPinnedPageTab,
   sortPinnedPagesFirst,
 } from './pinned-page-tabs';
+
+function DualContainerPageTabStrip({
+  leading,
+  trailing,
+  pages,
+  activePageId,
+  onSelect,
+  onClose,
+  onCloseOthers,
+  onCloseToRight,
+  onReorder,
+  newPageTypes,
+  onNewPage,
+  labels,
+}: {
+  leading?: ReactNode;
+  trailing?: ReactNode;
+  pages: readonly PageTabItem[];
+  activePageId: string | null;
+  onSelect: (pageId: string) => void;
+  onClose: (pageId: string) => void;
+  onCloseOthers: (pageId: string) => void;
+  onCloseToRight: (pageId: string) => void;
+  onReorder: (pageId: string, toIndex: number) => void;
+  newPageTypes: readonly PageTabNewTypeOption[];
+  onNewPage: (typeId: string) => void;
+  labels: PageTabStripLabels;
+}) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const newButtonRef = useRef<HTMLButtonElement>(null);
+  const overflowButtonRef = useRef<HTMLButtonElement>(null);
+  const dragKeyRef = useRef<string | null>(null);
+  const [draggingKey, setDraggingKey] = useState<string | null>(null);
+  const [overflow, setOverflow] = useState({ left: false, right: false, any: false });
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; pageId: string } | null>(null);
+  const [newMenuPos, setNewMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [overflowMenuPos, setOverflowMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const menuId = useId();
+  const pinnedPages = useMemo(() => pages.filter((page) => isPinnedPageTab(page)), [pages]);
+  const scrollablePages = useMemo(() => pages.filter((page) => !isPinnedPageTab(page)), [pages]);
+
+  const measureOverflow = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 1;
+    const right = el.scrollWidth - el.clientWidth - el.scrollLeft > 1;
+    const any = el.scrollWidth - el.clientWidth > 1;
+    setOverflow((current) =>
+      current.left === left && current.right === right && current.any === any
+        ? current
+        : { left, right, any },
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (el && activePageId) {
+      const activeTab = [...el.querySelectorAll<HTMLElement>('.fx-page-tab')].find(
+        (node) => node.dataset.pageId === activePageId,
+      );
+      if (activeTab && el.clientWidth > 0 && activeTab.offsetWidth > 0) {
+        const left = activeTab.offsetLeft;
+        const right = left + activeTab.offsetWidth;
+        if (right > el.scrollLeft + el.clientWidth) el.scrollLeft = Math.max(0, right - el.clientWidth + 4);
+        else if (left < el.scrollLeft) el.scrollLeft = Math.max(0, left - 4);
+      }
+    }
+    measureOverflow();
+  }, [activePageId, scrollablePages, measureOverflow]);
+
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return undefined;
+    const onWheel = (event: WheelEvent) => {
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX) || el.scrollWidth <= el.clientWidth) return;
+      event.preventDefault();
+      el.scrollLeft += event.deltaY;
+    };
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(measureOverflow) : undefined;
+    ro?.observe(el);
+    el.addEventListener('scroll', measureOverflow, { passive: true });
+    el.addEventListener('wheel', onWheel, { passive: false });
+    const endDrag = () => { dragKeyRef.current = null; setDraggingKey(null); };
+    window.addEventListener('pointerup', endDrag);
+    return () => {
+      ro?.disconnect();
+      el.removeEventListener('scroll', measureOverflow);
+      el.removeEventListener('wheel', onWheel);
+      window.removeEventListener('pointerup', endDrag);
+    };
+  }, [measureOverflow]);
+
+  const handlePointerDown = (event: ReactPointerEvent, pageId: string) => {
+    if (event.button !== 0 || (event.target as HTMLElement).closest('[data-page-close]')) return;
+    dragKeyRef.current = pageId;
+  };
+  const handlePointerMove = (event: ReactPointerEvent) => {
+    const dragKey = dragKeyRef.current;
+    if (!dragKey || event.buttons !== 1) return;
+    const overId = (event.target as HTMLElement).closest('[data-page-id]')?.getAttribute('data-page-id');
+    if (!overId || overId === dragKey) return;
+    const toIndex = pages.findIndex((page) => page.id === overId);
+    if (toIndex < 0) return;
+    setDraggingKey(dragKey);
+    onReorder(dragKey, toIndex);
+  };
+  const renderTab = (page: PageTabItem) => {
+    const active = activePageId === page.id;
+    const closable = page.closable !== false;
+    const Icon = page.icon ?? Box;
+    const tabClass = [
+      'fx-page-tab',
+      active && 'is-active',
+      !closable && 'is-pinned',
+      page.dirty && 'is-dirty',
+      draggingKey === page.id && 'is-drag',
+    ].filter(Boolean).join(' ');
+    return (
+      <button
+        key={page.id}
+        type="button"
+        className={tabClass}
+        role="tab"
+        aria-selected={active}
+        data-page-id={page.id}
+        data-dirty={page.dirty ? '1' : undefined}
+        title={page.tooltip ?? page.resourcePath ?? page.title}
+        onClick={() => { if (page.id !== activePageId) onSelect(page.id); }}
+        onAuxClick={(event) => { if (event.button === 1 && closable) { event.preventDefault(); onClose(page.id); } }}
+        onContextMenu={(event) => { event.preventDefault(); setContextMenu({ x: event.clientX, y: event.clientY, pageId: page.id }); }}
+        onPointerDown={(event) => handlePointerDown(event, page.id)}
+      >
+        <Icon className="fx-page-tab__icon" aria-hidden />
+        <span className="fx-page-tab__label">{page.title}</span>
+        {page.dirty ? <span className="fx-page-tab__dirty" aria-hidden>*</span> : null}
+        {closable ? (
+          <span
+            className="fx-page-tab__close"
+            role="button"
+            aria-label={labels.closeTab}
+            data-page-close={page.id}
+            onClick={(event) => { event.stopPropagation(); onClose(page.id); }}
+          >
+            <X className="fx-page-tab__close-icon" aria-hidden />
+          </span>
+        ) : (
+          <Pin className="fx-page-tab__pin" aria-hidden />
+        )}
+      </button>
+    );
+  };
+
+  const contextPage = contextMenu ? pages.find((page) => page.id === contextMenu.pageId) : undefined;
+  const contextItems: MenuItem[] = contextMenu && contextPage
+    ? [
+        { id: 'close', label: labels.contextClose, icon: <X className="fx-icon" aria-hidden />, disabled: !contextPage.closable, onSelect: () => onClose(contextMenu.pageId) },
+        { id: 'close-others', label: labels.contextCloseOthers, icon: <Minus className="fx-icon" aria-hidden />, onSelect: () => { onCloseOthers(contextMenu.pageId); onSelect(contextMenu.pageId); } },
+        { id: 'close-right', label: labels.contextCloseToRight, icon: <ChevronsRight className="fx-icon" aria-hidden />, onSelect: () => onCloseToRight(contextMenu.pageId) },
+      ]
+    : [];
+  const newPageMenuItems: MenuItem[] = newPageTypes.length === 0
+    ? [{ id: 'empty', label: labels.noOpenableTypes, disabled: true }]
+    : newPageTypes.map((type) => ({ id: type.typeId, label: type.title, icon: <Box className="fx-icon" aria-hidden />, onSelect: () => onNewPage(type.typeId) }));
+  const overflowMenuItems: MenuItem[] = pages.map((page) => ({
+    id: page.id,
+    label: <span className="fx-page-tab-menu__label">{page.dirty ? `${page.title} *` : page.title}</span>,
+    icon: <Box className="fx-icon" aria-hidden />,
+    selected: activePageId === page.id,
+    onSelect: () => onSelect(page.id),
+  }));
+
+  return (
+    <div className="fx-page-tab-strip fx-ui" data-fx-slot="PageTabs">
+      {leading}
+      <div className="fx-page-tab-strip__scope" role="tablist" aria-label={labels.tabList} onPointerMove={handlePointerMove}>
+        {pinnedPages.length > 0 ? (
+          <div className="fx-page-tab-strip__pinned" data-testid="page-tabs-pinned">
+            {pinnedPages.map(renderTab)}
+          </div>
+        ) : null}
+        <div
+          ref={listRef}
+          className="fx-page-tab-strip__list"
+          data-testid="page-tabs-scrollable"
+          data-overflow-left={overflow.left ? 'true' : undefined}
+          data-overflow-right={overflow.right ? 'true' : undefined}
+        >
+          {scrollablePages.map(renderTab)}
+        </div>
+        <button
+          ref={newButtonRef}
+          type="button"
+          className="fx-page-tab-btn fx-page-tab-btn--new"
+          title={labels.newPage}
+          aria-label={labels.newPage}
+          aria-haspopup="menu"
+          aria-expanded={newMenuPos !== null}
+          aria-controls={`${menuId}-new`}
+          onClick={() => {
+            if (newMenuPos) setNewMenuPos(null);
+            else {
+              const rect = newButtonRef.current?.getBoundingClientRect();
+              if (rect) setNewMenuPos({ x: rect.left, y: rect.bottom + 4 });
+            }
+          }}
+        >
+          <Plus className="fx-page-tab-btn__icon" aria-hidden />
+        </button>
+        <div className="fx-page-tab-strip__actions">
+          {overflow.any ? (
+            <button
+              ref={overflowButtonRef}
+              type="button"
+              className="fx-page-tab-btn"
+              title={labels.allPages}
+              aria-haspopup="menu"
+              aria-expanded={overflowMenuPos !== null}
+              aria-controls={`${menuId}-overflow`}
+              onClick={() => {
+                if (overflowMenuPos) setOverflowMenuPos(null);
+                else {
+                  const rect = overflowButtonRef.current?.getBoundingClientRect();
+                  if (rect) setOverflowMenuPos({ x: rect.right, y: rect.bottom + 4 });
+                }
+              }}
+            >
+              <ChevronsRight className="fx-page-tab-btn__icon" aria-hidden />
+              <span>{pages.length}</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+      {trailing}
+      <ContextMenu open={contextMenu !== null} x={contextMenu?.x ?? 0} y={contextMenu?.y ?? 0} items={contextItems} onClose={() => setContextMenu(null)} label={contextPage?.title ?? labels.tabList} />
+      <ContextMenu open={newMenuPos !== null} x={newMenuPos?.x ?? 0} y={newMenuPos?.y ?? 0} items={newPageMenuItems} onClose={() => setNewMenuPos(null)} label={labels.newPage} containerProps={{ id: `${menuId}-new` }} />
+      <ContextMenu open={overflowMenuPos !== null} x={overflowMenuPos?.x ?? 0} y={overflowMenuPos?.y ?? 0} items={overflowMenuItems} onClose={() => setOverflowMenuPos(null)} label={labels.allPages} containerProps={{ id: `${menuId}-overflow` }} />
+    </div>
+  );
+}
 
 const EMPTY_CLAIMS: readonly SlotClaim[] = [];
 const EMPTY_PAGE_TYPES: readonly PageType[] = [];
@@ -1061,11 +1304,14 @@ function ShellBottomDock({
           />
         </EdgePinScopeContext.Provider>
       </div>
-      {engineVersion && (
-        <footer className="fx-view-version" aria-label={`Engine ${engineVersion}`} title={`Engine ${engineVersion}`}>
-          Engine {engineVersion}
-        </footer>
-      )}
+      {engineVersion && (() => {
+        const displayVersion = engineVersion === '0.0.0' ? 'dev' : engineVersion;
+        return (
+          <footer className="fx-view-version" aria-label={`Engine ${displayVersion}`} title={`Engine ${displayVersion}`}>
+            Engine {displayVersion}
+          </footer>
+        );
+      })()}
       <div
         className="fx-view-shell-bottom__drop-target"
         aria-hidden="true"
@@ -1693,57 +1939,21 @@ export function ViewerShell({
     setDockviewRevision(revision => revision + 1);
   }, [markPanelOpen, panelHost]);
 
+  const workspaceReader = useMemo(() => createWorkspaceStateReader(workspaceClient), [workspaceClient]);
+  useEffect(() => () => workspaceReader.dispose(), [workspaceReader]);
+  const workspaceSnapshot = useSyncExternalStore(
+    workspaceReader.subscribe,
+    () => workspaceReader.getSnapshot(),
+    () => workspaceReader.getSnapshot(),
+  );
+  const playFailed = workspaceSnapshot?.play?.phase === 'failed';
   const appRef = useRef<HTMLDivElement | null>(null);
-  useLayoutEffect(() => {
-    const app = appRef.current;
-    if (!app) return undefined;
-    const list = app.querySelector<HTMLElement>('.fx-page-tab-strip__list');
-    if (!list) return undefined;
-    const syncPinnedTabs = () => {
-      const pinned = [...list.querySelectorAll<HTMLElement>('.fx-page-tab.is-pinned')];
-      const style = typeof getComputedStyle === 'function' ? getComputedStyle(list) : undefined;
-      const gap = Number.parseFloat(style?.columnGap || style?.gap || '2') || 0;
-      const { offsets, totalWidth } = computePinnedTabOffsets(
-        pinned.map((node) => Math.ceil(node.getBoundingClientRect().width || node.offsetWidth || 0)),
-        gap,
-      );
-      pinned.forEach((node, index) => {
-        node.style.setProperty('--fx-pinned-tab-left', `${offsets[index] ?? 0}px`);
-        if (index === pinned.length - 1) node.dataset.fxPinnedLast = 'true';
-        else delete node.dataset.fxPinnedLast;
-      });
-      if (totalWidth > 0) {
-        list.style.setProperty('scroll-padding-left', `${totalWidth + 4}px`);
-      } else {
-        list.style.removeProperty('scroll-padding-left');
-      }
-      if (activePageId && totalWidth > 0) {
-        const activeTab = [...list.querySelectorAll<HTMLElement>('.fx-page-tab')].find(
-          (node) => node.dataset.pageId === activePageId,
-        );
-        if (activeTab && !activeTab.classList.contains('is-pinned')) {
-          const tabLeft = activeTab.offsetLeft;
-          if (tabLeft < list.scrollLeft + totalWidth) {
-            list.scrollLeft = Math.max(0, tabLeft - totalWidth - 4);
-          }
-        }
-      }
-    };
-    syncPinnedTabs();
-    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(syncPinnedTabs) : undefined;
-    if (ro) {
-      ro.observe(list);
-      for (const node of list.querySelectorAll<HTMLElement>('.fx-page-tab.is-pinned')) {
-        ro.observe(node);
-      }
-    }
-    return () => ro?.disconnect();
-  }, [activePageId, i18n.language, pages]);
 
   return (
-    <div ref={appRef} className="fx-view-app" data-forgeax-view="shell">
+    <div ref={appRef} className="fx-view-app" data-forgeax-view="shell" data-fx-play-failed={playFailed ? 'true' : undefined}>
       {!projectSession.restoring && <WorkspaceCommandErrorHost hostConnection={hostConnection} workspaceClient={workspaceClient} activePageType={activePage?.typeId} />}
       <WorkspacePreparationStatus client={workspaceClient} connection={hostConnection} activePageType={activePage?.typeId} />
+      {!projectSession.restoring && <EnvironmentOverridePopover client={workspaceClient} />}
       {!projectSession.restoring && (
         <SceneEmptyViewportOverlay
           activePageType={activePage?.typeId}
@@ -1753,7 +1963,7 @@ export function ViewerShell({
         />
       )}
 
-      <PageTabStrip
+      <DualContainerPageTabStrip
         leading={(<div className="fx-view-brand">
           <Text as="strong" variant="caption" tone="primary">ForgeAX View</Text>
         </div>)}

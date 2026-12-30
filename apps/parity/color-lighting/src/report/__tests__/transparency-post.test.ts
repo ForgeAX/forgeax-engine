@@ -25,15 +25,15 @@ function report(caseId: string, passed = true): CaseReport {
 describe('transparency post report gate', () => {
   it('requires both paired cases and finite analytic/ROI budgets', () => {
     expect(checkTransparencyPostReports([
-      report('transparent-ldr-urp'),
-      report('transparent-hdr-hdrp'),
+      report('transparent-ldr-forward'),
+      report('transparent-hdr-deferred'),
     ]).ok).toBe(true);
-    expect(checkTransparencyPostReports([report('transparent-ldr-urp')]).missingCaseIds).toEqual([
-      'transparent-hdr-hdrp',
+    expect(checkTransparencyPostReports([report('transparent-ldr-forward')]).missingCaseIds).toEqual([
+      'transparent-hdr-deferred',
     ]);
     expect(checkTransparencyPostReports([
-      report('transparent-ldr-urp', false),
-      report('transparent-hdr-hdrp'),
-    ]).failedCaseIds).toEqual(['transparent-ldr-urp']);
+      report('transparent-ldr-forward', false),
+      report('transparent-hdr-deferred'),
+    ]).failedCaseIds).toEqual(['transparent-ldr-forward']);
   });
 });

@@ -9,8 +9,7 @@ const TERRAIN_DEFINES = {
   WATER_WAVES_AVAILABLE: false,
   WATER_INFO_RGBA16: false,
   // Terrain is not a GPU-driven row batch, the only requester of lean inputs; fixing
-  // the axis keeps it from doubling Terrain rows that nothing selects (UE compiles a
-  // permutation only where ShouldCompilePermutation admits it, LandscapeRender.cpp:3724-3729).
+  // the axis prevents doubling Terrain permutations that no runtime path selects.
   STANDARD_LEAN_INPUTS: false,
 } as const;
 

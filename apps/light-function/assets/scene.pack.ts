@@ -1,7 +1,7 @@
 import { quat } from '@forgeax/engine/math';
 import { definePack } from '@forgeax/engine/pack/source';
 import {
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   BLOOM_ENABLED,
   Camera,
   DirectionalLight,
@@ -302,7 +302,7 @@ function buildCourtyardScene(): SceneAsset {
             far: 260,
           }),
           tonemap: TONEMAP_ACES_FILMIC,
-          antialias: ANTIALIAS_TSR,
+          antialias: ANTIALIAS_TEMPORAL_UPSCALER,
           exposure: 1.28,
           bloom: BLOOM_ENABLED,
           bloomThreshold: 1.15,

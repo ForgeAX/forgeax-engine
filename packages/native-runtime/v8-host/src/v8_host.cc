@@ -5,6 +5,7 @@
 #include "forgeax_native.h"
 #include "inspector_stub.h"
 #include "offscreen_canvas_bootstrap.generated.h"
+#include "owned_bytes.h"
 #include "worker_pool.h"
 
 #include <libplatform/libplatform.h>
@@ -118,10 +119,7 @@ void PurgeNativeAllocator() {
 
 void V8_Gc(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* isolate = args.GetIsolate();
-  V8Host* host = V8Host::FromIsolate(isolate);
-  if (host) host->DrainExternalMemoryAdjustments();
   isolate->LowMemoryNotification();
-  if (host) host->DrainExternalMemoryAdjustments();
   PurgeNativeAllocator();
 }
 
@@ -233,18 +231,12 @@ void V8_StopHeapProfile(const v8::FunctionCallbackInfo<v8::Value>& args) {
 void V8_GetHeapStatistics(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* isolate = args.GetIsolate();
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
-  if (V8Host* host = V8Host::FromIsolate(isolate)) {
-    host->DrainExternalMemoryAdjustments();
-  }
   args.GetReturnValue().Set(V8ProfilerBridge::BuildHeapStatisticsObject(isolate, ctx));
 }
 
 void V8_GetMemoryStats(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* isolate = args.GetIsolate();
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
-  if (V8Host* host = V8Host::FromIsolate(isolate)) {
-    host->DrainExternalMemoryAdjustments();
-  }
   args.GetReturnValue().Set(V8ProfilerBridge::BuildMemoryStatsObject(isolate, ctx));
 }
 
@@ -342,44 +334,6 @@ extern "C" int32_t forgeax_io_read_asset_candidates(const ForgeaxByteSlice* cand
                                                     ForgeaxVfsReadMeta* out_meta,
                                                     ForgeaxOwnedBytes* out_bytes);
 
-struct AsyncCodecOwnedDeleterState {
-  void* release_ctx;
-  size_t byte_length;
-  std::weak_ptr<std::atomic<int64_t>> freed_counter;
-};
-
-v8::Local<v8::Uint8Array> WrapAsyncOwnedBytesZeroCopy(v8::Isolate* isolate,
-                                                      ForgeaxOwnedBytes owned) {
-  V8Host* host = V8Host::FromIsolate(isolate);
-  if (host) host->DrainExternalMemoryAdjustments();
-  if (!owned.ptr || owned.len == 0) {
-    if (owned.release_ctx) forgeax_native_bytes_release(owned.release_ctx);
-    auto ab = v8::ArrayBuffer::New(isolate, 0);
-    return v8::Uint8Array::New(ab, 0, 0);
-  }
-  const size_t len = owned.len;
-  isolate->AdjustAmountOfExternalAllocatedMemory(static_cast<int64_t>(len));
-  std::weak_ptr<std::atomic<int64_t>> counter;
-  if (host) counter = host->external_freed_bytes();
-  auto* state = new AsyncCodecOwnedDeleterState{owned.release_ctx, len, std::move(counter)};
-  std::unique_ptr<v8::BackingStore> backing = v8::ArrayBuffer::NewBackingStore(
-      owned.ptr,
-      len,
-      [](void* /*data*/, size_t /*length*/, void* deleter_data) {
-        auto* st = static_cast<AsyncCodecOwnedDeleterState*>(deleter_data);
-        if (auto c = st->freed_counter.lock()) {
-          c->fetch_add(static_cast<int64_t>(st->byte_length), std::memory_order_relaxed);
-        }
-        if (st->release_ctx) {
-          forgeax_native_bytes_release(st->release_ctx);
-        }
-        delete st;
-      },
-      state);
-  auto ab = v8::ArrayBuffer::New(isolate, std::move(backing));
-  return v8::Uint8Array::New(ab, 0, len);
-}
-
 bool CopyJsBytes(v8::Isolate* isolate, v8::Local<v8::Value> val, std::vector<uint8_t>* out) {
   out->clear();
   if (val->IsNullOrUndefined()) return true;
@@ -454,7 +408,7 @@ void DispatchAsyncCodecWork(
         return;
       }
       if (rc == 0) {
-        v8::Local<v8::Uint8Array> view = WrapAsyncOwnedBytesZeroCopy(iso, out_bytes);
+        v8::Local<v8::Uint8Array> view = WrapOwnedBytesZeroCopy(iso, out_bytes);
         (void)res->Resolve(c, view);
       } else {
         if (out_bytes.release_ctx) forgeax_native_bytes_release(out_bytes.release_ctx);
@@ -804,7 +758,7 @@ void V8_IoReadAssetCandidatesAsync(const v8::FunctionCallbackInfo<v8::Value>& ar
             obj->Set(c, v8::String::NewFromUtf8Literal(iso, "rangeEnd"),
                      v8::Number::New(iso, static_cast<double>(meta.range_end)))
                 .Check();
-            v8::Local<v8::Uint8Array> view = WrapAsyncOwnedBytesZeroCopy(iso, out_bytes);
+            v8::Local<v8::Uint8Array> view = WrapOwnedBytesZeroCopy(iso, out_bytes);
             obj->Set(c, v8::String::NewFromUtf8Literal(iso, "bytes"), view).Check();
             (void)res->Resolve(c, obj);
           } else {
@@ -3267,19 +3221,9 @@ void V8Host::NotifyVsync(int64_t frame_time_nanos) {
 void V8Host::NotifyMemoryPressureCritical() {
   PostTask([](V8Host& host) {
     if (!host.isolate_) return;
-    host.DrainExternalMemoryAdjustments();
     host.isolate_->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
-    host.DrainExternalMemoryAdjustments();
     PurgeNativeAllocator();
   });
-}
-
-void V8Host::DrainExternalMemoryAdjustments() {
-  if (!isolate_ || !external_freed_bytes_) return;
-  int64_t freed = external_freed_bytes_->exchange(0, std::memory_order_relaxed);
-  if (freed > 0) {
-    isolate_->AdjustAmountOfExternalAllocatedMemory(-freed);
-  }
 }
 
 void V8Host::RequestStop() {
@@ -3593,14 +3537,13 @@ std::string V8Host::GetPumpTraceSummaryJson() const {
       buf,
       sizeof(buf),
       "{\"thresholdMs\":%.2f,\"slowPumps\":%llu,\"maxPumpMs\":%.2f,\"maxActiveMs\":%.2f,"
-      "\"sumExtMemMs\":%.2f,\"sumV8PlatMs\":%.2f,\"sumXThreadMs\":%.2f,\"sumVsyncMs\":%.2f,"
+      "\"sumExtMemMs\":0.00,\"sumV8PlatMs\":%.2f,\"sumXThreadMs\":%.2f,\"sumVsyncMs\":%.2f,"
       "\"sumTimersMs\":%.2f,\"sumMicroMs\":%.2f,\"sumWaitMs\":%.2f,\"sumGcMs\":%.2f,"
       "\"gcCount\":%llu}",
       pump_trace_threshold_ms_,
       static_cast<unsigned long long>(pump_trace_summary_.slow_pumps),
       pump_trace_summary_.max_pump_ms,
       pump_trace_summary_.max_active_ms,
-      pump_trace_summary_.sum_ext_mem_ms,
       pump_trace_summary_.sum_v8_plat_ms,
       pump_trace_summary_.sum_xthread_ms,
       pump_trace_summary_.sum_vsync_ms,
@@ -3830,7 +3773,7 @@ void V8Host::PumpOnce(bool wait_if_idle, int max_wait_ms) {
 
   auto finish_trace = [&]() {
     if (!tracing) return;
-    const double active_ms = sample.ext_mem_ms + sample.v8_plat_ms + sample.xthread_ms +
+    const double active_ms = sample.v8_plat_ms + sample.xthread_ms +
                              sample.vsync_ms + sample.timers_ms + sample.micro_ms;
     const double total_ms = active_ms + sample.wait_ms;
     if (active_ms < pump_trace_threshold_ms_ &&
@@ -3842,7 +3785,6 @@ void V8Host::PumpOnce(bool wait_if_idle, int max_wait_ms) {
     if (active_ms > pump_trace_summary_.max_active_ms) {
       pump_trace_summary_.max_active_ms = active_ms;
     }
-    pump_trace_summary_.sum_ext_mem_ms += sample.ext_mem_ms;
     pump_trace_summary_.sum_v8_plat_ms += sample.v8_plat_ms;
     pump_trace_summary_.sum_xthread_ms += sample.xthread_ms;
     pump_trace_summary_.sum_vsync_ms += sample.vsync_ms;
@@ -3856,13 +3798,12 @@ void V8Host::PumpOnce(bool wait_if_idle, int max_wait_ms) {
     std::snprintf(
         line,
         sizeof(line),
-        "total=%.2fms active=%.2fms extMem=%.2f v8Plat=%.2f(n=%u) "
+        "total=%.2fms active=%.2fms extMem=0.00 v8Plat=%.2f(n=%u) "
         "xThread=%.2f(n=%u,max=%.2f) vsync=%.2f(n=%u) "
         "timers=%.2f(n=%u,cb=%.2f,micro=%.2f,top=%.2f:%s) micro=%.2f wait=%.2f "
         "gc=%.2f(n=%u,mask=0x%x)",
         total_ms,
         active_ms,
-        sample.ext_mem_ms,
         sample.v8_plat_ms,
         sample.v8_plat_n,
         sample.xthread_ms,
@@ -3884,15 +3825,7 @@ void V8Host::PumpOnce(bool wait_if_idle, int max_wait_ms) {
     LogHostInfo("[forgeax-v8-host] PUMP_SLOW", line);
   };
 
-  // 0. Reclaim freed external BackingStore byte accounting on the owning Isolate thread.
   double t0 = tracing ? MonotonicNowMs() : 0.0;
-  DrainExternalMemoryAdjustments();
-  if (tracing) {
-    const double t1 = MonotonicNowMs();
-    sample.ext_mem_ms = t1 - t0;
-    t0 = t1;
-  }
-
   // 1. Pump V8 platform foreground tasks (WASM compilation, incremental GC steps, etc.)
   //    with a strict per-pump time budget. On large heaps, V8's IncrementalMarkingJob
   //    executes micro-steps and immediately re-posts itself thousands of times; draining it

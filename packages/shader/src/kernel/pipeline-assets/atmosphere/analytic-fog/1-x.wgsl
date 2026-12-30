@@ -1,5 +1,4 @@
 
-__FX_TPL_0__
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
 
 @fragment fn fs_main(input: FullscreenOutput) -> @location(0) vec4<f32> {

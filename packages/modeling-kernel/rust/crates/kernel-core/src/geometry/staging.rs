@@ -93,6 +93,7 @@ pub struct BuiltMesh {
     pub submeshes: Vec<SubmeshOutput>,
     pub material_slots: Vec<String>,
     pub aabb: [f32; 6],
+    pub diagnostics: Vec<String>,
 }
 
 /// Retained MeshBuilder with zero-copy mapped staging channels in linear memory.
@@ -605,5 +606,6 @@ pub fn build_from_channels(
         submeshes,
         material_slots: Vec::new(),
         aabb,
+        diagnostics: Vec::new(),
     })
 }

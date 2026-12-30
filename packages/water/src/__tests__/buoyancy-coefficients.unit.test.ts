@@ -27,7 +27,7 @@ const solve = (positions: readonly Vec3[], com: Vec3 = [0, 0, 0]) =>
     true,
   );
 
-describe(' UpdatePontoonCoefficients & ComputeSprungMasses in SI meters', () => {
+describe('Water pontoon support-weight normalization in SI meters', () => {
   it('retains 1, 4, and 16 symmetric support fractions and preserves fallback coefficients on disabled pontoons', () => {
     const single = computeWaterPontoonCoefficients(
       [point(0, [-2, 0, 0], true, false, 1.0), point(1, [9, 8, 7], false, true, 0.75)],
@@ -95,9 +95,9 @@ describe(' UpdatePontoonCoefficients & ComputeSprungMasses in SI meters', () => 
     expect(outsideTwo.coefficients).toEqual([1.0, 1.0]);
   });
 
-  it('distinguishes relative double-COM shift from socket single-COM shift per BuoyancyComponent.cpp:397-411', () => {
-    // Relative pontoons shift by -LocalCOM when centerPontoonsOnCOM=true, then ComputeSprungMasses shifts by -LocalCOM again.
-    // With LocalCOM = [1, 0, 0], relative points at [1, 0, 0] and [3, 0, 0] become [-1, 0] and [1, 0] in mass-spring space -> 0.5 / 0.5!
+  it('distinguishes relative double-COM shift from socket single-COM shift in pontoon weight normalization', () => {
+    // Relative pontoons shift by -localCOM when centerPontoonsOnCOM=true, then weight solver centers on -localCOM again.
+    // With localCOM = [1, 0, 0], relative points at [1, 0, 0] and [3, 0, 0] map to [-1, 0] and [1, 0] -> 0.5 / 0.5.
     const relativeCentered = computeWaterPontoonCoefficients(
       [point(0, [1, 0, 0], true, false), point(1, [3, 0, 0], true, false)],
       [1, 0, 0],

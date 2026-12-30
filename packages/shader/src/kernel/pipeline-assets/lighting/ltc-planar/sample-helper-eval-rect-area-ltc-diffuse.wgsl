@@ -1,5 +1,3 @@
-
-__FX_TPL_0__
 fn eval_rect_area_ltc_diffuse(
   n: vec3<f32>,
   v: vec3<f32>,
@@ -39,8 +37,8 @@ fn eval_rect_area_ltc_standard(
 ) -> vec3<f32> {
   let r_eff = clamp(roughness, 0.04, 1.0);
   let uv = ltc_uv(n, v, r_eff);
-  let mat_s = sample_ltc_lut_2d(__FX_TPL_1__, uv);
-  let fresnel_s = sample_ltc_lut_2d(__FX_TPL_2__, uv);
+  let mat_s = sample_ltc_lut_2d(LTC_LAMBERT_TEX, uv);
+  let fresnel_s = sample_ltc_lut_2d(LTC_GGX_TEX, uv);
   let m_inv = mat3x3<f32>(
     vec3<f32>(mat_s.x, 0.0, mat_s.y),
     vec3<f32>(0.0, 1.0, 0.0),

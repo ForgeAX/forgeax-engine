@@ -1,4 +1,4 @@
-/** PostFeatureAdapter — Adapts Three.js r187 `PostProcessing` / `RenderPipeline` graphs into Kernel & SRP post features. */
+/** PostFeatureAdapter — Adapts Three.js r187 `PostProcessing` / `RenderPipeline` graphs into Kernel & RenderPath post features. */
 import * as RK from '@forgeax/engine-render-kernel';
 import { MeshBasicNodeMaterial } from 'three/src/materials/nodes/NodeMaterials.js';
 import NodeFrame from 'three/src/nodes/core/NodeFrame.js';

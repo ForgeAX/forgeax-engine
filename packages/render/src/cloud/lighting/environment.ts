@@ -3,14 +3,14 @@ import type { KernelStandardLightInput } from '@forgeax/engine-render-kernel';
 import {
   groundSolarTransmittance,
   resolveAtmosphereSunLightIndex,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { Atmosphere, DirectionalLight, Skylight } from '../../components/index';
 
 export type CloudRgb = readonly [number, number, number];
 
 /**
  * Extracts rotation-invariant isotropic L0 DC linear sky radiance (`c0 * L0 = (1/4pi) * integral L dOmega`)
- * from a packed L2 `SkyShPolynomial` (UE 5.9 `ReflectionEnvironment.cpp:740-768` / `VolumetricCloud.usf:738`).
+ * from a packed L2 `SkyShPolynomial`.
  * Cancels the `-c3 * L6` zonal term folded into `sh[c*4 + 3]` using `sh[(3 + c)*4 + 2] = 3 * c3 * L6`.
  */
 export function extractSkyShDcLuminance(
@@ -105,7 +105,7 @@ function readOptics(world: World) {
   return optics;
 }
 
-// VolumetricCloudRendering.cpp: GetVolumetricCloudShadowmapResolution and SkyAO setup.
+//GetVolumetricCloudShadowmapResolution and SkyAO setup.
 function mapSize(scale: number): number {
   return Math.max(1, Math.min(2048, Math.floor(512 * scale)));
 }

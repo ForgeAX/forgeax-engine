@@ -19,11 +19,13 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
   return VsOut(vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0), vec2<f32>(x, y));
 }
 
-__FX_TPL_0__
-
 @group(0) @binding(0) var<uniform> u_cap: CapsuleShadowUniform;
 @group(0) @binding(1) var t_color: texture_2d<f32>;
-@group(0) @binding(2) var t_depth: __FX_TPL_1__;
+#ifdef MSAA_DEPTH
+@group(0) @binding(2) var t_depth: texture_depth_multisampled_2d;
+#else
+@group(0) @binding(2) var t_depth: texture_depth_2d;
+#endif
 @group(0) @binding(3) var<storage, read> s_capsules: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> s_tiles: array<u32>;
 
@@ -36,7 +38,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return base_col;
   }
 
-  let d_dims = __FX_TPL_2__;
+#ifdef MSAA_DEPTH
+  let d_dims = vec2<i32>(textureDimensions(t_depth));
+#else
+  let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
+#endif
   let dp = clamp(vec2<i32>(in.uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
   let depth = textureLoad(t_depth, dp, 0);
   if (depth <= 0.0) {
@@ -45,15 +51,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
   let tiles_x = u32(max(u_cap.tile_params.x, 1.0));
   let tiles_y = u32(max(u_cap.tile_params.y, 1.0));
-  let tx = min(u32(cp.x) / __FX_TPL_3__u, tiles_x - 1u);
-  let ty = min(u32(cp.y) / __FX_TPL_4__u, tiles_y - 1u);
+  let tx = min(u32(cp.x) / CAPSULE_SHADOW_TILE_SIZE, tiles_x - 1u);
+  let ty = min(u32(cp.y) / CAPSULE_SHADOW_TILE_SIZE, tiles_y - 1u);
   let header = s_tiles[ty * tiles_x + tx];
-  let count = header & __FX_TPL_5__u;
+  let count = header & CAPSULE_SHADOW_TILE_COUNT_MASK;
   if (count == 0u) {
     return base_col;
   }
 
-  let base_idx = header >> __FX_TPL_6__u;
+  let base_idx = header >> CAPSULE_SHADOW_TILE_COUNT_BITS;
   let uv = (vec2<f32>(dp) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
   let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
   let wp_h = u_cap.inv_view_proj * ndc;

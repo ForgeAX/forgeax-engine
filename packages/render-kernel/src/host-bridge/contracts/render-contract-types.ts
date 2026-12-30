@@ -1,7 +1,7 @@
 import type {
   KernelLightShaftBloomInspection,
   KernelLightShaftOcclusionInspection,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type {
   AssetHandle,
   MaterialSurfacePassKind,
@@ -1753,10 +1753,10 @@ export type RenderInspectionCore<TShaderTemplates, TRhiCaps, TWaterGraph> = Read
   readonly featureDiagnostics: readonly C.RenderFeatureDiagnostics[];
   readonly featureHost?: C.RenderFeatureHostInspection;
   readonly featureGraph?: C.RenderFeatureGraphInspection;
-  readonly visibilityBuffer?: import('@forgeax/engine-shader/kernel-srp').VisibilityBufferFrameDiagnostics;
+  readonly visibilityBuffer?: import('@forgeax/engine-shader/kernel-frame').VisibilityBufferFrameDiagnostics;
   readonly geometryInventory?: import('../../pipeline/scene-geometry-inventory.js').SceneGeometryInventory;
-  readonly clusterLod?: import('@forgeax/engine-shader/kernel-srp').ClusterLodFrameDiagnostics;
-  readonly virtualShadowMap?: import('@forgeax/engine-shader/kernel-srp').VirtualShadowMapFrameDiagnostics;
+  readonly clusterLod?: import('@forgeax/engine-shader/kernel-frame').ClusterLodFrameDiagnostics;
+  readonly virtualShadowMap?: import('@forgeax/engine-shader/kernel-frame').VirtualShadowMapFrameDiagnostics;
   readonly frustumStats: { readonly culled: number; readonly total: number };
   readonly visibilityStats: { readonly explicitlyHidden: number };
   readonly instanceCollections: readonly C.InstanceCollectionInspection[];
@@ -1802,7 +1802,6 @@ export type CameraSnapshotCore = Readonly<
     | 'orthoBottom'
     | 'orthoTop'
     | 'exposure'
-    | 'whitePoint'
     | 'bloomThreshold'
     | 'bloomIntensity'
     | 'bloomSmoothWidth'

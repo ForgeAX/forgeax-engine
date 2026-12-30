@@ -82,25 +82,99 @@ describe('Material flat contract resolution', () => {
     });
   });
 
-  it('explicitly rejects legacy parent-bearing materials without silent fallback', () => {
-    const result = resolveMaterialAsset('legacy-child', {
-      [rootId]: root,
-      'legacy-child': {
+  it('resolves parent-child inheritance with values, null clears, staticSwitches, and multi-level chains', () => {
+    const childId = '11111111-1111-4111-8111-111111111111';
+    const grandId = '22222222-2222-4222-8222-222222222222';
+    const baseRoot: MaterialAsset = {
+      ...root,
+      parameters: [...(root.parameters ?? []), { name: 'glow', type: 'f32', optional: true }],
+      staticSwitches: { clearcoat: false, specularAa: true },
+      values: { ...root.values, glow: 0.5 },
+    };
+    const result = resolveMaterialAsset(grandId, {
+      [rootId]: baseRoot,
+      [childId]: {
         kind: 'material',
         parent: rootGuid,
-        values: { clearcoat: 0 },
-      } as unknown as MaterialAsset,
+        staticSwitches: { clearcoat: true },
+        values: { clearcoat: 0.8, glow: null },
+      },
+      [grandId]: {
+        kind: 'material',
+        parent: childId,
+        values: { clearcoatRoughness: 0.12 },
+      },
     });
 
-    expect(result).toMatchObject({
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.chain).toEqual([rootId, childId, grandId]);
+      expect(result.value.asset.staticSwitches).toEqual({ clearcoat: true, specularAa: true });
+      expect(result.value.asset.values).toEqual({
+        ironColor: [0.4, 0.45, 0.47, 1],
+        clearcoat: 0.8,
+        clearcoatRoughness: 0.12,
+      });
+    }
+  });
+
+  it('rejects missing parents, circular chains, forbidden child fields, and chains deeper than max depth', () => {
+    expect(
+      resolveMaterialAsset('orphan', {
+        orphan: { kind: 'material', parent: 'missing-parent' },
+      }),
+    ).toMatchObject({
       ok: false,
       error: {
-        code: 'material-parent-unsupported',
-        detail: {
-          material: 'legacy-child',
+        code: 'material-parent-not-found',
+        detail: { leaf: 'orphan', missingParent: 'missing-parent' },
+      },
+    });
+
+    expect(
+      resolveMaterialAsset('a', {
+        a: { kind: 'material', parent: 'b' },
+        b: { kind: 'material', parent: 'a' },
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        code: 'material-circular-inheritance',
+        detail: { leaf: 'a', chain: ['a', 'b', 'a'] },
+      },
+    });
+
+    expect(
+      resolveMaterialAsset('bad-child', {
+        [rootId]: root,
+        'bad-child': {
+          kind: 'material',
           parent: rootId,
-          action: 'inline-material',
-        },
+          passes: root.passes,
+          parameters: root.parameters,
+        } as unknown as MaterialAsset,
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        code: 'material-child-contract-invalid',
+        detail: { material: 'bad-child', parent: rootId, forbidden: ['passes', 'parameters'] },
+      },
+    });
+
+    const deepTable: Record<string, MaterialAsset> = { [rootId]: root };
+    let prev = rootId;
+    for (let i = 1; i <= 9; i++) {
+      const id = `level-${i}`;
+      deepTable[id] = { kind: 'material', parent: prev };
+      prev = id;
+    }
+    expect(resolveMaterialAsset('level-8', deepTable).ok).toBe(true);
+    expect(resolveMaterialAsset('level-9', deepTable)).toMatchObject({
+      ok: false,
+      error: {
+        code: 'material-inheritance-depth-exceeded',
+        detail: { leaf: 'level-9', maxDepth: 8 },
       },
     });
   });

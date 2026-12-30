@@ -1,22 +1,16 @@
-// SI-metric (m, m/s, m^-1) ForgeaX Y-up implementation of Underwater Post-Process Volume:
-//   * Absorption (@ 0x13567): [25, 5, 2, 7500] -> (RGB / A) * 100 = [1/3, 1/15, 2/75] m^-1
-//   * Fog (@ 0x122e0): 0.0002 cm^-1 -> 0.02 m^-1 (independent scalar fog rate)
-//   * Fog Scatter Color (@ 0x1393c): [0.5, 1.0, 0.75] * 3.0 = [1.5, 3.0, 2.25]
-//   * Fog Ambient Color (@ 0x137f5): [0.1, 0.4, 0.75] * 0.25 = [0.025, 0.10, 0.1875]
-//   * Band Color (@ 0x136ae): [0.01, 0.2, 0.3] * 8.0 = [0.08, 1.6, 2.4]
-//   * Band Width (@ 0x119e9) = 0.01 m, Band Offset (@ 0x11b0c) = 0.5, Band Opacity (@ 0x11d52) = 1.0
-//   * Wet Alpha (@ 0x11c2f) = 0.002 m, Wet Radius (@ 0x12526) = 0.01 m, Wet Hardness (@ 0x12649) = 0.25
-//   * Near Plane (@ 0x11f98) = 0.10 m, Scattering Aniso (@ 0x11e75) = 0.2, Max Depth (@ 0x12403) = 2500.0 m
-//   * Velocity to Mask waves (@ 0x116ba) = 1.0 m/s, FixedWaterDepth = 5.12 m, TargetWaveMaskDepth = 20.48 m
-//   * PostProcessInput0 (@ 0x12753) & SceneDepth (@ 0x12820): Coordinates = None (0 UV refraction, 0 secondary Snell/TIR, 0 fake sun/caustics)
+// SI-metric (m, m/s, m^-1) ForgeaX RH Y-up underwater post-process volume shader:
+// - Beer-Lambert depth absorption (default [1/3, 1/15, 2/75] m^-1) and exponential underwater fog (default 0.02 m^-1);
+// - Schlick single-scattering phase function (default anisotropy = 0.2) with scatter & ambient colors;
+// - Camera-near-plane waterline meniscus band and wet-lens mask evaluated against exact surface + Gerstner height;
+// - Unaltered screen-space scene color & depth readback (no secondary UV distortion).
 #define_import_path forgeax_material::water_underwater
 
 const UNDERWATER_FOUR_PI: f32 = 12.566370614359172;
 const UNDERWATER_TWO_PI: f32 = 6.283185307179586;
 const UNDERWATER_WAVE_GRAVITY_M_PER_SEC2: f32 = 9.8;
-const UNDERWATER_LWC_TILE_SIZE_M: f32 = 20971.52;
-const UNDERWATER_LWC_HALF_TILE_SIZE_M: f32 = 10485.76;
-const UNDERWATER_LWC_BLEND_ZONE_WIDTH_M: f32 = 4.0;
+const UNDERWATER_WORLD_TILE_SIZE_M: f32 = 20971.52;
+const UNDERWATER_WORLD_HALF_TILE_SIZE_M: f32 = 10485.76;
+const UNDERWATER_WORLD_TILE_BLEND_ZONE_WIDTH_M: f32 = 4.0;
 const UNDERWATER_EMPTY_INFO_OFFSET_M: f32 = 2.56;
 const UNDERWATER_HDR_MAX_FINITE: f32 = 65000.0;
 
@@ -53,7 +47,7 @@ struct UnderwaterPostProcessUniforms {
   reserved: vec4<f32>,
 };
 
-// 48B (3 x vec4<f32>) Zone uniform — 1:1 ABI match with WaterZoneUniform in water-waves.wgsl (@group(0) @binding(4))
+// 48B (3 x vec4<f32>) Zone uniform matching WaterZoneUniform in water-waves.wgsl (@group(0) @binding(4))
 struct WaterZoneUniform {
   // xy = zoneViewLocationXZ (m), zw = dynamicWaterInfoExtentXZ (m)
   locationAndExtentXZ: vec4<f32>,
@@ -63,7 +57,7 @@ struct WaterZoneUniform {
   zoneAxesXZ: vec4<f32>,
 };
 
-// 64B (4 x vec4) WaterBodyData — 1:1 ABI match with WaterBodyData in water-waves.wgsl (@group(0) @binding(5))
+// 64B (4 x vec4) WaterBodyData matching WaterBodyData in water-waves.wgsl (@group(0) @binding(5))
 struct WaterBodyData {
   header: vec4<i32>,
   depthsAndHeight: vec4<f32>,
@@ -71,7 +65,7 @@ struct WaterBodyData {
   timeAndMask: vec4<f32>,
 };
 
-// 32B (2 x vec4) WaterGerstnerWave — 1:1 ABI match with WaterGerstnerWave in water-waves.wgsl (@group(0) @binding(6))
+// 32B (2 x vec4) WaterGerstnerWave matching WaterGerstnerWave in water-waves.wgsl (@group(0) @binding(6))
 struct WaterGerstnerWave {
   dataA: vec4<f32>,
   dataB: vec4<f32>,
@@ -181,15 +175,15 @@ fn sampleWaterInfoBilinear(uv: vec2<f32>) -> vec4<f32> {
   return mix(mix(sTL, sTR, frac.x), mix(sBL, sBR, frac.x), frac.y);
 }
 
-fn lwcTileOffsetXZ(worldXZ: vec2<f32>) -> vec2<f32> {
-  let tile = round(worldXZ / UNDERWATER_LWC_TILE_SIZE_M);
-  return worldXZ - tile * UNDERWATER_LWC_TILE_SIZE_M;
+fn worldTileOffsetXZ(worldXZ: vec2<f32>) -> vec2<f32> {
+  let tile = round(worldXZ / UNDERWATER_WORLD_TILE_SIZE_M);
+  return worldXZ - tile * UNDERWATER_WORLD_TILE_SIZE_M;
 }
 
 fn evaluateSingleGerstnerWaveHeightM(
   waveIndex: u32,
   timeSeconds: f32,
-  lwcWorldOffsetXZ: vec2<f32>,
+  tileWorldOffsetXZ: vec2<f32>,
 ) -> f32 {
   let waveCount = arrayLength(&waterWaves);
   if (waveIndex >= waveCount) {
@@ -207,13 +201,13 @@ fn evaluateSingleGerstnerWaveHeightM(
   let waveVector = directionXZ * dispersion;
   let waveSpeed = sqrt(dispersion * UNDERWATER_WAVE_GRAVITY_M_PER_SEC2);
   let waveTime = waveSpeed * timeSeconds;
-  let wavePos = dot(lwcWorldOffsetXZ, waveVector) - waveTime;
+  let wavePos = dot(tileWorldOffsetXZ, waveVector) - waveTime;
   var waveCos = cos(wavePos);
 
-  let tileBorderDist = vec2<f32>(UNDERWATER_LWC_HALF_TILE_SIZE_M) - abs(lwcWorldOffsetXZ);
-  if (any(tileBorderDist < vec2<f32>(UNDERWATER_LWC_BLEND_ZONE_WIDTH_M))) {
+  let tileBorderDist = vec2<f32>(UNDERWATER_WORLD_HALF_TILE_SIZE_M) - abs(tileWorldOffsetXZ);
+  if (any(tileBorderDist < vec2<f32>(UNDERWATER_WORLD_TILE_BLEND_ZONE_WIDTH_M))) {
     let blendAlphaPair = clamp(
-      tileBorderDist / UNDERWATER_LWC_BLEND_ZONE_WIDTH_M,
+      tileBorderDist / UNDERWATER_WORLD_TILE_BLEND_ZONE_WIDTH_M,
       vec2<f32>(0.0),
       vec2<f32>(1.0),
     );
@@ -310,8 +304,8 @@ fn evaluateWaterSurfaceAtWorldXZ(worldXZ: vec2<f32>) -> WaterSurfaceSample {
     body.depthsAndHeight.x,
     hasBody && body.depthsAndHeight.x > 0.0,
   );
-  let lwcXZ = lwcTileOffsetXZ(worldXZ);
-  var rawWaveHeightM = evaluateSingleGerstnerWaveHeightM(waveStart, body.timeAndMask.x, lwcXZ) * 0.0;
+  let tileXZ = worldTileOffsetXZ(worldXZ);
+  var rawWaveHeightM = evaluateSingleGerstnerWaveHeightM(waveStart, body.timeAndMask.x, tileXZ) * 0.0;
   if (numWaves > 0u) {
     var waveAttenuation = 1.0;
     if (targetWaveDepthM > 1e-6) {
@@ -323,7 +317,7 @@ fn evaluateWaterSurfaceAtWorldXZ(worldXZ: vec2<f32>) -> WaterSurfaceSample {
     if (combinedScale > 1e-6) {
       var sumY = 0.0;
       for (var i: u32 = 0u; i < numWaves; i = i + 1u) {
-        sumY += evaluateSingleGerstnerWaveHeightM(waveStart + i, body.timeAndMask.x, lwcXZ);
+        sumY += evaluateSingleGerstnerWaveHeightM(waveStart + i, body.timeAndMask.x, tileXZ);
       }
       rawWaveHeightM += sumY * combinedScale;
     }
@@ -346,7 +340,7 @@ fn fs_main(input: UnderwaterVertexOutput) -> @location(0) vec4<f32> {
     depthDims - vec2<i32>(1),
   );
 
-  // underwater post-process volume material Exp[110, 111]: unaltered screen UV (0 UV refraction!)
+  // Unaltered screen-space scene color & depth readback (no secondary UV distortion)
   let rawSceneColor = textureLoad(sceneColorTex, colorPx, 0);
   let deviceZ = loadSceneDeviceZ(depthPx);
 
@@ -450,10 +444,10 @@ fn fs_main(input: UnderwaterVertexOutput) -> @location(0) vec4<f32> {
   let scatteringAniso = clamp(params.sunDirAndAniso.w, -0.99, 0.99);
   let phase = evaluateSchlickPhase(scatteringAniso, dot(sunTowardLightWS, cameraVectorWS));
 
-  // Exact underwater post-process volume material optical equations (V7-P0-02 & S1E §1.3.1):
-  //   FogColor = Phase * FogScatterColor + FogAmbientColor
-  //   Absorbed = SceneColor * exp(-Dist * Absorption)
-  //   OutColor = mix(FogColor, Absorbed, exp(-Dist * Fog))
+  // Underwater Beer-Lambert absorption and exponential scattering fog:
+  //   fogColor = phase * fogScatterColor + fogAmbientColor
+  //   absorbed = sceneColor * exp(-dist * absorption)
+  //   outColor = mix(fogColor, absorbed, exp(-dist * fog))
   let fogScatterColor = params.fogScatterColorAndFogPerM.xyz;
   let fogPerM = max(params.fogScatterColorAndFogPerM.w, 0.0);
   let fogAmbientColor = params.fogAmbientColorAndMaxDepthM.xyz;
@@ -465,9 +459,9 @@ fn fs_main(input: UnderwaterVertexOutput) -> @location(0) vec4<f32> {
   let fogTransmittance = exp(-inWaterDistM * fogPerM);
   let underwaterColor = mix(fogColor, absorbedScene, fogTransmittance);
 
-  // Waterline Meniscus Band (underwater post-process volume material Exp[44, 53, 61, 67, 70, 77]):
-  //   BandRamp = saturate((AdjustedViewPos.y - WaterSurfaceY) / BandWidth + BandOffset)
-  //   MeniscusColor = lerp(0.5 * BandColor, 2.0 * BandColor, BandRamp) * Phase
+  // Waterline meniscus band along camera near-plane crossing:
+  //   bandRamp = saturate((nearWorldPos.y - waterSurfaceYM) / bandWidthM + bandOffset)
+  //   meniscusColor = mix(0.5 * bandColor, 2.0 * bandColor, bandRamp) * phase
   let bandColor = params.bandColorAndOpacity.xyz;
   let bandOpacity = clamp(params.bandColorAndOpacity.w, 0.0, 1.0);
   let bandRamp = clamp((nearWorldPos.y - waterSurfaceYM) / bandWidthM + bandOffset, 0.0, 1.0);

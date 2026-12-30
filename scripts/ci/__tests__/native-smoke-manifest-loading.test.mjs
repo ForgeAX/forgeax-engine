@@ -32,7 +32,7 @@ const owners = [
   'apps/hello/character/scripts/smoke.mjs',
   'apps/hello/text/scripts/smoke-dawn.mjs',
   'apps/hello/transform-hierarchy/scripts/smoke-dawn.mjs',
-  'apps/hello/hdrp-lighting/scripts/smoke-dawn.mjs',
+  'apps/hello/deferred-lighting/scripts/smoke-dawn.mjs',
   'apps/hello/topology/scripts/smoke-dawn.mjs',
   'apps/shadertoy/fractal-pyramid/scripts/smoke-dawn.mjs',
   'apps/learn-render/5.advanced-lighting/7.bloom/scripts/smoke-dawn.mjs',

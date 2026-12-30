@@ -12,4 +12,4 @@ export {
   KernelClusterLightingBuilder,
   type KernelClusterLightingStats,
   resolveClusterCameraNearFar,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';

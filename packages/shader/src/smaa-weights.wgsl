@@ -1,6 +1,6 @@
-// UE 5.9 SMAA Blending Weight Calculation Pass
+// SMAA Blending Weight Calculation Pass
 // (Orthogonal Search, Diagonal Pattern Search, AreaTex 160x560 RG8, SearchTex 64x16 R8, Corner Rounding).
-// Ported from UE 5.9 SMAA.ush / SMAABlendingWeightCalculationShader.usf (SMAA v2.8, MIT license).
+// Ported from / (SMAA v2.8, MIT license).
 // See packages/shader/NOTICE for SMAA license attribution.
 
 const SMAA_AREATEX_MAX_DISTANCE: f32 = 16.0;
@@ -42,7 +42,7 @@ fn vs_main(@builtin(vertex_index) i: u32) -> SmaaWeightsVsOut {
   let pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
   let uv = vec2<f32>(p.x, 1.0 - p.y);
 
-  // UE 5.9 SMAABlendingWeightCalculationVS
+  // SMAABlendingWeightCalculationVS
   let pixcoord = uv * params.rtMetrics.zw;
   let offset0 = params.rtMetrics.xyxy * vec4<f32>(-0.25, -0.125,  1.25, -0.125) + uv.xyxy;
   let offset1 = params.rtMetrics.xyxy * vec4<f32>(-0.125, -0.25, -0.125,  1.25) + uv.xyxy;
@@ -62,7 +62,7 @@ fn smaaSampleEdgesOffset(uv: vec2<f32>, offsetPx: vec2<f32>) -> vec2<f32> {
 }
 
 //-----------------------------------------------------------------------------
-// Diagonal Search Functions (UE 5.9 SMAA.ush)
+// Diagonal Search Functions
 
 fn smaaDecodeDiagBilinearAccess2(eIn: vec2<f32>) -> vec2<f32> {
   var e = eIn;
@@ -169,7 +169,7 @@ fn smaaCalculateDiagWeights(texcoord: vec2<f32>, e: vec2<f32>, subsampleIndices:
 }
 
 //-----------------------------------------------------------------------------
-// Horizontal/Vertical Search Functions (UE 5.9 SMAA.ush)
+// Horizontal/Vertical Search Functions
 
 fn smaaSearchLength(e: vec2<f32>, offset: f32) -> f32 {
   var scale = SMAA_SEARCHTEX_SIZE * vec2<f32>(0.5, -1.0);
@@ -235,7 +235,7 @@ fn smaaArea(dist: vec2<f32>, e1: f32, e2: f32, offset: f32) -> vec2<f32> {
 }
 
 //-----------------------------------------------------------------------------
-// Corner Detection Functions (UE 5.9 SMAA.ush)
+// Corner Detection Functions
 
 fn smaaDetectHorizontalCornerPattern(weights: vec2<f32>, texcoord: vec4<f32>, d: vec2<f32>) -> vec2<f32> {
   if (params.flags.z <= 0.5) {

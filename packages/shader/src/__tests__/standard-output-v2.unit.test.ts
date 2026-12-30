@@ -1,13 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { compileShader } from '../../../shader-compiler/src/compile';
-import { createFilmicLut, FILMIC_LUT_SIZE } from '../kernel-srp/filmic-lut';
-import { kernelErr, ok, type TextureId } from '../kernel-srp/kernel-primitives';
+import { createFilmicLut, FILMIC_LUT_SIZE } from '../kernel-frame/filmic-lut';
+import { kernelErr, ok, type TextureId } from '../kernel-frame/kernel-primitives';
 import {
   isBoundedFilmic,
   isPlainSpatialFinish,
   selectSrgbGrade,
-} from '../kernel-srp/standard-output-v2-passes';
+} from '../kernel-frame/standard-output-v2-passes';
 import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '../standard-output';
 import {
   buildStandardOutputKernelWgsl,

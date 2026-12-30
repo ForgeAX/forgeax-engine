@@ -7,6 +7,7 @@ use crate::error::KernelError;
 use crate::mesh::geom::{dot, face_normal, length, sub};
 use crate::mesh::rewrite::triangulate_loop;
 use crate::mesh::{CornerChannelKind, EditMesh, EDGE_SEAM, EDGE_SHARP, NONE};
+use crate::uv::slim_full::triangles_overlap_2d_exact;
 use crate::uv::{pack_uv_skyline, unwrap_uv_lscm, SeamSource};
 
 /// Mark UV seams along edges sharper than `max_angle_deg` (or existing sharp edges)
@@ -290,22 +291,8 @@ fn orient2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
-fn triangles_overlap_2d(a: &[[f64; 2]; 3], b: &[[f64; 2]; 3]) -> bool {
-    const EPS: f64 = 1e-6;
-    for (p, q) in [(a, b), (b, a)] {
-        for i in 0..3 {
-            let e0 = p[i];
-            let e1 = p[(i + 1) % 3];
-            // Edge normal pointing outward from CCW triangle p
-            if q.iter().all(|&pt| orient2(e0, e1, pt) <= EPS) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 /// Return `[low_face, high_face]` pairs whose `channel` UV triangles strictly overlap.
+/// Uses the single-authority exact predicate from `uv::slim_full`.
 pub fn uv_overlap_pairs(
     mesh: &EditMesh,
     faces: &[i32],
@@ -371,10 +358,11 @@ pub fn uv_overlap_pairs(
             }
             let lo = a.face.min(b.face);
             let hi = a.face.max(b.face);
-            if !seen.insert((lo, hi)) {
+            if seen.contains(&(lo, hi)) {
                 continue;
             }
-            if triangles_overlap_2d(&a.p, &b.p) {
+            if triangles_overlap_2d_exact(&a.p, &b.p) {
+                seen.insert((lo, hi));
                 out.push([lo, hi]);
             }
         }

@@ -26,7 +26,7 @@ import { shaderPublicationUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 const manifestUrl = shaderPublicationUrl(
-  await buildEngineShaderTemplateManifest({ hdrpSsao: false }),
+  await buildEngineShaderTemplateManifest({ screenSsao: false }),
 );
 
 it.each([

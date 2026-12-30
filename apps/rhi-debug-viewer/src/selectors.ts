@@ -251,3 +251,47 @@ export function instanceDataSectionAnchor(): string {
 export function instanceRowAnchor(): string {
   return 'data-forgeax-instance-row';
 }
+
+export function passFilterAnchor(): string {
+  return 'data-forgeax-pass-filter';
+}
+
+export function sortGpuAnchor(): string {
+  return 'data-forgeax-sort-gpu';
+}
+
+export function isolatePassesAnchor(): string {
+  return 'data-forgeax-isolate-passes';
+}
+
+export function tbdrOverlapAnchor(): string {
+  return 'data-forgeax-tbdr-overlap';
+}
+
+export function compareTapeAnchor(): string {
+  return 'data-forgeax-compare-tape';
+}
+
+export function compareSummaryAnchor(): string {
+  return 'data-forgeax-compare-summary';
+}
+
+export function diagnosticsStatusPillAnchor(): string {
+  return 'data-forgeax-diagnostics-status';
+}
+
+export function readbackDomainAnchor(): string {
+  return 'data-forgeax-readback-domain';
+}
+
+export function narrowTabsAnchor(): string {
+  return 'data-forgeax-narrow-tabs';
+}
+
+export function shaderJumpAnchor(): string {
+  return 'data-forgeax-shader-jump';
+}
+
+export function shaderSourceAnchor(): string {
+  return 'data-forgeax-shader-source';
+}

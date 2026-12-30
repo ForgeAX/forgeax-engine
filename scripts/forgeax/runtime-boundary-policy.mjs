@@ -87,7 +87,10 @@ export const SOURCE_ASSET_PRODUCERS = new Map([
     'packages/shader/src/subsurface-source.ts',
     'Shader tsup text loader owns subsurface WGSL inlining',
   ],
-  ['packages/shader/src/tsr-source.ts', 'Shader tsup text loader owns TSR WGSL inlining'],
+  [
+    'packages/shader/src/temporal-upscaler-source.ts',
+    'Shader tsup text loader owns temporal upscaler WGSL inlining',
+  ],
   [
     'packages/shader/src/surface-host-source.ts',
     'Shader tsup text loader owns canonical surface-host WGSL inlining',
@@ -250,8 +253,6 @@ const GEOMETRY_KERNEL_FORBIDDEN_IMPORT =
   /^@forgeax\/modeling-kernel(?:\/(?:poly|core|offline|solid))?$|^@forgeax\/engine(?:-|\/)modeling(?:\/|$)/;
 const POLY_FULL_WASM_FORBIDDEN_PATTERN =
   /(?:^|[^_A-Za-z0-9])modeling_kernel\.wasm(?:\.gz)?(?![_A-Za-z0-9])|@forgeax\/modeling-kernel\/wasm(?!\/poly)/;
-const CORE_OTHER_WASM_FORBIDDEN_PATTERN =
-  /(?:^|[^_A-Za-z0-9])modeling_kernel(?:_(?:poly|offline|full))?\.wasm(?:\.gz)?(?![_A-Za-z0-9])|@forgeax\/modeling-kernel\/wasm(?!\/solid(?![_A-Za-z0-9/-]))/;
 
 export function checkModelingKernelManifestBoundary(name, manifest) {
   if (name !== 'modeling-kernel' && manifest.name !== '@forgeax/modeling-kernel') return [];
@@ -326,22 +327,6 @@ export function findPolyFullWasmReferenceLine(source) {
   const lines = source.split(/\r?\n/);
   for (let index = 0; index < lines.length; index += 1) {
     if (POLY_FULL_WASM_FORBIDDEN_PATTERN.test(lines[index])) return index + 1;
-  }
-  return undefined;
-}
-
-export function isCoreWasmIsolatedFile(file) {
-  return (
-    file === 'packages/modeling-kernel/src/wasm-solid.ts' ||
-    file === 'packages/modeling-kernel/wasm-solid-node.mjs' ||
-    /^packages\/modeling-kernel\/dist\/wasm-solid(?:\.|\/)/.test(file)
-  );
-}
-
-export function findCoreOtherWasmReferenceLine(source) {
-  const lines = source.split(/\r?\n/);
-  for (let index = 0; index < lines.length; index += 1) {
-    if (CORE_OTHER_WASM_FORBIDDEN_PATTERN.test(lines[index])) return index + 1;
   }
   return undefined;
 }

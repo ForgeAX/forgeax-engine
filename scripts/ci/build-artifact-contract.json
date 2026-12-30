@@ -33,7 +33,7 @@
       "transferArtifact": "core-build"
     },
     "shared-asset-pack": {
-      "description": "App-neutral LearnOpenGL pack payload produced once by shared-app-inputs",
+      "description": "App-neutral shared asset pack payload produced once by shared-app-inputs",
       "fileClasses": ["shared-app-inputs/assets/catalog.json"],
       "producer": "shared-app-inputs",
       "transferArtifact": "shared-app-inputs"

@@ -59,7 +59,7 @@ const map = (f: (lane: 0 | 1 | 2) => number): Rgb => [f(0), f(1), f(2)];
  * on the analytic fog at the particle and wall depths:
  *
  * - alpha:    P * T_p + fog * (1 - T_p) * a + wall_f * (1 - a)
- * - additive: P * T_p + wall_f  (UE fades additive toward zero, not fog color)
+ * - additive: P * T_p + wall_f (fades additive toward zero, not fog color)
  *
  * The falsifier is the pre-fix result: the particle composited unfogged and
  * then fogged at the wall depth by a post pass.

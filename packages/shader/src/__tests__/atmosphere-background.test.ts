@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { kernelMat4Invert, kernelMat4Multiply } from '../kernel-srp/math';
+import { kernelMat4Invert, kernelMat4Multiply } from '../kernel-frame/math';
 
 const source = (file: string) =>
   readFileSync(fileURLToPath(new URL(`../${file}.wgsl`, import.meta.url)), 'utf8');

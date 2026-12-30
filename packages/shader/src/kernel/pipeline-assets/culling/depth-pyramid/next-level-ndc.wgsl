@@ -1,4 +1,3 @@
-__FX_TPL_0__
 @group(0) @binding(1) var t_level: texture_2d<f32>;
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {

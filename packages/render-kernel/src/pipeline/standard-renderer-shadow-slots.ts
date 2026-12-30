@@ -20,7 +20,7 @@ import {
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4OrthoReverseZ,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   computeLocalPerspectiveShadowMatrix,
   isLocalPerspectiveShadowCaster,

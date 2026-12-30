@@ -1059,7 +1059,7 @@ export class ShaderRegistry {
 
     // bug-20260519 D-2: zero-entry mode. `manifestUrl === undefined` means
     // the host opted out of shipping a shader manifest (Camera-only /
-    // clear-pass-only LO 1.1 path); resolve `Result.ok` without issuing a
+    // clear-pass-only minimal path); resolve `Result.ok` without issuing a
     // fetch. `entries()` then yields nothing and createRenderer Step 2
     // skips the dual `createShaderModule` compile (D-1 + D-3 nullable
     // PipelineState). Subsequent `get(hash)` calls fall through to the
@@ -1859,8 +1859,8 @@ export class ShaderRegistry {
     // superset gate (vite-plugin-shader's WGSL reflection). A schema that omits
     // a texture field the WGSL actually samples would let the extract stage's
     // `validateTextureHandle` silently drop the handle and fall back to the
-    // default white texture (opaque-white grass/windows in the LO 4.3 blending
-    // demo). Fail fast at register time instead (charter P3 explicit failure).
+    // default white texture (opaque-white grass/windows in alpha-blending
+    // scenes). Fail fast at register time instead (charter P3 explicit failure).
     // Scoped to user shaders: engine `forgeax::*` shaders go through the
     // build-time gate and may sample engine-injected textures (emissive /
     // occlusion) absent from their schema by design.

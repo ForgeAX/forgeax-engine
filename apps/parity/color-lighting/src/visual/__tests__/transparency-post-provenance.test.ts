@@ -5,9 +5,9 @@ import {
 } from '../transparency-post-provenance';
 
 const artifacts: readonly TransparencyPostVisualArtifact[] = [
-  { kind: 'forgeax-final', caseId: 'transparent-ldr-urp', adapterId: 'forgeax-webgpu', pipelineId: 'standard', frameId: 4, rawHash: '0123456789abcdef' },
-  { kind: 'three-primary-final', caseId: 'transparent-ldr-urp', adapterId: 'three-r184-webgpu', pipelineId: 'standard', frameId: 4, rawHash: 'fedcba9876543210' },
-  { kind: 'diff-roi', caseId: 'transparent-ldr-urp', adapterId: 'parity-diff', pipelineId: 'standard', frameId: 4, rawHash: '0011223344556677' },
+  { kind: 'forgeax-final', caseId: 'transparent-ldr-forward', adapterId: 'forgeax-webgpu', pipelineId: 'standard', frameId: 4, rawHash: '0123456789abcdef' },
+  { kind: 'three-primary-final', caseId: 'transparent-ldr-forward', adapterId: 'three-r184-webgpu', pipelineId: 'standard', frameId: 4, rawHash: 'fedcba9876543210' },
+  { kind: 'diff-roi', caseId: 'transparent-ldr-forward', adapterId: 'parity-diff', pipelineId: 'standard', frameId: 4, rawHash: '0011223344556677' },
 ];
 
 describe('transparency post visual provenance', () => {

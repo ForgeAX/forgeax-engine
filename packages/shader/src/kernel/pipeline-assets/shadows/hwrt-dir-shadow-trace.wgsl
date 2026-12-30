@@ -1,5 +1,5 @@
-// UE 5.9-aligned Hardware Ray-Traced Primary Directional Light Shadow Trace
-// (RayTracingDirectionalLight.ush UniformSampleConeRobust + RayTracingCommon.ush ApplyPositionBias
+// Hardware Ray-Traced Primary Directional Light Shadow Trace
+// (UniformSampleConeRobust + ApplyPositionBias
 // + alpha-masked foliage candidate testing).
 
 enable wgpu_ray_query;
@@ -160,7 +160,7 @@ fn hwsh_eval_alpha_candidate(
   return alpha > inst.uv_xform1.w;
 }
 
-// UE 5.9 MonteCarlo.ush UniformSampleConeRobust + Duff orthonormal basis.
+// UniformSampleConeRobust + Duff orthonormal basis.
 fn hwsh_sample_solar_cone(to_light: vec3<f32>, sin_theta_max: f32, u: vec2<f32>) -> vec3<f32> {
   if (sin_theta_max <= 1e-5) {
     return to_light;
@@ -225,7 +225,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     ray_dir = to_light;
   }
 
-  // UE 5.9 RayTracingCommon.ush ApplyPositionBias (r.RayTracing.NormalBias ~ 1mm + float32 ULP):
+  // ApplyPositionBias (config parameter ~ 1mm + float32 ULP):
   // keep normal offset well below thin cloth/wall thickness while staying >= 3 * t_min.
   let view_dist = select(
     length(pos_c - u_sh.cam_pos_proj11.xyz),

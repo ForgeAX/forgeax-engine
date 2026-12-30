@@ -3,11 +3,11 @@
 //   (@group(1) @binding(13) fluidTexture, @binding(18) simDescriptor, @binding(19..22) optional VelocityRT / BakedSim)
 #define_import_path forgeax_material::water_fluid
 
-// SampleFluidSimulation (@ 0x20dcd): MaxFluidDisplacement = 1024.0 cm -> 10.24 m
+// Maximum shallow-water vertical surface displacement in meters.
 const WATER_FLUID_MAX_DISPLACEMENT_M: f32 = 10.24;
-// SampleFluidSimulation (@ 0x52b, 0x1326, 0xffb0, 0x1de64): BoxMask-2D Edge Falloff = 100.0 cm -> 1.00 m
+// Smooth border fade distance (m) inside the active shallow-water grid perimeter.
 const WATER_FLUID_BOX_EDGE_FALLOFF_M: f32 = 1.0;
-// shallow-water body solver (SimStage[3, 4, 11]): BorderWidth = 2 collider cells at grid perimeter
+// Perimeter collider border width in grid cells excluded from surface displacement.
 const WATER_FLUID_BORDER_FEATHER_CELLS: f32 = 2.0;
 
 struct WaterSimDescriptor {

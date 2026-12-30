@@ -7,7 +7,7 @@ import { encodePng } from '@forgeax/engine-image/png';
 // A second white-furnace scene proves energy conservation: white panels at
 // factors 0, 0.5 and 1 under a uniform Skylight must match the opaque white
 // control. FALSIFY=additive keeps the full front diffuse on top of the
-// transmission lobe (Unreal's raster two-sided foliage composite) and must fail.
+// transmission lobe (an additive raster two-sided foliage composite) and must fail.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';

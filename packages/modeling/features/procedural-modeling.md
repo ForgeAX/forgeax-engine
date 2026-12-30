@@ -2,12 +2,11 @@
 
 ## Overview
 
-> `@forgeax/engine/geometry` ([geometry-primitives.md](../../geometry/features/geometry-primitives.md)) = sync zero-WASM primitives, TRS/between transforms, `GeometryBatcher`. `@forgeax/engine/modeling` = Rust-resident topology ops (`sweep`, `shell`, `inset`, `bevel`, `loft`, `revolve`, `boolean`, `remesh`, `simplify`), per-face materials, auto-UVs, spatial checks.
+> `@forgeax/engine/geometry` ([geometry-primitives.md](../../geometry/features/geometry-primitives.md)) = sync zero-WASM primitives & batching. `@forgeax/engine/modeling` = Rust-resident `Solid` ops (`sweep`, `shell`, `inset`, `bevel`, `loft`, `revolve`, `add`/`cut`/`intersect`, `smoothAdd`, `remesh`, `simplify`), per-face materials, auto-UVs, spatial checks, plus zero-WASM foliage/surface helpers ([foliage-and-surfaces.md](foliage-and-surfaces.md)).
 
-Immutable `Solid` handles -> canonical `MeshAsset` (`attributeStorage: 'interleaved'`). Y-up, `+Z` front, meters, degrees, right-handed; deterministic (no `Date`, `Math.random`, `fetch`).
+Immutable `Solid` -> canonical `MeshAsset` (`attributeStorage: 'interleaved'`). Y-up, `+Z` front, meters, degrees, right-handed, deterministic.
 
-- **Lifecycle:** `await loadModeling()` loads **only** lean `modeling_kernel_core.wasm` (1,010,087 B / 423,304 B gz, 48 exports, `0 B` `modeling_kernel.wasm`) into its own `solidCachedExports` slot. For legacy `model()`/`sel`/`rig`/NURBS/bake, call `await loadModelingFull()` from `@forgeax/engine/modeling/edit` (`full`: 6,411,234 B / 2,561,336 B gz; `poly`: 2,016,776 B / 833,436 B gz; coexists cleanly—no unload needed).
-- **Disposal:** always use ES2022-safe `modelingScope((m) => ...)` (sync/async); frees every handle in `finally`.
+- **Lifecycle & disposal:** `await loadModeling()` loads the unified `modeling_kernel.wasm` singleton (shared with `loadModelingFull()` from `@forgeax/engine/modeling/edit`; `loadModelingKernelPoly()` remains available for slim poly). Pure foliage/surface helpers emit `0 B` WASM. Keep build-time `*.pack.ts` baking separate from runtime plugin packs (`plugins: true`). Wrap work in `modelingScope((m) => ...)` (LIFO stack; do not interleave overlapping async scopes).
 
 ## Minimal Usage
 
@@ -20,10 +19,10 @@ const mesh = modelingScope((m) =>
 ```
 
 ```ts
-// Curved Sensor Shroud (.pack.ts or runtime) — shell + sweep + inset + horizontal torus + single-slot material
+// Curved Sensor Shroud (.pack.ts or runtime) — bevel vertical corners -> shell -> inset -> sweep -> horizontal torus
 const out = modelingScope((m) => {
   const shroud = m.box([0.42, 0.3, 0.36], { material: 'alloy' })
-    .bevel('all', { width: 0.025, segments: 2 })
+    .bevel('vertical', { width: 0.025, segments: 2 })
     .shell({ thickness: 0.02, open: 'bottom' })
     .inset('front', { thickness: 0.025, depth: -0.02, material: 'glass' });
   const conduit = m.sweep(
@@ -31,7 +30,7 @@ const out = modelingScope((m) => {
     m.path([[0.21, 0.04, 0], [0.28, 0.08, -0.04], [0.24, 0.14, -0.1]], { smooth: true, segments: 8 }),
     { material: 'steel' },
   );
-  const collar = m.torus(0.18, 0.014, { rot: [90, 0, 0], at: [0, -0.15, 0], material: 'trim' }); // XY by default -> rot X 90 for XZ
+  const collar = m.torus(0.18, 0.014, { ringSegments: 24, sectionSegments: 16, rot: [90, 0, 0], at: [0, -0.15, 0], material: 'trim' }); // XY default -> rot X 90 for XZ
   const unit = m.join([shroud, conduit, collar]); // zero-boolean merge; preserves material slots
   if (!m.inspect(unit).unwrap().watertight) throw new Error('assembly check failed');
   return unit.unwrapUvs({ mode: 'box', scale: 0.5 }).finish({ key: 'shroud', normals: 'weighted' });
@@ -40,20 +39,21 @@ const out = modelingScope((m) => {
 
 ## Parameters & Defaults
 
-- **`FaceDir`:** `'top'|'bottom'|'left'|'right'|'front'|'back'|'sides'|'vertical'|'all'` (cone `15°`, `bevel('all')` dihedral `25°`; `inset`/`extrude` default `region`: `'perFace'` for `'sides'|'vertical'|'all'`, else `'merged'`). **Apply `.rotate()` after semantic `bevel()`/`inset()`/`extrude()`** (direction masks evaluate in current orientation).
-- **2D -> 3D** *(plain JS, 0 WASM)*: `rect(w,h,{radius?,center?})`, `circle(r,{segments?,center?})`, `poly(pts,{holes?})`, `path(pts3,{closed?,smooth?,segments?})` *(`segments`, never `samples`)*, `extrude(prof,d,{axis?,steps?,bevel?,bevelSegments?,...trs})`, `revolve(prof,{axis?,angleDeg?,segments?,closed?,...trs})` *(`closed:false` default for `[0,y]` solids; `true` only for `r>0` rings)*, **`sweep(prof,path,{capped?,sharpAngleDeg?,profileScale?:[start,end],twistDeg?,...trs})`** *(closed sweeps require `twistDeg` multiple of 360)*, `loft(rings3d|profs2d,{height?,closed?,capped?,...trs})`.
-- **Primitives & Assembly** *(`at:Vec3[]` = 1 `mk_solid_scatter` call)*: `box(s|Vec3,trs?)`, `cylinder(r|[rT,rB],h,opts?)`, `sphere(r,opts?)`, `cone(r,h,opts?)`, **`torus(R,r,{segments?,tubeSegments?,...trs})`** *(XY plane / `+Z` axis by default; `rot:[90,0,0]` for horizontal XZ)*, `capsule(r,h,opts?)`. **`m.join(parts)`** for non-overlapping multi-part assembly (zero-boolean, preserves material slots); **`.add()`/`.cut()`/`.intersect()`** only for overlaps or voids.
-- **`Solid` Ops** *(TRS `{at?,rot?,scale?,pivot?}` = `T(at)·T(pivot)·Rz·Ry·Rx·S·T(-pivot)`, no `Mat4x3`)*:
-  - CSG: `.add(s,{material?,tolerance?})`, `.cut(s,{material?,tolerance?})`, `.intersect(s,{tolerance?})`, `.smoothAdd(s,{radius,voxelSize,band?,material?})`.
-  - Xform: `.translate(v)`, `.rotate(deg,pivot?)`, `.scale(s|v,pivot?)`, `.mirror(axis,{weldDistance?})`, `.array({kind:'linear',count,step}|{kind:'radial',count,axis,center?,angleDeg?}|{kind:'points',at,rot?,scale?})` *(prefer `proto.bevel(...).array({kind:'points',at})`)*.
-  - Finish: `.material(slot,dir?,angleDeg?)` *(single-material `{material:'x'}` or `.material('x','all')` emits `['x']` at slot `0`, no unused `'Default'`)*, `.bevel(dir,{width,segments?,angleDeg?,dihedralDeg?})`, **`.inset(dir,{thickness,depth?,region?,material?,angleDeg?})`**, `.extrude(dir,d,{region?,material?,angleDeg?})`, **`.shell({thickness,open?,direction?,clamp?,angleDeg?})`**, `.remesh({targetEdgeLength,iterations?})`, `.simplify({targetTriangles?,maxError?})`, `.unwrapUvs({mode?:'auto'|'lscm'|'box',seams?:'sharp',scale?,angleDeg?,resolution?,paddingPx?})`.
-  - Export: `.toMeshAsset({key,normals?:'weighted'|'smooth'|'flat',sharpAngleDeg?,storage?:'interleaved'|'separate'})` *(canonical `'interleaved'`: stride **`12` floats** = `position[0..2]`, `normal[3..5]`, `uv[6..7]`, `tangent[8..11]`; `attributes.uv` is an empty placeholder buffer)*, `.finish({key,normals?,materials?})` *(`Result` fits `definePack().build`)*.
-- **6 Spatial Checks (`Result`):** `inspect`, `bounds`, `watertight`, `grounded(s,targetY=0,tol=1e-3)`, `clearance(a,b)`, `almostTouch(a,b,[1e-4,0.01])`.
-- **Zero-WASM foliage & surface helpers (root `@forgeax/engine/modeling`):** `buildBranchSkeletonGeometry`, `createRibbonGeometry` (`pivot:'base'|'center'|'top'`), `createParametricGridGeometry`, `transferLobeFieldNormals`/`bakeColorRamp`, `scatterOnLobeField`, `generatePhyllotaxisFrames`/`generatePolylineFrames`, `recomputeNormals`, `displaceGeometry`, `remapBoxFaceUvs`.
-- **Legacy `/edit`, subpaths & CLI:** `model()`, `sel`, `rig()`, and `loadModelingFull()` live in `@forgeax/engine/modeling/edit` (also `/surface`, `/recipes`, `/bake`). CLI: `forgeax model render --source <f>.pack.ts --materials auto --json`, `validate`, `replay`, `diff`, `pose`, `interference`.
+- **`FaceDir`:** `'top'|'bottom'|'left'|'right'|'front'|'back'|'sides'|'vertical'|'all'` (`angleDeg: 15°`). On **faces**, `'vertical'` matches horizontal caps (`|n.y| >= cos`, use `'sides'` for walls); on **edges** (`bevel('vertical', ...)`), it matches vertical edges (`sharpOnly` off). **Apply `.rotate()` after semantic `bevel()`/`inset()`/`extrude()`**.
+- **2D contours & paths** *(0 WASM)*: `rect(w,h,{radius?,center?,segments?})`, `circle(r,{segments?,center?})`, `poly(pts,{holes?})`, `path(pts3,{closed?,smooth?,segments?,parametrization?})` *(never `samples`; default `8`/span, `'centripetal'`)*.
+- **Profile -> 3D** *(WASM)*: `extrude(prof,d,{axis?,steps?,bevel?,bevelSegments?,...trs})` *(`bevel < |d|/2`)*, `revolve(prof,{axis?,angleDeg?,segments?,closed?,...trs})` *(takes `Profile2D`, not `Vec2[]`; `segments: 24`; `closed: true` only for `r > 0`)*, `sweep(prof,path,{capped?,sharpAngleDeg?,profileScale?,twistDeg?,endProfile?,profiles?,rail?,frameMode?,up?,normalizedUv?,checkOverlap?,...trs})`, `loft(rings3d|profs2d,{height?,closed?,capped?,...trs})`.
+- **Primitives & assembly** *(WASM; `at: Vec3[]` batch scatter)*: `box`, `plane`, `cylinder` (`24`), `sphere` (`24`), `cone` (`24`), `torus(R,r,{ringSegments:24,sectionSegments:16,angleDeg?,...trs})` *(XY default, `rot:[90,0,0]` for XZ)*, `capsule` (`16`). Use `m.join(parts)` for non-overlapping assembly; `.add()`/`.cut()`/`.intersect()` only for overlaps/voids.
+- **`Solid` ops** *(TRS `{at?,rot?,scale?,pivot?}` = `T(at)·T(pivot)·Rz·Ry·Rx·S·T(-pivot)`)*:
+  - CSG & xform: `.add`/`.cut`/`.intersect`/`.smoothAdd(s,{radius,voxelSize,band:2})`, `.translate`, `.rotate`, `.scale`, `.mirror`, `.array({kind:'linear'|'radial'|'points',...})`.
+  - Finish & UV: `.material(slot,where?)`, `.bevel(where,{width,segments:1,angleDeg:15,dihedralDeg:25})`, `.inset(where,{thickness,depth?,region?,material?})`, `.extrude(where,d,{region?,material?})`, `.shell({thickness,open?,direction:'in'|'out'|'both',clamp:true})`, `.panelLine`, `.planeCut`, `.bend`/`.twist`/`.taper`/`.spherize`/`.smooth`/`.subdivide`/`.snapToLimit`, `.remesh`, `.simplify`, `.markSeams`, `.boxUvs`, `.unwrapUvs({mode?:'auto'|'lscm'|'box',strategy?:'planarFast'|'conformal'|'autoChart',seams?,scale?,...})`, `.packUvs`, `.lightmapUvs`, `.straightenUvs`.
+  - Export: `.toMeshAsset({key,normals?:'weighted'|'smooth'|'autoSmooth'|'flat',sharpAngleDeg?,bevelBorrowDeg?,split?:'seams',storage?:'interleaved'|'separate'})` *(interleaved `asset.vertices` stride `12` floats = `pos[0..2], nrm[3..5], uv[6..7], tan[8..11]`)*, `.finish({key,normals?,sharpAngleDeg?,materials?})`.
+- **Curved housings & checks:** Author curved housings as monolithic `loft` -> `.shell()` -> `.cut()` -> `sweep` trim; export lenses separately with `normals: 'smooth'`. Spatial checks (`Result`): `inspect`, `bounds`, `watertight`, `grounded`, `clearance`, `almostTouch`.
+- **Zero-WASM foliage/surface helpers:** `createGrassTuftGeometry` *(default 20-blade radial domed tussock with hemisphere normals; prefer over `createRibbonGeometry` for grass tufts)*, `buildBranchSkeletonGeometry`, `createRibbonGeometry` (`crossCount <= 3`), `createParametricGridGeometry`, `transferLobeFieldNormals`/`bakeColorRamp`, `scatterOnLobeField`, `generatePhyllotaxisFrames`/`generatePolylineFrames`, `recomputeNormals`, `displaceGeometry`, `remapBoxFaceUvs`.
+- **Legacy `/edit` & CLI:** `model()`, `sel`, `rig()`, `loadModelingFull()` live in `@forgeax/engine/modeling/edit` (also `/surface`, `/recipes`, `/bake`). CLI: `forgeax model render|validate|replay|diff|pose|interference`.
 
 ## Limits & Diagnostics
 
-- **Poison-propagating errors:** ops never throw mid-chain; first failure skips downstream ops and returns `Result` at checks/export (`code`, `expected`, `hint`, `detail.site`). Fallback: `const safe = wide.error ? base.bevel('top', { width: 0.04 }) : wide`.
-- **Self-healing clues:** `bevel(where)` reports a direction/orientation hint on `model-selection-empty` (not width reduction); `shell({ clamp: false })` emits `maxSafeEstimate` (`minDim * 0.4`); failed `cut`/`intersect` emits `gap`, `penetrating`, `targetBounds`, `toolBounds`.
-- **Rejections:** `revolve` rejects `closed: true` on `r <= 1e-9` profiles; `unwrapUvs` rejects `seams: 'marked'`. Signatures: `pnpm exec forgeax api "loadModeling,modelingScope,Solid,Modeling"`.
+- **Poison-propagating `Result`:** Ops never throw mid-chain; first error skips downstream ops and returns structured `Result` (`code`, `expected`, `hint`, `detail.site`). Branch from intact base: `const safe = wide.error ? base.bevel('top', { width: 0.04 }) : wide`.
+- **Bevel & shell clamping:** `bevel` before per-face materials; oversized widths clamp (`maxSafeEstimate = minDim * 0.25`). `shell` defaults `clamp: true` (check `solid.diagnostics.clamped`); `clamp: false` fails above `minDim * 0.4`.
+- **Auto-UV behavior:** `revolve()` emits metric cylindrical side UVs + planar cap UVs by default. `toMeshAsset()` auto-box-projects only faces missing `uv0` (preserving authored/cylindrical/sweep UVs) — do not blanket-call `.unwrapUvs({ mode: 'box' })` over revolved anisotropic metal.
+- **Rejections & runtime tips:** `revolve` rejects `closed: true` on `r <= 1e-9`; explicit `unwrapUvs({ strategy: 'conformal'|'autoChart' })` fails closed with zero fallback. Read loaded meshes via `assets.read(handle)` (no `.get()`); `createPlaneGeometry` faces `+Z` (rotate `Rx(-90°)` for XZ). Query signatures: `pnpm exec forgeax api loadModeling modelingScope Modeling Solid`.

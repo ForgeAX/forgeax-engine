@@ -4,6 +4,7 @@ import { readComponentMutationEpoch } from '../projection';
 import { defineSystem } from '../schedule';
 import { Update } from '../schedule-token';
 import { World } from '../world';
+import { worldRead } from '../world-read';
 
 describe('World ComponentCatalog', () => {
   it('owns independent leases for the same declaration in multiple Worlds', () => {
@@ -73,5 +74,23 @@ describe('World ComponentCatalog', () => {
     expect(readComponentMutationEpoch(world, Marker)).toBe(changed);
     expect(readComponentMutationEpoch(world, Other)).toBeGreaterThan(changed);
     world.despawn(other).unwrap();
+  });
+
+  it('finds attached components by name even without a catalog registration lease', () => {
+    const Detached = defineComponent('WorldCatalogDetached', { height: 'f32' });
+    const world = new World();
+    expect(world[worldRead].findAttachedComponent(Detached.name)).toBeUndefined();
+
+    const entity = world.spawn({ component: Detached, data: { height: 3 } }).unwrap();
+    expect(world.components.resolve(Detached.name)).toBeUndefined();
+    expect(world[worldRead].findAttachedComponent(Detached.name)).toBe(Detached);
+
+    world.despawn(entity).unwrap();
+    expect(world[worldRead].findAttachedComponent(Detached.name)).toBeUndefined();
+
+    const lease = world.components.register(Detached).unwrap();
+    expect(world[worldRead].findAttachedComponent(Detached.name)).toBe(Detached);
+    expect(lease.dispose().ok).toBe(true);
+    expect(world[worldRead].findAttachedComponent(Detached.name)).toBeUndefined();
   });
 });

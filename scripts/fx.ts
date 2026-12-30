@@ -30,8 +30,6 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // The harness floating clone is never a submodule and must never be deleted by
 // clean; it holds unpushed closed-loop state. Also whitelisted from orphan scan.
 const HARNESS_DIR = '.forgeax-harness';
-const PUBLIC_DISTRIBUTION_MARKER = '.forgeax-public-distribution';
-const isPublicDistribution = existsSync(resolve(ROOT, PUBLIC_DISTRIBUTION_MARKER));
 const hasExpandedSources = isExpandedSourceRepository(ROOT);
 
 // ── types ────────────────────────────────────────────────────────────────────
@@ -420,6 +418,14 @@ function restoreStashResult(ref: string, dryRun: boolean): StepResult {
   };
 }
 
+export function setupBuildCommandFor(expandedSource: boolean): 'build:engine' | 'build' {
+  return expandedSource ? 'build:engine' : 'build';
+}
+
+export function cleanSkipsSubmodulesFor(expandedSource: boolean): boolean {
+  return expandedSource;
+}
+
 // ── commands ─────────────────────────────────────────────────────────────────
 
 function finish(results: StepResult[], hintScopes = false): never {
@@ -438,7 +444,7 @@ function finish(results: StepResult[], hintScopes = false): never {
 function setup(args: string[]): never {
   const dryRun = args.includes('--dry-run') || args.includes('-n');
   const results: StepResult[] = [];
-  const buildCommand = isPublicDistribution ? 'build:engine' : 'build';
+  const buildCommand = setupBuildCommandFor(hasExpandedSources);
   console.log(
     `[fx] setup: ${hasExpandedSources ? 'expanded source - no submodules' : 'initialising submodules'} + installing dependencies + ${buildCommand}`,
   );
@@ -654,7 +660,7 @@ function clean(args: string[]): never {
   // 1. discard tracked edits + reset submodule pointers to recorded pins.
   step('root', '.', ['reset', '--hard'], 'reset tracked changes');
   // 2. sync submodule checkouts to pins (init any missing / nested).
-  if (isPublicDistribution) {
+  if (cleanSkipsSubmodulesFor(hasExpandedSources)) {
     results.push({
       scope: 'submodule',
       name: '(all)',

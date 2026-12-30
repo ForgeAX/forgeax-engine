@@ -3,6 +3,8 @@ import standardLightingSource from '../../standard-lighting.wgsl?raw';
 import thinTranslucentSource from '../../thin-translucent.wgsl?raw';
 import { shaderSection, withoutImportPath } from '../../wgsl-slice-helpers.js';
 
+export { TRANSMISSION_MIP_DOWNSAMPLE_WGSL } from './transmission-mip-downsample.js';
+
 /** Single-authority 2-pass thin-translucent transmission & radiance blend helpers from `thin-translucent.wgsl`. */
 export const THIN_TRANSLUCENT_WGSL = /*#__PURE__*/ (() =>
   withoutImportPath(thinTranslucentSource))();

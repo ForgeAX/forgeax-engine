@@ -4,7 +4,7 @@
 use super::*;
 use super::executor_pipelines::{SplitStreamBinding, MAX_SPLIT_VERTEX_STREAMS};
 
-// Like UE 5.9's D3D12StateCache, compare the physical state at the last step.
+// Compare physical pipeline state at the final bind step.
 // The logical PSO, stream selection and validation state can change even
 // when wgpu resolves to the same pipeline. Only elide the final encoder call.
 // Keep the last physical binding local to one pass, including fullscreen and
@@ -105,8 +105,8 @@ impl RenderChunks {
     }
 }
 
-// Keep steady-state multi-pass frames (Deferred + Lumen HWRT + SLW + Front-Layer + Volumetric Fog
-// + TSR, ~130-250 passes + accel ops) in a single unblocked queue.submit() without triggering a
+// Keep steady-state multi-pass frames (Deferred + Dynamic GI HWRT + SLW + Front-Layer + Volumetric Fog
+// + Temporal AA, ~130-250 passes + accel ops) in a single unblocked queue.submit() without triggering a
 // mid-frame synchronous `poll_device_on` drain, while staying well below Metal's 4096 uncommitted
 // MTLCommandBuffer cap (wgpu-hal allocates 1-2 per pass). Frame-0 mipgen bursts remain separately
 // bounded by `max_mipgen_passes_per_submit` (32, or 4 on Android GL).

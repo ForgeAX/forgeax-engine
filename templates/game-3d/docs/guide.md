@@ -91,7 +91,7 @@ is not a redefinition of those units. Raising it to real daylight values require
 checking HDR headroom and camera exposure together. Start with the neutral fixed exposure when
 comparing materials, lighting, effects, or water. Opt in to automatic exposure
 for a scene that needs eye adaptation and validate the brightest and darkest
-views. Its `rangeEv` bounds the base-2 logarithm of the exposure multiplier.
+views. Its `minBrightness` and `maxBrightness` bound the base-2 logarithm of the exposure multiplier.
 
 The initial 12-degree orbit pitch, 6.5 m distance and 0.7 m target-height offset
 are shared between scene bootstrap and the runtime follow camera in

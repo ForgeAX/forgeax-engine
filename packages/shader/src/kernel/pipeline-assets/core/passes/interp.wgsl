@@ -1,1 +1,0 @@
-  @location(__FX_TPL_0__)__FX_TPL_1__ __FX_TPL_2__: __FX_TPL_3__,

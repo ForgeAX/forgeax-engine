@@ -16,7 +16,7 @@ import type {
   ClusterLodStreamingDetailPageView,
   ClusterLodStreamingResidencyManager,
   ClusterLodStreamingRootPackView,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { err, type KernelError, kernelErr, ok, type Result } from '../../errors.js';
 
 export interface ClusterLodStreamingRendererTarget {

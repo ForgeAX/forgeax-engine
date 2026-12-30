@@ -1,6 +1,5 @@
-// SI-metric ForgeaX Y-up GPU buffer & @group(1) SLW material binding manager:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterViewExtension.cpp (UpdateGPUBuffers, lines 107-367)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterQuadTree.cpp (FStagingInstanceData 2x float4, lines 70-95, 806-810)
+// SI-metric ForgeAX Y-up GPU buffer & @group(1) Single-Layer Water material binding pool:
+// manages wave, body, tile-instance, exclusion-volume, zone-uniform, and simulation descriptors.
 
 import {
   type BufferId,
@@ -18,11 +17,11 @@ import {
 import type { Vec2, Vec3 } from '../contracts.js';
 import {
   packWaterFarMeshTileInstance,
-  packWaterQuadTreeTileInstance,
+  packWaterTileInstance,
   WATER_MESH_INSTANCE_STRIDE_BYTES,
   WATER_TILE_INSTANCE_FLAGS,
   type WaterMeshInstanceDrawUpload,
-  type WaterQuadTreeTileInstanceInput,
+  type WaterTileInstanceInput,
 } from '../water-mesh.js';
 import {
   buildWaterWaveUploadPlan,
@@ -72,11 +71,11 @@ export const WATER_MATERIAL_GROUP1_SLOTS = Object.freeze({
 
 export {
   packWaterFarMeshTileInstance,
-  packWaterQuadTreeTileInstance,
+  packWaterTileInstance,
   WATER_MESH_INSTANCE_STRIDE_BYTES,
   WATER_TILE_INSTANCE_FLAGS,
   type WaterMeshInstanceDrawUpload,
-  type WaterQuadTreeTileInstanceInput,
+  type WaterTileInstanceInput,
 };
 
 /** 48 bytes (3 x vec4<f32>) for WaterZoneUniform (@group(1) @binding(5)). */
@@ -233,13 +232,13 @@ export function buildWaterSlwMaterialLayout(
 }
 
 export interface WaterInfoDescriptorInput {
-  /** Zone view center in world XZ meters (WaterDataFunctions:167 ZoneViewLocation). */
+  /** Zone view center in world XZ meters. */
   readonly locationXZ: Vec2;
-  /** Dynamic WaterInfo capture extent in world XZ meters (WaterViewExtension.cpp:190). */
+  /** Active WaterInfo capture extent in world XZ meters. */
   readonly extentXZ: Vec2;
-  /** (WaterZMin, WaterZMax) in world Y meters (WaterViewExtension.cpp:191). */
+  /** Water surface elevation bounds [waterYMinM, waterYMaxM] in world Y meters. */
   readonly heightExtentM: Vec2;
-  /** GroundZMin in world Y meters (WaterViewExtension.cpp:192). */
+  /** Minimum ground elevation in world Y meters. */
   readonly groundMinYM: number;
   /** True when a valid 2D WaterInfoTexture is bound for this Zone. */
   readonly hasWaterInfo: boolean;

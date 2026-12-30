@@ -1,6 +1,7 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf } from './arrays';
 import { TriangleBvh } from './compute/bvh';
+import { flagSharpness } from './crease';
 import { cos, hypot3, sin } from './dmath';
 import { invalidArgument, type ModelingError, modelingError, modelingFailure } from './errors';
 import {
@@ -24,6 +25,7 @@ import {
   type EditMesh,
   FACE_MIRRORED,
   NONE,
+  PART_ROLES,
   type PartRole,
   partRole,
 } from './mesh';
@@ -221,27 +223,37 @@ export type HitRule = 'all' | 'centroid' | 'any';
 export type Cardinality =
   | { readonly kind: 'nonEmpty' }
   | { readonly kind: 'exactly'; readonly count: number }
-  | { readonly kind: 'atLeast'; readonly count: number };
+  | { readonly kind: 'atLeast'; readonly count: number }
+  | { readonly kind: 'atMost'; readonly count: number }
+  | { readonly kind: 'range'; readonly min: number; readonly max: number };
 
 /** Pure-data selector AST (serializable across JS <-> Rust/WASM without closures). */
 export type SelectorAst =
   | { readonly op: 'all'; readonly domain: Domain }
   | { readonly op: 'tag'; readonly name: string }
+  | { readonly op: 'part'; readonly name: string }
+  | { readonly op: 'role'; readonly role: PartRole }
   | { readonly op: 'createdBy'; readonly label: string; readonly role?: string }
+  | { readonly op: 'createdRole'; readonly role: string }
   | { readonly op: 'material'; readonly slot: string }
   | { readonly op: 'mirrored' }
   | { readonly op: 'facing'; readonly axis: SignedAxis; readonly degrees: number }
+  | { readonly op: 'normalCone'; readonly axis: Tuple3; readonly degrees: number }
+  | { readonly op: 'normalAxis'; readonly axis: Axis; readonly degrees: number }
+  | { readonly op: 'normalBand'; readonly axis: Axis; readonly degrees: number }
   | { readonly op: 'extreme'; readonly axis: SignedAxis }
   | { readonly op: 'inBox'; readonly min: Tuple3; readonly max: Tuple3; readonly by: HitRule }
   | { readonly op: 'side'; readonly point: Tuple3; readonly normal: Tuple3; readonly by: HitRule }
   | { readonly op: 'near'; readonly point: Tuple3; readonly count: number }
   | { readonly op: 'thin'; readonly maxWidth: number }
   | { readonly op: 'dihedral'; readonly compare: '>' | '<'; readonly degrees: number }
+  | { readonly op: 'sharpOrDihedral'; readonly degrees: number }
   | { readonly op: 'meshBoundary' }
   | { readonly op: 'parallel'; readonly axis: Axis; readonly degrees: number }
   | { readonly op: 'perpendicular'; readonly axis: Axis; readonly degrees: number }
   | { readonly op: 'concave' }
   | { readonly op: 'sharp' }
+  | { readonly op: 'crease'; readonly min: number; readonly max: number }
   | { readonly op: 'seam' }
   | { readonly op: 'not'; readonly domain: Domain; readonly src: SelectorAst }
   | { readonly op: 'largest'; readonly src: SelectorAst }
@@ -340,6 +352,7 @@ export const FXSL_OP = {
   concave: 16,
   sharp: 17,
   seam: 18,
+  part: 19,
   not: 20,
   largest: 21,
   smallest: 22,
@@ -352,6 +365,13 @@ export const FXSL_OP = {
   toFaces: 29,
   loop: 30,
   ring: 31,
+  role: 32,
+  crease: 33,
+  normalCone: 34,
+  normalAxis: 35,
+  normalBand: 36,
+  sharpOrDihedral: 37,
+  createdRole: 39,
   and: 40,
   or: 41,
   minus: 42,
@@ -416,36 +436,25 @@ class ByteWriter {
   }
 }
 
-function writeAstNode(w: ByteWriter, ast: SelectorAst): Result<void, ModelingError> {
+function writeFaceSpatialNode(
+  w: ByteWriter,
+  ast: SelectorAst,
+): Result<void, ModelingError> | undefined {
   switch (ast.op) {
-    case 'all':
-      w.u8(FXSL_OP.all);
-      w.u8(FXSL_DOMAINS.indexOf(ast.domain));
-      return ok(undefined);
-    case 'tag':
-      w.u8(FXSL_OP.tag);
-      w.str(ast.name);
-      return ok(undefined);
-    case 'createdBy':
-      w.u8(FXSL_OP.createdBy);
-      w.str(ast.label);
-      if (ast.role === undefined) {
-        w.u8(0);
-      } else {
-        w.u8(1);
-        w.str(ast.role);
-      }
-      return ok(undefined);
-    case 'material':
-      w.u8(FXSL_OP.material);
-      w.str(ast.slot);
-      return ok(undefined);
-    case 'mirrored':
-      w.u8(FXSL_OP.mirrored);
-      return ok(undefined);
     case 'facing':
       w.u8(FXSL_OP.facing);
       w.u8(FXSL_SIGNED_AXES.indexOf(ast.axis));
+      w.f64(ast.degrees);
+      return ok(undefined);
+    case 'normalCone':
+      w.u8(FXSL_OP.normalCone);
+      w.vec3(ast.axis);
+      w.f64(ast.degrees);
+      return ok(undefined);
+    case 'normalAxis':
+    case 'normalBand':
+      w.u8(ast.op === 'normalAxis' ? FXSL_OP.normalAxis : FXSL_OP.normalBand);
+      w.u8(FXSL_AXES.indexOf(ast.axis));
       w.f64(ast.degrees);
       return ok(undefined);
     case 'extreme':
@@ -473,21 +482,80 @@ function writeAstNode(w: ByteWriter, ast: SelectorAst): Result<void, ModelingErr
       w.u8(FXSL_OP.thin);
       w.f64(ast.maxWidth);
       return ok(undefined);
+    default:
+      return undefined;
+  }
+}
+
+function writeFaceSelectorNode(
+  w: ByteWriter,
+  ast: SelectorAst,
+): Result<void, ModelingError> | undefined {
+  switch (ast.op) {
+    case 'tag':
+      w.u8(FXSL_OP.tag);
+      w.str(ast.name);
+      return ok(undefined);
+    case 'part':
+      if (ast.name.trim().length === 0) {
+        return invalidArgument('part name is non-empty', { op: 'part', name: ast.name });
+      }
+      w.u8(FXSL_OP.part);
+      w.str(ast.name);
+      return ok(undefined);
+    case 'role': {
+      const idx = PART_ROLES.indexOf(ast.role);
+      if (idx < 0)
+        return invalidArgument("role is 'form', 'detail', or 'tool'", {
+          op: 'role',
+          role: ast.role,
+        });
+      w.u8(FXSL_OP.role);
+      w.u8(idx);
+      return ok(undefined);
+    }
+    case 'createdBy':
+      w.u8(FXSL_OP.createdBy);
+      w.str(ast.label);
+      w.u8(ast.role === undefined ? 0 : 1);
+      if (ast.role !== undefined) w.str(ast.role);
+      return ok(undefined);
+    case 'createdRole':
+      w.u8(FXSL_OP.createdRole);
+      w.str(ast.role);
+      return ok(undefined);
+    case 'material':
+      w.u8(FXSL_OP.material);
+      w.str(ast.slot);
+      return ok(undefined);
+    case 'mirrored':
+      w.u8(FXSL_OP.mirrored);
+      return ok(undefined);
+    default:
+      return writeFaceSpatialNode(w, ast);
+  }
+}
+
+function writeEdgeSelectorNode(
+  w: ByteWriter,
+  ast: SelectorAst,
+): Result<void, ModelingError> | undefined {
+  switch (ast.op) {
     case 'dihedral':
       w.u8(FXSL_OP.dihedral);
       w.u8(ast.compare === '>' ? 0 : 1);
+      w.f64(ast.degrees);
+      return ok(undefined);
+    case 'sharpOrDihedral':
+      w.u8(FXSL_OP.sharpOrDihedral);
       w.f64(ast.degrees);
       return ok(undefined);
     case 'meshBoundary':
       w.u8(FXSL_OP.meshBoundary);
       return ok(undefined);
     case 'parallel':
-      w.u8(FXSL_OP.parallel);
-      w.u8(FXSL_AXES.indexOf(ast.axis));
-      w.f64(ast.degrees);
-      return ok(undefined);
     case 'perpendicular':
-      w.u8(FXSL_OP.perpendicular);
+      w.u8(ast.op === 'parallel' ? FXSL_OP.parallel : FXSL_OP.perpendicular);
       w.u8(FXSL_AXES.indexOf(ast.axis));
       w.f64(ast.degrees);
       return ok(undefined);
@@ -497,25 +565,36 @@ function writeAstNode(w: ByteWriter, ast: SelectorAst): Result<void, ModelingErr
     case 'sharp':
       w.u8(FXSL_OP.sharp);
       return ok(undefined);
+    case 'crease':
+      w.u8(FXSL_OP.crease);
+      w.f64(ast.min);
+      w.f64(ast.max);
+      return ok(undefined);
     case 'seam':
       w.u8(FXSL_OP.seam);
       return ok(undefined);
+    default:
+      return undefined;
+  }
+}
+
+function writeCombinatorNode(w: ByteWriter, ast: SelectorAst): Result<void, ModelingError> {
+  switch (ast.op) {
     case 'not':
       w.u8(FXSL_OP.not);
       w.u8(FXSL_DOMAINS.indexOf(ast.domain));
       return writeAstNode(w, ast.src);
     case 'largest':
-      w.u8(FXSL_OP.largest);
-      return writeAstNode(w, ast.src);
     case 'smallest':
-      w.u8(FXSL_OP.smallest);
+    case 'boundary':
+    case 'toFaces':
+    case 'loop':
+    case 'ring':
+      w.u8(FXSL_OP[ast.op]);
       return writeAstNode(w, ast.src);
     case 'grow':
-      w.u8(FXSL_OP.grow);
-      w.u32(ast.steps);
-      return writeAstNode(w, ast.src);
     case 'shrink':
-      w.u8(FXSL_OP.shrink);
+      w.u8(FXSL_OP[ast.op]);
       w.u32(ast.steps);
       return writeAstNode(w, ast.src);
     case 'connected':
@@ -523,40 +602,41 @@ function writeAstNode(w: ByteWriter, ast: SelectorAst): Result<void, ModelingErr
       w.u8(ast.across === 'any' ? 0 : 1);
       return writeAstNode(w, ast.src);
     case 'toEdges':
-      w.u8(FXSL_OP.toEdges);
-      w.u8(FXSL_INCLUSIONS.indexOf(ast.include));
-      return writeAstNode(w, ast.src);
-    case 'boundary':
-      w.u8(FXSL_OP.boundary);
-      return writeAstNode(w, ast.src);
     case 'toVerts':
-      w.u8(FXSL_OP.toVerts);
+      w.u8(FXSL_OP[ast.op]);
       w.u8(FXSL_INCLUSIONS.indexOf(ast.include));
-      return writeAstNode(w, ast.src);
-    case 'toFaces':
-      w.u8(FXSL_OP.toFaces);
-      return writeAstNode(w, ast.src);
-    case 'loop':
-      w.u8(FXSL_OP.loop);
-      return writeAstNode(w, ast.src);
-    case 'ring':
-      w.u8(FXSL_OP.ring);
       return writeAstNode(w, ast.src);
     case 'and':
     case 'or':
     case 'minus': {
-      w.u8(ast.op === 'and' ? FXSL_OP.and : ast.op === 'or' ? FXSL_OP.or : FXSL_OP.minus);
+      w.u8(FXSL_OP[ast.op]);
       w.u8(FXSL_DOMAINS.indexOf(ast.domain));
       const a = writeAstNode(w, ast.a);
       if (!a.ok) return a;
       return writeAstNode(w, ast.b);
     }
-    case 'custom':
+    default:
       return invalidArgument('selector AST contains only serializable built-in operations', {
-        op: 'custom',
-        description: ast.description,
+        op: ast.op,
       });
   }
+}
+
+function writeAstNode(w: ByteWriter, ast: SelectorAst): Result<void, ModelingError> {
+  if (ast.op === 'all') {
+    w.u8(FXSL_OP.all);
+    w.u8(FXSL_DOMAINS.indexOf(ast.domain));
+    return ok(undefined);
+  }
+  if (ast.op === 'custom') {
+    return invalidArgument('selector AST contains only serializable built-in operations', {
+      op: 'custom',
+      description: ast.description,
+    });
+  }
+  return (
+    writeFaceSelectorNode(w, ast) ?? writeEdgeSelectorNode(w, ast) ?? writeCombinatorNode(w, ast)
+  );
 }
 
 /** Encode a pure-data SelectorAst and cardinality into compact FXSL v1 bytes. */
@@ -569,9 +649,25 @@ export function encodeSelectorAst(
   w.u8(FXSL_VERSION);
   if (cardinality.kind === 'nonEmpty') {
     w.u8(0);
-  } else {
-    w.u8(cardinality.kind === 'exactly' ? 1 : 2);
+  } else if (cardinality.kind === 'exactly') {
+    w.u8(1);
     w.u32(cardinality.count);
+  } else if (cardinality.kind === 'atLeast') {
+    w.u8(2);
+    w.u32(cardinality.count);
+  } else if (cardinality.kind === 'atMost') {
+    w.u8(3);
+    w.u32(cardinality.count);
+  } else {
+    if (cardinality.min > cardinality.max) {
+      return invalidArgument('cardinality range min must be <= max', {
+        min: cardinality.min,
+        max: cardinality.max,
+      });
+    }
+    w.u8(4);
+    w.u32(cardinality.min);
+    w.u32(cardinality.max);
   }
   const written = writeAstNode(w, ast);
   if (!written.ok) return written;
@@ -605,13 +701,8 @@ export function isPureSelectorAst(ast: SelectorAst): boolean {
   }
 }
 
-/** Evaluate a SelectorAst in ascending id order against an EditMesh. */
-export function evaluateSelectorAst(mesh: EditMesh, ast: SelectorAst): number[] {
+function evalFaceAttrAst(mesh: EditMesh, ast: SelectorAst): number[] | undefined {
   switch (ast.op) {
-    case 'custom':
-      return ast.evaluator(mesh);
-    case 'all':
-      return domainIds(mesh, ast.domain);
     case 'tag': {
       const t = mesh.tagIndex(ast.name, false);
       if (t < 0) return [];
@@ -624,16 +715,37 @@ export function evaluateSelectorAst(mesh: EditMesh, ast: SelectorAst): number[] 
       }
       return selected;
     }
+    case 'part': {
+      const partTag = mesh.tagIndex(`part:${ast.name}`, false);
+      const labelIdx = mesh.labelNames.indexOf(ast.name);
+      const roleIdx = mesh.roleNames.indexOf('part');
+      return mesh.faces().filter((f) => {
+        const byTag = partTag >= 0 && mesh.hasTag(f, partTag);
+        const byLabel =
+          labelIdx > 0 &&
+          roleIdx > 0 &&
+          (mesh.fLabel[f] as number) === labelIdx &&
+          (mesh.fRole[f] as number) === roleIdx;
+        return byTag || byLabel;
+      });
+    }
+    case 'role':
+      return mesh.faces().filter((f) => partRole(mesh, f) === ast.role);
     case 'createdBy': {
       const l = mesh.labelNames.indexOf(ast.label);
       if (l <= 0) return [];
       if (ast.role === undefined)
         return mesh.faces().filter((f) => (mesh.fLabel[f] as number) === l);
       const r = mesh.roleNames.indexOf(ast.role);
-      if (r < 0) return [];
-      return mesh
-        .faces()
-        .filter((f) => (mesh.fLabel[f] as number) === l && (mesh.fRole[f] as number) === r);
+      return r < 0
+        ? []
+        : mesh
+            .faces()
+            .filter((f) => (mesh.fLabel[f] as number) === l && (mesh.fRole[f] as number) === r);
+    }
+    case 'createdRole': {
+      const r = mesh.roleNames.indexOf(ast.role);
+      return r <= 0 ? [] : mesh.faces().filter((f) => (mesh.fRole[f] as number) === r);
     }
     case 'material': {
       const m = mesh.materialNames.indexOf(ast.slot);
@@ -641,10 +753,38 @@ export function evaluateSelectorAst(mesh: EditMesh, ast: SelectorAst): number[] 
     }
     case 'mirrored':
       return mesh.faces().filter((f) => ((mesh.fFlags[f] as number) & FACE_MIRRORED) !== 0);
-    case 'facing': {
+    default:
+      return undefined;
+  }
+}
+
+function evalFaceGeomAst(mesh: EditMesh, ast: SelectorAst): number[] | undefined {
+  switch (ast.op) {
+    case 'facing':
+    case 'normalCone': {
+      const direction = ast.op === 'facing' ? axisVector(ast.axis) : normalize(ast.axis);
+      if (dot(direction, direction) < 0.5) return [];
+      const limit = cos((ast.degrees * Math.PI) / 180);
+      return mesh.faces().filter((f) => {
+        const n = faceNormal(mesh, f);
+        return dot(n, n) >= 0.5 && dot(n, direction) >= limit - 1e-12;
+      });
+    }
+    case 'normalAxis': {
       const direction = axisVector(ast.axis);
       const limit = cos((ast.degrees * Math.PI) / 180);
-      return mesh.faces().filter((f) => dot(faceNormal(mesh, f), direction) >= limit - 1e-12);
+      return mesh.faces().filter((f) => {
+        const n = faceNormal(mesh, f);
+        return dot(n, n) >= 0.5 && Math.abs(dot(n, direction)) >= limit - 1e-12;
+      });
+    }
+    case 'normalBand': {
+      const direction = axisVector(ast.axis);
+      const limit = sin((ast.degrees * Math.PI) / 180);
+      return mesh.faces().filter((f) => {
+        const n = faceNormal(mesh, f);
+        return dot(n, n) >= 0.5 && Math.abs(dot(n, direction)) <= limit + 1e-12;
+      });
     }
     case 'extreme': {
       const direction = axisVector(ast.axis);
@@ -664,19 +804,80 @@ export function evaluateSelectorAst(mesh: EditMesh, ast: SelectorAst): number[] 
         p[2] <= max[2];
       return mesh.faces().filter((f) => hit(mesh, f, by, inside));
     }
-    case 'side': {
-      const { point, normal, by } = ast;
+    case 'side':
       return mesh
         .faces()
         .filter((f) =>
           hit(
             mesh,
             f,
-            by,
-            (p) => dot([p[0] - point[0], p[1] - point[1], p[2] - point[2]], normal) >= 0,
+            ast.by,
+            (p) =>
+              dot([p[0] - ast.point[0], p[1] - ast.point[1], p[2] - ast.point[2]], ast.normal) >= 0,
           ),
         );
+    case 'near': {
+      const { point, count } = ast;
+      return mesh
+        .faces()
+        .map((f) => {
+          const c = faceCentroid(mesh, f);
+          return { f, d: hypot3(c[0] - point[0], c[1] - point[1], c[2] - point[2]) };
+        })
+        .sort((a, b) => a.d - b.d || a.f - b.f)
+        .slice(0, count)
+        .map(({ f }) => f)
+        .sort((a, b) => a - b);
     }
+    case 'thin': {
+      const widths = faceThickness(mesh, ast.maxWidth);
+      return mesh.faces().filter((f) => (widths.get(f) ?? Infinity) < ast.maxWidth);
+    }
+    default:
+      return undefined;
+  }
+}
+
+function evalFaceTopoConvert(mesh: EditMesh, ast: SelectorAst): number[] | undefined {
+  switch (ast.op) {
+    case 'toEdges': {
+      const faces = new Set(evaluateSelectorAst(mesh, ast.src));
+      const out = new Set<number>();
+      for (const f of faces) {
+        for (const h of mesh.faceHalves(f)) {
+          const other = mesh.hFace[h ^ 1] as number;
+          if (ast.include === 'touching' || other === NONE || faces.has(other)) out.add(h >> 1);
+        }
+      }
+      return [...out].sort((a, b) => a - b);
+    }
+    case 'boundary': {
+      const faces = new Set(evaluateSelectorAst(mesh, ast.src));
+      return mesh
+        .edges()
+        .filter(
+          (e) =>
+            faces.has(mesh.hFace[e * 2] as number) !== faces.has(mesh.hFace[e * 2 + 1] as number),
+        );
+    }
+    case 'toVerts': {
+      const faces = new Set(evaluateSelectorAst(mesh, ast.src));
+      const out = faceVertexSet(mesh, faces);
+      if (ast.include === 'contained') {
+        for (const f of mesh.faces()) {
+          if (faces.has(f)) continue;
+          for (const v of mesh.faceVertices(f)) out.delete(v);
+        }
+      }
+      return [...out].sort((a, b) => a - b);
+    }
+    default:
+      return undefined;
+  }
+}
+
+function evalFaceTopoAst(mesh: EditMesh, ast: SelectorAst): number[] | undefined {
+  switch (ast.op) {
     case 'largest':
     case 'smallest': {
       const largest = ast.op === 'largest';
@@ -727,83 +928,50 @@ export function evaluateSelectorAst(mesh: EditMesh, ast: SelectorAst): number[] 
       }
       return [...set].sort((a, b) => a - b);
     }
-    case 'toEdges': {
-      const faces = new Set(evaluateSelectorAst(mesh, ast.src));
-      const out = new Set<number>();
-      for (const f of faces) {
-        for (const h of mesh.faceHalves(f)) {
-          const other = mesh.hFace[h ^ 1] as number;
-          if (ast.include === 'touching' || other === NONE || faces.has(other)) out.add(h >> 1);
-        }
-      }
-      return [...out].sort((a, b) => a - b);
-    }
-    case 'boundary': {
-      const faces = new Set(evaluateSelectorAst(mesh, ast.src));
-      const out: number[] = [];
-      for (const e of mesh.edges()) {
-        const a = faces.has(mesh.hFace[e * 2] as number);
-        const b = faces.has(mesh.hFace[e * 2 + 1] as number);
-        if (a !== b) out.push(e);
-      }
-      return out;
-    }
-    case 'toVerts': {
-      const faces = new Set(evaluateSelectorAst(mesh, ast.src));
-      const out = faceVertexSet(mesh, faces);
-      if (ast.include === 'contained') {
-        for (const f of mesh.faces()) {
-          if (faces.has(f)) continue;
-          for (const v of mesh.faceVertices(f)) out.delete(v);
-        }
-      }
-      return [...out].sort((a, b) => a - b);
-    }
-    case 'near': {
-      const { point, count } = ast;
-      return mesh
-        .faces()
-        .map((f) => {
-          const c = faceCentroid(mesh, f);
-          return { f, d: hypot3(c[0] - point[0], c[1] - point[1], c[2] - point[2]) };
-        })
-        .sort((a, b) => a.d - b.d || a.f - b.f)
-        .slice(0, count)
-        .map(({ f }) => f)
-        .sort((a, b) => a - b);
-    }
-    case 'thin': {
-      const widths = faceThickness(mesh, ast.maxWidth);
-      return mesh.faces().filter((f) => (widths.get(f) ?? Infinity) < ast.maxWidth);
-    }
+    default:
+      return evalFaceTopoConvert(mesh, ast);
+  }
+}
+
+function evalEdgeGeomAst(mesh: EditMesh, ast: SelectorAst): number[] | undefined {
+  switch (ast.op) {
     case 'dihedral': {
       const limit = cos((ast.degrees * Math.PI) / 180);
       return mesh.edges().filter((e) => {
         const a = mesh.hFace[e * 2] as number;
         const b = mesh.hFace[e * 2 + 1] as number;
         if (a === NONE || b === NONE) return false;
-        const cosine = dot(faceNormal(mesh, a), faceNormal(mesh, b));
+        const na = faceNormal(mesh, a);
+        const nb = faceNormal(mesh, b);
+        if (dot(na, na) < 0.5 || dot(nb, nb) < 0.5) return false;
+        const cosine = dot(na, nb);
         return ast.compare === '>' ? cosine < limit - 1e-12 : cosine > limit + 1e-12;
+      });
+    }
+    case 'sharpOrDihedral': {
+      const limit = cos((ast.degrees * Math.PI) / 180);
+      return mesh.edges().filter((e) => {
+        if (((mesh.eFlags[e] as number) & EDGE_SHARP) !== 0) return true;
+        const a = mesh.hFace[e * 2] as number;
+        const b = mesh.hFace[e * 2 + 1] as number;
+        if (a === NONE || b === NONE) return true;
+        const na = faceNormal(mesh, a);
+        const nb = faceNormal(mesh, b);
+        return dot(na, na) < 0.5 || dot(nb, nb) < 0.5 || dot(na, nb) <= limit + 1e-12;
       });
     }
     case 'meshBoundary':
       return mesh.edges().filter((e) => mesh.isBoundaryEdge(e));
-    case 'parallel': {
-      const direction = axisVector(ast.axis);
-      const limit = cos((ast.degrees * Math.PI) / 180);
-      return mesh.edges().filter((e) => {
-        const [a, b] = mesh.edgeVertices(e);
-        const d = normalize(sub(mesh.position(b), mesh.position(a)));
-        return Math.abs(dot(d, direction)) >= limit - 1e-12;
-      });
-    }
+    case 'parallel':
     case 'perpendicular': {
       const direction = axisVector(ast.axis);
-      const limit = sin((ast.degrees * Math.PI) / 180);
+      const limit = (ast.op === 'parallel' ? cos : sin)((ast.degrees * Math.PI) / 180);
       return mesh.edges().filter((e) => {
         const [a, b] = mesh.edgeVertices(e);
         const d = normalize(sub(mesh.position(b), mesh.position(a)));
-        return Math.abs(dot(d, direction)) <= limit + 1e-12;
+        return ast.op === 'parallel'
+          ? Math.abs(dot(d, direction)) >= limit - 1e-12
+          : Math.abs(dot(d, direction)) <= limit + 1e-12;
       });
     }
     case 'concave':
@@ -816,22 +984,31 @@ export function evaluateSelectorAst(mesh: EditMesh, ast: SelectorAst): number[] 
         const inward = cross(faceNormal(mesh, b), normalize(sub(q, p)));
         return dot(faceNormal(mesh, a), inward) > 1e-9;
       });
-    case 'loop': {
-      const out = new Set<number>();
-      for (const e of evaluateSelectorAst(mesh, ast.src))
-        for (const x of edgeLoop(mesh, e)) out.add(x);
-      return [...out].sort((a, b) => a - b);
-    }
-    case 'ring': {
-      const out = new Set<number>();
-      for (const e of evaluateSelectorAst(mesh, ast.src))
-        for (const x of edgeRing(mesh, e).edges) out.add(x);
-      return [...out].sort((a, b) => a - b);
-    }
     case 'sharp':
       return mesh.edges().filter((e) => ((mesh.eFlags[e] as number) & EDGE_SHARP) !== 0);
+    case 'crease':
+      return mesh.edges().filter((e) => {
+        const s = flagSharpness(mesh.eFlags[e] as number, Infinity);
+        return s >= ast.min && s <= ast.max;
+      });
     case 'seam':
       return mesh.edges().filter((e) => ((mesh.eFlags[e] as number) & EDGE_SEAM) !== 0);
+    default:
+      return undefined;
+  }
+}
+
+function evalSetOrEdgeTopoAst(mesh: EditMesh, ast: SelectorAst): number[] {
+  switch (ast.op) {
+    case 'loop':
+    case 'ring': {
+      const out = new Set<number>();
+      for (const e of evaluateSelectorAst(mesh, ast.src)) {
+        const items = ast.op === 'loop' ? edgeLoop(mesh, e) : edgeRing(mesh, e).edges;
+        for (const x of items) out.add(x);
+      }
+      return [...out].sort((a, b) => a - b);
+    }
     case 'toFaces': {
       const out = new Set<number>();
       for (const e of evaluateSelectorAst(mesh, ast.src)) {
@@ -859,7 +1036,22 @@ export function evaluateSelectorAst(mesh: EditMesh, ast: SelectorAst): number[] 
       const excluded = new Set(evaluateSelectorAst(mesh, ast.src));
       return domainIds(mesh, ast.domain).filter((id) => !excluded.has(id));
     }
+    default:
+      return [];
   }
+}
+
+/** Evaluate a SelectorAst in ascending id order against an EditMesh. */
+export function evaluateSelectorAst(mesh: EditMesh, ast: SelectorAst): number[] {
+  if (ast.op === 'custom') return ast.evaluator(mesh);
+  if (ast.op === 'all') return domainIds(mesh, ast.domain);
+  return (
+    evalFaceAttrAst(mesh, ast) ??
+    evalFaceGeomAst(mesh, ast) ??
+    evalFaceTopoAst(mesh, ast) ??
+    evalEdgeGeomAst(mesh, ast) ??
+    evalSetOrEdgeTopoAst(mesh, ast)
+  );
 }
 
 /**
@@ -978,6 +1170,24 @@ export class Selector<D extends Domain> {
     return this.withCardinality({ kind: 'atLeast', count });
   }
 
+  atMost(count: number): Selector<D> {
+    return this.withCardinality({ kind: 'atMost', count });
+  }
+
+  range(min: number, max: number): Selector<D> {
+    if (!Number.isInteger(min) || !Number.isInteger(max) || min < 0 || max < min) {
+      return new Selector(
+        this.domain,
+        this.description,
+        this.ast,
+        { kind: 'range', min, max },
+        [this],
+        badArgument('range', { min, max }, 'non-negative integers with min <= max'),
+      );
+    }
+    return this.withCardinality({ kind: 'range', min, max });
+  }
+
   largest(this: FaceSelector): FaceSelector {
     return faceSel.largest(this);
   }
@@ -1033,21 +1243,8 @@ export class Selector<D extends Domain> {
     if (invalid !== undefined) return err(invalid);
     const ids = this.evaluate(mesh);
     const c = this.cardinality;
-    if (activeLog !== undefined) {
-      if (activeLog.uses.length < MAX_SELECTOR_USES) {
-        activeLog.uses.push({
-          text: this.description,
-          domain: this.domain,
-          matched: ids.length,
-          assert: c,
-          provenance: provenanceCounts(mesh, this.domain, ids),
-          signature: signatureOf(mesh, this.domain, ids),
-        });
-      } else {
-        activeLog.truncated = true;
-      }
-    }
-    if (ids.length === 0 && (c.kind === 'nonEmpty' || c.count > 0)) {
+    recordSelectorUse(mesh, this.description, this.domain, c, ids);
+    if (ids.length === 0 && !cardinalityAllowsEmpty(c)) {
       const target = extractSelectorTargets(this.ast);
       return modelingFailure(
         'model-selection-empty',
@@ -1063,14 +1260,11 @@ export class Selector<D extends Domain> {
         },
       );
     }
-    if (
-      (c.kind === 'exactly' && ids.length !== c.count) ||
-      (c.kind === 'atLeast' && ids.length < c.count)
-    ) {
+    if (isCardinalityMismatch(c, ids.length)) {
       const target = extractSelectorTargets(this.ast);
       return modelingFailure(
         'model-selection-cardinality',
-        `selector ${this.description} matches ${c.kind === 'exactly' ? 'exactly' : 'at least'} ${c.count}`,
+        `selector ${this.description} matches ${formatCardinalityExpected(c)}`,
         {
           selector: this.description,
           domain: this.domain,
@@ -1211,9 +1405,15 @@ function domainIds(mesh: EditMesh, domain: Domain): number[] {
 }
 
 function emptySelectionHints(mesh: EditMesh, description: string): Record<string, unknown> {
+  const availableParts = mesh.tagNames
+    .filter((t) => t.startsWith('part:'))
+    .map((t) => t.slice('part:'.length));
   const out: Record<string, unknown> = {
     availableTags: [...mesh.tagNames],
     availableLabels: mesh.labelNames.slice(1),
+    availableRoles: mesh.roleNames.slice(1),
+    availableMaterials: [...mesh.materialNames],
+    ...(availableParts.length > 0 ? { availableParts } : {}),
   };
   const facing =
     /facing\(([+-][xyz])/.exec(description) ?? /extreme\(([+-][xyz])/.exec(description);
@@ -1263,12 +1463,24 @@ export const faceSel = {
   tag(name: string): FaceSelector {
     return new Selector('face', `tag('${name}')`, { op: 'tag', name });
   },
+  /** Faces belonging to logical assembly part `name` (`part:<name>` tag or `label=name, role='part'`). */
+  part(name: string): FaceSelector {
+    const error =
+      name.trim().length > 0 && ![...name].some((ch) => ch.charCodeAt(0) < 32)
+        ? undefined
+        : badArgument('part', name, 'a non-empty name without control characters');
+    return new Selector('face', `part('${name}')`, { op: 'part', name }, undefined, [], error);
+  },
   createdBy(label: string, role?: string): FaceSelector {
     return new Selector(
       'face',
       `createdBy('${label}'${role === undefined ? '' : `, '${role}'`})`,
       role === undefined ? { op: 'createdBy', label } : { op: 'createdBy', label, role },
     );
+  },
+  /** Faces created with operation role `role` regardless of creating label. */
+  createdRole(role: string): FaceSelector {
+    return new Selector('face', `createdRole('${role}')`, { op: 'createdRole', role });
   },
   material(slot: string): FaceSelector {
     return new Selector('face', `material('${slot}')`, { op: 'material', slot });
@@ -1278,16 +1490,73 @@ export const faceSel = {
   },
   /** Faces whose part role is `role` (`m.markRole`); unmarked faces are `form`. */
   role(role: PartRole): FaceSelector {
-    return new Selector('face', `role('${role}')`, {
-      op: 'custom',
-      domain: 'face',
-      description: `role('${role}')`,
-      evaluator: (mesh) => mesh.faces().filter((f) => partRole(mesh, f) === role),
-    });
+    const error = PART_ROLES.includes(role)
+      ? undefined
+      : badArgument('role', role, "'form', 'detail', or 'tool'");
+    return new Selector('face', `role('${role}')`, { op: 'role', role }, undefined, [], error);
   },
   /** Faces whose normal is within `degrees` of the axis. */
   facing(axis: SignedAxis, degrees = 1): FaceSelector {
-    return new Selector('face', `facing(${axis}, ${degrees})`, { op: 'facing', axis, degrees });
+    const error =
+      Number.isFinite(degrees) && degrees >= 0 && degrees <= 180
+        ? undefined
+        : badArgument('degrees', degrees, 'finite within [0, 180]');
+    return new Selector(
+      'face',
+      `facing(${axis}, ${degrees})`,
+      { op: 'facing', axis, degrees },
+      undefined,
+      [],
+      error,
+    );
+  },
+  /** Faces whose normal is within `degrees` of arbitrary non-zero direction `axis`. */
+  normalCone(axis: Tuple3, degrees = 15): FaceSelector {
+    const len = hypot3(axis[0], axis[1], axis[2]);
+    const error =
+      !axis.every(Number.isFinite) || len <= 1e-12
+        ? badArgument('axis', axis, 'a finite non-zero direction vector')
+        : !Number.isFinite(degrees) || degrees < 0 || degrees > 180
+          ? badArgument('degrees', degrees, 'finite within [0, 180]')
+          : undefined;
+    return new Selector(
+      'face',
+      `normalCone([${axis}], ${degrees})`,
+      { op: 'normalCone', axis: [axis[0], axis[1], axis[2]], degrees },
+      undefined,
+      [],
+      error,
+    );
+  },
+  /** Faces with `|dot(n, axis)| >= cos(degrees)` (used by `FaceDir` `'vertical'`). */
+  normalAxis(axis: Axis, degrees = 15): FaceSelector {
+    const error =
+      Number.isFinite(degrees) && degrees >= 0 && degrees <= 180
+        ? undefined
+        : badArgument('degrees', degrees, 'finite within [0, 180]');
+    return new Selector(
+      'face',
+      `normalAxis(${axis}, ${degrees})`,
+      { op: 'normalAxis', axis, degrees },
+      undefined,
+      [],
+      error,
+    );
+  },
+  /** Faces with `|dot(n, axis)| <= sin(degrees)` (used by `FaceDir` `'sides'`). */
+  normalBand(axis: Axis, degrees = 15): FaceSelector {
+    const error =
+      Number.isFinite(degrees) && degrees >= 0 && degrees <= 180
+        ? undefined
+        : badArgument('degrees', degrees, 'finite within [0, 180]');
+    return new Selector(
+      'face',
+      `normalBand(${axis}, ${degrees})`,
+      { op: 'normalBand', axis, degrees },
+      undefined,
+      [],
+      error,
+    );
   },
   /** Faces whose centroid is farthest along the axis (ties within 1e-9 m are kept). */
   extreme(axis: SignedAxis): FaceSelector {
@@ -1528,6 +1797,36 @@ export const edgeSel = {
     });
   },
   /** Edges marked as UV seams (`markSeam`). */
+  /** Edges marked `EDGE_SHARP`, on a mesh boundary, or with dihedral angle >= `degrees`. */
+  sharpOrDihedral(degrees: number): EdgeSelector {
+    const error =
+      Number.isFinite(degrees) && degrees >= 0 && degrees <= 180
+        ? undefined
+        : badArgument('degrees', degrees, 'finite within [0, 180]');
+    return new Selector(
+      'edge',
+      `sharpOrDihedral(${degrees})`,
+      { op: 'sharpOrDihedral', degrees },
+      undefined,
+      [],
+      error,
+    );
+  },
+  /** Edges whose crease sharpness lies within `[min, max]` (finite `[0.25, 9.75]` or `Infinity`). */
+  crease(min: number, max = Infinity): EdgeSelector {
+    const error =
+      Number.isNaN(min) || Number.isNaN(max) || min < 0 || max < 0 || min > max
+        ? badArgument('crease', { min, max }, 'non-NaN bounds >= 0 with min <= max')
+        : undefined;
+    return new Selector(
+      'edge',
+      `crease(${min}, ${max})`,
+      { op: 'crease', min, max },
+      undefined,
+      [],
+      error,
+    );
+  },
   seam(): EdgeSelector {
     return new Selector('edge', 'seam()', { op: 'seam' });
   },
@@ -1781,6 +2080,7 @@ function hiddenFaces(mesh: EditMesh): number[] {
 
 export interface SelectorTargetSummary {
   readonly tags?: readonly string[];
+  readonly parts?: readonly string[];
   readonly labels?: readonly string[];
   readonly roles?: readonly string[];
   readonly materials?: readonly string[];
@@ -1798,32 +2098,104 @@ export interface SelectionCandidateDiagnostic {
 
 const MAX_DIAGNOSTIC_CANDIDATES = 16;
 
+function recordSelectorUse(
+  mesh: EditMesh,
+  text: string,
+  domain: Domain,
+  assert: Cardinality,
+  ids: readonly number[],
+): void {
+  if (activeLog === undefined) return;
+  if (activeLog.uses.length >= MAX_SELECTOR_USES) {
+    activeLog.truncated = true;
+    return;
+  }
+  activeLog.uses.push({
+    text,
+    domain,
+    matched: ids.length,
+    assert,
+    provenance: provenanceCounts(mesh, domain, ids),
+    signature: signatureOf(mesh, domain, ids),
+  });
+}
+
+function cardinalityAllowsEmpty(c: Cardinality): boolean {
+  return (
+    c.kind === 'atMost' ||
+    (c.kind === 'exactly' && c.count === 0) ||
+    (c.kind === 'atLeast' && c.count === 0) ||
+    (c.kind === 'range' && c.min === 0)
+  );
+}
+
+function isCardinalityMismatch(c: Cardinality, count: number): boolean {
+  if (c.kind === 'exactly') return count !== c.count;
+  if (c.kind === 'atLeast') return count < c.count;
+  if (c.kind === 'atMost') return count > c.count;
+  if (c.kind === 'range') return count < c.min || count > c.max;
+  return false;
+}
+
+function formatCardinalityExpected(c: Cardinality): string {
+  if (c.kind === 'exactly') return `exactly ${c.count}`;
+  if (c.kind === 'atLeast') return `at least ${c.count}`;
+  if (c.kind === 'atMost') return `at most ${c.count}`;
+  if (c.kind === 'range') return `between ${c.min} and ${c.max}`;
+  return 'at least 1';
+}
+
+function recordNodeTarget(
+  rec: Record<string, unknown>,
+  tags: Set<string>,
+  parts: Set<string>,
+  labels: Set<string>,
+  roles: Set<string>,
+  materials: Set<string>,
+): void {
+  const op = rec.op;
+  if (op === 'tag' && typeof rec.name === 'string') tags.add(rec.name);
+  else if (op === 'part' && typeof rec.name === 'string') parts.add(rec.name);
+  else if (op === 'createdBy') {
+    if (typeof rec.label === 'string' && rec.label.length > 0) labels.add(rec.label);
+    if (typeof rec.role === 'string' && rec.role.length > 0) roles.add(rec.role);
+  } else if ((op === 'role' || op === 'createdRole') && typeof rec.role === 'string') {
+    roles.add(rec.role);
+  } else if (op === 'material' && typeof rec.slot === 'string') {
+    materials.add(rec.slot);
+  }
+}
+
 export function extractSelectorTargets(
   ast: SelectorAst | undefined,
 ): SelectorTargetSummary | undefined {
   if (ast === undefined) return undefined;
   const tags = new Set<string>();
+  const parts = new Set<string>();
   const labels = new Set<string>();
   const roles = new Set<string>();
   const materials = new Set<string>();
   const visit = (node: SelectorAst | undefined): void => {
     if (node === undefined || typeof node !== 'object') return;
     const rec = node as unknown as Record<string, unknown>;
-    const op = rec.op;
-    if (op === 'tag' && typeof rec.name === 'string') tags.add(rec.name);
-    else if (op === 'label' && typeof rec.name === 'string') labels.add(rec.name);
-    else if (op === 'role' && typeof rec.name === 'string') roles.add(rec.name);
-    else if (op === 'material' && typeof rec.name === 'string') materials.add(rec.name);
+    recordNodeTarget(rec, tags, parts, labels, roles, materials);
     if (typeof rec.a === 'object' && rec.a !== null) visit(rec.a as SelectorAst);
     if (typeof rec.b === 'object' && rec.b !== null) visit(rec.b as SelectorAst);
     if (typeof rec.src === 'object' && rec.src !== null) visit(rec.src as SelectorAst);
   };
   visit(ast);
-  if (tags.size === 0 && labels.size === 0 && roles.size === 0 && materials.size === 0) {
+  if (
+    tags.size === 0 &&
+    parts.size === 0 &&
+    labels.size === 0 &&
+    roles.size === 0 &&
+    materials.size === 0
+  ) {
     return undefined;
   }
   return {
     ...(tags.size > 0 ? { tags: [...tags] } : {}),
+    ...(parts.size > 0 ? { parts: [...parts] } : {}),
     ...(labels.size > 0 ? { labels: [...labels] } : {}),
     ...(roles.size > 0 ? { roles: [...roles] } : {}),
     ...(materials.size > 0 ? { materials: [...materials] } : {}),

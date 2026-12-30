@@ -163,7 +163,7 @@ describe('engine startup configuration', () => {
         settings: {
           rendering: {
             renderPath: 'forward',
-            atmosphereLutModel: 'ue5-desktop',
+            atmosphereLutModel: 'desktop-lut',
             outputContract: 'standard-output-v2',
             subsurfaceQuality: 'low',
             volumetricFog: { quality: 'low', depth: 48, tileSize: 16 },
@@ -175,7 +175,7 @@ describe('engine startup configuration', () => {
     ).unwrap();
     expect(startup.rendering.profile).toMatchObject({
       renderPath: 'forward',
-      atmosphereLutModel: 'ue5-desktop',
+      atmosphereLutModel: 'desktop-lut',
       outputContract: 'standard-output-v2',
       subsurfaceQuality: 'low',
       volumetricFog: { quality: 'low', depth: 48, tileSize: 16 },
@@ -375,7 +375,7 @@ describe('engine startup configuration', () => {
     expect(definition.deviceProfiles[0].defaults.groups.reflections).toBe('medium');
   });
 
-  it('toggles globalIllumination between lumen-hwrt and off without breaking QUALITY_LEVELS presets', async () => {
+  it('toggles globalIllumination between dynamic-gi and off without breaking QUALITY_LEVELS presets', async () => {
     expect(QUALITY_LEVELS).toEqual(['low', 'medium', 'high', 'epic', 'cinematic']);
     expect(GLOBAL_ILLUMINATION_QUALITY_LEVELS).toEqual([
       'off',
@@ -394,7 +394,7 @@ describe('engine startup configuration', () => {
           renderPath: 'deferred' as const,
           pbr: true,
           gi: {
-            mode: 'lumen-hwrt' as const,
+            mode: 'dynamic-gi' as const,
             gather: 'screen-probe' as const,
             raysPerProbe: 2 as const,
           },
@@ -407,7 +407,7 @@ describe('engine startup configuration', () => {
       runtime: 'browser',
     }).unwrap();
     expect(initial.rendering.profile.gi).toMatchObject({
-      mode: 'lumen-hwrt',
+      mode: 'dynamic-gi',
       gather: 'screen-probe',
       raysPerProbe: 2,
     });
@@ -449,13 +449,13 @@ describe('engine startup configuration', () => {
     ).unwrap();
     expect(onPlan.effectiveGroups.globalIllumination).toBe('high');
     expect(onPlan.rendering.profile.gi).toMatchObject({
-      mode: 'lumen-hwrt',
+      mode: 'dynamic-gi',
       gather: 'screen-probe',
       raysPerProbe: 2,
     });
     expect(appliedProfiles).toEqual([
       { mode: 'off' },
-      expect.objectContaining({ mode: 'lumen-hwrt', gather: 'screen-probe', raysPerProbe: 2 }),
+      expect.objectContaining({ mode: 'dynamic-gi', gather: 'screen-probe', raysPerProbe: 2 }),
     ]);
 
     const capped = resolveEngineStartup(

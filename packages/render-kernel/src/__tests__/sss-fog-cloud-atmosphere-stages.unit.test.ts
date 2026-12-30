@@ -1,5 +1,4 @@
 import { World } from '@forgeax/engine-ecs';
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
 import {
   ANALYTIC_FOG_1X_WGSL,
   ANALYTIC_FOG_BLEND_STATE,
@@ -16,11 +15,12 @@ import {
   ANALYTIC_FOG_REVERSE_Z_LINEAR_DEPTH_WGSL as KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL,
   linearizeAnalyticFogReverseZDepth as linearizeReverseZDepth,
   packAnalyticFogViewUniform,
-} from '@forgeax/engine-shader/srp-atmosphere-sky';
+} from '@forgeax/engine-shader/feature-atmosphere-sky';
 import {
   SUBSURFACE_DIFFUSION_COMPACT_WGSL,
   SUBSURFACE_DIFFUSION_WGSL,
-} from '@forgeax/engine-shader/srp-sss';
+} from '@forgeax/engine-shader/feature-sss';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import {
   type EcsAmbientOcclusionInput,
@@ -334,12 +334,12 @@ describe('Stream B3: Subsurface Scattering (E-P0-8)', () => {
     expect(sss.featureName).toBe(SUBSURFACE_SCATTER_FEATURE_NAME);
     expect(sss.feature.after).toContain('baked-field');
     expect(sss.feature.after).toContain('kernel.baked-field');
-    expect(sss.feature.after).toContain('lumen-hwrt');
+    expect(sss.feature.after).toContain('dynamic-gi');
     expect(sss.feature.before).not.toContain('baked-field');
-    expect(sss.feature.before).not.toContain('lumen-hwrt');
+    expect(sss.feature.before).not.toContain('dynamic-gi');
     expect(sss.feature.before).toEqual(
       expect.arrayContaining([
-        'kernel.tsr.opaque',
+        'kernel.temporalUpscaler.opaque',
         'kernel.ssr',
         'kernel.opaque-fog',
         'kernel.volumetric-cloud',
@@ -670,7 +670,7 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
       ]),
     );
     expect(noComputeFog.feature.before).toEqual(
-      expect.arrayContaining(['kernel.depth-of-field', 'kernel.taa', 'kernel.tsr']),
+      expect.arrayContaining(['kernel.depth-of-field', 'kernel.taa', 'kernel.temporalUpscaler']),
     );
     expect(buffers.filter((b) => (b.usage & GPU_BUF_STORAGE) !== 0)).toHaveLength(0);
 
@@ -756,7 +756,7 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
     fog.dispose();
   });
 
-  it('EcsAutowireSync installs volumetric fog at after-transparent and routes AO through pre-opaque HDRP AO', () => {
+  it('EcsAutowireSync installs volumetric fog at after-transparent and routes AO through pre-opaque Screen AO', () => {
     const world = new World();
     world
       .spawn({
@@ -799,7 +799,7 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
           setLightFunctionAtlas: () => {},
         } as never);
       },
-      enableLumenHwrt: () => ok({} as never),
+      enableDynamicGi: () => ok({} as never),
       setFeatureEnabled: () => true,
     };
 
@@ -827,7 +827,7 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
       enableSsr: () => ok({} as never),
       enableTaa: () => ok({} as never),
       enableSmaa: () => ok({} as never),
-      enableLumenHwrt: () => ok({} as never),
+      enableDynamicGi: () => ok({} as never),
       setFeatureEnabled: () => true,
       enableVolumetricFog(opts) {
         return ok({
@@ -906,7 +906,7 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
           setLightFunctionAtlas: () => {},
         } as never);
       },
-      enableLumenHwrt: () => ok({} as never),
+      enableDynamicGi: () => ok({} as never),
       setFeatureEnabled: () => true,
     };
 
@@ -1031,8 +1031,8 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
     atmo.dispose();
   });
 
-  it('runs LUTs pre-opaque and sky background post-opaque by default (UE 5.8.1), preserves opt-in pre-opaque background, publishes atmosphereCloudSources, and uses rgba16float on WebGL2', () => {
-    // 1. Default compute path (UE 5.8.1): compute LUTs pre-opaque; sky background + aerial composition post-opaque.
+  it('runs LUTs pre-opaque and sky background post-opaque by default, preserves opt-in pre-opaque background, publishes atmosphereCloudSources, and uses rgba16float on WebGL2', () => {
+    // 1. Default compute path: compute LUTs pre-opaque; sky background + aerial composition post-opaque.
     const computeMock = createMockAssets();
     const atmoCompute = createAtmosphereSkyKernelFeature(computeMock.assets, {
       supportsCompute: true,
@@ -1041,7 +1041,7 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
     expect(hasPreOpaqueAtmosphereBackground([atmoCompute.feature])).toBe(false);
     expect(atmoCompute.aerialFeature?.stage).toBe('after-opaque');
     expect(atmoCompute.aerialFeature?.after).toEqual(
-      expect.arrayContaining(['kernel.ssr', 'kernel.opaque-fog', 'lumen-hwrt']),
+      expect.arrayContaining(['kernel.ssr', 'kernel.opaque-fog', 'dynamic-gi']),
     );
     expect(atmoCompute.aerialFeature?.before).toEqual(
       expect.arrayContaining(['kernel.volumetric-cloud', 'kernel.water-advanced']),

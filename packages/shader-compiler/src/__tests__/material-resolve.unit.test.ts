@@ -54,7 +54,7 @@ describe('MaterialAsset flat resolution (D12)', () => {
     }
   });
 
-  it('rejects unknown values, type mismatches, and legacy parent chains explicitly', () => {
+  it('rejects unknown values, type mismatches, and resolves valid parent inheritance', () => {
     const unknown = resolveMaterialAsset('leaf', {
       leaf: { ...root, values: { ...root.values, missing: 1 } },
     });
@@ -67,11 +67,20 @@ describe('MaterialAsset flat resolution (D12)', () => {
     expect(mismatch.ok).toBe(false);
     if (!mismatch.ok) expect(mismatch.error.code).toBe('material-value-type-mismatch');
 
-    const legacyParent = resolveMaterialAsset('leaf', {
+    const child = resolveMaterialAsset('leaf', {
       root,
-      leaf: { kind: 'material', parent: guid('root') } as unknown as MaterialAsset,
+      leaf: {
+        kind: 'material',
+        parent: guid('root'),
+        staticSwitches: { clearcoat: true },
+        values: { roughness: 0.2 },
+      },
     });
-    expect(legacyParent.ok).toBe(false);
-    if (!legacyParent.ok) expect(legacyParent.error.code).toBe('material-parent-unsupported');
+    expect(child.ok).toBe(true);
+    if (child.ok) {
+      expect(child.value.chain).toEqual(['root', 'leaf']);
+      expect(child.value.asset.values).toEqual({ baseColor: [1, 1, 1, 1], roughness: 0.2 });
+      expect(child.value.asset.staticSwitches).toEqual({ clearcoat: true });
+    }
   });
 });

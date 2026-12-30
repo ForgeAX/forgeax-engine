@@ -28,5 +28,5 @@ fn fb_sample_dir_cascade(cascade_idx: u32, world_pos: vec3<f32>, geom_n: vec3<f3
     let r1 = vec3<f32>(m_sh[0].y, m_sh[1].y, m_sh[2].y);
     grad = directionalReceiverGradient(r0, r1, geom_n, nz_sh, scales);
   }
-__FX_DIR_FILTER__
+SHADOW_FB_DIR_FILTER_BODY
 }

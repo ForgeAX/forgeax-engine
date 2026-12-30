@@ -1,9 +1,11 @@
-__FX_TPL_0__
-const GUARD_BAND: f32 = __FX_TPL_1__;
+#ifndef LENS_FLARE_CONSTANTS
+const GUARD_BAND: f32 = 1.25;
+const LENS_FLARE_GHOST_COUNT: u32 = 8u;
+#endif
 struct Params {
   control: vec4<f32>,
   tint: vec4<f32>,
-  ghosts: array<vec4<f32>, __FX_TPL_2__>,
+  ghosts: array<vec4<f32>, LENS_FLARE_GHOST_COUNT>,
 };
 @group(1) @binding(2) var<uniform> params: Params;
 fn disc_mask(x: vec2<f32>) -> f32 {
@@ -28,7 +30,7 @@ fn ghost_radiance(uv: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(0.0);
   }
   var flare = vec3<f32>(0.0);
-  for (var i = 0u; i < __FX_TPL_3__u; i += 1u) {
+  for (var i = 0u; i < LENS_FLARE_GHOST_COUNT; i += 1u) {
     let ghost = params.ghosts[i];
     if (abs(ghost.w) < 1e-4) {
       continue;

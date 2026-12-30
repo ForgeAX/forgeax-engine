@@ -12,10 +12,10 @@ import {
   type ClusterLodAssetTables,
   type ClusterLodGpuBatchReadback,
   evaluateClusterLodHierarchyFilterCpu,
-  extractFrustumPlanes,
   packClusterLodHzbUniform,
   packClusterLodSelectUniform,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/feature-cluster-lod';
+import { extractFrustumPlanes } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';

@@ -173,7 +173,7 @@ const lutHandle = workloadKind === 'positive-lut'
   : undefined;
 const lutSourceKey = lutCatalogEntry.sourceKey;
 const workloadExposure = workloadKind === 'auto'
-  ? { kind: 'auto' as const, fallback: 1, compensationEv: 0, rangeEv: [-8, 8] as const, rates: [3, 1] as const }
+  ? { kind: 'auto' as const, fallback: 1, compensationEv: 0, minBrightness: -8, maxBrightness: 8, rates: [3, 1] as const }
   : { kind: 'manual' as const, multiplier: manualExposureMultiplier };
 
 // The upper row is a sharp, stationary reference. The lower row is the same

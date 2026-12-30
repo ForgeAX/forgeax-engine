@@ -99,7 +99,7 @@ describe('material color-space contract', () => {
     expect(runtime.uvScale).toEqual([0.5, 0.25]);
   });
 
-  it('converts Kelvin color temperature to UE 5.9 Planckian linear BT.709 RGB', () => {
+  it('converts Kelvin color temperature to Planckian linear BT.709 RGB', () => {
     const d65 = kelvinToLinearRgb(6500);
     expect(d65[0]).toBeCloseTo(1.0, 1);
     expect(d65[1]).toBeCloseTo(1.0, 1);

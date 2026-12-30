@@ -318,6 +318,18 @@ pub fn aligned_to(
     out
 }
 
+/// Explicit Catmull-Rom knot parametrization strategy.
+///
+/// - `Uniform`: classic evenly spaced knots (`alpha = 0`); fast, may overshoot or form cusps on
+///   non-uniform control point spacing.
+/// - `Centripetal`: Barry-Goldman centripetal knots (`alpha = 0.5`); guarantees no cusps or
+///   self-loops within a span on non-uniform control point spacing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatmullRomParametrization {
+    Uniform,
+    Centripetal,
+}
+
 /// Uniform Catmull-Rom interpolation between `p1` and `p2` using neighbours `p0` and `p3`.
 #[inline]
 pub fn catmull_rom_row(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f64) -> Vec3 {
@@ -332,6 +344,125 @@ pub fn catmull_rom_row(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f64) -> Vec3 {
         ),
         add(scale(p2, -2.0 * t3 + 3.0 * t2), scale(m2, t3 - t2)),
     )
+}
+
+/// Evaluate a Catmull-Rom span `[p1, p2]` at `t` in `[0, 1]` using an explicit parametrization.
+pub fn catmull_rom_point(
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    p3: Vec3,
+    t: f64,
+    parametrization: CatmullRomParametrization,
+) -> Result<Vec3, SweepPrepError> {
+    if !t.is_finite() {
+        return Err(SweepPrepError::invalid(
+            "Catmull-Rom parameter t must be finite",
+            format!("{{\"t\":{t}}}"),
+            None,
+        ));
+    }
+    match parametrization {
+        CatmullRomParametrization::Uniform => Ok(catmull_rom_row(p0, p1, p2, p3, t)),
+        CatmullRomParametrization::Centripetal => {
+            let t1 = length(sub(p1, p0)).sqrt();
+            let t2 = t1 + length(sub(p2, p1)).sqrt();
+            let t3 = t2 + length(sub(p3, p2)).sqrt();
+            if t1 == 0.0 || t2 == t1 || t3 == t2 {
+                return Err(SweepPrepError::degenerate(
+                    "consecutive Catmull-Rom control points must differ",
+                    "{}".to_string(),
+                    None,
+                ));
+            }
+            if t <= 0.0 {
+                return Ok(p1);
+            }
+            if t >= 1.0 {
+                return Ok(p2);
+            }
+            let lerp = |a: Vec3, b: Vec3, ta: f64, tb: f64, u: f64| -> Vec3 {
+                add(scale(a, (tb - u) / (tb - ta)), scale(b, (u - ta) / (tb - ta)))
+            };
+            let u = t1 + (t2 - t1) * t;
+            let a1 = lerp(p0, p1, 0.0, t1, u);
+            let a2 = lerp(p1, p2, t1, t2, u);
+            let a3 = lerp(p2, p3, t2, t3, u);
+            let b1 = lerp(a1, a2, 0.0, t2, u);
+            let b2 = lerp(a2, a3, t1, t3, u);
+            Ok(lerp(b1, b2, t1, t2, u))
+        }
+    }
+}
+
+/// Sample an open or closed 3D Catmull-Rom spline with `segments` samples per control span
+/// using an explicit parametrization strategy.
+pub fn sample_catmull_rom_points(
+    points: &[Vec3],
+    closed: bool,
+    segments: usize,
+    parametrization: CatmullRomParametrization,
+) -> Result<Vec<Vec3>, SweepPrepError> {
+    let n = points.len();
+    let min_pts = if closed { 3 } else { 2 };
+    if n < min_pts {
+        return Err(SweepPrepError::invalid(
+            format!("Catmull-Rom requires at least {min_pts} points"),
+            format!("{{\"count\":{n}}}"),
+            None,
+        ));
+    }
+    if segments < 1 {
+        return Err(SweepPrepError::invalid(
+            "segments must be >= 1",
+            format!("{{\"segments\":{segments}}}"),
+            None,
+        ));
+    }
+    let spans = if closed { n } else { n - 1 };
+    let control = |i: isize| -> Vec3 {
+        if closed {
+            let idx = ((i % (n as isize)) + (n as isize)) as usize % n;
+            return points[idx];
+        }
+        if i < 0 {
+            return sub(scale(points[0], 2.0), points[1]);
+        }
+        if i >= n as isize {
+            return sub(scale(points[n - 1], 2.0), points[n - 2]);
+        }
+        points[i as usize]
+    };
+    let mut out = Vec::with_capacity(spans * segments + usize::from(!closed));
+    for i in 0..spans {
+        let p0 = control(i as isize - 1);
+        let p1 = control(i as isize);
+        let p2 = control(i as isize + 1);
+        let p3 = control(i as isize + 2);
+        let last = if !closed && i + 1 == spans {
+            segments
+        } else {
+            segments - 1
+        };
+        for k in 0..=last {
+            let u = (k as f64) / (segments as f64);
+            out.push(catmull_rom_point(p0, p1, p2, p3, u, parametrization)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Resample closed 2D profiles onto one shared vertex count preserving every corner,
+/// reusing [`match_loops_3d`].
+pub fn match_profiles_2d(profiles: &[Vec<[f64; 2]>]) -> Vec<Vec<[f64; 2]>> {
+    let lifted: Vec<Vec<Vec3>> = profiles
+        .iter()
+        .map(|loop_pts| loop_pts.iter().map(|&[x, y]| [x, y, 0.0]).collect())
+        .collect();
+    match_loops_3d(&lifted)
+        .into_iter()
+        .map(|loop_pts| loop_pts.into_iter().map(|p| [p[0], p[1]]).collect())
+        .collect()
 }
 
 /// Signed volume of the surface joining `loops` index by index (with fan caps when open).

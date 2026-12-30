@@ -22,7 +22,7 @@ import {
   buildClusterLodStreamingRequestWgsl,
   ClusterLodStreamingResidencyManager,
   decodeGpuStreamingPageRequests,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/feature-cluster-lod';
 import { describe, expect, it } from 'vitest';
 import {
   buildClusterLod,

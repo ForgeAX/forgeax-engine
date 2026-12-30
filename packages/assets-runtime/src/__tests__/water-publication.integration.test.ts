@@ -170,7 +170,7 @@ describe('water source and Registry integration', () => {
     expect(assets.read(handle).unwrap()).toMatchObject({ lodScale: 1 });
   });
 
-  it('loads a flat composed material for a WaterBody surface slot and rejects legacy parent children', async () => {
+  it('loads a parent-derived child material for a WaterBody surface slot', async () => {
     const assets = new AssetRegistry();
     installWater(assets);
     const baseMaterial = {
@@ -179,15 +179,15 @@ describe('water source and Registry integration', () => {
       parameters: [{ name: 'roughness', type: 'f32' as const }],
       values: { roughness: 0.9 },
     };
-    const flatBody = { ...body, surfaceMaterialGuid: childMaterialGuid };
+    const childBody = { ...body, surfaceMaterialGuid: childMaterialGuid };
     publishRuntimeAssets(assets, [
       { guid: materialGuid, asset: baseMaterial },
       {
         guid: childMaterialGuid,
-        asset: { ...baseMaterial, values: { ...baseMaterial.values, roughness: 0.25 } },
-        refs: [],
+        asset: { kind: 'material' as const, parent: materialGuid, values: { roughness: 0.25 } },
+        refs: [materialGuid],
       },
-      { guid: bodyGuid, asset: flatBody, refs: [childMaterialGuid, materialGuid, zoneGuid] },
+      { guid: bodyGuid, asset: childBody, refs: [childMaterialGuid, materialGuid, zoneGuid] },
       { guid: zoneGuid, asset: zone, refs: [] },
     ]);
     onTestFinished(() => assets.dispose());

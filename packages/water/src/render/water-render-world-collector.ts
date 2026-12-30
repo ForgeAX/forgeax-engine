@@ -1,5 +1,4 @@
-// Single frame-level RenderWorld collector & unified O(1) geometry / zone-window cache for Water render syncs
-// (WaterViewExtension.cpp:403-450, 584-786; WaterZoneActor.cpp:435-451, 645-775).
+// Single frame-level RenderWorld collector & unified O(1) geometry / zone-window cache for water render syncs.
 
 import { runtimeAssetReference, runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
@@ -127,7 +126,7 @@ interface CachedBodyGeometryEntry {
   } | null;
 }
 
-/** Exact affine AABB projection (ForgeaX FBox::TransformBy center + abs-basis extent). */
+/** Exact affine AABB projection (transformed center plus absolute-basis half-extents). */
 export function projectLocalBoundsToWorld(
   mat: readonly number[],
   localMin: Vec3,

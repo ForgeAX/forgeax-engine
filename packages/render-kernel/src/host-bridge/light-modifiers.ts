@@ -1,5 +1,5 @@
 import { LIGHT_TEXTURE_RESAMPLE_RASTER_WGSL } from '@forgeax/engine-shader';
-import { halfToFloat32, type KernelStandardLightInput } from '@forgeax/engine-shader/kernel-srp';
+import { halfToFloat32, type KernelStandardLightInput } from '@forgeax/engine-shader/kernel-frame';
 import {
   deriveTextureLayout,
   type IesProfileAsset,

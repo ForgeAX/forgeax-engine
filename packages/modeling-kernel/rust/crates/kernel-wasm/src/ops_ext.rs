@@ -84,7 +84,7 @@ fn constraint_from_u8(v: u8) -> ConstraintLevel {
     }
 }
 
-fn parse_constraints(bits: u32) -> PreserveConstraints {
+pub(super) fn parse_constraints(bits: u32) -> PreserveConstraints {
     PreserveConstraints {
         boundary: constraint_from_u8((bits & 3) as u8),
         sharp: constraint_from_u8(((bits >> 2) & 3) as u8),

@@ -39,8 +39,8 @@ const bail = args.includes('--bail');
 // ── Demo registry: 12 shapes covering every passKind in passKindPolicyTable ──
 //
 // Choices match plan-strategy M4 boundary: hello-* covers the engine surface;
-// learn-render covers OpenGL parity demos; parity covers cross-pipeline (URP
-// vs HDRP) regressions. Every entry must call `pnpm --filter <pkg> smoke`.
+// learn-render covers OpenGL parity demos; parity covers cross-pipeline (forward
+// vs deferred) regressions. Every entry must call `pnpm --filter <pkg> smoke`.
 const DEMOS = [
   // Hello roster - stress engine pass shapes.
   { name: 'hello-cube', filter: '@forgeax/hello-cube' }, // forward + shadow
@@ -49,7 +49,7 @@ const DEMOS = [
   { name: 'hello-fxaa', filter: '@forgeax/hello-fxaa' }, // fxaa
   { name: 'hello-bloom', filter: '@forgeax/hello-bloom' }, // five downsample + four upsample + composite
   { name: 'hello-skin', filter: '@forgeax/hello-skin' }, // forward + skinned forward
-  { name: 'hello-hdrp-lighting', filter: '@forgeax/hello-hdrp-lighting' }, // HDRP cluster forward + point-shadow-caster
+  { name: 'hello-deferred-lighting', filter: '@forgeax/hello-deferred-lighting' }, // deferred cluster forward + point-shadow-caster
   { name: 'hello-sprite', filter: '@forgeax/hello-sprite' }, // forward sprite-split sub-pass
   { name: 'hello-multi-material', filter: '@forgeax/hello-multi-material' }, // forward per-submesh
   { name: 'hello-room', filter: '@forgeax/hello-room' }, // forward + skybox

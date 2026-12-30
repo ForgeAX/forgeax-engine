@@ -20,7 +20,40 @@ use forgeax_modeling_kernel::ops::solid_dir::{
     resolve_dir_faces, DIR_ALL, DIR_BOTTOM, DIR_FRONT,
 };
 use forgeax_modeling_kernel::ops::sweep::sweep_polyline_ext;
-use forgeax_modeling_kernel::query::solid_queries::{build_solid_render_mesh, inspect_solid};
+use forgeax_modeling_kernel::query::export_mesh::{
+    export_mesh_to_built, ExportMeshOptions, MissingUvPolicy, NormalMode, NormalShading,
+};
+use forgeax_modeling_kernel::query::solid_queries::inspect_solid;
+use std::collections::BTreeMap;
+
+fn export_built_for_mode(
+    mesh: &EditMesh,
+    output_mode: OutputMode,
+    normal_mode: u8,
+    sharp_angle_deg: f64,
+) -> forgeax_modeling_kernel::geometry::BuiltMesh {
+    let shading = match normal_mode {
+        0 => NormalShading::Flat,
+        1 => NormalShading::Smooth,
+        _ => NormalShading::Weighted {
+            bevel_borrow: None,
+            face_weight: BTreeMap::new(),
+        },
+    };
+    let opts = ExportMeshOptions {
+        normals: NormalMode {
+            shading,
+            split: None,
+            sharp_angle_deg: if normal_mode == 2 {
+                Some(sharp_angle_deg)
+            } else {
+                None
+            },
+        },
+        ..Default::default()
+    };
+    export_mesh_to_built(mesh, &opts, output_mode, MissingUvPolicy::AutoUnwrap).unwrap()
+}
 
 fn build_helmet_ring(
     y: f64,
@@ -125,8 +158,7 @@ fn single_and_mixed_material_slots_compact_contiguously() {
         // Never-assigned mesh keeps ['Default'] at slot 0.
         let mut plain = EditMesh::new();
         append_box(&mut plain, [1.0, 1.0, 1.0], [1, 1, 1], [0.0; 3], Attribution::default()).unwrap();
-        build_solid_render_mesh(&mut plain, OutputMode::Interleaved, normal_mode, 35.0).unwrap();
-        let pb = plain.last_built.as_ref().unwrap();
+        let pb = export_built_for_mode(&plain, OutputMode::Interleaved, normal_mode, 35.0);
         assert_eq!(pb.material_slots, vec!["Default"]);
         assert_eq!(pb.submeshes.len(), 1);
         assert_eq!(pb.submeshes[0].material_slot, 0);
@@ -136,8 +168,7 @@ fn single_and_mixed_material_slots_compact_contiguously() {
         append_box(&mut visor, [1.0, 1.0, 1.0], [1, 1, 1], [0.0; 3], Attribution::default()).unwrap();
         let all = resolve_dir_faces(&visor, DIR_ALL, 35.0).unwrap();
         set_material_faces(&mut visor, &all, "visor").unwrap();
-        build_solid_render_mesh(&mut visor, OutputMode::Interleaved, normal_mode, 35.0).unwrap();
-        let vb = visor.last_built.as_ref().unwrap();
+        let vb = export_built_for_mode(&visor, OutputMode::Interleaved, normal_mode, 35.0);
         assert_eq!(vb.material_slots, vec!["visor"]);
         assert_eq!(vb.submeshes.len(), 1);
         assert_eq!(vb.submeshes[0].material_slot, 0);
@@ -147,8 +178,7 @@ fn single_and_mixed_material_slots_compact_contiguously() {
         append_box(&mut mixed, [1.0, 1.0, 1.0], [1, 1, 1], [0.0; 3], Attribution::default()).unwrap();
         let front = resolve_dir_faces(&mixed, DIR_FRONT, 35.0).unwrap();
         set_material_faces(&mut mixed, &front, "visor").unwrap();
-        build_solid_render_mesh(&mut mixed, OutputMode::Interleaved, normal_mode, 35.0).unwrap();
-        let mb = mixed.last_built.as_ref().unwrap();
+        let mb = export_built_for_mode(&mixed, OutputMode::Interleaved, normal_mode, 35.0);
         assert_eq!(mb.material_slots, vec!["Default", "visor"]);
         assert_eq!(mb.submeshes.len(), 2);
         assert_eq!(mb.submeshes[0].material_slot, 0);
@@ -162,8 +192,7 @@ fn single_and_mixed_material_slots_compact_contiguously() {
         let mut merged = EditMesh::new();
         append_mesh(&mut merged, &armor, [0.0; 3], Attribution::default()).unwrap();
         append_mesh(&mut merged, &visor, [0.0; 3], Attribution::default()).unwrap();
-        build_solid_render_mesh(&mut merged, OutputMode::Interleaved, normal_mode, 35.0).unwrap();
-        let gb = merged.last_built.as_ref().unwrap();
+        let gb = export_built_for_mode(&merged, OutputMode::Interleaved, normal_mode, 35.0);
         assert_eq!(gb.material_slots, vec!["armor", "visor"]);
         assert_eq!(gb.submeshes.len(), 2);
         assert_eq!(gb.submeshes[0].material_slot, 0);

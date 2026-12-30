@@ -7,7 +7,6 @@ struct Params {
   _pad: f32,
   color: vec4<f32>,
 };
-__FX_TPL_0__
 @group(1) @binding(2) var<uniform> params: Params;
 fn grain_hash(pixel: vec2<u32>, frame: u32) -> f32 {
   var h = (pixel.x * 1597334677u) ^ (pixel.y * 3812015801u) ^ (frame * 2798796415u);

@@ -21,7 +21,7 @@ import {
   sharedShaderReceipt,
 } from '../lib/shared-build-cache.mjs';
 
-const HELP = `Build the shared app-neutral LearnOpenGL inputs for CI app shards.
+const HELP = `Build the shared app-neutral asset and shader inputs for CI app shards.
 
 Shared scope: one asset catalog and one engine built-in shader manifest. The optional
 catalog-only mode intentionally omits serialized asset payload bytes for CI app shards.
@@ -39,7 +39,7 @@ The retention/fallback policy is a charter-insufficient gap; cache is only an ac
 Options:
   --root <dir>         Repository root (default: .)
   --out <dir>          Output directory (default: shared-app-inputs)
-  --asset-root <dir>   LearnOpenGL source root
+  --asset-root <dir>   Shared CI asset source root
   --shader-root <dir>  Engine shader source root
   --shader-input-manifest <p> Reuse an explicitly verified shader producer output
   --catalog-only       Emit catalog metadata without serialized asset payload bytes
@@ -116,7 +116,7 @@ delete process.env.FORGEAX_SHARED_APP_INPUTS_MANIFEST;
 
 // Asset cooking and source publication share a transport receipt. Engine
 // variants are specialized by the renderer after this input is delivered.
-const engineEntries = { pointShadows: false, hdrpSsao: true };
+const engineEntries = { pointShadows: false, screenSsao: true };
 const shaderInputFingerprint = sharedShaderInputFingerprint(root, {
   ...engineEntries,
   publication: 'source',

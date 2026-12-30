@@ -45,7 +45,7 @@ test('keeps missing coverage fail-closed for invalid or incomplete reports', () 
 test('rejects a report whose captured pipeline projection is not schema-valid', () => {
   const invalid = {
     ...validReport,
-    attachmentEvidence: { capturedPipelineIds: ['urp'] },
+    attachmentEvidence: { capturedPipelineIds: ['invalid-pipeline'] },
   };
   assert.deepEqual(
     collectMissingPipelineIds({

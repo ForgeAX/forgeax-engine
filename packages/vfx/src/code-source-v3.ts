@@ -74,7 +74,7 @@ export interface ParticleWaterGridEmissionSource {
     readonly accelerationMPerSec2: readonly [number, number, number];
     readonly lifetimeSeconds: number;
     readonly initialSizeRangeM: readonly [number, number];
-    /** Retained independently from the initial-size range; 1 is UE's serialized 100%. */
+    /** Retained independently from the initial-size range; 1 represents 100% scale. */
     readonly uniformSizeMultiplier: number;
     readonly alphaCurveSamples: readonly number[];
     readonly sizeCurveSamples: readonly number[];
@@ -112,7 +112,7 @@ export interface ParticleRendererSourceV3Base {
   readonly attributes?: ParticleRendererSemanticMap;
   /** Names must match the cooked MaterialShaderArtifact particleInputs declaration. */
   readonly materialInputs?: readonly string[];
-  /** Opt-in R8 Niagara translucent-water sphere material contract. */
+  /** Opt-in translucent-water particle sphere material contract. */
   readonly shading?: { readonly kind: 'translucent-water-sphere' };
 }
 

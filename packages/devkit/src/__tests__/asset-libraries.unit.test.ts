@@ -3,6 +3,10 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolveAssetLibraries } from '../asset-libraries.js';
+import {
+  isExcludedOptionalEngineContentPath,
+  projectDemandsOptionalWaterContent,
+} from '../project-source-scan.js';
 
 const roots: string[] = [];
 
@@ -96,5 +100,61 @@ describe('SDK manifest asset library discovery (D42)', () => {
         detail: { specifier: '@forgeax/engine/content', package: '@forgeax/engine' },
       },
     });
+  });
+
+  it('excludes optional EngineContent water/* packs when water is unused and keeps them when demanded', async () => {
+    const projectRoot = await makeTempProject();
+    const contentRoot = resolve(projectRoot, 'content/assets');
+    await mkdir(resolve(projectRoot, 'assets'), { recursive: true });
+    await writeFile(resolve(projectRoot, 'assets/scene.pack.ts'), 'export const empty = true;\n');
+
+    const baseFacts = {
+      root: projectRoot,
+      assetLibraries: [{ specifier: '@forgeax/engine/content', root: contentRoot }],
+    };
+    expect(projectDemandsOptionalWaterContent(baseFacts)).toBe(false);
+    expect(
+      isExcludedOptionalEngineContentPath(
+        baseFacts,
+        resolve(contentRoot, 'water/materials.pack.ts'),
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      isExcludedOptionalEngineContentPath(
+        baseFacts,
+        resolve(contentRoot, 'materials.pack.ts'),
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      isExcludedOptionalEngineContentPath(
+        baseFacts,
+        resolve(contentRoot, 'water/materials.pack.ts'),
+        true,
+      ),
+    ).toBe(false);
+
+    const explicitWaterFacts = {
+      root: projectRoot,
+      assetLibraries: [
+        { specifier: '@forgeax/engine/content', root: contentRoot },
+        { specifier: '@forgeax/engine/content/full', root: contentRoot },
+      ],
+    };
+    expect(projectDemandsOptionalWaterContent(explicitWaterFacts)).toBe(true);
+    expect(
+      isExcludedOptionalEngineContentPath(
+        explicitWaterFacts,
+        resolve(contentRoot, 'water/materials.pack.ts'),
+        false,
+      ),
+    ).toBe(false);
+
+    await writeFile(
+      resolve(projectRoot, 'assets/lake.pack.ts'),
+      "import { waterScenePlugin } from '@forgeax/engine/water'; export const p = waterScenePlugin;\n",
+    );
+    expect(projectDemandsOptionalWaterContent(baseFacts)).toBe(true);
   });
 });

@@ -1,5 +1,5 @@
 #define_import_path forgeax_view::volume_integrate_3d
-// UE 5.9 VolumetricFog FinalIntegrationCS equivalent:
+// VolumetricFog FinalIntegrationCS equivalent:
 // Marches front-to-back along Z through the 3D scattered radiance volume with analytical
 // Beer-Lambert step integration, writing cumulative (inscatter.rgb, transmittance) into
 // the 3D IntegratedLightScattering texture consumed by opaque composite, SLW, and translucents.

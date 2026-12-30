@@ -13,6 +13,7 @@
     "loadingDescription": "Reading the selected Engine target.",
     "loadErrorDescription": "Could not load the scene hierarchy. See the error notice for details.",
     "filterByType": "Filter by type",
+    "showInternalEcs": "Show Internal ECS",
     "clearFilters": "Clear filters",
     "displaySettings": "Display settings",
     "searchPlaceholder": "Search name/type",

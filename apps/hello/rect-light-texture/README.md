@@ -16,7 +16,7 @@ shows the same texture; the light itself does not draw its surface.
 The light's texture u follows its local +X and v its local -Y, so the image's
 top row is the panel's top edge. Diffuse receivers see the texture's mean over
 the whole panel footprint (coarse mip), while glossy reflections resolve its
-detail (fine mip), as in Unreal's rect-light SourceTexture.
+detail (fine mip) via roughness-coupled mipmap filtering.
 
 ## Source gallery
 

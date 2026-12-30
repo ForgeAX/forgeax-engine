@@ -125,40 +125,18 @@ surfaces of an orthographic cube. Unused atlas cells remain background. The
 same ordinary GPU material renders these modes, without CPU flattening or a
 second texture resource. Non-volume textures reject atlas and volume modes.
 
-## Unreal TextureEditor source review
+## Texture viewer behavior and scope
 
-Reference: knowledge-base `unreal-engine`, commit
-`71fe36aac5a8df5ccd66c763ffc902b29b6a9c43` (manifest label UE 5.8.1).
-The sparse checkout lacked the editor blobs and its origin returned 404.
-Files were recovered from the already documented Arkfall mirror at
-`546b25d9e1eead201ec92ae6580cd471abec39ea`; every file below has the **same Git
-blob** as the original pinned tree. This is a review of those exact sources,
-not an inference from screenshots or the mirror's version label. No Epic
-source is redistributed in this change.
-
-| Source under `Engine/` | Original and recovered blob |
+| Area | ForgeAX decision |
 | --- | --- |
-| `Source/Editor/TextureEditor/Private/Models/TextureEditorCommands.cpp` | `478d346a45df4bd71ed20d7243af442331840a6e` |
-| `Source/Editor/TextureEditor/Private/Models/TextureEditorViewportClient.cpp` | `143947d828a95ee2422bb1a6ffbebae0571a05c0` |
-| `Source/Editor/TextureEditor/Private/TextureEditorToolkit.cpp` | `bbfedc4fb614da2afcd8d159987dd5ee2dfba7c0` |
-| `Source/Editor/TextureEditor/Private/Widgets/STextureEditorViewport.cpp` | `308969595e0eb32e0cea63198b1f7427215ce929` |
-| `Source/Editor/TextureEditor/Classes/TextureEditorSettings.h` | `34e0a5dbd85fd24ea3e2d90a4d51105da20b547e` |
-| `Shaders/Private/SimpleElementTexture2DPreviewPixelShader.usf` | `6e0714619dee4fe0ec9682a72ab871460830ac41` |
-| `Shaders/Private/SimpleElementColorChannelMaskPixelShader.usf` | `58e698ce915ae83426972617c5b7778f4a4965ba` |
-| `Shaders/Private/CubemapCommon.ush` | `c4b4b73cba8d4c204d5812d9fe896f7f3229ebf2` |
-
-### Behavior and fit
-
-| UE behavior and source authority | ForgeAX decision |
-| --- | --- |
-| Commands declares independent R/G/B/A toggles. Toolkit `GetColourChannelBlendMode` automatically desaturates a single selected color channel. The preview shader applies channel weights before display gamma. | Independent RGBA buttons; a single color channel or alpha alone is grayscale. RGB with alpha enabled composites over the selected background. All channels off is black. Changes affect the preview only. |
-| Toolkit `GetMipLevel` returns a fixed level or -1 for automatic selection; the 2D shader uses explicit `SampleLevel` for fixed levels. `GetUseSpecifiedMip` disables selection for a one-level texture. | Explicit selection from the real `TextureAsset.mips` chain; dimensions derived by the Types layout owner. Generated mips are produced by Renderer. No CPU resize substitutes for a mip. One-level controls are disabled. |
-| Settings and commands define Fit, Fill, natural 100%, custom zoom, checker/checker-fill/solid backgrounds, optional border and default/point sampling. Viewport owns centering, scrollbars and drag interaction. | Fit, 100%, wheel zoom, drag pan, nearest/linear sampling, checker/black/white backgrounds. Fill, configurable checker colors and an independent border preference are omitted as presentation refinements. |
-| Viewport multiplies HDR color by `2^ExposureBias`. Toolkit QuickInfo shows source/displayed dimensions, format, mip count, memory and alpha facts. | Exposure in stops; bound dimensions, format, color space, mip count and source byte count. Source bytes are labelled KiB and are not claimed as resident GPU memory. |
-| Viewport selects cubemap-specific sampling, 2D long-lat unwrap or 3D orientation, and explicit DDS-order faces +X/-X/+Y/-Y/+Z/-Z. | `EquirectAsset` opens in an environment view. It also offers source panorama, six-face cross and individual faces. Direction-to-source UV uses Renderer shader's existing `sampleSphericalMap`, preserving Skybox orientation. |
-| Toolkit offers array layer/slice selection. Viewport selects 2D-array or volume sampling and volume trace versus depth slices. | Existing `2d-array` layers and `3d` depth slices are inspected at their actual selected mip. Volume ray marching is omitted: it introduces transfer/opacity policy beyond texture slice inspection. |
-| The shader handles normal-map decode, grayscale replication, virtual textures and UDIM page-table sampling; Toolkit exposes platform compression, streaming/LOD, reimport and recompression. | View remains read-only. It shows sampled stored channels without inventing normal-map semantics. Import/compression belongs to asset producers. Virtual texture/UDIM and platform-specific editing do not map to the current public sampled texture contract. |
-| Render-target and cube-array UTexture subclasses share UE's editor. | ForgeAX has no public catalogued CubeTextureAsset: it was replaced by EquirectAsset. Runtime RenderTargets and internal IBL cubes are not misrepresented as editable source assets. |
+| Channels & alpha | Independent RGBA buttons; a single color channel or alpha alone is grayscale. RGB with alpha enabled composites over the selected background. All channels off is black. Changes affect the preview only. |
+| Mip selection | Explicit selection from the real `TextureAsset.mips` chain; dimensions derived by the Types layout owner. Generated mips are produced by Renderer. No CPU resize substitutes for a mip. One-level controls are disabled. |
+| Viewport & sampling | Fit, 100%, wheel zoom, drag pan, nearest/linear sampling, checker/black/white backgrounds. Fill, configurable checker colors and an independent border preference are omitted as presentation refinements. |
+| Exposure & telemetry | Exposure in stops; bound dimensions, format, color space, mip count and source byte count. Source bytes are labelled KiB and are not claimed as resident GPU memory. |
+| Environment views | `EquirectAsset` opens in an environment view. It also offers source panorama, six-face cross and individual faces. Direction-to-source UV uses Renderer shader's existing `sampleSphericalMap`, preserving Skybox orientation. |
+| Array & volume slices | Existing `2d-array` layers and `3d` depth slices are inspected at their actual selected mip. Volume ray marching is omitted: it introduces transfer/opacity policy beyond texture slice inspection. |
+| Read-only boundary | View remains read-only. It shows sampled stored channels without inventing normal-map semantics. Import/compression belongs to asset producers. Virtual texture/UDIM and platform-specific editing do not map to the current public sampled texture contract. |
+| Asset types | ForgeAX has no public catalogued CubeTextureAsset: it was replaced by EquirectAsset. Runtime RenderTargets and internal IBL cubes are not misrepresented as editable source assets. |
 
 ### Environment identity
 

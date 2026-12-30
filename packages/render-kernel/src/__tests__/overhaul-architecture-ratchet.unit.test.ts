@@ -6,16 +6,16 @@ import { describe, expect, it } from 'vitest';
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(TEST_DIR, '../../../..');
 const PIPELINE_DIR = resolve(REPO_ROOT, 'packages/render-kernel/src/pipeline');
-const SRP_DIR = resolve(REPO_ROOT, 'packages/render-kernel/src/srp');
+const RENDER_PATH_DIR = resolve(REPO_ROOT, 'packages/render-kernel/src/render-paths');
 
 const WGSL_TOKEN_RE =
   /@(?:group|binding|vertex|fragment|compute|location|builtin)\b|\bvar<uniform>|\bvar<storage/g;
 const RUNTIME_WGSL_TEMPLATE_RE = /__FX_TPL_|PIPELINE_WGSL_ASSETS\b/g;
 
 /**
- * Cutover #2 (Shaders + SRP Takeover): All pipeline WGSL assets are externalized
+ * Cutover #2 (Shaders + RenderPath Takeover): All pipeline WGSL assets are externalized
  * into `packages/shader/src/kernel/**`, and zero inline WGSL or runtime WGSL
- * template assembly is permitted anywhere in `render-kernel/src/{pipeline,srp}/`.
+ * template assembly is permitted anywhere in `render-kernel/src/{pipeline,render-paths}/`.
  */
 const LEGACY_INLINE_WGSL_ALLOWLIST = new Set<string>([]);
 
@@ -64,12 +64,12 @@ function countNonTestTsLines(dir: string, excludeTopDirs?: ReadonlySet<string>):
 }
 
 describe('architecture overhaul Stage-0 ratchet', () => {
-  it('forbids inline WGSL and runtime WGSL template assembly under render-kernel/src/{pipeline,srp}', () => {
+  it('forbids inline WGSL and runtime WGSL template assembly under render-kernel/src/{pipeline,render-paths}', () => {
     expect(LEGACY_INLINE_WGSL_ALLOWLIST.size).toBe(0);
     const violations: string[] = [];
     for (const [label, dir] of [
       ['pipeline', PIPELINE_DIR],
-      ['srp', SRP_DIR],
+      ['render-paths', RENDER_PATH_DIR],
     ] as const) {
       for (const file of walkProdTsFiles(dir)) {
         const rel = `${label}/${relative(dir, file).replace(/\\/g, '/')}`;
@@ -96,7 +96,7 @@ describe('architecture overhaul Stage-0 ratchet', () => {
 
   it('enforces non-increasing production TS line ceilings across overhaul targets', () => {
     const pipelineLines = countNonTestTsLines(PIPELINE_DIR);
-    const srpLines = countNonTestTsLines(SRP_DIR);
+    const renderPathLines = countNonTestTsLines(RENDER_PATH_DIR);
     const hostBridgeLines = countNonTestTsLines(
       resolve(REPO_ROOT, 'packages/render-kernel/src/host-bridge'),
     );
@@ -107,7 +107,7 @@ describe('architecture overhaul Stage-0 ratchet', () => {
     const bridgeRenderLines = countNonTestTsLines(resolve(renderDir, 'bridge'));
 
     // Cutover #1 + #2 + #3 combined architecture ratchets:
-    expect(pipelineLines + srpLines).toBeLessThanOrEqual(20_000);
+    expect(pipelineLines + renderPathLines).toBeLessThanOrEqual(20_000);
     expect(hostBridgeLines).toBeLessThanOrEqual(63_200);
     expect(threeLines).toBeLessThanOrEqual(8_000);
     expect(totalRenderLines).toBeLessThanOrEqual(17_200);

@@ -134,7 +134,7 @@ pnpm test
 
 | 场景 | 入口 |
 |:--|:--|
-| 公开源码检出 | 独立公开源码面，带 `.forgeax-public-distribution` 标记与预构建 WASM；运行上述 install / build，无需私有子模块 |
+| 公开源码检出 | 独立公开源码面，带 `.forgeax-public-distribution` 或 `.forgeax-standalone-repository` 标记与预构建 WASM；运行上述 install / build（或 `bun fx setup`），无需私有子模块 |
 | 完整贡献者 checkout | 首次 clone 使用 `--recurse-submodules` 获取有权限访问的私有资产；完整应用构建运行 `pnpm build` |
 | 单个示例迭代 | 运行 `pnpm build:app hello/triangle`。完整验收见 [CI 指南](scripts/ci/README.md)和 [Dawn 冒烟测试清单](scripts/ci/dawn-smoke-roster.json) |
 
@@ -315,8 +315,8 @@ flowchart LR
 | 入口 | 用途 |
 |:--|:--|
 | [AGENTS.zh-CN.md](AGENTS.zh-CN.md) | 设计公理、模块职责、错误模型、源码工作与验证约束 |
+| [技术参考与研发方法](TECHNICAL-REFERENCES.zh-CN.md) | Agent 优先闭环研发方法及各子系统所参考的公开论文、开放标准与开源项目索引 |
 | [引擎特性讨论与取舍](FEATURE-REVIEW.zh-CN.md) | 按特性记录讨论结论、判断依据与待验证的问题 |
-| [虚幻引擎路线图研究](UNREAL-ROADMAP.zh-CN.md) | 按版本梳理 UE 5.0 至 5.9，对照 ForgeAX 现状，判断哪些技术值得投入 |
 | [Packages](packages/) | 各包 README 的 API、生命周期与能力契约 |
 | [Schemas](schemas/) / [CI 指南](scripts/ci/README.md) | 机器可读契约与验证流程 |
 | [Engine skills](skills/) | 按任务发现引擎能力与操作路径 |
@@ -331,6 +331,13 @@ flowchart LR
 
 > [!NOTE]
 > 本仓库默认入口 [README.md](README.md) 为英文，本文为简体中文译本。修改内容时请同步维护两种语言。具体能力和限制以链接的包契约为准。
+
+<a id="open-source-and-ip-notice"></a>
+## 开源开发说明与知识产权响应
+
+ForgeAX Engine 是一个基于 [Apache-2.0](LICENSE) 协议发布的免费开源项目。本仓库中的大量代码由 AI Agent 在人类目标引导与自动化验证体系下大规模开发演进，整体代码并未经由人类逐行完全把控。
+
+我们尊重所有第三方项目与权利人的知识产权及开源许可协议，第三方署名与许可文本维护于 [NOTICE](NOTICE) 与 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES/README.md)。如您发现本仓库中的任何代码、资源、命名或署名存在潜在侵权或归属遗漏问题，请通过 GitHub Issue 或发送邮件至 **forgeax@outlook.com** 联系我们，我们将第一时间核查并积极配合整改、补齐署名或移除相关内容。
 
 ## License
 

@@ -87,7 +87,7 @@ export function parseWorkloadOptions(source: URLSearchParams): WorkloadResult<Wo
       error: {
         code: 'workload-light-budget-exceeded',
         expected: `pointLights + spotLights must be <= ${LIGHT_COUNT_MAX}`,
-        hint: 'Lower one explicit light count; the HDRP component path does not silently truncate lights.',
+        hint: 'Lower one explicit light count; the clustered lighting component path does not silently truncate lights.',
         detail: { pointLightCount: point.value, spotLightCount: spot.value },
       },
     };

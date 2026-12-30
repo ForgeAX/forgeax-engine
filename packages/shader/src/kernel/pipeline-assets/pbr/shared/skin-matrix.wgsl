@@ -8,7 +8,7 @@
       s_skin_joints[base_j + u32(joints.y + 0.5)] * weights.y +
       s_skin_joints[base_j + u32(joints.z + 0.5)] * weights.z +
       s_skin_joints[base_j + u32(joints.w + 0.5)] * weights.w;
-__FX_TPL_0__
+KERNEL_SKIN_DUAL_QUAT_STMT
     if (obj.params1.z > 0.5) {
       let blended_aff = mat4x4<f32>(
         vec4<f32>(blended[0].xyz, 0.0), vec4<f32>(blended[1].xyz, 0.0),

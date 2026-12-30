@@ -197,7 +197,7 @@ export function spawnPlayer(
   // wrong here; the material is hand-built with the skin Forward pass.
   //
   // Single Forward pass, matching the FBX cooker default (to-asset-pack.ts) and
-  // the working apps/hello/fbx-skin reference. The app runs URP (forward), whose
+  // the working apps/hello/fbx-skin reference. The app runs the forward pipeline, whose
   // main pass selector is {LightMode:['Forward']}. world.set replaces the
   // MeshRenderer material list on the Skin-bearing descendant.
   const playerMat = sceneAssets

@@ -77,9 +77,9 @@ function materialSourceRecords(
   const sources = Object.fromEntries(
     dependencyCatalog.entries().map(({ moduleId, source }) => [moduleId, source]),
   );
-  // UE 5.8 HLSLMaterialTranslator / BasePassPixelShader.usf:1696-1748: any material declaring
-  // surface.module or surface.deformation.module (including MSM_SingleLayerWater passes whose
-  // helper module omits #pragma material_slot surface) owns its surface & WPO import closure.
+  // Any material declaring surface.module or surface.deformation.module (including
+  // single-layer-water passes whose helper module omits #pragma material_slot surface)
+  // owns its surface & vertex-deformation import closure.
   collectDeclaredSurfaceModuleRoots(material, catalog, moduleRoots);
   for (const pass of material.passes ?? []) {
     const terrain = terrainProgramSource(pass.program.module);

@@ -707,10 +707,10 @@ function runDepthAwareOverlay() {
     !depthOverlay.output.includes('depth-banding-top/bottom-RG=') ||
     !depthOverlay.output.includes('requestedShadowCascades=4')
   ) {
-    console.error('[m3-programmable] depth-aware URP overlay: FAIL - depth/pixel gate did not pass');
+    console.error('[m3-programmable] depth-aware forward overlay: FAIL - depth/pixel gate did not pass');
     failSmoke();
   }
-  console.log('[m3-programmable] depth-aware URP overlay: PASS');
+  console.log('[m3-programmable] depth-aware forward overlay: PASS');
 }
 
 function runFakeDepthFalsifier() {

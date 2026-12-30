@@ -1,9 +1,9 @@
-import type { KernelStandardFrameInput } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardFrameInput } from '@forgeax/engine-shader/kernel-frame';
 import {
   BACKGROUND_CUBE_UBO_FLOATS,
   encodeStandardViewRenderFlags,
   packBackgroundCubeUniform,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import {
   cameraPropagatesSceneAlpha,
@@ -67,7 +67,7 @@ describe('3D cubemap background skybox & non-MSAA alphaToCoverage gating', () =>
     expect(out[28]).toBe(1);
     expect(out[29]).toBe(0);
 
-    // Explicit rotation + PMREM blur (mipCount=6 -> maxSpecMip=4; UE quadratic 0.5*(1.7-0.35)*4 = 2.70)
+    // Explicit rotation + PMREM blur (mipCount=6 -> maxSpecMip=4; quadratic 0.5*(1.7-0.35)*4 = 2.70)
     packBackgroundCubeUniform(out, invVp, {
       backgroundRotationRows: [0, 0, -1, 0, 1, 0, 1, 0, 0],
       backgroundIntensity: 1.5,
@@ -135,7 +135,7 @@ describe('3D cubemap background skybox & non-MSAA alphaToCoverage gating', () =>
     expect(WGSL_KERNEL_4BGL_PBR_SKINNED).toContain(expectedExpr);
   });
 
-  it('packs UE 5.8.1 FLAG_ALPHA_CHANNEL propagateAlpha in tonemap UBO and forces opaque output alpha=1.0', () => {
+  it('packs FLAG_ALPHA_CHANNEL propagateAlpha in tonemap UBO and forces opaque output alpha=1.0', () => {
     const out = new Float32Array(TONEMAP_OUTPUT_UBO_FLOATS);
     const vp = new Float32Array(16);
 

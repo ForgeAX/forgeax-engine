@@ -33,7 +33,10 @@ fn prefilterEnv_fs(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32
   let N = normalize(pmremDirection((pixel.xy - origin - vec2<f32>(1.0)) / (faceSize - 2.0), face));
   if (params.level == 0.0) {
     var sourceDirection = N;
-    if (params.sourceIsCameraCube > 0.5) {
+    if (params.sourceIsCameraCube > 1.5) {
+      // SkyLight CubeUV 2D PMREM consumed by ibl-sampling.wgsl / forward-screen (which flips -R.y).
+      sourceDirection.y = -sourceDirection.y;
+    } else if (params.sourceIsCameraCube > 0.5) {
       if (abs(N.x) >= max(abs(N.y), abs(N.z))) { sourceDirection.z = -sourceDirection.z; }
       else { sourceDirection.x = -sourceDirection.x; }
     }

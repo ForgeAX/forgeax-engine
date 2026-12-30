@@ -6,11 +6,11 @@ import {
   WGSL_KERNEL_BLOOM_BLUR_V,
   WGSL_KERNEL_BLOOM_EXTRACT_H,
   WGSL_KERNEL_BLOOM_PREFILTER,
-} from '@forgeax/engine-shader/srp-bloom';
+} from '@forgeax/engine-shader/feature-bloom';
 import {
   addLensFlarePasses,
   LensPostResources,
-} from '@forgeax/engine-shader/srp-camera-post-effects';
+} from '@forgeax/engine-shader/feature-camera-post-effects';
 import type {} from '../graph/render-plugin-host.js';
 
 export const bloomPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

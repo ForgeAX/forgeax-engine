@@ -1,3 +1,4 @@
+import { composeWgslModules } from '@forgeax/engine-shader';
 import { RENDER_SDF_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-sdf';
 
 type FieldVec3 = readonly [number, number, number];
@@ -32,12 +33,15 @@ export interface GlobalSdfGrid {
 export const GLOBAL_SDF_VOXEL_STRIDE = 16;
 let cachedComposeWgsl: string | undefined;
 export function getGlobalSdfComposeWgsl(): string {
-  cachedComposeWgsl ??= RENDER_WGSL_ASSETS['raytracing/global-sdf/compose']
-    .replaceAll('__FX_RTPL_0__', String(SDF_SAMPLE_WGSL))
-    .replaceAll('__FX_RTPL_1__', String(WORLD_BOUNDS_POOL_WGSL))
-    .replaceAll('__FX_RTPL_2__', String(GlobalSdfVoxelStatus.missingField))
-    .replaceAll('__FX_RTPL_3__', String(GlobalSdfVoxelStatus.complete))
-    .replaceAll('__FX_RTPL_4__', String(GlobalSdfVoxelStatus.missingField));
+  cachedComposeWgsl ??= composeWgslModules(
+    [SDF_SAMPLE_WGSL, WORLD_BOUNDS_POOL_WGSL, RENDER_WGSL_ASSETS['raytracing/global-sdf/compose']],
+    {
+      constants: {
+        GLOBAL_SDF_VOXEL_STATUS_COMPLETE: `${GlobalSdfVoxelStatus.complete}u`,
+        GLOBAL_SDF_VOXEL_STATUS_MISSING_FIELD: `${GlobalSdfVoxelStatus.missingField}u`,
+      },
+    },
+  );
   return cachedComposeWgsl;
 }
 

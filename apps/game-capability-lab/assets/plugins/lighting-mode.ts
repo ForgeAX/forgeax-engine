@@ -28,7 +28,7 @@ export type LightingTable = {
   readonly skylight: {
     readonly color: readonly [number, number, number];
     readonly intensity: number;
-    readonly rotation: readonly [number, number, number, number];
+    readonly sourceCubemapAngle: number;
   };
   readonly skybox: {
     readonly rotation: readonly [number, number, number, number];
@@ -56,7 +56,7 @@ export const GAME_DEFAULT_LIGHTING_TABLES: Readonly<Record<LightingModeName, Lig
     skylight: Object.freeze({
       color: [1, 1, 1] as const,
       intensity: 0.2,
-      rotation: [0, 0, 0, 1] as const,
+      sourceCubemapAngle: 0,
     }),
     skybox: Object.freeze({ rotation: [0, 0, 0, 1] as const }),
     camera: Object.freeze({
@@ -79,7 +79,7 @@ export const GAME_DEFAULT_LIGHTING_TABLES: Readonly<Record<LightingModeName, Lig
     skylight: Object.freeze({
       color: [0.18, 0.26, 0.52] as const,
       intensity: 0.45,
-      rotation: [0, 0.38268343, 0, 0.92387953] as const,
+      sourceCubemapAngle: 45,
     }),
     skybox: Object.freeze({ rotation: [0, 0.38268343, 0, 0.92387953] as const }),
     camera: Object.freeze({
@@ -108,7 +108,7 @@ export type LightingModeSnapshot = {
     readonly entity: EntityHandle | null;
     readonly color: readonly number[];
     readonly intensity: number;
-    readonly rotation: readonly number[];
+    readonly sourceCubemapAngle: number;
   };
   readonly skybox: {
     readonly entity: EntityHandle | null;
@@ -173,7 +173,7 @@ export function installLightingModeProjection(args: {
     if (skylight !== undefined) args.world.set(skylight, Skylight, {
       color: [...table.skylight.color],
       intensity: table.skylight.intensity,
-      rotation: [...table.skylight.rotation],
+      sourceCubemapAngle: table.skylight.sourceCubemapAngle,
     });
     if (skybox !== undefined) args.world.set(skybox, SkyboxBackground, {
       rotation: [...table.skybox.rotation],
@@ -216,7 +216,7 @@ args.world.addSystem(Update, systemToken1).unwrap();
         entity: skylight ?? null,
         color: skylightData?.ok === true ? numbers(skylightData.value.color) : [],
         intensity: skylightData?.ok === true ? skylightData.value.intensity : 0,
-        rotation: skylightData?.ok === true ? numbers(skylightData.value.rotation) : [],
+        sourceCubemapAngle: skylightData?.ok === true ? skylightData.value.sourceCubemapAngle : 0,
       },
       skybox: {
         entity: skybox ?? null,

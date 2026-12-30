@@ -1,41 +1,129 @@
 //! Lean spatial self-checks (`inspect`, `grounded`, `clearance`, `almost_touch`)
-//! and normal-mode render export for solid handles.
+//! and normal-flag helper for solid handles.
 //!
-//! Reuses `mesh/geom.rs`, `mesh/bvh.rs`, `mesh/triangulate.rs`, `ops/remesh_query.rs`,
-//! and `geometry/staging.rs` without pulling in `watertight.rs` or `interference.rs`.
+//! Reuses `mesh/geom.rs`, `mesh/bvh.rs`, and `ops/remesh_query.rs`
+//! without pulling in `watertight.rs` or `interference.rs`.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use crate::error::KernelError;
-use crate::geometry::layout::{AttributeFormat, AttributeKind};
-use crate::geometry::staging::{build_from_channels, ChannelBuffer, OutputMode, PrimitiveTopology, SubmeshInput};
 use crate::mesh::bvh::{winding_number, Aabb};
 use crate::mesh::geom::{
-    add, dot, face_newell, face_normal, is_closed, length, normalize, scale, sub, volume_about,
-    Vec3,
+    add, cross, dot, face_newell, face_normal, length, scale, sub, volume_about, Vec3,
 };
 use crate::mesh::triangulate::triangulate_loop;
-use crate::mesh::{CornerChannelKind, EditMesh, EDGE_SHARP, NONE};
+use crate::mesh::{EditMesh, EDGE_SHARP, NONE};
 use crate::ops::remesh_query::{triangle_contact, triangle_distance2, Contact};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VolumeUnavailableReason {
+    OpenShell = 1,
+    NonManifold = 2,
+    DegenerateFaces = 3,
+    NonPositiveVolume = 4,
+    NonFiniteVolume = 5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum SpatialRelation {
+    Disjoint = 1,
+    Penetrating = 2,
+    Touching = 3,
+    Contained = 4,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SolidInspectReport {
     pub min: Vec3,
     pub max: Vec3,
+    /// Positive signed volume when `valid_solid`, signed volume for non-positive closed shells,
+    /// or `f64::NAN` when unavailable (open shell, degenerate, non-manifold, non-finite).
     pub volume: f64,
-    pub centroid: Vec3,
+    pub volume_unavailable_reason: Option<VolumeUnavailableReason>,
+    /// Area-weighted surface face-vertex average (NOT volumetric center of mass).
+    pub area_centroid: Vec3,
     pub vert_count: u32,
     pub edge_count: u32,
     pub tri_count: u32,
     pub face_count: u32,
+    /// Closed topological shell (zero boundary edges, zero non-manifold edges, >= 1 face).
     pub watertight: bool,
+    /// Zero non-manifold edges, zero non-manifold pinch vertices, and zero degenerate faces.
     pub manifold: bool,
+    /// True iff `watertight && manifold && degenerate_count == 0` and volume is finite and > 0.
+    pub valid_solid: bool,
     pub degenerate_count: u32,
     pub euler_char: i32,
 }
 
-/// Compute bounds, counts, watertight/manifold flags, degenerate count, volume, centroid, and Euler characteristic.
+fn find_uf(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn count_non_manifold_vertices(mesh: &EditMesh) -> u32 {
+    // Track incident faces per vertex and union face pairs sharing an alive edge incident to that vertex.
+    let mut vert_faces: HashMap<i32, Vec<i32>> = HashMap::new();
+    for f in mesh.faces() {
+        for v in mesh.face_vertices(f) {
+            vert_faces.entry(v).or_default().push(f);
+        }
+    }
+    let mut face_slot: HashMap<(i32, i32), usize> = HashMap::new();
+    let mut parents: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (&v, faces) in &vert_faces {
+        if faces.len() <= 1 {
+            continue;
+        }
+        for (idx, &f) in faces.iter().enumerate() {
+            face_slot.insert((v, f), idx);
+        }
+        parents.insert(v, (0..faces.len()).collect());
+    }
+    let edge_hw = (mesh.half_high_water / 2) as i32;
+    for e in 0..edge_hw {
+        if !mesh.is_edge_alive(e) {
+            continue;
+        }
+        let h0 = (e * 2) as usize;
+        let h1 = h0 + 1;
+        let f0 = mesh.h_face[h0];
+        let f1 = mesh.h_face[h1];
+        if f0 == NONE || f1 == NONE || f0 == f1 {
+            continue;
+        }
+        for v in [mesh.h_vert[h0], mesh.h_vert[h1]] {
+            if let (Some(&i0), Some(&i1), Some(p)) = (
+                face_slot.get(&(v, f0)),
+                face_slot.get(&(v, f1)),
+                parents.get_mut(&v),
+            ) {
+                let r0 = find_uf(p, i0);
+                let r1 = find_uf(p, i1);
+                if r0 != r1 {
+                    p[r1] = r0;
+                }
+            }
+        }
+    }
+    let mut bad = 0u32;
+    for p in parents.values_mut() {
+        let root0 = find_uf(p, 0);
+        if (1..p.len()).any(|i| find_uf(p, i) != root0) {
+            bad += 1;
+        }
+    }
+    bad
+}
+
+/// Compute bounds, counts, watertight/manifold/validSolid flags, degenerate count, volume,
+/// area-weighted surface centroid, and Euler characteristic.
 pub fn inspect_solid(mesh: &EditMesh) -> Result<SolidInspectReport, KernelError> {
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
@@ -94,7 +182,7 @@ pub fn inspect_solid(mesh: &EditMesh) -> Result<SolidInspectReport, KernelError>
         }
     }
 
-    let centroid = if area_sum > 1e-12 {
+    let area_centroid = if area_sum > 1e-12 {
         scale(centroid_acc, 1.0 / area_sum)
     } else if face_count > 0 {
         scale(vert_sum, 1.0 / (face_count as f64))
@@ -140,26 +228,41 @@ pub fn inspect_solid(mesh: &EditMesh) -> Result<SolidInspectReport, KernelError>
         }
     }
 
-    let manifold = non_manifold_edges == 0 && degenerate_count == 0;
+    let non_manifold_verts = count_non_manifold_vertices(mesh);
+    let manifold = non_manifold_edges == 0 && non_manifold_verts == 0 && degenerate_count == 0;
     let watertight = boundary_edges == 0 && non_manifold_edges == 0 && face_count > 0;
-    let volume = if watertight {
-        volume_about(mesh, centroid)
+    let (volume, volume_unavailable_reason) = if !watertight {
+        (f64::NAN, Some(VolumeUnavailableReason::OpenShell))
+    } else if degenerate_count > 0 {
+        (f64::NAN, Some(VolumeUnavailableReason::DegenerateFaces))
+    } else if !manifold {
+        (f64::NAN, Some(VolumeUnavailableReason::NonManifold))
     } else {
-        0.0
+        let v = volume_about(mesh, area_centroid);
+        if !v.is_finite() {
+            (f64::NAN, Some(VolumeUnavailableReason::NonFiniteVolume))
+        } else if v <= 0.0 {
+            (v, Some(VolumeUnavailableReason::NonPositiveVolume))
+        } else {
+            (v, None)
+        }
     };
+    let valid_solid = watertight && manifold && volume_unavailable_reason.is_none();
     let euler_char = (vert_count as i32) - (edge_count as i32) + (face_count as i32);
 
     Ok(SolidInspectReport {
         min,
         max,
         volume,
-        centroid,
+        volume_unavailable_reason,
+        area_centroid,
         vert_count,
         edge_count,
         tri_count,
         face_count,
         watertight,
         manifold,
+        valid_solid,
         degenerate_count,
         euler_char,
     })
@@ -385,10 +488,76 @@ fn segment_segment_closest(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> (f64, Vec3
     (dot(diff, diff), c1, c2)
 }
 
-fn tri_pair_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (bool, f64, Vec3, Vec3) {
-    if triangle_contact(t1, t2) != Contact::None {
-        let m1 = scale(add(add(t1[0], t1[1]), t1[2]), 1.0 / 3.0);
-        return (true, 0.0, m1, m1);
+fn consider_witness(
+    cand: Vec3,
+    t1: &[Vec3; 3],
+    t2: &[Vec3; 3],
+    scratch: &mut [f64; 6],
+    best: &mut (f64, Vec3, Vec3),
+) {
+    let d1 = triangle_distance2(cand, t1[0], t1[1], t1[2], scratch);
+    let p1 = [scratch[0], scratch[1], scratch[2]];
+    let d2 = triangle_distance2(cand, t2[0], t2[1], t2[2], scratch);
+    let p2 = [scratch[0], scratch[1], scratch[2]];
+    let err = d1.max(d2);
+    if err < best.0 {
+        *best = (err, p1, p2);
+    }
+}
+
+fn edge_plane_hit(p: Vec3, q: Vec3, tri: &[Vec3; 3]) -> Option<Vec3> {
+    let n = cross(sub(tri[1], tri[0]), sub(tri[2], tri[0]));
+    if dot(n, n) <= 1e-30 {
+        return None;
+    }
+    let dp = dot(n, sub(p, tri[0]));
+    let dq = dot(n, sub(q, tri[0]));
+    let denom = dp - dq;
+    if denom.abs() <= 1e-30 {
+        return None;
+    }
+    let t = dp / denom;
+    if !t.is_finite() || !(-1e-9..=1.0 + 1e-9).contains(&t) {
+        return None;
+    }
+    let tc = t.clamp(0.0, 1.0);
+    Some(add(p, scale(sub(q, p), tc)))
+}
+
+/// Compute witness points on `t1` and `t2` for a pair already known to touch or cross.
+fn exact_contact_witness(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (Vec3, Vec3) {
+    let mut scratch = [0.0; 6];
+    let mut best = (f64::INFINITY, t1[0], t2[0]);
+    for i in 0..3 {
+        consider_witness(t1[i], t1, t2, &mut scratch, &mut best);
+        consider_witness(t2[i], t1, t2, &mut scratch, &mut best);
+    }
+    for i in 0..3 {
+        let p0 = t1[i];
+        let p1 = t1[(i + 1) % 3];
+        if let Some(hit) = edge_plane_hit(p0, p1, t2) {
+            consider_witness(hit, t1, t2, &mut scratch, &mut best);
+        }
+        let q0 = t2[i];
+        let q1 = t2[(i + 1) % 3];
+        if let Some(hit) = edge_plane_hit(q0, q1, t1) {
+            consider_witness(hit, t1, t2, &mut scratch, &mut best);
+        }
+        for j in 0..3 {
+            let e0 = t2[j];
+            let e1 = t2[(j + 1) % 3];
+            let (_, ca, cb) = segment_segment_closest(p0, p1, e0, e1);
+            consider_witness(scale(add(ca, cb), 0.5), t1, t2, &mut scratch, &mut best);
+        }
+    }
+    (best.1, best.2)
+}
+
+fn tri_pair_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (Contact, f64, Vec3, Vec3) {
+    let contact = triangle_contact(t1, t2);
+    if contact != Contact::None {
+        let (pa, pb) = exact_contact_witness(t1, t2);
+        return (contact, 0.0, pa, pb);
     }
     let mut best_d2 = f64::INFINITY;
     let mut best_a = t1[0];
@@ -399,12 +568,12 @@ fn tri_pair_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (bool, f64, Vec3, Vec3) {
         if d2 < best_d2 {
             best_d2 = d2;
             best_a = t1[i];
-            best_b = [scratch[3], scratch[4], scratch[5]];
+            best_b = [scratch[0], scratch[1], scratch[2]];
         }
         let d2b = triangle_distance2(t2[i], t1[0], t1[1], t1[2], &mut scratch);
         if d2b < best_d2 {
             best_d2 = d2b;
-            best_a = [scratch[3], scratch[4], scratch[5]];
+            best_a = [scratch[0], scratch[1], scratch[2]];
             best_b = t2[i];
         }
     }
@@ -422,12 +591,157 @@ fn tri_pair_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (bool, f64, Vec3, Vec3) {
             }
         }
     }
-    (false, best_d2, best_a, best_b)
+    (Contact::None, best_d2, best_a, best_b)
 }
 
-/// Exact distance & overlap status between solids `a` and `b`.
-/// Returns `(status, dist, pt_a, pt_b)` where `status`: `1` = clear/touching, `2` = overlapping/penetrating.
-pub fn clearance_solid(a: &EditMesh, b: &EditMesh) -> Result<(i32, f64, Vec3, Vec3), KernelError> {
+struct MeshComponent {
+    faces: Vec<i32>,
+    bounds: Aabb,
+    closed: bool,
+    samples: Vec<Vec3>,
+}
+
+fn face_components(mesh: &EditMesh) -> Vec<MeshComponent> {
+    let all_faces = mesh.faces();
+    let mut visited: HashSet<i32> = HashSet::with_capacity(all_faces.len());
+    let mut out = Vec::new();
+    let mut queue = VecDeque::new();
+    for start in all_faces {
+        if !visited.insert(start) {
+            continue;
+        }
+        queue.push_back(start);
+        let mut faces = Vec::new();
+        let mut bounds = Aabb::empty();
+        let mut samples = Vec::new();
+        let mut closed = true;
+        while let Some(f) = queue.pop_front() {
+            faces.push(f);
+            let mut fc = [0.0; 3];
+            let mut vc = 0usize;
+            for h in mesh.face_halves(f) {
+                let p = mesh.position(mesh.h_vert[h as usize]);
+                bounds = bounds.union(Aabb::from_tri(p, p, p));
+                fc = add(fc, p);
+                vc += 1;
+                if samples.len() < 8 {
+                    samples.push(p);
+                }
+                let tf = mesh.h_face[(h ^ 1) as usize];
+                if tf == NONE {
+                    closed = false;
+                } else if visited.insert(tf) {
+                    queue.push_back(tf);
+                }
+            }
+            if vc >= 3 && samples.len() < 16 {
+                samples.push(scale(fc, 1.0 / vc as f64));
+            }
+        }
+        out.push(MeshComponent {
+            faces,
+            bounds,
+            closed,
+            samples,
+        });
+    }
+    out
+}
+
+fn bvh_point_dist_sq(bvh: &TriBvh, p: Vec3) -> f64 {
+    if bvh.nodes.is_empty() {
+        return f64::INFINITY;
+    }
+    let pt_box = Aabb::from_tri(p, p, p);
+    let mut stack = vec![(0usize, aabb_pair_dist_sq(&bvh.nodes[0].bounds, &pt_box))];
+    let mut best = f64::INFINITY;
+    let mut scratch = [0.0; 6];
+    while let Some((node_idx, lb)) = stack.pop() {
+        if lb >= best {
+            continue;
+        }
+        let n = &bvh.nodes[node_idx];
+        if n.count > 0 {
+            for &ti in &bvh.order[n.start..n.start + n.count] {
+                let t = &bvh.tris[ti];
+                let d2 = triangle_distance2(p, t[0], t[1], t[2], &mut scratch);
+                if d2 < best {
+                    best = d2;
+                }
+            }
+        } else {
+            let dl = aabb_pair_dist_sq(&bvh.nodes[n.left].bounds, &pt_box);
+            let dr = aabb_pair_dist_sq(&bvh.nodes[n.right].bounds, &pt_box);
+            if dl < dr {
+                if dr < best {
+                    stack.push((n.right, dr));
+                }
+                if dl < best {
+                    stack.push((n.left, dl));
+                }
+            } else {
+                if dl < best {
+                    stack.push((n.left, dl));
+                }
+                if dr < best {
+                    stack.push((n.right, dr));
+                }
+            }
+        }
+    }
+    best
+}
+
+fn has_strict_containment(
+    outer_mesh: &EditMesh,
+    outer_comps: &[MeshComponent],
+    outer_bvh: &TriBvh,
+    inner_comps: &[MeshComponent],
+) -> bool {
+    let closed_outer_faces: Vec<i32> = outer_comps
+        .iter()
+        .filter(|c| c.closed)
+        .flat_map(|c| c.faces.iter().copied())
+        .collect();
+    if closed_outer_faces.is_empty() {
+        return false;
+    }
+    let scale_ref = outer_bvh.nodes[0]
+        .bounds
+        .min
+        .iter()
+        .chain(outer_bvh.nodes[0].bounds.max.iter())
+        .fold(1.0f64, |acc, &v| acc.max(v.abs()));
+    let surf_eps2 = (1e-9 * scale_ref).powi(2);
+
+    for inner in inner_comps {
+        let inside_any_box = outer_comps
+            .iter()
+            .any(|o| o.closed && aabb_contains_aabb(&o.bounds, &inner.bounds));
+        if !inside_any_box {
+            continue;
+        }
+        let Some(&sample) = inner
+            .samples
+            .iter()
+            .find(|&&p| bvh_point_dist_sq(outer_bvh, p) > surf_eps2)
+        else {
+            continue;
+        };
+        if winding_number(outer_mesh, &closed_outer_faces, sample).abs() > 0.5 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact surface distance & spatial relation between solids `a` and `b`.
+/// Returns `(relation, dist, pt_a, pt_b)` where `pt_a` lies on `a`, `pt_b` lies on `b`,
+/// and `||pt_a - pt_b|| == dist` across `Disjoint`, `Touching`, `Penetrating`, and `Contained`.
+pub fn clearance_solid(
+    a: &EditMesh,
+    b: &EditMesh,
+) -> Result<(SpatialRelation, f64, Vec3, Vec3), KernelError> {
     let tris_a = extract_tris(a);
     let tris_b = extract_tris(b);
     if tris_a.is_empty() || tris_b.is_empty() {
@@ -449,10 +763,12 @@ pub fn clearance_solid(a: &EditMesh, b: &EditMesh) -> Result<(i32, f64, Vec3, Ve
     let mut best_d2 = f64::INFINITY;
     let mut best_pt_a = bvh_a.tris[0][0];
     let mut best_pt_b = bvh_b.tris[0][0];
-    let mut overlapped = false;
+    let mut saw_touch = false;
+    let mut saw_cross = false;
 
     while let Some(entry) = heap.pop() {
-        if entry.dist_sq >= best_d2 {
+        // Keep scanning zero-distance pairs after Touch so any Cross upgrades the relation.
+        if entry.dist_sq > best_d2 || (saw_touch && entry.dist_sq > 0.0) {
             break;
         }
         let na = &bvh_a.nodes[entry.a];
@@ -460,31 +776,43 @@ pub fn clearance_solid(a: &EditMesh, b: &EditMesh) -> Result<(i32, f64, Vec3, Ve
         if na.count > 0 && nb.count > 0 {
             for &ia in &bvh_a.order[na.start..na.start + na.count] {
                 for &ib in &bvh_b.order[nb.start..nb.start + nb.count] {
-                    let (hit, d2, pa, pb) = tri_pair_closest(&bvh_a.tris[ia], &bvh_b.tris[ib]);
-                    if hit {
-                        overlapped = true;
-                        best_d2 = 0.0;
-                        best_pt_a = pa;
-                        best_pt_b = pb;
-                        break;
-                    }
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_pt_a = pa;
-                        best_pt_b = pb;
+                    let (contact, d2, pa, pb) = tri_pair_closest(&bvh_a.tris[ia], &bvh_b.tris[ib]);
+                    match contact {
+                        Contact::Cross => {
+                            saw_cross = true;
+                            best_d2 = 0.0;
+                            best_pt_a = pa;
+                            best_pt_b = pb;
+                            break;
+                        }
+                        Contact::Touch => {
+                            if !saw_touch {
+                                saw_touch = true;
+                                best_d2 = 0.0;
+                                best_pt_a = pa;
+                                best_pt_b = pb;
+                            }
+                        }
+                        Contact::None => {
+                            if !saw_touch && d2 < best_d2 {
+                                best_d2 = d2;
+                                best_pt_a = pa;
+                                best_pt_b = pb;
+                            }
+                        }
                     }
                 }
-                if overlapped {
+                if saw_cross {
                     break;
                 }
             }
-            if overlapped {
+            if saw_cross {
                 break;
             }
         } else if na.count == 0 && (nb.count > 0 || aabb_volume(&na.bounds) >= aabb_volume(&nb.bounds)) {
             for child in [na.left, na.right] {
                 let lb = aabb_pair_dist_sq(&bvh_a.nodes[child].bounds, &nb.bounds);
-                if lb < best_d2 {
+                if lb <= best_d2 {
                     heap.push(HeapEntry {
                         dist_sq: lb,
                         a: child,
@@ -495,7 +823,7 @@ pub fn clearance_solid(a: &EditMesh, b: &EditMesh) -> Result<(i32, f64, Vec3, Ve
         } else {
             for child in [nb.left, nb.right] {
                 let lb = aabb_pair_dist_sq(&na.bounds, &bvh_b.nodes[child].bounds);
-                if lb < best_d2 {
+                if lb <= best_d2 {
                     heap.push(HeapEntry {
                         dist_sq: lb,
                         a: entry.a,
@@ -506,31 +834,23 @@ pub fn clearance_solid(a: &EditMesh, b: &EditMesh) -> Result<(i32, f64, Vec3, Ve
         }
     }
 
-    // Strict containment check (no surface crossing, one closed solid completely inside the other).
-    if !overlapped {
-        let ba = &bvh_a.nodes[0].bounds;
-        let bb = &bvh_b.nodes[0].bounds;
-        if aabb_contains_aabb(bb, ba) && is_closed(b) {
-            let sample = bvh_a.tris[0][0];
-            if winding_number(b, &b.faces(), sample).abs() > 0.5 {
-                overlapped = true;
-                best_d2 = 0.0;
-                best_pt_a = sample;
-                best_pt_b = sample;
-            }
-        } else if aabb_contains_aabb(ba, bb) && is_closed(a) {
-            let sample = bvh_b.tris[0][0];
-            if winding_number(a, &a.faces(), sample).abs() > 0.5 {
-                overlapped = true;
-                best_d2 = 0.0;
-                best_pt_a = sample;
-                best_pt_b = sample;
-            }
-        }
+    if saw_cross {
+        return Ok((SpatialRelation::Penetrating, 0.0, best_pt_a, best_pt_b));
     }
 
-    let status = if overlapped { 2 } else { 1 };
-    Ok((status, best_d2.sqrt(), best_pt_a, best_pt_b))
+    // Per-component strict containment (handles multi-component join() solids and hollow cavities).
+    let comps_a = face_components(a);
+    let comps_b = face_components(b);
+    let contained = has_strict_containment(a, &comps_a, &bvh_a, &comps_b)
+        || has_strict_containment(b, &comps_b, &bvh_b, &comps_a);
+    let relation = if contained {
+        SpatialRelation::Contained
+    } else if saw_touch {
+        SpatialRelation::Touching
+    } else {
+        SpatialRelation::Disjoint
+    };
+    Ok((relation, best_d2.sqrt(), best_pt_a, best_pt_b))
 }
 
 #[inline]
@@ -591,223 +911,6 @@ pub fn apply_solid_normals(
             _ => unreachable!(),
         }
     }
-    Ok(())
-}
-
-/// Build `EditMesh.last_built` respecting `normal_mode`:
-/// - `0`: flat (delegates to `EditMesh::build_render_mesh`)
-/// - `1`: smooth (unit-averaged normals across non-sharp incident faces within `sharp_angle_deg`)
-/// - `2`: weighted (area-weighted normals across non-sharp incident faces within `sharp_angle_deg`)
-pub fn build_solid_render_mesh(
-    mesh: &mut EditMesh,
-    output_mode: OutputMode,
-    normal_mode: u8,
-    sharp_angle_deg: f64,
-) -> Result<(), KernelError> {
-    if normal_mode == 0 {
-        return mesh.build_render_mesh(output_mode).map(|_| ());
-    }
-    if normal_mode > 2 {
-        return Err(KernelError::invalid_value(
-            "normalMode",
-            "expected 0 (flat), 1 (smooth), or 2 (weighted)",
-        ));
-    }
-    if !sharp_angle_deg.is_finite() || !(0.0..=180.0).contains(&sharp_angle_deg) {
-        return Err(KernelError::invalid_value(
-            "sharpAngleDeg",
-            "must be finite and within [0, 180]",
-        ));
-    }
-    let alive_faces = mesh.faces();
-    if alive_faces.is_empty() {
-        return Err(KernelError::invalid_value(
-            "mesh",
-            "cannot build render mesh from empty solid",
-        ));
-    }
-
-    let has_uv0 = mesh.channels[CornerChannelKind::Uv0 as usize]
-        .as_ref()
-        .is_some_and(|c| c.set.iter().any(|&s| s != 0));
-    let has_color = mesh.channels[CornerChannelKind::Color as usize]
-        .as_ref()
-        .is_some_and(|c| c.set.iter().any(|&s| s != 0));
-
-    let cos_thresh = sharp_angle_deg.to_radians().cos();
-    let mut face_n: HashMap<i32, Vec3> = HashMap::with_capacity(alive_faces.len());
-    let mut face_w: HashMap<i32, f64> = HashMap::with_capacity(alive_faces.len());
-    let mut vert_faces: HashMap<i32, Vec<i32>> = HashMap::new();
-    for &f in &alive_faces {
-        let nw = face_newell(mesh, f);
-        let len = length(nw);
-        let n = if len > 1e-12 {
-            scale(nw, 1.0 / len)
-        } else {
-            [0.0, 1.0, 0.0]
-        };
-        face_n.insert(f, n);
-        face_w.insert(f, if normal_mode == 2 { 0.5 * len } else { 1.0 });
-        for v in mesh.face_vertices(f) {
-            vert_faces.entry(v).or_default().push(f);
-        }
-    }
-
-    let slot_count = mesh.material_names.len().max(1);
-    let mut by_slot: Vec<Vec<i32>> = vec![Vec::new(); slot_count];
-    for &f in &alive_faces {
-        let slot = (mesh.f_material[f as usize].max(0) as usize).min(slot_count - 1);
-        by_slot[slot].push(f);
-    }
-
-    let mut pos_bytes: Vec<u8> = Vec::new();
-    let mut norm_bytes: Vec<u8> = Vec::new();
-    let mut uv_bytes: Vec<u8> = Vec::new();
-    let mut color_bytes: Vec<u8> = Vec::new();
-    let mut indices: Vec<u32> = Vec::new();
-    let mut submeshes: Vec<SubmeshInput> = Vec::new();
-    let mut slot_names: Vec<String> = Vec::new();
-    let mut vertex_count: u32 = 0;
-
-    for (slot_idx, slot_faces) in by_slot.iter().enumerate() {
-        if slot_faces.is_empty() {
-            continue;
-        }
-        let compact_slot = slot_names.len() as u32;
-        let index_offset = indices.len() as u32;
-        let mut slot_vert_count: u32 = 0;
-        for &f in slot_faces {
-            let halves = mesh.face_halves(f);
-            if halves.len() < 3 {
-                continue;
-            }
-            let fn_f = face_n[&f];
-            let base = vertex_count;
-            let pts: Vec<Vec3> = halves
-                .iter()
-                .map(|&h| mesh.position(mesh.h_vert[h as usize]))
-                .collect();
-            for (k, &h) in halves.iter().enumerate() {
-                let v = mesh.h_vert[h as usize];
-                let p = pts[k];
-                let mut acc = scale(fn_f, face_w[&f]);
-                if let Some(inc) = vert_faces.get(&v) {
-                    for &g in inc {
-                        if g == f {
-                            continue;
-                        }
-                        let ng = face_n[&g];
-                        if dot(fn_f, ng) >= cos_thresh {
-                            // Respect explicit EDGE_SHARP on edges shared directly between f and g.
-                            let shared_sharp = halves.iter().any(|&fh| {
-                                let twin = (fh ^ 1) as usize;
-                                mesh.h_face[twin] == g
-                                    && (mesh.e_flags[(fh >> 1) as usize] & EDGE_SHARP) != 0
-                            });
-                            if !shared_sharp {
-                                acc = add(acc, scale(ng, face_w[&g]));
-                            }
-                        }
-                    }
-                }
-                let n = {
-                    let nn = normalize(acc);
-                    if dot(nn, nn) > 0.5 { nn } else { fn_f }
-                };
-                for &c in &p {
-                    pos_bytes.extend_from_slice(&(c as f32).to_le_bytes());
-                }
-                for &c in &n {
-                    norm_bytes.extend_from_slice(&(c as f32).to_le_bytes());
-                }
-                if has_uv0 {
-                    let uv = mesh
-                        .corner(CornerChannelKind::Uv0, h)
-                        .unwrap_or(&[0.0, 0.0]);
-                    uv_bytes.extend_from_slice(&uv[0].to_le_bytes());
-                    uv_bytes.extend_from_slice(&uv[1].to_le_bytes());
-                }
-                if has_color {
-                    let col = mesh
-                        .corner(CornerChannelKind::Color, h)
-                        .unwrap_or(&[1.0, 1.0, 1.0, 1.0]);
-                    for &c in col {
-                        color_bytes.extend_from_slice(&c.to_le_bytes());
-                    }
-                }
-                vertex_count += 1;
-                slot_vert_count += 1;
-            }
-            if halves.len() == 3 {
-                indices.extend_from_slice(&[base, base + 1, base + 2]);
-            } else if let Some(tri) = triangulate_loop(&pts) {
-                for idx in tri {
-                    indices.push(base + (idx as u32));
-                }
-            } else {
-                for i in 1..(halves.len() - 1) {
-                    indices.extend_from_slice(&[base, base + (i as u32), base + (i as u32) + 1]);
-                }
-            }
-        }
-        let index_count = (indices.len() as u32) - index_offset;
-        if index_count > 0 {
-            submeshes.push(SubmeshInput {
-                index_offset: Some(index_offset),
-                index_count: Some(index_count),
-                vertex_count: Some(slot_vert_count),
-                topology: PrimitiveTopology::TriangleList,
-                material_slot: Some(compact_slot),
-            });
-            slot_names.push(
-                mesh.material_names
-                    .get(slot_idx)
-                    .cloned()
-                    .unwrap_or_else(|| "Default".to_string()),
-            );
-        }
-    }
-
-    let mut channels = vec![
-        ChannelBuffer {
-            kind: AttributeKind::Position,
-            format: AttributeFormat::Float32x3,
-            bytes: pos_bytes,
-        },
-        ChannelBuffer {
-            kind: AttributeKind::Normal,
-            format: AttributeFormat::Float32x3,
-            bytes: norm_bytes,
-        },
-    ];
-    if has_uv0 {
-        channels.push(ChannelBuffer {
-            kind: AttributeKind::Uv,
-            format: AttributeFormat::Float32x2,
-            bytes: uv_bytes,
-        });
-    }
-    if has_color {
-        channels.push(ChannelBuffer {
-            kind: AttributeKind::Color,
-            format: AttributeFormat::Float32x4,
-            bytes: color_bytes,
-        });
-    }
-    let mut built = build_from_channels(
-        vertex_count,
-        &channels,
-        &indices,
-        &submeshes,
-        slot_names.len().max(1) as u32,
-        output_mode,
-    )?;
-    built.material_slots = if slot_names.is_empty() {
-        vec!["Default".to_string()]
-    } else {
-        slot_names
-    };
-    mesh.last_built = Some(built);
     Ok(())
 }
 
@@ -893,14 +996,16 @@ mod tests {
 
         let a = make_box([1.0, 1.0, 1.0], [0.0, 0.5, 0.0]);
         let b = make_box([1.0, 1.0, 1.0], [1.08, 0.5, 0.0]);
-        let (st, dist, _, _) = clearance_solid(&a, &b).unwrap();
-        assert_eq!(st, 1);
+        let (st, dist, pa, pb) = clearance_solid(&a, &b).unwrap();
+        assert_eq!(st, SpatialRelation::Disjoint);
         assert!((dist - 0.08).abs() < 1e-6);
+        assert!((length(sub(pa, pb)) - dist).abs() < 1e-6);
 
         let inner = make_box([0.2, 0.2, 0.2], [0.0, 0.5, 0.0]);
-        let (st_in, dist_in, _, _) = clearance_solid(&a, &inner).unwrap();
-        assert_eq!(st_in, 2);
-        assert_eq!(dist_in, 0.0);
+        let (st_in, dist_in, pa_in, pb_in) = clearance_solid(&a, &inner).unwrap();
+        assert_eq!(st_in, SpatialRelation::Contained);
+        assert!((dist_in - 0.4).abs() < 1e-6);
+        assert!((length(sub(pa_in, pb_in)) - dist_in).abs() < 1e-6);
     }
 
     /// Regression test for curved loft `panel_line_full` V/U groove miter & safe-depth clamping.
@@ -1021,7 +1126,215 @@ mod tests {
         .unwrap();
         let jf = jaw.faces();
         auto_uv(&mut jaw, &jf, 45.0, true, 512, 2.0, true, CornerChannelKind::Uv0).unwrap();
-        build_solid_render_mesh(&mut jaw, OutputMode::Separate, 2, 35.0).unwrap();
+        let built = crate::query::export_mesh::export_mesh_to_built(
+            &jaw,
+            &crate::query::export_mesh::ExportMeshOptions {
+                normals: crate::query::export_mesh::NormalMode {
+                    shading: crate::query::export_mesh::NormalShading::Weighted {
+                        bevel_borrow: None,
+                        face_weight: BTreeMap::new(),
+                    },
+                    split: None,
+                    sharp_angle_deg: Some(35.0),
+                },
+                ..Default::default()
+            },
+            crate::geometry::staging::OutputMode::Separate,
+            crate::query::export_mesh::MissingUvPolicy::Error,
+        )
+        .unwrap();
+        assert!(built.vertex_count > 0);
         assert_eq!(inspect_solid(&jaw).unwrap().degenerate_count, 0);
+    }
+
+    #[test]
+    fn p0_05_geometry_validation_segments_cone_capsule_and_closed_loft() {
+        use crate::ops::primitives::{append_cylinder, append_sphere, append_torus};
+        use crate::ops::shapes::append_loft_ext;
+
+        let mut m = EditMesh::new();
+        // G02: reject invalid counts & overflow budgets before allocation
+        assert!(append_box(&mut m, [1.0, 1.0, 1.0], [0, 1, 1], [0.0; 3], Attribution::default()).is_err());
+        assert!(append_cylinder(&mut m, 0.5, 0.5, 1.0, 2, 1, false, [0.0; 3], Attribution::default()).is_err());
+        assert!(append_cylinder(&mut m, 0.5, 0.5, 1.0, 8, 0, false, [0.0; 3], Attribution::default()).is_err());
+        assert!(append_cylinder(&mut m, 0.5, 0.5, 1.0, 8, u32::MAX, false, [0.0; 3], Attribution::default()).is_err());
+        assert!(append_sphere(&mut m, 1.0, 2, 8, [0.0; 3], Attribution::default()).is_err());
+        assert!(append_sphere(&mut m, 1.0, 8, 1, [0.0; 3], Attribution::default()).is_err());
+        assert!(append_sphere(&mut m, 1.0, 8, u32::MAX, [0.0; 3], Attribution::default()).is_err());
+        assert!(append_torus(&mut m, 1.0, 0.2, 2, 8, 360.0, [0.0; 3], Attribution::default()).is_err());
+        assert!(append_torus(&mut m, 1.0, 0.2, 8, 2, 360.0, [0.0; 3], Attribution::default()).is_err());
+        // G10: capsule rejects negative length and invalid segment counts; 0 length yields sphere
+        assert!(append_capsule(&mut m, 0.5, -0.1, 6, 16, [0.0; 3], Attribution::default()).is_err());
+        assert!(append_capsule(&mut m, 0.5, 0.5, 1, 16, [0.0; 3], Attribution::default()).is_err());
+        assert!(append_capsule(&mut m, 0.5, 0.5, 6, 2, [0.0; 3], Attribution::default()).is_err());
+        let mut cap_sph = EditMesh::new();
+        append_capsule(&mut cap_sph, 0.5, 0.0, 6, 16, [0.0; 3], Attribution::default()).unwrap();
+        assert!(inspect_solid(&cap_sph).unwrap().valid_solid);
+
+        // G03: segmented box [2, 3, 4] -> 2 * (6 + 8 + 12) = 52 faces
+        let mut sbox = EditMesh::new();
+        append_box(&mut sbox, [1.0, 2.0, 3.0], [2, 3, 4], [0.0; 3], Attribution::default()).unwrap();
+        assert_eq!(inspect_solid(&sbox).unwrap().face_count, 52);
+
+        // G07: cone via cylinder(0, r, ..., height_segs=5) -> 121 faces
+        let mut cone5 = EditMesh::new();
+        append_cylinder(&mut cone5, 0.0, 1.0, 2.0, 24, 5, false, [0.0; 3], Attribution::default()).unwrap();
+        assert_eq!(inspect_solid(&cone5).unwrap().face_count, 121);
+
+        // G20: closed torus loft (8 x 6) -> 48V / 48F watertight valid solid, euler = 0
+        let mut rings = Vec::new();
+        for r in 0..8 {
+            let theta = (r as f64) * std::f64::consts::TAU / 8.0;
+            let (st, ct) = theta.sin_cos();
+            let mut ring = Vec::new();
+            for k in 0..6 {
+                let phi = (k as f64) * std::f64::consts::TAU / 6.0;
+                let (sp, cp) = phi.sin_cos();
+                let rad = 1.0 + 0.25 * cp;
+                ring.push([rad * ct, 0.25 * sp, rad * st]);
+            }
+            rings.push(ring);
+        }
+        let mut torus_loft = EditMesh::new();
+        append_loft_ext(&mut torus_loft, &rings, false, true, Attribution::default()).unwrap();
+        let ti = inspect_solid(&torus_loft).unwrap();
+        assert_eq!(ti.vert_count, 48);
+        assert_eq!(ti.face_count, 48);
+        assert!(ti.watertight && ti.manifold && ti.valid_solid);
+        assert_eq!(ti.euler_char, 0);
+        assert!(ti.volume > 0.0);
+        assert!(append_loft_ext(&mut EditMesh::new(), &rings[..2], false, true, Attribution::default()).is_err());
+    }
+
+    #[test]
+    fn p0_06_inspect_valid_solid_witnesses_and_spatial_relations() {
+        use crate::ops::assembly::append_mesh;
+        use crate::ops::primitives::append_cylinder;
+        use crate::ops::shell_full::{shell_full, ShellDirection, ShellFullOptions};
+        use crate::ops::wave2::flip_faces;
+
+        // Q04: zero-scaled box is watertight topologically but NOT valid_solid
+        let mut zero_box = make_box([1.0, 1.0, 1.0], [0.0; 3]);
+        for v in 0..zero_box.vertex_high_water {
+            if zero_box.is_vertex_alive(v) {
+                zero_box.set_position(v, 0.0, 0.0, 0.0);
+            }
+        }
+        let zi = inspect_solid(&zero_box).unwrap();
+        assert!(zi.watertight);
+        assert!(!zi.manifold);
+        assert!(!zi.valid_solid);
+        assert_eq!(zi.degenerate_count, 6);
+        assert!(zi.volume.is_nan());
+        assert_eq!(zi.volume_unavailable_reason, Some(VolumeUnavailableReason::DegenerateFaces));
+
+        // Q04: inverted box fails valid_solid with NonPositiveVolume
+        let mut inv_box = make_box([1.0, 1.0, 1.0], [0.0; 3]);
+        let all_f = inv_box.faces();
+        flip_faces(&mut inv_box, &all_f).unwrap();
+        let ii = inspect_solid(&inv_box).unwrap();
+        assert!(ii.watertight && ii.manifold && !ii.valid_solid);
+        assert!(ii.volume < 0.0);
+        assert_eq!(ii.volume_unavailable_reason, Some(VolumeUnavailableReason::NonPositiveVolume));
+
+        // Q04: open cylinder reports NaN volume + OpenShell
+        let mut open_cyl = EditMesh::new();
+        append_cylinder(&mut open_cyl, 0.5, 0.5, 1.0, 16, 1, true, [0.0; 3], Attribution::default()).unwrap();
+        let oi = inspect_solid(&open_cyl).unwrap();
+        assert!(!oi.watertight && !oi.valid_solid);
+        assert!(oi.volume.is_nan());
+        assert_eq!(oi.volume_unavailable_reason, Some(VolumeUnavailableReason::OpenShell));
+
+        // Q04: pinch vertex (two tetrahedra sharing a single vertex ID) is non-manifold
+        let mut pinch = EditMesh::new();
+        let apex = pinch.add_vertex(0.0, 0.0, 0.0).unwrap();
+        let a1 = pinch.add_vertex(1.0, 0.0, 0.0).unwrap();
+        let a2 = pinch.add_vertex(0.0, 1.0, 0.0).unwrap();
+        let a3 = pinch.add_vertex(0.0, 0.0, 1.0).unwrap();
+        let b1 = pinch.add_vertex(-1.0, 0.0, 0.0).unwrap();
+        let b2 = pinch.add_vertex(0.0, -1.0, 0.0).unwrap();
+        let b3 = pinch.add_vertex(0.0, 0.0, -1.0).unwrap();
+        for lp in [
+            [apex, a2, a1], [apex, a1, a3], [apex, a3, a2], [a1, a2, a3],
+            [apex, b1, b2], [apex, b3, b1], [apex, b2, b3], [b1, b3, b2],
+        ] {
+            pinch.add_face(&lp, 0).unwrap();
+        }
+        let pi = inspect_solid(&pinch).unwrap();
+        assert!(pi.watertight);
+        assert!(!pi.manifold);
+        assert!(!pi.valid_solid);
+        assert_eq!(pi.volume_unavailable_reason, Some(VolumeUnavailableReason::NonManifold));
+
+        // Q05: exact witness coordinates on disjoint pair + symmetry
+        let a = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
+        let b = make_box([1.0, 1.0, 1.0], [2.0, 0.0, 0.0]);
+        let (rel_ab, d_ab, pa, pb) = clearance_solid(&a, &b).unwrap();
+        let (rel_ba, d_ba, pba, pbb) = clearance_solid(&b, &a).unwrap();
+        assert_eq!(rel_ab, SpatialRelation::Disjoint);
+        assert_eq!(rel_ba, SpatialRelation::Disjoint);
+        assert!((d_ab - 1.0).abs() < 1e-6);
+        assert!((d_ba - 1.0).abs() < 1e-6);
+        assert!((pa[0] - 0.5).abs() < 1e-6);
+        assert!((pb[0] - 1.5).abs() < 1e-6);
+        assert!((length(sub(pa, pb)) - d_ab).abs() < 1e-6);
+        assert!((pba[0] - 1.5).abs() < 1e-6);
+        assert!((pbb[0] - 0.5).abs() < 1e-6);
+
+        // Q05: piercing triangle pair witness lies strictly on BOTH triangles
+        let t1 = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+        let t2 = [[0.5, 0.5, -1.0], [0.5, 0.5, 1.0], [1.5, 0.5, 0.0]];
+        let (ct, cd, cw1, cw2) = tri_pair_closest(&t1, &t2);
+        assert_eq!(ct, Contact::Cross);
+        assert_eq!(cd, 0.0);
+        let mut sc = [0.0; 6];
+        assert!(triangle_distance2(cw1, t1[0], t1[1], t1[2], &mut sc).sqrt() < 1e-9);
+        assert!(triangle_distance2(cw2, t2[0], t2[1], t2[2], &mut sc).sqrt() < 1e-9);
+        assert!(length(sub(cw1, cw2)) < 1e-9);
+
+        // Q06: flush touching boxes MUST report Touching (not Penetrating)
+        let touch = make_box([1.0, 1.0, 1.0], [1.0, 0.0, 0.0]);
+        let (rt, dt, pta, ptb) = clearance_solid(&a, &touch).unwrap();
+        assert_eq!(rt, SpatialRelation::Touching);
+        assert_eq!(dt, 0.0);
+        assert!((pta[0] - 0.5).abs() < 1e-6 && (ptb[0] - 0.5).abs() < 1e-6);
+
+        // Q06: overlapping boxes sharing a coplanar face still upgrade Touch -> Penetrating
+        let flush_overlap = make_box([0.5, 1.0, 1.0], [0.25, 0.0, 0.0]);
+        let (ro, do_, poa, pob) = clearance_solid(&a, &flush_overlap).unwrap();
+        assert_eq!(ro, SpatialRelation::Penetrating);
+        assert_eq!(do_, 0.0);
+        assert!(length(sub(poa, pob)) < 1e-6);
+
+        // Q06: multi-component join() containment + hollow shell non-containment
+        let big = make_box([4.0, 4.0, 4.0], [0.0; 3]);
+        let mut multi = make_box([1.0, 1.0, 1.0], [0.0; 3]);
+        let far = make_box([1.0, 1.0, 1.0], [5.0, 0.0, 0.0]);
+        append_mesh(&mut multi, &far, [0.0; 3], Attribution::default()).unwrap();
+        let (rm, dm, pma, pmb) = clearance_solid(&big, &multi).unwrap();
+        assert_eq!(rm, SpatialRelation::Contained);
+        assert!((dm - 1.5).abs() < 1e-6);
+        assert!((length(sub(pma, pmb)) - dm).abs() < 1e-6);
+
+        let mut hollow = make_box([4.0, 4.0, 4.0], [0.0; 3]);
+        let hf = hollow.faces();
+        shell_full(
+            &mut hollow,
+            &hf,
+            &[],
+            &ShellFullOptions {
+                thickness: 0.2,
+                direction: ShellDirection::In,
+                clamp: true,
+                taper: None,
+                folds: Vec::new(),
+                label: 0,
+                tolerance: 1e-5,
+            },
+        )
+        .unwrap();
+        assert_eq!(clearance_solid(&hollow, &a).unwrap().0, SpatialRelation::Disjoint);
+        let wall_chip = make_box([0.05, 0.05, 0.05], [1.9, 0.0, 0.0]);
+        assert_eq!(clearance_solid(&hollow, &wall_chip).unwrap().0, SpatialRelation::Contained);
     }
 }

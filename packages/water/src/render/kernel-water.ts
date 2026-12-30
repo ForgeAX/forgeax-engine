@@ -1,6 +1,6 @@
-// SI-metric (m, m/s, m^-1) & ForgeaX RH Y-up Thin Host Water Subsystem:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterViewExtension.cpp (SetupViewFamily / SetupView / UpdateGPUBuffers, lines 107-367, 584-786)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterSubsystem.cpp (ComputeUnderwaterPostProcess, lines 782-1012)
+// SI-metric (m, m/s, m^-1) & ForgeAX RH Y-up Thin Host Water Render Subsystem:
+// coordinates WaterInfo capture, shallow-water fluid simulation, spectral ocean synthesis,
+// Single-Layer Water surface draws, and underwater post-processing per view.
 
 import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
@@ -434,12 +434,12 @@ function evaluateStandaloneResolvedBodyQuery(
 }
 
 /**
- * ForgeaX `Water view orchestrator` + `WaterSystem` Thin Host Orchestrator:
- * - Enforces `ABI-7` (`isCameraUnderwater === false`, matching `SingleLayerWaterComposite:68-69`);
- * - Executes `surfaceSync.syncDraws` strictly BEFORE `syncUnderwater` so underwater post-process
+ * ForgeAX thin host render orchestrator for water subsystems:
+ * - Keeps `isCameraUnderwater === false` on the deferred reflection composite path;
+ * - Executes `surfaceSync.syncDraws` before `syncUnderwater` so underwater post-processing
  *   binds same-frame `WaterBodyData`, `WaterGerstnerWaves`, `WaterZoneUniform`, and `WaterInfoTexture`;
- * - Guards primary view sliding windows & underwater post-process from offscreen reflection/capture views;
- * - Reuses registered RenderGraph feature shells across `clear()` cycles and recovers safely from GPU Device Lost.
+ * - Guards primary view sliding windows and underwater post-processing from offscreen capture views;
+ * - Reuses registered RenderGraph feature shells across `clear()` cycles and recovers from GPU device loss.
  */
 export class KernelWaterSystems implements KernelSurfaceSubsystem {
   readonly collector = new WaterRenderWorldCollector();
@@ -532,10 +532,9 @@ export class KernelWaterSystems implements KernelSurfaceSubsystem {
   }
 
   /**
-   * ABI-7 & `SingleLayerWaterComposite:68-69` (`const bool CameraIsUnderWater = false;`):
-   * Always returns `false` so Deferred Composite never activates `water-reflection-composite.wgsl:238-244`.
-   * Underwater upward TIR/Snell optics (`Water_Underside`) and underwater fog/meniscus (`water-underwater.wgsl`)
-   * execute orthogonally in SLW + `WATER_ADVANCED_KERNEL_FEATURE`.
+   * Always returns `false` so deferred reflection compositing stays on the above-water path;
+   * underside Snell's window/TIR optics and underwater fog/meniscus execute independently in
+   * Single-Layer Water surface shading and `WATER_ADVANCED_KERNEL_FEATURE`.
    */
   get isCameraUnderwater(): boolean {
     return false;
@@ -557,7 +556,7 @@ export class KernelWaterSystems implements KernelSurfaceSubsystem {
     this.checkDeviceIdentity();
     this.surfaceSync.beginFrameView(world, frame.displayView, frame.cameraPosition);
 
-    // Offscreen camera guard (WaterViewExtension.cpp:725-786):
+    // Offscreen camera guard:
     // Scene captures, planar reflections, and render-to-texture passes must not dirty primary WaterZone
     // sliding windows, advance fluid/FFT solvers, or overwrite primary underwater post-process state.
     if (frame.displayView === undefined) {
@@ -864,8 +863,8 @@ export class KernelWaterSystems implements KernelSurfaceSubsystem {
     if (collectedZoneGuid !== undefined) {
       return this.waterInfoSync.published(collectedZoneGuid);
     }
-    //  ShallowWaterSubsystem.cpp:1330-1406: syncFrame executes waterInfoSync before surfaceSync.syncDraws;
-    // resolve owning zoneGuid directly on Frame 0 so SimStage[3] initializes against true WaterInfoTexture bathymetry.
+    // syncFeatures runs waterInfoSync before surfaceSync.syncDraws; resolve the owning zoneGuid
+    // directly on frame 0 so the shallow-water solver initializes against live WaterInfo bathymetry.
     const world = this.activeFrameWorld;
     if (world?.hasResource(WATER_SYSTEM_RESOURCE)) {
       const waterSystem = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
@@ -1067,8 +1066,8 @@ export class KernelWaterSystems implements KernelSurfaceSubsystem {
       viewState.selectedBody !== undefined
         ? this.surfaceSync.resolvedBody(viewState.selectedBody)
         : undefined;
-    // SceneView.h:IsUnderwater uses positive depth. Post processing can begin
-    // earlier, while the near plane alone intersects the wave envelope.
+    // Camera submersion requires strictly positive underwater depth; post-processing can begin
+    // earlier while the near plane alone intersects the wave amplitude envelope.
     const cameraUnderwater = viewState.depthUnderwaterM > 0;
     const possiblyIntersecting = viewState.intersection === 'possibly-intersecting';
     const waterLevelM = selectedRecord?.constantSurfaceYM ?? 0;

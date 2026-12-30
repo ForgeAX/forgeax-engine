@@ -182,7 +182,7 @@ export function adoptReceivedMaterialTemplatePrograms(
   }
 }
 
-function isBuiltinRuntimeStaticSelection(
+export function isBuiltinRuntimeStaticSelection(
   asset: BuiltinStandardSurfaceCandidate | undefined,
   names: readonly string[],
 ): boolean {

@@ -168,8 +168,8 @@ export function lerp(out: Vec2, a: Vec2Like, b: Vec2Like, t: number): Vec2 {
 /**
  * out = frame-rate-INDEPENDENT exponential smoothing of `current` toward `target`:
  * `lerp(current, target, 1 − exp(−decayRate · dt))`. Semantics match Bevy
- * `StableInterpolate::smooth_nudge` / three.js `MathUtils.damp` (1st-order decay, NOT Unity
- * `SmoothDamp`'s 2nd-order spring). `dt=0` → out=current; large `decayRate·dt` → out≈target.
+ * `StableInterpolate::smooth_nudge` / three.js `MathUtils.damp` (1st-order exponential decay,
+ * not a 2nd-order spring). `dt=0` → out=current; large `decayRate·dt` → out≈target.
  * Frame-rate independent by construction (one `dt` step = two composed `dt/2` steps). aliasing-safe.
  * See vec3.smoothDamp for the full contract. */
 export function smoothDamp(

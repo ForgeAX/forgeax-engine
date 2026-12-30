@@ -53,7 +53,11 @@ fn spotVisibility(pixel : vec2<f32>, light : DirectLightSlot, receiver : Punctua
   let receiver = spotReceiver(in, light);
   if (!receiver.covered) { discard; }
   let tile = i32(light.metadata.y & 3u);
-  return spotVisibility(in.position.xy, light, receiver, tile, __FX_TPL_0__);
+#ifdef ROUTE_A_SHADOW_PARAMS
+  return spotVisibility(in.position.xy, light, receiver, tile, shadowParams[8 + tile]);
+#else
+  return spotVisibility(in.position.xy, light, receiver, tile, spotDefaultShadowParams(light.metadata.x));
+#endif
 }
 
 @fragment fn fs_spot_compact(in : PunctualProjectionVertex) -> @location(0) vec4<f32> {

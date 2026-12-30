@@ -1,6 +1,6 @@
 import type { CaseReport } from '../contracts/types';
 
-export const TRANSPARENCY_POST_CASE_IDS = ['transparent-ldr-urp', 'transparent-hdr-hdrp'] as const;
+export const TRANSPARENCY_POST_CASE_IDS = ['transparent-ldr-forward', 'transparent-hdr-deferred'] as const;
 
 export interface TransparencyPostReportCheck {
   readonly ok: boolean;

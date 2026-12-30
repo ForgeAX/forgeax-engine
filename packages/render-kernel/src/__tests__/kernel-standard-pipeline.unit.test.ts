@@ -3,7 +3,7 @@ import {
   forwardLightVariant,
   forwardShadowFilter,
   type KernelStandardMaterialInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createNativeRenderKernel,

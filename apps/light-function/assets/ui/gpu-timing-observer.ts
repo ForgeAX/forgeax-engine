@@ -67,7 +67,7 @@ export function isLightFunctionConsumerPassName(passName: string): boolean {
   );
 }
 
-/** Tracks completed frame count and measured FPS over 500ms windows (aligned with vc-ue5). */
+/** Tracks completed frame count and measured FPS over 500ms windows. */
 export function completedFrameStats() {
   let last: FrameIdentity | undefined;
   const retiredWorlds = new Set<string | undefined>();

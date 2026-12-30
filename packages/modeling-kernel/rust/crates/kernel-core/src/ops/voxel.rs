@@ -788,7 +788,7 @@ impl<'a> WindingTree<'a> {
                 let lc = length(c);
                 let num = dot(a, cross(b, c));
                 let den = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
-                total += 2.0 * num.atan2(den);
+                total += 2.0 * crate::dmath::atan2(num, den);
                 visits += 1;
             }
         }
@@ -1135,8 +1135,36 @@ pub fn build_voxel_field(
     faces: &[i32],
     opts: &VoxelFieldOptions,
 ) -> Result<VoxelFieldReport, KernelError> {
+    build_voxel_field_with_cancel(mesh, faces, opts, None)
+}
+
+pub fn build_voxel_field_with_cancel(
+    mesh: &EditMesh,
+    faces: &[i32],
+    opts: &VoxelFieldOptions,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<VoxelFieldReport, KernelError> {
+    if cancel.is_some_and(|f| f()) {
+        return Err(KernelError::new(
+            crate::error::KernelErrorCode::Cancelled,
+            "voxel",
+            "operation cancelled",
+        ));
+    }
     if !opts.voxel_size.is_finite() || opts.voxel_size <= 0.0 {
         return Err(KernelError::invalid_value("voxelSize", "must be > 0"));
+    }
+    if !opts.margin.is_finite() || opts.margin < 0.0 {
+        return Err(KernelError::invalid_value("margin", "must be finite and >= 0"));
+    }
+    if !opts.radius.is_finite() || opts.radius < 0.0 {
+        return Err(KernelError::invalid_value("radius", "must be finite and >= 0"));
+    }
+    if opts.work_budget.is_nan() || opts.work_budget <= 0.0 {
+        return Err(KernelError::invalid_value(
+            "workBudget",
+            "must be > 0 (finite or Infinity)",
+        ));
     }
     let soup = soup_of(mesh, faces);
     if soup.face.is_empty() {
@@ -1167,6 +1195,13 @@ pub fn build_voxel_field(
     let mut values: Option<Vec<f64>> = None;
     let mut nearest: Option<Vec<i32>> = None;
     for group in &groups {
+        if cancel.is_some_and(|f| f()) {
+            return Err(KernelError::new(
+                crate::error::KernelErrorCode::Cancelled,
+                "voxel",
+                "operation cancelled",
+            ));
+        }
         let mut tris = Vec::new();
         for f in group {
             if let Some(ts) = face_tris.get(f) {
@@ -1433,6 +1468,32 @@ pub fn surface_nets_full(
     opts: &VoxelSurfaceOptions,
     attr: Attribution,
 ) -> Result<VoxelSurfaceReport, KernelError> {
+    surface_nets_full_with_cancel(grid, hermite_source, opts, attr, None)
+}
+
+pub fn surface_nets_full_with_cancel(
+    grid: &SdfGrid,
+    hermite_source: Option<(&EditMesh, &[i32])>,
+    opts: &VoxelSurfaceOptions,
+    attr: Attribution,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<VoxelSurfaceReport, KernelError> {
+    if cancel.is_some_and(|f| f()) {
+        return Err(KernelError::new(
+            crate::error::KernelErrorCode::Cancelled,
+            "voxel.surface_nets",
+            "operation cancelled",
+        ));
+    }
+    if !opts.iso.is_finite() {
+        return Err(KernelError::invalid_value("iso", "iso must be finite"));
+    }
+    if opts.work_budget.is_nan() || opts.work_budget <= 0.0 {
+        return Err(KernelError::invalid_value(
+            "workBudget",
+            "must be > 0 (finite or Infinity)",
+        ));
+    }
     let [nx, ny, nz] = [
         grid.dims[0] as usize,
         grid.dims[1] as usize,
@@ -1946,6 +2007,13 @@ pub fn surface_nets_full(
                 out.set_position(v, p[0], p[1], p[2]);
             }
             spend_work(&mut spent, opts.work_budget, verts.len() * 8)?;
+            if cancel.is_some_and(|f| f()) {
+                return Err(KernelError::new(
+                    crate::error::KernelErrorCode::Cancelled,
+                    "voxel.surface_nets",
+                    "operation cancelled",
+                ));
+            }
         }
     }
 

@@ -382,7 +382,7 @@ const DISPOSED_KERNEL = new Proxy(
 
 /**
  * Deduplicates immutable `GPUShaderModule` compilation by WGSL source on a WebGPU `GPUDevice`.
- * Multi-entry-point WGSL modules (DoF, TSR, HZB, etc.) register several shader programs from the
+ * Multi-entry-point WGSL modules (DoF, TemporalUpscaler, HZB, etc.) register several shader programs from the
  * same source string; caching at the device boundary shares one compiled module across entry
  * points without leaking references past device loss or disposal.
  */

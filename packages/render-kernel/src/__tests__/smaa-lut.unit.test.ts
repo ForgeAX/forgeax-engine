@@ -6,7 +6,7 @@ import {
   ANTIALIAS_NONE,
   ANTIALIAS_SMAA,
   ANTIALIAS_TAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   KernelAutowireSync,
   ok,
 } from '../index.js';
@@ -45,13 +45,13 @@ function lookupSearchLength(
   return (raw / 255) * (255 / 127);
 }
 
-describe('UE 5.9 SMAA LUTs, presets, and enum alignment', () => {
-  it('aligns ANTIALIAS_* constants 1:1 with UE 5.9 EAntiAliasingMethod', () => {
+describe('SMAA LUTs, presets, and enum alignment', () => {
+  it('aligns ANTIALIAS_* constants 1:1 with EAntiAliasingMethod', () => {
     expect(ANTIALIAS_NONE).toBe(0);
     expect(ANTIALIAS_FXAA).toBe(1);
     expect(ANTIALIAS_TAA).toBe(2);
     expect(ANTIALIAS_MSAA).toBe(3);
-    expect(ANTIALIAS_TSR).toBe(4);
+    expect(ANTIALIAS_TEMPORAL_UPSCALER).toBe(4);
     expect(ANTIALIAS_SMAA).toBe(5);
     expect(ANTIALIAS_MSAA_FXAA).toBe(6);
   });
@@ -122,7 +122,7 @@ describe('UE 5.9 SMAA LUTs, presets, and enum alignment', () => {
     expect(lookupSearchLength(lut.search, 0, 7, true)).toBe(0);
   });
 
-  it('resolves all 4 UE 5.9 SMAA quality presets and packs the 64-byte UBO', () => {
+  it('resolves all 4 SMAA quality presets and packs the 64-byte UBO', () => {
     expect(resolveSmaaPreset('low')).toMatchObject({
       quality: 0,
       threshold: 0.15,
@@ -195,7 +195,7 @@ describe('UE 5.9 SMAA LUTs, presets, and enum alignment', () => {
       Transform: { name: 'Tr' },
       GlobalTransform: { name: 'Gtr' },
       antialiasTaa: ANTIALIAS_TAA,
-      antialiasTsr: ANTIALIAS_TSR,
+      antialiasTemporalUpscaler: ANTIALIAS_TEMPORAL_UPSCALER,
       antialiasSmaa: ANTIALIAS_SMAA,
       exposureAuto: 1,
       aoInherit: -1,

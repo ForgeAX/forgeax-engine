@@ -166,6 +166,32 @@ struct VertexOutput { @builtin(position) position : vec4<f32>, @location(0) uv :
 }
 `;
 
+/**
+ * Deferred SSR current-frame half-res source color downsample combining the split
+ * lighting HDR target with its separated indirect-specular fallback MRT before
+ * `ssr-compose`. Because `reflectionFallback.rgb` is zero on sky/unlit pixels
+ * and `apply_view_fog(..., true)` applies linear transmittance only, summing
+ * before bilinear reduction preserves exact non-recursive scene radiance
+ * without double-counting or silhouette darkening.
+ * Dense bindings: 0=scene(f32), 1=reflectionFallback(f32), 2=sceneSampler(sampler).
+ */
+export const SSR_DEFERRED_HIT_COLOR_DOWNSAMPLE_WGSL = /* wgsl */ `
+struct VertexOutput { @builtin(position) position : vec4<f32>, @location(0) uv : vec2<f32> };
+@group(0) @binding(0) var scene : texture_2d<f32>;
+@group(0) @binding(1) var reflectionFallback : texture_2d<f32>;
+@group(0) @binding(2) var sceneSampler : sampler;
+@vertex fn vs_main(@builtin(vertex_index) index : u32) -> VertexOutput {
+  var positions = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  let position = positions[index];
+  return VertexOutput(vec4<f32>(position, 0.0, 1.0), position * vec2<f32>(0.5, -0.5) + 0.5);
+}
+@fragment fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
+  let base = textureSampleLevel(scene, sceneSampler, input.uv, 0.0).rgb;
+  let refl = textureSampleLevel(reflectionFallback, sceneSampler, input.uv, 0.0).rgb;
+  return vec4<f32>(base + refl, 1.0);
+}
+`;
+
 const SSR_COMPOSE_BODY = /*#__PURE__*/ (() =>
   stripBindings(preprocessWgsl(ssrComposeSource, { PORTABLE_FRAGMENT: false }))
     .replace(

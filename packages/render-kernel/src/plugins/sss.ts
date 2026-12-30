@@ -1,5 +1,5 @@
 import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
-import { createSubsurfaceScatterKernelFeature } from '@forgeax/engine-shader/srp-sss';
+import { createSubsurfaceScatterKernelFeature } from '@forgeax/engine-shader/feature-sss';
 import type {} from '../graph/render-plugin-host.js';
 
 export const sssPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

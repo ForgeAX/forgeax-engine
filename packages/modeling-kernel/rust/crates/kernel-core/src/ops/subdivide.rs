@@ -7,7 +7,7 @@ use crate::error::KernelError;
 use crate::mesh::geom::{cross, dot, face_centroid, length, newell, Vec3};
 use crate::mesh::rewrite::{flag_sharpness_with_fallback, with_crease};
 use crate::mesh::{CornerChannelKind, EditMesh, CHANNEL_COUNT, EDGE_SHARP, NONE};
-use crate::ops::soft::face_folded;
+use crate::ops::soft::{face_folded, OpBudget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -404,6 +404,27 @@ fn refine_once(
     Ok((out, next_selected, child_sharp, parent))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SubdivideOptions {
+    pub levels: u32,
+    pub scheme: SubdivisionScheme,
+    pub boundary: SubdivisionBoundary,
+    pub crease_sharpness: f64,
+    pub tolerance: f64,
+}
+
+impl Default for SubdivideOptions {
+    fn default() -> Self {
+        Self {
+            levels: 1,
+            scheme: SubdivisionScheme::CatmullClark,
+            boundary: SubdivisionBoundary::EdgeAndCorner,
+            crease_sharpness: f64::INFINITY,
+            tolerance: 1e-6,
+        }
+    }
+}
+
 pub struct SubdivideReport {
     pub refined_faces: usize,
     pub out_faces: usize,
@@ -463,11 +484,47 @@ pub fn subdivide_report(
     face_budget: usize,
     tolerance: f64,
 ) -> Result<SubdivideReport, KernelError> {
+    let budget = OpBudget {
+        face_budget: Some(face_budget),
+        work_budget: f64::INFINITY,
+        cancel: None,
+    };
+    let opts = SubdivideOptions {
+        levels,
+        scheme,
+        boundary,
+        crease_sharpness,
+        tolerance,
+    };
+    subdivide_report_with_budget(mesh, faces, &opts, &budget)
+}
+
+/// Budgeted, cancellable subdivision over `faces` with pre-allocation face-budget checks.
+pub fn subdivide_report_with_budget(
+    mesh: &mut EditMesh,
+    faces: &[i32],
+    opts: &SubdivideOptions,
+    budget: &OpBudget<'_>,
+) -> Result<SubdivideReport, KernelError> {
+    budget.validate("subdivide")?;
+    budget.check_cancel("subdivide")?;
+    let levels = opts.levels;
+    let scheme = opts.scheme;
+    let boundary = opts.boundary;
+    let crease_sharpness = opts.crease_sharpness;
+    let tolerance = opts.tolerance;
+    let face_budget = budget.face_budget.unwrap_or(usize::MAX);
     if levels < 1 {
         return Err(KernelError::invalid_value("levels", "levels must be >= 1"));
     }
     if crease_sharpness.is_nan() || crease_sharpness <= 0.0 {
         return Err(KernelError::invalid_value("creaseSharpness", "must be > 0"));
+    }
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(KernelError::invalid_value(
+            "tolerance",
+            "tolerance is finite and >= 0",
+        ));
     }
 
     let mut corners = 0usize;
@@ -479,6 +536,12 @@ pub fn subdivide_report(
             selected_count += 1;
             corners += mesh.f_len[f as usize].max(0) as usize;
         }
+    }
+    if selected_count == 0 {
+        return Err(KernelError::selection_empty(
+            "subdivide",
+            "no live faces selected",
+        ));
     }
     let untouched = mesh.face_count().saturating_sub(selected_count);
     let mut predicted = corners;
@@ -497,6 +560,8 @@ pub fn subdivide_report(
             format!("predicted:{}", predicted.saturating_add(untouched)),
         ));
     }
+    let mut spent = 0.0f64;
+    budget.spend_work(&mut spent, "subdivide", predicted.saturating_mul(4))?;
 
     let (before_min, before_max) = mesh_bounds(mesh);
     let (closed, volume_before, area) = mesh_volume_and_area(mesh);
@@ -519,6 +584,7 @@ pub fn subdivide_report(
 
     let mut current = mesh.clone();
     for _ in 0..levels {
+        budget.check_cancel("subdivide")?;
         let (next_mesh, next_sel, next_sharp, parent) =
             refine_once(&current, &selected, scheme, boundary, &sharp)?;
         let mut composed = vec![NONE; parent.len()];
@@ -532,6 +598,7 @@ pub fn subdivide_report(
         selected = next_sel;
         sharp = next_sharp;
     }
+    budget.check_cancel("subdivide")?;
 
     let out_faces_list = current.faces();
     let out_faces = out_faces_list.len();
@@ -595,6 +662,18 @@ pub fn subdivide_report(
         folded_sites,
         origin: compact_origin,
     })
+}
+
+/// Non-destructive subdivision returning a new derived mesh while keeping `mesh` unchanged.
+pub fn subdivide_copy(
+    mesh: &EditMesh,
+    faces: &[i32],
+    opts: &SubdivideOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, SubdivideReport), KernelError> {
+    let mut copy = mesh.clone();
+    let report = subdivide_report_with_budget(&mut copy, faces, opts, budget)?;
+    Ok((copy, report))
 }
 
 /// Subdivide `faces` in-place on `mesh` for `levels >= 1`.

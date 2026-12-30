@@ -4,4 +4,4 @@ export {
   type PointsLinesBlendMode,
   type PointsLinesKernelDrawItem,
   type PointsLinesKernelFeatureHandle,
-} from '@forgeax/engine-shader/srp-points-lines';
+} from '@forgeax/engine-shader/feature-points-lines';

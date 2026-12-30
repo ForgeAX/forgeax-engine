@@ -16,7 +16,7 @@ import type {
   PreparedVisibilityRasterDraw,
   PreparedVisibilityViewPlan,
   VisibilityBufferFrameDiagnostics,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   CLUSTER_LOD_DRAW_PAIR_BYTES,
   CLUSTER_LOD_OPAQUE_QUEUE,
@@ -36,7 +36,7 @@ import {
   OBJ_FLAG_MASKED,
   OBJ_FLAG_TRANSPARENT,
   OBJ_FLAG_VISIBLE,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { MaterialId, MeshId } from '../handles.js';
 import type { CachedMaterialRecord, CachedMeshRecord } from './standard-renderer-resources.js';
 
@@ -2351,6 +2351,30 @@ function validateVisiblePixelPartition(
   );
 }
 
+export interface StandardRendererClusterLodInventoryOwner {
+  readonly lastFrameMeta?:
+    | {
+        readonly width: number;
+        readonly height: number;
+        readonly cameraViewProj: Float32Array;
+        readonly cameraLayerMask?: number | undefined;
+        readonly deferredPath: boolean;
+        readonly requestedClusterLod: boolean;
+        readonly requestedVisibilityBuffer: boolean;
+      }
+    | undefined;
+  readonly buildMaterialsLookup: () => ReadonlyMap<MaterialId, CachedMaterialRecord>;
+  readonly controller: Parameters<typeof buildSceneGeometryInventory>[0]['clusterLodController'];
+  readonly diagnostics: ClusterLodFrameDiagnostics | undefined;
+}
+
+const EMPTY_CLUSTER_LOD_INVENTORY_CONTROLLER = {
+  currentMainPlan: undefined,
+  hasAsset: () => false,
+  getAsset: () => undefined,
+  checkObjectAdmission: () => ({ eligible: false, reason: 'missing-cluster-artifact' }),
+} as unknown as Parameters<typeof buildSceneGeometryInventory>[0]['clusterLodController'];
+
 export interface StandardRendererInventoryOwner {
   readonly assets: { readonly getSceneRowToObjectId?: () => ArrayLike<number> | undefined };
   readonly resolveDirectRowObject: (id: number) => DirectRowIndirectObjectInfo | undefined;
@@ -2359,22 +2383,7 @@ export interface StandardRendererInventoryOwner {
   readonly directRowIndirect?: {
     readonly getLastMainDrawsBySceneRow: () => ReadonlyMap<number, DirectRowEncodedDrawSnapshot>;
   };
-  readonly clusterLod: {
-    readonly lastFrameMeta?:
-      | {
-          readonly width: number;
-          readonly height: number;
-          readonly cameraViewProj: Float32Array;
-          readonly cameraLayerMask?: number | undefined;
-          readonly deferredPath: boolean;
-          readonly requestedClusterLod: boolean;
-          readonly requestedVisibilityBuffer: boolean;
-        }
-      | undefined;
-    readonly buildMaterialsLookup: () => ReadonlyMap<MaterialId, CachedMaterialRecord>;
-    readonly controller: Parameters<typeof buildSceneGeometryInventory>[0]['clusterLodController'];
-    readonly diagnostics: ClusterLodFrameDiagnostics | undefined;
-  };
+  readonly clusterLod?: StandardRendererClusterLodInventoryOwner | undefined;
   readonly visibilityBuffer?:
     | {
         readonly diagnostics: VisibilityBufferFrameDiagnostics;
@@ -2393,6 +2402,7 @@ export interface StandardRendererInventoryOwner {
               >[0]['visibilityBufferPlan'];
             }
           | undefined;
+        readonly clusterLod?: StandardRendererClusterLodInventoryOwner | undefined;
       }
     | undefined;
 }
@@ -2414,7 +2424,8 @@ export function buildStandardRendererGeometryInventory(
   owner: StandardRendererInventoryOwner,
   opts?: SceneGeometryInventoryQuery,
 ): SceneGeometryInventory {
-  const m = owner.clusterLod.lastFrameMeta;
+  const cl = owner.clusterLod ?? owner.slotSubs?.clusterLod;
+  const m = cl?.lastFrameMeta;
   return buildSceneGeometryInventory({
     receiptIdentity: opts?.receiptIdentity,
     width: m?.width ?? 1,
@@ -2427,11 +2438,11 @@ export function buildStandardRendererGeometryInventory(
     rowToObjectId: owner.assets.getSceneRowToObjectId?.(),
     resolveObject: owner.resolveDirectRowObject,
     meshesById: owner.meshesById,
-    materialsById: owner.clusterLod.buildMaterialsLookup(),
+    materialsById: cl?.buildMaterialsLookup() ?? new Map(),
     materialMetaById: owner.materialMetaById,
-    clusterLodController: owner.clusterLod.controller,
-    clusterLodDiagnostics: owner.clusterLod.diagnostics,
-    clusterLodMainPlan: owner.clusterLod.controller.currentMainPlan,
+    clusterLodController: cl?.controller ?? EMPTY_CLUSTER_LOD_INVENTORY_CONTROLLER,
+    clusterLodDiagnostics: cl?.diagnostics,
+    clusterLodMainPlan: cl?.controller.currentMainPlan,
     clusterLodGpuReadback: opts?.clusterLodGpuReadback,
     visibilityBufferDiagnostics: (owner.visibilityBuffer ?? owner.slotSubs?.vis)?.diagnostics,
     visibilityBufferPlan: (owner.visibilityBuffer ?? owner.slotSubs?.vis)?.currentPlan,

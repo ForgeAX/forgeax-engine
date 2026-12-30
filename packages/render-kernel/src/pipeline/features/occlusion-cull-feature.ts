@@ -8,4 +8,4 @@ export {
   type OcclusionCullInspection,
   type OcclusionCullKernelFeatureHandle,
   type OcclusionCullKernelFeatureOptions,
-} from '@forgeax/engine-shader/srp-occlusion-cull';
+} from '@forgeax/engine-shader/feature-occlusion-cull';

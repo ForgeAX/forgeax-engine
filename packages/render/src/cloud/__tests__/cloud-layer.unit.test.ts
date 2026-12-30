@@ -145,7 +145,7 @@ describe('volume component and view policy', () => {
       reconstruct: [644, 362],
       fullFactor: 8,
     });
-    // A float32 0.4 converts back to exactly 2.5 in UE before integer rounding.
+    // A float32 0.4 converts back to exactly 2.5 in before integer rounding.
     expect(grid(2, Math.fround(0.4))).toMatchObject({
       trace: [129, 73],
       reconstruct: [515, 290],

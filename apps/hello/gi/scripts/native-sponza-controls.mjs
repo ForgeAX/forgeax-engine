@@ -202,21 +202,22 @@ export function commandForKey(code, modifiers = undefined) {
 /** Exposure is Camera-owned; this only constructs its public authoring value.
  * @param {boolean} automatic
  * @param {number} ev
- * @param {boolean} ue
+ * @param {boolean} wideRange
  * @returns {import('@forgeax/engine-render').CameraExposure}
  */
-export function exposureForControls(automatic, ev, ue = false) {
+export function exposureForControls(automatic, ev, wideRange = false) {
   if (!Number.isFinite(ev)) throw new TypeError('Exposure EV must be finite');
   const compensationEv = Math.max(-8, Math.min(8, ev));
   // The meter needs headroom for the shaded arcade and outward-facing views.
   if (!automatic) return { kind: 'manual', multiplier: 2 ** compensationEv };
   return {
     kind: 'auto',
-    ...(ue ? { adaptation: 'ue-eye-adaptation' } : {}),
+    ...(wideRange ? { adaptation: 'histogram-eye-adaptation' } : {}),
     fallback: 1,
     compensationEv,
     // Cover sunlit courtyard through dim 1st-floor indoor corridors without clipping highlights.
-    rangeEv: ue ? [-20, 11] : [-4, 8],
-    rates: ue ? [3, 1] : [2, 1],
+    minBrightness: wideRange ? -20 : -4,
+    maxBrightness: wideRange ? 11 : 8,
+    rates: wideRange ? [3, 1] : [2, 1],
   };
 }

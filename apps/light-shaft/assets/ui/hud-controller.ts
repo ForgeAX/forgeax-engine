@@ -13,7 +13,7 @@ const consumerLabels: Record<string, string> = {
 };
 const aaLabels: Record<AntialiasMode, string> = {
   taa: '主TAA',
-  tsr: '主TSR',
+  'temporal-upscaler': '主时域超分',
   fxaa: 'FXAA',
   msaa: '4xMSAA',
   none: '无AA',

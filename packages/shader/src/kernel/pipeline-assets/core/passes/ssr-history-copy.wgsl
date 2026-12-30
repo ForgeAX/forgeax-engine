@@ -1,6 +1,6 @@
 
 @group(0) @binding(0) var t_src: texture_2d<f32>;
-__FX_TPL_0__
+
 @fragment
 fn fs_ssr_history_copy(in: VsOut) -> @location(0) vec4<f32> {
   let dims = vec2<i32>(textureDimensions(t_src, 0));

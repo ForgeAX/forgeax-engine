@@ -2,7 +2,7 @@ import type {
   KernelStandardFrameInput,
   KernelStandardPipelineFrame,
   ProjectedDecalKernelFeatureHandle,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { KernelStandardGraphTopology } from './standard-graph.js';
 import type { StandardRendererPassHost } from './standard-renderer-pass-host.js';

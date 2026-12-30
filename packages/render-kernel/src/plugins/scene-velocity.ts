@@ -2,7 +2,7 @@ import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine
 import {
   buildCustomSurfaceSceneVelocityWgsl,
   createSceneVelocityKernelFeature,
-} from '@forgeax/engine-shader/srp-scene-velocity';
+} from '@forgeax/engine-shader/feature-scene-velocity';
 import type {} from '../graph/render-plugin-host.js';
 
 import { setCustomSceneVelocityWgslBuilder } from '../host-bridge/custom-surface-sync.js';

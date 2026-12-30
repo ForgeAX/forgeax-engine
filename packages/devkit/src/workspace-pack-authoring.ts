@@ -181,6 +181,35 @@ export function createWorkspacePackAuthoring(options: {
       };
     };
   };
+  const resolveExternalDependencies = async (
+    packageId: string,
+    assets: Readonly<Record<string, { readonly refs?: readonly string[] }>>,
+    existing: Readonly<Record<string, string>>,
+    sourcePath: string,
+    signal: AbortSignal,
+  ): Promise<Record<string, string>> => {
+    const pkg = definePackageId(packageId);
+    const own = new Set(
+      Object.keys(assets).map((key) => AssetGuid.format(AssetGuid.derive(pkg, key))),
+    );
+    const refs = new Set<string>();
+    for (const asset of Object.values(assets)) {
+      for (const ref of asset.refs ?? []) {
+        const normalized = ref.toLowerCase();
+        if (!own.has(normalized) && !Object.hasOwn(existing, normalized)) refs.add(normalized);
+      }
+    }
+    const merged = { ...existing };
+    if (refs.size === 0) return merged;
+    const publication = publicationLookup(requireCatalog(), signal);
+    for (const ref of refs) {
+      const { row, digest } = await publication(ref);
+      if (!digest || !row) throw new Error(`Missing saved dependency ${ref}`);
+      merged[ref] = digest;
+      observe(sourcePath, row.sourcePath);
+    }
+    return merged;
+  };
   const generate = async ({
     document,
     values,
@@ -191,16 +220,8 @@ export function createWorkspacePackAuthoring(options: {
     if (document.format === 'direct') {
       const json = JSON.parse(source.write(new Map(Object.entries(values)))) as DirectPackJson;
       const blobs: Record<string, Uint8Array<ArrayBuffer>> = {};
-      const dependencies: Record<string, string> = {};
       const projectRoot = await realpath(options.root);
-      const own = new Set(
-        Object.keys(json.assets).map((key) =>
-          AssetGuid.format(AssetGuid.derive(definePackageId(json.packageId), key)),
-        ),
-      );
-      const refs = new Set<string>();
       for (const asset of Object.values(json.assets)) {
-        for (const ref of asset.refs ?? []) if (!own.has(ref)) refs.add(ref);
         for (const artifact of Object.values(asset.artifacts ?? {})) {
           const path = artifact.path;
           if (typeof path !== 'string' || Object.hasOwn(blobs, path)) continue;
@@ -214,15 +235,13 @@ export function createWorkspacePackAuthoring(options: {
           observe(document.sourcePath, absolute);
         }
       }
-      if (refs.size) {
-        const publication = publicationLookup(requireCatalog(), signal);
-        for (const ref of refs) {
-          const { row, digest } = await publication(ref);
-          if (!digest || !row) throw new Error(`Missing saved dependency ${ref}`);
-          dependencies[ref] = digest;
-          observe(document.sourcePath, row.sourcePath);
-        }
-      }
+      const dependencies = await resolveExternalDependencies(
+        json.packageId,
+        json.assets,
+        {},
+        document.sourcePath,
+        signal,
+      );
       const outputs = Object.fromEntries(
         Object.entries(json.assets).map(([key, asset]) => [
           key,
@@ -401,6 +420,16 @@ export function createWorkspacePackAuthoring(options: {
                 : (
                     await prepareRuntimePackContent(document.packageId, outputs, optionsForContent)
                   ).unwrap();
+            if ('assets' in content.source) {
+              const resolvedDeps = await resolveExternalDependencies(
+                content.source.packageId,
+                content.source.assets,
+                content.dependencies ?? {},
+                document.sourcePath,
+                signal,
+              );
+              content = { ...content, dependencies: resolvedDeps };
+            }
           }
           signal.throwIfAborted();
           const target = requireTarget(document.sourcePath);

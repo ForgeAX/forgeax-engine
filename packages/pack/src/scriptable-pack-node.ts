@@ -820,21 +820,24 @@ async function loadModuleInExecutor(
   readonly loaded: unknown;
   readonly loadedSources: Readonly<Record<string, string>> | undefined;
   readonly liveDeclaration: PackAuthoringDeclaration | undefined;
+  readonly liveDeclarationError: PackAuthoringError | undefined;
 }> {
   const nativeExecutor = executor instanceof WorkerScriptablePackExecutor;
   let snapshot = options.sourceSnapshot;
   let liveDeclaration: PackAuthoringDeclaration | undefined;
+  let liveDeclarationError: PackAuthoringError | undefined;
   if (nativeExecutor) {
     const source = snapshot
       ? await snapshot.readText(sourcePath)
       : await readFile(sourcePath, 'utf8');
     const declaration = readPackAuthoringDeclaration(sourcePath, source);
-    if (
-      declaration.ok &&
-      declaration.value.parameters.some((parameter) => typeof parameter.apply === 'object')
-    ) {
-      liveDeclaration = declaration.value;
-      snapshot ??= createScriptablePackSourceSnapshot();
+    if (declaration.ok) {
+      if (declaration.value.parameters.some((parameter) => typeof parameter.apply === 'object')) {
+        liveDeclaration = declaration.value;
+        snapshot ??= createScriptablePackSourceSnapshot();
+      }
+    } else {
+      liveDeclarationError = declaration.error;
     }
   }
   const captured = await snapshot?.moduleSources(sourcePath);
@@ -849,7 +852,7 @@ async function loadModuleInExecutor(
     sources,
     options,
   );
-  return { loaded, loadedSources: sources, liveDeclaration };
+  return { loaded, loadedSources: sources, liveDeclaration, liveDeclarationError };
 }
 
 function dispatchExecutorLoad(
@@ -966,6 +969,7 @@ async function acquireScriptableExecutor(
 function validateLoadedPackModule(
   loaded: unknown,
   liveDeclaration: PackAuthoringDeclaration | undefined,
+  liveDeclarationError: PackAuthoringError | undefined,
   sourcePath: string,
   nativeExecutor: boolean,
 ): ScriptablePackLoadResult {
@@ -985,6 +989,7 @@ function validateLoadedPackModule(
     validated.value.parameters.some((parameter) => typeof parameter.apply === 'object') &&
     !liveDeclaration
   ) {
+    if (liveDeclarationError !== undefined) return err(liveDeclarationError);
     return err(
       packSourceFailure(sourcePath, 'live parameters require an isolated literal declaration'),
     );
@@ -1040,8 +1045,14 @@ async function loadScriptablePackFresh(
         timeoutMs,
       );
     }
-    const { loaded, loadedSources, liveDeclaration } = raceResult;
-    const validated = validateLoadedPackModule(loaded, liveDeclaration, sourcePath, nativeExecutor);
+    const { loaded, loadedSources, liveDeclaration, liveDeclarationError } = raceResult;
+    const validated = validateLoadedPackModule(
+      loaded,
+      liveDeclaration,
+      liveDeclarationError,
+      sourcePath,
+      nativeExecutor,
+    );
     if (!validated.ok) {
       disposeReason = 'failure';
       return validated;

@@ -1,11 +1,11 @@
 import { accumulateTriangleTangents } from '@forgeax/modeling-kernel/geometry';
 // @forgeax/engine-runtime - per-vertex tangent (vec4) helper (M4 / w20).
 //
-// Implements the path A formula (LearnOpenGL section 5.4 + glTF 2.0 vec4
-// shape) for procedural geometry: per-triangle UV-derivative tangent ->
-// face-area-weighted average -> Gram-Schmidt re-orthogonalisation against
-// the supplied per-vertex normal -> handedness sign(det(deltaUV)) packed
-// into the .w channel.
+// Implements per-triangle UV-derivative tangent accumulation (Lengyel 2001 +
+// glTF 2.0 vec4 tangent convention) for procedural geometry: per-triangle
+// UV-derivative tangent -> face-area-weighted average -> Gram-Schmidt
+// re-orthogonalisation against the supplied per-vertex normal -> handedness
+// sign(det(deltaUV)) packed into the .w channel.
 //
 // Output shape: Float32Array (vertexCount * 4) where each vertex is
 // [tx, ty, tz, w] with `.w` in {+1, -1}. The .w sign is forward-compatible
@@ -15,9 +15,8 @@ import { accumulateTriangleTangents } from '@forgeax/modeling-kernel/geometry';
 //
 // Plan-strategy anchors: section 2 D-2 (path A); D-7 (single-file helper to
 // avoid 30-line per-geometry re-implementation -- SSOT #1 + DRY #2).
-// Knowledge-base anchor: .forgeax-harness/knowledge-base/wiki/normal-mapping-and-tbn.md
-// section 2 (math skeleton) and section 2.2 (per-vertex average +
-// handedness). Risk anchor: R-4 (vec4 + .w forward compatibility).
+// Uses standard per-triangle UV-derivative tangent accumulation with area
+// weighting and handedness sign packed into `.w` for glTF 2.0 forward compatibility.
 //
 // Pure function with shared Result/AssetError vocabulary and no mutable state
 // or side effects. Indices may be Uint16Array, Uint32Array, or

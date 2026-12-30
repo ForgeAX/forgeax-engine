@@ -12,7 +12,7 @@ import { extractCloudLighting, extractSkyShDcLuminance } from '../environment';
 
 describe('sky and atmospheric lights', () => {
   it('recovers rotation-invariant SH L0 DC luminance from envSkySh even when zonal L6 makes sh[3] negative', () => {
-    // UE 5.9 ReflectionEnvironment.cpp:740-768 packs:
+    // packs:
     //   sh[c*4 + 3] = c0*L0 - c3*L6
     //   sh[(3 + c)*4 + 2] = 3*c3*L6
     // A horizon-lit blue-hour sky concentrated along +-Z has positive c3*L6 > c0*L0, making

@@ -5,7 +5,7 @@ import {
   type EntityHandle,
   type World,
 } from '@forgeax/engine-ecs';
-import { Collider } from '@forgeax/engine-physics';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { type AssetHandle, WATER_BUOYANCY_DEFAULTS as B } from '@forgeax/engine-types';
 import {
   WATER_OCEAN_FFT_RESOURCE,
@@ -75,12 +75,11 @@ export const WaterFluidImpulseStream = defineComponent('WaterFluidImpulseStream'
 });
 
 /**
- * Runtime configuration for `WaterTerrainProvider` (`WaterTerrainComponent.h:14-41`,
- * `WaterTerrainComponent.cpp:12-44`): attach with `{}` (zero `terrain` handle) to any static-mesh
- * `MeshFilter` entity to rasterize its ground geometry into GPU `WaterInfoTexture`, or bind a
- * heightfield `terrain` asset handle. Note: CPU `WaterSystem.queryBody` samples heightfield
- * `Terrain` assets only (static-mesh `MeshFilter` providers drive GPU `WaterInfoTexture` only);
- * non-empty `waterZoneOverride` restricts participation to that target `WaterZone` asset GUID.
+ * Runtime configuration for `WaterTerrainProvider`: attach with `{}` (zero `terrain` handle) to
+ * any static-mesh `MeshFilter` entity to rasterize its ground geometry into GPU `WaterInfoTexture`,
+ * or bind a heightfield `terrain` asset handle. Note: CPU `WaterSystem.queryBody` samples
+ * heightfield `Terrain` assets only (static-mesh `MeshFilter` providers drive GPU `WaterInfoTexture`
+ * only); non-empty `waterZoneOverride` restricts participation to that target `WaterZone` asset GUID.
  */
 export const WaterTerrainProvider = defineComponent('WaterTerrainProvider', {
   terrain: { type: 'asset<terrain>', default: 0 as AssetHandle<'terrain'> },
@@ -88,10 +87,9 @@ export const WaterTerrainProvider = defineComponent('WaterTerrainProvider', {
 });
 
 /**
- * Runtime configuration for `ShallowWater subsystem::ColliderComponentTag`
- * (`ShallowWaterSubsystem.cpp:85, 1080-1093`): marks an entity as an active shallow-water rigid
- * collider and mirrors its primitive `Collider` shape across split-worker `WorldReplica` where
- * physics-owned `Collider` is not part of `RENDER_WORLD_COMPONENTS`.
+ * Marks an entity as an active shallow-water rigid collider and mirrors its primitive `Collider`
+ * shape across split-worker `WorldReplica` where physics-owned `Collider` is not part of
+ * `RENDER_WORLD_COMPONENTS`.
  */
 export const WaterShallowCollider = defineComponent('WaterShallowCollider', {
   enabled: { type: 'bool', default: true },
@@ -106,9 +104,8 @@ export const WaterShallowCollider = defineComponent('WaterShallowCollider', {
 });
 
 /**
- * Runtime configuration for `OceanFFT subsystem::GetOceanNormalRT` (`FFTOceanPatchSubsystem.cpp:91-138`):
- * replicated ECS mirror of `WATER_OCEAN_FFT_RESOURCE` so split Render Workers execute GPU OceanFFT
- * without manual cross-worker resource bridging.
+ * Replicated ECS mirror of `WATER_OCEAN_FFT_RESOURCE` so split render workers execute GPU
+ * spectral ocean synthesis without manual cross-worker resource bridging.
  */
 export const WaterOceanFftState = defineComponent('WaterOceanFftState', {
   enabled: { type: 'bool', default: true },
@@ -131,9 +128,8 @@ export const WaterOceanFftState = defineComponent('WaterOceanFftState', {
 });
 
 /**
- * Runtime configuration for `ShallowWaterSettings` (`ShallowWaterSettings.h:17-64`):
- * compact POD ECS mirror of `WATER_SHALLOW_WATER_SETTINGS_RESOURCE` so split Render Workers
- * honor custom `worldGridSizeM`, `resolutionMaxAxis`, and `outputVelocity` without protocol glue.
+ * Compact POD ECS mirror of `WATER_SHALLOW_WATER_SETTINGS_RESOURCE` so split render workers
+ * honor custom `worldGridSizeM`, `resolutionMaxAxis`, and `outputVelocity` settings.
  */
 export const WaterShallowWaterSettingsState = defineComponent('WaterShallowWaterSettingsState', {
   mirroredFromResource: { type: 'bool', default: false },
@@ -264,25 +260,28 @@ export interface ShallowColliderShapeSnapshot {
   readonly halfExtentZ: number;
 }
 
+interface AttachedColliderRecord {
+  readonly shape: number;
+  readonly radius: number;
+  readonly halfHeight: number;
+  readonly halfExtents: ArrayLike<number>;
+}
+
 export function resolveEntityAttachedCollider(
   world: World,
   entity: EntityHandle,
 ): ShallowColliderShapeSnapshot | undefined {
-  let colliderComp: typeof Collider | undefined = world.hasComponent(entity, Collider)
-    ? Collider
-    : (world.components.resolve('Collider') as typeof Collider | undefined);
+  let colliderComp = world[worldRead].findAttachedComponent('Collider');
   if (!colliderComp || !world.hasComponent(entity, colliderComp)) {
     const attached = world.componentsOf(entity);
     colliderComp = attached.ok
-      ? (attached.value.find((component) => component.name === 'Collider') as
-          | typeof Collider
-          | undefined)
+      ? attached.value.find((component) => component.name === 'Collider')
       : undefined;
   }
   if (!colliderComp || !world.hasComponent(entity, colliderComp)) return undefined;
   const read = world.get(entity, colliderComp);
   if (!read.ok) return undefined;
-  const value = read.value;
+  const value = read.value as unknown as AttachedColliderRecord;
   return {
     shape: Number(value.shape) >>> 0,
     radius: Math.fround(Number(value.radius)),

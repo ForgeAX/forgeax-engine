@@ -50,9 +50,8 @@ impl FrameBgSlot {
     }
 }
 
-// Collect IDs within the existing destruction scope (cf. UE 5.9
-// FRHIResource::GatherResourcesToDelete). Compact before the next consumer,
-// including a new resource registered under a recycled ID.
+// Collect retired resource IDs within the active destruction scope and compact
+// before the next consumer, including any resource registered under a recycled ID.
 #[derive(Default)]
 pub(super) struct FrameBindingRetirements {
     buffers: Vec<u32>,

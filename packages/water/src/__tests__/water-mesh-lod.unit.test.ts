@@ -2,14 +2,14 @@ import { describe, expect, it } from 'vitest';
 import type { Vec2, Vec3 } from '../contracts.js';
 import {
   createWaterFrustumFromPlanes,
-  traverseWaterQuadTreeForView,
+  traverseWaterTileTreeForView,
   WATER_MESH_INSTANCE_STRIDE_BYTES,
   WATER_TILE_INSTANCE_FLAGS,
   type WaterBounds3D,
   type WaterFrustumPlane,
-  WaterQuadTree,
-  WaterQuadTreeBuilder,
-  type WaterQuadTreeBuilderBody,
+  WaterSurfaceQuadtree,
+  WaterTileTreeBuilder,
+  type WaterTileTreeBuilderBody,
 } from '../water-mesh.js';
 
 function requiredFixtureValue<T>(value: T | null | undefined): T {
@@ -39,7 +39,7 @@ interface TestZoneInput {
   readonly tileSizeM: number;
   readonly tessellationFactor: number;
   readonly lodScale: number;
-  readonly bodies: readonly WaterQuadTreeBuilderBody[];
+  readonly bodies: readonly WaterTileTreeBuilderBody[];
 }
 
 interface TestViewInput {
@@ -48,7 +48,7 @@ interface TestViewInput {
   readonly occluded?: (bounds: WaterBounds3D) => boolean;
 }
 
-const defaultOceanBody: WaterQuadTreeBuilderBody = {
+const defaultOceanBody: WaterTileTreeBuilderBody = {
   bodyType: 'ocean',
   materialKey: 'water',
   waterBodyIndex: 1,
@@ -61,7 +61,7 @@ const defaultOceanBody: WaterQuadTreeBuilderBody = {
 const makeZone = (
   extentM: Vec2,
   tessellationFactor: number,
-  bodies: readonly WaterQuadTreeBuilderBody[] = [defaultOceanBody],
+  bodies: readonly WaterTileTreeBuilderBody[] = [defaultOceanBody],
 ): TestZoneInput => ({
   originXZ: [0, 0],
   extentM,
@@ -71,12 +71,12 @@ const makeZone = (
   bodies,
 });
 
-function buildQuadTree(input: TestZoneInput): WaterQuadTree {
+function buildQuadTree(input: TestZoneInput): WaterSurfaceQuadtree {
   const halfX = input.extentM[0] * 0.5;
   const halfZ = input.extentM[1] * 0.5;
   const halfTilesX = Math.max(1, Math.round(halfX / input.tileSizeM));
   const halfTilesZ = Math.max(1, Math.round(halfZ / input.tileSizeM));
-  const builder = new WaterQuadTreeBuilder();
+  const builder = new WaterTileTreeBuilder();
   builder.init({
     waterZoneBoundsXZ: {
       minM: [input.originXZ[0] - halfX, input.originXZ[1] - halfZ],
@@ -88,12 +88,16 @@ function buildQuadTree(input: TestZoneInput): WaterQuadTree {
   for (const b of input.bodies) {
     builder.addWaterBody(b);
   }
-  const qt = new WaterQuadTree();
-  builder.buildWaterQuadTree(qt, input.originXZ);
+  const qt = new WaterSurfaceQuadtree();
+  builder.buildTileTree(qt, input.originXZ);
   return qt;
 }
 
-function traverseAndUnpack(quadTree: WaterQuadTree, input: TestZoneInput, view: TestViewInput) {
+function traverseAndUnpack(
+  quadTree: WaterSurfaceQuadtree,
+  input: TestZoneInput,
+  view: TestViewInput,
+) {
   const frustum =
     view.frustumPlanes !== undefined ? createWaterFrustumFromPlanes(view.frustumPlanes) : undefined;
   let occlusionCullingResults: boolean[] | undefined;
@@ -104,7 +108,7 @@ function traverseAndUnpack(quadTree: WaterQuadTree, input: TestZoneInput, view: 
     occlusionCullingFarMeshOffset = computed.farMeshOffset;
   }
 
-  const traversal = traverseWaterQuadTreeForView({
+  const traversal = traverseWaterTileTreeForView({
     quadTree,
     observerPositionM: view.observerM,
     tessellationFactor: input.tessellationFactor,
@@ -157,7 +161,7 @@ function traverseAndUnpack(quadTree: WaterQuadTree, input: TestZoneInput, view: 
   return { traversal, instances };
 }
 
-describe('WaterMesh LOD selection (WaterQuadTree)', () => {
+describe('WaterMesh LOD selection (WaterSurfaceQuadtree)', () => {
   it('retains QuadTree preparation while matching fresh builds for changing views', () => {
     const input = makeZone([256, 256], 4);
     const retainedTree = buildQuadTree(input);

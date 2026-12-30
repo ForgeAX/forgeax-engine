@@ -1,9 +1,9 @@
-// UE 5.9 above-water Single-Layer Water x SkyAtmosphere aerial perspective + ExponentialHeightFog
+// Above-water Single-Layer Water x SkyAtmosphere aerial perspective + ExponentialHeightFog
 // GPU regression suite (Dawn Metal):
-//   1. Above-water SLW far ocean (Water_FarMesh) receives continuous SkyAtmosphere aerial
+//   1. Above-water SLW far ocean ring receives continuous SkyAtmosphere aerial
 //      perspective + ExponentialHeightFog matching the horizon sky in BOTH Forward and Deferred.
-//   2. Submerged shallow seabed is NOT double-fogged (water refracts pre-fog SceneWithoutWater
-//      opaque snapshot, then fullscreen fog/aerial composes once over water + terrain).
+//   2. Submerged shallow seabed is NOT double-fogged (water refracts pre-fog opaque scene
+//      snapshot, then fullscreen fog/aerial composes once over water + terrain).
 //   3. Inline `apply_transparent_aerial` (`pvt-expr.wgsl`) preserves warm solar RGB hue instead
 //      of collapsing tinted directional sunlight to monochrome luminance.
 
@@ -210,8 +210,8 @@ async function publishOcean(
   };
 }
 
-describe('UE 5.9 above-water SLW fog & aerial perspective order (Dawn Metal)', () => {
-  it('applies continuous SkyAtmosphere aerial perspective + ExponentialHeightFog to far ocean (Water_FarMesh) in both Forward and Deferred', {
+describe('Above-water SLW fog & aerial perspective order (Dawn Metal)', () => {
+  it('applies continuous SkyAtmosphere aerial perspective + ExponentialHeightFog to far ocean in both Forward and Deferred', {
     timeout: 180_000,
   }, async () => {
     const W = 256;
@@ -278,7 +278,6 @@ describe('UE 5.9 above-water SLW fog & aerial perspective order (Dawn Metal)', (
                 density: 0.00075,
                 heightFalloff: 0.008,
                 maxOpacity: 0.95,
-                skyOpacity: 1.0,
               },
             })
             .unwrap();
@@ -326,7 +325,7 @@ describe('UE 5.9 above-water SLW fog & aerial perspective order (Dawn Metal)', (
         const hdr = (await host.readbackTicket(302)).unwrap().pixels;
 
         // With eye.y = 18 looking level, horizon is at y = 80.
-        // Sky just above horizon: y in [74, 78]; far Water_FarMesh just below horizon: y in [82, 86];
+        // Sky just above horizon: y in [74, 78]; far ocean ring just below horizon: y in [82, 86];
         // near ocean: y in [136, 152].
         const skyHorizon = meanRgb8(ldr, W, 64, 74, 192, 78);
         const farOcean = meanRgb8(ldr, W, 64, 82, 192, 86);
@@ -349,7 +348,7 @@ describe('UE 5.9 above-water SLW fog & aerial perspective order (Dawn Metal)', (
       expect(sample.hdrSky.nonFinite).toBe(0);
     }
 
-    // 1. Both Forward and Deferred far ocean (Water_FarMesh) must seamlessly match the foggy
+    // 1. Both Forward and Deferred far ocean must seamlessly match the foggy
     //    aerial-scattered horizon sky (no dark unfogged band at the horizon!).
     for (const [label, res] of [
       ['forward', fwdFog],
@@ -520,7 +519,6 @@ describe('UE 5.9 above-water SLW fog & aerial perspective order (Dawn Metal)', (
               density: 0.04,
               heightFalloff: 0.0,
               maxOpacity: 1.0,
-              skyOpacity: 1.0,
             },
           })
           .unwrap();

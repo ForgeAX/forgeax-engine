@@ -20,7 +20,7 @@ import {
   kernelMat4Multiply,
   kernelMat4Perspective,
   packKernelMeshChannels,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import {
   createNativeStandardSceneRenderer,
@@ -28,7 +28,7 @@ import {
   openNativeRhiReplaySession,
 } from '../desktop/index.js';
 import { TemporalHistoryPool } from '../graph/temporal-history.js';
-import { createLumenHwrtKernelFeature } from '../pipeline/features/lumen-hwrt-feature.js';
+import { createDynamicGiKernelFeature } from '../pipeline/features/dynamic-gi-feature.js';
 
 function createBoxMesh(hx: number, hy: number, hz: number) {
   const positions = new Float32Array([
@@ -225,7 +225,7 @@ function findPassLastWork(tape: Tape, labelPattern: RegExp): number | null {
   return null;
 }
 
-function buildLumenCaptureScene(
+function buildDynamicGiCaptureScene(
   renderer: NonNullable<ReturnType<typeof createNativeStandardSceneRenderer>['value']>['renderer'],
   width: number,
   height: number,
@@ -318,7 +318,7 @@ function buildLumenCaptureScene(
   });
 }
 
-async function verifyLumenTapeReplay(
+async function verifyDynamicGiTapeReplay(
   tapeBytes: Uint8Array,
   tape: Tape,
   livePixels: Uint8Array,
@@ -348,8 +348,8 @@ async function verifyLumenTapeReplay(
     expect(diff.nonBlackPixels).toBeGreaterThan(Math.floor(width * height * 0.25));
     expect(diff.meanAbsDiff).toBeLessThanOrEqual(4.0);
 
-    // Also verify intermediate Lumen pass outputs decode with zero NaN/Inf.
-    const giResolveWork = findPassLastWork(tape, /lumen-hwrt\.gi-resolve/);
+    // Also verify intermediate DynamicGi pass outputs decode with zero NaN/Inf.
+    const giResolveWork = findPassLastWork(tape, /dynamic-gi\.gi-resolve/);
     expect(giResolveWork).not.toBeNull();
     if (giResolveWork !== null) {
       const workEntry = buildFrameModel(tape).works[giResolveWork];
@@ -593,7 +593,7 @@ describe('NativeRenderKernel.captureRhiFrame (.rhitape v7) end-to-end', () => {
     }
   }, 15_000);
 
-  it('captures a Native Lumen HWRT frame with BLAS/TLAS to .rhitape v7 and replays natively with finite intermediate outputs', async () => {
+  it('captures a Native DynamicGi HWRT frame with BLAS/TLAS to .rhitape v7 and replays natively with finite intermediate outputs', async () => {
     const requireRayQuery = process.env.FORGEAX_REQUIRE_NATIVE_RAY_QUERY === '1';
     if (!isNativeRenderKernelAvailable()) {
       if (requireRayQuery) {
@@ -614,7 +614,7 @@ describe('NativeRenderKernel.captureRhiFrame (.rhitape v7) end-to-end', () => {
     expect(sessionRes.ok).toBe(true);
     if (!sessionRes.ok) return;
 
-    const tmpRoot = await mkdtemp(join(tmpdir(), 'native-rhi-lumen-'));
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'native-rhi-dynamic-gi-'));
     const { kernel, renderer } = sessionRes.value;
     const statsRes = kernel.getThreadStats();
     const hasRayQuery = statsRes.ok && statsRes.value.rayQuery === true;
@@ -630,7 +630,7 @@ describe('NativeRenderKernel.captureRhiFrame (.rhitape v7) end-to-end', () => {
     }
 
     const historyPool = new TemporalHistoryPool(kernel.assets);
-    const lumenRes = createLumenHwrtKernelFeature(kernel.assets, {
+    const dynamicGiRes = createDynamicGiKernelFeature(kernel.assets, {
       hdrFormat: 'rgba16float',
       historyPool,
       mode: 'screen-probe',
@@ -639,8 +639,8 @@ describe('NativeRenderKernel.captureRhiFrame (.rhitape v7) end-to-end', () => {
       raysPerProbe: 2,
       maxDistance: 24.0,
     });
-    expect(lumenRes.ok).toBe(true);
-    if (!lumenRes.ok) {
+    expect(dynamicGiRes.ok).toBe(true);
+    if (!dynamicGiRes.ok) {
       historyPool.dispose();
       sessionRes.value.dispose();
       await rm(tmpRoot, { recursive: true, force: true });
@@ -648,17 +648,17 @@ describe('NativeRenderKernel.captureRhiFrame (.rhitape v7) end-to-end', () => {
     }
 
     try {
-      renderer.registerFeature(lumenRes.value.feature).unwrap();
+      renderer.registerFeature(dynamicGiRes.value.feature).unwrap();
       const width = 64;
       const height = 48;
-      const makeFrame = buildLumenCaptureScene(renderer, width, height);
+      const makeFrame = buildDynamicGiCaptureScene(renderer, width, height);
 
       // Warm up TLAS/BLAS, World Radiance Cache, and Screen Probe temporal history.
       for (let f = 0; f < 4; f++) {
         expect(renderer.renderFrame(makeFrame(-0.1 + f * 0.05)).ok).toBe(true);
       }
 
-      const tapePath = join(tmpRoot, 'lumen-hwrt-frame.rhitape');
+      const tapePath = join(tmpRoot, 'dynamic-gi-frame.rhitape');
       const capturePromise = kernel.captureRhiFrame({ frames: 1, outputPath: tapePath });
       const liveWitness = renderer.renderWitnessFrame(makeFrame(0.1)).unwrap();
       const captureRes = await capturePromise;
@@ -675,16 +675,16 @@ describe('NativeRenderKernel.captureRhiFrame (.rhitape v7) end-to-end', () => {
       expect(usesAccelerationStructures(tape)).toBe(true);
 
       const summary = summarizeFrame(buildFrameModel(tape));
-      expect(summary.passes.some((p) => passMatchesPattern(p, /lumen-hwrt\.rc-update/))).toBe(true);
-      expect(summary.passes.some((p) => passMatchesPattern(p, /lumen-hwrt\.sp-gather/))).toBe(true);
-      expect(summary.passes.some((p) => passMatchesPattern(p, /lumen-hwrt\.gi-resolve/))).toBe(
+      expect(summary.passes.some((p) => passMatchesPattern(p, /dynamic-gi\.rc-update/))).toBe(true);
+      expect(summary.passes.some((p) => passMatchesPattern(p, /dynamic-gi\.sp-gather/))).toBe(true);
+      expect(summary.passes.some((p) => passMatchesPattern(p, /dynamic-gi\.gi-resolve/))).toBe(
         true,
       );
-      expect(summary.passes.some((p) => passMatchesPattern(p, /lumen-hwrt\.composite/))).toBe(true);
+      expect(summary.passes.some((p) => passMatchesPattern(p, /dynamic-gi\.composite/))).toBe(true);
 
-      await verifyLumenTapeReplay(diskBytes, tape, liveWitness.image.pixels, width, height);
+      await verifyDynamicGiTapeReplay(diskBytes, tape, liveWitness.image.pixels, width, height);
     } finally {
-      lumenRes.value.dispose();
+      dynamicGiRes.value.dispose();
       historyPool.dispose();
       sessionRes.value.dispose();
       await rm(tmpRoot, { recursive: true, force: true });

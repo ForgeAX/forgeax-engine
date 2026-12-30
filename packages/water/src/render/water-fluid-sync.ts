@@ -1,8 +1,5 @@
-// SI-metric (m, m/s, s) & ForgeaX RH Y-up ECS synchronizer for WaterAdvanced:
-// - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterSubsystem.cpp
-//   (UpdateGridMovement, UpdateActivePawns, RegisterImpact, FlushPendingImpacts, SetSimParametersForWaterZone)
-// - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterRiverActor.cpp
-//   (Rebuild, QueryWaterAtSplinePoint, Bake)
+// SI-metric (m, m/s, s) & ForgeAX RH Y-up ECS synchronizer for interactive shallow-water
+// fluid simulations, rigid collider selection, impulse stream ingestion, and river bakes.
 
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
@@ -519,7 +516,7 @@ function buildRiverEndpointsFromBodyAsset(
   });
 
   const sinkPos = transformLocalPoint(last.positionM);
-  //  ShallowWaterRiverActor.cpp:1173 (QueryWaterAtSplinePoint uses GetLeaveTangentAtSplinePoint)
+  // Align sink orientation with the endpoint outgoing tangent when non-degenerate.
   const sinkTangent =
     Math.hypot(last.leaveTangentM[0], last.leaveTangentM[2]) > 1e-6
       ? last.leaveTangentM
@@ -672,8 +669,7 @@ function resolveFluidSurfaceAndVerticalBoundsM(
   const effectiveDepthM = Math.max(flatRestDepthM, targetBody.constantDepthM, 0.1);
   const asset = targetBody.asset;
   if (asset?.type === 'river' && asset.spline.points.length >= 2) {
-    //  ShallowWaterSubsystem.cpp:576-585, 606 & 852-868:
-    // Sample local river spline surface height at grid center + 4 grid corners (0 cross-body WaterInfo pollution).
+    // Sample local river spline surface height at the grid center and 4 corners to isolate bounds.
     const compiledSpline = getCompiledFluidRiverSpline(asset.spline);
     const [localRefYM, minCornerBottomYM, maxCornerSurfYM] = sampleFluidRiverGridBoundsM(
       compiledSpline,
@@ -713,11 +709,11 @@ function isFluidColliderOverlappingWaterVolume(
   const dz = col.positionM[2] - centerXZ[1];
   if (Math.abs(dx) > halfSpanX + col.boundingRadiusXZ) return false;
   if (Math.abs(dz) > halfSpanZ + col.boundingRadiusXZ) return false;
-  //  ShallowWaterSubsystem.cpp:947, 1228, 1276: 3D range sphere around observing surface center
+  // 3D range sphere around the active fluid grid surface center
   const maxRangeM =
     Math.max(halfSpanX, halfSpanZ) + Math.max(col.boundingRadiusXZ, col.verticalHalfExtentM);
   if (dx * dx + dy * dy + dz * dz > maxRangeM * maxRangeM) return false;
-  //  ShallowWaterSubsystem.cpp:852-868: 3D water-body volume vertical overlap gate
+  // 3D vertical water-volume overlap gate
   return (
     col.positionM[1] - col.verticalHalfExtentM <= waterTopYM &&
     col.positionM[1] + col.verticalHalfExtentM >= waterBottomYM
@@ -1011,9 +1007,8 @@ export class EcsWaterFluidSync {
       grid.bakeRiver,
     );
 
-    //  ShallowWaterSubsystem.cpp:852-868, 925-1013 (UpdateActivePawns):
-    // Retain previously active colliders still overlapping 3D water volume & range first (sticky slots),
-    // then fill remaining slots sorted by 3D squared distance to grid surface center.
+    // Retain previously active colliders still overlapping the 3D water volume & range first (sticky slots),
+    // then fill remaining slots sorted by 3D squared distance to the grid surface center.
     const selectedColliders = selectStickyActiveFluidColliders(
       allColliders,
       centerXZ,
@@ -1422,11 +1417,8 @@ export class EcsWaterFluidSync {
     );
     history.appliedImpulseSequence = sequence;
 
-    //  ShallowWaterSubsystem.cpp:50-55, 669-728:
-    // lifetimeSeconds (default GSWImpactTrackerActiveForSeconds = 5.0 s) strictly keeps the
-    // FShallowWaterCollisionTracker_Direct active so ripples finish propagating before teardown,
-    // while WriteImpactToNDC dispatches the transient { Position, Velocity, Radius } sphere ONCE
-    // on the trigger frame into NDC_ShallowWater.
+    // lifetimeSeconds (default 5.0 s) keeps the fluid solver awake so ripples finish propagating
+    // before sleep/teardown, while the transient impact sphere is injected once on its trigger frame.
     for (const item of fresh) {
       if (!(item.radiusM > 0)) continue;
       const startOffset = item.kind === 'splash' ? Math.max(0.0, item.startOffsetSeconds) : 0.0;
@@ -1516,9 +1508,8 @@ export class EcsWaterFluidSync {
         continue;
       }
       if (!imp.dispatchedToNdc) {
-        //  ShallowWaterSubsystem.cpp:676-683 (RegisterImpact):
-        // Reject impacts outside horizontal grid or vertical +-10cm (+ radius + wave) water surface trace
-        // without creating a phantom direct collision tracker that would wake the GPU solver.
+        // Reject impacts outside horizontal grid bounds or the vertical surface contact band
+        // so out-of-range impulses never spuriously wake the GPU fluid solver.
         const withinXZ =
           Math.abs(imp.positionM[0] - centerXZ[0]) <= halfSpanX + imp.radiusM &&
           Math.abs(imp.positionM[2] - centerXZ[1]) <= halfSpanZ + imp.radiusM;

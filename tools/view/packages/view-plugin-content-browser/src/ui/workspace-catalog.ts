@@ -17,6 +17,7 @@ export interface CatalogAsset {
   path?: string;
   publicationId?: string;
   lifecycle?: CBAsset['lifecycle'];
+  refs?: readonly string[];
 }
 export interface PackSourceRow {
   sourcePath: string;
@@ -48,6 +49,27 @@ export function librarySourcePath(assetLibraries: readonly string[], source: str
     }
   }
   return undefined;
+}
+
+function createCatalogAssetItem(
+  asset: CatalogAsset,
+  source: string,
+  path: string,
+  librarySpecifier: string | undefined,
+  readOnly: boolean | undefined,
+): CBAsset {
+  return {
+    type: 'asset',
+    guid: asset.guid,
+    kind: asset.kind,
+    name: String((source.toLowerCase().endsWith('.pack.ts') ? asset.sourceKey : undefined)
+      ?? asset.name ?? asset.label ?? asset.guid),
+    packPath: path,
+    publicationId: asset.publicationId,
+    lifecycle: asset.lifecycle,
+    ...(Array.isArray(asset.refs) ? { refs: [...asset.refs] } : {}),
+    ...(librarySpecifier ? { librarySpecifier, readOnly } : {}),
+  };
 }
 
 /** Presentation of configured authoring sources and mounted read-only libraries, never a filesystem inventory. */
@@ -97,17 +119,7 @@ export function projectCatalog({
       };
       files.set(path, file);
     }
-    const item: CBAsset = {
-      type: 'asset',
-      guid: asset.guid,
-      kind: asset.kind,
-      name: String((source.toLowerCase().endsWith('.pack.ts') ? asset.sourceKey : undefined)
-        ?? asset.name ?? asset.label ?? asset.guid),
-      packPath: path,
-      publicationId: asset.publicationId,
-      lifecycle: asset.lifecycle,
-      ...(librarySpecifier ? { librarySpecifier, readOnly } : {}),
-    };
+    const item = createCatalogAssetItem(asset, source, path, librarySpecifier, readOnly);
     file.assets.push(item);
     file.family = fileFamilyOfWithAssets(file.name, file.assets);
     file.isAssetPackage = isPackSourceFileName(file.name) || isResourceGroup(file.assets.length);

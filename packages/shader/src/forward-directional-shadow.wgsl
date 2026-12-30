@@ -4,7 +4,7 @@
 #import forgeax_scene_temporal::{sceneFragmentViewZ}
 #import forgeax_view::common::{depthSurfaceCameraFacing, reconstructDepthSurface}
 #import forgeax_pbr::contact_shadow::{traceDirectionalContactShadow}
-#import forgeax_hdrp::ssao::{screenSsaoReconstruct, screenSsaoRotateToWorld, screenAoResolvedAtPixel, screenSsaoResolvedDepth, SsaoVsOut}
+#import forgeax_screen::ssao::{screenSsaoReconstruct, screenSsaoRotateToWorld, screenAoResolvedAtPixel, screenSsaoResolvedDepth, SsaoVsOut}
 
 @group(1) @binding(0) var sceneDepth : texture_depth_2d;
 struct ScreenToShadow {
@@ -55,7 +55,7 @@ fn projectionFiveRow(atlas : texture_depth_2d_array, layer : i32, center : vec2<
   return projectionRow(left, right, phase) + middle.wx + middle.zy;
 }
 
-// Match the fixed Gather footprints in UE's Manual3x3PCF and Manual5x5PCF.
+// Match the fixed Gather footprints in Manual3x3PCF and Manual5x5PCF.
 fn projectionPcf(atlas : texture_depth_2d_array, layer : i32, uv : vec2<f32>,
     reference : f32, invTransition : f32, kernel : u32, gradient : vec2<f32>) -> f32 {
   let dimensions = screenToShadow.atlas.x;
@@ -151,11 +151,11 @@ fn screenDirectionalCascade(clip : vec4<f32>, layer : u32, pixel : vec2<f32>,
       gradient * screenToShadow.atlas.y, vec2<f32>(1.0), select(3u, 5u, profile == 3u));
   }
   let kernel = select(select(3u, 5u, profile == 6u), 1u, profile == 1u);
-  // UE clamps the receiver away from the far plane in forward depth.
+  // clamps the receiver away from the far plane in forward depth.
   let reference = max(projected.z, view.depthBias);
   let visibility = projectionPcf(shadowMap, i32(layer), projected.xy, reference,
     inverseTransition, kernel, gradient);
-  // UE's PCF overblur correction runs before cascade blending and light fade.
+  // PCF overblur correction runs before cascade blending and light fade.
   return visibility * visibility;
 }
 

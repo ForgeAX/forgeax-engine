@@ -13,7 +13,7 @@ import {
 /** The forge.json `assetLibraries` specifier that mounts the base content library. */
 export const ENGINE_CONTENT_LIBRARY = '@forgeax/engine/content';
 
-/** Relative Pack sources for the 28 base content assets (zero water dependency). */
+/** Relative Pack sources for the base Engine Content library (zero water dependency). */
 export const BASE_CONTENT_ASSET_PACKS = Object.freeze([
   'checker.pack.ts',
   'clouds.pack.ts',
@@ -53,9 +53,11 @@ function text(
 }
 
 /**
- * Stable GUID strings of all 28 base Engine Content assets (10 meshes, 1 checker texture,
- * 1 checker sampler, 1 default material, 10 sounds, 1 built-in volumetric cloud material,
- * and 4 cloud presets). Evaluates with zero `@forgeax/engine-water` imports or top-level initialization.
+ * Stable GUID strings of all 36 base Engine Content Pack outputs (10 meshes, 1 checker texture,
+ * 1 checker sampler, 1 default material, 10 sounds, 1 built-in four-texture volumetric cloud
+ * Volume master material, 2 procedural GPU texture generators, 6 GPU cloud textures, and
+ * 4 cloud preset instances). Evaluates with zero `@forgeax/engine-water` imports or top-level
+ * initialization.
  */
 export const EngineBaseContent = Object.freeze({
   meshes: Object.freeze(
@@ -84,9 +86,36 @@ export const EngineBaseContent = Object.freeze({
       ]),
     ) as Record<ContentSoundName, string>,
   ),
-  /** Built-in procedural Volume material and preset instances (`VolumetricCloudLayer`). */
+  /**
+   * Built-in four-texture procedural Volume cloud master material, its GPU texture generators
+   * and generated texture outputs, and preset instances for `VolumetricCloudLayer`.
+   */
   clouds: Object.freeze({
     material: text(CONTENT_PACKAGE_IDS.clouds, CONTENT_SOURCE_KEYS.cloudMaterial),
+    generators: Object.freeze({
+      base: text(CONTENT_PACKAGE_IDS.clouds, CONTENT_SOURCE_KEYS.cloudGenerator),
+      cirrus: text(CONTENT_PACKAGE_IDS.clouds, CONTENT_SOURCE_KEYS.cloudCirrusGenerator),
+    }),
+    textures: Object.freeze({
+      layoutPattern: text(
+        CONTENT_PACKAGE_IDS.clouds,
+        CONTENT_SOURCE_KEYS.cloudTexture('layout-pattern'),
+      ),
+      layoutMask: text(CONTENT_PACKAGE_IDS.clouds, CONTENT_SOURCE_KEYS.cloudTexture('layout-mask')),
+      heightProfile: text(
+        CONTENT_PACKAGE_IDS.clouds,
+        CONTENT_SOURCE_KEYS.cloudTexture('height-profile'),
+      ),
+      bodyNoise: text(CONTENT_PACKAGE_IDS.clouds, CONTENT_SOURCE_KEYS.cloudTexture('body-noise')),
+      layoutCirrus: text(
+        CONTENT_PACKAGE_IDS.clouds,
+        CONTENT_SOURCE_KEYS.cloudCirrusTexture('layout-cirrus'),
+      ),
+      profileCirrus: text(
+        CONTENT_PACKAGE_IDS.clouds,
+        CONTENT_SOURCE_KEYS.cloudCirrusTexture('profile-cirrus'),
+      ),
+    }),
     ...(Object.fromEntries(
       CONTENT_CLOUD_PRESET_NAMES.map((name) => [
         name,
@@ -98,7 +127,7 @@ export const EngineBaseContent = Object.freeze({
 
 export type EngineBaseContentCatalog = typeof EngineBaseContent;
 
-/** Explicitly compose the 23 base assets with an optional Water content catalog. */
+/** Explicitly compose the base Engine Content catalog with an optional Water content catalog. */
 export function composeEngineContent<TWater>(
   water: TWater,
 ): Readonly<EngineBaseContentCatalog & { readonly water: TWater }> {

@@ -35,4 +35,4 @@ export {
   tonemapModeToCode,
   unpackDirectOutputFlags,
   writeWhiteBalanceRows,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';

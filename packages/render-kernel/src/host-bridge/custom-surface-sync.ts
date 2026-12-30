@@ -4,6 +4,7 @@
 import {
   buildSurfaceV1PreambleWgsl,
   PROCEDURAL_V1_WGSL,
+  preprocessWgsl,
   type SurfaceV1PreambleSwitches,
   surfaceWgsl,
   tokenizeWgsl,
@@ -30,13 +31,13 @@ export function setCustomSceneVelocityWgslBuilder(
 }
 
 import type {
+  DynamicGiCustomHitExtraBinding,
   KernelResourceKey,
   KernelSceneSource,
   KernelStandardMaterialInput,
   KernelUniformFallbackSurfaceSpec,
-  LumenCustomHitExtraBinding,
-} from '@forgeax/engine-shader/kernel-srp';
-import { buildForwardDepthPrepassCustomWgsl } from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
+import { buildForwardDepthPrepassCustomWgsl } from '@forgeax/engine-shader/kernel-frame';
 import type { MaterialAsset, MaterialParameter, MaterialValue } from '@forgeax/engine-types';
 import type { KernelCustomMaterialLayoutEntry } from '../contract.js';
 import type { CustomRtWgslBuilders } from '../graph/render-plugin-host.js';
@@ -175,7 +176,7 @@ export interface CustomSurfaceResolution {
   readonly compactDeferredShaderKey?: KernelResourceKey | undefined;
   readonly customCardCaptureShaderKey?: KernelResourceKey | undefined;
   readonly customRtHitEvalShaderKey?: KernelResourceKey | undefined;
-  readonly customRtHitEvalExtraBindings?: readonly LumenCustomHitExtraBinding[] | undefined;
+  readonly customRtHitEvalExtraBindings?: readonly DynamicGiCustomHitExtraBinding[] | undefined;
   readonly customRtWpoDeformShaderKey?: KernelResourceKey | undefined;
   readonly customVelocityShaderKey?: KernelResourceKey | undefined;
   readonly forwardOnlyInDeferred?: boolean | undefined;
@@ -705,9 +706,15 @@ function buildParamsStructAndUnpackerWgsl(slots: readonly PackedParamSlot[]): st
             : v;
     exprs.push(expr);
   }
-  return RENDER_WGSL_ASSETS['ecs/custom-surface/fx-surface-params-build-params-struct-and-unpacker']
-    .replaceAll('__FX_RTPL_0__', fields.join('\n'))
-    .replaceAll('__FX_RTPL_1__', exprs.join(',\n    '));
+  return preprocessWgsl(
+    RENDER_WGSL_ASSETS['ecs/custom-surface/fx-surface-params-build-params-struct-and-unpacker'],
+    {
+      macros: {
+        SURFACE_PARAM_FIELDS: fields.join('\n'),
+        SURFACE_PARAM_UNPACK_ARGS: exprs.join(',\n    '),
+      },
+    },
+  );
 }
 
 function classifyExtraTextureParam(type: string, name: string) {
@@ -1788,11 +1795,11 @@ export class KernelCustomSurfaceSync {
     plan: ReturnType<typeof buildSurfaceV1Plan>,
   ): {
     readonly customRtHitEvalShaderKey?: KernelResourceKey;
-    readonly customRtHitEvalExtraBindings?: readonly LumenCustomHitExtraBinding[];
+    readonly customRtHitEvalExtraBindings?: readonly DynamicGiCustomHitExtraBinding[];
     readonly customRtWpoDeformShaderKey?: KernelResourceKey;
   } {
     const hk = `${baseKey}:rt-hit-eval`;
-    const extraBindings: LumenCustomHitExtraBinding[] = [];
+    const extraBindings: DynamicGiCustomHitExtraBinding[] = [];
     if (plan.extraTex !== undefined) {
       for (const le of plan.extraTex.layout) {
         if (le.binding >= 7) {

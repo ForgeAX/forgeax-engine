@@ -1,11 +1,11 @@
 // @forgeax/engine-runtime/__tests__/ssao-manifest.test.ts —
-// feat-20260612-hdrp-ssao M6 / w25: SSAO manifest entry load assertion (RED).
+// feat-20260612-screen-ssao M6 / w25: SSAO manifest entry load assertion (RED).
 //
-// plan-strategy D-E: hdrp-ssao.wgsl must be registered in the manifest with
+// plan-strategy D-E: screen-ssao.wgsl must be registered in the manifest with
 // two entry points (fs_ssao_calc + fs_ssao_blur). The content-marker triage
 // in createRenderer uses 'fs_ssao_calc' (same pattern as BloomHorizontalParams).
 //
-// RED phase: the manifest entry does not exist yet (hdrp-ssao.wgsl is not
+// RED phase: the manifest entry does not exist yet (screen-ssao.wgsl is not
 // registered in the vite-plugin-shader engine entries). This test asserts
 // that a manifest entry containing 'fs_ssao_calc' marker would be correctly
 // identified and parsed.
@@ -47,18 +47,18 @@ describe('SSAO manifest entry assertions (w25 — RED)', () => {
 
   // ── manifest fixture structure ─────────────────────────────────────────────
 
-  it('(a) manifest fixture has at least 3 entries (including hdrp-ssao)', () => {
+  it('(a) manifest fixture has at least 3 entries (including screen-ssao)', () => {
     expect(manifest.entries.length).toBeGreaterThanOrEqual(3);
   });
 
-  // ── hdrp-ssao entry content marker ─────────────────────────────────────────
+  // ── screen-ssao entry content marker ─────────────────────────────────────────
 
   it('(b) an entry contains fs_ssao_calc fragment entry point marker', () => {
     const ssaoEntries = manifest.entries.filter((e) => e.wgsl.includes('fs_ssao_calc'));
     expect(ssaoEntries).toHaveLength(1);
   });
 
-  it('(c) the hdrp-ssao entry also contains fs_ssao_blur marker', () => {
+  it('(c) the screen-ssao entry also contains fs_ssao_blur marker', () => {
     const ssaoEntry = manifest.entries.find((e) => e.wgsl.includes('fs_ssao_calc'));
     expect(ssaoEntry).toBeDefined();
     if (ssaoEntry) {
@@ -66,7 +66,7 @@ describe('SSAO manifest entry assertions (w25 — RED)', () => {
     }
   });
 
-  it('(d) the hdrp-ssao entry has a non-empty hash', () => {
+  it('(d) the screen-ssao entry has a non-empty hash', () => {
     const ssaoEntry = manifest.entries.find((e) => e.wgsl.includes('fs_ssao_calc'));
     expect(ssaoEntry).toBeDefined();
     if (ssaoEntry) {
@@ -93,7 +93,7 @@ describe('SSAO manifest entry assertions (w25 — RED)', () => {
 
   // ── ShaderRegistry integration placeholder ─────────────────────────────────
   // NOTE: This test documents that when ShaderRegistry loads a manifest
-  // containing the hdrp-ssao entry, the entry can be looked up by hash
+  // containing the screen-ssao entry, the entry can be looked up by hash
   // and its wgsl content contains the marker for createRenderer triage.
   // In GREEN phase (w27), this will be verified via actual manifest build.
 

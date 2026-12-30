@@ -20,10 +20,12 @@ function buildStandaloneTextureViewWgsl(): string {
     .replaceAll('__DEPTH__', '1.0')
     .replace(/^\s*#(?:define_import_path|import)\b[^\n]*\n?/gm, '');
   const rawIbl = readFileSync(IBL_SHARED_WGSL_PATH, 'utf8');
-  const invAtanMatch = /const\s+INV_ATAN[^\n]*;/.exec(rawIbl);
+  const piMatch = /const\s+PI[^\n]*;/.exec(rawIbl);
+  const invTwoPiMatch = /const\s+INV_TWO_PI[^\n]*;/.exec(rawIbl);
+  const invPiMatch = /const\s+INV_PI[^\n]*;/.exec(rawIbl);
   const sampleFnMatch =
     /fn\s+sampleSphericalMap\s*\([^)]*\)\s*->\s*vec2<f32>\s*\{[\s\S]*?\n\}/.exec(rawIbl);
-  if (!invAtanMatch || !sampleFnMatch) {
+  if (!piMatch || !invTwoPiMatch || !invPiMatch || !sampleFnMatch) {
     throw new Error('Failed to extract sampleSphericalMap from ibl-shared.wgsl');
   }
   return `
@@ -44,7 +46,9 @@ struct MaterialUniform {
 @group(0) @binding(1) var<uniform> material: MaterialUniform;
 @group(0) @binding(2) var sourceTexture: texture_2d<f32>;
 
-${invAtanMatch[0]}
+${piMatch[0]}
+${invTwoPiMatch[0]}
+${invPiMatch[0]}
 ${sampleFnMatch[0]}
 
 ${rawView}

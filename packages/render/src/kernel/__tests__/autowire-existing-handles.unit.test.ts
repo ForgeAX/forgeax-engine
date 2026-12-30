@@ -24,7 +24,7 @@ import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/s
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import {
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Atmosphere,
   CAMERA_EXPOSURE_MODE_AUTO,
   Camera,
@@ -277,7 +277,7 @@ describe('KernelRenderHost autowire adoption of pre-enabled features', () => {
 
     try {
       host.enableAtmosphereSky().unwrap();
-      host.enableTsr({ renderScale: 1.0 }).unwrap();
+      host.enableTemporalUpscaler({ renderScale: 1.0 }).unwrap();
       host.enableAutoExposure().unwrap();
       host.enableSsr().unwrap();
       host.enableVolumetricFog().unwrap();
@@ -309,7 +309,7 @@ describe('KernelRenderHost autowire adoption of pre-enabled features', () => {
             component: Camera,
             data: {
               ...perspective({ fov: Math.PI / 3, aspect: 16 / 9, near: 0.1, far: 100 }),
-              antialias: ANTIALIAS_TSR,
+              antialias: ANTIALIAS_TEMPORAL_UPSCALER,
               exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
             },
           },

@@ -1,11 +1,10 @@
 
-__FX_TPL_0__
 struct GtaoUniforms {
-  // UE-style InvDeviceZToWorldZTransform:
+  // InvDeviceZToWorldZTransform:
   //   ortho:       (linearScale, linearBias, 0, 0)
   //   perspective: (0, 0, c0, c1) where 1 / z_view = c0 * (1 - d) + c1 * d
   inv_device_z_to_view_z: vec4<f32>,
-  // UE-style ScreenToViewSpace: (scaleX, scaleY, biasX, biasY)
+  // ScreenToViewSpace: (scaleX, scaleY, biasX, biasY)
   screen_to_view: vec4<f32>,
   // x: fadeDistance (<= 0 disables fade), y: fadeRadius, z: 0, w: 0
   fade_params: vec4<f32>,
@@ -18,11 +17,15 @@ struct GtaoUniforms {
   view_mat: mat4x4<f32>,
 };
 @group(0) @binding(0) var<uniform> u_gtao: GtaoUniforms;
-@group(0) @binding(1) var gtao_depth: __FX_TPL_1__;
+#ifdef MSAA_DEPTH
+@group(0) @binding(1) var gtao_depth: texture_depth_multisampled_2d;
+#else
+@group(0) @binding(1) var gtao_depth: texture_depth_2d;
+#endif
 @group(0) @binding(2) var gtao_normal: texture_2d<f32>;
 
 fn load_depth_px(coord: vec2<i32>, dims: vec2<i32>) -> f32 {
-  return __FX_TPL_2__;
+  return textureLoad(gtao_depth, clamp(coord, vec2<i32>(0), dims - vec2<i32>(1)), 0);
 }
 
 fn is_sky_depth(depth: f32) -> bool {
@@ -74,7 +77,7 @@ fn reconstruct_view_normal(coord: vec2<i32>, dims: vec2<i32>, p0: vec3<f32>, d0:
   return select(vec3<f32>(0.0, 0.0, 1.0), n / len, len > 1e-6);
 }
 
-// Jimenez 2016 / UE 5.8.1 4x4 complementary spatial direction & step offset pattern:
+// Jimenez 2016 / 4x4 complementary spatial direction & step offset pattern:
 // Every 4x4 tile visits all 16 rotation offsets uniformly so a 5-tap separable [0.5, 1, 1, 1, 0.5]
 // spatial filter cancels single-frame pattern variance cleanly even when temporalBlend == 0.
 fn gtao_spatial_direction(px: u32, py: u32) -> f32 {
@@ -103,7 +106,7 @@ fn gtao_temporal_offset(frame_idx: u32) -> f32 {
   return 0.0;
 }
 
-// Smooth UE 5.8.1 radial + thickness attenuation: preserves tight contact AO (abs(v.z) <= 0.50 * thickness),
+// Smooth radial + thickness attenuation: preserves tight contact AO (abs(v.z) <= 0.50 * thickness),
 // fades C1-smoothly across curved geometry (no binary ring cliff), and strictly rejects foreground occluders
 // beyond thickness (zero background halo bleed).
 fn gtao_sample_weight(v: vec3<f32>, len: f32, radius: f32, thickness: f32) -> f32 {
@@ -113,8 +116,6 @@ fn gtao_sample_weight(v: vec3<f32>, len: f32, radius: f32, thickness: f32) -> f3
   let thick_w = 1.0 - smoothstep(0.50, 1.0, thick_ratio);
   return radial_w * thick_w;
 }
-
-__FX_TPL_3__
 
 fn gtao_integrate_arc(h1: f32, h2: f32, n: f32) -> f32 {
   return gtaoSliceIntegral(n, h1, h2);
@@ -162,7 +163,11 @@ fn sample_horizon_cos(
 
 @fragment
 fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
-  let dims = __FX_TPL_4__;
+#ifdef MSAA_DEPTH
+  let dims = vec2<i32>(textureDimensions(gtao_depth));
+#else
+  let dims = vec2<i32>(textureDimensions(gtao_depth, 0));
+#endif
   let dims_f = max(vec2<f32>(dims), vec2<f32>(1.0));
   let inv_dims = vec2<f32>(1.0) / dims_f;
   let coord = clamp(vec2<i32>(in.uv * dims_f), vec2<i32>(0), dims - vec2<i32>(1));
@@ -255,7 +260,7 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
     let sign_n = select(-1.0, 1.0, sin_n_slice >= 0.0);
     let n_angle = sign_n * acos(cos_n);
 
-    // Jimenez 2016 / UE 5.8.1 GTAOCommon.ush:
+    // Jimenez 2016 /:
     // initialize horizon cosines to the slice tangent plane, march gap-free stratified quadratic steps
     // with per-slice phase offset, and attenuate distant/detached samples smoothly.
     var max_c1 = -sin_n_slice;

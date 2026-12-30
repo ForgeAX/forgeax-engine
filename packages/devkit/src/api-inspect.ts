@@ -3,10 +3,12 @@ import {
   collectFacades,
   indexSingleFacadeOnDemand,
   isDefaultPublicFacade,
+  type LoadedApiIndex,
   loadOrBuildApiIndex,
   locateEnginePackageJson,
   persistApiIndexComponentDefaults,
   tryLoadWarmApiIndex,
+  tryLoadWarmApiIndexFast,
 } from './api-inspect/index-cache.js';
 import {
   type IndexStore,
@@ -15,7 +17,6 @@ import {
   searchIndex,
 } from './api-inspect/query.js';
 import {
-  type ApiInspectDiskIndex,
   type ApiInspectOptions,
   DEFAULT_LIMIT,
   type FacadeEntry,
@@ -30,19 +31,47 @@ export type { ApiInspectOptions } from './api-inspect/types.js';
 function createDiskIndexStore(
   root: string,
   enginePkgPath: string,
-  diskIndex: ApiInspectDiskIndex,
+  loaded: LoadedApiIndex,
 ): IndexStore {
-  let current = diskIndex;
+  let current = loaded;
   return {
-    fileTable: current.fileTable,
-    files: current.files,
-    ...(current.componentDefaults === undefined
+    fileTable: current.index.fileTable,
+    getFile: (fileId) => current.getFile(fileId),
+    ...(current.index.publicMembers === undefined
       ? {}
-      : { componentDefaults: current.componentDefaults }),
+      : { publicMembers: current.index.publicMembers }),
+    getWgslContracts: () => current.getWgslContracts(),
+    ...(current.index.componentDefaults === undefined
+      ? {}
+      : { componentDefaults: current.index.componentDefaults }),
     onComponentDefaultsExtracted: (updates) => {
       current = persistApiIndexComponentDefaults(root, enginePkgPath, current, updates);
     },
   };
+}
+
+function orderedFacadeEntries(
+  loaded: LoadedApiIndex,
+): readonly (readonly [string, IndexedFacadeRecord])[] {
+  return loaded.index.facadeOrder
+    .map((name) => {
+      const rec = loaded.index.facades[name];
+      return rec ? ([name, rec] as const) : undefined;
+    })
+    .filter((item): item is readonly [string, IndexedFacadeRecord] => item !== undefined);
+}
+
+function findWarmFacadeRecord(
+  loaded: LoadedApiIndex,
+  requested: string,
+): readonly [string, IndexedFacadeRecord] | undefined {
+  const direct = loaded.index.facades[requested];
+  if (direct) return [requested, direct];
+  for (const name of loaded.index.facadeOrder) {
+    const rec = loaded.index.facades[name];
+    if (rec && rec.importPath === requested) return [name, rec];
+  }
+  return undefined;
 }
 
 async function resolveApiInspectStore(
@@ -59,7 +88,7 @@ async function resolveApiInspectStore(
     // Check warm cache first; on cold miss, index ONLY the requested facade lazily
     // instead of parsing all 35+ engine facades.
     const warm = tryLoadWarmApiIndex(root, enginePkgPath, engineVersion, defaultFacades);
-    const existing = warm?.facades[targetFacade.facade];
+    const existing = warm?.index.facades[targetFacade.facade];
     if (warm && existing) {
       return {
         store: createDiskIndexStore(root, enginePkgPath, warm),
@@ -72,14 +101,11 @@ async function resolveApiInspectStore(
       facadeEntries: [[targetFacade.facade, onDemand.facade]],
     };
   }
-  const { index } = await loadOrBuildApiIndex(root, enginePkgPath, engineVersion, defaultFacades);
-  const facadeEntries = index.facadeOrder
-    .map((name) => {
-      const rec = index.facades[name];
-      return rec ? ([name, rec] as const) : undefined;
-    })
-    .filter((item): item is readonly [string, IndexedFacadeRecord] => item !== undefined);
-  return { store: createDiskIndexStore(root, enginePkgPath, index), facadeEntries };
+  const { loaded } = await loadOrBuildApiIndex(root, enginePkgPath, engineVersion, defaultFacades);
+  return {
+    store: createDiskIndexStore(root, enginePkgPath, loaded),
+    facadeEntries: orderedFacadeEntries(loaded),
+  };
 }
 
 async function dispatchApiInspectQuery(
@@ -158,6 +184,49 @@ function resolveWgslQuery(
   return { query: 'list', search: false };
 }
 
+function dispatchWarmApiInspect(
+  root: string,
+  enginePkgPath: string,
+  warmFast: LoadedApiIndex,
+  options: ApiInspectOptions,
+  queryText: string,
+  searchText: string,
+  limit: number,
+): Promise<CommandResult<unknown>> | undefined {
+  if (queryText.length === 0 && searchText.length === 0 && !options.facade) {
+    const topLevel = warmFast.index.facadeOrder
+      .filter((f) => !f.includes('/'))
+      .map((facade) => ({
+        facade,
+        importPath: warmFast.index.facades[facade]?.importPath ?? `@forgeax/engine/${facade}`,
+      }));
+    return Promise.resolve(
+      completeCommand({
+        enginePackage: enginePkgPath,
+        facadeCount: topLevel.length,
+        totalPublicSubpaths: warmFast.index.facadeOrder.length,
+        facades: topLevel,
+      }),
+    );
+  }
+  const facadeEntries = options.facade
+    ? (() => {
+        const matched = findWarmFacadeRecord(warmFast, options.facade);
+        return matched ? [matched] : undefined;
+      })()
+    : orderedFacadeEntries(warmFast);
+  if (!facadeEntries) return undefined;
+  return dispatchApiInspectQuery(
+    options,
+    queryText,
+    searchText,
+    facadeEntries,
+    createDiskIndexStore(root, enginePkgPath, warmFast),
+    enginePkgPath,
+    limit,
+  );
+}
+
 export async function apiInspectCommand(
   options: ApiInspectOptions = {},
 ): Promise<CommandResult<unknown>> {
@@ -172,9 +241,29 @@ export async function apiInspectCommand(
     );
   }
   const limit = Math.max(1, Math.min(200, options.limit ?? DEFAULT_LIMIT));
+  const warmFast = tryLoadWarmApiIndexFast(root, enginePkgPath);
   const wgslQuery = resolveWgslQuery(options);
   if (wgslQuery !== undefined) {
-    return queryWgslContracts(wgslQuery.query, enginePkgPath, limit, { search: wgslQuery.search });
+    const cachedContracts = warmFast?.getWgslContracts();
+    return queryWgslContracts(wgslQuery.query, enginePkgPath, limit, {
+      search: wgslQuery.search,
+      ...(cachedContracts === undefined ? {} : { cachedContracts }),
+    });
+  }
+
+  const queryText = options.query?.trim() ?? '';
+  const searchText = options.search?.trim() ?? '';
+  if (warmFast !== undefined) {
+    const warmResult = dispatchWarmApiInspect(
+      root,
+      enginePkgPath,
+      warmFast,
+      options,
+      queryText,
+      searchText,
+      limit,
+    );
+    if (warmResult !== undefined) return warmResult;
   }
 
   const { engineVersion, facades: allFacades } = collectFacades(enginePkgPath);
@@ -194,8 +283,6 @@ export async function apiInspectCommand(
       { facade: options.facade },
     );
   }
-  const queryText = options.query?.trim() ?? '';
-  const searchText = options.search?.trim() ?? '';
   if (queryText.length === 0 && searchText.length === 0 && !options.facade) {
     const topLevel = defaultFacades.filter((f) => !f.facade.includes('/'));
     return completeCommand({
@@ -353,10 +440,7 @@ export function parseApiFastPathArgs(argv: readonly string[]): ParsedApiCli {
     if (applied.consumedNext) i++;
     if (applied.json !== undefined) json = applied.json;
   }
-  if (positionals.length > 1) {
-    throw new Error(`too many positional arguments for api: ${positionals.slice(1).join(' ')}`);
-  }
-  if (positionals.length === 1) options.query = positionals[0];
+  if (positionals.length >= 1) options.query = positionals.join(',');
   options.root = resolve(typeof options.root === 'string' ? options.root : process.cwd());
   options.json = json;
   return { options: options as ApiInspectOptions, json };

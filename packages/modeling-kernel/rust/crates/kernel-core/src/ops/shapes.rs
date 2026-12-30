@@ -59,6 +59,29 @@ pub fn append_polygon3(
     add_attributed_faces(mesh, &[ids], attr, "face")
 }
 
+pub fn append_cone_ext(
+    mesh: &mut EditMesh,
+    radius: f64,
+    height: f64,
+    radial_segments: u32,
+    height_segments: u32,
+    open_ended: bool,
+    center: Vec3,
+    attr: Attribution,
+) -> Result<Vec<i32>, KernelError> {
+    append_cylinder(
+        mesh,
+        0.0,
+        radius,
+        height,
+        radial_segments,
+        height_segments,
+        open_ended,
+        center,
+        attr,
+    )
+}
+
 pub fn append_cone(
     mesh: &mut EditMesh,
     radius: f64,
@@ -68,9 +91,8 @@ pub fn append_cone(
     center: Vec3,
     attr: Attribution,
 ) -> Result<Vec<i32>, KernelError> {
-    append_cylinder(
+    append_cone_ext(
         mesh,
-        0.0,
         radius,
         height,
         radial_segments,
@@ -400,19 +422,66 @@ fn loft_signed_volume(rings: &[Vec<Vec3>], pivot: Vec3) -> f64 {
     vol
 }
 
-pub fn append_loft(
+fn loft_signed_volume_closed(rings: &[Vec<Vec3>], pivot: Vec3) -> f64 {
+    let tet = |a: Vec3, b: Vec3, c: Vec3| -> f64 {
+        dot(sub(a, pivot), cross(sub(b, pivot), sub(c, pivot))) / 6.0
+    };
+    let n = rings.len();
+    let mut vol = 0.0;
+    for r in 0..n {
+        let next = (r + 1) % n;
+        let count = rings[r].len();
+        for i in 0..count {
+            let j = (i + 1) % count;
+            let a = rings[r][i];
+            let b = rings[r][j];
+            let c = rings[next][j];
+            let d = rings[next][i];
+            vol += tet(a, b, c) + tet(a, c, d);
+        }
+    }
+    vol
+}
+
+/// Append a loft across `sections`. When `closed` is `true`, wraps the final span directly back
+/// onto ring 0's vertex IDs (watertight torus topology with no duplicate seam ring).
+pub fn append_loft_ext(
     mesh: &mut EditMesh,
     sections: &[Vec<Vec3>],
     capped: bool,
+    closed: bool,
     attr: Attribution,
 ) -> Result<Vec<i32>, KernelError> {
-    if sections.len() < 2 {
+    let min_sections = if closed { 3 } else { 2 };
+    if sections.len() < min_sections {
         return Err(KernelError::invalid_value(
             "sections",
-            "loft requires at least 2 sections",
+            if closed {
+                "closed loft requires at least 3 sections"
+            } else {
+                "loft requires at least 2 sections"
+            },
         ));
     }
-    let count = sections.iter().map(|s| s.len()).max().unwrap_or(0).max(3);
+    if sections.iter().any(|s| s.len() < 3) {
+        return Err(KernelError::invalid_value(
+            "sections",
+            "every loft section must have at least 3 vertices",
+        ));
+    }
+    if sections
+        .iter()
+        .flatten()
+        .flatten()
+        .any(|c| !c.is_finite())
+    {
+        return Err(KernelError::invalid_value(
+            "sections",
+            "loft section coordinates must be finite",
+        ));
+    }
+    let count = sections.iter().map(|s| s.len()).max().unwrap_or(0);
+    check_primitive_size(mesh, (sections.len() as u128) * (count as u128))?;
     let mut resampled: Vec<Vec<Vec3>> = sections
         .iter()
         .map(|s| {
@@ -423,8 +492,15 @@ pub fn append_loft(
             }
         })
         .collect();
-    // Ensure capped solid lofts are outward-facing regardless of caller ring winding (CW vs CCW).
-    if capped && loft_signed_volume(&resampled, resampled[0][0]) < 0.0 {
+    // Ensure closed solid lofts (capped open tubes or closed rings) face outward.
+    let signed_vol = if closed {
+        loft_signed_volume_closed(&resampled, resampled[0][0])
+    } else if capped {
+        loft_signed_volume(&resampled, resampled[0][0])
+    } else {
+        0.0
+    };
+    if (closed || capped) && signed_vol < 0.0 {
         for ring in &mut resampled {
             ring.reverse();
         }
@@ -439,20 +515,26 @@ pub fn append_loft(
         vert_rings.push(vr);
     }
     let mut out = Vec::new();
-    let mut sides = Vec::new();
-    for r in 0..(vert_rings.len() - 1) {
+    let span_count = if closed {
+        vert_rings.len()
+    } else {
+        vert_rings.len() - 1
+    };
+    let mut sides = Vec::with_capacity(span_count * count);
+    for r in 0..span_count {
+        let next_r = (r + 1) % vert_rings.len();
         for i in 0..count {
             let j = (i + 1) % count;
             sides.push(vec![
                 vert_rings[r][i],
                 vert_rings[r][j],
-                vert_rings[r + 1][j],
-                vert_rings[r + 1][i],
+                vert_rings[next_r][j],
+                vert_rings[next_r][i],
             ]);
         }
     }
     out.extend(add_attributed_faces(mesh, &sides, attr, "side")?);
-    if capped {
+    if capped && !closed {
         let mut start_cap = vert_rings[0].clone();
         start_cap.reverse();
         out.extend(add_attributed_faces(mesh, &[start_cap], attr, "start")?);
@@ -464,6 +546,15 @@ pub fn append_loft(
         )?);
     }
     Ok(out)
+}
+
+pub fn append_loft(
+    mesh: &mut EditMesh,
+    sections: &[Vec<Vec3>],
+    capped: bool,
+    attr: Attribution,
+) -> Result<Vec<i32>, KernelError> {
+    append_loft_ext(mesh, sections, capped, false, attr)
 }
 
 pub fn append_pipe_network(
@@ -864,8 +955,42 @@ pub fn append_tube(
     use crate::mesh::EDGE_SEAM;
 
     let n = tube.columns;
+    if n < 3 || tube.rows.len() < 2 * n || tube.rows.len() % n != 0 {
+        return Err(KernelError::invalid_value(
+            "tube",
+            "tube requires >= 3 columns and >= 2 complete rows",
+        ));
+    }
     let rows = tube.rows.len() / n;
+    if tube.v.len() < 2 {
+        return Err(KernelError::invalid_value(
+            "tube.v",
+            "tube requires at least 2 v coordinates",
+        ));
+    }
     let spans = tube.v.len() - 1;
+    let expected_spans = if tube.closed { rows } else { rows - 1 };
+    if spans != expected_spans || tube.u.len() < n + 1 {
+        return Err(KernelError::invalid_value(
+            "tube",
+            "tube u/v table lengths do not match rows and columns",
+        ));
+    }
+    if tube.sharp_columns.len() < spans * n || tube.sharp_rows.len() < rows {
+        return Err(KernelError::invalid_value(
+            "tube",
+            "tube sharp flag arrays are shorter than expected",
+        ));
+    }
+    if let Some(cap_uv) = tube.caps {
+        if cap_uv.len() < 2 * n {
+            return Err(KernelError::invalid_value(
+                "tube.caps",
+                "tube cap UVs require 2 * columns entries",
+            ));
+        }
+    }
+    check_primitive_size(mesh, tube.rows.len() as u128)?;
     let mut vertices = Vec::with_capacity(tube.rows.len());
     for &[x, y, z] in tube.rows {
         vertices.push(mesh.add_vertex(x, y, z)?);
@@ -951,8 +1076,11 @@ pub fn append_tube(
         ));
     }
     let mut mark = |a, b, flag| {
-        let edge = (mesh.find_half(a, b) >> 1) as usize;
-        mesh.e_flags[edge] = merge_flags(mesh.e_flags[edge], flag);
+        let h = mesh.find_half(a, b);
+        if h != NONE {
+            let edge = (h >> 1) as usize;
+            mesh.e_flags[edge] = merge_flags(mesh.e_flags[edge], flag);
+        }
     };
     for i in 0..rows {
         for j in 0..n {

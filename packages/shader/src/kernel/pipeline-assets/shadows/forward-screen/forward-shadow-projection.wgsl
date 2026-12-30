@@ -1,8 +1,6 @@
 
 const PI: f32 = 3.141592654;
 
-__FX_TPL_0__
-
 struct SceneLightGpu {
   position_range: vec4<f32>,
   direction_intensity: vec4<f32>,
@@ -34,11 +32,6 @@ struct ForwardShadowProjectUniform {
 @group(0) @binding(5) var s_depth_nonfilter: sampler;
 
 @group(1) @binding(0) var t_scene_depth: texture_depth_2d;
-
-__FX_TPL_1__
-__FX_TPL_2__
-__FX_TPL_3__
-__FX_TPL_4__
 
 fn proj_world_pos(px: vec2<i32>, dims: vec2<f32>, depth: f32) -> vec3<f32> {
   let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / dims;
@@ -267,8 +260,6 @@ fn vs_spot_volume(
   let clip = u_proj.spot_volume[tile] * shadow_clip;
   return PunctualProjectionVertex(clip, slot);
 }
-
-__FX_TPL_5__
 
 @vertex
 fn vs_point_volume(

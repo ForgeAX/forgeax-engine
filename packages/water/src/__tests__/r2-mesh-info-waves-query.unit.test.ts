@@ -2,14 +2,14 @@ import { definePackageId } from '@forgeax/engine-pack/source';
 import type { WaterBodySource } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
-  buildWaterQuadTreeForWindow,
+  buildWaterTileTreeForWindow,
   buildWaterWaveUploadPlan,
   createWaterZoneViewWindow,
   evaluateGerstnerWavesCpuFull,
   evaluateGerstnerWavesCpuSimple,
   SIMPLE_GERSTNER_WAVE_GENERATOR_ID,
   SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION,
-  traverseWaterQuadTreeForView,
+  traverseWaterTileTreeForView,
   type WaterBodyAsset,
   WaterQueryFlags,
   WaterSystem,
@@ -92,7 +92,7 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
     expect(pub?.traversal.instanceCount).toBeGreaterThan(0);
 
     const window = createWaterZoneViewWindow(zoneSnap, 'main', [0, 10, 0], 1);
-    const quadTree = buildWaterQuadTreeForWindow(window, [
+    const quadTree = buildWaterTileTreeForWindow(window, [
       {
         bodyType: 'lake',
         waterBodyIndex: 1,
@@ -111,7 +111,7 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
         ],
       },
     ]);
-    const standalone = traverseWaterQuadTreeForView({
+    const standalone = traverseWaterTileTreeForView({
       quadTree,
       observerPositionM: [0, 10, 0],
       tessellationFactor: 2,

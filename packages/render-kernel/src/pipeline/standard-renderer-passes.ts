@@ -1,9 +1,14 @@
 // Internal pass preparation, shadow planning, uniform packing, format-shader cache,
 // and planar capture helpers for KernelStandardSceneRenderer.
 import { TONEMAP_SHADER_MODE } from '@forgeax/engine-shader';
+import type { LocalExposureResources } from '@forgeax/engine-shader/feature-auto-exposure';
+import type { LensPostResources } from '@forgeax/engine-shader/feature-camera-post-effects';
+import type { KernelTypedShadowArrayPool } from '@forgeax/engine-shader/feature-csm-shadow';
+import type { MotionBlurResources } from '@forgeax/engine-shader/feature-scene-velocity';
 import {
   BACKGROUND_CUBE_UBO_FLOATS,
   type BloomBlurUboBank,
+  buildKernelDeferredGbufferVisibleSurfaceWgsl,
   buildPlanarExtraBindings,
   buildStandardTopologyKey,
   CONTACT_SHADOW_UBO_FLOATS,
@@ -11,6 +16,7 @@ import {
   createBloomBlurUboBank,
   createCsmRetainedState,
   createTexelSnappedCsmScratch,
+  createTransmissionMipDownsampleShader,
   EMPTY_LENS_POST_HANDLES,
   EMPTY_MOTION_BLUR_HANDLES,
   encodeDirectOutputClearColor,
@@ -69,7 +75,6 @@ import {
   recordPlanarCaptureBackground,
   recordPreviousUnjitteredViewProj,
   resolveBloomQualityLevel,
-  resolveClusterLodTopologyOverlay,
   resolveContactShadowLight,
   resolveForwardVisibility,
   resolveRenderScaledExtent,
@@ -85,11 +90,7 @@ import {
   WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED,
   WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED_NO_PRIM_ID,
   WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED_SKINNED,
-} from '@forgeax/engine-shader/kernel-srp';
-import type { LocalExposureResources } from '@forgeax/engine-shader/srp-auto-exposure';
-import type { LensPostResources } from '@forgeax/engine-shader/srp-camera-post-effects';
-import type { KernelTypedShadowArrayPool } from '@forgeax/engine-shader/srp-csm-shadow';
-import type { MotionBlurResources } from '@forgeax/engine-shader/srp-scene-velocity';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { FrameRecorder } from '../command-stream.js';
 import { gpuTextureFormatToCode, TEXTURE_FORMAT_RGBA32_UINT } from '../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../errors.js';
@@ -108,20 +109,20 @@ import {
   LAYOUT_FAMILY_SCENE_4BGL,
   VIEW_UNIFORM_SLOT_STRIDE,
 } from '../pso-key.js';
-import { compileOrReuseSrpKernelGraph } from '../srp/index.js';
+import { compileOrReuseRenderPathGraph } from '../render-paths/index.js';
 import {
   createKernelWaterSlwTileBuffers,
   destroyKernelWaterSlwShaders,
   type KernelWaterSlwShaders,
   type KernelWaterSlwTileBuffers,
   resolveStandardDepthFormat,
-} from '../srp/stages/targets.js';
+} from '../render-paths/stages/targets.js';
 import type {
   KernelClusterFallbackTextureMeta,
   KernelClusterLightingStats,
 } from './cluster-lighting.js';
 import { clusterTriangleIds } from './cluster-triangle-ids.js';
-import type { KernelHdrpAoShaders } from './features/gtao-feature.js';
+import type { KernelScreenAoShaders } from './features/gtao-feature.js';
 import { activeForwardDecals, resolveDecalRoute } from './forward-decal-route.js';
 import { packForwardScreenShadowUniformBuffer } from './forward-shadow-uniform-pack.js';
 import {
@@ -145,10 +146,10 @@ import {
   KERNEL_VERTEX_LAYOUT_STANDARD,
 } from './shaders.js';
 import {
-  KERNEL_VIEW_LUMEN_OPAQUE_GI_BIT,
-  KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT,
-  KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
-  KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
+  KERNEL_VIEW_DYNAMIC_GI_OPAQUE_GI_BIT,
+  KERNEL_VIEW_DYNAMIC_GI_OPAQUE_REFL_BIT,
+  KERNEL_VIEW_DYNAMIC_GI_TRANSLUCENCY_GI_BIT,
+  KERNEL_VIEW_DYNAMIC_GI_TRANSLUCENCY_SSR_BIT,
   KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT,
   KernelViewUniform,
 } from './shared-shaders.js';
@@ -205,6 +206,7 @@ import {
   hasCubemapOnlyForwardIbl,
   isStandardContactShadowDisallowed,
   resolveStandardTopologyForwardRouteInput,
+  resolveStandardTopologyStability,
   resolveStandardVisibilityTopologyOverlay,
   StandardTopologyMemoizer,
 } from './standard-topology-memo.js';
@@ -343,14 +345,15 @@ class PipelineFramePayload implements PipelineFrameScratch {
   forwardShadowSpotVps!: KernelStandardPipelineFrame['forwardShadowSpotVps'];
   forwardShadowCameraReflected = false;
   getForwardShadowPunctualShader!: KernelStandardPipelineFrame['getForwardShadowPunctualShader'];
+  getTransmissionMipDownsampleShader!: KernelStandardPipelineFrame['getTransmissionMipDownsampleShader'];
   customDeferredGbufferQueues!: KernelStandardPipelineFrame['customDeferredGbufferQueues'];
   customScreenShadowQueues!: KernelStandardPipelineFrame['customScreenShadowQueues'];
   customGBufferQueues!: KernelStandardPipelineFrame['customGBufferQueues'];
   customCardCaptureQueues!: KernelStandardPipelineFrame['customCardCaptureQueues'];
   customHitEvalMaterials!: KernelStandardPipelineFrame['customHitEvalMaterials'];
-  waterSlwLumenPrepassShaderKey: KernelResourceKey | undefined = undefined;
-  waterSlwLumenPrepassShaderId: ShaderProgramId | undefined = undefined;
-  lumenOpaqueIndirectActive = false;
+  waterSlwDynamicGiPrepassShaderKey: KernelResourceKey | undefined = undefined;
+  waterSlwDynamicGiPrepassShaderId: ShaderProgramId | undefined = undefined;
+  dynamicGiOpaqueIndirectActive = false;
   shaders!: KernelStandardPipelineFrame['shaders'];
   defaultWhiteTexture!: TextureId;
   defaultFlatNormalTexture!: TextureId;
@@ -363,6 +366,7 @@ class PipelineFramePayload implements PipelineFrameScratch {
   hasShadowClipping = false;
   hasMaterialClipping = false;
   hasAlphaHash = false;
+  hasLodFade = false;
   hasAlphaToCoverage = false;
   seededDepth = false;
   seededMaskedPrepass = false;
@@ -487,6 +491,8 @@ class PipelineFramePayload implements PipelineFrameScratch {
   getForwardDfgLut: KernelStandardPipelineFrame['getForwardDfgLut'] = undefined;
   getStandardOutputV2Shader: KernelStandardPipelineFrame['getStandardOutputV2Shader'] = undefined;
   getPresentBlitMsaaShader: KernelStandardPipelineFrame['getPresentBlitMsaaShader'] = undefined;
+  getDeferredGbufferOpaqueShader: KernelStandardPipelineFrame['getDeferredGbufferOpaqueShader'] =
+    undefined;
   getBloomDownsampleComputeShader: KernelStandardPipelineFrame['getBloomDownsampleComputeShader'] =
     undefined;
   getUniformPbrShader: KernelStandardPipelineFrame['getUniformPbrShader'] = undefined;
@@ -513,6 +519,10 @@ type DeferredVisibleSurfaceShaderSet = {
   readonly rigidUntextured: ShaderProgramId;
   readonly skinned: ShaderProgramId;
   readonly skinnedUntextured: ShaderProgramId;
+  readonly rigidOpaque: ShaderProgramId;
+  readonly rigidUntexturedOpaque: ShaderProgramId;
+  readonly skinnedOpaque: ShaderProgramId;
+  readonly skinnedUntexturedOpaque: ShaderProgramId;
 };
 
 export function resolveEffectiveGbufferNormalMode(
@@ -600,6 +610,7 @@ export class StandardRendererPasses {
   private lastShadowClippingSig = '';
   private cachedMatFlagsRev = -1;
   private cachedHasTexturedMat = false;
+  private cachedHasMaskedMat = false;
   private cachedHasCustomMaskedMat = false;
   private cachedHasForwardOnlyDeferredMat = false;
   private cachedHasDeferredGbufferMat = false;
@@ -747,7 +758,7 @@ export class StandardRendererPasses {
   private warnedMissingWaterSlwPlugin = false;
   private readonly getSlwDeferredQueues: () => readonly KernelCustomDeferredGbufferQueue[] =
     () => [];
-  private hdrpAoShaders: KernelHdrpAoShaders | undefined;
+  private screenAoShaders: KernelScreenAoShaders | undefined;
   private forwardRouteAShaders: ForwardDirectionalShadowRouteAShaders | undefined;
   private forwardRouteBShaders: ForwardScreenDataShaders | undefined;
   private opaqueFogShaders: OpaqueFogShaderCache | undefined;
@@ -943,7 +954,7 @@ export class StandardRendererPasses {
     );
   }
 
-  private resolveLumenTranslucencyFlags(
+  private resolveDynamicGiTranslucencyFlags(
     input: Omit<KernelStandardFrameInput, 'objects'>,
     directTargetOutput: boolean,
     isMainView: boolean,
@@ -961,18 +972,18 @@ export class StandardRendererPasses {
       input.deferredPath === true ||
       (input.mrtGBuffer === true && input.forwardInlineSsr?.enabled !== true);
     if (!hasGbuffer) return 0;
-    const lumenEntry = this.host.features.find(
-      (entry) => entry.enabled !== false && entry.name.includes('lumen'),
+    const dynamicGiEntry = this.host.features.find(
+      (entry) => entry.enabled !== false && entry.name.includes('dynamic-gi'),
     );
-    if (lumenEntry === undefined) return 0;
-    // UE 5.9.0 ForwardLightingCommon.ush: translucent inline SSR only runs when SSR is actually
-    // enabled on the view, never forced on when Lumen Reflections are disabled without SSR.
+    if (dynamicGiEntry === undefined) return 0;
+    //translucent inline SSR only runs when SSR is actually
+    // enabled on the view, never forced on when DynamicGi Reflections are disabled without SSR.
     let flags =
-      KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT |
-      (input.forwardInlineSsr?.enabled === true ? KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT : 0);
-    const ownership = lumenEntry.getOpaqueIndirectOwnership?.();
-    if (ownership?.diffuse) flags |= KERNEL_VIEW_LUMEN_OPAQUE_GI_BIT;
-    if (ownership?.specular) flags |= KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT;
+      KERNEL_VIEW_DYNAMIC_GI_TRANSLUCENCY_GI_BIT |
+      (input.forwardInlineSsr?.enabled === true ? KERNEL_VIEW_DYNAMIC_GI_TRANSLUCENCY_SSR_BIT : 0);
+    const ownership = dynamicGiEntry.getOpaqueIndirectOwnership?.();
+    if (ownership?.diffuse) flags |= KERNEL_VIEW_DYNAMIC_GI_OPAQUE_GI_BIT;
+    if (ownership?.specular) flags |= KERNEL_VIEW_DYNAMIC_GI_OPAQUE_REFL_BIT;
     return flags;
   }
 
@@ -1061,8 +1072,8 @@ export class StandardRendererPasses {
       surfaceMipBias: input.surfaceMipBias ?? input.camera.surfaceMipBias ?? 0,
       outputDither: input.outputDither ?? input.camera.outputDither,
       premultipliedAlpha: input.premultipliedAlpha ?? input.camera.premultipliedAlpha,
-      lumenTranslucencyFlags:
-        this.resolveLumenTranslucencyFlags(input, directTargetOutput, isMainView) | vsmFlag,
+      dynamicGiTranslucencyFlags:
+        this.resolveDynamicGiTranslucencyFlags(input, directTargetOutput, isMainView) | vsmFlag,
       prevElapsedSeconds: this.resolvePrevElapsedSeconds(input, isMainView),
       hwrtDirectionalShadowActive: isMainView && hwrtDirectionalShadowActive,
       volumetricFogMaxDist: isMainView ? input.volumetricFogMaxDist : undefined,
@@ -1906,25 +1917,23 @@ export class StandardRendererPasses {
     if (cached !== undefined) {
       return cached;
     }
+    const none = (format: GPUTextureFormat) => ({ format, blendMode: 'none' as const });
     const targets = [
-      { format: this.host.hdrFormat, blendMode: 'none' as const },
-      { format: 'rg32uint' as const, blendMode: 'none' as const },
-      { format: 'r32uint' as const, blendMode: 'none' as const },
-      { format: 'r32uint' as const, blendMode: 'none' as const },
-      {
-        format: withSubsurface ? ('rg32uint' as const) : ('r32uint' as const),
-        blendMode: 'none' as const,
-      },
-      { format: 'rg32uint' as const, blendMode: 'none' as const },
-      { format: 'rgba32uint' as const, blendMode: 'none' as const },
-      { format: this.host.hdrFormat, blendMode: 'none' as const },
+      none(this.host.hdrFormat),
+      none('rg32uint'),
+      none('r32uint'),
+      none('r32uint'),
+      none(withSubsurface ? 'rg32uint' : 'r32uint'),
+      none('rg32uint'),
+      none('rgba32uint'),
+      none(this.host.hdrFormat),
     ];
     const labelSuffix = withSubsurface ? '-sss' : '';
     const make = (
       code: string,
       skinned: boolean,
       untextured: boolean,
-      label: string,
+      suffix: string,
     ): ShaderProgramId => {
       if (!this.host.supportsScene4Bgl) return 0 as ShaderProgramId;
       const res = this.host.assets.registerShaderProgram({
@@ -1937,42 +1946,40 @@ export class StandardRendererPasses {
         colorTargets: targets,
         depthFormat: 'depth32float',
         sampleCount: 1,
-        label,
+        label: `standard.deferred-gbuffer-visible-surface${suffix}${labelSuffix}`,
       });
       return res.ok ? res.value : (0 as ShaderProgramId);
     };
     const nativeDevice = this.host.assets.nativeGpuDevice?.();
-    const usePrimitiveIndex =
-      nativeDevice === undefined ? true : nativeDevice.features?.has('primitive-index') === true;
+    const usePrimId =
+      nativeDevice === undefined || nativeDevice.features?.has('primitive-index') === true;
+    const rigidWgsl = usePrimId
+      ? WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE
+      : WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_NO_PRIM_ID;
+    const rigidUntexWgsl = usePrimId
+      ? WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED
+      : WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED_NO_PRIM_ID;
+    const makeOpaque = (skinned: boolean, untex: boolean, suffix: string) =>
+      make(
+        buildKernelDeferredGbufferVisibleSurfaceWgsl(skinned, untex, !skinned && usePrimId, true),
+        skinned,
+        untex,
+        suffix,
+      );
     const bundle = {
-      rigid: make(
-        usePrimitiveIndex
-          ? WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE
-          : WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_NO_PRIM_ID,
-        false,
-        false,
-        `standard.deferred-gbuffer-visible-surface${labelSuffix}`,
-      ),
-      rigidUntextured: make(
-        usePrimitiveIndex
-          ? WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED
-          : WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED_NO_PRIM_ID,
-        false,
-        true,
-        `standard.deferred-gbuffer-visible-surface-untextured${labelSuffix}`,
-      ),
-      skinned: make(
-        WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_SKINNED,
-        true,
-        false,
-        `standard.deferred-gbuffer-visible-surface-skinned${labelSuffix}`,
-      ),
+      rigid: make(rigidWgsl, false, false, ''),
+      rigidUntextured: make(rigidUntexWgsl, false, true, '-untextured'),
+      skinned: make(WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_SKINNED, true, false, '-skinned'),
       skinnedUntextured: make(
         WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED_SKINNED,
         true,
         true,
-        `standard.deferred-gbuffer-visible-surface-untextured-skinned${labelSuffix}`,
+        '-untextured-skinned',
       ),
+      rigidOpaque: makeOpaque(false, false, '-opaque'),
+      rigidUntexturedOpaque: makeOpaque(false, true, '-untextured-opaque'),
+      skinnedOpaque: makeOpaque(true, false, '-skinned-opaque'),
+      skinnedUntexturedOpaque: makeOpaque(true, true, '-untextured-skinned-opaque'),
     };
     if (withSubsurface) {
       this.deferredVisibleSurfaceSssShaders = bundle;
@@ -1981,6 +1988,20 @@ export class StandardRendererPasses {
     }
     return bundle;
   }
+
+  private readonly transmissionMipShaders = new Map<GPUTextureFormat, ShaderProgramId>();
+
+  private getOrRegisterTransmissionMipDownsampleShader = (
+    format: GPUTextureFormat,
+  ): ShaderProgramId | undefined => {
+    const existing = this.transmissionMipShaders.get(format);
+    if (existing !== undefined) return existing;
+    if (format === 'rgba16float' && !this.host.rgba16floatRenderable) return undefined;
+    const res = createTransmissionMipDownsampleShader(this.host.assets, format);
+    if (!res.ok) return undefined;
+    this.transmissionMipShaders.set(format, res.value);
+    return res.value;
+  };
 
   private getOrRegisterForwardShadowPunctualShader = (
     vertexEntry: 'vs_punctual' | 'vs_point_volume' | 'vs_spot_volume',
@@ -2276,7 +2297,7 @@ export class StandardRendererPasses {
     );
   }
 
-  private needsHdrpAoShaders(topology: KernelStandardGraphTopology): boolean {
+  private needsScreenAoShaders(topology: KernelStandardGraphTopology): boolean {
     if (this.host.slots !== undefined && !this.host.slots.has('ssao')) return false;
     return (
       topology.deferredAo === true ||
@@ -2343,12 +2364,12 @@ export class StandardRendererPasses {
         this.depthPyramidShaders = hzbRes.value;
       }
     }
-    if (this.needsHdrpAoShaders(topology) && this.hdrpAoShaders === undefined) {
-      const aoFactory = this.host.slots?.get('ssao')?.createHdrpAoShaders;
+    if (this.needsScreenAoShaders(topology) && this.screenAoShaders === undefined) {
+      const aoFactory = this.host.slots?.get('ssao')?.createScreenAoShaders;
       if (aoFactory !== undefined) {
         const aoRes = aoFactory(this.host.assets, this.host.hdrFormat, this.host.supportsCompute);
         if (!aoRes.ok) return aoRes;
-        this.hdrpAoShaders = aoRes.value;
+        this.screenAoShaders = aoRes.value;
       }
     }
     if (topology.deferredSsr === true && this.deferredSsrShaders === undefined) {
@@ -2450,13 +2471,17 @@ export class StandardRendererPasses {
       width,
       height,
     );
-    const clusterBuilt = resolveClusterLodTopologyOverlay(
-      input.clusterLodDebug,
-      postBuilt,
-      clusterLodBundle,
-      typeof input.clusterLod === 'object' && input.clusterLod.profileSelection === true,
-      typeof input.clusterLod === 'object' && input.clusterLod.splitSelectionCut === true,
-    );
+    const resolveClusterOverlay = this.host.slots?.get('cluster-lod')?.resolveTopologyOverlay;
+    const clusterBuilt =
+      resolveClusterOverlay !== undefined
+        ? resolveClusterOverlay(
+            input.clusterLodDebug,
+            postBuilt,
+            clusterLodBundle,
+            typeof input.clusterLod === 'object' && input.clusterLod.profileSelection === true,
+            typeof input.clusterLod === 'object' && input.clusterLod.splitSelectionCut === true,
+          )
+        : postBuilt;
     const visBuilt = resolveStandardVisibilityTopologyOverlay(
       this.host,
       input,
@@ -2638,14 +2663,27 @@ export class StandardRendererPasses {
             deferredGbufferVisibleSurfaceUntextured: deferredVsShaders.rigidUntextured,
             deferredGbufferVisibleSurfaceSkinned: deferredVsShaders.skinned,
             deferredGbufferVisibleSurfaceUntexturedSkinned: deferredVsShaders.skinnedUntextured,
+            deferredGbufferVisibleSurfaceOpaque: deferredVsShaders.rigidOpaque,
+            deferredGbufferVisibleSurfaceUntexturedOpaque: deferredVsShaders.rigidUntexturedOpaque,
+            deferredGbufferVisibleSurfaceSkinnedOpaque: deferredVsShaders.skinnedOpaque,
+            deferredGbufferVisibleSurfaceUntexturedSkinnedOpaque:
+              deferredVsShaders.skinnedUntexturedOpaque,
           });
+    const topologyStability = resolveStandardTopologyStability(
+      this.host.supportsScene4Bgl,
+      directCfg.directTargetOutput,
+      input,
+      sh,
+      effectiveHasTransparent,
+    );
     const baseBuilt = this.buildFrameTopologyKey(
       input,
       sh,
       directCfg,
       width,
       height,
-      effectiveHasTransparent,
+      topologyStability.hasTransparent,
+      topologyStability.hasShadowLight,
       hasContactShadow && forwardScreenShadow === undefined,
       effectiveOutputFormat,
       effectiveHeadless,
@@ -2659,6 +2697,7 @@ export class StandardRendererPasses {
       activeFeatures,
       effectiveHdrFormat,
     );
+    this.primeBuiltinShadowDepthShaders(topologyStability.primeBuiltinShadowShaders, hasSkinned);
     const overlays = this.prepareOverlays(input, baseBuilt, sh, activeFeatures, width, height);
     if ('ok' in overlays) return overlays;
     const {
@@ -2747,7 +2786,7 @@ export class StandardRendererPasses {
       v2Route,
       framePreExp.preExposure,
     );
-    const graphRes = compileOrReuseSrpKernelGraph(
+    const graphRes = compileOrReuseRenderPathGraph(
       this.host.graphCache,
       topology,
       topoKey,
@@ -2759,7 +2798,7 @@ export class StandardRendererPasses {
         historyPool: this.host.historyPool,
         depthPyramidShaders: this.depthPyramidShaders,
         deferredSsrShaders: this.deferredSsrShaders,
-        hdrpAoShaders: this.hdrpAoShaders,
+        screenAoShaders: this.screenAoShaders,
         waterSlwShaders: this.waterSlwShaders,
         waterSlwBuffers: this.waterSlwBuffers,
         slwDeferredQueues: this.getSlwDeferredQueues(),
@@ -2817,7 +2856,7 @@ export class StandardRendererPasses {
       if (
         f !== undefined &&
         f.enabled !== false &&
-        (f.name === 'kernel.ssgi' || f.name.includes('lumen'))
+        (f.name === 'kernel.ssgi' || f.name.includes('dynamic-gi'))
       ) {
         return false;
       }
@@ -2911,7 +2950,8 @@ export class StandardRendererPasses {
     },
     width: number,
     height: number,
-    effectiveHasTransparent: boolean,
+    topologyHasTransparent: boolean,
+    topologyHasShadowLight: boolean,
     hasContactShadow: boolean,
     effectiveOutputFormat: GPUTextureFormat,
     effectiveHeadless: boolean,
@@ -2946,6 +2986,7 @@ export class StandardRendererPasses {
     const forwardScreenRouteInput = resolveStandardTopologyForwardRouteInput(input);
     const csmArrayLayers = resolveTopologyCsmArrayLayers(sh.csmArrayLayers, MAX_CSM_ARRAY_LAYERS);
     const hasPlanarReflectionInline = this.planarReflectionTexId !== 0;
+    const slwQueues = this.getSlwDeferredQueues();
 
     const memoInput = buildStandardTopologyMemoInput(
       this.host,
@@ -2954,15 +2995,23 @@ export class StandardRendererPasses {
         hasForwardOnlyDeferredMat: this.cachedHasForwardOnlyDeferredMat,
         hasFullDeferredContextYMat: this.cachedHasFullDeferredContextYMat,
         hasDeferredGbufferMat: this.cachedHasDeferredGbufferMat,
-        hasSlwDeferredMat: this.getSlwDeferredQueues().length > 0,
+        hasSlwDeferredMat: slwQueues.length > 0,
+        slwDeferredQueueCount: slwQueues.length,
       },
       input,
-      sh,
+      {
+        hasShadowLight: topologyHasShadowLight,
+        shadowUseStaticLayer: sh.shadowUseStaticLayer,
+        atlas: sh.atlas,
+        primaryShadowTileDim: sh.primaryShadowTileDim,
+        spotArrayLayers: sh.spotArrayLayers,
+        pointCubeArrayLayers: sh.pointCubeArrayLayers,
+      },
       csmArrayLayers,
       directCfg,
       width,
       height,
-      effectiveHasTransparent,
+      topologyHasTransparent,
       hasContactShadow,
       effectiveOutputFormat,
       effectiveHeadless,
@@ -3576,10 +3625,11 @@ export class StandardRendererPasses {
     out.forwardShadowSpotVps = this.forwardShadowSpotVols;
     out.forwardShadowCameraReflected = isCameraReflected(input.camera);
     out.getForwardShadowPunctualShader = this.getOrRegisterForwardShadowPunctualShader;
+    out.getTransmissionMipDownsampleShader = this.getOrRegisterTransmissionMipDownsampleShader;
     assignCustomPassFrameFields(out, this.host);
-    out.lumenOpaqueIndirectActive =
-      (this.resolveLumenTranslucencyFlags(input, prepared.directCfg.directTargetOutput, true) &
-        (KERNEL_VIEW_LUMEN_OPAQUE_GI_BIT | KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT)) !==
+    out.dynamicGiOpaqueIndirectActive =
+      (this.resolveDynamicGiTranslucencyFlags(input, prepared.directCfg.directTargetOutput, true) &
+        (KERNEL_VIEW_DYNAMIC_GI_OPAQUE_GI_BIT | KERNEL_VIEW_DYNAMIC_GI_OPAQUE_REFL_BIT)) !==
       0;
     out.shaders = prepared.shaders;
     out.defaultWhiteTexture = this.host.resources.defaultWhiteTexture;
@@ -3593,6 +3643,7 @@ export class StandardRendererPasses {
     out.hasShadowClipping = this.hasShadowClippingActive(input.camera);
     out.hasMaterialClipping = this.host.clipMaterials.size > 0;
     out.hasAlphaHash = this.host.alphaHashMaterials.size > 0;
+    out.hasLodFade = this.host.hasLodFade === true;
     out.hasAlphaToCoverage = this.host.alphaToCoverageMaterials.size > 0;
     this.resolveSeededDepthStateInto(prepared, out);
     out.contactShadowUboBytes = this.contactShadowUboBytes;
@@ -3713,6 +3764,7 @@ export class StandardRendererPasses {
     out.getForwardDfgLut = this.host.resources.getForwardDfgLut;
     out.getStandardOutputV2Shader = this.host.resources.getStandardOutputV2Shader;
     out.getPresentBlitMsaaShader = this.host.resources.getPresentBlitMsaaShader;
+    out.getDeferredGbufferOpaqueShader = this.host.resources.getDeferredGbufferOpaqueShader;
     out.getBloomDownsampleComputeShader = this.host.resources.getBloomDownsampleComputeShader;
     out.getUniformPbrShader = this.host.resources.getUniformPbrShader;
     out.getUniformPbrOitShader = this.host.resources.getUniformPbrOitShader;
@@ -3745,12 +3797,25 @@ export class StandardRendererPasses {
     return out;
   }
 
+  private primeBuiltinShadowDepthShaders(prime: boolean, hasSkinned: boolean): void {
+    if (!prime) return;
+    const shaders = this.host.resources.shaders;
+    if (shaders === undefined) return;
+    void shaders.shadow;
+    if (this.cachedHasMaskedMat) void shaders.shadowMasked;
+    if (hasSkinned) {
+      void shaders.skinnedShadowOpaque;
+      if (this.cachedHasMaskedMat) void shaders.skinnedShadow;
+    }
+  }
+
   private ensureMaterialFlagCache(): void {
     const rev = this.host.materialsRevision;
     if (this.cachedMatFlagsRev === rev) return;
     this.cachedMatFlagsRev = rev;
     const flags = scanStandardMaterialFlags(this.host.materials);
     this.cachedHasTexturedMat = flags.hasTextured;
+    this.cachedHasMaskedMat = flags.hasMasked;
     this.cachedHasCustomMaskedMat = flags.hasCustomMasked;
     this.cachedHasForwardOnlyDeferredMat = flags.hasForwardOnlyDeferred;
     this.cachedHasDeferredGbufferMat = flags.hasDeferredGbuffer;
@@ -3931,7 +3996,7 @@ export class StandardRendererPasses {
   }
 
   private clearTransientHandles(): void {
-    this.hdrpAoShaders = undefined;
+    this.screenAoShaders = undefined;
     this.depthPyramidShaders = undefined;
     this.deferredSsrShaders = undefined;
     this.waterSlwShaders = undefined;
@@ -3984,13 +4049,17 @@ export class StandardRendererPasses {
       forwardShadowPunctualShaders: this.forwardShadowPunctualShaders,
       deferredVisibleSurfaceShaders: this.deferredVisibleSurfaceShaders,
       deferredVisibleSurfaceSssShaders: this.deferredVisibleSurfaceSssShaders,
-      hdrpAoShaders: this.hdrpAoShaders,
+      screenAoShaders: this.screenAoShaders,
       depthPyramidShaders: this.depthPyramidShaders,
       deferredSsrShaders: this.deferredSsrShaders,
       forwardRouteAShaders: this.forwardRouteAShaders,
       forwardRouteBShaders: this.forwardRouteBShaders,
       opaqueFogShaders: this.opaqueFogShaders,
     });
+    for (const sid of this.transmissionMipShaders.values()) {
+      assets.destroyShaderProgram(sid);
+    }
+    this.transmissionMipShaders.clear();
     destroyKernelWaterSlwShaders(assets, this.waterSlwShaders);
     this.waterSlwBuffers?.dispose();
     this.waterSlwShaders = undefined;

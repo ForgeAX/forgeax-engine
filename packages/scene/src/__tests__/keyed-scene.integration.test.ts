@@ -318,4 +318,59 @@ describe('keyed SceneAsset compiler', () => {
       },
     });
   });
+
+  it('includes entity key and component/field path in asset-package-invalid messages', () => {
+    const world = new World();
+    register(world);
+    const badFieldAsset: SceneAsset = {
+      kind: 'scene',
+      entities: {
+        keyLight: {
+          components: { DirectionalLight: { shadows: { enabled: true, mapSize: 1024 } } },
+        },
+      },
+    };
+    const handle = sceneHandle();
+    const fieldResult = compile(
+      world,
+      handle,
+      badFieldAsset,
+      new Map([[Number(handle), badFieldAsset]]),
+      new Map(),
+    );
+    expect(fieldResult.ok).toBe(false);
+    if (!fieldResult.ok) {
+      expect(fieldResult.error).toMatchObject({
+        code: 'asset-package-invalid',
+        expected: expect.stringContaining('keyLight.DirectionalLight.shadows'),
+        hint: expect.stringContaining('keyLight.DirectionalLight.shadows'),
+        detail: {
+          reason: 'unknown component field',
+          entity: 'keyLight',
+          component: 'DirectionalLight',
+          field: 'shadows',
+        },
+      });
+    }
+    const badCompAsset: SceneAsset = {
+      kind: 'scene',
+      entities: { hero: { components: { UnknownComp: {} } } },
+    };
+    const compResult = compile(
+      world,
+      handle,
+      badCompAsset,
+      new Map([[Number(handle), badCompAsset]]),
+      new Map(),
+    );
+    expect(compResult.ok).toBe(false);
+    if (!compResult.ok) {
+      expect(compResult.error).toMatchObject({
+        code: 'asset-package-invalid',
+        expected: expect.stringContaining('hero.UnknownComp'),
+        hint: expect.stringContaining('hero.UnknownComp'),
+        detail: { reason: 'unknown component', entity: 'hero', component: 'UnknownComp' },
+      });
+    }
+  });
 });

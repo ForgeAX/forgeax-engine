@@ -376,8 +376,11 @@ impl KernelNativeWindow {
                         .map(|w| w.read_state(&fingerprint))
                         .unwrap_or(WatchdogState::Unknown);
                     let decision = evaluate_android_vulkan_policy(policy, &profile, wd_state);
-                    eprintln!(
-                        "[forgeax-android-policy] policy={policy:?} fingerprint=\"{fingerprint}\" watchdog={wd_state:?} decision={decision:?}"
+                    forgeax_render_kernel_wgpu::platform_log::log_info(
+                        "ForgeaxNative",
+                        &format!(
+                            "[forgeax-android-policy] policy={policy:?} fingerprint=\"{fingerprint}\" watchdog={wd_state:?} decision={decision:?}"
+                        ),
                     );
                     if let AndroidVulkanDecision::AllowVulkan { needs_selftest, .. } = decision {
                         if needs_selftest {
@@ -394,7 +397,10 @@ impl KernelNativeWindow {
                             Ok(executor) => {
                                 let probe_ok = if needs_selftest {
                                     let res = executor.run_one_frame_selftest();
-                                    eprintln!("[forgeax-android-policy] selftest={res:?}");
+                                    forgeax_render_kernel_wgpu::platform_log::log_info(
+                                        "ForgeaxNative",
+                                        &format!("[forgeax-android-policy] selftest={res:?}"),
+                                    );
                                     res.is_ok()
                                 } else {
                                     true
@@ -415,7 +421,10 @@ impl KernelNativeWindow {
                                 drop(executor);
                             }
                             Err(err) => {
-                                eprintln!("[forgeax-android-policy] vulkan init failed: {err}");
+                                forgeax_render_kernel_wgpu::platform_log::log_warn(
+                                    "ForgeaxNative",
+                                    &format!("[forgeax-android-policy] vulkan init failed: {err}"),
+                                );
                                 if let Some(w) = watchdog.as_ref() {
                                     let _ = w.write_state(&fingerprint, WatchdogState::Failed);
                                 }
@@ -426,7 +435,10 @@ impl KernelNativeWindow {
             }
 
             // Fallback path: OpenGL ES 3.2 via wgpu Backends::GL.
-            eprintln!("[forgeax-android-policy] falling back to wgpu Backends::GL (OpenGL ES 3.2)");
+            forgeax_render_kernel_wgpu::platform_log::log_warn(
+                "ForgeaxNative",
+                "[forgeax-android-policy] falling back to wgpu Backends::GL (OpenGL ES 3.2)",
+            );
             let (gl_win, gl_instance, gl_surface, gl_w, gl_h) =
                 Self::open_with_backends(&state, width, height, wgpu::Backends::GL)?;
             let thread = DedicatedNativeRenderThread::spawn_with_surface(
@@ -515,9 +527,12 @@ impl KernelNativeWindow {
                                 // Android SurfaceFlinger can invalidate a transient surface between surfaceChanged
                                 // and surface.configure. Keep the render thread alive in suspended mode until the
                                 // next surfaceChanged generation arrives.
-                                eprintln!(
-                                    "[forgeax-mobile] attach_surface deferred (gen={}, {}x{}): {err}",
-                                    state.generation, state.width, state.height
+                                forgeax_render_kernel_wgpu::platform_log::log_warn(
+                                    "ForgeaxNative",
+                                    &format!(
+                                        "[forgeax-mobile] attach_surface deferred (gen={}, {}x{}): {err}",
+                                        state.generation, state.width, state.height
+                                    ),
                                 );
                                 attached.generation = state.generation;
                             }
@@ -538,9 +553,12 @@ impl KernelNativeWindow {
                                 });
                             }
                             Err(err) => {
-                                eprintln!(
-                                    "[forgeax-mobile] resize_surface deferred (gen={}, {}x{}): {err}",
-                                    state.generation, state.width, state.height
+                                forgeax_render_kernel_wgpu::platform_log::log_warn(
+                                    "ForgeaxNative",
+                                    &format!(
+                                        "[forgeax-mobile] resize_surface deferred (gen={}, {}x{}): {err}",
+                                        state.generation, state.width, state.height
+                                    ),
                                 );
                                 attached._target = None;
                                 attached.handle = 0;

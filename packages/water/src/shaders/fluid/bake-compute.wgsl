@@ -1,8 +1,6 @@
-__FX_RTPL_0__
-@group(0) @binding(2) var out_grid: texture_storage_2d<__FX_RTPL_2__, write>;
+@group(0) @binding(2) var out_grid: texture_storage_2d<WATER_STORAGE_FORMAT, write>;
 @group(0) @binding(3) var t_bed: texture_2d<f32>;
-@group(0) @binding(4) var out_normal: texture_storage_2d<__FX_RTPL_2__, write>;
-__FX_RTPL_1__
+@group(0) @binding(4) var out_normal: texture_storage_2d<WATER_STORAGE_FORMAT, write>;
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {

@@ -59,6 +59,7 @@ import {
   isBrowsableSceneAsset,
   isSceneRootRow,
   sceneTreeComponentFilters,
+  splitMiddleEllipsis,
   normalizeSceneTreeRows,
   type HierarchyRow,
 } from '../hierarchy.ts';
@@ -232,6 +233,19 @@ export function SceneTreePanel(props: { client?: SceneSelectionClient } & AssetB
   return <SceneTreeLivePanel client={props.client} browseAsset={props.browseAsset} canBrowseAsset={props.canBrowseAsset} assetReferences={props.assetReferences} />;
 }
 
+function renderMiddleEllipsisLabel(label: string, query: string) {
+  if (query.trim()) return highlighted(label, query);
+  const { head, tail } = splitMiddleEllipsis(label);
+  if (!tail) return <span className="nm-full">{head}</span>;
+  return <><span className="nm-head">{head}</span><span className="nm-tail">{tail}</span></>;
+}
+
+function sceneLabelFromWorkspace(workspace: WorkspacePreviewSnapshot | null): string | undefined {
+  const asset = workspace?.preview?.asset ?? workspace?.scenePreview?.asset;
+  if (!asset) return workspace?.project?.name ?? undefined;
+  return resourceAssetName(asset) ?? asset.name ?? asset.sourceKey ?? workspace?.project?.name ?? undefined;
+}
+
 function useEngineSceneRows(
   client: SceneSelectionClient,
   workspace: WorkspacePreviewSnapshot | null,
@@ -243,6 +257,7 @@ function useEngineSceneRows(
   const [pageCount, setPageCount] = useState(1);
   const target = workspace?.preview?.target;
   const projectId = workspace?.project?.id;
+  const sceneLabel = sceneLabelFromWorkspace(workspace);
   const key = `${target?.targetId}:${target?.generation}`;
   const current = projection?.key === key ? projection : null;
   const rows = current?.rows ?? [];
@@ -282,7 +297,12 @@ function useEngineSceneRows(
         }
         if (signal.aborted) return;
         setProjection((current) => {
-          const next = { key, rows: normalizeSceneTreeRows({ ...result, nodes }), hasMore: nextOffset !== null && nextOffset !== undefined, failed: false };
+          const next = {
+            key,
+            rows: normalizeSceneTreeRows({ ...result, nodes }, { sceneLabel }),
+            hasMore: nextOffset !== null && nextOffset !== undefined,
+            failed: false,
+          };
           if (
             current?.key === next.key &&
             current.failed === next.failed &&
@@ -307,7 +327,7 @@ function useEngineSceneRows(
     return () => { observation.dispose(); clearTimeout(timer); };
     // Include the published snapshot: React may batch A -> B -> A into one
     // render after the observation for A has already been revoked.
-  }, [client, connected, projectId, target?.targetId, target?.generation, pageCount, key, reader, visible]);
+  }, [client, connected, projectId, target?.targetId, target?.generation, pageCount, key, reader, sceneLabel, visible]);
 
   return { rows, filterOptions: sceneTreeComponentFilters(rows), failed: current?.failed ?? false, hasMore: current?.hasMore ?? false, loadMore: () => setPageCount(value => value + 1) };
 }
@@ -326,6 +346,7 @@ function SceneTreeLivePanel({ client, browseAsset, canBrowseAsset, assetReferenc
   if (!workspace?.preview?.target?.targetId) {
     return (
       <EmptyState
+        className="hier-empty"
         title={t('sceneTree.unavailable')}
         description={t('sceneTree.openPreview')}
       />
@@ -386,17 +407,21 @@ function SceneTreeRowsPanel({
     },
     [t],
   );
+  const [showInternalEcs, setShowInternalEcs] = useState(false);
   const componentTypeLabel = useCallback((id: string) => {
     const key = `sceneTree.types.${id}`;
     const label = t(key);
     return label === key ? id : label;
   }, [t]);
   const resolvedFilterOptions = useMemo(
-    () => filterOptions.map((option) => ({
-      ...option,
-      label: option.label ?? componentTypeLabel(option.id),
-    })),
-    [componentTypeLabel, filterOptions],
+    () => {
+      const source = showInternalEcs ? sceneTreeComponentFilters(rows, { showInternal: true }) : filterOptions;
+      return source.map((option) => ({
+        ...option,
+        label: ('label' in option && typeof option.label === 'string' ? option.label : undefined) ?? componentTypeLabel(option.id),
+      }));
+    },
+    [componentTypeLabel, filterOptions, rows, showInternalEcs],
   );
   const [query, setQuery] = useState('');
   const [filters, setFilters] = useState(new Set<string>());
@@ -811,6 +836,7 @@ function SceneTreeRowsPanel({
               data-action={SCENE_TREE_ACTIONS.select}
               style={{ paddingLeft: `calc(var(--fx-ref-space-8) + ${row.depth} * var(--hier-indent-step, calc(var(--fx-ref-space-12) + var(--fx-ref-space-2))))` }}
               role="treeitem"
+              aria-label={[rowLabel(row), columns.type ? typeLabelFor(row) : '', columns.id && !isSceneRootRow(row) ? `#${row.id}` : ''].filter(Boolean).join(' ')}
               aria-selected={isSelected}
               tabIndex={isSelected ? 0 : -1}
               onClick={(event) => selectRow(row, event)}
@@ -845,8 +871,8 @@ function SceneTreeRowsPanel({
                 {row.hasChildren ? (isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />) : null}
               </button>
               <span className="ico"><RowIcon row={row} /></span>
-              <span className="name-cell">
-                <span className="nm">{highlighted(rowLabel(row), query)}</span>
+              <span className="name-cell" title={rowLabel(row)}>
+                <span className="nm">{renderMiddleEllipsisLabel(rowLabel(row), query)}</span>
               </span>
               {columns.type ? <span className="cell type col-type"><span className="kind">{typeLabelFor(row)}</span></span> : null}
               {columns.id ? <span className="cell id col-id">{isSceneRootRow(row) ? '' : `#${row.id}`}</span> : null}
@@ -888,6 +914,23 @@ function SceneTreeRowsPanel({
             );
           })}
           <div className="hier-filter-separator" />
+          <button
+            type="button"
+            className="hier-filter-option"
+            data-testid="hier-toggle-internal-ecs"
+            data-active={showInternalEcs ? 'true' : 'false'}
+            onClick={() => setShowInternalEcs((current) => !current)}
+          >
+            <Checkbox
+              checked={showInternalEcs}
+              onChange={() => setShowInternalEcs((current) => !current)}
+              tabIndex={-1}
+              hideLabel
+              label={t('sceneTree.showInternalEcs')}
+              className="hier-filter-check"
+            />
+            {t('sceneTree.showInternalEcs')}
+          </button>
           <button
             type="button"
             className="hier-filter-option hier-filter-clear"
@@ -935,6 +978,23 @@ function SceneTreeRowsPanel({
               </button>
             );
           })}
+          <div className="hier-filter-separator" />
+          <button
+            type="button"
+            className="hier-filter-option"
+            data-active={showInternalEcs ? 'true' : 'false'}
+            onClick={() => setShowInternalEcs((current) => !current)}
+          >
+            <Checkbox
+              checked={showInternalEcs}
+              onChange={() => setShowInternalEcs((current) => !current)}
+              tabIndex={-1}
+              hideLabel
+              label={t('sceneTree.showInternalEcs')}
+              className="hier-filter-check"
+            />
+            {t('sceneTree.showInternalEcs')}
+          </button>
           <div className="hier-filter-separator" />
           <button
             type="button"

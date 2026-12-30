@@ -1,36 +1,35 @@
-//! UE 5.9.0 Ray Tracing TLAS instance culling policy and pure AABB / batch-member predicates.
+//! Hardware ray-tracing TLAS instance culling policy and pure AABB / batch-member predicates.
 
 #[cfg(not(target_arch = "wasm32"))]
 use forgeax_render_kernel_core::scene::{InstanceBatch, RetainedRenderScene};
 
-/// UE 5.9.0 `RayTracing::ECullingMode` (`r.RayTracing.Culling`).
+/// Ray-tracing TLAS instance culling mode.
 pub const RT_CULL_MODE_DISABLED: u8 = 0;
 pub const RT_CULL_MODE_BEHIND_CAMERA: u8 = 1;
 pub const RT_CULL_MODE_DISTANCE_AND_SOLID_ANGLE: u8 = 2;
 pub const RT_CULL_MODE_DISTANCE_OR_SOLID_ANGLE: u8 = 3;
 
-/// UE 5.9.0 `r.RayTracing.Culling.Radius = 30000 cm` (300.0 m).
+/// Default near-field TLAS culling radius in SI meters (`300.0 m`).
 pub const DEFAULT_RT_CULL_MAX_DISTANCE: f32 = 300.0;
-/// UE 5.9.0 `r.RayTracing.Culling.Angle = 1.0 deg` (~0.017453292 rad).
+/// Default minimum projected angular radius in radians (`1.0 deg ≈ 0.017453292 rad`).
 pub const DEFAULT_RT_CULL_MIN_SOLID_ANGLE_RAD: f32 = std::f32::consts::PI / 180.0;
-/// UE 5.9.0 `Lumen::GetFarFieldMaxTraceDistance()` default (10,000.0 m).
+/// Default distant-layer (`FarField`) TLAS maximum trace/culling distance in SI meters (`10,000.0 m`).
 pub const DEFAULT_RT_FAR_FIELD_MAX_DISTANCE: f32 = 10_000.0;
 
-/// UE 5.9.0 `r.RayTracing.Scene.BuildMode = 0`: prefer fast TLAS build (`@0..@2`).
+/// TLAS build flag preset `0`: prefer fast build (`PREFER_FAST_BUILD`).
 pub const TLAS_BUILD_MODE_FAST_BUILD: u32 = 0;
-/// UE 5.9.0 `r.RayTracing.Scene.BuildMode = 1`: prefer fast TLAS trace (`@3/Ultra`).
+/// TLAS build flag preset `1`: prefer fast trace (`PREFER_FAST_TRACE`).
 pub const TLAS_BUILD_MODE_FAST_TRACE: u32 = 1;
 
-/// UE 5.9.0 `r.RayTracing.DynamicGeometry.PriorityBasedUpdate.MaxFramesSinceLastUpdate = 60`.
+/// Maximum frames a dirty dynamic BLAS may be deferred before being forced to update.
 pub const DYNAMIC_BLAS_MAX_FRAMES_SINCE_LAST_UPDATE: u32 = 60;
-/// UE 5.9.0 `r.RayTracing.DynamicGeometry.PriorityBasedUpdate.LastUpdateWeight = 0.01`.
+/// Per-frame aging weight added to dynamic BLAS update priority to prevent starvation.
 pub const DYNAMIC_BLAS_LAST_UPDATE_WEIGHT: f32 = 0.01;
-/// UE 5.9.0 `LUMEN_MAX_VIEWS - 1 = 3` additional camera origins for multi-view TLAS culling.
+/// Maximum additional camera origins (`SC_MAX_VIEWS - 1 = 3`) for multi-view TLAS culling.
 pub const RT_MAX_EXTRA_VIEWS: usize = 3;
 
-/// Optional camera-centered distance and solid-angle TLAS culling policy aligned with
-/// UE 5.9.0 `RayTracingInstanceCulling.cpp` (`r.RayTracing.Culling = 3`) and multi-view
-/// `RayTracingScene.cpp` (`LUMEN_MAX_VIEWS = 4`).
+/// Camera-centered distance and solid-angle TLAS culling policy supporting single-view and
+/// multi-view (up to 4 active views) retention in SI meters.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneRtCullConfig {
     pub camera_pos: [f32; 3],
@@ -39,25 +38,25 @@ pub struct SceneRtCullConfig {
     pub extra_camera_positions: [[f32; 3]; RT_MAX_EXTRA_VIEWS],
     /// Number of active entries in `extra_camera_positions` (`0..=3`).
     pub extra_camera_count: u8,
-    /// Maximum world distance from `camera_pos` for NearField TLAS (`0.0` disables distance culling).
+    /// Maximum world distance in meters from `camera_pos` for NearField TLAS (`0.0` disables distance culling).
     pub max_distance: f32,
     /// Minimum projected angular radius in radians (`r^2 / dist^2 < tan^2(angle)`; `0.0` disables).
     pub min_solid_angle_rad: f32,
-    /// Maximum world distance from `camera_pos` for FarField TLAS (`0.0` disables FarField culling).
+    /// Maximum world distance in meters from `camera_pos` for FarField TLAS (`0.0` disables FarField culling).
     pub far_field_max_distance: f32,
-    /// UE 5.9.0 `r.RayTracing.Culling.UseDistanceToBox` (`true` = AABB distance, `false` = sphere).
+    /// When `true`, measures distance to the world AABB; when `false`, uses bounding-sphere surface distance.
     pub use_distance_to_box: bool,
-    /// UE 5.9.0 `r.RayTracing.Culling.PerInstance` (`true` = per-instance culling for `instance_batches`).
+    /// When `true`, evaluates culling per instance member inside `instance_batches`.
     pub per_instance_culling: bool,
-    /// UE 5.9.0 `r.RayTracing.Culling` mode (`0`=off, `1`=behind, `2`=dist&angle, `3`=dist|angle).
+    /// Culling mode (`0`=off, `1`=behind, `2`=dist&angle, `3`=dist|angle).
     pub culling_mode: u8,
     /// Optional camera forward direction for `RT_CULL_MODE_BEHIND_CAMERA` (`culling_mode == 1`).
     pub view_dir: [f32; 3],
     /// Optional dynamic BLAS / RT skinning primitive update cap (`0` = unlimited).
     pub max_dynamic_blas_updates_per_frame: u32,
-    /// Whether RT skeletal mesh skinning is enabled (`r.RayTracing.Geometry.SkeletalMeshes`).
+    /// Whether hardware ray-tracing skeletal mesh skinning is enabled.
     pub rt_skinning_enabled: bool,
-    /// UE 5.9.0 `r.RayTracing.Scene.BuildMode` (`0` = `PREFER_FAST_BUILD`, `1` = `PREFER_FAST_TRACE`).
+    /// TLAS acceleration-structure build hint (`0` = `PREFER_FAST_BUILD`, `1` = `PREFER_FAST_TRACE`).
     pub tlas_build_mode: u32,
 }
 
@@ -81,7 +80,7 @@ impl Default for SceneRtCullConfig {
     }
 }
 
-/// Resolves `wgpu::AccelerationStructureFlags` from UE 5.9.0 `r.RayTracing.Scene.BuildMode`.
+/// Resolves `wgpu::AccelerationStructureFlags` from `tlas_build_mode`.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub fn tlas_build_flags(tlas_build_mode: u32) -> wgpu::AccelerationStructureFlags {
@@ -107,8 +106,8 @@ pub struct DynamicBlasCandidate {
     pub must_build: bool,
 }
 
-/// Computes UE 5.9.0-aligned dynamic BLAS update priority score:
-/// `score = size_or_proximity + frames_since_last_update * 0.01` (higher = higher priority).
+/// Computes dynamic BLAS update priority score from camera proximity, object size, and age:
+/// `score = proximity + size_bonus + frames_since_last_update * 0.01` (higher = higher priority).
 #[inline]
 pub fn compute_dynamic_blas_priority_score(
     candidate: DynamicBlasCandidate,
@@ -132,8 +131,8 @@ pub fn compute_dynamic_blas_priority_score(
     proximity + size_bonus + age_bonus
 }
 
-/// Selects which dirty dynamic BLAS candidates execute this frame under UE 5.9.0
-/// `r.RayTracing.DynamicGeometry.MaxUpdatePrimitivesPerFrame` (`budget == 0` = unlimited).
+/// Selects which dirty dynamic BLAS candidates execute this frame under the configured
+/// per-frame primitive budget (`budget == 0` = unlimited).
 ///
 /// - Unbuilt BLASes (`must_build`) and starved entries (`frames_since_last_update >= 60`)
 ///   are always forced to update so no dynamic instance can starve or bind an unbuilt BLAS.
@@ -182,8 +181,9 @@ pub fn select_dynamic_blas_updates(
 }
 
 impl SceneRtCullConfig {
-    /// Returns UE 5.9.0 `r.RayTracing.Culling = 3` runtime defaults centered on `camera_pos`.
-    pub fn ue5_default(camera_pos: [f32; 3]) -> Self {
+    /// Returns standard SI-meter runtime TLAS culling defaults (`RT_CULL_MODE_DISTANCE_OR_SOLID_ANGLE`,
+    /// 300 m near radius, 1 deg solid angle, 10 km far-field radius) centered on `camera_pos`.
+    pub fn default_for_camera(camera_pos: [f32; 3]) -> Self {
         Self {
             camera_pos,
             max_distance: DEFAULT_RT_CULL_MAX_DISTANCE,
@@ -194,7 +194,7 @@ impl SceneRtCullConfig {
     }
 
     /// Populates up to `RT_MAX_EXTRA_VIEWS` (3) additional active camera origins for multi-view
-    /// TLAS culling (`LUMEN_MAX_VIEWS = 4`), zeroing unused slots for deterministic `PartialEq`.
+    /// TLAS culling (4 views total), zeroing unused slots for deterministic `PartialEq`.
     pub fn set_extra_camera_positions(&mut self, positions: &[[f32; 3]]) {
         self.extra_camera_positions = [[0.0; 3]; RT_MAX_EXTRA_VIEWS];
         let mut count = 0usize;
@@ -347,8 +347,8 @@ fn passes_aabb_tlas_cull_for_view(
     }
 }
 
-/// Evaluates UE 5.9.0 `RayTracing::ShouldCullBounds` for a NearField world AABB across the
-/// primary view and up to `RT_MAX_EXTRA_VIEWS` additional views (`LUMEN_MAX_VIEWS = 4`).
+/// Evaluates NearField distance and solid-angle culling for a world AABB across the
+/// primary view and up to `RT_MAX_EXTRA_VIEWS` additional views (4 views total).
 /// Returns `true` if ANY active view keeps the AABB in the NearField TLAS.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn passes_aabb_tlas_cull(
@@ -396,8 +396,8 @@ pub(crate) fn passes_aabb_tlas_cull(
     false
 }
 
-/// Evaluates UE 5.9.0 `RayTracing::CullBounds` for a FarField world AABB (`FarFieldCullingRadius`)
-/// across all active views (`LUMEN_MAX_VIEWS = 4`).
+/// Evaluates distant-layer (`FarField`) distance culling for a world AABB across all active
+/// views (up to 4 views total).
 /// Returns `true` if ANY active view keeps the AABB in the FarField TLAS.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn passes_far_field_aabb_cull(

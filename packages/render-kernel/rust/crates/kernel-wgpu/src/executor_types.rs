@@ -74,9 +74,9 @@ pub(super) const BINDING_KIND_SCENE_OBJECTS: u32 = 39;
 pub(super) const BINDING_KIND_SCENE_SC_FEEDBACK_RAW: u32 = 40;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const BINDING_KIND_SCENE_SC_FEEDBACK_COMPACTED: u32 = 41;
-/// UE 5.9.0 `ERayTracingSceneLayer::FarField` dedicated TLAS binding.
+/// Dedicated distant-layer (`FarField`) ray-tracing TLAS binding.
 pub(super) const BINDING_KIND_SCENE_FAR_FIELD_TLAS: u32 = 42;
-/// UE 5.9.0 `ERayTracingSceneLayer::FarField` `SceneRtInstance` storage buffer binding.
+/// Dedicated distant-layer (`FarField`) `SceneRtInstance` storage buffer binding.
 pub(super) const BINDING_KIND_SCENE_FAR_FIELD_RT_INSTANCES: u32 = 43;
 /// Scene 4-BGL `s_skin_joints` storage buffer binding (for skinned VSM/custom compute & raster passes).
 pub(super) const BINDING_KIND_SCENE_SKIN_JOINTS: u32 = 44;

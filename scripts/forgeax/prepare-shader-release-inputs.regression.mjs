@@ -87,7 +87,7 @@ for (const profile of profiles) {
   const pointShadows = profile === 'point-ssao';
   const expectedInputFingerprint = sharedShaderInputFingerprint(root, {
     pointShadows,
-    hdrpSsao: true,
+    screenSsao: true,
   });
   const releaseRoot = resolve(root, 'shared-build-inputs-release', profile);
   const releaseManifestPath = resolve(releaseRoot, 'manifest.json');

@@ -1,7 +1,7 @@
 import {
   ANTIALIAS_NONE,
   ANTIALIAS_TAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Atmosphere,
   Camera,
   DepthOfField,
@@ -173,7 +173,7 @@ it('stabilizes both additive shaft colors through native TAA and settles cleanly
 
 it.each([
   { backend: 'webgpu', renderPath: 'forward', antialias: ANTIALIAS_TAA },
-  { backend: 'webgpu', renderPath: 'deferred', antialias: ANTIALIAS_TSR },
+  { backend: 'webgpu', renderPath: 'deferred', antialias: ANTIALIAS_TEMPORAL_UPSCALER },
 ] as const)('orders shaft passes around volume, DoF and temporal resolve on $renderPath', async (options) => {
   const s = await scene(options);
   const { world, sun, box, camera, read } = s;
@@ -210,10 +210,10 @@ it.each([
     ...bloom.passNames,
     'dof-coc',
     'dof-composite',
-    ...(native ? ['taa-resolve'] : ['tsr-analyze', 'tsr-reconstruct']),
+    ...(native ? ['taa-resolve'] : ['temporal-upscaler-analyze', 'temporal-upscaler-reconstruct']),
   );
   const firstTemporalIndex = passes.findIndex(
-    (name) => name === 'taa-resolve' || name.startsWith('tsr-analyze'),
+    (name) => name === 'taa-resolve' || name.startsWith('temporal-upscaler-analyze'),
   );
   expect(firstTemporalIndex).toBeGreaterThan(-1);
   expect(passes.indexOf(bloom.passNames.at(-1) ?? '')).toBeLessThan(firstTemporalIndex);
@@ -419,7 +419,7 @@ it('suppresses static fine-foliage occlusion jitter through main TAA and applies
   }
   expect(occAdjDiff / (occFrames.length - 1)).toBeLessThan(1.0);
 
-  // Enable pre-temporal Bloom (UE 5.9 after-transparent order before taa-resolve) on normal-width occluders and verify live edits
+  // Enable pre-temporal Bloom (after-transparent order before taa-resolve) on normal-width occluders and verify live edits
   s.world.set(s.sun, DirectionalLight, { lightShaftBloom: true }).unwrap();
   for (let i = 0; i < 16; i++) await s.step();
   const settled = await s.read();
@@ -560,7 +560,7 @@ it('converges stationary 16-frame pixel deltas across sky, sun disc, occluder ed
   expect(taaOnOcclusion.occluderEdge.p99Delta, summary).toBeLessThanOrEqual(3);
   expect(taaOnOcclusion.sunDisc.meanDelta, summary).toBeLessThan(1.0);
 
-  // Gate C: With pre-TAA Bloom enabled (UE 5.9 after-transparent order, stabilized by main TAA),
+  // Gate C: With pre-TAA Bloom enabled (after-transparent order, stabilized by main TAA),
   // mean inter-frame delta stays bounded across every region
   expect(taaOnPreBloom.full.meanDelta, summary).toBeLessThan(3.0);
   expect(taaOnPreBloom.sky.meanDelta, summary).toBeLessThan(2.0);

@@ -7,7 +7,7 @@ import { CLOUD_SCALABILITY_TIERS } from '@forgeax/engine-render-kernel';
 import type { CloudLayerSettings, CloudRenderSettings } from '../component';
 import type { CloudViewLayout } from './view';
 
-// VolumetricCloudRendering.cpp:1782 uses a one-centimeter minimum denominator.
+// uses a one-centimeter minimum denominator.
 function sampleDistance(
   requested: number,
   inherited: number = CLOUD_SCALABILITY_TIERS[3].distanceToMaxSamplesMeters,
@@ -16,7 +16,7 @@ function sampleDistance(
 }
 
 // Resolve once for the submitted view. The same values feed the shader and inspection.
-// VolumetricCloudRendering.cpp:388,1076-1086 and VolumetricCloud.usf:809-815.
+// and.
 export function cloudTraceControls(
   policy: CloudRenderSettings,
   layout: CloudViewLayout | undefined,
@@ -35,7 +35,7 @@ export function cloudTraceControls(
   };
 }
 
-/** Device quality limits apply before the UE shader parameter conversion. */
+/** Device quality limits apply before the shader parameter conversion. */
 export function resolveCloudQuality(
   rendering: CloudRenderSettings,
   quality: RenderQualityBudgets | undefined,
@@ -61,7 +61,7 @@ export function resolveCloudQuality(
   };
 }
 
-// VolumetricCloudRendering.cpp:1777-1783 and 2362-2367. Evaluate the component multiplier
+// and 2362-2367. Evaluate the component multiplier
 // as a float. Only the final assignments to the int32 shader fields (.h:40,42) truncate.
 export function cloudRayBudget(
   layer: Pick<
@@ -98,7 +98,7 @@ export function cloudRayBudget(
   };
 }
 
-/** VolumetricCloudRendering.cpp:288-304. Sampling a texture does not imply typed storage loads. */
+/**. Sampling a texture does not imply typed storage loads. */
 export function cloudRasterReason(
   caps: CloudCapabilities,
   disableCompute: boolean,

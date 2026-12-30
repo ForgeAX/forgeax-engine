@@ -51,7 +51,7 @@ describe('cloud timestamp groups', () => {
         ['kernel.atmosphere-sky.ibl-pmrem-m3-f0', 5600, 5800],
         ['volume-scatter', 5800, 6300],
         ['atmosphere-background + atmosphere-opaque-composition', 6300, 6400],
-        ['tsr-reconstruct', 6400, 8400],
+        ['temporal-upscaler-reconstruct', 6400, 8400],
       ]),
     );
     expect(value.mainCloud).toEqual({ status: 'ready', passCount: 3, milliseconds: 5 });

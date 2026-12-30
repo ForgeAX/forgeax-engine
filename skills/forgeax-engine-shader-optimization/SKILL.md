@@ -71,8 +71,8 @@ program and one input that would make the optimization wrong.
 | A faster transport representation changes fog or lighting | Share the source term, integration inputs and resource bindings across consumers. Let the quality choice affect the stored transport and its blend. Check the CPU view constants alongside the executed shader. | Compare RGB with scalar transmittance at the same camera step. Inspect horizon and transparent pixels, explicit disable, near fade, volume depth, packed row offsets and an A→B→A switch. Count executed draws in a capture. Registered modules include unused entries. |
 | A shortcut changes the image | Compare matched output first. Use `saturate` for a true unit range and inspect the target compiler output for lowering. | Forcing fully rough, dropping sky/specular terms, changing resolution or PCF taps changes quality. Keep such decisions explicit. |
 
-For example, inspect `writeKernelMaterialUniform` in
-[shared-shaders.ts](../../packages/shader/src/kernel-srp/shared-shaders.ts) and
+For example, inspect `writeKernelMaterialUniform` (see
+[Standard material inputs](../../packages/shader/README.md#standard-material-inputs)) and
 the [forward input tests](../../packages/shader/src/__tests__/forward-surface-inputs.unit.test.ts).
 A specular color of `[-1, 0, 2]` should upload as `[0, 0, 2]`. The bound on the
 subsequent Fresnel product has different inputs and stays in the shader.

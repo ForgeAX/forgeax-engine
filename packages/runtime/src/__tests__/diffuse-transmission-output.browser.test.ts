@@ -171,7 +171,7 @@ it('lights a back-lit diffuse-transmission card identically on Forward and Defer
 it('occludes the transmitted environment lobe by material AO on Forward and Deferred', {
   timeout: 240_000,
 }, async () => {
-  // Unreal SkyLightDiffuse: SubsurfaceLighting * AmbientOcclusion * SubsurfaceColor,
+  // standard SkyLightDiffuse: SubsurfaceLighting * AmbientOcclusion * SubsurfaceColor,
   // the same material and screen AO as the front indirect diffuse.
   for (const renderPath of ['forward', 'deferred'] as const) {
     const exposed = await backlitCardRadiance(renderPath, { kind: 'sky', occlusion: undefined });

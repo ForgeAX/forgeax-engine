@@ -14,30 +14,29 @@ import {
   stripUnsupportedPointShadowCubeArrayWgsl,
   WGSL_KERNEL_4BGL_PBR,
 } from '@forgeax/engine-shader';
-import { buildStandardMaterialCompanionPrograms } from '@forgeax/engine-shader/kernel-srp';
-import { buildPreOpaqueAtmosphereBackgroundWgsl } from '@forgeax/engine-shader/srp-atmosphere-sky';
+import { buildPreOpaqueAtmosphereBackgroundWgsl } from '@forgeax/engine-shader/feature-atmosphere-sky';
 import {
   buildBakedFieldCompositeWgsl,
   buildBakedFieldGatherWgsl,
   buildBakedFieldUpsampleWgsl,
-} from '@forgeax/engine-shader/srp-baked-field';
+} from '@forgeax/engine-shader/feature-baked-field';
 import {
   buildGtaoApplyWgsl,
   buildGtaoDenoiseWgsl,
   buildGtaoHorizonWgsl,
-  HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL,
-  HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL,
-} from '@forgeax/engine-shader/srp-gtao';
+  SCREEN_GTAO_NORMAL_RASTER_WGSL,
+  SCREEN_SSAO_FULL_DEPTH_WGSL,
+} from '@forgeax/engine-shader/feature-gtao';
 import {
   DEPTH_PYRAMID_REDUCE_BATCH4_COMPUTE_WGSL,
   DEPTH_PYRAMID_SEED_BATCH_COMPUTE_WGSL,
-} from '@forgeax/engine-shader/srp-hzb';
-import { PLANAR_MIP_DOWNSAMPLE_WGSL } from '@forgeax/engine-shader/srp-planar-reflection';
+} from '@forgeax/engine-shader/feature-hzb';
+import { PLANAR_MIP_DOWNSAMPLE_WGSL } from '@forgeax/engine-shader/feature-planar-reflection';
 import {
   buildSsgiApplyWgsl,
   buildSsgiTemporalWgsl,
   buildSsgiTraceWgsl,
-} from '@forgeax/engine-shader/srp-ssgi';
+} from '@forgeax/engine-shader/feature-ssgi';
 import {
   SSR_COMPOSE_COMPACT_WGSL,
   SSR_COMPOSE_FRAGMENT_COMPACT_WGSL,
@@ -49,7 +48,8 @@ import {
   SSR_TRACE_COMPACT_COMPUTE_WGSL,
   SSR_TRACE_FRAGMENT_COMPACT_WGSL,
   SSR_TRACE_FRAGMENT_WGSL,
-} from '@forgeax/engine-shader/srp-ssr';
+} from '@forgeax/engine-shader/feature-ssr';
+import { buildStandardMaterialCompanionPrograms } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { withAtmosphereCloudShadowVisibility } from '../../../shader/src/kernel/features-wgsl/atmosphere-sky.js';
 import {
@@ -90,15 +90,15 @@ import {
 } from '../../../shader/src/kernel/features-wgsl/vfx.js';
 import { PIPELINE_WGSL_ASSETS } from '../../../shader/src/kernel/pipeline-wgsl-assets.js';
 import {
-  HDRP_SCREEN_GTAO_DEPTH_RASTER_WGSL,
-  HDRP_SCREEN_GTAO_NORMAL_COMPUTE_WGSL,
-  HDRP_SCREEN_GTAO_RESOLVE_WGSL,
-  HDRP_SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL,
-  HDRP_SCREEN_SSAO_FULL_NORMAL_UPSAMPLE_WGSL,
-  HDRP_SCREEN_SSAO_FULL_NORMAL_WGSL,
-  HDRP_SCREEN_SSAO_SETUP_DEPTH_WGSL,
-  HDRP_SCREEN_SSAO_SETUP_WGSL,
-  HDRP_SCREEN_SSAO_SMOOTH_WGSL,
+  SCREEN_GTAO_DEPTH_RASTER_WGSL,
+  SCREEN_GTAO_NORMAL_COMPUTE_WGSL,
+  SCREEN_GTAO_RESOLVE_WGSL,
+  SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL,
+  SCREEN_SSAO_FULL_NORMAL_UPSAMPLE_WGSL,
+  SCREEN_SSAO_FULL_NORMAL_WGSL,
+  SCREEN_SSAO_SETUP_DEPTH_WGSL,
+  SCREEN_SSAO_SETUP_WGSL,
+  SCREEN_SSAO_SMOOTH_WGSL,
 } from '../../../shader/src/ssao-gtao-wgsl.js';
 import { prepareNagaCompiler } from '../naga/index.js';
 
@@ -186,39 +186,36 @@ describe('Cutover #2A: Rust naga static validation of all externalized kernel pi
       ['depth-pyramid/ndc-first-1x', buildDepthPyramidFirstLevelNdcWgsl(false)],
       ['depth-pyramid/ndc-first-msaa', buildDepthPyramidFirstLevelNdcWgsl(true)],
       ['depth-pyramid/ndc-next', DEPTH_PYRAMID_NEXT_LEVEL_NDC_WGSL],
-      ['ao/ssao-full-depth', HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL],
+      ['ao/ssao-full-depth', SCREEN_SSAO_FULL_DEPTH_WGSL],
       ['ao/ssao-full-depth-device', buildFullDepthForwardSsaoWgsl('device')],
-      ['ao/ssao-full-depth-upsample', HDRP_SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL],
+      ['ao/ssao-full-depth-upsample', SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL],
       ['ao/ssao-full-depth-upsample-device', buildFullDepthForwardSsaoUpsampleWgsl('device')],
       ['ao/ssao-coarse-device', buildCoarseForwardSsaoWgsl('device')],
-      ['ao/ssao-setup-depth', HDRP_SCREEN_SSAO_SETUP_DEPTH_WGSL],
-      ['ao/ssao-smooth', HDRP_SCREEN_SSAO_SMOOTH_WGSL],
-      ['ao/gtao-resolve', HDRP_SCREEN_GTAO_RESOLVE_WGSL],
-      [
-        'ao/ssao-full-normal-compact',
-        toCompactAoNormalLayoutWgsl(HDRP_SCREEN_SSAO_FULL_NORMAL_WGSL),
-      ],
-      ['ao/ssao-setup-compact', toCompactAoNormalLayoutWgsl(HDRP_SCREEN_SSAO_SETUP_WGSL)],
+      ['ao/ssao-setup-depth', SCREEN_SSAO_SETUP_DEPTH_WGSL],
+      ['ao/ssao-smooth', SCREEN_SSAO_SMOOTH_WGSL],
+      ['ao/gtao-resolve', SCREEN_GTAO_RESOLVE_WGSL],
+      ['ao/ssao-full-normal-compact', toCompactAoNormalLayoutWgsl(SCREEN_SSAO_FULL_NORMAL_WGSL)],
+      ['ao/ssao-setup-compact', toCompactAoNormalLayoutWgsl(SCREEN_SSAO_SETUP_WGSL)],
       [
         'ao/ssao-upsample-compact',
-        toCompactAoNormalLayoutWgsl(HDRP_SCREEN_SSAO_FULL_NORMAL_UPSAMPLE_WGSL),
+        toCompactAoNormalLayoutWgsl(SCREEN_SSAO_FULL_NORMAL_UPSAMPLE_WGSL),
       ],
       [
         'ao/gtao-normal-compute-compact',
-        toCompactAoNormalLayoutWgsl(HDRP_SCREEN_GTAO_NORMAL_COMPUTE_WGSL),
+        toCompactAoNormalLayoutWgsl(SCREEN_GTAO_NORMAL_COMPUTE_WGSL),
       ],
       [
         'ao/gtao-depth-raster-portable',
-        toPortableGtaoRasterWgsl(HDRP_SCREEN_GTAO_DEPTH_RASTER_WGSL, false),
+        toPortableGtaoRasterWgsl(SCREEN_GTAO_DEPTH_RASTER_WGSL, false),
       ],
       [
         'ao/gtao-normal-raster-portable',
-        toPortableGtaoRasterWgsl(HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL, false),
+        toPortableGtaoRasterWgsl(SCREEN_GTAO_NORMAL_RASTER_WGSL, false),
       ],
       [
         'ao/gtao-normal-raster-compact-portable',
         toPortableGtaoRasterWgsl(
-          toCompactAoNormalLayoutWgsl(HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL),
+          toCompactAoNormalLayoutWgsl(SCREEN_GTAO_NORMAL_RASTER_WGSL),
           false,
         ),
       ],

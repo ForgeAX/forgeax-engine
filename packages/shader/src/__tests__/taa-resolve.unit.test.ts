@@ -131,7 +131,7 @@ fn fs_temporal_probe() -> @location(0) vec4<f32> {
     expect(pbrTemporal).not.toContain('return packSceneTemporal(currentClip, previousClip, 0.0)');
   });
 
-  it('reprojects sky via pure camera rotation and rescales flicker GCS history per UE 5.9 PreExposureCorrectGCS', () => {
+  it('reprojects sky via pure camera rotation and rescales flicker GCS history per PreExposureCorrectGCS', () => {
     expect(source).toContain('let gScaled = gOld * preExpCorr;');
     expect(source).toContain(
       'let gCorr = clamp(gScaled / max(gScaled + (1.0 - gOld), 1e-6), 0.0, 1.0);',

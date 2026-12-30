@@ -12,13 +12,14 @@ For Light Function Atlas, IES, or Cookie regressions on KernelRenderHost, run
 `pnpm ci:focus --kind dawn --select light-function-atlas`. The group observes
 linear HDR, split-screen display output, and the low-limit device fallback.
 
-### TSR checks
+<a id="temporal-upscaler-checks"></a>
+### TemporalUpscaler checks
 
 | Path | Reproduce | Inspect |
 |:--|:--|:--|
-| Browser renderer | `pnpm ci:focus --kind browser --select packages/runtime/src/__tests__/tsr-renderer.browser.test.ts` | Check 60 completed frames and replay for both Forward and Deferred. |
-| Render Worker | `pnpm ci:focus --kind browser --select packages/app/__tests__/render-worker-tsr.browser.test.ts` | Compare five local and Worker HDR frames in a fresh process. Check submitted frames, completions and returned buffers before diagnosing shutdown. |
-| Motion direction and disocclusion | `FORGEAX_CI_CORE_VALIDATION=1 node scripts/ci/local-gpu-lease.mjs --timeout-ms 230000 -- pnpm exec vitest run --config config/vitest.dawn.config.ts --project dawn --maxWorkers=1 packages/render/src/__tests__/tsr-feedback.dawn.test.ts` | Check compute and raster frame counts, completed readbacks and the CI product SHA in `[tsr-feedback-ci-ledger]`. |
+| Browser renderer | `pnpm ci:focus --kind browser --select packages/runtime/src/__tests__/temporal-upscaler-renderer.browser.test.ts` | Check 60 completed frames and replay for both Forward and Deferred. |
+| Render Worker | `pnpm ci:focus --kind browser --select packages/app/__tests__/render-worker-temporal-upscaler.browser.test.ts` | Compare five local and Worker HDR frames in a fresh process. Check submitted frames, completions and returned buffers before diagnosing shutdown. |
+| Motion direction and disocclusion | `FORGEAX_CI_CORE_VALIDATION=1 node scripts/ci/local-gpu-lease.mjs --timeout-ms 230000 -- pnpm exec vitest run --config config/vitest.dawn.config.ts --project dawn --maxWorkers=1 packages/render/src/__tests__/temporal-upscaler-feedback.dawn.test.ts` | Check compute and raster frame counts, completed readbacks and the CI product SHA in `[temporal-upscaler-feedback-ci-ledger]`. |
 
 ### Other recovery paths
 
@@ -830,7 +831,7 @@ Keep one bounded, one-shot witness; changed sources parse fresh. Preserve public
 phase calls, opaque handle ownership, render-entry checks and complete reflection.
 
 For repeated quality fixtures, share only inputs proven invariant across cases.
-TSR's 8x raster reference is independent of the configured temporal scale; retain
+TemporalUpscaler's 8x raster reference is independent of the configured temporal scale; retain
 fresh temporal histories, every frame, motion-stop check, capture and pixel bound.
 Input/time DevKit tests keep a real Unlit box and browser without unrelated lights.
 Require actual native/browser execution after these fixture changes.
@@ -3057,9 +3058,9 @@ Remove report-only GPU benchmarks without a cost bound. GI diagnostics and
 pass-presence checks inspect `renderer.inspect().gi` and
 `host.getFeatureDiagnostics().gi`; keep per-frame absence checks, numerical
 thresholds, replay and falsifiers.
-Direct-light regression and HDRP producer scopes are disjoint: `pnpm test:dawn`
+Direct-light regression and Deferred producer scopes are disjoint: `pnpm test:dawn`
 owns regressions, required color-lighting metrics owns the four native captures
-joined with Browser URP. For a producer failure, run
+joined with Browser Forward. For a producer failure, run
 `FORGEAX_DAWN_PARTITION_SCOPE=producer node scripts/ci/run-direct-light-dawn.mjs`;
 reuse each live capture for artifact checks instead of rendering it again.
 Mesh interchange keeps distinct format/material/camera/skin routes; repeated

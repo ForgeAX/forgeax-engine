@@ -132,6 +132,75 @@ export type SphereOptions = {
     readonly heightSegments: number;
   }>;
 
+/**
+ * Canonical torus discretization contract removing ambiguity between major ring and minor tube
+ * cross-section axes.
+ *
+ * Legacy mapping (preserved without silently swapping existing callers):
+ * - `ringSegments` maps to legacy `tubularSegments` (major ring path; also composable `SolidTorusOptions.tubeSegments`).
+ * - `sectionSegments` maps to legacy `radialSegments` (minor tube cross-section; also composable `SolidTorusOptions.segments`).
+ */
+export interface CanonicalTorusSegments {
+  /** Segments around the major ring path (`>= 3` for full 360 deg, `>= 1` for partial arcs). */
+  readonly ringSegments: number;
+  /** Segments around the minor tube cross-section (`>= 3`). */
+  readonly sectionSegments: number;
+}
+
+export interface TorusSegmentInput {
+  readonly ringSegments?: number;
+  readonly sectionSegments?: number;
+  /** Legacy alias for `sectionSegments` (minor tube cross-section). */
+  readonly radialSegments?: number;
+  /** Legacy alias for `ringSegments` (major ring path). */
+  readonly tubularSegments?: number;
+}
+
+/**
+ * Resolve canonical torus segment counts without ever silently swapping axes.
+ * Rejects mixing conflicting canonical and legacy aliases for the same axis.
+ */
+export function resolveTorusSegments(
+  input: TorusSegmentInput,
+  defaults: CanonicalTorusSegments = { ringSegments: 24, sectionSegments: 16 },
+): Result<CanonicalTorusSegments, ModelingError> {
+  if (input.ringSegments !== undefined && input.tubularSegments !== undefined) {
+    return err(
+      modelingError(
+        'model-invalid-argument',
+        'specify ringSegments or legacy tubularSegments, not both',
+        { ringSegments: input.ringSegments, tubularSegments: input.tubularSegments },
+      ),
+    );
+  }
+  if (input.sectionSegments !== undefined && input.radialSegments !== undefined) {
+    return err(
+      modelingError(
+        'model-invalid-argument',
+        'specify sectionSegments or legacy radialSegments, not both',
+        { sectionSegments: input.sectionSegments, radialSegments: input.radialSegments },
+      ),
+    );
+  }
+  const ringSegments = input.ringSegments ?? input.tubularSegments ?? defaults.ringSegments;
+  const sectionSegments = input.sectionSegments ?? input.radialSegments ?? defaults.sectionSegments;
+  if (!Number.isInteger(ringSegments) || ringSegments < 3) {
+    return err(
+      modelingError('model-invalid-argument', 'ringSegments must be an integer >= 3', {
+        ringSegments,
+      }),
+    );
+  }
+  if (!Number.isInteger(sectionSegments) || sectionSegments < 3) {
+    return err(
+      modelingError('model-invalid-argument', 'sectionSegments must be an integer >= 3', {
+        sectionSegments,
+      }),
+    );
+  }
+  return ok({ ringSegments, sectionSegments });
+}
+
 export type TorusOptions = {
   /** Distance from the center to the middle of the tube. */
   readonly radius: number;
@@ -142,9 +211,15 @@ export type TorusOptions = {
   readonly center?: Tuple3;
 } & MetricUv &
   SegmentsOrTolerance<{
-    /** Segments around the tube cross-section (>= 3). */
+    /**
+     * Segments around the minor tube cross-section (`>= 3`).
+     * Canonical name in new APIs: `sectionSegments`.
+     */
     readonly radialSegments: number;
-    /** Segments along the ring. */
+    /**
+     * Segments along the major ring path (`>= 3` for full torus).
+     * Canonical name in new APIs: `ringSegments`.
+     */
     readonly tubularSegments: number;
   }>;
 

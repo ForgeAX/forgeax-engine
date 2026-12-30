@@ -198,6 +198,7 @@ import {
   withCompletedFrameEvidence,
   withFrameReceiptEvidence,
 } from './protocol';
+import { selectSimWorkerSharedRenderPlugins } from './render-worker-asset-plugins';
 import type { RenderWorkerPreload } from './render-worker-preload';
 import { readRendererInspection, rendererInspectionFailure } from './renderer-inspection';
 import { applyRendererOrderDiagnostic } from './renderer-order-diagnostic';
@@ -221,7 +222,7 @@ import {
   type FrameNotice,
   type FrameRequest,
 } from './worker-frame-source';
-import { constructWorkerRendererHost } from './worker-renderer-host';
+import type { constructWorkerRendererHost as ConstructWorkerRendererHost } from './worker-renderer-host';
 
 const scope = globalThis as unknown as {
   postMessage(message: EngineToHostMessage | FrameNotice, transfer?: Transferable[]): void;
@@ -279,7 +280,7 @@ interface WorkerRealm {
   rhiCapture: RhiCapture | undefined;
   rhiAttachment: RecorderAttachment | undefined;
   /** Set when the recorder attaches to the kernel's own WebGPU device and wraps no RHI. */
-  rhiDeviceObserver: Parameters<typeof constructWorkerRendererHost>[0]['gpuDeviceObserver'];
+  rhiDeviceObserver: Parameters<typeof ConstructWorkerRendererHost>[0]['gpuDeviceObserver'];
 }
 
 let realm: WorkerRealm | undefined;
@@ -1065,6 +1066,7 @@ async function constructRealmRendererHost(
   targetCapabilities?: PreparedExecutionBootstrap['targetCapabilities'],
 ): Promise<RendererHostAssembly | undefined> {
   if (init.workers.render.enabled) return undefined;
+  const { constructWorkerRendererHost } = await import('./worker-renderer-host');
   const host = await constructWorkerRendererHost({
     ...(gpuDeviceObserver === undefined ? {} : { gpuDeviceObserver }),
     ...(assetDecoderContributions === undefined ? {} : { assetDecoderContributions }),
@@ -1277,6 +1279,9 @@ function realmExtensionPlugins(
     ...(candidate.levels === undefined
       ? []
       : [levelsRuntime.levelServicePlugin(candidate.levels.service)]),
+    ...(candidate.init.workers.render.enabled
+      ? selectSimWorkerSharedRenderPlugins(prepared.renderPlugins)
+      : []),
     ...(prepared.plugins ?? []),
   ];
 }

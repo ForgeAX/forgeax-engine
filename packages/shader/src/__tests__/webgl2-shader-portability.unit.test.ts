@@ -21,6 +21,11 @@ import {
   VOLUME_INJECT_3D_WGSL,
   VOLUME_INTEGRATE_3D_WGSL,
 } from '../embedded-wgsl.js';
+import {
+  WGSL_KERNEL_BLOOM_BLUR_H,
+  WGSL_KERNEL_BLOOM_BLUR_V,
+  WGSL_KERNEL_BLOOM_EXTRACT_H,
+} from '../feature-bloom.js';
 import { buildScaledForwardSsaoResolveWgsl } from '../kernel/ao-ssr-wgsl.js';
 import {
   buildForwardDepthPrepassCustomWgsl,
@@ -28,63 +33,60 @@ import {
   KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
   KERNEL_STANDARD_MATERIAL_UNIFORM,
   KERNEL_STANDARD_VIEW_UNIFORM,
-  WGSL_KERNEL_BLOOM_BLUR_H,
-  WGSL_KERNEL_BLOOM_BLUR_V,
-  WGSL_KERNEL_BLOOM_EXTRACT_H,
 } from '../kernel/index.js';
-import { gaussianBloomKernel } from '../kernel-srp/bloom-kernels.js';
+import { gaussianBloomKernel } from '../kernel-frame/bloom-kernels.js';
 import { RENDER_WGSL_ASSETS } from '../render-wgsl-assets.js';
 import {
-  TSR_ANALYZE_FRAGMENT_WGSL,
-  TSR_ANALYZE_WGSL,
-  TSR_CLAMP_FRAGMENT_WGSL,
-  TSR_CLAMP_WGSL,
-  TSR_CLEAR_PREV_WGSL,
-  TSR_COMPOSE_TRANSLUCENCY_FRAGMENT_WGSL,
-  TSR_COMPOSE_TRANSLUCENCY_WGSL,
-  TSR_DETECT_THIN_GEOMETRY_WGSL,
-  TSR_DILATE_FRAGMENT_VELOCITY_WGSL,
-  TSR_DILATE_FRAGMENT_WGSL,
-  TSR_DILATE_VELOCITY_WGSL,
-  TSR_DILATE_WGSL,
-  TSR_FLICKER_LUMA_FRAGMENT_WGSL,
-  TSR_FLICKER_LUMA_WGSL,
-  TSR_MEASURE_COVERAGE_WGSL,
-  TSR_MEASURE_FRAGMENT_WGSL,
-  TSR_MEASURE_WGSL,
-  TSR_MOIRE_CLAMP_FRAGMENT_WGSL,
-  TSR_MOIRE_CLAMP_WGSL,
-  TSR_MOIRE_HISTORY_FRAGMENT_WGSL,
-  TSR_MOIRE_HISTORY_WGSL,
-  TSR_MOIRE_MEASURE_FRAGMENT_WGSL,
-  TSR_MOIRE_MEASURE_THIN_WGSL,
-  TSR_MOIRE_MEASURE_WGSL,
-  TSR_MOIRE_UPDATE_FRAGMENT_WGSL,
-  TSR_MOIRE_UPDATE_WGSL,
-  TSR_MOIRE_WGSL,
-  TSR_OPAQUE_FRAGMENT_WGSL,
-  TSR_OPAQUE_WGSL,
-  TSR_RECONSTRUCT_FRAGMENT_VELOCITY_WGSL,
-  TSR_RECONSTRUCT_FRAGMENT_WGSL,
-  TSR_RECONSTRUCT_LEAN_HALF_WGSL,
-  TSR_RECONSTRUCT_LEAN_WGSL,
-  TSR_RECONSTRUCT_VELOCITY_WGSL,
-  TSR_RECONSTRUCT_WGSL,
-  TSR_REJECT_FRAGMENT_WGSL,
-  TSR_REJECT_FUSED_WGSL,
-  TSR_REJECT_WGSL,
-  TSR_RESOLVE_FRAGMENT_WGSL,
-  TSR_RESOLVE_WGSL,
-  TSR_RESURRECT_CLAMP_FRAGMENT_WGSL,
-  TSR_RESURRECT_CLAMP_WGSL,
-  TSR_RESURRECT_GUIDE_FRAGMENT_WGSL,
-  TSR_RESURRECT_GUIDE_WGSL,
-  TSR_RESURRECT_MEASURE_FRAGMENT_WGSL,
-  TSR_RESURRECT_MEASURE_WGSL,
-  TSR_SPATIAL_FRAGMENT_WGSL,
-  TSR_SPATIAL_WGSL,
-  TSR_WEIGHT_RELAXATION_WGSL,
-} from '../tsr-source.js';
+  TEMPORAL_UPSCALER_ANALYZE_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_ANALYZE_WGSL,
+  TEMPORAL_UPSCALER_CLAMP_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_CLAMP_WGSL,
+  TEMPORAL_UPSCALER_CLEAR_PREV_WGSL,
+  TEMPORAL_UPSCALER_COMPOSE_TRANSLUCENCY_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_COMPOSE_TRANSLUCENCY_WGSL,
+  TEMPORAL_UPSCALER_DETECT_THIN_GEOMETRY_WGSL,
+  TEMPORAL_UPSCALER_DILATE_FRAGMENT_VELOCITY_WGSL,
+  TEMPORAL_UPSCALER_DILATE_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_DILATE_VELOCITY_WGSL,
+  TEMPORAL_UPSCALER_DILATE_WGSL,
+  TEMPORAL_UPSCALER_FLICKER_LUMA_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_FLICKER_LUMA_WGSL,
+  TEMPORAL_UPSCALER_MEASURE_COVERAGE_WGSL,
+  TEMPORAL_UPSCALER_MEASURE_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_MEASURE_WGSL,
+  TEMPORAL_UPSCALER_MOIRE_CLAMP_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_MOIRE_CLAMP_WGSL,
+  TEMPORAL_UPSCALER_MOIRE_HISTORY_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_MOIRE_HISTORY_WGSL,
+  TEMPORAL_UPSCALER_MOIRE_MEASURE_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_MOIRE_MEASURE_THIN_WGSL,
+  TEMPORAL_UPSCALER_MOIRE_MEASURE_WGSL,
+  TEMPORAL_UPSCALER_MOIRE_UPDATE_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_MOIRE_UPDATE_WGSL,
+  TEMPORAL_UPSCALER_MOIRE_WGSL,
+  TEMPORAL_UPSCALER_OPAQUE_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_OPAQUE_WGSL,
+  TEMPORAL_UPSCALER_RECONSTRUCT_FRAGMENT_VELOCITY_WGSL,
+  TEMPORAL_UPSCALER_RECONSTRUCT_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_RECONSTRUCT_LEAN_HALF_WGSL,
+  TEMPORAL_UPSCALER_RECONSTRUCT_LEAN_WGSL,
+  TEMPORAL_UPSCALER_RECONSTRUCT_VELOCITY_WGSL,
+  TEMPORAL_UPSCALER_RECONSTRUCT_WGSL,
+  TEMPORAL_UPSCALER_REJECT_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_REJECT_FUSED_WGSL,
+  TEMPORAL_UPSCALER_REJECT_WGSL,
+  TEMPORAL_UPSCALER_RESOLVE_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_RESOLVE_WGSL,
+  TEMPORAL_UPSCALER_RESURRECT_CLAMP_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_RESURRECT_CLAMP_WGSL,
+  TEMPORAL_UPSCALER_RESURRECT_GUIDE_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_RESURRECT_GUIDE_WGSL,
+  TEMPORAL_UPSCALER_RESURRECT_MEASURE_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_RESURRECT_MEASURE_WGSL,
+  TEMPORAL_UPSCALER_SPATIAL_FRAGMENT_WGSL,
+  TEMPORAL_UPSCALER_SPATIAL_WGSL,
+  TEMPORAL_UPSCALER_WEIGHT_RELAXATION_WGSL,
+} from '../temporal-upscaler-source.js';
 
 interface Layout {
   readonly size: number;
@@ -132,7 +134,7 @@ function createLayouter(source: string, modules: ReadonlyMap<string, string>) {
   const declarations = new Map<
     string,
     {
-      structs: Map<string, string[]>;
+      structs: Map<string, string>;
       aliases: Map<string, string>;
       imports: Map<string, string>;
       integerConstants: Map<string, number>;
@@ -141,19 +143,12 @@ function createLayouter(source: string, modules: ReadonlyMap<string, string>) {
   const parse = (owner: string) => {
     const existing = declarations.get(owner);
     if (existing !== undefined) return existing;
-    const structs = new Map<string, string[]>();
+    const structs = new Map<string, string>();
     const aliases = new Map<string, string>();
     const imports = new Map<string, string>();
     const text = stripNonCode(owner);
     for (const match of text.matchAll(/\bstruct\s+(\w+)\s*\{([^}]*)\}/g)) {
-      structs.set(
-        match[1] ?? '',
-        splitTopLevel(match[2] ?? '').map((member) => {
-          const type = member.replace(/@\w+(\([^)]*\))?/g, '').split(':')[1];
-          if (type === undefined) throw new Error(`unparsed member ${member} in ${match[1]}`);
-          return type.trim();
-        }),
-      );
+      structs.set(match[1] ?? '', match[2] ?? '');
     }
     for (const match of text.matchAll(/\balias\s+(\w+)\s*=\s*([^;]+);/g))
       aliases.set(match[1] ?? '', match[2]?.trim() ?? '');
@@ -199,8 +194,8 @@ function createLayouter(source: string, modules: ReadonlyMap<string, string>) {
         align: element.align,
       };
     }
-    const members = declared.structs.get(type);
-    if (members === undefined) {
+    const structBody = declared.structs.get(type);
+    if (structBody === undefined) {
       const imported = declared.imports.get(type);
       if (imported !== undefined) {
         const module = modules.get(imported);
@@ -209,6 +204,11 @@ function createLayouter(source: string, modules: ReadonlyMap<string, string>) {
       }
       throw new Error(`unknown uniform member type ${type}`);
     }
+    const members = splitTopLevel(structBody).map((member) => {
+      const memberType = member.replace(/@\w+(\([^)]*\))?/g, '').split(':')[1];
+      if (memberType === undefined) throw new Error(`unparsed member ${member} in ${type}`);
+      return memberType.trim();
+    });
     let offset = 0;
     let align = 1;
     for (const member of members) {
@@ -248,7 +248,7 @@ const composedStages: Readonly<Record<string, readonly string[]>> = {
   'kernel/pipeline-assets/core/passes/bloom-blur-v.wgsl': [WGSL_KERNEL_BLOOM_BLUR_V],
   'kernel/pipeline-assets/pbr/shared/deform-block.wgsl': shadowStages,
   'kernel/pipeline-assets/shadows/forward-screen/vs-deform.wgsl': prepassStages,
-  'kernel/pipeline-assets/ao/hdrp/fs-ssao-upsample.wgsl': [buildScaledForwardSsaoResolveWgsl()],
+  'kernel/pipeline-assets/ao/screen/fs-ssao-upsample.wgsl': [buildScaledForwardSsaoResolveWgsl()],
   'auto-exposure-fragment.wgsl': [AUTO_EXPOSURE_FRAGMENT_WGSL],
   'auto-exposure-meter.wgsl': [AUTO_EXPOSURE_METER_WGSL],
   'render-assets/cloud/kernel/kernel-real-atmosphere.wgsl': [
@@ -262,54 +262,72 @@ const composedStages: Readonly<Record<string, readonly string[]>> = {
   'volume/volume-scatter-temporal-3d.wgsl': [buildVolumeScatterTemporal3dWgsl()],
   'volume/volume-integrate-3d.wgsl': [VOLUME_INTEGRATE_3D_WGSL],
   'volume/volume-composite-3d.wgsl': [buildVolumeComposite3dWgsl(false)],
-  'tsr-clear-prev.wgsl': [TSR_CLEAR_PREV_WGSL],
-  'tsr-compose-translucency.wgsl': [
-    TSR_COMPOSE_TRANSLUCENCY_WGSL,
-    TSR_COMPOSE_TRANSLUCENCY_FRAGMENT_WGSL,
+  'temporal-upscaler-clear-prev.wgsl': [TEMPORAL_UPSCALER_CLEAR_PREV_WGSL],
+  'temporal-upscaler-compose-translucency.wgsl': [
+    TEMPORAL_UPSCALER_COMPOSE_TRANSLUCENCY_WGSL,
+    TEMPORAL_UPSCALER_COMPOSE_TRANSLUCENCY_FRAGMENT_WGSL,
   ],
-  'tsr-analyze.wgsl': [TSR_ANALYZE_WGSL],
-  'tsr-analyze-fragment.wgsl': [TSR_ANALYZE_FRAGMENT_WGSL],
-  'tsr-dilate.wgsl': [TSR_DILATE_WGSL, TSR_DILATE_VELOCITY_WGSL],
-  'tsr-dilate-fragment.wgsl': [TSR_DILATE_FRAGMENT_WGSL, TSR_DILATE_FRAGMENT_VELOCITY_WGSL],
-  'tsr-clamp.wgsl': [TSR_CLAMP_WGSL],
-  'tsr-clamp-fragment.wgsl': [TSR_CLAMP_FRAGMENT_WGSL],
-  'tsr-measure-coverage.wgsl': [TSR_MEASURE_COVERAGE_WGSL],
-  'tsr-detect-thin-geometry.wgsl': [TSR_DETECT_THIN_GEOMETRY_WGSL],
-  'tsr-weight-relaxation.wgsl': [TSR_WEIGHT_RELAXATION_WGSL],
-  'tsr-measure.wgsl': [TSR_MEASURE_WGSL],
-  'tsr-measure-fragment.wgsl': [TSR_MEASURE_FRAGMENT_WGSL],
-  'tsr-moire.wgsl': [TSR_MOIRE_WGSL],
-  'tsr-moire-clamp.wgsl': [TSR_MOIRE_CLAMP_WGSL],
-  'tsr-moire-clamp-fragment.wgsl': [TSR_MOIRE_CLAMP_FRAGMENT_WGSL],
-  'tsr-moire-measure.wgsl': [TSR_MOIRE_MEASURE_WGSL],
-  'tsr-moire-measure-thin.wgsl': [TSR_MOIRE_MEASURE_THIN_WGSL],
-  'tsr-moire-measure-fragment.wgsl': [TSR_MOIRE_MEASURE_FRAGMENT_WGSL],
-  'tsr-moire-update.wgsl': [TSR_MOIRE_UPDATE_WGSL],
-  'tsr-moire-update-fragment.wgsl': [TSR_MOIRE_UPDATE_FRAGMENT_WGSL],
-  'tsr-moire-history.wgsl': [TSR_MOIRE_HISTORY_WGSL],
-  'tsr-moire-history-fragment.wgsl': [TSR_MOIRE_HISTORY_FRAGMENT_WGSL],
-  'tsr-reject.wgsl': [TSR_REJECT_WGSL],
-  'tsr-reject-fused.wgsl': [TSR_REJECT_FUSED_WGSL],
-  'tsr-reject-fragment.wgsl': [TSR_REJECT_FRAGMENT_WGSL],
-  'tsr-resolve.wgsl': [TSR_RESOLVE_WGSL],
-  'tsr-resolve-fragment.wgsl': [TSR_RESOLVE_FRAGMENT_WGSL],
-  'tsr-resurrect-clamp.wgsl': [TSR_RESURRECT_CLAMP_WGSL],
-  'tsr-resurrect-clamp-fragment.wgsl': [TSR_RESURRECT_CLAMP_FRAGMENT_WGSL],
-  'tsr-resurrect-guide.wgsl': [TSR_RESURRECT_GUIDE_WGSL],
-  'tsr-resurrect-guide-fragment.wgsl': [TSR_RESURRECT_GUIDE_FRAGMENT_WGSL],
-  'tsr-resurrect-measure.wgsl': [TSR_RESURRECT_MEASURE_WGSL],
-  'tsr-resurrect-measure-fragment.wgsl': [TSR_RESURRECT_MEASURE_FRAGMENT_WGSL],
-  'tsr-flicker-luma.wgsl': [TSR_FLICKER_LUMA_WGSL],
-  'tsr-flicker-luma-fragment.wgsl': [TSR_FLICKER_LUMA_FRAGMENT_WGSL],
-  'tsr-spatial.wgsl': [TSR_SPATIAL_WGSL],
-  'tsr-spatial-fragment.wgsl': [TSR_SPATIAL_FRAGMENT_WGSL],
-  'tsr-opaque.wgsl': [TSR_OPAQUE_WGSL],
-  'tsr-opaque-fragment.wgsl': [TSR_OPAQUE_FRAGMENT_WGSL],
-  'tsr-reconstruct.wgsl': [TSR_RECONSTRUCT_WGSL, TSR_RECONSTRUCT_VELOCITY_WGSL],
-  'tsr-reconstruct-lean.wgsl': [TSR_RECONSTRUCT_LEAN_WGSL, TSR_RECONSTRUCT_LEAN_HALF_WGSL],
-  'tsr-reconstruct-fragment.wgsl': [
-    TSR_RECONSTRUCT_FRAGMENT_WGSL,
-    TSR_RECONSTRUCT_FRAGMENT_VELOCITY_WGSL,
+  'temporal-upscaler-analyze.wgsl': [TEMPORAL_UPSCALER_ANALYZE_WGSL],
+  'temporal-upscaler-analyze-fragment.wgsl': [TEMPORAL_UPSCALER_ANALYZE_FRAGMENT_WGSL],
+  'temporal-upscaler-dilate.wgsl': [
+    TEMPORAL_UPSCALER_DILATE_WGSL,
+    TEMPORAL_UPSCALER_DILATE_VELOCITY_WGSL,
+  ],
+  'temporal-upscaler-dilate-fragment.wgsl': [
+    TEMPORAL_UPSCALER_DILATE_FRAGMENT_WGSL,
+    TEMPORAL_UPSCALER_DILATE_FRAGMENT_VELOCITY_WGSL,
+  ],
+  'temporal-upscaler-clamp.wgsl': [TEMPORAL_UPSCALER_CLAMP_WGSL],
+  'temporal-upscaler-clamp-fragment.wgsl': [TEMPORAL_UPSCALER_CLAMP_FRAGMENT_WGSL],
+  'temporal-upscaler-measure-coverage.wgsl': [TEMPORAL_UPSCALER_MEASURE_COVERAGE_WGSL],
+  'temporal-upscaler-detect-thin-geometry.wgsl': [TEMPORAL_UPSCALER_DETECT_THIN_GEOMETRY_WGSL],
+  'temporal-upscaler-weight-relaxation.wgsl': [TEMPORAL_UPSCALER_WEIGHT_RELAXATION_WGSL],
+  'temporal-upscaler-measure.wgsl': [TEMPORAL_UPSCALER_MEASURE_WGSL],
+  'temporal-upscaler-measure-fragment.wgsl': [TEMPORAL_UPSCALER_MEASURE_FRAGMENT_WGSL],
+  'temporal-upscaler-moire.wgsl': [TEMPORAL_UPSCALER_MOIRE_WGSL],
+  'temporal-upscaler-moire-clamp.wgsl': [TEMPORAL_UPSCALER_MOIRE_CLAMP_WGSL],
+  'temporal-upscaler-moire-clamp-fragment.wgsl': [TEMPORAL_UPSCALER_MOIRE_CLAMP_FRAGMENT_WGSL],
+  'temporal-upscaler-moire-measure.wgsl': [TEMPORAL_UPSCALER_MOIRE_MEASURE_WGSL],
+  'temporal-upscaler-moire-measure-thin.wgsl': [TEMPORAL_UPSCALER_MOIRE_MEASURE_THIN_WGSL],
+  'temporal-upscaler-moire-measure-fragment.wgsl': [TEMPORAL_UPSCALER_MOIRE_MEASURE_FRAGMENT_WGSL],
+  'temporal-upscaler-moire-update.wgsl': [TEMPORAL_UPSCALER_MOIRE_UPDATE_WGSL],
+  'temporal-upscaler-moire-update-fragment.wgsl': [TEMPORAL_UPSCALER_MOIRE_UPDATE_FRAGMENT_WGSL],
+  'temporal-upscaler-moire-history.wgsl': [TEMPORAL_UPSCALER_MOIRE_HISTORY_WGSL],
+  'temporal-upscaler-moire-history-fragment.wgsl': [TEMPORAL_UPSCALER_MOIRE_HISTORY_FRAGMENT_WGSL],
+  'temporal-upscaler-reject.wgsl': [TEMPORAL_UPSCALER_REJECT_WGSL],
+  'temporal-upscaler-reject-fused.wgsl': [TEMPORAL_UPSCALER_REJECT_FUSED_WGSL],
+  'temporal-upscaler-reject-fragment.wgsl': [TEMPORAL_UPSCALER_REJECT_FRAGMENT_WGSL],
+  'temporal-upscaler-resolve.wgsl': [TEMPORAL_UPSCALER_RESOLVE_WGSL],
+  'temporal-upscaler-resolve-fragment.wgsl': [TEMPORAL_UPSCALER_RESOLVE_FRAGMENT_WGSL],
+  'temporal-upscaler-resurrect-clamp.wgsl': [TEMPORAL_UPSCALER_RESURRECT_CLAMP_WGSL],
+  'temporal-upscaler-resurrect-clamp-fragment.wgsl': [
+    TEMPORAL_UPSCALER_RESURRECT_CLAMP_FRAGMENT_WGSL,
+  ],
+  'temporal-upscaler-resurrect-guide.wgsl': [TEMPORAL_UPSCALER_RESURRECT_GUIDE_WGSL],
+  'temporal-upscaler-resurrect-guide-fragment.wgsl': [
+    TEMPORAL_UPSCALER_RESURRECT_GUIDE_FRAGMENT_WGSL,
+  ],
+  'temporal-upscaler-resurrect-measure.wgsl': [TEMPORAL_UPSCALER_RESURRECT_MEASURE_WGSL],
+  'temporal-upscaler-resurrect-measure-fragment.wgsl': [
+    TEMPORAL_UPSCALER_RESURRECT_MEASURE_FRAGMENT_WGSL,
+  ],
+  'temporal-upscaler-flicker-luma.wgsl': [TEMPORAL_UPSCALER_FLICKER_LUMA_WGSL],
+  'temporal-upscaler-flicker-luma-fragment.wgsl': [TEMPORAL_UPSCALER_FLICKER_LUMA_FRAGMENT_WGSL],
+  'temporal-upscaler-spatial.wgsl': [TEMPORAL_UPSCALER_SPATIAL_WGSL],
+  'temporal-upscaler-spatial-fragment.wgsl': [TEMPORAL_UPSCALER_SPATIAL_FRAGMENT_WGSL],
+  'temporal-upscaler-opaque.wgsl': [TEMPORAL_UPSCALER_OPAQUE_WGSL],
+  'temporal-upscaler-opaque-fragment.wgsl': [TEMPORAL_UPSCALER_OPAQUE_FRAGMENT_WGSL],
+  'temporal-upscaler-reconstruct.wgsl': [
+    TEMPORAL_UPSCALER_RECONSTRUCT_WGSL,
+    TEMPORAL_UPSCALER_RECONSTRUCT_VELOCITY_WGSL,
+  ],
+  'temporal-upscaler-reconstruct-lean.wgsl': [
+    TEMPORAL_UPSCALER_RECONSTRUCT_LEAN_WGSL,
+    TEMPORAL_UPSCALER_RECONSTRUCT_LEAN_HALF_WGSL,
+  ],
+  'temporal-upscaler-reconstruct-fragment.wgsl': [
+    TEMPORAL_UPSCALER_RECONSTRUCT_FRAGMENT_WGSL,
+    TEMPORAL_UPSCALER_RECONSTRUCT_FRAGMENT_VELOCITY_WGSL,
   ],
 };
 
@@ -319,9 +337,9 @@ const KERNEL_PIPELINE_UNIFORM_HEADERS = [
   'kernel/pipeline-assets/core/passes/temporal-group3-structs.wgsl',
   'kernel/pipeline-assets/core/passes/ext-opaque-fog-expr.wgsl',
   'kernel/pipeline-assets/lighting/baked-field/baked-view-struct.wgsl',
-  'kernel/pipeline-assets/lumen/common/shared-common.wgsl',
-  'kernel/pipeline-assets/lumen/surface-cache/direct-common.wgsl',
-  'kernel/pipeline-assets/lumen/translucency-volume/common.wgsl',
+  'kernel/pipeline-assets/dynamic-gi/common/shared-common.wgsl',
+  'kernel/pipeline-assets/dynamic-gi/surface-cache/direct-common.wgsl',
+  'kernel/pipeline-assets/dynamic-gi/translucency-volume/common.wgsl',
   'kernel/pipeline-assets/material/decal/deferred-view-struct.wgsl',
   'kernel/pipeline-assets/shadows/capsule/shadow-fallback-uniform.wgsl',
   'kernel/pipeline-assets/post/motion-blur/uniform-header.wgsl',
@@ -381,11 +399,7 @@ describe('built-in shaders on WebGL2', () => {
     );
     const bindings: string[] = [];
     const unaligned: string[] = [];
-    const resolveTpl = (wgsl: string) =>
-      wgsl.replace(/,\s*__FX_R?TPL_\d+__\s*>/g, ', 16>').replace(/__FX_R?TPL_\d+__/g, '');
-    const sharedKernelPrelude = resolveTpl(
-      `${KERNEL_STANDARD_VIEW_UNIFORM}\n${KERNEL_STANDARD_MATERIAL_UNIFORM}\n${KERNEL_PLANAR_REFLECTION_STRUCT_WGSL}\n${KERNEL_PIPELINE_UNIFORM_HEADERS.map((rel) => readFileSync(join(SRC, rel), 'utf8')).join('\n')}\n`,
-    );
+    const sharedKernelPrelude = `${KERNEL_STANDARD_VIEW_UNIFORM}\n${KERNEL_STANDARD_MATERIAL_UNIFORM}\n${KERNEL_PLANAR_REFLECTION_STRUCT_WGSL}\n${KERNEL_PIPELINE_UNIFORM_HEADERS.map((rel) => readFileSync(join(SRC, rel), 'utf8')).join('\n')}\n`;
     files.forEach((file, index) => {
       const name = relative(SRC, file);
       const kernelPrelude =
@@ -394,7 +408,7 @@ describe('built-in shaders on WebGL2', () => {
           : '';
       const stages = composedStages[name] ?? [
         name.startsWith('kernel/pipeline-assets/') || name.startsWith('render-assets/')
-          ? kernelPrelude + resolveTpl(sources[index] ?? '')
+          ? kernelPrelude + (sources[index] ?? '')
           : (sources[index] ?? ''),
       ];
       for (const [variant, source] of stages.entries()) {

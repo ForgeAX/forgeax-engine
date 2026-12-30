@@ -62,7 +62,11 @@ export interface RegenReport {
 }
 
 const KIND = (u: SelectorUse): string =>
-  u.assert.kind === 'nonEmpty' ? 'nonEmpty' : `${u.assert.kind}(${u.assert.count})`;
+  u.assert.kind === 'nonEmpty'
+    ? 'nonEmpty'
+    : u.assert.kind === 'range'
+      ? `range(${u.assert.min}..${u.assert.max})`
+      : `${u.assert.kind}(${u.assert.count})`;
 
 const describe = (u: SelectorUse): string =>
   `${u.text} -> ${u.matched} [${u.provenance.join(', ')}] ${u.signature}`;

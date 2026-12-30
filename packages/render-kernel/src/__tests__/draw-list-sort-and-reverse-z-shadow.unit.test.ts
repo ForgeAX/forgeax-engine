@@ -1,7 +1,7 @@
 import type {
   KernelStandardCameraInput,
   KernelStandardLightInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   BuiltinResources,
   ChangedShadowBoundsTracker,
@@ -21,7 +21,7 @@ import {
   MAX_FALLBACK_LIGHTS,
   packFallbackSceneUniform,
   resolveTypedShadowArrayShapes,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import {
   FrameRecorder,

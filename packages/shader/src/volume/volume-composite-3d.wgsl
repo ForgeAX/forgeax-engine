@@ -1,5 +1,5 @@
 #define_import_path forgeax_view::volume_composite_3d
-// UE 5.9 VolumetricFog per-pixel 3D IntegratedLightScattering opaque composite:
+// VolumetricFog per-pixel 3D IntegratedLightScattering opaque composite:
 // Hardware trilinear lookup at exact per-pixel linear scene depth eliminates silhouette
 // depth-edge halos without needing a 9-tap bilateral depth-rejection pass.
 

@@ -38,6 +38,7 @@ afterEach(async () => {
 describe('consumer skill and capability filtering', () => {
   it('excludes engine-contributor-only skills from consumer packages', () => {
     for (const id of [
+      'forgeax-engine-code-review',
       'forgeax-engine-debug',
       'forgeax-engine-evolve',
       'forgeax-engine-performance',
@@ -55,7 +56,7 @@ describe('consumer skill and capability filtering', () => {
       { name: 'Standard PBR', form: 'built-in' },
       { name: 'SDK source mode', form: 'development' },
       { name: 'Verified Candidate / Promotion', form: 'development' },
-      { name: 'URP/HDRP parity asset configuration', form: 'test-experimental' },
+      { name: 'Forward/deferred parity asset configuration', form: 'test-experimental' },
       { name: 'Experimental probe', form: 'test-experimental' },
       { name: 'Rapier 3D physics', form: 'opt-in' },
     ]);

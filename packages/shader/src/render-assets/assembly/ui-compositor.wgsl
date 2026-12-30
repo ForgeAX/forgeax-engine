@@ -1,5 +1,3 @@
-
-__FX_RTPL_0__
 struct Vertex { @builtin(position) position: vec4f, @location(0) uv: vec2f }
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> Vertex {
   let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));

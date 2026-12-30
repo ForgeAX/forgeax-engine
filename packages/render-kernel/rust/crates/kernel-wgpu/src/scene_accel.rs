@@ -134,7 +134,7 @@ pub const RT_MAT_FLAG_TWO_SIDED_FOLIAGE: u32 = 1 << 5;
 pub const RT_MAT_FLAG_HAS_ALPHA_TEX: u32 = 1 << 6;
 pub const RT_MAT_FLAG_CUSTOM_SURFACE: u32 = 1 << 7;
 pub const RT_MAT_FLAG_USE_VERTEX_COLOR: u32 = 1 << 20;
-/// 3-bit UE `LightingChannelMask` (`[0..2]`) packed into unused bits `[24..26]` of `rt_mat_flags` (zero byte growth).
+/// 3-bit lighting channel mask (`[0..2]`) packed into unused bits `[24..26]` of `rt_mat_flags` (zero byte growth).
 pub const RT_MAT_FLAG_LIGHTING_CHANNEL_SHIFT: u32 = 24;
 pub const RT_MAT_FLAG_LIGHTING_CHANNEL_MASK: u32 = 0x7 << RT_MAT_FLAG_LIGHTING_CHANNEL_SHIFT;
 pub const RT_MAT_FLAG_HAS_LIGHTING_CHANNEL_MASK: u32 = 1 << 27;
@@ -146,7 +146,7 @@ pub const RT_INSTANCE_MASK_OPAQUE: u8 = 0x01;
 pub const RT_INSTANCE_MASK_MASKED: u8 = 0x02;
 /// TLAS instance visibility mask bit for transparent geometry.
 pub const RT_INSTANCE_MASK_TRANSPARENT: u8 = 0x04;
-/// TLAS instance visibility mask bit for shadow-casting opaque/masked geometry (UE `RAY_TRACING_MASK_OPAQUE_SHADOW`).
+/// TLAS instance visibility mask bit for shadow-casting opaque/masked geometry.
 pub const RT_INSTANCE_MASK_OPAQUE_SHADOW: u8 = 0x08;
 
 #[path = "scene_accel_pack.rs"]
@@ -1108,7 +1108,7 @@ pub struct SceneAccelerationState {
     tlas_build_mode: u32,
     instance_buffer: Option<wgpu::Buffer>,
     instance_buffer_capacity: u32,
-    /// UE 5.9.0 `ERayTracingSceneLayer::FarField` dedicated TLAS & instance metadata.
+    /// Dedicated distant-layer (`FarField`) TLAS & instance metadata.
     far_field_tlas: Option<wgpu::Tlas>,
     far_field_tlas_capacity: u32,
     far_field_tlas_pending_build: bool,
@@ -2471,8 +2471,8 @@ impl SceneAccelerationState {
                 );
             } else if let Some(entry) = self.blas_by_key.get_mut(&blas_key) {
                 if entry.is_dynamic && entry.built {
-                    // Defer dynamic raw-VB / external_vb BLAS refits into the unified UE 5.9.0
-                    // `MaxUpdatePrimitivesPerFrame` priority budget evaluated across all dynamic BLASes.
+                    // Defer dynamic raw-VB / external_vb BLAS refits into the unified
+                    // per-frame primitive priority budget evaluated across all dynamic BLASes.
                     if !pending_raw_dyn_refits.iter().any(|r| r.blas_key == blas_key) {
                         let (dist_sq, radius) =
                             row_camera_dist_sq_and_radius(scene, row, &cull_cfg);
@@ -2534,7 +2534,7 @@ impl SceneAccelerationState {
             bindings_reallocated = true;
         }
 
-        // 2b. Unified UE 5.9.0 `MaxUpdatePrimitivesPerFrame` priority throttling across all
+        // 2b. Unified per-frame primitive priority throttling across all
         //     dynamic BLAS categories (raw-VB / Morph / Cloth, skinned poses, and Custom WPO).
         let mut any_skinned_blas_dirty = false;
         let mut active_pose_keys: Vec<SkinnedPoseKey> =
@@ -3367,7 +3367,7 @@ impl SceneAccelerationState {
                     continue;
                 }
                 let is_far_field = (scene.obj_flags[row] & OBJ_FLAG_RAY_TRACING_FAR_FIELD) != 0;
-                // UE 5.9.0 FarField isolation: FarField proxies live ONLY in far_field_tlas,
+                // Distant-layer isolation: FarField proxies live ONLY in far_field_tlas,
                 // never duplicated in near-field scene_tlas.
                 let in_near = !is_far_field && passes_tlas_cull(scene, row, &self.cull_config);
                 let in_far =
@@ -3464,7 +3464,7 @@ impl SceneAccelerationState {
         }
 
         // 4. Ensure TLAS & SceneRtInstance storage buffer capacities (power-of-2, min 64)
-        //    plus dedicated UE 5.9.0 `ERayTracingSceneLayer::FarField` TLAS (1-slot idle dummy when empty).
+        //    plus dedicated distant-layer (`FarField`) TLAS (1-slot idle dummy when empty).
         let required_cap = (active_count as u32)
             .max(MIN_TLAS_CAPACITY)
             .next_power_of_two()
@@ -3832,7 +3832,7 @@ impl SceneAccelerationState {
             }
         }
 
-        // 5b. Populate dedicated UE 5.9.0 `ERayTracingSceneLayer::FarField` TLAS & instance buffer.
+        // 5b. Populate dedicated distant-layer (`FarField`) TLAS & instance buffer.
         //     Zero per-frame TLAS rebuild cost when `far_field_count == 0` and previously empty.
         self.scratch_far_field_instance_bytes.clear();
         let mut ff_slot = 0usize;

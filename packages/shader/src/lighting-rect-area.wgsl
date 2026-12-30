@@ -30,7 +30,7 @@ fn rectSolidAngle(center: vec3f, x: vec3f, y: vec3f) -> f32 {
 // space before the spherical edge integral is evaluated.
 //
 // An optional source texture occupies one slice of the shared, mipmapped
-// light-texture array. Following Unreal's SampleSourceTexture, the radiance
+// light-texture array. Sampling the textured rect emitter scales radiance by the filtered quad texel.
 // is fetched where the LTC mean irradiance direction meets the emitter plane,
 // from a prefiltered level whose texel footprint tracks the lobe footprint.
 
@@ -145,7 +145,7 @@ fn rectSourceTextureLevel(sourceSlice : u32, uv : vec2<f32>, level : f32) -> vec
 
 // Radiance scale of the source texture along `direction`. `spread` is the
 // lobe width relative to a clamped cosine (1 for diffuse, GGX alpha for
-// specular); the LOD mirrors Unreal's distance/extent heuristic scaled by it.
+// specular); the mip LOD scales with distance/extent ratio and roughness.
 fn rectSourceTextureRadiance(
   sourceSlice : u32,
   worldPos : vec3<f32>,
@@ -262,8 +262,7 @@ fn evalRectAreaLtcLobes(
   let source = rectSourceTextureRadiance(sourceSlice, worldPos, direction, lightPos, axisX, axisY, halfWidth, halfHeight, 1.0);
   return hairDirectLobes(v, direction, lightColor * source * omega * rectAreaRangeFactor(lightPos, worldPos, invRangeSquared));
 #else
-  // Unreal's View.MinRoughness reaches rect lights through the same direct-light
-  // integration (CapsuleLightIntegrate.ush:110, SceneView.cpp:2921).
+  // Direct-lighting perceptual roughness floor applies to rect area lights as well.
   let directAlpha = directLightingAlpha(alphaSq);
   let uv = ltcUv(n, v, sqrt(directAlpha));
   let matrixSample = textureSampleLevel(ltcLambertTexture, spotModifierSampler, uv, 0.0);

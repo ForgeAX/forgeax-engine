@@ -40,16 +40,15 @@ export const DEFAULT_WATER_MATERIAL_PACKAGE_ID_STRING =
   '019fc0e7-1000-7000-8000-000000000004' as const;
 
 /**
- * Queue >= 3000 prevents `ecs-scene-velocity-sync.ts:741` from routing `WaterBodyCustom` static meshes
- * into the pre-opaque `scene-velocity` depth prepass (`V6-NEW-13a`), while `slw-material-lowering.ts`
- * lowers runtime SLW draws onto dedicated `SINGLE_LAYER_WATER_KERNEL_QUEUE = 2550`.
+ * Queue >= 3000 prevents pre-opaque scene-velocity depth prepass routing for custom static
+ * water meshes, while `slw-material-lowering.ts` lowers runtime Single-Layer Water draws
+ * onto `SINGLE_LAYER_WATER_KERNEL_QUEUE = 2550`.
  */
 export const WATER_MATERIAL_ASSET_RENDER_QUEUE = 3000;
 
 /**
- *  `Water_Material` (`@ 0x8f7b`): `TwoSided = true`, `depthWriteEnabled = true`.
- * Explicit `cullMode: 'none'` ensures underwater upward views rasterize the water backface and
- * trigger `Water_Underside` Snell's Window & TIR (`V8-101`).
+ * Two-sided forward surface pass with depth writes enabled so upward underwater views
+ * rasterize the water backface for Snell's window and total internal reflection shading.
  */
 export const WATER_SURFACE_FORWARD_PASSES: NonNullable<MaterialAsset['passes']> = Object.freeze([
   Object.freeze({
@@ -86,7 +85,7 @@ export type WaterMaterialKind =
   | 'far-mesh';
 
 export interface WaterSurfaceNumericParameters {
-  // WaterAttributes (@ 0x2e49..0x43ce)
+  // Base water surface BRDF & index-of-refraction parameters
   readonly waterAlbedo: readonly [number, number, number];
   readonly waterRoughness: number;
   readonly waterFresnelRoughness: number;
@@ -97,7 +96,7 @@ export interface WaterSurfaceNumericParameters {
   readonly refractionFar: number;
   readonly refractionDistanceM: number;
   readonly refractionDepthBiasM: number;
-  // Water_Material participating medium (@ 0x1415d, 0x157ac..0x15b93)
+  // Participating-medium absorption and scattering parameters (SI meters / m^-1)
   readonly absorptionDistanceM: readonly [number, number, number];
   readonly absorptionScale: number;
   readonly scatteringColor: readonly [number, number, number];
@@ -106,9 +105,9 @@ export interface WaterSurfaceNumericParameters {
   readonly foamScatteringScalePerM: number;
   readonly anisotropy: number;
   readonly colorScaleBehindWater: readonly [number, number, number];
-  // WaterOpacityMaskFromDepth (@ 0x4f1c: -24.0 cm -> -0.24 m)
+  // Shoreline depth opacity mask offset (m)
   readonly waterOpacityMaskOffsetM: number;
-  // WaterTextureSurface (@ 0x16949..0x170e1) & Water_Material (@ 0x143a9..0x144cd)
+  // Multi-scale procedural detail normal tiling parameters
   readonly nearWaterScaleM: number;
   readonly distantWaterScaleM: number;
   readonly distantWaterSpeed: number;
@@ -118,15 +117,15 @@ export interface WaterSurfaceNumericParameters {
   readonly farNormalFresnelPower: number;
   readonly waterDistantNormalOffsetM: number;
   readonly waterDistantNormalLengthM: number;
-  // Grid2D_OceanPatch (@ 0x24f6b1: 150.0 cm -> 1.50 m)
+  // Spectral ocean normal patch tiling domain size (m)
   readonly oceanPatchDomainSizeM: number;
-  // Static-equivalent preset switches & WaveVelocityMask (@ 0x1ae2e: 100.0 cm/s -> 1.0 m/s)
+  // Preset feature switches & velocity-based wave attenuation threshold (m/s)
   readonly enableWaves: number;
   readonly enableRiver: number;
   readonly enableOceanFoam: number;
   readonly enableWaveVelocityMask: number;
   readonly velocityToMaskWavesMps: number;
-  // WaterRiverFlowmaps (@ 0xab77..0xb30f)
+  // River flow-map advection and ripple parameters
   readonly riverTimeModulationSizeM: number;
   readonly riverNormalFlatness: number;
   readonly riverFlowmapDepthDensityPerM: number;
@@ -134,7 +133,7 @@ export interface WaterSurfaceNumericParameters {
   readonly riverFlowmapSpeedPerMps: number;
   readonly riverFlowmapDetectionVelocityMps: number;
   readonly riverFoamScaleM: number;
-  // BeachFoam (@ 0x27121..0x29de0)
+  // Shoreline and crest foam parameters
   readonly foamDistanceM: number;
   readonly depthForDfFoamM: number;
   readonly foamDepthMinM: number;
@@ -154,13 +153,13 @@ export interface WaterSurfaceNumericParameters {
   readonly foamNormalIntensity: number;
   readonly foamWaveNormalZ: number;
   readonly foamEmissive: readonly [number, number, number];
-  // SampleFluidSimulation (@ 0x1d96d..0x20dcd)
+  // Interactive shallow-water fluid foam and flow sampling parameters
   readonly simFoamScaleM: number;
   readonly simFoamContrast: number;
   readonly simFoamDepthMinM: number;
   readonly simFlowmapDetection: number;
   readonly simulationFlowmapSpeed: number;
-  // Water_Underside (@ 0x1c155..0x1c665 V7 byte truth)
+  // Underside Snell's window, total internal reflection, and caustics parameters
   readonly criticalAngleDot: number;
   readonly criticalAngleWidth: number;
   readonly criticalAngleBendWidth: number;
@@ -169,9 +168,7 @@ export interface WaterSurfaceNumericParameters {
   readonly causticsMaxIntensity: number;
 }
 
-/**
- *  `Water_Material` + `Water_Material_Inst` binary byte-truth defaults in SI meters.
- */
+/** Default Single-Layer Water surface shading parameters in SI meters. */
 export const WATER_BASE_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Object.freeze({
   waterAlbedo: Object.freeze([0.85, 0.85, 0.85] as const),
   waterRoughness: 0.02,
@@ -246,12 +243,7 @@ export const WATER_BASE_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Ob
   simFlowmapDetection: 1.5,
   simulationFlowmapSpeed: 0.75,
 
-  // Water_Underside V7 binary truth:
-  // CriticalAngleDot @ 0x1c155 = 0.225 (6666663e)
-  // CriticalAngleWidth @ 0x1c299 = 0.01 (0ad7233c)
-  // CriticalAngleBendWidth @ 0x1c521 = -0.75 (000040bf)
-  // RefractionBottomAmount @ 0x1c3dd = 1.0 (0000803f)
-  // LipRefraction @ 0x1c665 = 0.95 (3333733f)
+  // Underside Snell's window & TIR transition parameters:
   criticalAngleDot: 0.225,
   criticalAngleWidth: 0.01,
   criticalAngleBendWidth: -0.75,
@@ -260,11 +252,11 @@ export const WATER_BASE_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Ob
   causticsMaxIntensity: 0.4,
 });
 
-/**  `Water_Material_CustomMesh`: inherits `Water_Material` base defaults directly. */
+/** Preset parameters for custom water meshes (inherits base defaults). */
 export const WATER_CUSTOM_PARAMETERS: Readonly<WaterSurfaceNumericParameters> =
   WATER_BASE_PARAMETERS;
 
-/**  `Water_Material_Ocean` (`@ 0x158ec..0x15b48`). */
+/** Preset parameters for ocean surfaces (waves and ocean foam enabled). */
 export const WATER_OCEAN_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Object.freeze({
   ...WATER_BASE_PARAMETERS,
   refractionDepthBiasM: 0.0,
@@ -272,7 +264,7 @@ export const WATER_OCEAN_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = O
   enableOceanFoam: 1.0,
 });
 
-/**  `Water_Material_Lake` (`@ 0x15918..0x15e9a`). */
+/** Preset parameters for lake surfaces. */
 export const WATER_LAKE_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Object.freeze({
   ...WATER_BASE_PARAMETERS,
   enableWaves: 1.0,
@@ -281,7 +273,7 @@ export const WATER_LAKE_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Ob
   simFoamContrast: 0.2,
 });
 
-/**  `Water_Material_River` (`@ 0x14e16..0x15ce1`). */
+/** Preset parameters for flowing river surfaces. */
 export const WATER_RIVER_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Object.freeze({
   ...WATER_BASE_PARAMETERS,
   enableRiver: 1.0,
@@ -295,7 +287,7 @@ export const WATER_RIVER_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = O
   riverNormalFlatness: 0.5,
 });
 
-/**  `Water_Material_River_To_Lake_Transition` (`@ 0x15b78`). */
+/** Preset parameters for river-to-lake transition tiles. */
 export const WATER_RIVER_TO_LAKE_TRANSITION_PARAMETERS: Readonly<WaterSurfaceNumericParameters> =
   Object.freeze({
     ...WATER_RIVER_PARAMETERS,
@@ -304,7 +296,7 @@ export const WATER_RIVER_TO_LAKE_TRANSITION_PARAMETERS: Readonly<WaterSurfaceNum
     enableWaveVelocityMask: 1.0,
   });
 
-/**  `Water_Material_River_To_Ocean_Transition` (`@ 0x15c78..0x15eb2`). */
+/** Preset parameters for river-to-ocean transition tiles. */
 export const WATER_RIVER_TO_OCEAN_TRANSITION_PARAMETERS: Readonly<WaterSurfaceNumericParameters> =
   Object.freeze({
     ...WATER_RIVER_PARAMETERS,
@@ -313,10 +305,7 @@ export const WATER_RIVER_TO_OCEAN_TRANSITION_PARAMETERS: Readonly<WaterSurfaceNu
     enableWaveVelocityMask: 1.0,
   });
 
-/**
- *  `Water_FarMesh` (`@ 0x22e8..0x2a5f`):
- * `Parent = Water_Material`, `RefractionDepthBias = 0.0`, `EnableWaves = false`, `EnableWaterVSMapping = false`.
- */
+/** Preset parameters for distant horizon skirt tiles (waves, flow, and caustics disabled). */
 export const WATER_FAR_MESH_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Object.freeze({
   ...WATER_BASE_PARAMETERS,
   refractionDepthBiasM: 0.0,
@@ -724,10 +713,10 @@ export interface WaterSurfaceTextureGeneratorOptions {
 
 /**
  * Zero-byte GPU procedural texture recipe generating the 4 tileable water detail maps:
- * - `tiling-normal-height` (`T_Water_TilingNormal_With_Height_02_Softened`)
- * - `river-flow-normal` (`RiverFlowmap_Normal`)
- * - `foam-tiled` (`T_WaterFlow_01_Foam_Tiled` + `_N`)
- * - `low-res-noise` (`LowResBlurredNoise`)
+ * - `tiling-normal-height` (softened multi-octave normal + height)
+ * - `river-flow-normal` (tangent-space river flow ripple normal + height)
+ * - `foam-tiled` (detailed bubble foam height + normal + macro scatter)
+ * - `low-res-noise` (seamless low-frequency phase breakup noise)
  */
 export function createWaterSurfaceTextureGeneratorRecipe(
   options: WaterSurfaceTextureGeneratorOptions = {},

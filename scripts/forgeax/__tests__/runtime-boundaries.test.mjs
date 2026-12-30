@@ -732,36 +732,3 @@ test('enforces zero full-WASM references in @forgeax/modeling-kernel/wasm/poly',
     );
   }
 });
-
-test('enforces core-tier isolation in @forgeax/modeling-kernel/wasm/solid', async () => {
-  for (const file of [
-    'packages/modeling-kernel/src/wasm-solid.ts',
-    'packages/modeling-kernel/wasm-solid-node.mjs',
-    'packages/modeling-kernel/dist/wasm-solid.mjs',
-  ]) {
-    const mode = file.includes('/dist/') ? 'dist' : 'source';
-    assert.deepEqual(
-      codes(
-        'import { x } from "@forgeax/modeling-kernel/wasm/solid"; export const coreUrl = new URL("./modeling_kernel_core.wasm", import.meta.url); export const gz = "modeling_kernel_core.wasm.gz";',
-        { file, mode },
-      ),
-      [],
-    );
-    for (const forbidden of [
-      'export const fullUrl = new URL("./modeling_kernel.wasm", import.meta.url);',
-      'export const fullGz = "modeling_kernel.wasm.gz";',
-      'export const polyUrl = new URL("./modeling_kernel_poly.wasm", import.meta.url);',
-      'export const offlineUrl = new URL("./modeling_kernel_offline.wasm", import.meta.url);',
-      'export const fullNamed = new URL("./modeling_kernel_full.wasm", import.meta.url);',
-      'import { loadModelingKernel } from "@forgeax/modeling-kernel/wasm";',
-      'import { loadModelingKernelPoly } from "@forgeax/modeling-kernel/wasm/poly";',
-      'import { loadOffline } from "@forgeax/modeling-kernel/wasm/offline";',
-      'import { loadAuto } from "@forgeax/modeling-kernel/wasm/auto";',
-    ]) {
-      assert.ok(
-        codes(forbidden, { file, mode }).includes('core-wasm-other-tier-reference'),
-        `expected ${forbidden} to be rejected in ${file}`,
-      );
-    }
-  }
-});

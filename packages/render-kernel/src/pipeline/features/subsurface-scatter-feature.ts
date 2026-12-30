@@ -13,4 +13,4 @@ export {
   type SubsurfaceScatterKernelFeatureHandle,
   type SubsurfaceScatterKernelFeatureOptions,
   type SubsurfaceScatterRuntimeParams,
-} from '@forgeax/engine-shader/srp-sss';
+} from '@forgeax/engine-shader/feature-sss';

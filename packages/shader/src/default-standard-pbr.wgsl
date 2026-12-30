@@ -337,10 +337,7 @@ struct VsOut {
   // xyz retains the shading normal; w carries ordinary vertex-fog T.
   @location(1) worldNormal : vec4<f32>,
 #ifndef STANDARD_UV_INPUT_UNUSED
-  // Interpolated UV scalars follow the sets the material reads, as UE sizes
-  // TexCoords[(NUM_TEX_COORD_INTERPOLATORS+1)/2] from the translator's used
-  // UV count (LocalVertexFactoryCommon.ush:32-33,
-  // HLSLMaterialTranslator.cpp:15709-15716).
+  // Interpolated UV scalars are packed to match only the texture coordinate sets read by the material.
 #ifdef STANDARD_SINGLE_UV_SET
   @location(2) uvPair0 : vec2<f32>,
 #else
@@ -350,9 +347,8 @@ struct VsOut {
 #ifndef STANDARD_TANGENT_INPUT_UNUSED
   @location(3) worldTangent : vec4<f32>,
 #endif
-  // View depth and NDC are read back from @builtin(position) in the
-  // fragment stage (UE BasePassVertexCommon.ush:23-31 carries no clip/NDC
-  // interpolant; Common.ush:1530-1542 SvPositionToScreenPosition).
+  // View depth and NDC are reconstructed from @builtin(position) in the fragment stage
+  // instead of carrying redundant clip/NDC interpolants across the rasterizer.
 #ifndef STANDARD_OBJECT_POSITION_UNUSED
   @location(7) positionOS : vec3<f32>,
 #else
@@ -378,8 +374,7 @@ struct VsOut {
 #ifdef DIRECTIONAL_SHADOW_SIMPLE
   // The simple receiver is a forward-only row (fs_gbuffer is not compiled
   // into it), so the GBuffer velocity and visible-surface lanes drop and only
-  // the lighting channels stay, as UE BasePassCommon.ush:110-112 declares
-  // VelocityPrevScreenPosition only under WRITES_VELOCITY_TO_GBUFFER.
+  // the lighting channels remain.
   @location(9) @interpolate(flat) lightingChannels : u32,
 #else
   // (temporal reactive lane, lighting channels[, visible-surface row]). The
@@ -411,8 +406,7 @@ struct VsOut {
   // They never target the WebGL2 uniform-fallback limit, so location 15
   // stays outside its 14-location ABI.
   // Only the lanes the variant reads ride the flat slot: the material row
-  // always and the LOD fade under LOD_DITHER, as UE interpolates per-primitive
-  // facts only when a permutation consumes them (LocalVertexFactoryCommon.ush:42-43).
+  // always and the LOD fade under LOD_DITHER.
   @location(15) @interpolate(flat) materialAddress : u32,
 #if LOD_DITHER == true
   @location(11) @interpolate(flat) lodFade : f32,
@@ -422,7 +416,7 @@ struct VsOut {
 
 // Light evaluators live in forgeax_pbr::lighting_directional +
 // forgeax_pbr::lighting_punctual (M5 / T02). evalDirectional consumes the
-// host's view UBO + shadowMap (LO 3.1.3 slope-scaled-bias 3x3 PCF;
+// host's view UBO + shadowMap (slope-scaled-bias 3x3 PCF;
 // feat-20260520-directional-light-shadow-mapping byte-equivalent). evalPoint
 // / evalSpot share evalPunctualBody (GGX specular + Lambertian diffuse +
 // KHR_lights_punctual quartic range attenuation;
@@ -645,8 +639,7 @@ fn vs_main_impl(authored : VsIn, localToWorld : mat4x4<f32>, previousLocalToWorl
   let detSign = transformDeterminantSign(localToWorld);
   let mirroredBit = select(0u, 0x80000000u, detSign < 0.0);
 #ifdef DIRECTIONAL_SHADOW_SIMPLE
-  // UE BasePassVertexShader.usf:255-273 computes the previous clip position
-  // only under WRITES_VELOCITY_TO_GBUFFER; forward rows have no reader.
+  // Forward-only rows omit previous-clip velocity evaluation because they have no velocity reader.
   standardSetLightingChannels(&out, 0xffffffffu);
 #else
   let currentClip = view.temporalCurrentViewProj * world;
@@ -740,14 +733,13 @@ fn vs_main_impl(authored : VsIn, localToWorld : mat4x4<f32>, previousLocalToWorl
 }
 #endif
 
-// Signed view Z for cluster slices and CSM cascades, from the fragment's
-// own depth (UE Common.ush:1530-1542 takes SceneDepth from SvPosition.w).
+// Signed view Z for cluster slices and CSM cascades, derived from the fragment's own depth.
 fn standardViewZ(in : VsOut) -> f32 {
   return sceneFragmentViewZ(in.clip, view.temporalProjection);
 }
 
-// Screen-linear NDC of the fragment (UE Common.ush:1536-1539). The View UBO
-// carries the colour target extent of this View's viewport.
+// Screen-linear NDC of the fragment. The View UBO carries the colour target extent
+// of this View's viewport.
 fn standardFragmentNdc(in : VsOut) -> vec3<f32> {
   return vec3<f32>(
     in.clip.xy / vec2<f32>(view.viewportWidth, view.viewportHeight) * vec2<f32>(2.0, -2.0)
@@ -756,14 +748,10 @@ fn standardFragmentNdc(in : VsOut) -> vec3<f32> {
   );
 }
 
-// World position rebuilt from the fragment's own SV_Position instead of an
-// interpolant, as UE BasePassPixelShader.usf:955 feeds
-// SvPositionToResolvedTranslatedWorld (Common.ush:1515-1520) into
-// CalcMaterialParameters (MaterialTemplate.ush:4754-4757). UE folds the
-// viewport scale into SVPositionToTranslatedWorld (SceneView.cpp:2638-2665);
-// here standardFragmentNdc applies it and inverseViewProj is the inverse of
-// the same jittered worldViewProj the vertex stage writes. Each fragment
-// entry sets it once; a clipping cap moves it onto the cut plane.
+// World position reconstructed from the fragment's @builtin(position) instead of an
+// interpolated varying: standardFragmentNdc maps viewport coordinates to NDC and
+// inverseViewProj is the inverse of the jittered worldViewProj written by the vertex
+// stage. Each fragment entry sets it once; a clipping cap moves it onto the cut plane.
 var<private> standardPositionWS : vec3<f32>;
 
 fn standardFragmentPosition(in : VsOut) -> vec3<f32> {
@@ -1058,7 +1046,7 @@ fn standardObjectToWorld(in : VsOut) -> mat3x3<f32> {
 // discard defeats hidden-surface removal on tile GPUs even when it never
 // fires, so a feature that is off leaves no discard in the program:
 //   LOD_DITHER       LOD crossfade coverage; published only for scenes with
-//                    cross-fading meshes (UE AllowDitheredLODTransition).
+// cross-fading meshes (AllowDitheredLODTransition).
 //   CLIPPING_PLANES  camera view clipping planes.
 // Material-local clipping planes follow the MATERIAL_CLIPPING_AVAILABLE
 // define of the cooked material and the alpha test follows ALPHA_MASK.
@@ -1444,7 +1432,7 @@ fn standardRawDirectionalVisibility(in : VsOut, frontFacing : bool, screenReceiv
 #ifdef DIFFUSE_TRANSMISSION_AVAILABLE
   // A back-lit thin surface receives through its opposite face; offset the
   // shadow receiver toward the light so the leaf does not shadow itself
-  // (Unreal TwoSidedBxDF uses the same flipped-normal shadow bias).
+  // (Backface foliage transmission uses the same flipped-normal shadow bias).
   // Only a transmitting material reads the back face; the Standard root
   // compiles this lobe for every material and branches on the factor.
   directionalShadowNormal = select(receiverNormal, -receiverNormal,
@@ -1636,7 +1624,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   var reflectionResponse = environment.response.rgb * materialSpecularAo;
 #endif
 #ifdef FORWARD_INLINE_SSR
-  // UE 5.9 ForwardLightingCommon.ush: planar reflections win over SSR and IBL.
+  // Planar reflections take precedence over screen-space reflections and environment IBL.
   let ssrScale = standardSsrCoverage();
   if (ssrScale > 0.0 && standardAlphaMode() < 2.0) {
     let reflection = forwardSsrOpaque(forwardHiZ, forwardSsrColor, view, standardPositionWS,

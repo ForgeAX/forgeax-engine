@@ -2,17 +2,17 @@
 
 // scripts/byte-equiv/m5-pssm-csm.mjs - M5-T1-TEST PSSM 4-cascade byte-equiv proxy.
 //
-// Plan-strategy M5 / D-2 + AC-12: assert that the URP shadow atlas graph
+// Plan-strategy M5 / D-2 + AC-12: assert that the forward shadow atlas graph
 // migration refactor (M5-T1) does not perturb PSO descriptors at frame-30. The plan
 // originally named `hello-shadow-csm` as the target demo, but no such app
 // exists in the worktree (`apps/hello/shadow-csm/` was never created;
 // `apps/learn-render/5.advanced-lighting/3.3.csm/` is an empty placeholder
 // dir with only `.gitkeep`). The closest in-tree demos that exercise the
-// URP shadow path (DirectionalLight with castShadow/cascadeCount) are:
+// forward shadow path (DirectionalLight with castShadow/cascadeCount) are:
 //   - hello-cube (1 cascade, single-cascade smoke)
 //   - hello-shadow-opt-out (1 cascade, opts out via shadowMapSize=0 fallback)
 //
-// PSSM 4-cascade is exercised internally inside urp-pipeline.ts buildGraph
+// PSSM 4-cascade is exercised internally inside the standard render graph
 // (cascadeCount in [1..4] -> tilesPerSide = ceil(sqrt(N)) atlas layout) but
 // no demo currently programs cascadeCount > 1. The M5 refactor only changes
 // **where the shadow texture view comes from** (graph getter vs ECS-managed
@@ -27,8 +27,8 @@
 // pipelineCount + exit 0 + zero render errors is a proxy for byte-equiv.
 //
 // 4-cascade tape literal equality: covered by the structural assertion
-// `addColorTarget('shadowDepth')` exists in urp-pipeline.ts (graph topology
-// is fixed by the addColorTarget call site, not by per-frame cascadeCount;
+// `shadowDepth` target ownership in the standard pipeline graph (graph topology
+// is fixed by the shadow target declaration, not by per-frame cascadeCount;
 // cascade tile layout is deterministic given (mapSize, cascadeCount)).
 //
 // Usage: node scripts/byte-equiv/m5-pssm-csm.mjs
@@ -42,7 +42,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const ENGINE_ROOT = resolve(__dirname, '..', '..');
 
-// ── Demos: in-tree URP-shadow-bearing roster ────────────────────────────────
+// ── Demos: in-tree forward-shadow-bearing roster ────────────────────────────
 
 const DEMOS = [
   { name: 'hello-cube', filter: '@forgeax/hello-cube' },
@@ -72,16 +72,16 @@ function runSmoke(demo) {
   });
 }
 
-// ── Structural gate: urp-pipeline.ts declares shadowDepth as graph target ──
+// ── Structural gate: forward pipeline declares shadowDepth as graph target ──
 
 function assertGraphTopology() {
-  const urpPath = resolve(ENGINE_ROOT, 'packages/runtime/src/urp-pipeline.ts');
-  const src = readFileSync(urpPath, 'utf8');
+  const forwardPath = resolve(ENGINE_ROOT, 'packages/runtime/src/forward-pipeline.ts');
+  const src = readFileSync(forwardPath, 'utf8');
   const matches = src.match(/addColorTarget\(\s*['"]shadowDepth['"]/g) ?? [];
   if (matches.length < 1) {
     return {
       ok: false,
-      detail: `expected >=1 addColorTarget('shadowDepth') in urp-pipeline.ts; found ${matches.length}`,
+      detail: `expected >=1 addColorTarget('shadowDepth') in forward-pipeline.ts; found ${matches.length}`,
     };
   }
   return { ok: true, detail: `addColorTarget('shadowDepth') hit count = ${matches.length}` };
@@ -90,13 +90,13 @@ function assertGraphTopology() {
 // ── Main ─────────────────────────────────────────────────────────────────────
 
 async function main() {
-  console.log('[m5-pssm-csm] structural gate: urp-pipeline.ts addColorTarget("shadowDepth")');
+  console.log('[m5-pssm-csm] structural gate: forward-pipeline.ts addColorTarget("shadowDepth")');
   const topo = assertGraphTopology();
   console.log(`  ${topo.ok ? 'PASS' : 'FAIL'}: ${topo.detail}`);
   if (!topo.ok) process.exit(1);
 
   console.log('');
-  console.log('[m5-pssm-csm] running URP-shadow-bearing smokes:');
+  console.log('[m5-pssm-csm] running forward-shadow-bearing smokes:');
   const results = [];
   for (const demo of DEMOS) {
     process.stdout.write(`  ${demo.name} ... `);
@@ -124,7 +124,7 @@ async function main() {
   console.log('');
   console.log('[m5-pssm-csm] note: 4-cascade demo (`hello-shadow-csm`) named in plan-tasks.json');
   console.log('  does not exist in tree; cascadeCount=4 atlas tiling is exercised internally by');
-  console.log('  urp-pipeline.ts buildGraph (deterministic given mapSize x cascadeCount). The');
+  console.log('  the standard pipeline graph (deterministic given mapSize x cascadeCount). The');
   console.log('  M5-T1 refactor only swaps shadow textureView source (ECS-managed slot ->');
   console.log('  graph getColorTargetView), which does not enter any PSO descriptor field.');
   if (failures.length > 0) {

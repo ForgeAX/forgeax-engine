@@ -132,7 +132,7 @@ it('selects either Beer maps or the secondary march, skipping empty and purely a
     expect(rayResult[20]).toBe(0);
     expect(rayResult[28]).toBeGreaterThan(0);
     expect(mapResult[0]).toBeGreaterThan(rayResult[0] ?? 0);
-    // VolumetricCloud.usf:1400–1403,1435. Evaluated vacuum uses the safe
+    // –1403,1435. Evaluated vacuum uses the safe
     // extinction threshold over the 10 km interval. Skipped space is identity.
     expect(Array.from(rayResult.subarray(8, 11))).toEqual([0, 0, 0]);
     expect(rayResult[11]).toBeCloseTo(Math.exp(-1e-6 * 10000), 6);
@@ -157,7 +157,7 @@ it('preserves the high ray denominator and separates directional fog from ambien
     expect(adapter.info.isFallbackAdapter).toBe(false);
   const device = await adapter.requestDevice();
   const uniform = device.createBuffer({
-    size: 192,
+    size: CLOUD_FOG_FLOATS * Float32Array.BYTES_PER_ELEMENT,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   const dst = device.createBuffer({
@@ -198,11 +198,12 @@ it('preserves the high ray denominator and separates directional fog from ambien
     words[21] = 0.616;
     words[24] = 200000;
     words[28] = 1; // direction along +X
+    words[31] = 1; // hasPrimary
     words[32] = 4 * Math.PI; // unit red isotropic source
-    words[35] = 1; // physical atmosphere, authored sunScatter stays zero
+    words[35] = 1; // physical atmosphere, directionalInscatteringLuminance stays zero
     words[39] = 4;
     words[43] = 100;
-    words[44] = 1;
+    words[48] = 1;
     device.queue.writeBuffer(uniform, 0, words);
     device.queue.writeTexture({ texture: sky }, new Uint8Array([0, 255, 0, 255]), {}, [1, 1]);
     const encoder = device.createCommandEncoder();
@@ -226,7 +227,7 @@ it('preserves the high ray denominator and separates directional fog from ambien
     await stage.mapAsync(GPUMapMode.READ);
     const data = new Float32Array(stage.getMappedRange()).slice();
     stage.unmap();
-    // Independent HeightFogCommon.ush reference in cm and base 2.
+    // Independent reference in cm and base 2.
     const d = 24682.6;
     const falloff = (0.2 / 1000) * d * 100 * 0.5631;
     const shared = ((0.0436 / 1000) * 2 ** ((-0.2 / 1000) * 240) * (1 - 2 ** -falloff)) / falloff;

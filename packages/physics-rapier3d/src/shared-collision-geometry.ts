@@ -1,13 +1,13 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { buildMeshCollision, validateMeshCollisionAttachment } from '@forgeax/engine-geometry';
 import { PhysicsError } from '@forgeax/engine-physics';
-import { terrainHeightfield, validateTerrain } from '@forgeax/engine-terrain';
 import type {
   AssetReferenceOwner,
   MeshAsset,
   MeshCollision,
   TerrainAsset,
 } from '@forgeax/engine-types';
+import { getAssetDomainHandler } from '@forgeax/engine-types/internal/domain-hooks';
 import type { ColliderDesc, Shape } from '../pkg/rapier.mjs';
 import { toRapierVec3 } from './physics-entity-records.js';
 import type { Rapier3DModule } from './wasm-loader.js';
@@ -76,8 +76,13 @@ export class SharedCollisionGeometry {
   private shape(handle: number, kind: GeometryKind): Shape {
     if (kind === 'heightfield') {
       const terrain = this.records.borrow<TerrainAsset>(handle).unwrap();
-      validateTerrain(terrain).unwrap();
-      const field = terrainHeightfield(terrain);
+      const handler = getAssetDomainHandler('terrain');
+      if (handler?.validate === undefined || handler.buildHeightfield === undefined) {
+        return this.failure('terrain asset hooks must be installed before heightfield collision');
+      }
+      const validation = handler.validate(terrain);
+      if (!validation.ok) throw validation.error;
+      const field = handler.buildHeightfield(terrain);
       const shape = this.rapier.ColliderDesc.heightfield(
         field.rows,
         field.columns,

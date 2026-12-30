@@ -1,17 +1,20 @@
 # Volumetric Clouds Showcase
 
 An interactive sky with four weather presets and five camera positions. This
-app uses a procedural Volume material and has no UE texture dependency.
+app consumes the built-in four-texture Volume cloud master material and GPU
+textures from `@forgeax/engine/content` with no external asset package dependency.
 
 ## How it works
 
-- `assets/clouds.pack.ts` declares five 2D textures and one 3D volume via
-  `gpuTextureOutputs`. The device runs the five raster passes and one compute
-  pass. Cirrus overrides the layout and height profile in the cooked instance.
-- `assets/reference-layout.wgsl` reads those deck profiles, masks and body
-  channels. `Materials.volume.cloud` cooks the ray-marched and Beer shadow
-  materials. The two materials share a parameter schema and have an independent
-  static detail switch. DevKit registers the Volume cookers.
+- `@forgeax/engine/content` (`EngineContent.clouds`) supplies the built-in
+  four-texture Volume master material (`EngineContent.clouds.material`) and the
+  zero-byte procedural GPU textures (`layoutPattern`, `layoutMask`,
+  `heightProfile`, 3D `bodyNoise`, plus `layoutCirrus` and `profileCirrus`).
+- `assets/clouds.pack.ts` declares the showcase's weather instances derived from
+  `EngineContent.clouds.material` (including `sunrise-cirrus` overriding
+  `layoutPattern` and `heightProfile`) and one Beer shadow comparison material
+  (`beer-shadow-cloud.wgsl`, `raymarchShadow: false`) sharing
+  `VOLUMETRIC_CLOUD_PARAMETERS`.
 - `assets/engine.pack.ts` owns the loaded handles and edits private instances.
   Coverage, wind, dual phase and multi-scattering controls belong to the
   material. Camera cuts increment `Camera.historyVersion`. The material clock
@@ -30,9 +33,6 @@ move with **WASD** and **QE**. Hold **Shift** for faster movement. Press **H**
 to hide the HUD or launch with `?hideUi=1`.
 
 ## Commands
-
-Initialize the Engine asset submodule before installing the workspace.
-The procedural library supplies the public parameter definitions.
 
 ```sh
 pnpm --filter @forgeax/app-showcase-volumetric-clouds dev

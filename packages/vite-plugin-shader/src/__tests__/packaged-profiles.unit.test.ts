@@ -69,7 +69,8 @@ describe('packaged engine shader profiles', () => {
 
   it('writes ASCII-only JSON so non-Latin-1 WGSL comments round-trip without a two-byte decode', () => {
     const commented = {
-      'forgeax::module': '// URP only \u2014 per-light \u2192 cascade \u00b5s \u{1f600}\nfn f() {}',
+      'forgeax::module':
+        '// forward only \u2014 per-light \u2192 cascade \u00b5s \u{1f600}\nfn f() {}',
     };
     const bytes = encodePackagedProfiles({
       shaderSourceDigest: 'wgsl',

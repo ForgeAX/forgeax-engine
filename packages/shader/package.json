@@ -15,6 +15,10 @@
       "types": "./dist/kernel-wgsl.d.ts",
       "import": "./dist/kernel-wgsl.mjs"
     },
+    "./internal/material-identity": {
+      "types": "./dist/material-identity.d.ts",
+      "import": "./dist/material-identity.mjs"
+    },
     "./internal/render-assets-cloud": {
       "types": "./dist/render-assets-cloud.d.ts",
       "import": "./dist/render-assets-cloud.mjs"
@@ -43,170 +47,174 @@
       "types": "./dist/render-assets-terrain.d.ts",
       "import": "./dist/render-assets-terrain.mjs"
     },
-    "./srp-water": {
-      "types": "./dist/srp-water.d.ts",
-      "import": "./dist/srp-water.mjs"
+    "./feature-water": {
+      "types": "./dist/feature-water.d.ts",
+      "import": "./dist/feature-water.mjs"
     },
     "./package.json": "./package.json",
-    "./kernel-srp": {
-      "types": "./dist/kernel-srp.d.ts",
-      "import": "./dist/kernel-srp.mjs"
+    "./kernel-frame": {
+      "types": "./dist/kernel-frame.d.ts",
+      "import": "./dist/kernel-frame.mjs"
     },
-    "./srp-atmosphere-sky": {
-      "types": "./dist/srp-atmosphere-sky.d.ts",
-      "import": "./dist/srp-atmosphere-sky.mjs"
+    "./feature-atmosphere-sky": {
+      "types": "./dist/feature-atmosphere-sky.d.ts",
+      "import": "./dist/feature-atmosphere-sky.mjs"
     },
-    "./srp-auto-exposure": {
-      "types": "./dist/srp-auto-exposure.d.ts",
-      "import": "./dist/srp-auto-exposure.mjs"
+    "./feature-auto-exposure": {
+      "types": "./dist/feature-auto-exposure.d.ts",
+      "import": "./dist/feature-auto-exposure.mjs"
     },
-    "./srp-bloom": {
-      "types": "./dist/srp-bloom.d.ts",
-      "import": "./dist/srp-bloom.mjs"
+    "./feature-bloom": {
+      "types": "./dist/feature-bloom.d.ts",
+      "import": "./dist/feature-bloom.mjs"
     },
-    "./srp-baked-field": {
-      "types": "./dist/srp-baked-field.d.ts",
-      "import": "./dist/srp-baked-field.mjs"
+    "./feature-baked-field": {
+      "types": "./dist/feature-baked-field.d.ts",
+      "import": "./dist/feature-baked-field.mjs"
     },
-    "./srp-camera-post-effects": {
-      "types": "./dist/srp-camera-post-effects.d.ts",
-      "import": "./dist/srp-camera-post-effects.mjs"
+    "./feature-camera-post-effects": {
+      "types": "./dist/feature-camera-post-effects.d.ts",
+      "import": "./dist/feature-camera-post-effects.mjs"
     },
-    "./srp-capsule-shadow": {
-      "types": "./dist/srp-capsule-shadow.d.ts",
-      "import": "./dist/srp-capsule-shadow.mjs"
+    "./feature-capsule-shadow": {
+      "types": "./dist/feature-capsule-shadow.d.ts",
+      "import": "./dist/feature-capsule-shadow.mjs"
     },
-    "./srp-debug-draw": {
-      "types": "./dist/srp-debug-draw.d.ts",
-      "import": "./dist/srp-debug-draw.mjs"
+    "./feature-cluster-lod": {
+      "types": "./dist/feature-cluster-lod.d.ts",
+      "import": "./dist/feature-cluster-lod.mjs"
     },
-    "./srp-decals": {
-      "types": "./dist/srp-decals.d.ts",
-      "import": "./dist/srp-decals.mjs"
+    "./feature-debug-draw": {
+      "types": "./dist/feature-debug-draw.d.ts",
+      "import": "./dist/feature-debug-draw.mjs"
     },
-    "./srp-dof": {
-      "types": "./dist/srp-dof.d.ts",
-      "import": "./dist/srp-dof.mjs"
+    "./feature-decals": {
+      "types": "./dist/feature-decals.d.ts",
+      "import": "./dist/feature-decals.mjs"
     },
-    "./srp-gtao": {
-      "types": "./dist/srp-gtao.d.ts",
-      "import": "./dist/srp-gtao.mjs"
+    "./feature-dof": {
+      "types": "./dist/feature-dof.d.ts",
+      "import": "./dist/feature-dof.mjs"
     },
-    "./srp-hzb": {
-      "types": "./dist/srp-hzb.d.ts",
-      "import": "./dist/srp-hzb.mjs"
+    "./feature-gtao": {
+      "types": "./dist/feature-gtao.d.ts",
+      "import": "./dist/feature-gtao.mjs"
     },
-    "./srp-light-shafts": {
-      "types": "./dist/srp-light-shafts.d.ts",
-      "import": "./dist/srp-light-shafts.mjs"
+    "./feature-hzb": {
+      "types": "./dist/feature-hzb.d.ts",
+      "import": "./dist/feature-hzb.mjs"
     },
-    "./srp-lumen-hwrt": {
-      "types": "./dist/srp-lumen-hwrt.d.ts",
-      "import": "./dist/srp-lumen-hwrt.mjs"
+    "./feature-light-shafts": {
+      "types": "./dist/feature-light-shafts.d.ts",
+      "import": "./dist/feature-light-shafts.mjs"
     },
-    "./srp-morph-geometry": {
-      "types": "./dist/srp-morph-geometry.d.ts",
-      "import": "./dist/srp-morph-geometry.mjs"
+    "./feature-dynamic-gi": {
+      "types": "./dist/feature-dynamic-gi.d.ts",
+      "import": "./dist/feature-dynamic-gi.mjs"
     },
-    "./srp-occlusion-cull": {
-      "types": "./dist/srp-occlusion-cull.d.ts",
-      "import": "./dist/srp-occlusion-cull.mjs"
+    "./feature-morph-geometry": {
+      "types": "./dist/feature-morph-geometry.d.ts",
+      "import": "./dist/feature-morph-geometry.mjs"
     },
-    "./srp-oit": {
-      "types": "./dist/srp-oit.d.ts",
-      "import": "./dist/srp-oit.mjs"
+    "./feature-occlusion-cull": {
+      "types": "./dist/feature-occlusion-cull.d.ts",
+      "import": "./dist/feature-occlusion-cull.mjs"
     },
-    "./srp-planar-reflection": {
-      "types": "./dist/srp-planar-reflection.d.ts",
-      "import": "./dist/srp-planar-reflection.mjs"
+    "./feature-oit": {
+      "types": "./dist/feature-oit.d.ts",
+      "import": "./dist/feature-oit.mjs"
     },
-    "./srp-points-lines": {
-      "types": "./dist/srp-points-lines.d.ts",
-      "import": "./dist/srp-points-lines.mjs"
+    "./feature-planar-reflection": {
+      "types": "./dist/feature-planar-reflection.d.ts",
+      "import": "./dist/feature-planar-reflection.mjs"
     },
-    "./srp-scene-velocity": {
-      "types": "./dist/srp-scene-velocity.d.ts",
-      "import": "./dist/srp-scene-velocity.mjs"
+    "./feature-points-lines": {
+      "types": "./dist/feature-points-lines.d.ts",
+      "import": "./dist/feature-points-lines.mjs"
     },
-    "./srp-ssgi": {
-      "types": "./dist/srp-ssgi.d.ts",
-      "import": "./dist/srp-ssgi.mjs"
+    "./feature-scene-velocity": {
+      "types": "./dist/feature-scene-velocity.d.ts",
+      "import": "./dist/feature-scene-velocity.mjs"
     },
-    "./srp-ssr": {
-      "types": "./dist/srp-ssr.d.ts",
-      "import": "./dist/srp-ssr.mjs"
+    "./feature-ssgi": {
+      "types": "./dist/feature-ssgi.d.ts",
+      "import": "./dist/feature-ssgi.mjs"
     },
-    "./srp-sss": {
-      "types": "./dist/srp-sss.d.ts",
-      "import": "./dist/srp-sss.mjs"
+    "./feature-ssr": {
+      "types": "./dist/feature-ssr.d.ts",
+      "import": "./dist/feature-ssr.mjs"
     },
-    "./srp-stereo-xr": {
-      "types": "./dist/srp-stereo-xr.d.ts",
-      "import": "./dist/srp-stereo-xr.mjs"
+    "./feature-sss": {
+      "types": "./dist/feature-sss.d.ts",
+      "import": "./dist/feature-sss.mjs"
     },
-    "./srp-taa": {
-      "types": "./dist/srp-taa.d.ts",
-      "import": "./dist/srp-taa.mjs"
+    "./feature-stereo-xr": {
+      "types": "./dist/feature-stereo-xr.d.ts",
+      "import": "./dist/feature-stereo-xr.mjs"
     },
-    "./srp-tsr": {
-      "types": "./dist/srp-tsr.d.ts",
-      "import": "./dist/srp-tsr.mjs"
+    "./feature-taa": {
+      "types": "./dist/feature-taa.d.ts",
+      "import": "./dist/feature-taa.mjs"
     },
-    "./srp-vfx": {
-      "types": "./dist/srp-vfx.d.ts",
-      "import": "./dist/srp-vfx.mjs"
+    "./feature-temporal-upscaler": {
+      "types": "./dist/feature-temporal-upscaler.d.ts",
+      "import": "./dist/feature-temporal-upscaler.mjs"
     },
-    "./srp-vis-buffer": {
-      "types": "./dist/srp-vis-buffer.d.ts",
-      "import": "./dist/srp-vis-buffer.mjs"
+    "./feature-vfx": {
+      "types": "./dist/feature-vfx.d.ts",
+      "import": "./dist/feature-vfx.mjs"
     },
-    "./srp-vsm": {
-      "types": "./dist/srp-vsm.d.ts",
-      "import": "./dist/srp-vsm.mjs"
+    "./feature-vis-buffer": {
+      "types": "./dist/feature-vis-buffer.d.ts",
+      "import": "./dist/feature-vis-buffer.mjs"
     },
-    "./srp-volumetric-fog": {
-      "types": "./dist/srp-volumetric-fog.d.ts",
-      "import": "./dist/srp-volumetric-fog.mjs"
+    "./feature-vsm": {
+      "types": "./dist/feature-vsm.d.ts",
+      "import": "./dist/feature-vsm.mjs"
+    },
+    "./feature-volumetric-fog": {
+      "types": "./dist/feature-volumetric-fog.d.ts",
+      "import": "./dist/feature-volumetric-fog.mjs"
     },
     "./physical-material-registry": {
       "types": "./dist/physical-material-registry.d.ts",
       "import": "./dist/physical-material-registry.mjs"
     },
-    "./srp-deferred": {
-      "types": "./dist/srp-deferred.d.ts",
-      "import": "./dist/srp-deferred.mjs"
+    "./feature-deferred": {
+      "types": "./dist/feature-deferred.d.ts",
+      "import": "./dist/feature-deferred.mjs"
     },
-    "./srp-csm-shadow": {
-      "types": "./dist/srp-csm-shadow.d.ts",
-      "import": "./dist/srp-csm-shadow.mjs"
+    "./feature-csm-shadow": {
+      "types": "./dist/feature-csm-shadow.d.ts",
+      "import": "./dist/feature-csm-shadow.mjs"
     },
-    "./srp-ibl-pmrem": {
-      "types": "./dist/srp-ibl-pmrem.d.ts",
-      "import": "./dist/srp-ibl-pmrem.mjs"
+    "./feature-ibl-pmrem": {
+      "types": "./dist/feature-ibl-pmrem.d.ts",
+      "import": "./dist/feature-ibl-pmrem.mjs"
     },
-    "./srp-physical-clearcoat": {
-      "types": "./dist/srp-physical-clearcoat.d.ts",
-      "import": "./dist/srp-physical-clearcoat.mjs"
+    "./feature-physical-clearcoat": {
+      "types": "./dist/feature-physical-clearcoat.d.ts",
+      "import": "./dist/feature-physical-clearcoat.mjs"
     },
-    "./srp-physical-sheen": {
-      "types": "./dist/srp-physical-sheen.d.ts",
-      "import": "./dist/srp-physical-sheen.mjs"
+    "./feature-physical-sheen": {
+      "types": "./dist/feature-physical-sheen.d.ts",
+      "import": "./dist/feature-physical-sheen.mjs"
     },
-    "./srp-physical-anisotropy": {
-      "types": "./dist/srp-physical-anisotropy.d.ts",
-      "import": "./dist/srp-physical-anisotropy.mjs"
+    "./feature-physical-anisotropy": {
+      "types": "./dist/feature-physical-anisotropy.d.ts",
+      "import": "./dist/feature-physical-anisotropy.mjs"
     },
-    "./srp-physical-iridescence": {
-      "types": "./dist/srp-physical-iridescence.d.ts",
-      "import": "./dist/srp-physical-iridescence.mjs"
+    "./feature-physical-iridescence": {
+      "types": "./dist/feature-physical-iridescence.d.ts",
+      "import": "./dist/feature-physical-iridescence.mjs"
     },
-    "./srp-physical-transmission": {
-      "types": "./dist/srp-physical-transmission.d.ts",
-      "import": "./dist/srp-physical-transmission.mjs"
+    "./feature-physical-transmission": {
+      "types": "./dist/feature-physical-transmission.d.ts",
+      "import": "./dist/feature-physical-transmission.mjs"
     },
-    "./srp-physical-hair-eye-cloth": {
-      "types": "./dist/srp-physical-hair-eye-cloth.d.ts",
-      "import": "./dist/srp-physical-hair-eye-cloth.mjs"
+    "./feature-physical-hair-eye-cloth": {
+      "types": "./dist/feature-physical-hair-eye-cloth.d.ts",
+      "import": "./dist/feature-physical-hair-eye-cloth.mjs"
     }
   },
   "main": "./dist/index.mjs",

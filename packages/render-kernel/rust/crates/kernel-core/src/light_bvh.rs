@@ -38,8 +38,8 @@ pub struct LightGpuTable {
     leaves: Vec<Leaf>,
 }
 
-/// Packs a non-negative `f32` into IEEE-754 binary16 bits (round-to-nearest-even), matching
-/// UE 5.9 `FFloat16` encoding of `FForwardLightData::IndirectLightingScale`.
+/// Packs a non-negative `f32` into IEEE-754 binary16 bits (round-to-nearest-even)
+/// for compact storage of indirect lighting scale factors in the GPU light table.
 #[inline]
 pub fn f32_to_f16_bits(val: f32) -> u16 {
     if !val.is_finite() || val <= 0.0 {
@@ -92,9 +92,17 @@ fn local_bounds(l: &LightRecord) -> Option<([f32; 3], [f32; 3])> {
     local_bounds_at(l, l.position)
 }
 
+/// Computes the exact tight AABB of a spotlight spherical sector (apex `apex`,
+/// axis `dir_raw`, range `radius`, outer half-angle `theta = acos(cos_outer)`):
+/// - The apex and axial cap tip `apex + radius * d`.
+/// - The circular base rim centered at `apex + (radius * cos_outer) * d` with
+///   disc radius `radius * sin_outer`; along axis `k`, orthogonal unit vectors
+///   reach maximum magnitude `sqrt(1 - d[k]^2)`.
+/// - Any cardinal axis ray `+-e_k` enclosed by the spherical cap (`|d[k]| > cos_outer`),
+///   which reaches `apex[k] + copysign(radius, d[k])`.
 #[inline]
-fn get_spot_light_bounds(
-    center: [f32; 3],
+fn spot_light_cone_aabb(
+    apex: [f32; 3],
     dir_raw: [f32; 3],
     radius: f32,
     cos_outer: f32,
@@ -102,44 +110,29 @@ fn get_spot_light_bounds(
     let len_sq = dir_raw[0] * dir_raw[0] + dir_raw[1] * dir_raw[1] + dir_raw[2] * dir_raw[2];
     if !(len_sq > 1e-10) || !(cos_outer > 0.0 && cos_outer <= 1.0) {
         return (
-            [center[0] - radius, center[1] - radius, center[2] - radius],
-            [center[0] + radius, center[1] + radius, center[2] + radius],
+            [apex[0] - radius, apex[1] - radius, apex[2] - radius],
+            [apex[0] + radius, apex[1] + radius, apex[2] + radius],
         );
     }
     let inv_len = len_sq.sqrt().recip();
-    let n = [dir_raw[0] * inv_len, dir_raw[1] * inv_len, dir_raw[2] * inv_len];
-    // Exact port of UE 5.9.0 `GetSpotLightBounds` (`RayTracingLighting.cpp:28-56`).
-    let tip = [
-        center[0] + n[0] * radius,
-        center[1] + n[1] * radius,
-        center[2] + n[2] * radius,
-    ];
-    let mut lo = [
-        center[0].min(tip[0]),
-        center[1].min(tip[1]),
-        center[2].min(tip[2]),
-    ];
-    let mut hi = [
-        center[0].max(tip[0]),
-        center[1].max(tip[1]),
-        center[2].max(tip[2]),
-    ];
+    let d = [dir_raw[0] * inv_len, dir_raw[1] * inv_len, dir_raw[2] * inv_len];
     let sin_outer = (1.0 - cos_outer * cos_outer).max(0.0).sqrt();
-    let disc = [
-        (1.0 - n[0] * n[0]).clamp(0.0, 1.0).sqrt(),
-        (1.0 - n[1] * n[1]).clamp(0.0, 1.0).sqrt(),
-        (1.0 - n[2] * n[2]).clamp(0.0, 1.0).sqrt(),
-    ];
-    for a in 0..3 {
-        let base_lo = center[a] + radius * (n[a] * cos_outer - disc[a] * sin_outer);
-        let base_hi = center[a] + radius * (n[a] * cos_outer + disc[a] * sin_outer);
-        lo[a] = lo[a].min(base_lo);
-        hi[a] = hi[a].max(base_hi);
-        if n[a].abs() > cos_outer {
-            let e = center[a] + radius.copysign(n[a]);
-            lo[a] = lo[a].min(e);
-            hi[a] = hi[a].max(e);
+    let mut lo = [0.0_f32; 3];
+    let mut hi = [0.0_f32; 3];
+    for k in 0..3 {
+        let tip_k = apex[k] + d[k] * radius;
+        let ortho_extent = (1.0 - d[k] * d[k]).clamp(0.0, 1.0).sqrt() * sin_outer;
+        let rim_center = apex[k] + radius * d[k] * cos_outer;
+        let rim_half = radius * ortho_extent;
+        let mut min_k = apex[k].min(tip_k).min(rim_center - rim_half);
+        let mut max_k = apex[k].max(tip_k).max(rim_center + rim_half);
+        if d[k].abs() > cos_outer {
+            let cap_k = apex[k] + radius.copysign(d[k]);
+            min_k = min_k.min(cap_k);
+            max_k = max_k.max(cap_k);
         }
+        lo[k] = min_k;
+        hi[k] = max_k;
     }
     (lo, hi)
 }
@@ -157,7 +150,7 @@ fn local_bounds_at(l: &LightRecord, p: [f32; 3]) -> Option<([f32; 3], [f32; 3])>
         return None;
     }
     if l.kind == LIGHT_KIND_SPOT {
-        return Some(get_spot_light_bounds(p, l.direction, r, l.outer_cone_cos));
+        return Some(spot_light_cone_aabb(p, l.direction, r, l.outer_cone_cos));
     }
     Some(([p[0] - r, p[1] - r, p[2] - r], [p[0] + r, p[1] + r, p[2] + r]))
 }
@@ -547,23 +540,44 @@ mod tests {
     }
 
     #[test]
-    fn spot_light_bounds_match_ue59_cone_and_exclude_back_hemisphere() {
-        let mut l = point(1, [0.0, 10.0, 0.0], 8.0);
-        l.kind = LIGHT_KIND_SPOT;
-        l.direction = [0.0, -1.0, 0.0];
-        l.outer_cone_cos = 0.8660254; // 30 deg half-angle, sin = 0.5
-        let (lo, hi) = local_bounds(&l).expect("spot bounds");
-        // Cone points strictly downward from y=10 to y=2; nothing above y=10 is included.
+    fn spot_light_cone_aabb_encloses_spherical_sector_and_excludes_back_hemisphere() {
+        // Case 1: narrow cone (theta = 30 deg), R = 8.0m along -Y from (0, 10, 0).
+        // Exact rim half-extent is R * sin(30 deg) = 4.0m, y in [2.0, 10.0].
+        let mut narrow = point(1, [0.0, 10.0, 0.0], 8.0);
+        narrow.kind = LIGHT_KIND_SPOT;
+        narrow.direction = [0.0, -1.0, 0.0];
+        narrow.outer_cone_cos = 30.0_f32.to_radians().cos();
+        let (lo, hi) = local_bounds(&narrow).expect("narrow spot bounds");
+        let r_narrow = 8.0 * 30.0_f32.to_radians().sin();
         assert!((hi[1] - 10.0).abs() < 1e-4);
         assert!((lo[1] - 2.0).abs() < 1e-4);
-        // Horizontal radius is 8 * sin(30°) = 4.0 (half of full 8m sphere).
-        assert!((lo[0] - -4.0).abs() < 1e-4);
-        assert!((hi[0] - 4.0).abs() < 1e-4);
-        assert!((lo[2] - -4.0).abs() < 1e-4);
-        assert!((hi[2] - 4.0).abs() < 1e-4);
+        assert!((lo[0] + r_narrow).abs() < 1e-4);
+        assert!((hi[0] - r_narrow).abs() < 1e-4);
+        assert!((lo[2] + r_narrow).abs() < 1e-4);
+        assert!((hi[2] - r_narrow).abs() < 1e-4);
+
         let mut table = LightGpuTable::new();
-        table.rebuild(&[l]);
+        table.rebuild(&[narrow]);
         assert!(walk(table.nodes(), [0.0, 12.0, 0.0]).0.is_empty());
         assert_eq!(walk(table.nodes(), [0.0, 6.0, 0.0]).0, vec![0]);
+        assert_eq!(
+            walk(table.nodes(), [4.0, 10.0 - 8.0 * narrow.outer_cone_cos, 0.0]).0,
+            vec![0]
+        );
+
+        // Case 2: wide cone (theta = 60 deg), R = 8.0m along -Y from (0, 10, 0).
+        // Exact rim half-extent is R * sin(60 deg) ≈ 6.9282m, y stays strictly in [2.0, 10.0].
+        let mut wide = point(2, [0.0, 10.0, 0.0], 8.0);
+        wide.kind = LIGHT_KIND_SPOT;
+        wide.direction = [0.0, -1.0, 0.0];
+        wide.outer_cone_cos = 60.0_f32.to_radians().cos();
+        let (wlo, whi) = local_bounds(&wide).expect("wide spot bounds");
+        let r_wide = 8.0 * 60.0_f32.to_radians().sin();
+        assert!((wlo[1] - 2.0).abs() < 1e-4);
+        assert!((whi[1] - 10.0).abs() < 1e-4);
+        assert!((wlo[0] + r_wide).abs() < 1e-4);
+        assert!((whi[0] - r_wide).abs() < 1e-4);
+        assert!((wlo[2] + r_wide).abs() < 1e-4);
+        assert!((whi[2] - r_wide).abs() < 1e-4);
     }
 }

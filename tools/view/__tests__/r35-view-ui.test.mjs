@@ -47,7 +47,7 @@ import {
   isRuntimeAssetReference,
   isRuntimeCatalogIdentityError,
 } from '../packages/view-plugin-inspector/src/inspection.ts';
-import { numericFieldBounds } from '../packages/view-plugin-parameters/src/field-partition.ts';
+import { formatParameterErrorMessage, numericFieldBounds } from '../packages/view-plugin-parameters/src/field-partition.ts';
 import { isReadOnlyLibraryAssetSource } from '../packages/view-plugin-asset/src/cloud-material.ts';
 
 const root = resolve(import.meta.dirname, '..');
@@ -291,6 +291,80 @@ describe('Goal 1: WebGPU device-lost, Play startup failure, and offline alert + 
     assert.match(recoverySrc, /useBrowserOnlineStatus/);
     assert.match(recoverySrc, /fx-view-project-pill--degraded/);
   });
+
+  test('R6-1 P0-02 danger button hover and active rules override generic button hover with WCAG AA contrast', () => {
+    const componentsCss = readFileSync(
+      resolve(root, 'packages/view-components/src/styles/components.css'),
+      'utf8',
+    );
+    const tokensCss = readFileSync(
+      resolve(root, 'packages/view-components/src/styles/tokens.css'),
+      'utf8',
+    );
+    assert.match(componentsCss, /\.fx-button--danger:hover:not\(:disabled\)\s*\{[^}]*--fx-color-action-danger-hover/);
+    assert.match(componentsCss, /\.fx-button--danger:active:not\(:disabled\)\s*\{[^}]*--fx-color-action-danger-pressed/);
+    assert.match(tokensCss, /--fx-color-action-danger-hover:/);
+    assert.match(tokensCss, /--fx-color-action-danger-pressed:/);
+    const hoverIndex = componentsCss.indexOf('.fx-button:hover:not(:disabled)');
+    const dangerHoverIndex = componentsCss.indexOf('.fx-button--danger:hover:not(:disabled)');
+    assert.ok(hoverIndex >= 0 && dangerHoverIndex > hoverIndex, 'danger hover rule must follow generic button hover');
+
+    const lum = (hex) => {
+      const rgb = [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16) / 255)
+        .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    };
+    const contrast = (a, b) => {
+      const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+      return (hi + 0.05) / (lo + 0.05);
+    };
+    const resolveHex = (block, token) => {
+      const match = new RegExp(`${token}:\\s*(#[0-9A-Fa-f]{6}|var\\((--[^)]+)\\))`).exec(block);
+      assert.ok(match, `missing ${token}`);
+      if (match[1].startsWith('#')) return match[1];
+      const refMatch = new RegExp(`${match[2]}:\\s*(#[0-9A-Fa-f]{6})`).exec(tokensCss);
+      assert.ok(refMatch, `missing ref ${match[2]}`);
+      return refMatch[1];
+    };
+    const lightBlock = /:root,\s*\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/.exec(tokensCss)?.[1] ?? '';
+    const darkBlock = /\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/.exec(tokensCss)?.[1] ?? '';
+    for (const [label, block] of [['light', lightBlock], ['dark', darkBlock]]) {
+      const fg = resolveHex(block, '--fx-color-action-danger-fg');
+      for (const state of ['bg', 'hover', 'pressed']) {
+        const bg = resolveHex(block, `--fx-color-action-danger-${state}`);
+        const ratio = contrast(fg, bg);
+        assert.ok(ratio >= 4.5, `${label} danger-${state} contrast ${ratio.toFixed(2)} must be >= 4.5 (${fg} on ${bg})`);
+      }
+    }
+  });
+
+  test('R6-1 P1-03+P2 responsive narrow header tabs, centered cold-start progress, dev version and ready phase label', () => {
+    const viewerCss = readFileSync(resolve(root, 'packages/viewer/src/styles.css'), 'utf8');
+    assert.match(viewerCss, /@media\s*\(max-width:\s*760px\)/);
+    assert.match(viewerCss, /\.fx-view-app\s*>\s*\.fx-page-tab-strip[\s\S]*flex-wrap:\s*wrap/);
+
+    const overlaySrc = readFileSync(
+      resolve(root, 'packages/viewer/src/shell/SceneEmptyViewportOverlay.tsx'),
+      'utf8',
+    );
+    assert.match(overlaySrc, /scene-viewport-preparing-overlay/);
+
+    const shellSrc = readFileSync(
+      resolve(root, 'packages/viewer/src/shell/ViewerShell.tsx'),
+      'utf8',
+    );
+    assert.match(shellSrc, /engineVersion === '0\.0\.0' \? 'dev' : engineVersion/);
+
+    const zh = JSON.parse(readFileSync(resolve(root, 'packages/viewer/src/i18n/locales/zh.json'), 'utf8'));
+    const en = JSON.parse(readFileSync(resolve(root, 'packages/viewer/src/i18n/locales/en.json'), 'utf8'));
+    assert.equal(zh.view.projectPhase.ready, '已就绪');
+    assert.equal(en.view.projectPhase.ready, 'Ready');
+    const recoverySrc = readFileSync(
+      resolve(root, 'packages/viewer/src/shell/WorkspaceProjectRecovery.tsx'),
+      'utf8',
+    );
+    assert.match(recoverySrc, /playPhase === 'running' \? 'running' : 'ready'/);
+  });
 });
 
 describe('Goal 2: Shortcut F reuses hasTransform guard and suppresses no-Transform focus failures', () => {
@@ -484,10 +558,14 @@ describe('Goal 4: Pinned page tabs stay locked at the left edge across overflow'
     assert.deepEqual(layout.offsets, [0, 88]);
     assert.equal(layout.totalWidth, 200);
 
-    const css = readFileSync(resolve(root, 'packages/viewer/src/styles.css'), 'utf8');
-    assert.match(css, /\.fx-page-tab\.is-pinned\s*\{[^}]*position:\s*sticky/s);
-    assert.match(css, /left:\s*var\(--fx-pinned-tab-left,\s*0px\)/);
-    assert.match(css, /data-fx-pinned-last="true"/);
+    const viewerCss = readFileSync(resolve(root, 'packages/viewer/src/styles.css'), 'utf8');
+    const stripCss = readFileSync(resolve(root, 'packages/view-components/src/styles/page-tab-strip.css'), 'utf8');
+    const shellSrc = readFileSync(resolve(root, 'packages/viewer/src/shell/ViewerShell.tsx'), 'utf8');
+    assert.doesNotMatch(viewerCss, /\.fx-page-tab\.is-pinned\s*\{[^}]*position:\s*sticky/s);
+    assert.match(stripCss, /\.fx-page-tab-strip__pinned\s*\{/);
+    assert.match(stripCss, /\.fx-page-tab-strip__list\s*\{[^}]*overflow-x:\s*auto/s);
+    assert.match(shellSrc, /data-testid="page-tabs-pinned"/);
+    assert.match(shellSrc, /data-testid="page-tabs-scrollable"/);
   });
 });
 
@@ -792,5 +870,38 @@ describe('Goal 6: Runtime asset handling, numeric sliders, syntax error dedup, a
     );
     assert.match(assetPanelSrc, /data-testid="asset-readonly-library-banner"/);
     assert.match(assetPanelSrc, /isReadOnlyLibraryAssetSource/);
+  });
+
+  test('R7-2 unwraps Pack Generate error causes, keeps error hints wrappable, and clears stale asset.open notices', () => {
+    const formatted = formatParameterErrorMessage({
+      code: 'runtime-pack-invalid',
+      expected: 'a valid RuntimePackContent candidate',
+      hint: 'inspect the failed candidate and repair its producer inputs before retrying',
+      detail: {
+        cause: {
+          file: 'assets/solid-housing.pack.ts',
+          line: 14,
+          column: 5,
+          message: 'missing reference source 82b5fe54-072a-5f9e-921d-d38b8b4bb9a5',
+        },
+      },
+    });
+    assert.match(formatted, /runtime-pack-invalid/);
+    assert.match(formatted, /assets\/solid-housing\.pack\.ts:14:5/);
+    assert.match(formatted, /missing reference source 82b5fe54-072a-5f9e-921d-d38b8b4bb9a5/);
+    assert.match(formatted, /a valid RuntimePackContent candidate/);
+
+    const componentsCss = readFileSync(
+      resolve(root, 'packages/view-components/src/styles/components.css'),
+      'utf8',
+    );
+    assert.match(componentsCss, /\.fx-error-notice__hint\s*\{[^}]*overflow-wrap:\s*anywhere[^}]*min-width:\s*0/);
+
+    const errorHostSrc = readFileSync(
+      resolve(root, 'packages/viewer/src/shell/WorkspaceCommandErrorHost.tsx'),
+      'utf8',
+    );
+    assert.match(errorHostSrc, /assetOpenNoticeIds/);
+    assert.match(errorHostSrc, /openRequestPhase === 'failed'/);
   });
 });

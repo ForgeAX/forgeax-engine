@@ -77,7 +77,7 @@
         "apps/hello-multi-uv/scripts/smoke-browser-pipeline.mjs",
         "apps/hello-multi-uv/scripts/smoke-browser-variant.mjs"
       ],
-      "rationale": "engine-gauntlet M3 standard/custom pipeline round 20260724-141143: both browser front-door smokes keep their adaptive PNG decoder, canvas clipping, and Playwright/WebGPU lifecycle inline so an AI user can grep each falsifiable journey in one file. The pipeline smoke is unique where it matters: it installs a user RenderGraph and asserts live standard/custom inversion plus a URP-mapped falsifier; the variant smoke asserts MaterialPassDescriptor shader-variant selection. Revisit if a third hello-multi-uv browser smoke repeats this harness."
+      "rationale": "engine-gauntlet M3 standard/custom pipeline round 20260724-141143: both browser front-door smokes keep their adaptive PNG decoder, canvas clipping, and Playwright/WebGPU lifecycle inline so an AI user can grep each falsifiable journey in one file. The pipeline smoke is unique where it matters: it installs a user RenderGraph and asserts live standard/custom inversion plus a forward-mapped falsifier; the variant smoke asserts MaterialPassDescriptor shader-variant selection. Revisit if a third hello-multi-uv browser smoke repeats this harness."
     },
     {
       "files": [
@@ -197,10 +197,10 @@
     },
     {
       "files": [
-        "apps/hello/hdrp-lighting/scripts/smoke-dawn.mjs",
+        "apps/hello/deferred-lighting/scripts/smoke-dawn.mjs",
         "apps/hello/text/scripts/smoke-dawn.mjs"
       ],
-      "rationale": "feat-20260608-cluster-lighting M7/w27: hello-hdrp-lighting smoke reuses the dawn-node createApp + rAF queue + fake performance.now + readback-via-copyTextureToBuffer boilerplate from hello-text. Per-demo single-file driver per charter F1; the unique surface here is the HDRP installPipeline + 256-light spawn block, not the dawn-node webgpu shim."
+      "rationale": "feat-20260608-cluster-lighting M7/w27: hello-deferred-lighting smoke reuses the dawn-node createApp + rAF queue + fake performance.now + readback-via-copyTextureToBuffer boilerplate from hello-text. Per-demo single-file driver per charter F1; the unique surface here is the deferred installPipeline + 256-light spawn block, not the dawn-node webgpu shim."
     },
     {
       "files": ["apps/hello/text/scripts/smoke-dawn.mjs", "apps/hello/audio/scripts/smoke.mjs"],
@@ -514,7 +514,7 @@
         "apps/learn-render/2.lighting/5.light-casters/src/index.ts",
         "apps/learn-render/2.lighting/6.multiple-lights/src/index.ts"
       ],
-      "rationale": "tweak-20260520-learn-render-2-lighting-4-6: demos 5 and 6 intentionally share the same camera bootstrap, cube roster, and multi-light wiring shape because LearnOpenGL chapter 2.5 feeds directly into 2.6 with texture treatment layered on top. Charter F1 grep-anchor: each demo keeps its full scene recipe inline under its own folder so AI users can grep one example and copy-adapt it without chasing a shared helper."
+      "rationale": "tweak-20260520-learn-render-2-lighting-4-6: demos 5 and 6 intentionally share the same camera bootstrap, cube roster, and multi-light wiring shape because learn-render chapter 2.5 feeds directly into 2.6 with texture treatment layered on top. Charter F1 grep-anchor: each demo keeps its full scene recipe inline under its own folder so AI users can grep one example and copy-adapt it without chasing a shared helper."
     },
     {
       "files": [
@@ -528,7 +528,7 @@
         "apps/learn-render/2.lighting/1.colors/src/index.ts",
         "apps/learn-render/2.lighting/2.basic-lighting/src/index.ts"
       ],
-      "rationale": "post-merge fix for issue #181 (commit 75cd0b73 [ai-write] learn-render align 2.1-2.3 to LO): demos 1.colors and 2.basic-lighting intentionally share the object-cube + lamp-cube + DirectionalLight spawn boilerplate because LearnOpenGL chapter 2.1 feeds directly into 2.2 — 2.2 adds ambient/diffuse/specular Phong split on top of the same scene. Same charter F1 grep-anchor rationale as the existing 5.light-casters <-> 6.multiple-lights + 4.lighting-maps <-> 6.multiple-lights entries above: each tutorial example keeps its full scene recipe inline under its own folder so AI users can grep one example and copy-adapt without chasing a shared helper."
+      "rationale": "post-merge fix for issue #181 (commit 75cd0b73 [ai-write] learn-render align 2.1-2.3 to LO): demos 1.colors and 2.basic-lighting intentionally share the object-cube + lamp-cube + DirectionalLight spawn boilerplate because learn-render chapter 2.1 feeds directly into 2.2 — 2.2 adds ambient/diffuse/specular Phong split on top of the same scene. Same charter F1 grep-anchor rationale as the existing 5.light-casters <-> 6.multiple-lights + 4.lighting-maps <-> 6.multiple-lights entries above: each tutorial example keeps its full scene recipe inline under its own folder so AI users can grep one example and copy-adapt without chasing a shared helper."
     },
     {
       "files": [
@@ -549,7 +549,7 @@
         "apps/learn-render/6.pbr/2.ibl-irradiance/src/index.ts",
         "apps/learn-render/6.pbr/3.ibl-specular/src/index.ts"
       ],
-      "rationale": "feat-20260520-skylight-ibl-cubemap M5: IBL irradiance and specular demos intentionally share the same camera bootstrap, HDR generation, sphere-matrix scene setup, and capture-hook shape. LearnOpenGL chapters 6.2.1 and 6.2.2 are contiguous; the specular demo extends the irradiance one with split-sum (prefilter + BRDF LUT). Charter F1 grep-anchor: each demo keeps its full recipe inline under its own folder so AI users can grep one example and copy-adapt it without chasing a shared helper."
+      "rationale": "feat-20260520-skylight-ibl-cubemap M5: IBL irradiance and specular demos intentionally share the same camera bootstrap, HDR generation, sphere-matrix scene setup, and capture-hook shape. learn-render chapters 6.2.1 and 6.2.2 are contiguous; the specular demo extends the irradiance one with split-sum (prefilter + BRDF LUT). Charter F1 grep-anchor: each demo keeps its full recipe inline under its own folder so AI users can grep one example and copy-adapt it without chasing a shared helper."
     },
     {
       "files": [
@@ -748,14 +748,14 @@
         "apps/learn-render/4.advanced-opengl/1.depth-testing/src/index.ts",
         "apps/learn-render/4.advanced-opengl/4.face-culling/src/index.ts"
       ],
-      "rationale": "pre-existing clone: depth-testing and face-culling demos share the same cube spawn + camera setup boilerplate (34 lines). LearnOpenGL chapter 4.1 and 4.4 use the same scene foundation; charter F1 grep-anchor: each tutorial example keeps its full recipe inline."
+      "rationale": "pre-existing clone: depth-testing and face-culling demos share the same cube spawn + camera setup boilerplate (34 lines). learn-render chapter 4.1 and 4.4 use the same scene foundation; charter F1 grep-anchor: each tutorial example keeps its full recipe inline."
     },
     {
       "files": [
         "packages/shader/src/unlit.wgsl",
         "apps/learn-render/4.advanced-opengl/3.blending/src/alpha-test.wgsl"
       ],
-      "rationale": "pre-existing clone: alpha-test.wgsl is a custom user shader that intentionally mirrors the engine unlit.wgsl structure (vertex output struct + fragment entry point skeleton). LearnOpenGL 4.3 blending/alpha-test extends the unlit model with discard; the structural overlap (38 lines) is the teaching progression, not extractable duplication."
+      "rationale": "pre-existing clone: alpha-test.wgsl is a custom user shader that intentionally mirrors the engine unlit.wgsl structure (vertex output struct + fragment entry point skeleton). learn-render 4.3 blending/alpha-test extends the unlit model with discard; the structural overlap (38 lines) is the teaching progression, not extractable duplication."
     },
     {
       "files": [
@@ -931,7 +931,7 @@
         "apps/learn-render/4.advanced-opengl/1.depth-testing/scripts/smoke-dawn.mjs",
         "apps/learn-render/4.advanced-opengl/2.stencil-testing/scripts/smoke-dawn.mjs"
       ],
-      "rationale": "tweak-20260606-dup-check-whitelist: 4.advanced-opengl/1.depth-testing and 2.stencil-testing smoke drivers share the dawn-node loader + first-person-camera helper + 4-criteria pixel-readback boilerplate. LearnOpenGL chapters 4.1 and 4.2 are contiguous; each example's smoke is self-contained per charter F1 grep-anchor. Same idiom as the existing 2.lighting/* <-> 2.lighting/* whitelist entries above."
+      "rationale": "tweak-20260606-dup-check-whitelist: 4.advanced-opengl/1.depth-testing and 2.stencil-testing smoke drivers share the dawn-node loader + first-person-camera helper + 4-criteria pixel-readback boilerplate. learn-render chapters 4.1 and 4.2 are contiguous; each example's smoke is self-contained per charter F1 grep-anchor. Same idiom as the existing 2.lighting/* <-> 2.lighting/* whitelist entries above."
     },
     {
       "files": [
@@ -987,21 +987,21 @@
         "apps/learn-render/4.advanced-opengl/1.depth-testing/src/index.ts",
         "apps/learn-render/4.advanced-opengl/2.stencil-testing/src/index.ts"
       ],
-      "rationale": "tweak-20260606-dup-check-whitelist: depth-testing and stencil-testing demos intentionally share the same cube spawn + camera setup boilerplate. LearnOpenGL chapter 4.1 feeds directly into 4.2; each tutorial example keeps its full scene recipe inline for charter F1 grep-anchor (single-folder AI consumption). Same idiom as the existing 2.lighting/* <-> 2.lighting/* src/index.ts whitelist entries above."
+      "rationale": "tweak-20260606-dup-check-whitelist: depth-testing and stencil-testing demos intentionally share the same cube spawn + camera setup boilerplate. learn-render chapter 4.1 feeds directly into 4.2; each tutorial example keeps its full scene recipe inline for charter F1 grep-anchor (single-folder AI consumption). Same idiom as the existing 2.lighting/* <-> 2.lighting/* src/index.ts whitelist entries above."
     },
     {
       "files": [
         "apps/learn-render/4.advanced-opengl/2.stencil-testing/src/index.ts",
         "apps/learn-render/4.advanced-opengl/3.blending/src/index.ts"
       ],
-      "rationale": "tweak-20260606-dup-check-whitelist: stencil-testing and blending demos intentionally share the same cube spawn + camera setup boilerplate. LearnOpenGL chapter 4.2 feeds into 4.3; each tutorial example keeps its full scene recipe inline for charter F1 grep-anchor. Same idiom as the existing 2.lighting/* <-> 2.lighting/* src/index.ts whitelist entries above."
+      "rationale": "tweak-20260606-dup-check-whitelist: stencil-testing and blending demos intentionally share the same cube spawn + camera setup boilerplate. learn-render chapter 4.2 feeds into 4.3; each tutorial example keeps its full scene recipe inline for charter F1 grep-anchor. Same idiom as the existing 2.lighting/* <-> 2.lighting/* src/index.ts whitelist entries above."
     },
     {
       "files": [
         "apps/learn-render/4.advanced-opengl/1.depth-testing/src/depth-viz.wgsl",
         "apps/learn-render/4.advanced-opengl/3.blending/src/alpha-test.wgsl"
       ],
-      "rationale": "tweak-20260606-dup-check-whitelist: depth-viz.wgsl and alpha-test.wgsl are custom user shaders that intentionally mirror each other's vertex-output/fragment-entry skeleton. LearnOpenGL chapters 4.1 and 4.3 use separate custom WGSL modules; the structural overlap is the teaching progression, not extractable duplication. Same idiom as the existing unlit.wgsl <-> alpha-test.wgsl whitelist entry above."
+      "rationale": "tweak-20260606-dup-check-whitelist: depth-viz.wgsl and alpha-test.wgsl are custom user shaders that intentionally mirror each other's vertex-output/fragment-entry skeleton. learn-render chapters 4.1 and 4.3 use separate custom WGSL modules; the structural overlap is the teaching progression, not extractable duplication. Same idiom as the existing unlit.wgsl <-> alpha-test.wgsl whitelist entry above."
     },
     {
       "files": [
@@ -1050,7 +1050,7 @@
         "apps/learn-render/4.advanced-opengl/1.depth-testing/src/depth-viz.wgsl",
         "apps/learn-render/5.advanced-lighting/1.advanced-lighting/src/blinn-phong.wgsl"
       ],
-      "rationale": "feat-20260611-learn-render-5-blinn-gamma-normal-parallax M6/t13: depth-viz.wgsl (chapter 4.1 custom depth-visualization shader) and blinn-phong.wgsl (chapter 5.1 custom Blinn-Phong shader) share the WGSL vertex-output struct + fragment-entry-point skeleton (~36 lines: @location attributes, uniform group bindings, @vertex/@fragment entry stubs). LearnOpenGL chapters 4.1 and 5.1 are separate teaching topics; the structural overlap is the engine's WGSL custom-shader idiom (registerMaterialShader signature), not extractable duplication. Same idiom as the existing depth-viz.wgsl <-> alpha-test.wgsl whitelist entry above. Charter F1 grep-anchor: each chapter's WGSL stays self-contained in its demo folder."
+      "rationale": "feat-20260611-learn-render-5-blinn-gamma-normal-parallax M6/t13: depth-viz.wgsl (chapter 4.1 custom depth-visualization shader) and blinn-phong.wgsl (chapter 5.1 custom Blinn-Phong shader) share the WGSL vertex-output struct + fragment-entry-point skeleton (~36 lines: @location attributes, uniform group bindings, @vertex/@fragment entry stubs). learn-render chapters 4.1 and 5.1 are separate teaching topics; the structural overlap is the engine's WGSL custom-shader idiom (registerMaterialShader signature), not extractable duplication. Same idiom as the existing depth-viz.wgsl <-> alpha-test.wgsl whitelist entry above. Charter F1 grep-anchor: each chapter's WGSL stays self-contained in its demo folder."
     },
     {
       "files": [
@@ -1267,7 +1267,7 @@
         "apps/learn-render/4.advanced-opengl/5.framebuffers/src/shaders/edge-detection.wgsl",
         "apps/learn-render/4.advanced-opengl/5.framebuffers/src/shaders/sharpen.wgsl"
       ],
-      "rationale": "feat-20260611-learn-render-5-blinn-gamma-normal-parallax M6/t13 (pre-existing baseline drift, hygiene cleanup): edge-detection.wgsl and sharpen.wgsl in 4.5 framebuffers chapter both implement 3x3 convolution post-process kernels (~31 lines: kernel coefficients, 9-tap sample, accumulator, output). LearnOpenGL chapter 4.5 teaches per-kernel post-process variants; the structural overlap is the kernel-based teaching idiom (each WGSL is a standalone kernel for AI users to grep one file and see the full convolution recipe). Charter F1 grep-anchor: kernel-specific coefficients (edge-detection vs sharpen vs blur) stay inline per file."
+      "rationale": "feat-20260611-learn-render-5-blinn-gamma-normal-parallax M6/t13 (pre-existing baseline drift, hygiene cleanup): edge-detection.wgsl and sharpen.wgsl in 4.5 framebuffers chapter both implement 3x3 convolution post-process kernels (~31 lines: kernel coefficients, 9-tap sample, accumulator, output). learn-render chapter 4.5 teaches per-kernel post-process variants; the structural overlap is the kernel-based teaching idiom (each WGSL is a standalone kernel for AI users to grep one file and see the full convolution recipe). Charter F1 grep-anchor: kernel-specific coefficients (edge-detection vs sharpen vs blur) stay inline per file."
     },
     {
       "files": [
@@ -1582,7 +1582,7 @@
         "apps/learn-render/5.advanced-lighting/6.hdr/scripts/smoke-dawn.mjs",
         "apps/learn-render/5.advanced-lighting/7.bloom/scripts/smoke-dawn.mjs"
       ],
-      "rationale": "feat-20260612-learn-render-5-6-7-hdr-bloom-demos M3/t14: 6.hdr (custom RenderPipeline + rgba16float offscreen + LO exposure tonemap) and 7.bloom (URP default + Camera.bloom field-driven) smoke drivers share the dawn-node loader + mock canvas + texture-decode + N-frame loop boilerplate region. The two demos diverge on the API surface they teach (custom RenderPipeline vs Camera-field opt-in) but share the bootstrap shape; per-demo verdict (6.hdr: perFramePassNames === ['main','postHdr']; 7.bloom: bloom + tonemap pass-name set + Camera.bloom readback) stays inline. Charter F1 grep-anchor: each demo's smoke is self-contained."
+      "rationale": "feat-20260612-learn-render-5-6-7-hdr-bloom-demos M3/t14: 6.hdr (custom RenderPipeline + rgba16float offscreen + LO exposure tonemap) and 7.bloom (forward default + Camera.bloom field-driven) smoke drivers share the dawn-node loader + mock canvas + texture-decode + N-frame loop boilerplate region. The two demos diverge on the API surface they teach (custom RenderPipeline vs Camera-field opt-in) but share the bootstrap shape; per-demo verdict (6.hdr: perFramePassNames === ['main','postHdr']; 7.bloom: bloom + tonemap pass-name set + Camera.bloom readback) stays inline. Charter F1 grep-anchor: each demo's smoke is self-contained."
     },
     {
       "files": [
@@ -1610,7 +1610,7 @@
         "apps/learn-render/5.advanced-lighting/3.3.csm/scripts/smoke-browser.mjs",
         "apps/learn-render/5.advanced-lighting/3.1.shadow-mapping/3.full/scripts/smoke-browser.mjs"
       ],
-      "rationale": "feat-20260621-learn-render-5-3-production-shadow-demos M5: 3.3.csm and 3.1.shadow-mapping/3.full Playwright browser smokes share the vite-spawn + Chrome-WebGPU launch + createRenderPipeline-capture harness (canonical browser-smoke shape from 8.deferred-shading). Charter F1 grep-anchor: each demo's browser smoke is self-contained; per-demo assertion stays inline (3.3.csm additionally asserts the overlay fullscreen post-process pipeline composed on top of URP)."
+      "rationale": "feat-20260621-learn-render-5-3-production-shadow-demos M5: 3.3.csm and 3.1.shadow-mapping/3.full Playwright browser smokes share the vite-spawn + Chrome-WebGPU launch + createRenderPipeline-capture harness (canonical browser-smoke shape from 8.deferred-shading). Charter F1 grep-anchor: each demo's browser smoke is self-contained; per-demo assertion stays inline (3.3.csm additionally asserts the overlay fullscreen post-process pipeline composed on top of the forward path)."
     },
     {
       "files": [

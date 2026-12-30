@@ -230,12 +230,12 @@ export function standardSharedTransmissionDefines(
 /**
  * Define overrides for the lean-input row: the material reads UV0 only and no
  * object basis or object-space position, so the vertex stage neither fetches
- * nor interpolates UV1-7, the flat basis or positionOS. UE sizes TexCoords
- * from the translator's used UV count (HLSLMaterialTranslator.cpp:15704-15716,
- * LocalVertexFactoryCommon.ush:32-33 `TexCoords[(NUM_TEX_COORD_INTERPOLATORS+1)/2]`)
+ * nor interpolates UV1-7, the flat basis or positionOS. sizes TexCoords
+ * from the translator's used UV count (
+ * `TexCoords[(NUM_TEX_COORD_INTERPOLATORS+1)/2]`)
  * and does not interpolate the instance transform under GPU Scene
- * (LocalVertexFactoryCommon.ush:12-15). The Surface row keeps the tangent, as
- * UE keeps TANGENTTOWORLD_INTERPOLATOR_BLOCK (LocalVertexFactoryCommon.ush:19-20),
+ *. The Surface row keeps the tangent, as
+ * keeps TANGENTTOWORLD_INTERPOLATOR_BLOCK,
  * so normal-mapped materials qualify. The shadow caster evaluates coverage
  * only and never reads the tangent frame, so its lean row drops it as well.
  */

@@ -102,17 +102,16 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
       | 'exposure'
       | 'exposureMode'
       | 'compensationEv'
-      | 'rangeEv'
+      | 'minBrightness'
+      | 'maxBrightness'
       | 'rates'
-      | 'whitePoint'
       | 'outputGamma'
       | 'temperature'
       | 'tint'
       | 'colorLut'
-      | 'generatedColorLut'
       | 'colorLutStrength'
       | 'antialias'
-      | 'tsrQuality'
+      | 'temporalUpscalerQuality'
       | 'transparency'
       | 'historyVersion'
       | 'bloom'
@@ -147,16 +146,15 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
     expectTypeOf<Data['exposure']>().toEqualTypeOf<number>();
     expectTypeOf<Data['exposureMode']>().toEqualTypeOf<number>();
     expectTypeOf<Data['compensationEv']>().toEqualTypeOf<number>();
-    expectTypeOf<Data['rangeEv']>().toEqualTypeOf<Float32Array>();
+    expectTypeOf<Data['minBrightness']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['maxBrightness']>().toEqualTypeOf<number>();
     expectTypeOf<Data['rates']>().toEqualTypeOf<Float32Array>();
-    expectTypeOf<Data['whitePoint']>().toEqualTypeOf<number>();
     expectTypeOf<Data['outputGamma']>().toEqualTypeOf<number>();
     expectTypeOf<Data['temperature']>().toEqualTypeOf<number>();
     expectTypeOf<Data['tint']>().toEqualTypeOf<number>();
     expectTypeOf<Data['colorLut']>().toEqualTypeOf<AssetHandle<'texture'>>();
-    expectTypeOf<Data['generatedColorLut']>().toEqualTypeOf<AssetHandle<'gpu-texture'>>();
     expectTypeOf<Data['colorLutStrength']>().toEqualTypeOf<number>();
-    expectTypeOf<Data['tsrQuality']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['temporalUpscalerQuality']>().toEqualTypeOf<number>();
     expectTypeOf<Data['transparency']>().toEqualTypeOf<number>();
     expectTypeOf<Data['historyVersion']>().toEqualTypeOf<number>();
     // feat-20260709 M3: clear-color quartet collapsed into one inline
@@ -215,19 +213,11 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
       | 'normalBias'
       | 'shadowDistance'
       | 'shadowFilter'
-      | 'shadowAngularRadius'
       | 'maxPenumbraTexels'
       | 'staggerCascades'
       | 'staticShadowCache'
       | 'contactShadowLength'
-      | 'shadowMapAspect'
-      | 'shadowCasterChannels'
-      | 'shadowAutoUpdate'
-      | 'shadowRevision'
-      | 'shadowProjection'
-      | 'shadowViewProjection'
       | 'shadowBiasMode'
-      | 'shadowRadius'
       | 'shadowIntensity'
     >();
     expectTypeOf<Data['direction']>().toEqualTypeOf<Float32Array>();
@@ -256,7 +246,7 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
     expectTypeOf<Data['staggerCascades']>().toEqualTypeOf<boolean>();
     expectTypeOf<Data['staticShadowCache']>().toEqualTypeOf<boolean>();
     expectTypeOf<Data['shadowFilter']>().toEqualTypeOf<number>();
-    expectTypeOf<Data['shadowAngularRadius']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['sourceAngle']>().toEqualTypeOf<number>();
     expectTypeOf<Data['contactShadowLength']>().toEqualTypeOf<number>();
     expectTypeOf<Data['maxPenumbraTexels']>().toEqualTypeOf<number>();
   });

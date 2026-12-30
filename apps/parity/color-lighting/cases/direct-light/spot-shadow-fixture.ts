@@ -21,7 +21,7 @@ import {
  * Keeping this adapter here makes the camera/ROI/light authority shared by
  * Dawn and Browser while the current runner remains the execution owner.
  */
-export function asSceneCase(scene: SpotShadowScene, pipeline: 'urp' | 'hdrp'): SceneCase {
+export function asSceneCase(scene: SpotShadowScene, pipeline: 'forward' | 'deferred'): SceneCase {
   return {
     caseId: scene.caseId,
     required: true,
@@ -29,7 +29,7 @@ export function asSceneCase(scene: SpotShadowScene, pipeline: 'urp' | 'hdrp'): S
     pipeline: {
       identity: 'standard',
       engineId: 'forgeax::standard',
-      renderPath: pipeline === 'urp' ? 'forward' : 'deferred',
+      renderPath: pipeline,
     },
     light: {
       authorityId: 'threeR184SquaredWindow',

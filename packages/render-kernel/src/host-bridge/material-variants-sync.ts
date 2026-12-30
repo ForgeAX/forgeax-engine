@@ -1,6 +1,6 @@
 import { VERTEX_DISPLACEMENT_WGSL } from '@forgeax/engine-shader';
 import { RENDER_CORE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-core';
-import { kernelLightWalkOpen } from '@forgeax/engine-shader/kernel-srp';
+import { kernelLightWalkOpen } from '@forgeax/engine-shader/kernel-frame';
 import { type MaterialAsset, type MaterialValue, RenderQueue } from '@forgeax/engine-types';
 import {
   buildForwardDepthPrepassCustomWgsl,
@@ -284,7 +284,7 @@ const TRIPLANAR_FS_WGSL = /* wgsl */ `
     ao = mix(1.0, _tp_occ, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
   }
   if (u_mat.extra[0].w > 0.5) {
-    // UE 5.8 WorldAlignedNormal (Whiteout triplanar normal blending): preserves geom_n identity for flat normals.
+    // WorldAlignedNormal (Whiteout triplanar normal blending): preserves geom_n identity for flat normals.
     let _tp_ns = u_mat.normal_extra.xy;
     let _tp_nx_xy = (textureSample(t_normal, s_albedo, _tp_pos.zy).xy * 2.0 - vec2<f32>(1.0)) * _tp_ns;
     let _tp_ny_xy = (textureSample(t_normal, s_albedo, _tp_pos.xz).xy * 2.0 - vec2<f32>(1.0)) * _tp_ns;

@@ -8,7 +8,7 @@ import {
 } from '@forgeax/engine-pack';
 import type { KernelSceneSource } from '@forgeax/engine-render-kernel';
 import { Materials } from '@forgeax/engine-render-kernel';
-import type { ClusterLodAssetTables } from '@forgeax/engine-shader/kernel-srp';
+import type { ClusterLodAssetTables } from '@forgeax/engine-shader/kernel-frame';
 import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import {

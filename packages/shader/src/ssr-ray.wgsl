@@ -98,7 +98,7 @@ fn ssrMarch(
   let projection = view.temporalProjection;
   let start = startClip.xyz / startClip.w;
   let distance = linearizeViewDepth(start.z, projection);
-  // UE extends the projected ray to the viewport edge. Here the authored
+  // extends the projected ray to the viewport edge. Here the authored
   // world-space maximum also bounds that extension.
   let travel = view.ssrParams.x;
   let delta = view.worldViewProj * vec4f(direction * travel, 0.0);
@@ -142,7 +142,7 @@ fn ssrMarchUv(position: vec3f) -> vec2f {
 }
 
 // The coarse depth-pyramid bound of the cell a sample falls in. Mirror rays read
-// level 0 (two-pixel cells); rough rays climb with distance as in UE's SSR.
+// level 0 (two-pixel cells); rough rays climb with distance as in SSR.
 fn ssrCoarseZ(pyramid: texture_2d<f32>, view: View, march: SsrMarch, uv: vec2f, index: u32, size: vec2u) -> f32 {
   let level = min(march.lastLevel, u32(f32(index / 2u) * march.increment + 0.5));
   let cell = depthPyramidViewportCell(uv, pyramid, level, size);
@@ -242,8 +242,9 @@ fn traceSsrRay(
   let miss = SsrRayHit(vec2f(0.0), 0.0, false);
   let march = ssrMarch(pyramid, view, size, origin, direction, roughness, stepCount);
   if (!march.valid) { return miss; }
-  var previous = select(0.0, max(0.0, march.offset), receiverInDepth);
-  var inFront = true;
+  let startT = max(0.0, march.offset);
+  var previous = select(0.0, startT, receiverInDepth);
+  var inFront = !receiverInDepth;
   var candFront = 0.0;
   var candBehind = 0.0;
   var foundCand = false;
@@ -254,14 +255,15 @@ fn traceSsrRay(
     let uv = ssrMarchUv(position);
     let coarse = ssrCoarseZ(pyramid, view, march, uv, index, size);
     let behindCoarse = coarse > 0.0 && position.z < coarse;
+    let inFrontCoarse = coarse <= 0.0 || position.z > coarse;
     let crossed = behindCoarse && inFront && !receiverInDepth;
-    inFront = !behindCoarse;
-    if (crossed || (coarse > 0.0 && ssrWithinThickness(position.z - coarse, march.tolerance))) {
+    if (crossed || (inFront && coarse > 0.0 && ssrWithinThickness(position.z - coarse, march.tolerance))) {
       candFront = previous;
       candBehind = t;
       foundCand = true;
       break;
     }
+    inFront = select(inFront || inFrontCoarse, !behindCoarse, !receiverInDepth);
     previous = t;
   }
   if (!foundCand) { return miss; }
@@ -289,7 +291,10 @@ fn traceSsrRay(
   let cellDepth = select(ssrPyramidRayCellDepth(pyramid, view, march, upper, size), 0.0, receiverInDepth);
   if (fine > 0.0 && end.z < fine && ssrBehindWithinThickness(view, begin, end, fine, cellDepth)) {
     let beginGap = begin.z - ssrPyramidFineZ(pyramid, view, ssrMarchUv(begin), size);
-    return ssrMarchHit(march, mix(lower, upper, ssrCrossingFraction(beginGap, end.z - fine)));
+    let hitT = mix(lower, upper, ssrCrossingFraction(beginGap, end.z - fine));
+    if (!receiverInDepth || (beginGap > 0.0 && hitT > startT)) {
+      return ssrMarchHit(march, hitT);
+    }
   }
   return miss;
 }
@@ -309,9 +314,15 @@ fn traceSsrRayAtDepth(
   let stepPixels = length(march.step.xy * vec2f(size));
   let stepBoundLevel = min(march.lastLevel, max(1u, u32(ceil(log2(max(2.0, stepPixels)))) - 1u));
   let crossingSubSteps = u32(clamp(ceil(stepPixels / 4.0), 1.0, 8.0));
-  var previous = select(0.0, max(0.0, march.offset), receiverInDepth);
+  let startT = max(0.0, march.offset);
+  var previous = select(0.0, startT, receiverInDepth);
   var prevZ = (march.start + march.step * previous).z;
   var inFront = true;
+  // An opaque receiver starts on the traced depth surface. Do not arm a
+  // thickness crossing until a stepped sample or substep has moved strictly in
+  // front of depth (or into empty sky), preventing zero-advance and discrete
+  // staircase self-hits while preserving sub-step contact hits ahead of it.
+  var seenInFront = !receiverInDepth;
   var lastGap = 0.0;
   var index = 0u;
   var mode = 0u;
@@ -327,6 +338,7 @@ fn traceSsrRayAtDepth(
   var candIndex = 0u;
   var candPos = vec3f(0.0);
   var candLastGap = 0.0;
+  var candInFront = false;
   var guard = 0u;
   let maxIters = stepCount * (1u + 8u + SSR_REFINE_STEPS + 1u);
   while (guard < maxIters) {
@@ -341,17 +353,21 @@ fn traceSsrRayAtDepth(
       let sample = ssrSceneFineZ(depth, uv, size);
       let behindCoarse = coarse > 0.0 && position.z < coarse;
       let behindSample = sample > 0.0 && position.z < sample;
+      let inFrontStep = (coarse <= 0.0 || position.z > coarse) && (sample <= 0.0 || position.z > sample);
       let crossed = !receiverInDepth && inFront && (behindCoarse || behindSample);
       inFront = !(behindCoarse || behindSample);
       let hasCand = crossed ||
-        (coarse > 0.0 && ssrWithinThickness(position.z - coarse, march.tolerance)) ||
-        (sample > 0.0 && ssrWithinThickness(position.z - sample, march.tolerance));
+        (seenInFront && (
+          (coarse > 0.0 && ssrWithinThickness(position.z - coarse, march.tolerance)) ||
+          (sample > 0.0 && ssrWithinThickness(position.z - sample, march.tolerance))
+        ));
       candPrev = previous;
       candT = t;
       candCoarse = coarse;
       candIndex = index;
       candPos = position;
       candLastGap = lastGap;
+      candInFront = inFrontStep;
       if (hasCand) {
         if (!receiverInDepth && crossingSubSteps > 1u) {
           // Scan forward across the coarse step so a foreground silhouette
@@ -366,17 +382,23 @@ fn traceSsrRayAtDepth(
           refineStep = 0u;
           mode = 2u;
         }
-      } else if (!receiverInDepth || roughness < 0.1) {
+      } else if (!receiverInDepth || roughness < 0.1 || !seenInFront) {
         // A furthest HZB cell containing sky or a deep backdrop has a deep bound
         // and cannot conservatively skip foreground objects; mirror/water rays
         // probe quarter-substeps directly when the coarse step spans several pixels.
+        // Opaque rays that have not yet left the receiver depth also scan
+        // substeps so contact geometry inside the first step can still be found
+        // once a substep emerges in front of depth.
         if (stepPixels > 4.0) {
           subStep = 1u;
           subCount = 4u;
           subFromHit = false;
           mode = 1u;
+        } else if (inFrontStep) {
+          seenInFront = true;
         }
       } else {
+        if (inFrontStep) { seenInFront = true; }
         let midUv = ssrMarchUv(march.start + march.step * (0.5 * (previous + t)));
         let boundCell = depthPyramidViewportCell(midUv, pyramid, stepBoundLevel, size);
         let stepBound = projectViewDepth(
@@ -397,8 +419,9 @@ fn traceSsrRayAtDepth(
       let invSub = 1.0 / f32(subCount);
       let q = mix(candPrev, candT, f32(subStep) * invSub);
       let p = march.start + march.step * q;
-      let s = select(0.0, ssrSceneFineZ(depth, ssrMarchUv(p), size), p.z > 0.0 && p.z <= 1.0);
-      let subHit = s > 0.0 && select(
+      let inBounds = p.z > 0.0 && p.z <= 1.0;
+      let s = select(0.0, ssrSceneFineZ(depth, ssrMarchUv(p), size), inBounds);
+      let subHit = seenInFront && s > 0.0 && select(
         p.z < s,
         ssrWithinThickness(p.z - s, march.tolerance),
         receiverInDepth,
@@ -408,17 +431,23 @@ fn traceSsrRayAtDepth(
         behind = q;
         refineStep = 0u;
         mode = 2u;
-      } else if (subStep + 1u >= subCount) {
-        if (subFromHit) {
-          front = mix(candPrev, candT, f32(subCount - 1u) * invSub);
-          behind = candT;
-          refineStep = 0u;
-          mode = 2u;
-        } else {
-          mode = 0u;
-        }
       } else {
-        subStep += 1u;
+        if (inBounds && (s <= 0.0 || p.z > s)) {
+          seenInFront = true;
+        }
+        if (subStep + 1u >= subCount) {
+          if (subFromHit) {
+            front = mix(candPrev, candT, f32(subCount - 1u) * invSub);
+            behind = candT;
+            refineStep = 0u;
+            mode = 2u;
+          } else {
+            if (candInFront) { seenInFront = true; }
+            mode = 0u;
+          }
+        } else {
+          subStep += 1u;
+        }
       }
     } else {
       let middle = 0.5 * (front + behind);
@@ -433,15 +462,20 @@ fn traceSsrRayAtDepth(
         let pixelDepth = select(ssrSceneRayPixelDepth(view, march, behind, size), 0.0, receiverInDepth);
         if (endFine > 0.0 && end.z < endFine && ssrBehindWithinThickness(view, begin, end, endFine, pixelDepth)) {
           let beginGap = begin.z - ssrSceneFineZ(depth, ssrMarchUv(begin), size);
-          return ssrMarchHit(march, mix(front, behind, ssrCrossingFraction(beginGap, end.z - endFine)));
+          let hitT = mix(front, behind, ssrCrossingFraction(beginGap, end.z - endFine));
+          if (!receiverInDepth || (beginGap > 0.0 && hitT > startT)) {
+            return ssrMarchHit(march, hitT);
+          }
         }
         // No full-resolution crossing in this step: keep the coarse crossing the
         // hierarchy alone would report only if the resolved texel still holds
         // geometry (not cleared sky) and passes the same thickness test.
-        if (candCoarse > 0.0 && ssrWithinThickness(candPos.z - candCoarse, march.tolerance)) {
+        if (candCoarse > 0.0 && ssrWithinThickness(candPos.z - candCoarse, march.tolerance) &&
+            (!receiverInDepth || (candIndex > 0u && candLastGap > 0.0))) {
           let coarseT = f32(candIndex) + ssrCrossingFraction(candLastGap, candPos.z - candCoarse) + march.offset;
           let coarsePos = march.start + march.step * coarseT;
-          if (ssrSceneFineZ(depth, ssrMarchUv(coarsePos), size) > 0.0 &&
+          if ((!receiverInDepth || coarseT > startT) &&
+              ssrSceneFineZ(depth, ssrMarchUv(coarsePos), size) > 0.0 &&
               ssrBehindWithinThickness(view, march.start + march.step * candPrev, candPos, candCoarse, 0.0)) {
             return ssrMarchHit(march, coarseT);
           }
@@ -466,9 +500,11 @@ fn traceSsrRayAtRawDepth(
   let stepPixels = length(march.step.xy * vec2f(size));
   let stepBoundLevel = min(march.lastLevel, max(1u, u32(ceil(log2(max(2.0, stepPixels)))) - 1u));
   let crossingSubSteps = u32(clamp(ceil(stepPixels / 4.0), 1.0, 8.0));
-  var previous = select(0.0, max(0.0, march.offset), receiverInDepth);
+  let startT = max(0.0, march.offset);
+  var previous = select(0.0, startT, receiverInDepth);
   var prevZ = (march.start + march.step * previous).z;
   var inFront = true;
+  var seenInFront = !receiverInDepth;
   var lastGap = 0.0;
   var index = 0u;
   var mode = 0u;
@@ -484,6 +520,7 @@ fn traceSsrRayAtRawDepth(
   var candIndex = 0u;
   var candPos = vec3f(0.0);
   var candLastGap = 0.0;
+  var candInFront = false;
   var guard = 0u;
   let maxIters = stepCount * (1u + 8u + SSR_REFINE_STEPS + 1u);
   while (guard < maxIters) {
@@ -498,17 +535,21 @@ fn traceSsrRayAtRawDepth(
       let sample = ssrSceneFineRawZ(rawDepth, uv, size);
       let behindCoarse = coarse > 0.0 && position.z < coarse;
       let behindSample = sample > 0.0 && position.z < sample;
+      let inFrontStep = (coarse <= 0.0 || position.z > coarse) && (sample <= 0.0 || position.z > sample);
       let crossed = !receiverInDepth && inFront && (behindCoarse || behindSample);
       inFront = !(behindCoarse || behindSample);
       let hasCand = crossed ||
-        (coarse > 0.0 && ssrWithinThickness(position.z - coarse, march.tolerance)) ||
-        (sample > 0.0 && ssrWithinThickness(position.z - sample, march.tolerance));
+        (seenInFront && (
+          (coarse > 0.0 && ssrWithinThickness(position.z - coarse, march.tolerance)) ||
+          (sample > 0.0 && ssrWithinThickness(position.z - sample, march.tolerance))
+        ));
       candPrev = previous;
       candT = t;
       candCoarse = coarse;
       candIndex = index;
       candPos = position;
       candLastGap = lastGap;
+      candInFront = inFrontStep;
       if (hasCand) {
         if (!receiverInDepth && crossingSubSteps > 1u) {
           subStep = 1u;
@@ -521,14 +562,17 @@ fn traceSsrRayAtRawDepth(
           refineStep = 0u;
           mode = 2u;
         }
-      } else if (!receiverInDepth || roughness < 0.1) {
+      } else if (!receiverInDepth || roughness < 0.1 || !seenInFront) {
         if (stepPixels > 4.0) {
           subStep = 1u;
           subCount = 4u;
           subFromHit = false;
           mode = 1u;
+        } else if (inFrontStep) {
+          seenInFront = true;
         }
       } else {
+        if (inFrontStep) { seenInFront = true; }
         let midUv = ssrMarchUv(march.start + march.step * (0.5 * (previous + t)));
         let boundCell = depthPyramidViewportCell(midUv, pyramid, stepBoundLevel, size);
         let stepBound = projectViewDepth(
@@ -549,8 +593,9 @@ fn traceSsrRayAtRawDepth(
       let invSub = 1.0 / f32(subCount);
       let q = mix(candPrev, candT, f32(subStep) * invSub);
       let p = march.start + march.step * q;
-      let s = select(0.0, ssrSceneFineRawZ(rawDepth, ssrMarchUv(p), size), p.z > 0.0 && p.z <= 1.0);
-      let subHit = s > 0.0 && select(
+      let inBounds = p.z > 0.0 && p.z <= 1.0;
+      let s = select(0.0, ssrSceneFineRawZ(rawDepth, ssrMarchUv(p), size), inBounds);
+      let subHit = seenInFront && s > 0.0 && select(
         p.z < s,
         ssrWithinThickness(p.z - s, march.tolerance),
         receiverInDepth,
@@ -560,17 +605,23 @@ fn traceSsrRayAtRawDepth(
         behind = q;
         refineStep = 0u;
         mode = 2u;
-      } else if (subStep + 1u >= subCount) {
-        if (subFromHit) {
-          front = mix(candPrev, candT, f32(subCount - 1u) * invSub);
-          behind = candT;
-          refineStep = 0u;
-          mode = 2u;
-        } else {
-          mode = 0u;
-        }
       } else {
-        subStep += 1u;
+        if (inBounds && (s <= 0.0 || p.z > s)) {
+          seenInFront = true;
+        }
+        if (subStep + 1u >= subCount) {
+          if (subFromHit) {
+            front = mix(candPrev, candT, f32(subCount - 1u) * invSub);
+            behind = candT;
+            refineStep = 0u;
+            mode = 2u;
+          } else {
+            if (candInFront) { seenInFront = true; }
+            mode = 0u;
+          }
+        } else {
+          subStep += 1u;
+        }
       }
     } else {
       let middle = 0.5 * (front + behind);
@@ -585,12 +636,17 @@ fn traceSsrRayAtRawDepth(
         let pixelDepth = select(ssrSceneRayPixelDepth(view, march, behind, size), 0.0, receiverInDepth);
         if (endFine > 0.0 && end.z < endFine && ssrBehindWithinThickness(view, begin, end, endFine, pixelDepth)) {
           let beginGap = begin.z - ssrSceneFineRawZ(rawDepth, ssrMarchUv(begin), size);
-          return ssrMarchHit(march, mix(front, behind, ssrCrossingFraction(beginGap, end.z - endFine)));
+          let hitT = mix(front, behind, ssrCrossingFraction(beginGap, end.z - endFine));
+          if (!receiverInDepth || (beginGap > 0.0 && hitT > startT)) {
+            return ssrMarchHit(march, hitT);
+          }
         }
-        if (candCoarse > 0.0 && ssrWithinThickness(candPos.z - candCoarse, march.tolerance)) {
+        if (candCoarse > 0.0 && ssrWithinThickness(candPos.z - candCoarse, march.tolerance) &&
+            (!receiverInDepth || (candIndex > 0u && candLastGap > 0.0))) {
           let coarseT = f32(candIndex) + ssrCrossingFraction(candLastGap, candPos.z - candCoarse) + march.offset;
           let coarsePos = march.start + march.step * coarseT;
-          if (ssrSceneFineRawZ(rawDepth, ssrMarchUv(coarsePos), size) > 0.0 &&
+          if ((!receiverInDepth || coarseT > startT) &&
+              ssrSceneFineRawZ(rawDepth, ssrMarchUv(coarsePos), size) > 0.0 &&
               ssrBehindWithinThickness(view, march.start + march.step * candPrev, candPos, candCoarse, 0.0)) {
             return ssrMarchHit(march, coarseT);
           }

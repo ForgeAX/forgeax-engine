@@ -13,6 +13,7 @@ import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/eng
 import { buildKernelCompatOptions } from '@forgeax/engine-runtime/internal/renderer-host';
 import type { AssetDecoderContributionRef } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { createLocalRenderProfiler } from './profile/local-render-profiler';
 import { createRenderFeatureHost, type RenderFeatureHost } from './renderer-plugin';
 import { pickViewportHitEntity } from './viewport-hit-picker';
 
@@ -39,6 +40,11 @@ export async function constructKernelBrowserRendererHost(
   >['targetCapabilities'],
 ): Promise<Result<KernelCompatBrowserRendererHost, EngineEnvironmentError>> {
   try {
+    const localRenderProfiler = createLocalRenderProfiler(rendererOpts.profiler);
+    const observedDevice =
+      localRenderProfiler === undefined
+        ? gpuDeviceObserver
+        : localRenderProfiler.wrapDeviceObserver(gpuDeviceObserver);
     const compat = await createKernelCompatRenderer(canvas, {
       ...(water === undefined ? {} : { water }),
       ...buildKernelCompatOptions(canvas, rendererOpts, bundler),
@@ -46,7 +52,7 @@ export async function constructKernelBrowserRendererHost(
       ...(assetDecoderContributions === undefined ? {} : { assetDecoderContributions }),
       ...(renderPlugins === undefined ? {} : { renderPlugins }),
       ...(targetCapabilities === undefined ? {} : { targetCapabilities }),
-      ...(gpuDeviceObserver === undefined ? {} : { gpuDeviceObserver }),
+      ...(observedDevice === undefined ? {} : { gpuDeviceObserver: observedDevice }),
       pickViewportHit: pickViewportHitEntity,
     });
     if (!compat.ok) {
@@ -59,7 +65,8 @@ export async function constructKernelBrowserRendererHost(
     }
     const { renderer, debugDrawHost, featureHost, assets: hostAssets } = compat.value;
     return ok({
-      renderer,
+      renderer:
+        localRenderProfiler === undefined ? renderer : localRenderProfiler.wrapRenderer(renderer),
       debugDrawHost: debugDrawHost as unknown as RendererHostAssembly['debugDrawHost'],
       featureHost: createRenderFeatureHost(
         featureHost as unknown as RendererHostAssembly['featureHost'],

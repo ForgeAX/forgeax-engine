@@ -129,7 +129,7 @@ fn fs_main(input : LightShaftsOutput) -> @location(0) vec4<f32> {
   let mask = filteredMask(input.uv);
   return vec4<f32>(max(mask, edgeMask), 1.0, 1.0, 1.0);
 #else
-  // LightShaftShader.usf samples both deferred scene textures with PointClamp.
+  // samples both deferred scene textures with PointClamp.
   // Keep the depth test tied to the exact radiance sample at occluder edges.
   let size = vec2<i32>(textureDimensions(sceneColor));
   let pixel = clamp(vec2<i32>(input.uv * vec2<f32>(size)), vec2<i32>(0), size - 1);
@@ -211,7 +211,7 @@ fn fs_main(input : LightShaftsOutput) -> @location(0) vec4<f32> {
 fn fs_main(input : LightShaftsOutput) -> @location(0) vec4<f32> {
   let uv = clamp(input.uv, params.invAspectAndUvMin.zw, params.uvMaxAndDepth.xy);
   let shaftExposed = max(textureSampleLevel(sourceTex, linearSampler, uv, 0.0).rgb, vec3<f32>(0.0));
-  // Apply BloomTint in the final composite pass (UE 5.9 ApplyLightShaftsPixelMain)
+  // Apply BloomTint in the final composite pass (ApplyLightShaftsPixelMain)
   // to preserve rg11b10ufloat precision across the radial blur chain.
   let contribution = min((shaftExposed * params.bloomTintAndThreshold.rgb) / effectiveExposure(), vec3<f32>(65504.0));
   return vec4<f32>(contribution, 1.0);

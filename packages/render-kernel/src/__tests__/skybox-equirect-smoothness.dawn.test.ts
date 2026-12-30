@@ -17,7 +17,7 @@ import {
   kernelMat4Multiply,
   kernelMat4Perspective,
   packBackgroundCubeUniform,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import { KernelEnvSync, KernelStandardSceneRenderer } from '../index.js';

@@ -109,7 +109,7 @@ function alphaShadowEvidence(shadowAttachment: ReplayReadbackResult, reverse: bo
   };
 }
 
-// TSR on Deferred is the reported path: hashed coverage must resolve under
+// TemporalUpscaler on Deferred is the reported path: hashed coverage must resolve under
 // either temporal filter, not only TAA.
 const CASES = [
   { kind: 'standard', taaRenderPath: 'forward', temporal: 'taa' },
@@ -117,13 +117,13 @@ const CASES = [
   { kind: 'skin', taaRenderPath: 'forward', temporal: 'taa' },
   { kind: 'standard', taaRenderPath: 'deferred', temporal: 'taa' },
   { kind: 'skin', taaRenderPath: 'deferred', temporal: 'taa' },
-  { kind: 'standard', taaRenderPath: 'deferred', temporal: 'tsr' },
+  { kind: 'standard', taaRenderPath: 'deferred', temporal: 'temporal-upscaler' },
 ] as const;
 
 const nativeDevices = observeNativeDeviceRequests();
 afterAll(() => {
   try {
-    // The five TAA cases stay within 12 devices; the TSR case adds its
+    // The five TAA cases stay within 12 devices; the TemporalUpscaler case adds its
     // renderer and replay device.
     nativeDevices.assertMaximum(14);
   } finally {
@@ -162,7 +162,7 @@ it.each(
   );
   if (!constructed.ok) throw new Error(JSON.stringify(constructed.error));
   const host = constructed.value;
-  const directory = `artifacts/alpha-hash/${kind}${taaRenderPath === 'deferred' ? `-${temporal}-deferred` : temporal === 'tsr' ? '-tsr' : ''}`;
+  const directory = `artifacts/alpha-hash/${kind}${taaRenderPath === 'deferred' ? `-${temporal}-deferred` : temporal === 'temporal-upscaler' ? '-temporal-upscaler' : ''}`;
   mkdirSync(directory, { recursive: true });
   try {
     const evidence = await verifyAlphaHash(host.renderer, host.assets, {

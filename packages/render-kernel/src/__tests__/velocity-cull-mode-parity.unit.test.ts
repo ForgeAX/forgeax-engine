@@ -1,13 +1,13 @@
 import {
-  assembleVelocityDrawItem,
-  resolveMaterialVelocityCullMode,
-} from '@forgeax/engine-shader/kernel-srp';
-import {
   SCENE_VELOCITY_MASKED_WGSL,
   SCENE_VELOCITY_SKINNED_UNIFORM_WGSL,
   SCENE_VELOCITY_SKINNED_WGSL,
   SCENE_VELOCITY_WRITER_WGSL,
-} from '@forgeax/engine-shader/srp-scene-velocity';
+} from '@forgeax/engine-shader/feature-scene-velocity';
+import {
+  assembleVelocityDrawItem,
+  resolveMaterialVelocityCullMode,
+} from '@forgeax/engine-shader/kernel-frame';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import '../index.js';

@@ -46,7 +46,7 @@ describe('feature byte zero-leak auditor', () => {
       ],
       {
         target: 'browser',
-        forbiddenFeatures: ['ssao', 'gtao', 'ssr', 'lumen-hwrt', 'water'],
+        forbiddenFeatures: ['ssao', 'gtao', 'ssr', 'dynamic-gi', 'water'],
       },
     );
     expect(report.ok).toBe(true);
@@ -64,7 +64,7 @@ describe('feature byte zero-leak auditor', () => {
           path: 'assets/leaked-abcdef12.js',
           bytes: 12_345,
           content:
-            'const wgsl = "struct SsaoUniform { radius: f32 };"; const p = "forgeax.render.lumen-hwrt";',
+            'const wgsl = "struct SsaoUniform { radius: f32 };"; const p = "forgeax.render.dynamic-gi";',
         },
       ],
       [
@@ -73,14 +73,14 @@ describe('feature byte zero-leak auditor', () => {
       ],
       {
         target: 'browser',
-        forbiddenFeatures: ['ssao', 'lumen-hwrt', 'bloom'],
+        forbiddenFeatures: ['ssao', 'dynamic-gi', 'bloom'],
       },
     );
     expect(report.ok).toBe(false);
     expect(report.forbiddenViolations).toHaveLength(2);
     expect(report.forbiddenViolations[0]).toContain('ssao');
     expect(report.forbiddenViolations[0]).toContain('12345 B');
-    expect(report.forbiddenViolations[1]).toContain('lumen-hwrt');
+    expect(report.forbiddenViolations[1]).toContain('dynamic-gi');
   });
 
   it('flags missing WebGL2 or WebGPU WASM peer in browser builds', () => {

@@ -1,3 +1,4 @@
+import { composeWgslModules } from '@forgeax/engine-shader';
 import { RENDER_CORE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-core';
 import type {
   UiGpuDataTexture,
@@ -713,11 +714,9 @@ export async function createUiCompositor(options: {
   readonly createShaderModule: (device: GPUDevice, source: string) => Promise<GPUShaderModule>;
   readonly retire: UiRetire;
 }): Promise<UiCompositorHandle> {
+  const uiCompSource = composeWgslModules([options.gamutWgsl, RAW_UI_COMP_SOURCE]);
   let device = options.device,
-    module = await options.createShaderModule(
-      device,
-      RAW_UI_COMP_SOURCE.replace('__FX_RTPL_0__', options.gamutWgsl ?? ''),
-    );
+    module = await options.createShaderModule(device, uiCompSource);
   const raster =
     options.source.kind === 'sparse-strips'
       ? await createGpuUiRaster({
@@ -927,10 +926,7 @@ export async function createUiCompositor(options: {
       return generation;
     },
     async recover(nextDevice: GPUDevice): Promise<void> {
-      const nextModule = await options.createShaderModule(
-        nextDevice,
-        RAW_UI_COMP_SOURCE.replace('__FX_RTPL_0__', options.gamutWgsl ?? ''),
-      );
+      const nextModule = await options.createShaderModule(nextDevice, uiCompSource);
       if (disposed) return;
       preparedFrame = undefined;
       generation = 0;

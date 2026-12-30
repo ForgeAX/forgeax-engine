@@ -1,8 +1,8 @@
 #define_import_path forgeax_view::volume_scatter_temporal_3d
-// UE 5.9 VolumetricFog LightScatteringCS equivalent:
+// VolumetricFog LightScatteringCS equivalent:
 // Evaluates directional (CSM/VSM + Cloud Shadow Beer map + Atmosphere transmittance + LF Atlas),
 // shadowed primary & local Point/Spot lights (Spot 2D-array + Point cube-array + Projector + LF Atlas),
-// SkyLight ambient + live Lumen 2-Band RGB SH 3D Translucency Volume GI, and 3D temporal reprojection.
+// SkyLight ambient + live DynamicGi 2-Band RGB SH 3D Translucency Volume GI, and 3D temporal reprojection.
 // Sampled textures = 12/16 (with Point cube-array) / 11/16 (without), SSBOs = 2 (+3 VSM = 5 <= 8).
 
 struct VolumeShadowArrayParams {
@@ -64,8 +64,8 @@ const DIRECT_LIGHT_TILE_MASK : u32 = 0x3fffffffu;
 @group(0) @binding(15) var<uniform> cluster_uniform : ClusterUniform;
 @group(0) @binding(16) var<uniform> shadow_params : VolumeShadowArrayParams;
 @group(0) @binding(17) var<storage, read> lightFunctionInfoBuffer : array<LightFunctionAtlasLightInfo>;
-@group(0) @binding(18) var t_lumen_translucency_gi0 : texture_3d<f32>;
-@group(0) @binding(24) var t_lumen_translucency_gi1 : texture_3d<f32>;
+@group(0) @binding(18) var t_dynamic_gi_translucency_gi0 : texture_3d<f32>;
+@group(0) @binding(24) var t_dynamic_gi_translucency_gi1 : texture_3d<f32>;
 @group(0) @binding(25) var t_scene_depth : texture_depth_2d;
 #ifdef VOLUME_POINT_SHADOW
 @group(0) @binding(19) var pointShadowMap : texture_depth_cube_array;
@@ -132,7 +132,7 @@ fn vol_halton(index_in : u32, base : u32) -> f32 {
   return result;
 }
 
-// UE 5.9.0 VolumetricFog.cpp:274 VolumetricFogTemporalRandom(FrameNumber):
+// VolumetricFogTemporalRandom(FrameNumber):
 // Grid-uniform Halton(2, 3, 5) sub-froxel jitter so temporal supersampling integrates
 // smoothly without injecting per-froxel spatial noise into the 3x3 neighborhood.
 fn vol_subfroxel_offset(frame_idx : u32, sample_idx : u32) -> vec3<f32> {
@@ -140,7 +140,7 @@ fn vol_subfroxel_offset(frame_idx : u32, sample_idx : u32) -> vec3<f32> {
   return vec3<f32>(vol_halton(n, 2u), vol_halton(n, 3u), vol_halton(n, 5u));
 }
 
-// Conservative 4-corner scene depth check (UE ConservativeDepthTexture culling):
+// Conservative 4-corner scene depth check (ConservativeDepthTexture culling):
 // returns the furthest linear opaque depth visible inside the froxel's XY screen footprint.
 fn vol_froxel_max_visible_depth(id_xy : vec2<u32>, dims_xy : vec2<u32>) -> f32 {
   let d_dims = textureDimensions(t_scene_depth, 0);
@@ -163,7 +163,7 @@ fn vol_froxel_max_visible_depth(id_xy : vec2<u32>, dims_xy : vec2<u32>) -> f32 {
   return select(vol_dev_z_to_linear(min_dev_z), 1e30, min_dev_z <= 1e-6);
 }
 
-// UE 5.9.0 FroxelGrid.ush:44 ApplyFroxelGridDepthConstraintsToOffset:
+// ApplyFroxelGridDepthConstraintsToOffset:
 // pulls jittered Z forward of nearby opaque geometry so samples do not fall behind walls/floors.
 fn vol_apply_depth_constraint(uv : vec2<f32>, sample_vz : f32, vz0 : f32, vz1 : f32) -> f32 {
   let d_dims = textureDimensions(t_scene_depth, 0);
@@ -356,38 +356,38 @@ fn evaluate_volume_light_function(world_position : vec3<f32>, lf_index : u32) ->
   );
 }
 
-struct LumenVolumetricShSample {
+struct DynamicGiVolumetricShSample {
   sh_r : vec4<f32>,
   sh_g : vec4<f32>,
   sh_b : vec4<f32>,
   coverage : f32,
 };
 
-// UE 5.9.0 VolumetricFog.usf:1032-1039 & LumenTranslucencyVolumeShared.ush:40-58:
+// &:
 // Hardware-trilinear dual 3D texture lookup hoisted ONCE per froxel outside the owner loop.
-fn sample_lumen_translucency_sh_3d(
+fn sample_dynamic_gi_translucency_sh_3d(
   screen_uv : vec2<f32>,
   world_position : vec3<f32>,
-) -> LumenVolumetricShSample {
-  let gi_dims = textureDimensions(t_lumen_translucency_gi0);
+) -> DynamicGiVolumetricShSample {
+  let gi_dims = textureDimensions(t_dynamic_gi_translucency_gi0);
   if (gi_dims.z <= 1u) {
-    return LumenVolumetricShSample(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
+    return DynamicGiVolumetricShSample(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
   }
   let view_z = camera_view_depth(world_position);
-  // Matches UE GetTranslucencyGridZParams (dynamic zScale in shadow_params.pointMeta.w, fallback 32 / log2(81)).
+  // Matches GetTranslucencyGridZParams (dynamic zScale in shadow_params.pointMeta.w, fallback 32 / log2(81)).
   let default_z_scale = f32(gi_dims.z) / log2(81.0);
   let dyn_z_scale = shadow_params.pointMeta.w;
   let z_scale = select(default_z_scale, dyn_z_scale, dyn_z_scale > 0.5 && dyn_z_scale < 64.0);
   let z_slice = log2(max(view_z, 0.0) + 1.0) * z_scale;
   let norm_z = z_slice / f32(gi_dims.z);
   if (norm_z >= 1.0) {
-    return LumenVolumetricShSample(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
+    return DynamicGiVolumetricShSample(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
   }
   let half_tex = vec3<f32>(0.5) / vec3<f32>(gi_dims);
   let vol_uvw = clamp(vec3<f32>(screen_uv, norm_z), half_tex, vec3<f32>(1.0) - half_tex);
-  let amb_valid = textureSampleLevel(t_lumen_translucency_gi0, linearSampler, vol_uvw, 0.0);
-  let dir_l1 = textureSampleLevel(t_lumen_translucency_gi1, linearSampler, vol_uvw, 0.0).xyz;
-  // UE 5.9.0 VolumetricFog.usf:1032-1045 & BasePassPixelShader.usf:448-489:
+  let amb_valid = textureSampleLevel(t_dynamic_gi_translucency_gi0, linearSampler, vol_uvw, 0.0);
+  let dir_l1 = textureSampleLevel(t_dynamic_gi_translucency_gi1, linearSampler, vol_uvw, 0.0).xyz;
+  // &:
   // HZB-culled froxels behind walls write alpha = 0; un-premultiply valid froxel energy by
   // amb_valid.a so wall-adjacent valid froxels never dim, and derive coverage strictly from
   // the far-Z frustum fade (never amb_valid.a * fade) so indoor walls never leak outdoor SkyLight.
@@ -397,7 +397,7 @@ fn sample_lumen_translucency_sh_3d(
   let dir_unpremult = dir_l1 * inv_valid;
   let amb_lum = dot(amb_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
   let norm_amb = amb_rgb / (amb_lum + 1e-5);
-  return LumenVolumetricShSample(
+  return DynamicGiVolumetricShSample(
     vec4<f32>(amb_rgb.r, dir_unpremult * norm_amb.r),
     vec4<f32>(amb_rgb.g, dir_unpremult * norm_amb.g),
     vec4<f32>(amb_rgb.b, dir_unpremult * norm_amb.b),
@@ -405,17 +405,17 @@ fn sample_lumen_translucency_sh_3d(
   );
 }
 
-// UE 5.9.0 VolumetricFog.usf:1020-1039 & LumenTranslucencyVolumeLighting.usf:275-296:
+// &:
 // Evaluates max(DotSH(TranslucencyGISH, RotatedHGZonalHarmonic(ray_direction, anisotropy)), 0.0)
 // preserving per-channel RGB directional anisotropy and exact uniform-sky energy conservation.
-// `t_lumen_translucency_gi0/gi1` store unfiltered SH scaled by `PI / N^2 = 0.25 * TrueSH`
-// (matching UE `LumenTranslucencyVolumeLighting.usf:276` before `TranslucencyVolumeIntensityScale = 4`).
+// `t_dynamic_gi_translucency_gi0/gi1` store unfiltered SH scaled by `PI / N^2 = 0.25 * TrueSH`
+// (matching before `TranslucencyVolumeIntensityScale = 4`).
 // Scaling the orthonormal 2-band HG SH projection (`g^l * Y_lm(ray_direction)`) by `4.0` recovers
 // the exact full-sphere integral `integral(L(w) * p_HG(w . ray_direction, g) dw)`:
 //   - Uniform white sky L = 1.0 -> (sqrt(PI)/2) * (4 / (2*sqrt(PI))) = 1.0 (matches `volume_view.lightColor`).
 //   - Directional source E * delta(w - w_L) -> E/(4*PI) * (1 + 3*g*(w_L . ray_direction)), spherical integral = E.
-fn eval_lumen_volumetric_gi_sh(
-  lumen_sh : LumenVolumetricShSample,
+fn eval_dynamic_gi_volumetric_gi_sh(
+  dynamic_gi_sh : DynamicGiVolumetricShSample,
   ray_direction : vec3<f32>,
   anisotropy : f32,
 ) -> vec3<f32> {
@@ -428,9 +428,9 @@ fn eval_lumen_volumetric_gi_sh(
   ) * 4.0;
   return max(
     vec3<f32>(
-      dot(lumen_sh.sh_r, rotated_hg),
-      dot(lumen_sh.sh_g, rotated_hg),
-      dot(lumen_sh.sh_b, rotated_hg),
+      dot(dynamic_gi_sh.sh_r, rotated_hg),
+      dot(dynamic_gi_sh.sh_g, rotated_hg),
+      dot(dynamic_gi_sh.sh_b, rotated_hg),
     ),
     vec3<f32>(0.0),
   );
@@ -507,7 +507,7 @@ fn volume_local_lights_inscatter(
 fn eval_owner_inscatter(
   world_position : vec3<f32>,
   ray_direction : vec3<f32>,
-  lumen_sh : LumenVolumetricShSample,
+  dynamic_gi_sh : DynamicGiVolumetricShSample,
 ) -> vec3<f32> {
   let mode = u32(round(volume_params.optics.z));
   let anisotropy = volume_params.optics.y;
@@ -542,14 +542,14 @@ fn eval_owner_inscatter(
       }
     }
   }
-  // UE 5.9.0 VolumetricFog.usf:1032-1045 (IF_UBERSHADER(!bLumenGI)):
-  // When Lumen Translucency GI is active, disable unoccluded outdoor SkyLight inside the frustum
-  // and fade exclusively at the far-Z boundary (norm_z -> 1.0) where lumen_sh.coverage tapers to 0.
-  let has_lumen_gi = textureDimensions(t_lumen_translucency_gi0).z > 1u;
+  // (IF_UBERSHADER(!bDynamicGiGI)):
+  // When DynamicGi Translucency GI is active, disable unoccluded outdoor SkyLight inside the frustum
+  // and fade exclusively at the far-Z boundary (norm_z -> 1.0) where dynamic_gi_sh.coverage tapers to 0.
+  let has_dynamic_gi_gi = textureDimensions(t_dynamic_gi_translucency_gi0).z > 1u;
   var ambient_inscatter = volume_view.lightColor;
-  if (has_lumen_gi) {
-    let lumen_gi_rgb = eval_lumen_volumetric_gi_sh(lumen_sh, ray_direction, anisotropy);
-    ambient_inscatter = mix(volume_view.lightColor, lumen_gi_rgb, lumen_sh.coverage);
+  if (has_dynamic_gi_gi) {
+    let dynamic_gi_gi_rgb = eval_dynamic_gi_volumetric_gi_sh(dynamic_gi_sh, ray_direction, anisotropy);
+    ambient_inscatter = mix(volume_view.lightColor, dynamic_gi_gi_rgb, dynamic_gi_sh.coverage);
   }
   return primary_rad * phase + volume_local_lights_inscatter(world_position, ray_direction, anisotropy) + ambient_inscatter;
 }
@@ -596,7 +596,7 @@ fn volume_temporal(
     let cell_mid_c = max(vz_mid - near_z, 0.0) * center_secant;
     temporal_on = volume_set.scene.optics.w >= 0.5 && volume_view.temporalPreviousCameraPos.w >= 0.5;
 
-    // Reproject unjittered froxel center first so history misses trigger UE 4x supersampling.
+    // Reproject unjittered froxel center first so history misses trigger 4x supersampling.
     if (temporal_on && !froxel_occluded) {
       let center_pos = center_origin + center_dir * cell_mid_c;
       let prev_clip = volume_view.temporalPreviousViewProj * vec4<f32>(center_pos, 1.0);
@@ -627,19 +627,19 @@ fn volume_temporal(
       }
     }
 
-    let has_lumen_gi = textureDimensions(t_lumen_translucency_gi0).z > 1u;
+    let has_dynamic_gi_gi = textureDimensions(t_dynamic_gi_translucency_gi0).z > 1u;
     var current_scatter = select(emission, vec3<f32>(0.0), froxel_occluded);
     if (!froxel_occluded && (sigma_t > 1e-6 || any(sigma_s > vec3<f32>(1e-6)))) {
       let owner_count = clamp(u32(volume_set.scene.bounds_min.w), 1u, 11u);
-      // UE 5.9.0 HistoryMissSupersampleCount = 4 + grid-uniform Halton(2,3,5) jitter when
-      // stochastic Lumen TranslucencyGIVolume temporal integration is active; non-Lumen fog
+      // HistoryMissSupersampleCount = 4 + grid-uniform Halton(2,3,5) jitter when
+      // stochastic DynamicGi TranslucencyGIVolume temporal integration is active; non-DynamicGi fog
       // samples exact froxel centers so paused/equal-time frames stay deterministic.
-      let supersample_count = select(1u, 4u, temporal_on && has_lumen_gi && !has_valid_history);
+      let supersample_count = select(1u, 4u, temporal_on && has_dynamic_gi_gi && !has_valid_history);
       let frame_idx = u32(max(shadow_params.pointMeta.z, 0.0));
       var ss_scatter_sum = vec3<f32>(0.0);
 
       for (var ss = 0u; ss < supersample_count; ss = ss + 1u) {
-        let jitter = select(vec3<f32>(0.5), vol_subfroxel_offset(frame_idx, ss), temporal_on && has_lumen_gi);
+        let jitter = select(vec3<f32>(0.5), vol_subfroxel_offset(frame_idx, ss), temporal_on && has_dynamic_gi_gi);
         let uv = (vec2<f32>(id.xy) + jitter.xy) / vec2<f32>(dims.xy);
         let origin = select(center_origin, reconstruct_world(uv, 1.0), temporal_on);
         let ray_dir = select(
@@ -664,7 +664,7 @@ fn volume_temporal(
         let cell_mid_dist = max(constrained_vz - near_z, 0.0) * ray_secant;
 
         // Hoist dual 3D TranslucencyGIVolume SH lookup ONCE per froxel outside the owner loop.
-        let froxel_lumen_sh = sample_lumen_translucency_sh_3d(uv, origin + ray_dir * cell_mid_dist);
+        let froxel_dynamic_gi_sh = sample_dynamic_gi_translucency_sh_3d(uv, origin + ray_dir * cell_mid_dist);
         let safe_dir = select(ray_dir, vec3<f32>(EPSILON), abs(ray_dir) < vec3<f32>(EPSILON));
         let inv_dir = 1.0 / safe_dir;
         var light_sum = vec3<f32>(0.0);
@@ -695,7 +695,7 @@ fn volume_temporal(
           }
           let sample_pos = origin + ray_dir * sample_dist;
           let w = max(dot(volume_params.extinction.xyz, vec3<f32>(0.3333333)), 1e-4) * coverage;
-          light_sum += eval_owner_inscatter(sample_pos, ray_dir, froxel_lumen_sh) * w;
+          light_sum += eval_owner_inscatter(sample_pos, ray_dir, froxel_dynamic_gi_sh) * w;
           weight_sum += w;
         }
         if (weight_sum > 0.0) {
@@ -717,11 +717,11 @@ fn volume_temporal(
     min(prior.rgb * (current.a / max(prior.a, 1e-5)), vec3<f32>(65000.0)),
     prior.a > 1e-5 && current.a > 1e-5,
   );
-  let has_lumen_gi = textureDimensions(t_lumen_translucency_gi0).z > 1u;
+  let has_dynamic_gi_gi = textureDimensions(t_dynamic_gi_translucency_gi0).z > 1u;
   var blended = current;
-  if (has_lumen_gi) {
-    // UE 5.9.0 VolumetricFog.usf:1196-1205 (LightScatteringCS):
-    // Unfiltered stochastic Lumen TranslucencyGIVolume SH (3x3 rays/froxel) relies on unclamped
+  if (has_dynamic_gi_gi) {
+    // (LightScatteringCS):
+    // Unfiltered stochastic DynamicGi TranslucencyGIVolume SH (3x3 rays/froxel) relies on unclamped
     // temporal EMA at HistoryWeight = 0.9 to integrate Halton(2,3,5) sub-froxel jitter cleanly,
     // while keeping exact current extinction (.a) untouched and rescaling prior scattering on
     // smooth density shifts (abrupt density jumps >= 50% already invalidated has_valid_history
@@ -733,7 +733,7 @@ fn volume_temporal(
       history_weight <= 1e-6,
     );
   } else {
-    // Non-Lumen shadow-mapped volumetric fog: integrate grid-uniform Halton(2,3,5) sub-froxel
+    // Non-DynamicGi shadow-mapped volumetric fog: integrate grid-uniform Halton(2,3,5) sub-froxel
     // jitter without 3x3 XY clamping (which clips slice-wide Z-jitter shifts on static frames),
     // while attenuating history weight on sharp shadow/lighting discontinuities so moving shadow
     // casters converge cleanly within 2-3 frames without sunbeam ghosting.

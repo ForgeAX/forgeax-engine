@@ -705,7 +705,7 @@ impl WgpuKernelExecutor {
     }
 
     /// Invalidates `frame_bg_cache` only if any cached frame bind group actually references
-    /// `mat_id` via `BINDING_KIND_MATERIAL_SLOT`, avoiding full compute/Lumen bind-group cache
+    /// `mat_id` via `BINDING_KIND_MATERIAL_SLOT`, avoiding full compute/GI bind-group cache
     /// flushes when unrelated materials are created, replaced, or destroyed.
     #[inline]
     pub(super) fn invalidate_frame_bg_cache_for_material(&mut self, mat_id: u32) {

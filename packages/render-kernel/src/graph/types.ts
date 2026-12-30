@@ -11,6 +11,7 @@ import type {
   MaterialId,
   MeshId,
   PipelineId,
+  SamplerId,
   ShaderProgramId,
   TextureOrTempId,
 } from '../handles.js';
@@ -336,6 +337,11 @@ export interface KernelGraphCopyTextureToBufferPassDesc<Frame> {
   readonly when?: (frame: Frame) => boolean;
 }
 
+export interface KernelGraphMipGenFilter {
+  readonly shaderId: ShaderProgramId;
+  readonly samplerId: SamplerId;
+}
+
 export interface KernelGraphReadbackPassDesc<Frame> {
   readonly source: KernelGraphTextureRef;
   readonly ticketId: number | ((frame: Frame) => number);
@@ -474,7 +480,7 @@ export type KernelRenderFeatureStage =
 /** Named logical pipeline targets exposed to `KernelRenderFeature` authors. */
 export interface KernelPipelineTargets {
   readonly sceneColor: KernelGraphTextureHandle;
-  /** Multisampled HDR scene color target (`4x MSAA`) when Forward MSAA is active (UE 5.9 `SceneTextures.Color.Target`). */
+  /** Multisampled HDR scene color target (`4x MSAA`) when Forward MSAA is active (`SceneTextures.Color.Target`). */
   readonly msaaColor?: KernelGraphTextureHandle;
   readonly sceneDepth?: KernelGraphTextureHandle;
   /** Single-sample resolved depth (`depth32float`) when `sceneDepth` is multisampled (4x MSAA). */
@@ -488,7 +494,7 @@ export interface KernelPipelineTargets {
   readonly outputTarget: KernelGraphTextureHandle;
   /** Effective linear HDR format chosen for this view (`'rgba16float'` or `'rg11b10ufloat'`). */
   readonly hdrFormat?: GPUTextureFormat | undefined;
-  /** Render-domain resolution scale relative to `outputTarget` (e.g. `0.5..1.0` for TSR). */
+  /** Render-domain resolution scale relative to `outputTarget` (e.g. `0.5..1.0` for TemporalUpscaler). */
   readonly sceneScale?: number;
   /** Aligned render-domain extent when `sceneScale < 1` (matches `render-extent.ts` 8-px alignment). */
   readonly sceneExtent?: { readonly width: number; readonly height: number };
@@ -656,6 +662,7 @@ export interface KernelRenderGraphBuilderLike<Frame> {
     name: string,
     target: KernelGraphTextureHandle,
     when?: (frame: Frame) => boolean,
+    filter?: (frame: Frame, format: GPUTextureFormat) => KernelGraphMipGenFilter | undefined,
   ): Result<void, KernelError>;
   addReadbackPass(
     name: string,

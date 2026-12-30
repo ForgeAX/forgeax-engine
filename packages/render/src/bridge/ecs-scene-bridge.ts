@@ -247,7 +247,8 @@ function readSkinMembership(world: World, skinComp: typeof Skin, entity: EntityH
   };
 }
 
-import { EcsClusterLodStreamingController } from '../kernel/ecs-cluster-lod-streaming';
+import { getClusterLodStreamingFactory } from '../cluster-lod/host-registry';
+import type { EcsClusterLodStreamingController } from '../kernel/ecs-cluster-lod-streaming';
 export class EcsSceneBridge<TWorld = World> extends SlabRenderableIndex<TWorld> {
   static create = createEcsSceneSource;
   private instanceVelocity?: InstanceVelocity;
@@ -278,7 +279,13 @@ export class EcsSceneBridge<TWorld = World> extends SlabRenderableIndex<TWorld> 
   get clusterLodStreaming(): EcsClusterLodStreamingController {
     if (!this.kernelSource) throw Error('Streaming requires a kernel scene source');
     if (!this.streaming) {
-      const controller = new EcsClusterLodStreamingController(this.kernelSource);
+      const factory = getClusterLodStreamingFactory();
+      if (!factory) {
+        throw Error(
+          'Cluster LOD streaming requires clusterLodStreamingPlugin (@forgeax/engine/render/cluster-lod)',
+        );
+      }
+      const controller = factory(this.kernelSource);
       controller.setActiveMeshUsePredicate((key) => (this.meshToEntities.get(key)?.size ?? 0) > 0);
       if (this.streamingDevice) controller.bindGpuDevice(this.streamingDevice);
       this.streaming = controller;
@@ -1798,9 +1805,12 @@ export class EcsSceneBridge<TWorld = World> extends SlabRenderableIndex<TWorld> 
           }
         }
         if (
-          (reemit && this.rows.isTracked(eNum)) ||
-          (incremental &&
-            (this.needsClusterLodTransformCheck(eNum) || this.rows.isInstancedLodEntity(eNum)))
+          incremental &&
+          this.rows.isTracked(eNum) &&
+          (!useSlabs ||
+            this.skinManager.isWorldSpaceSkin(eNum) ||
+            this.needsClusterLodTransformCheck(eNum) ||
+            this.rows.isInstancedLodEntity(eNum))
         ) {
           reemit ??= new Set<number>();
           reemit.add(eNum);
@@ -2620,6 +2630,7 @@ export class EcsSceneBridge<TWorld = World> extends SlabRenderableIndex<TWorld> 
     this.windingCandidates.add(eNum);
     if (
       !world.hasComponent(entity, Transform) ||
+      this.skinManager.isWorldSpaceSkin(eNum) ||
       this.rows.isInstancedLodEntity(eNum) ||
       this.needsClusterLodTransformCheck(eNum)
     ) {

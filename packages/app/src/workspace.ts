@@ -19,6 +19,7 @@ import { isScriptablePackAssetKind } from '@forgeax/engine-pack/contract';
 import type { PackProgramSource } from '@forgeax/engine-pack/runtime';
 import {
   Camera,
+  DirectionalLight,
   Materials,
   MeshFilter,
   MeshRenderer,
@@ -76,6 +77,11 @@ import {
   parseRuntimeAssetGuid,
 } from './workspace-asset-references';
 import { inspectWorkspaceCloudMaterial } from './workspace-cloud-material';
+import {
+  notifyWorkspacePreviewViewportOutput,
+  refreshWorkspacePreviewDisplay,
+  syncWorkspacePreviewBaseMaterials,
+} from './workspace-preview-display';
 
 export { isInspectableRuntimeAssetKind };
 
@@ -353,6 +359,7 @@ export interface EngineWorkspacePreview {
   readonly target: EngineWorkspaceTarget;
   readonly asset?: EngineWorkspaceAsset;
   readonly assetBinding?: EngineWorkspaceAssetBinding | undefined;
+  readonly refreshContent?: () => void;
   readonly scene?: SceneAsset | undefined;
   readonly presentation?: EngineWorkspacePresentation;
   readonly handle?: unknown;
@@ -382,14 +389,37 @@ export interface EngineWorkspacePreview {
   readonly close?: (input?: { readonly targetId?: string }) => Promise<void> | void;
 }
 
+export interface EngineWorkspaceProfileCaptureResult {
+  readonly captureId: string;
+  readonly capture: unknown;
+}
+
+export interface EngineWorkspaceRhiCaptureResult {
+  readonly path: string;
+  readonly digest: string;
+  readonly bytes: number;
+  readonly runId: string;
+  readonly frameId?: number;
+}
+
 export interface EngineWorkspacePlay extends Omit<EngineWorkspacePreview, 'target' | 'failure'> {
   /** A published page has a surface identity before its real World authenticates. */
   readonly target: Omit<EngineWorkspaceTarget, 'worldId'> & { readonly worldId?: string };
   readonly phase: 'starting' | 'running' | 'failed';
   /** Accepted browser handshakes; absent providers have not reported one yet. */
   readonly browserGeneration?: number | undefined;
+  readonly rhiCapture?: boolean | undefined;
   readonly failure?: unknown;
   readonly ready: (signal?: AbortSignal) => Promise<void>;
+  readonly captureProfile?: (input?: {
+    readonly frameLimit?: number;
+    readonly eventLimit?: number;
+    readonly signal?: AbortSignal;
+  }) => Promise<EngineWorkspaceProfileCaptureResult>;
+  readonly captureRhi?: (input?: {
+    readonly runId?: string;
+    readonly signal?: AbortSignal;
+  }) => Promise<EngineWorkspaceRhiCaptureResult>;
 }
 
 /**
@@ -587,6 +617,7 @@ export type EngineWorkspaceProjectSession = EngineWorkspaceProjectHandle & {
   readonly startPlay?: (input: {
     readonly width?: number;
     readonly height?: number;
+    readonly rhiCapture?: boolean;
     readonly signal?: AbortSignal;
   }) => Promise<EngineWorkspacePlay>;
   readonly rebuildAssetSource?: (input: {
@@ -671,6 +702,7 @@ export interface EngineWorkspaceProvider {
     input: EngineWorkspaceProjectReference & {
       readonly width?: number;
       readonly height?: number;
+      readonly rhiCapture?: boolean;
       readonly signal?: AbortSignal;
     },
   ) => Promise<EngineWorkspacePlay>;
@@ -789,6 +821,7 @@ export function createEngineWorkspaceProvider(
       return session.startPlay({
         ...(input.width === undefined ? {} : { width: input.width }),
         ...(input.height === undefined ? {} : { height: input.height }),
+        ...(input.rhiCapture === true ? { rhiCapture: true } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       });
     },
@@ -1476,6 +1509,7 @@ export function createEngineWorkspaceRuntime(
             input: EngineWorkspaceProjectReference & {
               readonly width?: number;
               readonly height?: number;
+              readonly rhiCapture?: boolean;
               readonly signal?: AbortSignal;
             },
           ) =>
@@ -1674,6 +1708,9 @@ export function createEngineWorkspaceRuntime(
         const generation = ++previewGeneration;
         const preview = {
           ...opened,
+          get assetBinding() {
+            return opened.assetBinding;
+          },
           get target() {
             return { ...opened.target, generation };
           },
@@ -1873,7 +1910,7 @@ async function createFallbackPreviewMaterial(
     }
   }
   const baseFallback = Materials.standard({
-    baseColor: [0.76, 0.78, 0.82, 1],
+    baseColor: [0.75, 0.75, 0.75, 1],
     roughness: 0.55,
     metallic: 0.0,
   }) as unknown as Record<string, unknown>;
@@ -1935,12 +1972,31 @@ function isDarkNeutralPreviewClearColor(
   );
 }
 
+function ensureStudioThreePointLights(world: World, spawnedEntities: EntityHandle[]): void {
+  const query = world.query({ with: [DirectionalLight] });
+  if (!query.ok) return;
+  let count = 0;
+  for (const span of query.value.spans().unwrap()) count += span.length;
+  if (count !== 1) return;
+  const fill = world.spawn({
+    component: DirectionalLight,
+    data: { direction: [0.6, -0.25, 0.75], intensity: 0.45, color: [1, 1, 1] },
+  });
+  if (fill.ok) spawnedEntities.push(fill.value);
+  const rim = world.spawn({
+    component: DirectionalLight,
+    data: { direction: [0.35, -0.4, -0.85], intensity: 0.55, color: [1, 1, 1] },
+  });
+  if (rim.ok) spawnedEntities.push(rim.value);
+}
+
 function frameElevatedMeshPreviewCamera(
   world: World,
   meshPos: ArrayLike<number>,
   validAabb: readonly [number, number, number, number, number, number] | undefined,
   extents: readonly [number, number, number],
   hasNoMaterial: boolean,
+  elevated: boolean,
 ): readonly [number, number, number] | undefined {
   const camEntity = firstEntityFromQuery(world, [Camera, Transform]);
   if (camEntity === undefined) return undefined;
@@ -1963,28 +2019,22 @@ function frameElevatedMeshPreviewCamera(
   const fov = cam.value.fov > 0 ? cam.value.fov : Math.PI / 4;
   const aspect = cam.value.aspect > 0 ? cam.value.aspect : 1;
   const halfAngle = Math.min(fov / 2, Math.atan(Math.tan(fov / 2) * aspect));
-  const fittedDistance = (radius / Math.max(Math.sin(halfAngle), 0.1)) * 1.15;
-  const curPos = camTransform.value.pos;
-  const currentDistance = Math.hypot(
-    (curPos[0] ?? 0) - worldCenter[0],
-    (curPos[1] ?? 0) - worldCenter[1],
-    (curPos[2] ?? 0) - worldCenter[2],
-  );
-  const distance = Math.max(fittedDistance, currentDistance > 1e-4 ? currentDistance : 0);
-  const pitchRad = (22.5 * Math.PI) / 180;
-  const elevatedPos: [number, number, number] = [
+  const distance = (radius / Math.max(Math.sin(halfAngle), 0.1)) * 1.15;
+  const pitchRad = elevated ? (22.5 * Math.PI) / 180 : 0;
+  const cosPitch = Math.cos(pitchRad);
+  const framedPos: [number, number, number] = [
     worldCenter[0],
     worldCenter[1] + distance * Math.sin(pitchRad),
-    worldCenter[2] + distance * Math.cos(pitchRad),
+    worldCenter[2] + distance * cosPitch,
   ];
-  const orientation = quat.fromLookAt(quat.create(), elevatedPos, worldCenter, [0, 1, 0]);
-  world.set(camEntity, Transform, { pos: elevatedPos, quat: orientation }).unwrap();
+  const orientation = quat.fromLookAt(quat.create(), framedPos, worldCenter, [0, 1, 0]);
+  world.set(camEntity, Transform, { pos: framedPos, quat: orientation }).unwrap();
   const useStudioClear = isDarkNeutralPreviewClearColor(hasNoMaterial, cam.value.clearColor);
   world
     .set(camEntity, Camera, {
       near: Math.min(cam.value.near, Math.max(0.01, distance * 0.01)),
       far: Math.max(cam.value.far, distance + radius * 3),
-      ...(useStudioClear ? { clearColor: new Float32Array([0.12, 0.14, 0.17, 1]) } : {}),
+      ...(useStudioClear ? { clearColor: new Float32Array([0.12, 0.12, 0.12, 1]) } : {}),
     })
     .unwrap();
   return worldCenter;
@@ -1997,6 +2047,7 @@ async function applyRuntimeMeshPreviewMaterial(input: {
   readonly currentMaterials: readonly unknown[];
   readonly hasNoMaterial: boolean;
   readonly isThinFlat: boolean;
+  readonly restoreStudioSkybox: boolean;
   readonly ownedHandles: AssetHandle[];
   readonly spawnedEntities: EntityHandle[];
 }): Promise<void> {
@@ -2007,6 +2058,7 @@ async function applyRuntimeMeshPreviewMaterial(input: {
     currentMaterials,
     hasNoMaterial,
     isThinFlat,
+    restoreStudioSkybox,
     ownedHandles,
     spawnedEntities,
   } = input;
@@ -2024,7 +2076,18 @@ async function applyRuntimeMeshPreviewMaterial(input: {
         })
         .unwrap();
     }
-    restoreStudioSkyboxFromSkylight(world, spawnedEntities);
+    if (restoreStudioSkybox) {
+      restoreStudioSkyboxFromSkylight(world, spawnedEntities);
+    } else {
+      const skylightEntity = firstEntityFromQuery(world, [Skylight]);
+      if (skylightEntity !== undefined) {
+        world.set(skylightEntity, Skylight, {
+          equirect: 0 as AssetHandle<'equirect'>,
+          color: [1, 1, 1],
+          intensity: 0.35,
+        });
+      }
+    }
     return;
   }
   if (isThinFlat) {
@@ -2071,7 +2134,7 @@ async function enhanceMeshPreviewPresentation(input: {
   const hasNoMaterial =
     currentMaterials.length === 0 || currentMaterials.every((h) => Number(h) === 0);
 
-  if (isRuntime) {
+  if (hasNoMaterial || isThinFlat) {
     await applyRuntimeMeshPreviewMaterial({
       world,
       assets,
@@ -2079,18 +2142,19 @@ async function enhanceMeshPreviewPresentation(input: {
       currentMaterials,
       hasNoMaterial,
       isThinFlat,
+      restoreStudioSkybox: isRuntime || isThinFlat,
       ownedHandles,
       spawnedEntities,
     });
   }
-
-  if (!isRuntime && !isThinFlat) return { close };
+  ensureStudioThreePointLights(world, spawnedEntities);
   const pivot = frameElevatedMeshPreviewCamera(
     world,
     meshTransform.value.pos,
     validAabb,
     [extX, extY, extZ],
     hasNoMaterial,
+    isRuntime || isThinFlat,
   );
   return pivot === undefined ? { close } : { pivot, close };
 }
@@ -2168,10 +2232,16 @@ export async function createEngineWorkspaceAppPreview(
         assets: input.assets,
         asset: input.asset,
       });
+      syncWorkspacePreviewBaseMaterials(resourceOwner.display);
       const baseOwner = resourceOwner;
       resourceOwner = {
         ...baseOwner,
         ...(enhanced.pivot === undefined ? {} : { initialCameraPivot: enhanced.pivot }),
+        refreshContent() {
+          const refreshed = refreshWorkspacePreviewDisplay(baseOwner.display);
+          if (refreshed !== undefined) assetBinding = refreshed;
+          baseOwner.refreshContent?.();
+        },
         async close() {
           try {
             enhanced.close();
@@ -2207,6 +2277,8 @@ export async function createEngineWorkspaceAppPreview(
     ...(resourceOwner?.initialCameraPivot === undefined
       ? {}
       : { initialCameraPivot: resourceOwner.initialCameraPivot }),
+    onViewportOutputChange: (mode) =>
+      notifyWorkspacePreviewViewportOutput(resourceOwner?.display, mode),
     async close(value) {
       authoring.close();
       await runCleanupSteps([
@@ -2346,6 +2418,9 @@ export async function createEngineWorkspaceAppPreview(
     get assetBinding() {
       return assetBinding;
     },
+    refreshContent() {
+      resourceOwner?.refreshContent?.();
+    },
     get scene() {
       return loadedScene;
     },
@@ -2363,6 +2438,7 @@ export async function createEngineWorkspaceAppPreview(
 export function createEngineWorkspaceAppTarget(
   input: EngineWorkspaceAppTargetOptions & {
     readonly initialCameraPivot?: readonly [number, number, number];
+    readonly onViewportOutputChange?: (mode: string) => void;
   },
 ): EngineWorkspacePreview {
   assertTarget(input.target);
@@ -2528,7 +2604,28 @@ export function createEngineWorkspaceAppTarget(
               ? {
                   viewportOutput: {
                     get: guardMethod(tools.viewportOutput, 'get'),
-                    set: guardMethod(tools.viewportOutput, 'set'),
+                    set(
+                      value: Parameters<
+                        NonNullable<EngineWorkspaceTargetTools['viewportOutput']>['set']
+                      >[0],
+                    ) {
+                      assertOpen();
+                      const result = tools.viewportOutput?.set(value);
+                      if (result === undefined) {
+                        throw new EngineWorkspaceError(
+                          'engine-workspace-capability-unavailable',
+                          'Viewport output visualization tools',
+                        );
+                      }
+                      if (result instanceof Promise) {
+                        return result.then((inspection) => {
+                          input.onViewportOutputChange?.(inspection.effectiveMode);
+                          return inspection;
+                        });
+                      }
+                      input.onViewportOutputChange?.(result.effectiveMode);
+                      return result;
+                    },
                   },
                 }
               : {}),

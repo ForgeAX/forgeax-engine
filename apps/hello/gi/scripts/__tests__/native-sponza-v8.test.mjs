@@ -13,7 +13,7 @@ test('pure-V8 Sponza runtime modules contain zero node:* imports', () => {
     'native-sponza-v8-entry.mjs',
     'native-sponza-hud.mjs',
     'native-sponza-round1-scene.mjs',
-    'native-sponza-ue59-orbs-scene.mjs',
+    'native-sponza-orbs-scene.mjs',
     'native-sponza-controls.mjs',
     'native-sponza-presets.mjs',
     'native-sponza-startup.mjs',
@@ -26,18 +26,18 @@ test('pure-V8 Sponza runtime modules contain zero node:* imports', () => {
   }
 });
 
-test('parseV8CliOptions handles interactive auto-TSR, showcase preset, and camera overrides', () => {
+test('parseV8CliOptions handles interactive auto-upscale, showcase preset, and camera overrides', () => {
   const interactive = parseV8CliOptions([
     '--width=3840',
     '--height=2019',
     '--preset=showcase',
     '--camera=pool',
-    '--tsr-scale=auto',
+    '--upscale-scale=auto',
   ]);
   assert.equal(interactive.headless, false);
   assert.equal(interactive.frames, Number.POSITIVE_INFINITY);
-  assert.equal(interactive.tsrAuto, true);
-  assert.equal(interactive.tsrScale, 0.5);
+  assert.equal(interactive.upscaleAuto, true);
+  assert.equal(interactive.upscaleScale, 0.5);
   assert.equal(interactive.initialPreset, 'showcase');
   assert.equal(interactive.initialCameraView, 'pool');
 

@@ -1,5 +1,5 @@
-// UE 5.9 SMAA Neighborhood Blending Pass (bilinear hardware-filtered neighborhood resolve).
-// Ported from UE 5.9 SMAA.ush / SMAANeighborhoodBlendingShader.usf (SMAA v2.8, MIT license).
+// SMAA Neighborhood Blending Pass (bilinear hardware-filtered neighborhood resolve).
+// Ported from / (SMAA v2.8, MIT license).
 // See packages/shader/NOTICE for SMAA license attribution.
 
 struct SmaaParams {
@@ -30,14 +30,14 @@ fn vs_main(@builtin(vertex_index) i: u32) -> SmaaBlendVsOut {
   let pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
   let uv = vec2<f32>(p.x, 1.0 - p.y);
 
-  // UE 5.9 SMAANeighborhoodBlendingVS
+  // SMAANeighborhoodBlendingVS
   let offset = params.rtMetrics.xyxy * vec4<f32>(1.0, 0.0, 0.0, 1.0) + uv.xyxy;
   return SmaaBlendVsOut(pos, uv, offset);
 }
 
 @fragment
 fn fs_main(in: SmaaBlendVsOut) -> @location(0) vec4<f32> {
-  // UE 5.9 SMAANeighborhoodBlendingPS
+  // SMAANeighborhoodBlendingPS
   var a: vec4<f32>;
   a.x = textureSampleLevel(blendTex, linearSampler, in.offset.xy, 0.0).a; // Right
   a.y = textureSampleLevel(blendTex, linearSampler, in.offset.zw, 0.0).g; // Bottom

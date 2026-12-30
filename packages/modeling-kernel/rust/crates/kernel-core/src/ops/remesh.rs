@@ -1096,6 +1096,28 @@ pub fn qem_simplify(
     if faces.is_empty() {
         return Err(KernelError::no_effect("simplify", "no faces selected"));
     }
+    if let Some(me) = opts.max_error {
+        if me.is_nan() || me < 0.0 {
+            return Err(KernelError::invalid_value(
+                "maxError",
+                "must be finite and >= 0",
+            ));
+        }
+    }
+    if let Some(ma) = opts.max_aspect {
+        if !ma.is_finite() || ma <= 0.0 {
+            return Err(KernelError::invalid_value(
+                "maxAspect",
+                "must be finite and > 0",
+            ));
+        }
+    }
+    if opts.silhouette_weight.is_nan() || opts.silhouette_weight < 0.0 {
+        return Err(KernelError::invalid_value(
+            "silhouetteWeight",
+            "must be finite and >= 0",
+        ));
+    }
     let (mut work, src_map) = WorkMesh::from_edit_mesh(
         mesh,
         faces,
@@ -1155,6 +1177,59 @@ pub fn qem_simplify(
         if exact_err > max_err_sq {
             break;
         }
+        if let Some(max_valence) = opts.max_valence {
+            let mut around = work.neighbors(item.a);
+            for u in work.neighbors(item.b) {
+                around.insert(u);
+            }
+            around.remove(&item.a);
+            around.remove(&item.b);
+            if around.len() > max_valence {
+                continue;
+            }
+        }
+        if let Some(max_aspect) = opts.max_aspect {
+            let tri_aspect = |p0: Vec3, p1: Vec3, p2: Vec3| -> f64 {
+                let ab = sub(p1, p0);
+                let ac = sub(p2, p0);
+                let bc = sub(p2, p1);
+                let area2 = length(cross(ab, ac));
+                if !(area2 > 0.0) {
+                    return f64::INFINITY;
+                }
+                dot(ab, ab).max(dot(ac, ac)).max(dot(bc, bc)) / area2
+            };
+            let mut old_max = 0.0f64;
+            let mut next_max = 0.0f64;
+            let mut seen_t = HashSet::new();
+            for &v in &[item.a, item.b] {
+                for &t in &work.vt[v] {
+                    if !work.tri_alive[t] || !seen_t.insert(t) {
+                        continue;
+                    }
+                    let c = [
+                        work.tri[t][0] as usize,
+                        work.tri[t][1] as usize,
+                        work.tri[t][2] as usize,
+                    ];
+                    old_max = old_max.max(tri_aspect(work.pos[c[0]], work.pos[c[1]], work.pos[c[2]]));
+                    if c.contains(&item.a) && c.contains(&item.b) {
+                        continue;
+                    }
+                    let at = |u: usize| {
+                        if u == item.a || u == item.b {
+                            pos
+                        } else {
+                            work.pos[u]
+                        }
+                    };
+                    next_max = next_max.max(tri_aspect(at(c[0]), at(c[1]), at(c[2])));
+                }
+            }
+            if next_max > max_aspect && next_max > old_max {
+                continue;
+            }
+        }
         max_collapse_err = max_collapse_err.max(exact_err.sqrt());
         work.collapse(item.a, item.b, pos);
 
@@ -1184,10 +1259,25 @@ pub fn isotropic_remesh(
     faces: &[i32],
     opts: &RemeshOptions,
 ) -> Result<usize, KernelError> {
+    if faces.is_empty() {
+        return Err(KernelError::no_effect("remesh", "no faces selected"));
+    }
     if !opts.target_edge_length.is_finite() || opts.target_edge_length <= 0.0 {
         return Err(KernelError::invalid_value(
             "targetEdgeLength",
             "must be > 0",
+        ));
+    }
+    if opts.iterations == 0 {
+        return Err(KernelError::invalid_value(
+            "iterations",
+            "must be >= 1",
+        ));
+    }
+    if !opts.smooth_weight.is_finite() || !(0.0..=1.0).contains(&opts.smooth_weight) {
+        return Err(KernelError::invalid_value(
+            "smoothWeight",
+            "must be within [0, 1]",
         ));
     }
     let (mut work, src_map) = WorkMesh::from_edit_mesh(mesh, faces, &opts.constraints, &[], 0.0)?;
@@ -1418,6 +1508,24 @@ pub fn cleanup_tiling(
     max_error: f64,
     iterations: usize,
 ) -> Result<usize, KernelError> {
+    if faces.is_empty() {
+        return Err(KernelError::no_effect("cleanup.tiling", "no faces selected"));
+    }
+    if !max_aspect.is_finite() || max_aspect <= 0.0 {
+        return Err(KernelError::invalid_value(
+            "maxAspect",
+            "must be finite and > 0",
+        ));
+    }
+    if !max_error.is_finite() || max_error < 0.0 {
+        return Err(KernelError::invalid_value(
+            "maxError",
+            "must be finite and >= 0",
+        ));
+    }
+    if iterations == 0 {
+        return Err(KernelError::invalid_value("iterations", "must be >= 1"));
+    }
     let (mut work, src_map) =
         WorkMesh::from_edit_mesh(mesh, faces, &PreserveConstraints::default(), &[], 0.0)?;
     let max_err_sq = max_error * max_error;

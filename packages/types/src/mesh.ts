@@ -13,7 +13,7 @@ export interface MeshLodLevel {
   readonly mesh: AssetGuid | AssetHandle<'mesh'>;
   /**
    * Screen size below which this level is drawn: the world bounding sphere's
-   * diameter over the view height (Unreal `ScreenSize`). Positive and strictly
+   * diameter over the view height. Positive and strictly
    * decreasing by level; values above 1 switch a large mesh near the camera.
    * Use {@link lodScreenSize} to author a switch distance.
    */
@@ -33,7 +33,7 @@ export interface LodScreenSizeInput {
  * The `MeshLodLevel.screenSize` at which a perspective view of vertical field
  * of view `fovY` reaches a sphere of `radius` at `distance`:
  * `radius / (distance * tan(fovY / 2))`. A narrower field of view (zoom) then
- * keeps detail farther out, as screen-size selection does in Unreal.
+ * keeps detail farther out, matching projected screen-size LOD selection.
  */
 export function lodScreenSize(input: LodScreenSizeInput): number {
   const { radius, distance, fovY } = input;

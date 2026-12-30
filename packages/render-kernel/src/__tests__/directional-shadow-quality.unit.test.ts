@@ -1,13 +1,13 @@
 import {
   isDirectionalShadowCaster,
   resolveEffectiveShadowTileDim,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import {
   type RenderQualityGroups,
   resolveRenderQualityBudgets,
 } from '../host-bridge/contracts/quality.js';
-import { KernelSrpHostBase } from '../host-bridge/host-base.js';
+import { KernelRenderHostBase } from '../host-bridge/host-base.js';
 import { buildDirectionalLightKernelInput as directional } from '../host-bridge/scene-helpers.js';
 
 import { LIGHT_RECORD_WORDS, SCENE_DELTA_HEADER_BYTES, SceneDeltaWriter } from '../scene-delta.js';
@@ -23,7 +23,7 @@ const low: RenderQualityGroups = {
   volumetrics: 'low',
 };
 
-class BudgetHost extends KernelSrpHostBase {
+class BudgetHost extends KernelRenderHostBase {
   static resolve(shadows: RenderQualityGroups['shadows'], limit?: number) {
     const host = Object.create(BudgetHost.prototype) as BudgetHost;
     host.qualityBudgets = resolveRenderQualityBudgets(

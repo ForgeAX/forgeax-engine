@@ -2,12 +2,12 @@ import type {
   ForwardScreenShadowConfig,
   KernelStandardFrameInput,
   KernelStandardLightInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   invertKernelProjectionMat4,
   kernelMat4Invert,
   kernelMat4Multiply,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 
 export interface ForwardShadowUniformPackScratch {
   readonly out: Float32Array;

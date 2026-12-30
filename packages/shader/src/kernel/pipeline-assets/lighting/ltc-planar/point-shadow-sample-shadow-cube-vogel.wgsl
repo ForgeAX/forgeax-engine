@@ -7,7 +7,7 @@ fn sample_shadow_cube_vogel(
   pixel_xy: vec2<f32>,
 ) -> f32 {
   if (radius_texels <= 0.0) {
-    return __FX_TPL_0__(t_shadow_point, s_shadow, light_local, layer, depth_ref);
+    return SHADOW_COMPARE_FN(t_shadow_point, s_shadow, light_local, layer, depth_ref);
   }
   let dir = normalize(light_local);
   let ref_axis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(dir.x) > abs(dir.z));
@@ -20,7 +20,7 @@ fn sample_shadow_cube_vogel(
     let pt = SHADOW_VOGEL_OFFSETS[i];
     let off = vec2<f32>(pt.x * rot.x - pt.y * rot.y, pt.x * rot.y + pt.y * rot.x);
     let sample_dir = dir + (tangent * off.x + bitangent * off.y) * texel;
-    lit = lit + __FX_TPL_1__(t_shadow_point, s_shadow, sample_dir, layer, depth_ref);
+    lit = lit + SHADOW_COMPARE_FN(t_shadow_point, s_shadow, sample_dir, layer, depth_ref);
   }
   return lit * 0.2;
 }

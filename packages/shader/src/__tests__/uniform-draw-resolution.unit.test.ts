@@ -1,13 +1,13 @@
 import { expect, it } from 'vitest';
-import type { MeshId } from '../kernel-srp/kernel-primitives.js';
-import { kernelMat4Multiply } from '../kernel-srp/math.js';
+import type { MeshId } from '../kernel-frame/kernel-primitives.js';
+import { kernelMat4Multiply } from '../kernel-frame/math.js';
 import {
   collectUniformFallbackDraws,
   type FallbackMaterialRecordLike,
   type FallbackMeshRecordLike,
   resolveUniformFallbackDraw,
-} from '../kernel-srp/standard-fallback-uniforms.js';
-import type { KernelStandardRenderObjectInput } from '../kernel-srp/types.js';
+} from '../kernel-frame/standard-fallback-uniforms.js';
+import type { KernelStandardRenderObjectInput } from '../kernel-frame/types.js';
 
 const mesh: FallbackMeshRecordLike = {
   meshId: 10 as MeshId,

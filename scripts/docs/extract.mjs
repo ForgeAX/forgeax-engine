@@ -6,7 +6,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const GENERATOR_REPO_ROOT = resolve(THIS_DIR, '../..');
 
-const DEFAULT_EXCLUDED_PUBLIC_SKILLS = new Set([
+export const DEFAULT_EXCLUDED_PUBLIC_SKILLS = new Set([
+  'forgeax-engine-code-review',
   'forgeax-engine-debug',
   'forgeax-engine-evolve',
   'forgeax-engine-performance',

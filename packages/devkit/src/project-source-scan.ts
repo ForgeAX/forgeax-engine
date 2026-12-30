@@ -4,8 +4,47 @@ import { STANDARD_SCRIPTABLE_PACK_SCAN_OPTIONS, scanInventory } from '@forgeax/e
 import type { ScriptablePackSourceSnapshot } from '@forgeax/engine-pack/source-node';
 import { owningAssetLibrary } from './asset-libraries.js';
 import { isPluginAssetSourceIgnoredPath } from './build/plugin-assets.js';
+import { selectDemandedRenderPlugins } from './build/render-plugin-selection.js';
 import { projectEngineSourceOptions } from './engine-binding.js';
+import { filesystemPathRelative } from './filesystem-path.js';
 import type { CommandError, ProjectFacts } from './types.js';
+
+const EXPLICIT_WATER_CONTENT_LIBRARIES = new Set([
+  '@forgeax/engine/content/full',
+  '@forgeax/engine-water/content',
+  '@forgeax/engine/water/content',
+]);
+
+/**
+ * True when `path` belongs to `@forgeax/engine/content`'s optional `water/*`
+ * domain packs and the project neither uses water nor explicitly mounts a water
+ * content library (`@forgeax/engine/content/full` / `@forgeax/engine-water/content`).
+ */
+export function isExcludedOptionalEngineContentPath(
+  facts: Pick<ProjectFacts, 'assetLibraries'>,
+  path: string,
+  includeOptionalWater: boolean,
+): boolean {
+  if (includeOptionalWater) return false;
+  const library = owningAssetLibrary(facts.assetLibraries, path);
+  if (library?.specifier !== '@forgeax/engine/content') return false;
+  if (facts.assetLibraries.some((entry) => EXPLICIT_WATER_CONTENT_LIBRARIES.has(entry.specifier))) {
+    return false;
+  }
+  const rel = filesystemPathRelative(library.root, path, false)?.replaceAll('\\', '/');
+  return rel !== undefined && (rel === 'water' || rel.startsWith('water/'));
+}
+
+/** True when project sources demand optional Water content assets. */
+export function projectDemandsOptionalWaterContent(
+  facts: Pick<ProjectFacts, 'root' | 'assetLibraries'>,
+): boolean {
+  if (facts.assetLibraries.some((entry) => EXPLICIT_WATER_CONTENT_LIBRARIES.has(entry.specifier))) {
+    return true;
+  }
+  const selected = selectDemandedRenderPlugins(facts.root);
+  return selected.usesWater || selected.plugins.includes('water-slw');
+}
 
 /** Project asset roots followed by the read-only roots of mounted asset libraries. */
 export function projectSourceRoots(facts: ProjectFacts): string[] {
@@ -25,11 +64,15 @@ export async function scanProjectSources(
   options: {
     readonly sourceSnapshot?: ScriptablePackSourceSnapshot;
     readonly onSourceFailure?: (path: string, error: PackError) => void;
+    readonly includeOptionalWater?: boolean;
   } = {},
 ) {
   const engineOptions = await projectEngineSourceOptions(facts.root);
+  const includeOptionalWater =
+    options.includeOptionalWater ?? projectDemandsOptionalWaterContent(facts);
   return scanInventory(roots, {
     ignorePath: (path) =>
+      isExcludedOptionalEngineContentPath(facts, path, includeOptionalWater) ||
       isPluginAssetSourceIgnoredPath(
         owningAssetLibrary(facts.assetLibraries, path)?.root ?? facts.root,
         path,

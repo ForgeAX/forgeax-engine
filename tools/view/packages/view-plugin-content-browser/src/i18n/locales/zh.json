@@ -131,8 +131,17 @@
       "modeSource": "源码",
       "items": "{{count}} 项"
     },
+    "references": {
+      "tab": "引用关系",
+      "whereUsedCount": "被引用（{{count}}）",
+      "loading": "正在加载引用关系…",
+      "empty": "目录中未找到引用该资产的其他资产。",
+      "unavailable": "目录依赖图不可用。"
+    },
     "menu": {
       "open": "打开",
+      "findReferences": "查找引用",
+      "revealInSource": "定位源文件",
       "copyPath": "复制路径",
       "copyAssetPath": "复制资产路径",
       "referenceToConversation": "引用到会话",

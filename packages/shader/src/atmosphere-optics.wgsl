@@ -118,7 +118,8 @@ texture_2d<f32>
     position += sun*interval.x;
   }
   let uv=atmosphere_transmittance_uv(m,position,sun);
-  return atmosphere_table_sample(lut,filtering,saturate(uv),0u);
+  let encoded=atmosphere_table_sample(lut,filtering,saturate(uv),0u);
+  return encoded*encoded;
 }
 // Directional-light ground reference in planet-local Y-up coordinates, independent of the observer.
 fn atmosphere_ground_solar_transmittance(m: AtmosphereMedium, sun: vec3<f32>, lut: texture_2d<f32>, filtering: sampler) -> vec3<f32> {
@@ -140,7 +141,7 @@ texture_2d<f32>
   return atmosphere_table_sample(lut,filtering,saturate(uv),1u);
 }
 
-// SkyAtmosphere.usf, IntegrateSingleScatteredLuminance. The separate species
+//IntegrateSingleScatteredLuminance. The separate species
 // share the full-spectrum throughput, but keep independent transmittances.
 struct AtmosphereIncident {
   direction: vec3f,

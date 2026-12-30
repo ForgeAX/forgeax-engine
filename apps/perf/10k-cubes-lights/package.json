@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Deterministic 10,000-cube HDRP pressure consumer for engine-performance admission.",
+  "description": "Deterministic 10,000-cube clustered deferred lighting pressure consumer for engine-performance admission.",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5207",
     "typecheck": "tsc --noEmit",

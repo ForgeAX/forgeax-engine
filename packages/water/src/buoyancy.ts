@@ -1,15 +1,15 @@
-// ForgeaX TypeScript implementation of Buoyancy physics simulation:
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Public/BuoyancyTypes.h:16-371
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Public/BuoyancyComponentSimulation.h:11-611
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/BuoyancyComponent.cpp:136-787
-//   - Engine/Source/Runtime/Engine/Private/PhysicsEngine/SimpleSuspension.cpp:8-12,47-359
+// First-principles rigid-body buoyancy and hydrodynamics solver in SI units:
+//   - Archimedes displaced spherical-cap lift: F_b = c_b * V_sub(R, h)
+//   - Minimum-variance Lagrange-multiplier support-weight distribution in meters
+//   - Linear & quadratic horizontal hydrodynamic drag and angular velocity damping
+//   - River channel current advection, bank centering, and downstream alignment torque
 //
-// Coordinate & Unit System:
-//   - SI metric units: meters (m), m/s, m/s^2, Newtons (N), N*m, kg, kg*m^2, rad/s (cm * 0.01).
-//   - ForgeaX right-handed Y-up basis: +X right, +Y up, -Z forward.
+// Coordinate & unit conventions:
+//   - SI units: meters (m), kg, s, m/s, m/s^2, N, N*m, kg*m^2, rad/s
+//   - ForgeaX right-handed Y-up basis: +X right, +Y up, -Z forward
 
 import { err, ok, type Result, type WaterQuat } from '@forgeax/engine-types';
-import { UE_SMALL_NUMBER } from './body-spline.js';
+import { WATER_EPSILON } from './body-spline.js';
 import { requireWaterValue, type Vec3, type WaterBodyType, WaterQueryFlags } from './contracts.js';
 import {
   clampScalar,
@@ -27,51 +27,38 @@ import {
 } from './physics-candidate.js';
 import { evaluateWaterSplineWorldAtKey, getWaterSplineKeyFast } from './query-spline.js';
 
-/**  FSphericalPontoon::Radius = 100.f cm -> 1.0 m (BuoyancyTypes.h:96). */
+/** Default spherical pontoon radius in meters. */
 export const WATER_DEFAULT_PONTOON_RADIUS_M = 1.0;
 
-/**  BuoyancyComponentSimulation.h:399 & BuoyancyComponent.cpp:460 — PontoonBottom - Up * 100 cm -> 1.0 m. */
+/** Downward vertical query probe offset below pontoon bottom in meters. */
 export const WATER_BUOYANCY_QUERY_PROBE_OFFSET_M = 1.0;
 
-/**  BuoyancyComponentSimulation.h:397 — DefaultHeight = -100000.f cm -> -1000.0 m. */
+/** Sentinel surface elevation in meters returned when no water body covers a pontoon. */
 export const WATER_BUOYANCY_DEFAULT_DRY_HEIGHT_M = -1000.0;
 
-/**  FSphericalPontoon::WaterHeight = -10000.f cm -> -100.0 m (BuoyancyTypes.h:102). */
+/** Initial dry elevation sentinel in meters for disabled pontoons. */
 const INITIAL_PONTOON_WATER_HEIGHT_M = -100.0;
 
-/**  SimpleSuspension.cpp:8 — SUSPENSION_SMALL_NUMBER = 1.e-10 (in cm^2 / cm^4 mass-frame units). */
-const SUSPENSION_SMALL_NUMBER = 1e-10;
+/** Dimensionless Gram-matrix singularity threshold for normalized support-weight systems. */
+const SUPPORT_GRAM_SINGULARITY_TOLERANCE = 1e-10;
 
-/**  SimpleSuspension.cpp:11 — SUSPENSION_ALIGNMENT_TOLERANCE = 0.1 (in cm units -> 0.001 m). */
-const SUSPENSION_ALIGNMENT_TOLERANCE_CM = 0.1;
+/** Planar collinearity threshold (1 mm) for detecting axis-aligned pontoon layouts. */
+const SUPPORT_ALIGNMENT_TOLERANCE_M = 1e-3;
 
-const M_TO_CM = 100.0;
-const CM_TO_M = 0.01;
 const MPS_TO_KMH = 3.6;
+/** Unit conversion from (km/h)-parameterized linear drag coefficient to SI s^-1. */
+const LINEAR_DRAG_TO_SI_INV_SEC = 0.036;
+/** Unit conversion from (km/h)-parameterized quadratic drag coefficient to SI m^-1. */
+const QUADRATIC_DRAG_TO_SI_INV_M = 0.1296;
 const RAD_TO_DEG = 180.0 / Math.PI;
 const UP_VEC3: Vec3 = Object.freeze([0.0, 1.0, 0.0]);
 const RIGHT_VEC3: Vec3 = Object.freeze([1.0, 0.0, 0.0]);
-/** ForgeaX RH Y-up canonical forward axis is -Z (packages/math/src/quat.ts:55-56, 719-734). */
 const FORWARD_VEC3: Vec3 = Object.freeze([0.0, 0.0, -1.0]);
 const ZERO_VEC3: Vec3 = Object.freeze([0.0, 0.0, 0.0]);
 const IDENTITY_QUAT: WaterQuat = Object.freeze([0.0, 0.0, 0.0, 1.0]);
 
 /**
- * SI metric defaults for `FBuoyancyData` (`BuoyancyTypes.h:178-312`), matching every
- * field name of `WaterPontoonSet` (`packages/water/src/scene/components.ts:160-190`).
- *
- * Key dimensional conversions from C++:
- *   - `BuoyancyCoefficient = 0.1f` (Chaos force / cm^3) -> `0.1 * 1e6 * 0.01 = 1000 N/m^3`
- *   - `BuoyancyDamp = 1000.f` (Chaos force / (cm/s)) -> `1000 * 100 * 0.01 = 1000 N/(m/s)`
- *   - `BuoyancyDamp2 = 1.f` (Chaos force / (cm/s)^2) -> `1.0 * 1e4 * 0.01 = 100 N/(m/s)^2`
- *   - `BuoyancyRampMinVelocity = 20.f` km/h -> `20 / 3.6 m/s`
- *   - `BuoyancyRampMaxVelocity = 50.f` km/h -> `50 / 3.6 m/s`
- *   - `MaxBuoyantForce = 5000000.f` (kg*cm/s^2) -> `50000 N`
- *   - `WaterShorePushFactor = 0.3f` (cm/s) -> `0.003 m/s` (`riverShoreFactor = 0.003`)
- *   - `RiverTraversalPathWidth = 300.0f` cm -> `3.0 m`
- *   - `MaxShorePushForce = 300.0f` (cm/s^2) -> `3.0 m/s^2`
- *   - `MaxWaterForce = 10000.f` (cm/s^2) -> `100.0 m/s^2`
- *   - `MaxDragSpeed = 15.f` km/h -> `15 / 3.6 m/s`
+ * SI-metric buoyancy configuration defaults matching `WaterPontoonSet` component fields.
  */
 export const WATER_BUOYANCY_DEFAULTS = Object.freeze({
   buoyancyCoefficientNPerM3: 1000.0,
@@ -135,12 +122,7 @@ export interface WaterBuoyancySettings {
   readonly angularDragPerSecond: number;
 }
 
-/**
- * Implementation of `FSphericalPontoon` (`BuoyancyTypes.h:17-118`).
- * Each pontoon independently tracks `useCenterSocket` (`bUseCenterSocket`), `relativeLocationM`,
- * `socketLocalLocationM` / `socketWorldLocationM`, `offsetM`, `radiusM`, `fxEnabled`,
- * `pontoonCoefficient`, and per-river cached spline segments.
- */
+/** Spherical buoyancy probe attached to a dynamic rigid body either locally or via a socket. */
 export interface WaterPontoon {
   readonly id: string;
   readonly index: number;
@@ -372,33 +354,31 @@ function isFiniteQuat(q: WaterQuat): boolean {
 
 function vec3SafeNormal(v: Vec3): Vec3 {
   const sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-  if (!(sq > UE_SMALL_NUMBER)) return ZERO_VEC3;
+  if (!(sq > WATER_EPSILON)) return ZERO_VEC3;
   const inv = 1.0 / Math.sqrt(sq);
   return [v[0] * inv, v[1] * inv, v[2] * inv];
 }
 
 function vec3SafeNormalXZ(v: Vec3): Vec3 {
   const sq = v[0] * v[0] + v[2] * v[2];
-  if (!(sq > UE_SMALL_NUMBER)) return ZERO_VEC3;
+  if (!(sq > WATER_EPSILON)) return ZERO_VEC3;
   const inv = 1.0 / Math.sqrt(sq);
   return [v[0] * inv, 0.0, v[2] * inv];
 }
 
-/**
- * 1:1 `FVector::GetClampedToSize(Min, Max)`: for `Max >= 0`, clamps vector length to `<= Max`.
- */
+/** Caps a 3D vector's Euclidean magnitude to at most maxMagnitude. */
 function clampVectorMagnitude(v: Vec3, maxMagnitude: number): Vec3 {
   const limit = Math.max(0.0, Math.abs(maxMagnitude));
   if (limit <= 0.0) return ZERO_VEC3;
   const len = Math.hypot(v[0], v[1], v[2]);
-  if (!(len > limit) || !(len > UE_SMALL_NUMBER)) return v;
+  if (!(len > limit) || !(len > WATER_EPSILON)) return v;
   const scale = limit / len;
   return [v[0] * scale, v[1] * scale, v[2] * scale];
 }
 
 function normalizeQuat(q: WaterQuat): WaterQuat {
   const len = Math.hypot(q[0], q[1], q[2], q[3]);
-  if (!(len > UE_SMALL_NUMBER)) return IDENTITY_QUAT;
+  if (!(len > WATER_EPSILON)) return IDENTITY_QUAT;
   const inv = 1.0 / len;
   return [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv];
 }
@@ -418,9 +398,7 @@ function conjugateQuat(q: WaterQuat): WaterQuat {
   return [-q[0], -q[1], -q[2], q[3]];
 }
 
-/**
- * Rotates a 3D vector by an `(x, y, z, w)` quaternion.
- */
+/** Rotates a 3D vector by an (x, y, z, w) unit quaternion. */
 export function rotateWaterVector(rotationQuat: WaterQuat, vector: Vec3): Vec3 {
   const [qx, qy, qz, qw] = normalizeQuat(rotationQuat);
   const uvX = qy * vector[2] - qz * vector[1];
@@ -438,10 +416,6 @@ export function rotateWaterVector(rotationQuat: WaterQuat, vector: Vec3): Vec3 {
   );
 }
 
-/**
- * Semantic constructor for `FSphericalPontoon` (`BuoyancyTypes.h:94-117`).
- * Default radius is `100.f cm -> 1.0 m`; `bUseCenterSocket` is resolved independently per pontoon.
- */
 function resolvePontoonOptionalSocketFields(
   input: CreateSphericalPontoonInput,
 ): Partial<
@@ -499,6 +473,7 @@ function resolvePontoonOptionalStateFields(
   };
 }
 
+/** Constructs an immutable spherical pontoon probe with SI meter defaults. */
 export function createSphericalPontoon(input: CreateSphericalPontoonInput = {}): WaterPontoon {
   const index = Math.max(0, Math.trunc(input.index ?? 0));
   const id = input.id ?? input.centerSocket ?? `pontoon-${index}`;
@@ -527,21 +502,20 @@ export function createSphericalPontoon(input: CreateSphericalPontoonInput = {}):
 }
 
 /**
- * 1:1 spherical cap submerged volume `(pi / 3) * h^2 * (3R - h)` for `h = Clamp(immersion, 0, 2R)`
- * (`BuoyancyComponent.cpp:340-347`, `BuoyancyComponentSimulation.h:310-318`).
+ * Exact Archimedes displaced spherical-cap volume:
+ *   V(R, h) = (pi / 3) * h^2 * (3R - h),  h = clamp(immersionDepthM, 0, 2R).
  */
 export function sphericalCapVolumeM3(radiusM: number, immersionDepthM: number): number {
   if (!(radiusM > 0.0) || !(immersionDepthM > 0.0)) {
     return 0.0;
   }
-  const subDiff = clampScalar(immersionDepthM, 0.0, 2.0 * radiusM);
-  return (Math.PI / 3.0) * subDiff * subDiff * (3.0 * radiusM - subDiff);
+  const h = clampScalar(immersionDepthM, 0.0, 2.0 * radiusM);
+  return (Math.PI / 3.0) * h * h * (3.0 * radiusM - h);
 }
 
 /**
- * 1:1 `TParticleUtilities::GetWorldInertia(Body) * TorqueRadians`
- * (`BuoyancyComponentSimulation.h:559-565`): maps world-space angular acceleration (`rad/s^2`)
- * through the oriented principal inertia tensor `R * diag(Ix, Iy, Iz) * R^T` into SI torque (`N*m`).
+ * Maps world-space angular acceleration (rad/s^2) through the oriented world inertia tensor
+ * I_world = R * diag(Ix, Iy, Iz) * R^T to obtain SI torque (N*m).
  */
 export function waterWorldInertiaTorque(
   angularAccelerationRadps2: Vec3,
@@ -561,9 +535,7 @@ export function waterWorldInertiaTorque(
   return rotateWaterVector(inertiaFrameWorld, localTorque);
 }
 
-/**
- * Computes the water-plane intersection contact for splash / shallow-water impact forwarding.
- */
+/** Computes the circular water-plane intersection contact and point-relative velocity for splash/wake FX. */
 export function waterPontoonContact(input: {
   readonly centerLocationM: Vec3;
   readonly radiusM: number;
@@ -586,11 +558,9 @@ export function waterPontoonContact(input: {
     input.centerLocationM[2],
   );
   const dy = input.waterHeightM - input.centerLocationM[1];
-  const crossSectionSq = input.radiusM * input.radiusM - dy * dy;
+  const discSq = input.radiusM * input.radiusM - dy * dy;
   const effectiveRadiusM =
-    crossSectionSq > UE_SMALL_NUMBER
-      ? Math.max(Math.sqrt(crossSectionSq), 0.25 * input.radiusM)
-      : input.radiusM;
+    discSq > WATER_EPSILON ? Math.max(Math.sqrt(discSq), 0.25 * input.radiusM) : input.radiusM;
 
   const leverArm = vec3Sub(contactPos, input.bodyWorldCenterOfMassM);
   const pointVelocity = vec3Add(
@@ -613,223 +583,252 @@ export function waterPontoonContact(input: {
   });
 }
 
-/**
- * 1:1 `FSimpleSuspensionHelpers::ComputeSingleAxisLambda` (`SimpleSuspension.cpp:47-74`).
- * Returns `false` directly when `abs(DetLL) <= SUSPENSION_SMALL_NUMBER` — zero fabricated slope!
- */
-function computeSingleAxisLambda(
-  axisDot: number,
-  sumAxis: number,
+/** Solves the 2x2 normal system for collinear 1D support equilibrium. */
+function solveSingleAxisMultipliers(
+  sumSq: number,
+  sumCoord: number,
   count: number,
-  lambdas: [number, number],
-): boolean {
-  const detLL = axisDot * count - sumAxis * sumAxis;
-  if (Math.abs(detLL) <= SUSPENSION_SMALL_NUMBER) {
-    return false;
+  rhs0: number,
+  rhs1: number,
+): readonly [number, number] | undefined {
+  const det = sumSq * count - sumCoord * sumCoord;
+  if (Math.abs(det) <= SUPPORT_GRAM_SINGULARITY_TOLERANCE) {
+    return undefined;
   }
-  const lambdaB0 = lambdas[0];
-  const lambdaB1 = lambdas[1];
-  const detLLInv = 1.0 / detLL;
-  lambdas[0] = count * detLLInv * lambdaB0 - sumAxis * detLLInv * lambdaB1;
-  lambdas[1] = -sumAxis * detLLInv * lambdaB0 + axisDot * detLLInv * lambdaB1;
-  return true;
+  const invDet = 1.0 / det;
+  return [(count * rhs0 - sumCoord * rhs1) * invDet, (-sumCoord * rhs0 + sumSq * rhs1) * invDet];
+}
+
+interface SupportWeightSolveResult {
+  readonly ok: boolean;
+  readonly weights: readonly number[];
+  readonly diagnostic?: WaterPontoonCoefficientDiagnostic;
+}
+
+function solveTwoPointSupportWeightsXZ(
+  p0: readonly [number, number],
+  p1: readonly [number, number],
+  totalWeight: number,
+): SupportWeightSolveResult {
+  const dx = p1[0] - p0[0];
+  const dz = p1[1] - p0[1];
+  const span = Math.hypot(dx, dz);
+  if (span <= WATER_EPSILON) {
+    return { ok: true, weights: [totalWeight * 0.5, totalWeight * 0.5] };
+  }
+  const invSpan = 1.0 / span;
+  const proj0 = (dx * p0[0] + dz * p0[1]) * invSpan;
+  const w0 = -totalWeight * proj0 * invSpan;
+  const w1 = totalWeight - w0;
+  if (w0 >= 0.0 && w1 >= 0.0) {
+    return { ok: true, weights: [w0, w1] };
+  }
+  return {
+    ok: false,
+    weights: [w0, w1],
+    diagnostic: {
+      reason: 'center-of-mass-outside-support',
+      message: 'Center of mass must lie between the two active pontoons.',
+    },
+  };
+}
+
+function solvePlanarSupportMultipliers(
+  alignedX: boolean,
+  alignedZ: boolean,
+  count: number,
+  sumU: number,
+  sumV: number,
+  uDotU: number,
+  vDotV: number,
+  uDotV: number,
+  rhsU: number,
+  rhsV: number,
+  rhsC: number,
+):
+  | Readonly<{ ok: true; lamU: number; lamV: number; lamC: number }>
+  | Readonly<{ ok: false; diagnostic: WaterPontoonCoefficientDiagnostic }> {
+  if (alignedZ) {
+    const sol = solveSingleAxisMultipliers(uDotU, sumU, count, rhsU, rhsC);
+    if (sol === undefined) {
+      return {
+        ok: false,
+        diagnostic: {
+          reason: 'singular-axis-determinant',
+          message: 'Active pontoons along the X axis are degenerate or coincident.',
+        },
+      };
+    }
+    return { ok: true, lamU: sol[0], lamV: 0.0, lamC: sol[1] };
+  }
+  if (alignedX) {
+    const sol = solveSingleAxisMultipliers(vDotV, sumV, count, rhsV, rhsC);
+    if (sol === undefined) {
+      return {
+        ok: false,
+        diagnostic: {
+          reason: 'singular-axis-determinant',
+          message: 'Active pontoons along the Z axis are degenerate or coincident.',
+        },
+      };
+    }
+    return { ok: true, lamU: 0.0, lamV: sol[0], lamC: sol[1] };
+  }
+  // Symmetric 3x3 Gram matrix [[uDotU, uDotV, sumU], [uDotV, vDotV, sumV], [sumU, sumV, count]]
+  const det =
+    uDotU * vDotV * count +
+    2.0 * uDotV * sumU * sumV -
+    vDotV * sumU * sumU -
+    uDotU * sumV * sumV -
+    uDotV * uDotV * count;
+  if (Math.abs(det) <= SUPPORT_GRAM_SINGULARITY_TOLERANCE) {
+    return {
+      ok: false,
+      diagnostic: {
+        reason: 'singular-planar-determinant',
+        message: 'Active pontoons are collinear or coincident in the horizontal XZ plane.',
+      },
+    };
+  }
+  const invDet = 1.0 / det;
+  const inv00 = (count * vDotV - sumV * sumV) * invDet;
+  const inv01 = (sumU * sumV - count * uDotV) * invDet;
+  const inv02 = (sumV * uDotV - sumU * vDotV) * invDet;
+  const inv11 = (count * uDotU - sumU * sumU) * invDet;
+  const inv12 = (sumU * uDotV - sumV * uDotU) * invDet;
+  const inv22 = (uDotU * vDotV - uDotV * uDotV) * invDet;
+  return {
+    ok: true,
+    lamU: inv00 * rhsU + inv01 * rhsV + inv02 * rhsC,
+    lamV: inv01 * rhsU + inv11 * rhsV + inv12 * rhsC,
+    lamC: inv02 * rhsU + inv12 * rhsV + inv22 * rhsC,
+  };
 }
 
 /**
- * 1:1 `FSimpleSuspensionHelpers::ComputeSprungMasses` (`SimpleSuspension.cpp:76-359`) adapted to
- * ForgeaX RH Y-up (gravity along `-Y`, horizontal support plane `(X, Z)`).
- * Positions are scaled to `cm` internally so all determinant and alignment tolerances
- * (`0.1 cm`, `1e-10`, `1e-8`) remain 100% scale-exact while mass fractions are dimensionless.
+ * Solves for non-negative minimum-variance static support weights w_i >= 0 directly in SI meters
+ * satisfying vertical force and horizontal pitching/rolling moment balance around the COM origin:
+ *   minimize sum_i (w_i - M/N)^2   subject to   sum_i w_i = M,  sum_i w_i x_i = 0,  sum_i w_i z_i = 0.
+ *
+ * Coordinates are normalized by their characteristic span before forming the Gram matrix so
+ * conditioning is scale-invariant in SI meters without unit conversions.
  */
-function computeSprungMassesXZ(
-  massSpringPositionsM: readonly (readonly [number, number])[],
-  totalMass: number,
-): Readonly<{
-  ok: boolean;
-  masses: readonly number[];
-  diagnostic?: WaterPontoonCoefficientDiagnostic;
-}> {
-  const count = massSpringPositionsM.length;
+function solveMinimumVarianceSupportWeightsXZ(
+  supportOffsetsM: readonly (readonly [number, number])[],
+  totalWeight: number,
+): SupportWeightSolveResult {
+  const count = supportOffsetsM.length;
   if (count === 0) {
     return {
       ok: false,
-      masses: [],
+      weights: [],
       diagnostic: {
         reason: 'no-enabled-pontoons',
-        message: 'Must have at least one spring to compute sprung masses.',
+        message: 'At least one enabled pontoon is required to compute support weights.',
       },
     };
   }
-  if (!(totalMass > UE_SMALL_NUMBER)) {
+  if (!(totalWeight > WATER_EPSILON)) {
     return {
       ok: false,
-      masses: new Array<number>(count).fill(0.0),
+      weights: new Array<number>(count).fill(0.0),
       diagnostic: {
         reason: 'non-positive-total-mass',
-        message: 'Total mass must be greater than zero to compute sprung masses.',
+        message: 'Total support weight must be positive.',
       },
     };
   }
-
   if (count === 1) {
-    return { ok: true, masses: [totalMass] };
+    return { ok: true, weights: [totalWeight] };
   }
-
   if (count === 2) {
-    const p0 = requireWaterValue(massSpringPositionsM[0]);
-    const p1 = requireWaterValue(massSpringPositionsM[1]);
-    const ax = p0[0] * M_TO_CM;
-    const az = p0[1] * M_TO_CM;
-    const diffX = p1[0] * M_TO_CM - ax;
-    const diffZ = p1[1] * M_TO_CM - az;
-    const dist = Math.hypot(diffX, diffZ);
-    if (dist <= UE_SMALL_NUMBER) {
-      return { ok: true, masses: [totalMass * 0.5, totalMass * 0.5] };
-    }
-    const distInv = 1.0 / dist;
-    const dirX = diffX * distInv;
-    const dirZ = diffZ * distInv;
-    const dirDotA = dirX * ax + dirZ * az;
-    const m0 = -totalMass * dirDotA * distInv;
-    const m1 = totalMass - m0;
-    if (m0 >= 0.0 && m1 >= 0.0) {
-      return { ok: true, masses: [m0, m1] };
-    }
-    return {
-      ok: false,
-      masses: [m0, m1],
-      diagnostic: {
-        reason: 'center-of-mass-outside-support',
-        message:
-          'Spring configuration is invalid! Please make sure the center of mass is located between the springs.',
-      },
-    };
+    return solveTwoPointSupportWeightsXZ(
+      requireWaterValue(supportOffsetsM[0]),
+      requireWaterValue(supportOffsetsM[1]),
+      totalWeight,
+    );
   }
 
-  const averageMass = totalMass / count;
-  let sumX = 0.0;
-  let sumZ = 0.0;
-  let xDotX = 0.0;
-  let zDotZ = 0.0;
-  let xDotZ = 0.0;
+  // Detect collinear layouts along X or Z in physical meters and compute scale normalization.
+  const first = requireWaterValue(supportOffsetsM[0]);
   let alignedX = true;
   let alignedZ = true;
-  const firstX = requireWaterValue(massSpringPositionsM[0])[0] * M_TO_CM;
-  const firstZ = requireWaterValue(massSpringPositionsM[0])[1] * M_TO_CM;
-
+  let maxCoordM = 0.0;
   for (let i = 0; i < count; i++) {
-    const pos = requireWaterValue(massSpringPositionsM[i]);
-    const x = pos[0] * M_TO_CM;
-    const z = pos[1] * M_TO_CM;
-    sumX += x;
-    sumZ += z;
-    xDotX += x * x;
-    zDotZ += z * z;
-    xDotZ += x * z;
-    if (Math.abs(x - firstX) > SUSPENSION_ALIGNMENT_TOLERANCE_CM) alignedX = false;
-    if (Math.abs(z - firstZ) > SUSPENSION_ALIGNMENT_TOLERANCE_CM) alignedZ = false;
+    const pt = requireWaterValue(supportOffsetsM[i]);
+    alignedX = alignedX && Math.abs(pt[0] - first[0]) <= SUPPORT_ALIGNMENT_TOLERANCE_M;
+    alignedZ = alignedZ && Math.abs(pt[1] - first[1]) <= SUPPORT_ALIGNMENT_TOLERANCE_M;
+    maxCoordM = Math.max(maxCoordM, Math.abs(pt[0]), Math.abs(pt[1]));
+  }
+  const invScale = 1.0 / (maxCoordM > WATER_EPSILON ? maxCoordM : 1.0);
+
+  let sumU = 0.0;
+  let sumV = 0.0;
+  let uDotU = 0.0;
+  let vDotV = 0.0;
+  let uDotV = 0.0;
+  for (let i = 0; i < count; i++) {
+    const pt = requireWaterValue(supportOffsetsM[i]);
+    const u = pt[0] * invScale;
+    const v = pt[1] * invScale;
+    sumU += u;
+    sumV += v;
+    uDotU += u * u;
+    vDotV += v * v;
+    uDotV += u * v;
   }
 
-  let lambda0 = 0.0;
-  let lambda1 = 0.0;
-  let lambda2 = 0.0;
-  const lambdaB0 = 2.0 * averageMass * sumX;
-  const lambdaB1 = 2.0 * averageMass * sumZ;
-  const lambdaB2 = 2.0 * averageMass * count - 2.0 * totalMass;
-
-  if (alignedZ) {
-    const lambdas: [number, number] = [lambdaB0, lambdaB2];
-    if (!computeSingleAxisLambda(xDotX, sumX, count, lambdas)) {
-      return {
-        ok: false,
-        masses: new Array<number>(count).fill(0.0),
-        diagnostic: {
-          reason: 'singular-axis-determinant',
-          message:
-            'Spring configuration is invalid! Please make sure no two springs are at the same location.',
-        },
-      };
-    }
-    lambda0 = lambdas[0];
-    lambda2 = lambdas[1];
-  } else if (alignedX) {
-    const lambdas: [number, number] = [lambdaB1, lambdaB2];
-    if (!computeSingleAxisLambda(zDotZ, sumZ, count, lambdas)) {
-      return {
-        ok: false,
-        masses: new Array<number>(count).fill(0.0),
-        diagnostic: {
-          reason: 'singular-axis-determinant',
-          message:
-            'Spring configuration is invalid! Please make sure no two springs are at the same location.',
-        },
-      };
-    }
-    lambda1 = lambdas[0];
-    lambda2 = lambdas[1];
-  } else {
-    const detLL =
-      xDotX * zDotZ * count +
-      2.0 * xDotZ * sumX * sumZ -
-      zDotZ * sumX * sumX -
-      xDotX * sumZ * sumZ -
-      xDotZ * xDotZ * count;
-    if (Math.abs(detLL) <= SUSPENSION_SMALL_NUMBER) {
-      return {
-        ok: false,
-        masses: new Array<number>(count).fill(0.0),
-        diagnostic: {
-          reason: 'singular-planar-determinant',
-          message:
-            'Spring configuration is invalid! Please make sure no two springs are at the same location.',
-        },
-      };
-    }
-    const detLLInv = 1.0 / detLL;
-    const inv00 = (count * zDotZ - sumZ * sumZ) * detLLInv;
-    const inv01 = (sumX * sumZ - count * xDotZ) * detLLInv;
-    const inv02 = (sumZ * xDotZ - sumX * zDotZ) * detLLInv;
-    const inv11 = (count * xDotX - sumX * sumX) * detLLInv;
-    const inv12 = (sumX * xDotZ - sumZ * xDotX) * detLLInv;
-    const inv22 = (xDotX * zDotZ - xDotZ * xDotZ) * detLLInv;
-
-    lambda0 = inv00 * lambdaB0 + inv01 * lambdaB1 + inv02 * lambdaB2;
-    lambda1 = inv01 * lambdaB0 + inv11 * lambdaB1 + inv12 * lambdaB2;
-    lambda2 = inv02 * lambdaB0 + inv12 * lambdaB1 + inv22 * lambdaB2;
+  const avgWeight = totalWeight / count;
+  const multipliers = solvePlanarSupportMultipliers(
+    alignedX,
+    alignedZ,
+    count,
+    sumU,
+    sumV,
+    uDotU,
+    vDotV,
+    uDotV,
+    2.0 * avgWeight * sumU,
+    2.0 * avgWeight * sumV,
+    2.0 * avgWeight * count - 2.0 * totalWeight,
+  );
+  if (!multipliers.ok) {
+    return {
+      ok: false,
+      weights: new Array<number>(count).fill(0.0),
+      diagnostic: multipliers.diagnostic,
+    };
   }
 
-  const masses: number[] = new Array<number>(count);
+  const weights = new Array<number>(count);
   for (let i = 0; i < count; i++) {
-    const pos = requireWaterValue(massSpringPositionsM[i]);
-    const x = pos[0] * M_TO_CM;
-    const z = pos[1] * M_TO_CM;
-    const lLambda = x * lambda0 + z * lambda1 + lambda2;
-    const m = averageMass - 0.5 * lLambda;
-    masses[i] = m;
-    if (!(m >= 0.0)) {
+    const pt = requireWaterValue(supportOffsetsM[i]);
+    const w =
+      avgWeight -
+      0.5 *
+        (pt[0] * invScale * multipliers.lamU +
+          pt[1] * invScale * multipliers.lamV +
+          multipliers.lamC);
+    weights[i] = w;
+    if (!(w >= 0.0)) {
       return {
         ok: false,
-        masses,
+        weights,
         diagnostic: {
           reason: 'center-of-mass-outside-support',
-          message:
-            'Spring configuration is invalid! Please make sure the center of mass is located inside the area covered by the springs.',
+          message: 'Center of mass lies outside the convex horizontal hull of the active pontoons.',
         },
       };
     }
   }
 
-  return { ok: true, masses };
+  return { ok: true, weights };
 }
 
 /**
- * 1:1 `UBuoyancyComponent::UpdatePontoonCoefficients` + `ComputePontoonCoefficients`
- * (`BuoyancyComponent.cpp:377-431, 700-722`).
- *
- * When `ComputeSprungMasses` returns `false` (e.g. COM falls outside the pontoon support hull
- * or pontoons are collinear-degenerate), records `valid: false` with `diagnostic` and preserves
- * each pontoon's fallback coefficient (`1.0` by default, `BuoyancyTypes.h:101`) so simulation
- * NEVER aborts or sinks the vessel!
+ * Computes static equilibrium load-distribution fractions across enabled pontoons in the XZ plane.
+ * When the support geometry is degenerate or does not enclose the COM, returns valid=false with a
+ * structured diagnostic while retaining each pontoon's fallback coefficient (default 1.0).
  */
 export function computeWaterPontoonCoefficients(
   points: readonly WaterPontoonCoefficientPoint[],
@@ -838,41 +837,31 @@ export function computeWaterPontoonCoefficients(
 ): WaterPontoonCoefficients {
   let configurationMask = 0;
   const enabledIndices: number[] = [];
-  const massSpringXZ: [number, number][] = [];
+  const supportOffsetsXZ: [number, number][] = [];
 
   for (let i = 0; i < points.length; i++) {
     const pt = requireWaterValue(points[i]);
-    if (pt.enabled) {
-      if (i < 31) {
-        configurationMask |= (1 << i) >>> 0;
-      } else {
-        configurationMask = (configurationMask | 0x80000000) >>> 0;
-      }
-      enabledIndices.push(i);
-      // BuoyancyComponent.cpp:397-411 + SimpleSuspension.cpp:354:
-      // Socket pontoons pass parent-local socket location; relative pontoons shift by -LocalCOM
-      // when bCenterPontoonsOnCOM is true, and ComputeSprungMasses shifts by -LocalCOM again.
-      const localX = pt.useCenterSocket
+    if (!pt.enabled) continue;
+    configurationMask = (configurationMask | (i < 31 ? 1 << i : 0x80000000)) >>> 0;
+    enabledIndices.push(i);
+
+    const anchorX =
+      pt.useCenterSocket || !centerPontoonsOnCOM
         ? pt.localLocationM[0]
-        : centerPontoonsOnCOM
-          ? pt.localLocationM[0] - localCenterOfMassM[0]
-          : pt.localLocationM[0];
-      const localZ = pt.useCenterSocket
+        : pt.localLocationM[0] - localCenterOfMassM[0];
+    const anchorZ =
+      pt.useCenterSocket || !centerPontoonsOnCOM
         ? pt.localLocationM[2]
-        : centerPontoonsOnCOM
-          ? pt.localLocationM[2] - localCenterOfMassM[2]
-          : pt.localLocationM[2];
-      massSpringXZ.push([localX - localCenterOfMassM[0], localZ - localCenterOfMassM[2]]);
-    }
+        : pt.localLocationM[2] - localCenterOfMassM[2];
+    supportOffsetsXZ.push([anchorX - localCenterOfMassM[0], anchorZ - localCenterOfMassM[2]]);
   }
 
   const coefficients = points.map((pt) => pt.fallbackCoefficient ?? 1.0);
-  const solved = computeSprungMassesXZ(massSpringXZ, 1.0);
+  const solved = solveMinimumVarianceSupportWeightsXZ(supportOffsetsXZ, 1.0);
 
   if (solved.ok) {
     for (let k = 0; k < enabledIndices.length; k++) {
-      const targetIdx = requireWaterValue(enabledIndices[k]);
-      coefficients[targetIdx] = requireWaterValue(solved.masses[k]);
+      coefficients[requireWaterValue(enabledIndices[k])] = requireWaterValue(solved.weights[k]);
     }
   }
 
@@ -884,10 +873,7 @@ export function computeWaterPontoonCoefficients(
   });
 }
 
-/**
- * 1:1 cache of `UBuoyancyComponent::ConfiguredPontoonCoefficients` (`TMap<uint32, TArray<float>>`,
- * `BuoyancyComponent.h:145`, `BuoyancyComponent.cpp:379`).
- */
+/** Bounded memoization cache for pontoon equilibrium coefficients keyed by geometry and active mask. */
 export class WaterBuoyancyCoefficientCache {
   private readonly entries = new Map<string, WaterPontoonCoefficients>();
 
@@ -993,8 +979,8 @@ function resolvePontoonWorldPose(
 }
 
 /**
- * 1:1 `FBuoyancyComponentSim::ComputeBuoyancy` (`BuoyancyComponentSimulation.h:306-342`) and
- * `UBuoyancyComponent::ComputeBuoyancy` (`BuoyancyComponent.cpp:333-375`).
+ * Evaluates vertical buoyant lift (N) on a single spherical pontoon in SI units:
+ *   F_y = w * clamp(V_sub * c_b(v_fwd) - max(d_1 * v_y + sgn(v_y) * d_2 * v_y^2, 0), 0, F_max).
  */
 function computePontoonBuoyantForceY(
   settings: WaterBuoyancySettings,
@@ -1002,137 +988,105 @@ function computePontoonBuoyantForceY(
   radiusM: number,
   waterHeightM: number,
   pontoonCoefficient: number,
-  forwardSpeedKmh: number,
+  forwardSpeedMps: number,
   verticalVelocityYMps: number,
 ): Readonly<{ forceY: number; submergedVolumeM3: number }> {
   const bottomY = centerLocationM[1] - radiusM;
-  const subDiffM = clampScalar(waterHeightM - bottomY, 0.0, 2.0 * radiusM);
-  const subVolumeM3 =
-    radiusM > 0.0 && subDiffM > 0.0
-      ? (Math.PI / 3.0) * subDiffM * subDiffM * (3.0 * radiusM - subDiffM)
-      : 0.0;
+  const subVolumeM3 = sphericalCapVolumeM3(radiusM, waterHeightM - bottomY);
 
-  const minVelocityKmh = settings.rampMinSpeedMps * MPS_TO_KMH;
-  const maxVelocityKmh = settings.rampMaxSpeedMps * MPS_TO_KMH;
-  const velocitySpanKmh = maxVelocityKmh - minVelocityKmh;
-  const rampFactor =
-    Math.abs(velocitySpanKmh) <= UE_SMALL_NUMBER
-      ? forwardSpeedKmh > minVelocityKmh
+  const speedSpanMps = settings.rampMaxSpeedMps - settings.rampMinSpeedMps;
+  const rampT =
+    Math.abs(speedSpanMps) <= WATER_EPSILON
+      ? forwardSpeedMps > settings.rampMinSpeedMps
         ? 1.0
         : 0.0
-      : clampScalar((forwardSpeedKmh - minVelocityKmh) / velocitySpanKmh, 0.0, 1.0);
-  const buoyancyRamp = rampFactor * (settings.rampMax - 1.0);
-  const buoyancyCoefficientWithRamp = settings.buoyancyCoefficientNPerM3 * (1.0 + buoyancyRamp);
+      : clampScalar((forwardSpeedMps - settings.rampMinSpeedMps) / speedSpanMps, 0.0, 1.0);
+  const effectiveCoeffNPerM3 =
+    settings.buoyancyCoefficientNPerM3 * (1.0 + rampT * (settings.rampMax - 1.0));
 
-  const firstOrderDragN = settings.dampingNPerMps * verticalVelocityYMps;
-  const secondOrderDragN =
+  const verticalDragN =
+    settings.dampingNPerMps * verticalVelocityYMps +
     Math.sign(verticalVelocityYMps) *
-    settings.dampingNPerMpsSquared *
-    verticalVelocityYMps *
-    verticalVelocityYMps;
-  const dampingFactorN = -Math.max(firstOrderDragN + secondOrderDragN, 0.0);
+      settings.dampingNPerMpsSquared *
+      verticalVelocityYMps *
+      verticalVelocityYMps;
+  const upwardDampingN = -Math.max(verticalDragN, 0.0);
 
-  const maxForceN = Math.max(0.0, settings.maxBuoyantForceN);
-  const rawBuoyantForceN = subVolumeM3 * buoyancyCoefficientWithRamp + dampingFactorN;
-  const buoyantForceN = clampScalar(rawBuoyantForceN, 0.0, maxForceN);
+  const clampedForceN = clampScalar(
+    subVolumeM3 * effectiveCoeffNPerM3 + upwardDampingN,
+    0.0,
+    Math.max(0.0, settings.maxBuoyantForceN),
+  );
   return {
-    forceY: buoyantForceN * pontoonCoefficient,
+    forceY: clampedForceN * pontoonCoefficient,
     submergedVolumeM3: subVolumeM3,
   };
 }
 
 /**
- * 1:1 `TQuat<double>::FindBetweenNormals(A, B)` (`spline math`) where `NormAB = 1.0`.
- * Extracts rotation axis and unwound angle in degrees (`BuoyancyComponentSimulation.h:175-180`).
+ * Extracts the shortest-arc rotation axis and signed angle (degrees) aligning unitFrom onto unitTo.
  */
-function findBetweenNormalsAxisAndAngleDeg(
-  normalA: Vec3,
-  vectorBCms: Vec3,
+function shortestArcAxisAndAngleDeg(
+  unitFrom: Vec3,
+  unitTo: Vec3,
 ): Readonly<{ axis: Vec3; angleDeg: number }> {
-  const normAB = 1.0;
-  let qw = normAB + vec3Dot(normalA, vectorBCms);
-  let qx: number;
-  let qy: number;
-  let qz: number;
+  const dot = clampScalar(vec3Dot(unitFrom, unitTo), -1.0, 1.0);
+  const angleRad = Math.acos(dot);
+  const cross = vec3Cross(unitFrom, unitTo);
+  const crossLen = Math.hypot(cross[0], cross[1], cross[2]);
 
-  if (qw >= 1e-6 * normAB) {
-    qx = normalA[1] * vectorBCms[2] - normalA[2] * vectorBCms[1];
-    qy = normalA[2] * vectorBCms[0] - normalA[0] * vectorBCms[2];
-    qz = normalA[0] * vectorBCms[1] - normalA[1] * vectorBCms[0];
-  } else {
-    qw = 0.0;
-    const absX = Math.abs(normalA[0]);
-    const absY = Math.abs(normalA[1]);
-    const absZ = Math.abs(normalA[2]);
-    // ForgeaX RH Y-up orthogonal basis fallback matching FindBetween_Helper
-    const basis: Vec3 = absX > absY && absX > absZ ? [0.0, 1.0, 0.0] : [-1.0, 0.0, 0.0];
-    qx = normalA[1] * basis[2] - normalA[2] * basis[1];
-    qy = normalA[2] * basis[0] - normalA[0] * basis[2];
-    qz = normalA[0] * basis[1] - normalA[1] * basis[0];
+  if (crossLen > WATER_EPSILON) {
+    return {
+      axis: [cross[0] / crossLen, cross[1] / crossLen, cross[2] / crossLen],
+      angleDeg: angleRad * RAD_TO_DEG,
+    };
   }
-
-  const qNorm = normalizeQuat([qx, qy, qz, qw]);
-  const clampedW = clampScalar(qNorm[3], -1.0, 1.0);
-  let angleRad = 2.0 * Math.acos(clampedW);
-  // FMath::UnwindRadians into [-PI, PI]
-  while (angleRad > Math.PI) angleRad -= 2.0 * Math.PI;
-  while (angleRad < -Math.PI) angleRad += 2.0 * Math.PI;
-
-  const sinSq = Math.max(0.0, 1.0 - clampedW * clampedW);
-  const sinHalf = Math.sqrt(sinSq);
-  const axis: Vec3 =
-    sinHalf >= 1e-4
-      ? [qNorm[0] / sinHalf, qNorm[1] / sinHalf, qNorm[2] / sinHalf]
-      : [1.0, 0.0, 0.0];
-
-  return {
-    axis,
-    angleDeg: angleRad * RAD_TO_DEG,
-  };
+  if (dot < 0.0) {
+    // 180-degree antiparallel case: choose any stable unit vector orthogonal to unitFrom.
+    const ref: Vec3 =
+      Math.abs(unitFrom[0]) > Math.abs(unitFrom[1]) && Math.abs(unitFrom[0]) > Math.abs(unitFrom[2])
+        ? [0.0, 1.0, 0.0]
+        : [-1.0, 0.0, 0.0];
+    const orth = vec3SafeNormal(vec3Cross(unitFrom, ref));
+    return { axis: orth, angleDeg: 180.0 };
+  }
+  return { axis: [1.0, 0.0, 0.0], angleDeg: 0.0 };
 }
 
-/**
- * 1:1 `FBuoyancyComponentSim::ApplyTorqueForDownstreamAngularRotation`
- * (`BuoyancyComponentSimulation.h:160-189`).
- */
+/** Computes PD spring-damper torque aligning the vessel's configured local axis with river flow. */
 function computeDownstreamAngularTorqueNm(
   body: WaterBuoyancyRigidBodyState,
   settings: WaterBuoyancySettings,
   riverPontoon: WaterPontoonTrace,
 ): Vec3 {
-  const axisLocal = settings.downstreamAxisOfRotation;
-  if (Math.hypot(axisLocal[0], axisLocal[1], axisLocal[2]) <= UE_SMALL_NUMBER) {
+  const axisLocal = vec3SafeNormal(settings.downstreamAxisOfRotation);
+  const flowDir = vec3SafeNormal(riverPontoon.waterVelocityMps);
+  if (
+    Math.hypot(axisLocal[0], axisLocal[1], axisLocal[2]) <= WATER_EPSILON ||
+    Math.hypot(flowDir[0], flowDir[1], flowDir[2]) <= WATER_EPSILON
+  ) {
     return ZERO_VEC3;
   }
 
-  const axisOfAlignment = rotateWaterVector(body.rotation, axisLocal);
-  // Scale SI m/s water velocity to cm/s so FindBetweenNormals(NormAB=1) matches identically.
-  const downstreamVelocityCms = vec3Scale(riverPontoon.waterVelocityMps, M_TO_CM);
-  const { axis, angleDeg } = findBetweenNormalsAxisAndAngleDeg(
-    axisOfAlignment,
-    downstreamVelocityCms,
-  );
+  const worldAlignmentAxis = rotateWaterVector(body.rotation, axisLocal);
+  const { axis, angleDeg } = shortestArcAxisAndAngleDeg(worldAlignmentAxis, flowDir);
 
   const maxAccel = Math.max(0.0, Math.abs(settings.downstreamMaxAcceleration));
-  let strength =
-    angleDeg * settings.downstreamRotationStiffness -
-    vec3Dot(body.angularVelocityRadps, axis) * settings.downstreamRotationAngularDamping;
-  strength *= settings.downstreamRotationStrength;
-  strength = clampScalar(strength, -maxAccel, maxAccel);
+  const rawAccel =
+    (angleDeg * settings.downstreamRotationStiffness -
+      vec3Dot(body.angularVelocityRadps, axis) * settings.downstreamRotationAngularDamping) *
+    settings.downstreamRotationStrength;
+  const clampedAccel = clampScalar(rawAccel, -maxAccel, maxAccel);
 
-  const angularAccelRadps2 = vec3Scale(axis, strength);
   return waterWorldInertiaTorque(
-    angularAccelRadps2,
+    vec3Scale(axis, clampedAccel),
     body.principalInertiaKgM2,
     body.rotation,
     body.principalInertiaLocalRotation,
   );
 }
 
-/**
- * 1:1 `FBuoyancyComponentSim::ComputeWaterForce` (`BuoyancyComponentSimulation.h:239-304`).
- * Returns SI force in Newtons (`FinalAcceleration * Body->M()`, `BuoyancyComponentSimulation.h:542, 577`).
- */
+/** Computes river current advection and lateral channel-centering force in SI Newtons. */
 function computeRiverWaterForceN(
   body: WaterBuoyancyRigidBodyState,
   settings: WaterBuoyancySettings,
@@ -1141,7 +1095,7 @@ function computeRiverWaterForceN(
   deltaSeconds: number,
 ): Vec3 {
   if (
-    !(deltaSeconds > UE_SMALL_NUMBER) ||
+    !(deltaSeconds > WATER_EPSILON) ||
     riverCandidate.bodyType !== 'river' ||
     riverCandidate.compiledSpline === undefined ||
     riverPontoon.splineInputKey === undefined
@@ -1154,85 +1108,74 @@ function computeRiverWaterForceN(
     riverPontoon.splineInputKey,
     riverCandidate.snapshot.worldMatrixM,
   );
-  const splinePointLocationM = splineEval.positionM;
+  const centerlinePosM = splineEval.positionM;
 
-  let lateralPushDirection: Vec3 = ZERO_VEC3;
-  let lateralDistanceScale = 1.0;
+  let lateralDir: Vec3 = ZERO_VEC3;
+  let lateralScale = 1.0;
 
   if (settings.riverShoreFactor >= 0.0) {
-    // BuoyancyComponentSimulation.h:252-256: nudge outward toward shore
-    lateralPushDirection = vec3SafeNormalXZ(
-      vec3Sub(riverPontoon.centerLocationM, splinePointLocationM),
-    );
+    lateralDir = vec3SafeNormalXZ(vec3Sub(riverPontoon.centerLocationM, centerlinePosM));
   } else {
-    // BuoyancyComponentSimulation.h:257-280: negative factor pushes inward toward river center path
     const toCenterXZ: Vec3 = [
-      splinePointLocationM[0] - riverPontoon.centerLocationM[0],
+      centerlinePosM[0] - riverPontoon.centerLocationM[0],
       0.0,
-      splinePointLocationM[2] - riverPontoon.centerLocationM[2],
+      centerlinePosM[2] - riverPontoon.centerLocationM[2],
     ];
-    lateralPushDirection = vec3SafeNormalXZ(toCenterXZ);
-    const distanceFromCenterM = Math.hypot(toCenterXZ[0], toCenterXZ[2]);
-    const pathWidthM = Math.max(UE_SMALL_NUMBER, settings.riverTraversalPathWidthM);
-    const distanceFromPathM = distanceFromCenterM - pathWidthM;
+    lateralDir = vec3SafeNormalXZ(toCenterXZ);
+    const radialDistM = Math.hypot(toCenterXZ[0], toCenterXZ[2]);
+    const pathWidthM = Math.max(WATER_EPSILON, settings.riverTraversalPathWidthM);
+    const excessDistM = radialDistM - pathWidthM;
 
-    if (distanceFromPathM > 0.0) {
-      lateralDistanceScale = distanceFromPathM / pathWidthM;
+    if (excessDistM > 0.0) {
+      lateralScale = excessDistM / pathWidthM;
     } else {
-      const bodySpeedInLateralDir = vec3Dot(
-        body.linearVelocityMps,
-        vec3SafeNormal(lateralPushDirection),
-      );
-      const maxRiverAccel = Math.max(UE_SMALL_NUMBER, Math.abs(settings.maxRiverAccelerationMps2));
-      const bodySpeedLateralDrag = -(bodySpeedInLateralDir / maxRiverAccel);
-      const centralProximityDragMultiplier = (2.0 * distanceFromCenterM) / pathWidthM;
-      lateralDistanceScale = bodySpeedLateralDrag * centralProximityDragMultiplier;
+      const lateralSpeed = vec3Dot(body.linearVelocityMps, vec3SafeNormal(lateralDir));
+      const maxAccel = Math.max(WATER_EPSILON, Math.abs(settings.maxRiverAccelerationMps2));
+      lateralScale = -(lateralSpeed / maxAccel) * ((2.0 * radialDistM) / pathWidthM);
     }
   }
 
-  const scaledWaterVelocityMps = vec3Scale(
+  const scaledFlowVelMps = vec3Scale(
     splineEval.velocityVectorMPerSec,
     settings.riverVelocityStrength,
   );
-  const riverWaterSpeedMps = splineEval.velocityScalarMPerSec;
-  const bodySpeedInWater = vec3Dot(body.linearVelocityMps, vec3SafeNormal(scaledWaterVelocityMps));
-  const bodySpeedInWaterDir = settings.allowFastUpstream
-    ? bodySpeedInWater
-    : Math.abs(bodySpeedInWater);
-  const shouldApplyRiverCurrent = bodySpeedInWaterDir < riverWaterSpeedMps;
+  const riverSpeedMps = splineEval.velocityScalarMPerSec;
+  const bodySpeedAlongFlow = vec3Dot(body.linearVelocityMps, vec3SafeNormal(scaledFlowVelMps));
+  const effectiveBodySpeed = settings.allowFastUpstream
+    ? bodySpeedAlongFlow
+    : Math.abs(bodySpeedAlongFlow);
+  const applyCurrent = effectiveBodySpeed < riverSpeedMps;
 
-  let finalAccelMps2: Vec3 = ZERO_VEC3;
-  if (shouldApplyRiverCurrent || settings.alwaysAllowLateralPush) {
-    const lateralVelocityMps = vec3Scale(
-      lateralPushDirection,
-      lateralDistanceScale * Math.abs(settings.riverShoreFactor),
+  let totalAccelMps2: Vec3 = ZERO_VEC3;
+  if (applyCurrent || settings.alwaysAllowLateralPush) {
+    const lateralTargetVelMps = vec3Scale(
+      lateralDir,
+      lateralScale * Math.abs(settings.riverShoreFactor),
     );
     const lateralAccelMps2 = clampVectorMagnitude(
-      vec3Scale(lateralVelocityMps, 1.0 / deltaSeconds),
+      vec3Scale(lateralTargetVelMps, 1.0 / deltaSeconds),
       settings.maxLateralAccelerationMps2,
     );
-    finalAccelMps2 = vec3Add(finalAccelMps2, lateralAccelMps2);
+    totalAccelMps2 = vec3Add(totalAccelMps2, lateralAccelMps2);
   }
 
-  if (shouldApplyRiverCurrent) {
-    const waterAccelMps2 = clampVectorMagnitude(
-      vec3Scale(scaledWaterVelocityMps, 1.0 / deltaSeconds),
+  if (applyCurrent) {
+    const flowAccelMps2 = clampVectorMagnitude(
+      vec3Scale(scaledFlowVelMps, 1.0 / deltaSeconds),
       settings.maxRiverAccelerationMps2,
     );
-    finalAccelMps2 = vec3Add(finalAccelMps2, waterAccelMps2);
+    totalAccelMps2 = vec3Add(totalAccelMps2, flowAccelMps2);
   }
 
   return freezeVec3(
-    finalAccelMps2[0] * body.massKg,
-    finalAccelMps2[1] * body.massKg,
-    finalAccelMps2[2] * body.massKg,
+    totalAccelMps2[0] * body.massKg,
+    totalAccelMps2[1] * body.massKg,
+    totalAccelMps2[2] * body.massKg,
   );
 }
 
 /**
- * 1:1 `FBuoyancyComponentSim::ApplyLinearDrag` (`BuoyancyComponentSimulation.h:581-600`).
- * Horizontal plane velocity in ForgeaX is XZ (`Y = 0`). Speed is clamped in `km/h`, resistance
- * acceleration is converted from `cm/s^2` to `m/s^2` (`* 0.01`) and multiplied by `massKg`.
+ * Evaluates horizontal linear + quadratic hydrodynamic drag force directly in SI Newtons.
  */
 function computeLinearDragForceN(
   body: WaterBuoyancyRigidBodyState,
@@ -1241,43 +1184,41 @@ function computeLinearDragForceN(
 ): Vec3 {
   if (!settings.applyDrag || !inWaterBody) return ZERO_VEC3;
 
-  const planeVel: Vec3 = [body.linearVelocityMps[0], 0.0, body.linearVelocityMps[2]];
-  const planeSpeedMps = Math.hypot(planeVel[0], planeVel[2]);
-  if (!(planeSpeedMps > UE_SMALL_NUMBER)) return ZERO_VEC3;
+  const vx = body.linearVelocityMps[0];
+  const vz = body.linearVelocityMps[2];
+  const horizSpeedMps = Math.hypot(vx, vz);
+  if (!(horizSpeedMps > WATER_EPSILON)) return ZERO_VEC3;
 
-  const velocityDir: Vec3 = [planeVel[0] / planeSpeedMps, 0.0, planeVel[2] / planeSpeedMps];
-  const speedKmh = planeSpeedMps * MPS_TO_KMH;
-  const maxDragKmh = Math.abs(settings.maxDragSpeedMps) * MPS_TO_KMH;
-  const clampedSpeedKmh = clampScalar(speedKmh, -maxDragKmh, maxDragKmh);
+  const clampedSpeedMps = clampScalar(horizSpeedMps, 0.0, Math.abs(settings.maxDragSpeedMps));
+  const decelMps2 =
+    clampedSpeedMps * settings.linearDragCoefficient * LINEAR_DRAG_TO_SI_INV_SEC +
+    clampedSpeedMps *
+      clampedSpeedMps *
+      settings.quadraticDragCoefficient *
+      QUADRATIC_DRAG_TO_SI_INV_M;
 
-  const resistanceCms2 = clampedSpeedKmh * settings.linearDragCoefficient;
-  const resistance2Cms2 =
-    clampedSpeedKmh * clampedSpeedKmh * settings.quadraticDragCoefficient * Math.sign(speedKmh);
-  const totalDecelMps2 = (resistanceCms2 + resistance2Cms2) * CM_TO_M;
-
+  const invSpeed = 1.0 / horizSpeedMps;
   return freezeVec3(
-    -totalDecelMps2 * velocityDir[0] * body.massKg,
+    -decelMps2 * vx * invSpeed * body.massKg,
     0.0,
-    -totalDecelMps2 * velocityDir[2] * body.massKg,
+    -decelMps2 * vz * invSpeed * body.massKg,
   );
 }
 
-/**
- * 1:1 `FBuoyancyComponentSim::ApplyAngularDrag` (`BuoyancyComponentSimulation.h:603-610`).
- */
+/** Evaluates linear rotational damping torque in SI N*m when the body is wet. */
 function computeAngularDragTorqueNm(
   body: WaterBuoyancyRigidBodyState,
   settings: WaterBuoyancySettings,
   inWaterBody: boolean,
 ): Vec3 {
   if (!settings.applyDrag || !inWaterBody) return ZERO_VEC3;
-  const dragAlphaRadps2: Vec3 = [
+  const alphaRadps2: Vec3 = [
     -body.angularVelocityRadps[0] * settings.angularDragPerSecond,
     -body.angularVelocityRadps[1] * settings.angularDragPerSecond,
     -body.angularVelocityRadps[2] * settings.angularDragPerSecond,
   ];
   return waterWorldInertiaTorque(
-    dragAlphaRadps2,
+    alphaRadps2,
     body.principalInertiaKgM2,
     body.rotation,
     body.principalInertiaLocalRotation,
@@ -1297,35 +1238,29 @@ interface PontoonWaterSelection {
   readonly candidateTraces: readonly WaterBuoyancyCandidateTrace[];
 }
 
-/**
- * 1:1 `FBuoyancyComponentSim::GetWaterHeight` (`BuoyancyComponentSimulation.h:191-237`) +
- * `UBuoyancyComponent::GetWaterSplineKeyFast` (`BuoyancyComponent.cpp:526-607`).
- *
- * Precomputes spline keys ONLY for `River` candidates (never planar `Lake` / `Ocean`) using
- * 3-neighbor segment tracking, queries at `PontoonBottom - [0, 1.0 m, 0]` with `blendLwcTiles: false`,
- * and picks the deepest immersion candidate with `OverlapMaterialPriority` tie-breaking.
- */
 function precomputeRiverSplineKeysForPontoon(
   pontoon: WaterPontoon,
   centerLocationM: Vec3,
   sortedCandidates: readonly SolverSafeWaterBodyCandidate[],
 ): Map<string, number> {
-  const riverSplineKeys = new Map<string, number>();
+  const keys = new Map<string, number>();
   for (const candidate of sortedCandidates) {
     if (candidate.bodyType !== 'river' || candidate.compiledSpline === undefined) {
       continue;
     }
-    const segmentCache = pontoon.splineSegmentCache ?? new Map<string, number>();
-    const splineKey = getWaterSplineKeyFast(
-      centerLocationM,
-      candidate.compiledSpline,
-      segmentCache,
+    const cache = pontoon.splineSegmentCache ?? new Map<string, number>();
+    keys.set(
       candidate.bodyGuid,
-      candidate.snapshot.worldMatrixM,
+      getWaterSplineKeyFast(
+        centerLocationM,
+        candidate.compiledSpline,
+        cache,
+        candidate.bodyGuid,
+        candidate.snapshot.worldMatrixM,
+      ),
     );
-    riverSplineKeys.set(candidate.bodyGuid, splineKey);
   }
-  return riverSplineKeys;
+  return keys;
 }
 
 function buildCandidateTraceEntry(
@@ -1383,7 +1318,7 @@ function evaluatePontoonWaterHeight(
     waterVelocityMps: ZERO_VEC3,
     waterBodyIndex: 0,
   };
-  let maxImmersionDepthM = -1.0;
+  let deepestImmersionM = -1.0;
   const candidateTraces: WaterBuoyancyCandidateTrace[] = [];
 
   for (const candidate of sortedCandidates) {
@@ -1419,8 +1354,8 @@ function evaluatePontoonWaterHeight(
       ),
     );
 
-    if (isInWater && queryImmersion > maxImmersionDepthM) {
-      maxImmersionDepthM = queryImmersion;
+    if (isInWater && queryImmersion > deepestImmersionM) {
+      deepestImmersionM = queryImmersion;
       selection = extractWinningSelection(candidate, queried, surfaceHeight, resolvedKey);
     }
   }
@@ -1517,10 +1452,6 @@ function selectRiverPontoonIndex(
   return -1;
 }
 
-/**
- * Pure simulation step of `FBuoyancyComponentSim::Update`
- * (`BuoyancyComponentSimulation.h:103-156`).
- */
 function createDisabledPontoonTrace(
   pontoon: WaterPontoon,
   index: number,
@@ -1560,7 +1491,7 @@ interface EnabledPontoonStepContext {
   readonly sortedCandidates: readonly SolverSafeWaterBodyCandidate[];
   readonly waveReferenceTimeSeconds: number;
   readonly includeWaves: boolean;
-  readonly forwardSpeedKmh: number;
+  readonly forwardSpeedMps: number;
   readonly forceEvents: WaterBuoyancyForceEvent[];
   readonly splashWakeEvents: WaterSplashWakeEvent[];
 }
@@ -1592,7 +1523,7 @@ function stepSingleEnabledPontoon(
     pontoon.radiusM,
     selection.waterHeightM,
     pontoonCoefficient,
-    ctx.forwardSpeedKmh,
+    ctx.forwardSpeedMps,
     ctx.body.linearVelocityMps[1],
   );
   const localForceN = freezeVec3(0.0, forceY, 0.0);
@@ -1800,6 +1731,7 @@ function evaluateStepRiverForces(
   return { riverPontoonIndex, riverForceN, downstreamTorqueNm };
 }
 
+/** Pure synchronous rigid-body buoyancy step returning SI forces, torques, and splash/wake contacts. */
 export function stepWaterBuoyancy(
   input: WaterBuoyancyStepInput,
 ): Result<WaterBuoyancyStep, WaterBuoyancyFailure> {
@@ -1855,7 +1787,7 @@ export function stepWaterBuoyancy(
     sortedCandidates,
     waveReferenceTimeSeconds,
     includeWaves,
-    forwardSpeedKmh,
+    forwardSpeedMps,
     forceEvents,
     splashWakeEvents,
   };

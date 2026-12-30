@@ -7,7 +7,11 @@ fn finalize_forward_output(
   mat_flags: u32,
   signed_hdr: bool,
 ) -> vec4<f32> {
-  let is_transparent = __FX_TPL_1__;
+#ifdef STD_OPAQUE_FORWARD_OUTPUT
+  let is_transparent = false;
+#else
+  let is_transparent = (mat_flags & 1u) != 0u;
+#endif
   let is_a2c = (mat_flags & 512u) != 0u && (u_view.view_flags.x & 128u) != 0u;
   let is_no_blending = (mat_flags & 2048u) != 0u;
   let is_premul = (mat_flags & 1024u) != 0u;
@@ -21,7 +25,11 @@ fn finalize_forward_output(
   if (is_transparent) {
     air = apply_transparent_aerial(unscaled_hdr, world_pos, is_additive);
   }
-  let external_opaque_fog = __FX_SIMPLE_VIEW__ || __FX_TPL_0__;
+#ifdef STD_UNFOGGED_OPAQUE
+  let external_opaque_fog = __FX_SIMPLE_VIEW__ || true;
+#else
+  let external_opaque_fog = __FX_SIMPLE_VIEW__ || ((u_view.view_flags.x & STD_VIEW_FLAG_EXTERNAL_OPAQUE_FOG) != 0u);
+#endif
   var fogged = air;
   if (!skip_fog && (is_transparent || !external_opaque_fog)) {
     fogged = apply_view_fog(air, world_pos, is_additive);

@@ -704,6 +704,12 @@ try {
   await rm(resolve(stage, 'scripts/dev-live.mjs'), { force: true });
 
   await cp(resolve(root, 'LICENSE'), resolve(stage, 'licenses', 'ForgeAX-Apache-2.0.txt'));
+  await cp(resolve(root, 'NOTICE'), resolve(stage, 'licenses', 'NOTICE'));
+  await cp(
+    resolve(root, 'THIRD_PARTY_LICENSES'),
+    resolve(stage, 'licenses', 'THIRD_PARTY_LICENSES'),
+    { recursive: true },
+  );
   await writeFile(
     resolve(stage, 'licenses', 'THIRD_PARTY_NOTICES.json'),
     `${JSON.stringify(licenseReport, null, 2)}\n`,

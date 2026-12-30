@@ -1,5 +1,5 @@
 /**
- * Variant permutation filter (UE `ShouldCompilePermutation` style).
+ * Variant permutation filter (`ShouldCompilePermutation` style).
  *
  * Every `#pragma variant_axis` multiplies the published matrix, so a row is
  * compiled only when no rule rejects it. A rule says: whenever all `when`
@@ -293,9 +293,9 @@ export const VARIANT_PERMUTATION_RULES: readonly VariantPermutationRule[] = [
     }),
   ),
   // STANDARD_LEAN_INPUTS drops the vertex inputs a material never reads (UV1-7,
-  // tangent, object basis, object position), as UE compiles only the
+  // tangent, object basis, object position), as compiles only the
   // interpolators the material translator counts (HLSLMaterialTranslator.cpp
-  // :15709-15716 NUM_TEX_COORD_INTERPOLATORS, LocalVertexFactoryCommon.ush
+  //:15709-15716 NUM_TEX_COORD_INTERPOLATORS,
   // :19-33). Only GPU-driven row batches request it; every flip that leaves
   // these rows falls back through isSupportedVariantKey. None of these rules
   // reads LEAN_LIGHTING or DIRECTIONAL_SHADOW_SIMPLE, so the full-lighting

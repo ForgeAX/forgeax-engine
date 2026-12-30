@@ -1,1 +1,1 @@
-@group(1) @binding(__FX_TPL_0__) var __FX_TPL_1__: sampler;
+@group(1) @binding(STD_SMP_BINDING) var STD_SMP_IDENT: sampler;

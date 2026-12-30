@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Produce the app-neutral engine inputs consumed by every app build.
 // Asset catalogs intentionally do not belong here: roots and deployment URL
-// projection remain app-owned. CI may use its separate LearnOpenGL producer.
+// projection remain app-owned. CI may use its separate shared-app-inputs producer.
 
 import { createHash } from 'node:crypto';
 import {
@@ -29,7 +29,7 @@ function option(name, fallback) {
 
 if (process.argv.includes('--help') || process.argv.includes('-h')) {
   process.stdout.write(
-    'Usage: node scripts/build-shared-inputs.mjs [--root <dir>] [--out <dir>] [--no-point-shadows] [--no-hdrp-ssao] [--compiled-shaders] [--fingerprint]\n',
+    'Usage: node scripts/build-shared-inputs.mjs [--root <dir>] [--out <dir>] [--no-point-shadows] [--no-screen-ssao] [--compiled-shaders] [--fingerprint]\n',
   );
   process.exit(0);
 }
@@ -87,7 +87,7 @@ const engineEntries = {
   // The shared source catalog serves the ordinary Engine template request.
   // Explicit composed producers retain their historical option.
   pointShadows: compiled && !process.argv.includes('--no-point-shadows'),
-  hdrpSsao: !process.argv.includes('--no-hdrp-ssao'),
+  screenSsao: !process.argv.includes('--no-screen-ssao'),
 };
 // This is the source producer: packaged release profiles must never hide a
 // source edit. Verified receipts are its only shortcut around compilation.

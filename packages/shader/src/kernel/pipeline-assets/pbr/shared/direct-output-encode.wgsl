@@ -1,5 +1,3 @@
-
-__FX_TPL_0__
 fn kernel_encode_direct_output_rgba(
   hdr_in: vec3<f32>,
   alpha_in: f32,

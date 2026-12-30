@@ -543,7 +543,6 @@ world.spawn(
     clearColor: caseInput.render.clearColor,
     tonemap: TONEMAP_REINHARD_EXTENDED,
     exposure: caseInput.render.exposure,
-    whitePoint: caseInput.render.whitePoint,
   } },
 ).unwrap();
 const directionalLight = world.spawn({ component: DirectionalLight, data: caseInput.directLight }).unwrap();

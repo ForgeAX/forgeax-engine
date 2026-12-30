@@ -67,7 +67,12 @@ export type {
   EngineWorkspaceAssistanceSnapshot,
   WorkspaceDisplayPick,
 } from './workspace-editor-assistance';
-export * from './workspace-material-preview';
+export {
+  createWorkspaceMaterialPreview,
+  type MaterialPreviewControl,
+  type MaterialPreviewMesh,
+  type MaterialPreviewState,
+} from './workspace-material-preview';
 export { WORKSPACE_PLUGIN_ID, workspacePlugin } from './workspace-plugin';
 export {
   createWorkspaceMeshDisplay,

@@ -332,7 +332,7 @@ fn ssrLuminance(rgb : vec3<f32>) -> f32 {
   return dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// Unreal SSRTReflections.usf: SampleColor.rgb *= rcp(1 + Luminance(SampleColor.rgb)).
+// Karis 2014 HDR tone weighting for variance-reduced SSR filtering: rgb *= rcp(1 + Luminance(rgb)).
 // The inverse lives in ssr-compose.wgsl (ssrLuminanceUnweight).
 fn ssrLuminanceWeight(rgb : vec3<f32>) -> vec3<f32> {
   return rgb / (1.0 + max(0.0, ssrLuminance(rgb)));
@@ -378,7 +378,7 @@ fn evaluateSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : b
     if (textureLoad(sceneDepth, sourcePixel, 0) <= 0.0) { continue; }
     var weight = ssrVignette(hit.uv);
     var color = vec3f(0.0);
-    if (glossy && view.temporalPreviousCameraPos.w > 0.5 && view.ssrParams.w > 3.5) {
+    if (view.temporalPreviousCameraPos.w > 0.5 && view.ssrParams.w > 3.5) {
       let previousUv = ssrPreviousHitUv(hit, sourcePixel);
       weight = min(weight, ssrVignette(previousUv));
       let preExpCorr = select(1.0, view.temporalProjection.w, view.temporalProjection.w > 0.0);

@@ -1,13 +1,10 @@
-// Pure 1:1 SI-metric (m, m/s, m/s^2) & ForgeaX RH Y-up WGSL translation of
-//  shallow-water body solver (SimStage[3..10], Exp[2226..2228, 2870]):
-// - Pass 0 (u.simFlags.x < 0.5): SimStage[3..7] (Init / MovingWindow_ShiftGrids / PreSim Colliders & NDC Impacts /
-//   FlowVelocityForce / SimStage[5] DistributeOverlapVolume disabled per shallow-water body solver @ 0x369a9e /
-//   3x3 ExtrapolateVelocities / MAC Bicubic AdvectWater & 5-tap FoamSpread)
-// - Pass 1 (u.simFlags.x >= 0.5): SimStage[8..10] (5x5 ExtrapolateHeight / Staggered MAC UpdateVelocity + Manning Riverbed
-//   Friction + 0.999 Dissipation / UpdateDepth with SecondsUntilDestroyed Fade, DepthLimiter, Thin-Film Dissipation,
-//   Collider Displacement, Radial Boundary Absorption per shallow-water body solver:2597-2603, and River Source/Sink Volumes)
-
-__FX_RTPL_0__
+// SI-metric (m, m/s, m/s^2) & ForgeaX RH Y-up 2D shallow-water heightfield solver:
+// - Pass 0 (u.simFlags.x < 0.5): equilibrium init, moving-window grid shift, rigid SDF colliders
+//   & transient impact spheres, bed flow relaxation, 3x3 collider velocity extrapolation,
+//   semi-Lagrangian monotonic bicubic MAC advection, and 5-tap foam diffusion.
+// - Pass 1 (u.simFlags.x >= 0.5): 5x5 collider height extrapolation, staggered MAC momentum update
+//   with upwind Manning friction & dissipation, conservative flux-limited depth integration,
+//   thin-film fade, collider volume displacement, radial boundary damping, and river source/sink boxes.
 
 const SW_SAFE_F16_LIMIT: f32 = 65500.0;
 
@@ -74,7 +71,7 @@ fn evalColliderSignedDistanceM(
   return length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
 }
 
-// Evaluates SimStage[3..4] BorderWidth, Rigid Body SDF Collisions, and NDC_ShallowWater Impact Spheres at cell p.
+// Evaluates perimeter border mask, rigid-body SDF colliders, and transient impact spheres at cell p.
 fn evaluateCellCollisions(
   p: vec2<i32>,
   dims: vec2<i32>,
@@ -96,7 +93,7 @@ fn evaluateCellCollisions(
   let minRelSpeedMps = u.collisionParams.y;
   let collisionOffsetM = -dxM;
 
-  // 1. Rigid body SDF colliders (SimStage[4]: UpdateCollisions)
+  // 1. Rigid-body SDF colliders
   let colliderCount = min(u32(max(u.counts.x, 0.0) + 0.5), SW_MAX_COLLIDERS);
   for (var idx = 0u; idx < colliderCount; idx = idx + 1u) {
     let c0 = u.colliders[idx * 4u];
@@ -115,8 +112,8 @@ fn evaluateCellCollisions(
       let relSpeed = length(relVelXZ);
       let areaFraction = clamp(1.0 - smoothstep(-softFalloffM, 0.0, shiftedDistM), 0.0, 1.0) *
         clamp(c1.w, 0.0, 1.0);
-      //  shallow-water body solver (@ 0x37c180..0x37c550): Result40 = (relSpeed > 0.30 m/s) && Output_IsCollider.
-      // Stationary reefs/rocks in calm water (relSpeed <= minRelSpeedMps) do not inject collider depth depression or velocity.
+      // Ignore stationary obstacles in calm water (relSpeed <= minRelSpeedMps) so resting geometry
+      // does not continuously depress free-surface height or inject artificial velocity.
       if (areaFraction > 1.0e-6 && relSpeed > minRelSpeedMps) {
         let penetrationM = min(max(0.0, -rawDistM), max(bed.restDepthM, 0.0));
         overlapVolumeM = max(overlapVolumeM, penetrationM * areaFraction);
@@ -128,7 +125,7 @@ fn evaluateCellCollisions(
     }
   }
 
-  // 2. NDC_ShallowWater particle impact spheres & impulse stream (SimStage[4]: NDCParticleCollisions)
+  // 2. Transient spherical impacts and impulse stream
   let impactCount = min(u32(max(u.counts.y, 0.0) + 0.5), SW_MAX_IMPACTS);
   let halfDxM = 0.5 * dxM;
   let impactFalloffRatio = clamp(u.collisionParams.z, 0.05, 0.99);
@@ -213,8 +210,8 @@ fn loadStateClamped(coord: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
   return textureLoad(t_state, c, 0);
 }
 
-// Bounded monotonic bicubic sampler on t_state (r = WaterDepth_m, g = Foam, b = VelX_mps, a = VelZ_mps)
-// with bilinear fallback within BorderWidth of grid perimeter (shallow-water body solver Bicubic Sample).
+// Bounded monotonic bicubic sampler on t_state (r = waterDepthM, g = foam, b = velX, a = velZ)
+// with bilinear fallback inside the 2-cell grid perimeter margin.
 fn sampleStateBicubicCellSpace(texelPos: vec2<f32>, dims: vec2<i32>) -> vec4<f32> {
   let maxCoordF = vec2<f32>(dims) - vec2<f32>(1.0, 1.0);
   let clampedPos = clamp(texelPos, vec2<f32>(0.0, 0.0), maxCoordF);
@@ -262,10 +259,10 @@ fn sampleStateBicubicCellSpace(texelPos: vec2<f32>, dims: vec2<i32>) -> vec4<f32
   return catmullRomMonotonicVec4(row0, row1, row2, row3, f.y);
 }
 
-// Reads previous state at cell p, applying MovingWindow_ShiftGrids when u.prevGridAndShift.zw != 0.
+// Reads previous state at cell p, applying moving-window grid shift when u.prevGridAndShift.zw != 0.
 fn readShiftedPrevState(p: vec2<i32>, dims: vec2<i32>, bedHere: FluidBedSample) -> vec4<f32> {
   if (u.simFlags.y < 0.5) {
-    // SimStage[3]: Quiescent equilibrium initialization (WaterHeight = 0 -> WaterDepth = restDepthM)
+    // Quiescent equilibrium initialization (waterHeight = 0 -> waterDepth = restDepthM)
     return vec4<f32>(bedHere.restDepthM, 0.0, 0.0, 0.0);
   }
 
@@ -306,7 +303,7 @@ fn readShiftedPrevState(p: vec2<i32>, dims: vec2<i32>, bedHere: FluidBedSample) 
   return vec4<f32>(newDepthM, clamp(sampledPrev.g, 0.0, 1.0), sampledPrev.ba);
 }
 
-// Pass 0: SimStage[3..7] (PreSim + MovingWindow_ShiftGrids + DistributeOverlapVolume + ExtrapolateVelocities + AdvectWater & FoamSpread)
+// Pass 0: pre-simulation collisions, moving-window shift, collider velocity extrapolation, advection, and foam diffusion.
 fn fluid_presim_advect_step(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
   let simDt = u.simCore.x;
   let dtOverDx = u.simCore.z;
@@ -321,18 +318,17 @@ fn fluid_presim_advect_step(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
   var foam = clamp(stateHere.g, 0.0, 1.0);
   var velocityXZ = stateHere.ba;
 
-  // SimStage[4]: FlowVelocityForce (Constant93 = 3.0 where restDepth > 1e-4 m, relaxed toward bed flowVelocityXZ)
+  // Relax submerged cell velocity toward underlying bed flow velocity.
   if (bedHere.restDepthM > 1.0e-4) {
     let flowBlend = clamp(simDt * u.collisionParams.w, 0.0, 1.0);
     velocityXZ = velocityXZ + (bedHere.flowVelocityXZ - velocityXZ) * flowBlend;
   }
 
-  // SimStage[5]: Emitter.DistributeOverlapVolume = False in shallow-water body solver (@ 0x369a9e, 0x36a444)
-  // and shallow-water substep solver (@ 0x5619fe, 0x567423); volume displacement is handled in SimStage[10] UpdateDepth.
+  // Collider volume displacement is applied directly during Pass 1 depth integration.
 
   let waterHeightHereM = bedHere.bottomContourM + waterDepthM;
 
-  // SimStage[6]: ExtrapolateVelocities (3x3 HalfWidth = 1 for collider cells IsCollider > 1 - 1e-5)
+  // 3x3 velocity extrapolation into collider cells from adjacent deeper wet cells.
   if (collHere.isCollider > 1.0 - 1.0e-5) {
     var bestDistSq = 1.0e9;
     var bestVel = velocityXZ;
@@ -361,7 +357,7 @@ fn fluid_presim_advect_step(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
     velocityXZ = bestVel;
   }
 
-  // SimStage[7]: Semi-Lagrangian MAC staggered advection (AdvectWater)
+  // Semi-Lagrangian MAC staggered advection
   if (u.simFlags.y > 0.5 && collHere.isCollider < 1.0 - 1.0e-5) {
     let pF = vec2<f32>(p);
     let rightState = readShiftedPrevState(min(p + vec2<i32>(1, 0), dims - vec2<i32>(1, 1)), dims, bedHere);
@@ -406,7 +402,7 @@ fn fluid_presim_advect_step(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
     velocityXZ = vec2<f32>(advectedVx, advectedVz);
   }
 
-  // SimStage[7]: 5-tap FoamSpread ((F0 + FL + FR + FD + FU) / 5 + max(0, (-WaterHeight_m - 0.01) * 100) * 0.05) * 0.75
+  // 5-tap foam diffusion and wave-trough foam injection
   let fL = readShiftedPrevState(max(p - vec2<i32>(1, 0), vec2<i32>(0, 0)), dims, bedHere).g;
   let fR = readShiftedPrevState(min(p + vec2<i32>(1, 0), dims - vec2<i32>(1, 1)), dims, bedHere).g;
   let fD = readShiftedPrevState(max(p - vec2<i32>(0, 1), vec2<i32>(0, 0)), dims, bedHere).g;
@@ -435,7 +431,7 @@ struct ExtrapolatedHeightDepth {
   coll: SwCollisionCell,
 };
 
-// SimStage[8]: ExtrapolateHeight (5x5 HalfWidth = 2 for collider cells IsCollider > 1 - 1e-5)
+// 5x5 free-surface height extrapolation into collider cells from nearest wet neighbors.
 fn evalExtrapolatedCell(pRaw: vec2<i32>, dims: vec2<i32>) -> ExtrapolatedHeightDepth {
   let p = clamp(pRaw, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
   let bed = swBedAtCell(p, dims);
@@ -475,7 +471,7 @@ fn evalExtrapolatedCell(pRaw: vec2<i32>, dims: vec2<i32>) -> ExtrapolatedHeightD
   return ExtrapolatedHeightDepth(heightM, depthM, bed.bottomContourM, bed.restDepthM, coll);
 }
 
-// SimStage[9]: Staggered MAC UpdateVelocity + Manning Riverbed Friction + 0.999 VelocityDissipation
+// Staggered MAC pressure-gradient momentum update, upwind Manning bed friction, and dissipation.
 fn evalUpdatedMacVelocityAtCell(pRaw: vec2<i32>, dims: vec2<i32>) -> vec2<f32> {
   let p = clamp(pRaw, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
   let simDt = max(u.simCore.x, 1.0e-6);
@@ -553,7 +549,7 @@ fn evalUpdatedMacVelocityAtCell(pRaw: vec2<i32>, dims: vec2<i32>) -> vec2<f32> {
   );
 }
 
-// Pass 1: SimStage[8..10] (ExtrapolateHeight + MAC UpdateVelocity + UpdateDepth)
+// Pass 1: collider height extrapolation, MAC momentum update, and conservative depth integration.
 fn fluid_momentum_depth_step(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
   let simDt = max(u.simCore.x, 1.0e-6);
   let dxM = max(u.simCore.y, 1.0e-5);
@@ -598,14 +594,14 @@ fn fluid_momentum_depth_step(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
     maxDepth,
   );
 
-  //  shallow-water body solver:2597-2603 radial boundary wave absorption (UnitSpaceFalloffStart = 0.499)
+  // Radial boundary sponge layer toward quiescent rest depth (unit-space falloff start = 0.499)
   let unitUv = (vec2<f32>(p) + vec2<f32>(0.5, 0.5)) / vec2<f32>(dims);
   let radialDist = 2.0 * length(unitUv - vec2<f32>(0.5, 0.5));
   let boundaryFalloff = smoothstep(u.depthParams.w, 1.0, radialDist);
   let restDepthM = here.restDepthM;
   depthM = clamp(mix(depthM, restDepthM, boundaryFalloff), 0.0, maxDepth);
 
-  // Optional AShallowWaterRiver source & sink endpoint boxes
+  // Optional river-bake source and sink endpoint boxes
   let sourceCount = min(u32(max(u.counts.z, 0.0) + 0.5), SW_MAX_SOURCES);
   if (sourceCount > 0u) {
     let worldXZ = swCellWorldXZ(vec2<f32>(p), vec2<f32>(dims), u.grid);

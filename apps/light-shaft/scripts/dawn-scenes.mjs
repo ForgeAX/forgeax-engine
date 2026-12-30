@@ -106,10 +106,10 @@ export const S3_CONFIGS = Object.freeze([
     expectHistoryReadOnly: true,
   },
   {
-    id: 's3-2-tsr-075',
-    label: 'TSR (renderScale=0.75)',
-    antialias: render.ANTIALIAS_TSR,
-    antialiasName: 'tsr',
+    id: 's3-2-temporal-upscaler-075',
+    label: 'Temporal Upscaler (renderScale=0.75)',
+    antialias: render.ANTIALIAS_TEMPORAL_UPSCALER,
+    antialiasName: 'temporal-upscaler',
     renderScale: 0.75,
     isTemporal: true,
     expectHistoryReadOnly: true,
@@ -271,7 +271,7 @@ export function configureS1Baseline(world, active, options = {}) {
 }
 
 /**
- * Applies one of the S3 configurations (`Native TAA`, `TSR 0.75`, `none 0.75`, `fxaa 0.75`)
+ * Applies one of the S3 configurations (`Native TAA`, `Temporal Upscaler 0.75`, `none 0.75`, `fxaa 0.75`)
  * to both `Camera` and `Renderer` profile.
  */
 export function applyS3Config(world, active, renderer, config, historyVersion) {
@@ -333,7 +333,8 @@ export function applyS4ExposureState(world, active, options = {}) {
         : render.CAMERA_EXPOSURE_MODE_MANUAL,
     exposure: manualExposure,
     compensationEv: isAlpine ? -0.3 : atriumEnvironment.cameraBloom.compensationEv,
-    rangeEv: atriumEnvironment.cameraBloom.rangeEv,
+    minBrightness: atriumEnvironment.cameraBloom.minBrightness,
+    maxBrightness: atriumEnvironment.cameraBloom.maxBrightness,
     rates: atriumEnvironment.cameraBloom.rates,
     ...(historyVersion !== undefined ? { historyVersion } : {}),
   }).unwrap();

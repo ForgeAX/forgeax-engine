@@ -12,8 +12,6 @@ struct ScCards3dUniforms {
   params: vec4<f32>,
 };
 
-__FX_RTPL_SC_DIRECT_COMMON__
-
 // Keep `s_draw_args` at binding 0 so `cs_clear` binds only slot 0 cleanly under auto-layout.
 @group(0) @binding(0) var<storage, read_write> s_draw_args: array<atomic<u32>, 4>;
 @group(0) @binding(1) var<uniform> u_c3d: ScCards3dUniforms;

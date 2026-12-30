@@ -11,7 +11,7 @@ use crate::uv::slim_full::{
     flip_free_step, overlap_pairs, rest_of, slim, slim_energy, SlimIsland,
 };
 use crate::uv::sparse_full::WorkBudget;
-use crate::uv::unwrap_full::{channel_islands, metrics_of, samples_of, Island, Uv};
+use crate::uv::unwrap_full::{channel_islands_faces, metrics_of, samples_of, Island, Uv};
 
 const DEGREES: f64 = 180.0 / std::f64::consts::PI;
 const MAX_STAGES: usize = 16;
@@ -394,6 +394,22 @@ pub struct StraightenJobOutput {
     pub work_spent: f64,
 }
 
+pub struct StraightenMeshOutput {
+    pub face_island: Vec<i32>,
+    pub islands: Vec<StraightenIslandReport>,
+    pub metrics_json: String,
+    pub work_spent: f64,
+}
+
+struct StraightenCoreOutput {
+    islands_topo: Vec<Island>,
+    placed: Vec<Vec<Uv>>,
+    face_island: Vec<i32>,
+    reports: Vec<StraightenIslandReport>,
+    metrics_json: String,
+    work_spent: f64,
+}
+
 fn fmt_f64(v: f64) -> String {
     if v.is_finite() {
         format!("{v}")
@@ -402,13 +418,15 @@ fn fmt_f64(v: f64) -> String {
     }
 }
 
-pub fn run_straighten_job_full(
-    fxem_bytes: &[u8],
+fn straighten_mesh_core(
+    mesh: &EditMesh,
+    faces: Option<&[i32]>,
+    channel: CornerChannelKind,
     max_angle: f64,
     max_stretch: f64,
     selected: bool,
     work: &mut WorkBudget,
-) -> Result<StraightenJobOutput, BevelError> {
+) -> Result<StraightenCoreOutput, BevelError> {
     if !(max_angle.is_finite() && max_angle > 0.0 && max_angle < 90.0) {
         return Err(BevelError {
             code: "model-invalid-argument",
@@ -425,8 +443,7 @@ pub fn run_straighten_job_full(
             hint: None,
         });
     }
-    let mesh = decode_fxem(fxem_bytes)?;
-    let found = channel_islands(&mesh, CornerChannelKind::Uv0, work)?;
+    let found = channel_islands_faces(mesh, channel, faces, work)?;
     let islands = found.islands;
     let face_island = found.face_island;
     let mut placed: Vec<Vec<Uv>> = Vec::with_capacity(islands.len());
@@ -434,18 +451,14 @@ pub fn run_straighten_job_full(
     for island in &islands {
         let mut uv = vec![[0.0, 0.0]; island.vertex_of.len()];
         for (&h, &k) in &island.element {
-            let v = mesh.corner(CornerChannelKind::Uv0, h).unwrap();
+            let v = mesh.corner(channel, h).unwrap();
             uv[k] = [v[0] as f64, v[1] as f64];
         }
         let (out_uv, info) =
-            straighten_island(&mesh, island, &uv, max_angle, max_stretch, selected, work)?;
+            straighten_island(mesh, island, &uv, max_angle, max_stretch, selected, work)?;
         placed.push(out_uv);
         reports.push(info);
     }
-    let corner_uvs = encode_corner_uvs(&mesh, |h| {
-        let i = face_island[mesh.h_face[h as usize] as usize] as usize;
-        placed[i][islands[i].element[&h]]
-    });
     let count = |st: &str| reports.iter().filter(|r| r.status == st).count();
     let total_chains: usize = reports.iter().map(|r| r.chains).sum();
     let total_straightened: usize = reports.iter().map(|r| r.straightened).sum();
@@ -473,11 +486,67 @@ pub fn run_straighten_job_full(
         fmt_f64(max_angle_error),
         fmt_f64(angle_before),
     );
-    Ok(StraightenJobOutput {
-        corner_uvs,
+    Ok(StraightenCoreOutput {
+        islands_topo: islands,
+        placed,
         face_island,
-        islands: reports,
+        reports,
         metrics_json,
         work_spent: work.units,
+    })
+}
+
+/// Straighten UV island boundary chains directly in-place on `mesh` for `channel` (zero FXEM round-trip).
+pub fn run_straighten_mesh_full(
+    mesh: &mut EditMesh,
+    faces: Option<&[i32]>,
+    channel: CornerChannelKind,
+    max_angle: f64,
+    max_stretch: f64,
+    selected: bool,
+    work: &mut WorkBudget,
+) -> Result<StraightenMeshOutput, BevelError> {
+    let out = straighten_mesh_core(mesh, faces, channel, max_angle, max_stretch, selected, work)?;
+    for (idx, island) in out.islands_topo.iter().enumerate() {
+        let uv = &out.placed[idx];
+        for (&h, &k) in &island.element {
+            mesh.set_corner(channel, h, &[uv[k][0] as f32, uv[k][1] as f32]);
+        }
+    }
+    Ok(StraightenMeshOutput {
+        face_island: out.face_island,
+        islands: out.reports,
+        metrics_json: out.metrics_json,
+        work_spent: out.work_spent,
+    })
+}
+
+pub fn run_straighten_job_full(
+    fxem_bytes: &[u8],
+    max_angle: f64,
+    max_stretch: f64,
+    selected: bool,
+    work: &mut WorkBudget,
+) -> Result<StraightenJobOutput, BevelError> {
+    let mesh = decode_fxem(fxem_bytes)?;
+    let out = straighten_mesh_core(
+        &mesh,
+        None,
+        CornerChannelKind::Uv0,
+        max_angle,
+        max_stretch,
+        selected,
+        work,
+    )?;
+    let corner_uvs = encode_corner_uvs(&mesh, |h| {
+        let i = out.face_island[mesh.h_face[h as usize] as usize] as usize;
+        out.placed[i][out.islands_topo[i].element[&h]]
+    });
+    Ok(StraightenJobOutput {
+        corner_uvs,
+        face_island: out.face_island,
+        islands: out.reports,
+        metrics_json: out.metrics_json,
+        work_spent: out.work_spent,
     })
 }

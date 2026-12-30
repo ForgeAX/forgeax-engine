@@ -1,6 +1,6 @@
 
   if (diff_trans_factor > 0.0) {
-    // UE 5.9 SkyLightingDiffuseShared.ush:95-102: evaluate sky irradiance at -N
+    //evaluate sky irradiance at -N
     // (L2 Sky SH -> cubemap fallback -> hemisphere fallback), blended with light probes.
     let _back_probe = eval_view_light_probes(in.world_pos, -n);
     var _back_irr = mix(
@@ -23,11 +23,11 @@
       }
       _back_irr = mix(_back_env_raw, _back_probe.rgb, _back_probe.w);
     }
-    if (_lumen_tr_gi.a > 0.0) {
-      let _lumen_back_gi = kernel_sample_lumen_translucency_gi(in.world_pos, -n, u_view.camera_pos_exposure.xyz);
-      _back_irr = mix(_back_irr, _lumen_back_gi.rgb, _lumen_back_gi.a);
+    if (_dynamic_gi_tr_gi.a > 0.0) {
+      let _dynamic_gi_back_gi = kernel_sample_dynamic_gi_translucency_gi(in.world_pos, -n, u_view.camera_pos_exposure.xyz);
+      _back_irr = mix(_back_irr, _dynamic_gi_back_gi.rgb, _dynamic_gi_back_gi.a);
     }
-    if (!_is_tr_lumen && !(/*__FX_SIMPLE_VIEW__*/false) && (u_view.subsurface_profile_meta.w & 4u) != 0u) {
+    if (!_is_tr_dynamic_gi && !(/*__FX_SIMPLE_VIEW__*/false) && (u_view.subsurface_profile_meta.w & 4u) != 0u) {
       _back_irr = vec3<f32>(0.0);
     }
     indirect_diffuse = indirect_diffuse + (diff_trans_color * diff_trans_factor * (1.0 - metallic)) * _back_irr * ao;

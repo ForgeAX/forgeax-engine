@@ -6,6 +6,7 @@ export {
   INSTALL_AFTER_BASE_PASS_VELOCITY_META_KEY,
   PREPASS_CENTER_DEPTH_EXTRA_KEY,
   PREPASS_DEPTH_PRIMED_EXTRA_KEY,
+  PREPASS_DEPTH_SEEDED_PROBE_META_KEY,
   PREPASS_DISABLED_EXTRA_KEY,
   type RegisteredSceneVelocitySource,
   resolveVelocityPassPlan,
@@ -20,9 +21,9 @@ export {
   type SceneVelocityKernelFeatureHandle,
   type SceneVelocityKernelFeatureOptions,
   shouldForceFullDepthPrepass,
-  TSR_MATERIAL_CLASS_EXTRA_KEY,
+  TEMPORAL_UPSCALER_MATERIAL_CLASS_EXTRA_KEY,
   VELOCITY_PREPASS_POLICY_META_KEY,
   VelocityOutputPass,
   type VelocityPassPlan,
   type VelocityPassPolicyInput,
-} from '@forgeax/engine-shader/srp-scene-velocity';
+} from '@forgeax/engine-shader/feature-scene-velocity';

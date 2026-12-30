@@ -61,14 +61,14 @@ import {
 const optionalGuid = opt(guid);
 const optionalNonnegative = opt(nonnegative);
 const guidArray = arr(guid);
-/**  `WaterBody (ocean)::CollisionExtents = FVector(50000.f, 50000.f, 10000.f)` cm -> 100 m (`WaterBodyOceanComponent.cpp:41`). */
+/** Default ocean collision volume vertical half-height in meters. */
 const DEFAULT_OCEAN_COLLISION_HALF_HEIGHT_M = 100;
-/**  `WaterMesh::TessellationFactor` bounded to MAX_WATER_MESH_TESSELLATION_FACTOR (8 -> 256x256 quads/tile). */
+/** Allowed tile tessellation exponents [1, 8] (up to 256x256 quads per tile). */
 const WATER_MESH_MIN_TESSELLATION_FACTOR = 1;
 const WATER_MESH_MAX_TESSELLATION_FACTOR = 8;
-/**  `WaterMesh::LODScale` ClampMin=0.5 (`WaterMeshComponent.h:156-157`). */
+/** Minimum allowed LOD transition distance scale factor. */
 const WATER_MESH_MIN_LOD_SCALE = 0.5;
-/**  `WaterZone::VelocityBlurRadius` ClampMin=0, ClampMax=16 (`WaterZoneActor.h:193-194`). */
+/** Allowed separable blur radius range (in texels) for WaterInfo velocity smoothing. */
 const WATER_INFO_MIN_BLUR_RADIUS = 0;
 const WATER_INFO_MAX_BLUR_RADIUS = 16;
 

@@ -14,6 +14,8 @@ import {
   Filter,
   Folder,
   FolderOpen,
+  FileCode2,
+  GitBranch,
   Grid2X2,
   HardDrive,
   List,
@@ -85,8 +87,15 @@ import {
 } from './format';
 import { familyIcon, itemIcon, kindIcon } from './icons';
 import { assetSourcePath, projectCatalog, visibleCatalogFolders, type CatalogAsset, type PackSourceRow } from './workspace-catalog';
+import {
+  buildReverseDependencyMap,
+  candidateCatalogJsonUrls,
+  collectReverseConsumers,
+  parseCatalogDependencyEntries,
+} from './reverse-dependencies';
 import { ResizeHandle, useLocalSize } from './resize-handle';
 import type {
+  CBFile,
   CBFilterFamily,
   CBSortDir,
   CBSortKey,
@@ -176,6 +185,145 @@ function toFxMenuItems(items: BrowserMenuItem[], close?: () => void): FxMenuItem
       },
     };
   });
+}
+
+function useContentBrowserReverseRefs({
+  files,
+  previewItem,
+  detailPanelOpen,
+  detailPanelExpanded,
+  projectId,
+  targetId,
+  catalogEpoch,
+}: {
+  files: readonly CBFile[];
+  previewItem: CBViewItem | null;
+  detailPanelOpen: boolean;
+  detailPanelExpanded: boolean;
+  projectId?: string;
+  targetId?: string;
+  catalogEpoch?: number;
+}) {
+  const allCatalogAssets = useMemo(() => files.flatMap((file) => file.assets), [files]);
+  const [catalogDepState, setCatalogDepState] = useState<{
+    key: string;
+    map: Map<string, string[]>;
+    status: 'loading' | 'ready' | 'unavailable';
+  } | null>(null);
+  const inlineReverseMap = useMemo(() => {
+    const withRefs = allCatalogAssets.filter((asset) => Array.isArray(asset.refs) && asset.refs.length > 0);
+    return withRefs.length > 0 ? buildReverseDependencyMap(allCatalogAssets) : null;
+  }, [allCatalogAssets]);
+  const catalogDepKey = `${projectId ?? ''}:${targetId ?? ''}:${catalogEpoch ?? ''}`;
+  const inFlightKeyRef = useRef<string | null>(null);
+  const load = useCallback(async (signal?: AbortSignal) => {
+    if (inlineReverseMap || !projectId) return;
+    if (catalogDepState?.key === catalogDepKey && catalogDepState.status === 'ready') return;
+    if (inFlightKeyRef.current === catalogDepKey) return;
+    inFlightKeyRef.current = catalogDepKey;
+    setCatalogDepState({ key: catalogDepKey, map: new Map(), status: 'loading' });
+    const urls = candidateCatalogJsonUrls({ projectId, targetId });
+    try {
+      for (const url of urls) {
+        try {
+          const response = await fetch(url, { signal, credentials: 'same-origin' });
+          if (!response.ok) continue;
+          const contentType = response.headers.get('content-type') ?? '';
+          if (contentType && !contentType.includes('json')) continue;
+          const json = await response.json();
+          if (signal?.aborted) return;
+          const entries = parseCatalogDependencyEntries(json);
+          if (entries.length > 0) {
+            setCatalogDepState({ key: catalogDepKey, map: buildReverseDependencyMap(entries), status: 'ready' });
+            return;
+          }
+        } catch {
+          if (signal?.aborted) return;
+        }
+      }
+      if (!signal?.aborted) setCatalogDepState({ key: catalogDepKey, map: new Map(), status: 'unavailable' });
+    } finally {
+      if (inFlightKeyRef.current === catalogDepKey) inFlightKeyRef.current = null;
+    }
+  }, [catalogDepKey, catalogDepState?.key, catalogDepState?.status, inlineReverseMap, projectId, targetId]);
+  useEffect(() => {
+    if (!detailPanelOpen || !detailPanelExpanded || previewItem?.type !== 'asset' || inlineReverseMap) return undefined;
+    if (catalogDepState?.key === catalogDepKey && (catalogDepState.status === 'ready' || catalogDepState.status === 'unavailable')) return undefined;
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, [catalogDepKey, catalogDepState?.key, catalogDepState?.status, detailPanelExpanded, detailPanelOpen, inlineReverseMap, load, previewItem?.type]);
+  const activeMap = inlineReverseMap ?? (catalogDepState?.key === catalogDepKey ? catalogDepState.map : null);
+  const items = useMemo(
+    () => (previewItem?.type === 'asset' && activeMap ? collectReverseConsumers(previewItem.guid, activeMap, allCatalogAssets) : []),
+    [activeMap, allCatalogAssets, previewItem],
+  );
+  const loading = !inlineReverseMap && catalogDepState?.key === catalogDepKey && catalogDepState.status === 'loading';
+  const unavailable = !inlineReverseMap && catalogDepState?.key === catalogDepKey && catalogDepState.status === 'unavailable';
+  return { items, loading, unavailable, load };
+}
+
+function buildItemContextMenu({
+  item,
+  folderMenu,
+  canActivate,
+  activateItem,
+  openPreviewMode,
+  addConversationReference,
+  project,
+  writeClipboard,
+  setActionError,
+  t,
+}: {
+  item: CBViewItem;
+  folderMenu: (path: string, name: string) => BrowserMenuItem[];
+  canActivate: (item: CBViewItem) => boolean;
+  activateItem: (item: CBViewItem) => void;
+  openPreviewMode: (item: CBViewItem, mode: 'source' | 'references') => void;
+  addConversationReference?: (reference: { title: string; text: string }) => Promise<void>;
+  project: WorkspaceState['project'];
+  writeClipboard: (value: string) => Promise<unknown> | void;
+  setActionError: (message: string) => void;
+  t: (key: string) => string;
+}): BrowserMenuItem[] {
+  const Icon = itemIcon(item);
+  if (item.type === 'folder') return folderMenu(item.path, item.name);
+  const hasSource = !item.readOnly && (item.type === 'file' ? Boolean(item.diskPath || item.path) : Boolean(item.packPath));
+  const items: BrowserMenuItem[] = [{ kind: 'title', label: item.name, icon: <Icon size={14} /> }];
+  if (canActivate(item)) {
+    items.push({ kind: 'item', id: 'open', label: t('contentBrowser.menu.open'), shortcut: 'Enter', action: () => activateItem(item) });
+  }
+  if (item.type === 'asset') {
+    items.push({ kind: 'item', id: 'find-references', label: t('contentBrowser.menu.findReferences'), icon: <GitBranch size={14} />, action: () => openPreviewMode(item, 'references') });
+  }
+  if (hasSource) {
+    items.push({ kind: 'item', id: 'reveal-in-source', label: t('contentBrowser.menu.revealInSource'), icon: <FileCode2 size={14} />, action: () => openPreviewMode(item, 'source') });
+  }
+  if (item.type === 'asset' && addConversationReference && project) {
+    items.push({
+      kind: 'item',
+      id: 'reference-to-conversation',
+      label: t('contentBrowser.menu.referenceToConversation'),
+      action: () => {
+        void addConversationReference({
+          title: item.name,
+          text: JSON.stringify({ asset: { name: item.name, guid: item.guid, kind: item.kind, packPath: item.packPath }, project: { id: project.id, root: project.root } }, null, 2),
+        }).catch((error) => setActionError(error instanceof Error ? error.message : String(error)));
+      },
+    });
+  }
+  if (item.type === 'asset') {
+    items.push({ kind: 'item', id: 'copy-guid', label: t('contentBrowser.menu.copyGuid'), icon: <Copy size={14} />, action: () => void writeClipboard(item.guid) });
+  }
+  items.push({
+    kind: 'item',
+    id: 'copy-path',
+    label: t('contentBrowser.menu.copyAssetPath'),
+    icon: <Copy size={14} />,
+    shortcut: 'Ctrl+Shift+C',
+    action: () => void writeClipboard(item.type === 'asset' ? item.packPath : item.path),
+  });
+  return items;
 }
 
 export function ContentBrowserPanel({
@@ -391,8 +539,22 @@ export function ContentBrowserPanel({
   const [selectedIds, setSelectedIds] = useState(new Set<string>());
   const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null);
   const [previewKey, setPreviewKey] = useState<string | null>(null);
+  const [previewIntent, setPreviewIntent] = useState<{ mode: 'source' | 'references'; token: number } | null>(null);
   const previewItem = [...folders, ...files.flatMap((file) => [file, ...file.assets])]
     .find((item) => viewItemKey(item) === previewKey) ?? null;
+  const reverseDeps = useContentBrowserReverseRefs({
+    files,
+    previewItem,
+    detailPanelOpen,
+    detailPanelExpanded,
+    projectId: project?.id,
+    targetId: snapshot.projectTarget?.targetId,
+    catalogEpoch: snapshot.catalogEpoch,
+  });
+  const reverseReferences = reverseDeps.items;
+  const reverseReferencesLoading = reverseDeps.loading;
+  const reverseReferencesUnavailable = reverseDeps.unavailable;
+  const loadReverseDependencies = reverseDeps.load;
   const [srcWidth, setSrcWidth] = useLocalSize('view.cb.sourceWidth', 200, 140, 420);
   const [previewWidth, setPreviewWidth] = useLocalSize('view.cb.previewWidth', 380, 180, 560, 280);
   useEffect(() => {
@@ -831,43 +993,28 @@ export function ContentBrowserPanel({
       action: () => toggleFavorite(path),
     },
   ];
-  const itemMenu = (item: CBViewItem): BrowserMenuItem[] => {
-    const Icon = itemIcon(item);
-    if (item.type === 'folder') return folderMenu(item.path, item.name);
-    return [
-      { kind: 'title', label: item.name, icon: <Icon size={14} /> },
-      ...(canActivate(item) ? [{ kind: 'item' as const, id: 'open', label: t('contentBrowser.menu.open'), shortcut: 'Enter', action: () => activateItem(item) }] : []),
-      ...(item.type === 'asset' && addConversationReference && project
-        ? [{
-          kind: 'item' as const,
-          id: 'reference-to-conversation',
-          label: t('contentBrowser.menu.referenceToConversation'),
-          action: () => {
-            void addConversationReference({
-              title: item.name,
-              text: JSON.stringify({ asset: { name: item.name, guid: item.guid, kind: item.kind, packPath: item.packPath }, project: { id: project.id, root: project.root } }, null, 2),
-            }).catch(error => setActionError(error instanceof Error ? error.message : String(error)));
-          },
-        }] : []),
-      ...(item.type === 'asset'
-        ? [{
-          kind: 'item' as const,
-          id: 'copy-guid',
-          label: t('contentBrowser.menu.copyGuid'),
-          icon: <Copy size={14} />,
-          action: () => void writeClipboard(item.guid),
-        }]
-        : []),
-      {
-        kind: 'item',
-        id: 'copy-path',
-        label: t('contentBrowser.menu.copyAssetPath'),
-        icon: <Copy size={14} />,
-        shortcut: 'Ctrl+Shift+C',
-        action: () => void writeClipboard(item.type === 'asset' ? item.packPath : item.path),
-      },
-    ];
+  const openPreviewMode = (item: CBViewItem, mode: 'source' | 'references') => {
+    const key = viewItemKey(item);
+    setSelectedIds(new Set([key]));
+    setSelectionAnchor(key);
+    setPreviewKey(key);
+    setDetailPanelOpen(true);
+    setDetailPanelExpanded(true);
+    setPreviewIntent((current) => ({ mode, token: (current?.token ?? 0) + 1 }));
+    if (mode === 'references') void loadReverseDependencies();
   };
+  const itemMenu = (item: CBViewItem): BrowserMenuItem[] => buildItemContextMenu({
+    item,
+    folderMenu,
+    canActivate,
+    activateItem,
+    openPreviewMode,
+    addConversationReference,
+    project,
+    writeClipboard,
+    setActionError,
+    t,
+  });
   const blankMenu: BrowserMenuItem[] = [
     { kind: 'title', label: t('contentBrowser.readOnlyTitle') },
     {
@@ -1204,6 +1351,11 @@ export function ContentBrowserPanel({
                       readPreview={previewItem?.readOnly ? undefined : readPreview}
                       onOpenAsset={activateItem}
                       onClose={() => setDetailPanelExpanded(false)}
+                      initialPreviewMode={previewIntent?.mode}
+                      initialPreviewModeToken={previewIntent?.token}
+                      reverseReferences={reverseReferences}
+                      reverseReferencesLoading={reverseReferencesLoading}
+                      reverseReferencesUnavailable={reverseReferencesUnavailable}
                       onDrag={(delta) => {
                         const next = previewWidth - delta;
                         setPreviewWidth(next);

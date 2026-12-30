@@ -18,7 +18,7 @@ import {
   pmremCubeUvExtent,
   prefilterEnvironmentCubemapRgb32f,
   prefilterEnvironmentCubemapRgba16f,
-} from '@forgeax/engine-shader/srp-ibl-pmrem';
+} from '@forgeax/engine-shader/feature-ibl-pmrem';
 import { type EquirectAsset, ok, type TextureFormat } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { assert, describe, expect, it } from 'vitest';

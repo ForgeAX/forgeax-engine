@@ -385,22 +385,18 @@ ${litCombine}`;
         let screen_uv = saturate(in.pos.xy / bg_dim);
         let backdrop_mips = textureNumLevels(t_scene_backdrop);
         let backdrop_max_lod = max(f32(backdrop_mips) - 1.0, 0.0);
-        transmitted_backdrop = sampleStandardTransmissionDispersive(
+        transmitted_backdrop = sampleStandardTransmissionDispersiveAttenuated(
           t_scene_backdrop, s_env_cube, screen_uv, in.world_pos, u_view.view_proj,
           obj_to_world, n, v, ray, trans_thick, 1.0, world_thickness,
           saturate(u_mat.pbr_params.x * mr_tex.g), ior, trans_disp, backdrop_max_lod,
+          saturate(u_mat.transmission1.rgb), max(u_mat.transmission0.y, 0.0),
         );
         bg_alpha = textureSampleLevel(t_scene_backdrop, s_env_cube, screen_uv, 0.0).a;
       }
-      let beer = standardBeerAttenuation(
-        saturate(u_mat.transmission1.rgb),
-        max(u_mat.transmission0.y, 0.0),
-        world_thickness,
-      );
       // t_scene_backdrop is already exposed by u_view.camera_pos_exposure.w; normalize to unexposed
       // linear and re-apply direct_exposure so 1x exposure parity holds for both normal and un-tonemapped draws.
       let bg_unexposed = max(transmitted_backdrop, vec3<f32>(0.0)) / max(u_view.camera_pos_exposure.w, 1e-4);
-      let transmitted = bg_unexposed * ray.energy * base * beer * direct_exposure;
+      let transmitted = bg_unexposed * ray.energy * base * direct_exposure;
       lit_raw = lit_raw + transmitted;
       let trans_factor = (base.r + base.g + base.b) / 3.0;
       let backdrop_a = 1.0 - (1.0 - bg_alpha) * trans_factor;

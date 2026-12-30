@@ -1,4 +1,3 @@
-__FX_RTPL_0__
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
   var positions = array<vec2<f32>, 3>(

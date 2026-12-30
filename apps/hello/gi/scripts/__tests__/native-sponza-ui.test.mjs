@@ -56,7 +56,7 @@ test('real Blitz buttons hit their own geometry, select modes, and retain unchan
     assert.ok(preview.rendererUi.paint(2000));
     assert.deepEqual(errors, []);
     const fallbackGi = inspectNativeSponzaGi({
-      requestedMode: 'lumen-hwrt',
+      requestedMode: 'dynamic-gi',
       effectiveMode: 'off',
       gather: 'screen-probe',
       fallbackReason: 'backend-has-no-ray-query',
@@ -73,12 +73,12 @@ test('real Blitz buttons hit their own geometry, select modes, and retain unchan
     assert.match(preview.ui.document.getElementById('status').textContent, /GI: off/);
     assert.match(preview.ui.document.getElementById('traversal').textContent, /backend-has-no-ray-query/);
     const activeGi = inspectNativeSponzaGi({
-      requestedMode: 'lumen-hwrt',
-      effectiveMode: 'lumen-hwrt',
+      requestedMode: 'dynamic-gi',
+      effectiveMode: 'dynamic-gi',
       gather: 'screen-probe',
       fallbackReason: null,
       active: true,
-      activePasses: ['lumen.hwrt.trace', 'lumen.hwrt.composite'],
+      activePasses: ['dynamic-gi.trace', 'dynamic-gi.composite'],
     });
     preview.update({
       ...update,

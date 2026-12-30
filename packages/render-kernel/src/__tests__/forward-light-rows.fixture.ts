@@ -1,4 +1,4 @@
-import type { KernelStandardAtmosphereAerialInput } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardAtmosphereAerialInput } from '@forgeax/engine-shader/kernel-frame';
 import { expect } from 'vitest';
 import {
   type KernelStandardLightInput,

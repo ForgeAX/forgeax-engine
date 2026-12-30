@@ -31,7 +31,6 @@ import {
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
-  summarizeVirtualShadowMapProjectedRoi,
   type VirtualShadowMapAttributionSnapshot,
   type VirtualShadowMapDebugMode,
   type VirtualShadowMapOptions,
@@ -45,6 +44,7 @@ import {
   summarizePasses,
 } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
+import { summarizeVirtualShadowMapProjectedRoi } from '@forgeax/engine-shader/feature-vsm';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { gltfImporter } from '../../../../gltf/src/index';
@@ -326,7 +326,7 @@ async function buildKhronosSponzaAtriumWorld(sponzaDir: string) {
       { component: MeshRenderer, data: { materials: slotMaterials } },
     )
     .unwrap();
-  world.spawn({ component: Atmosphere, data: { backgroundOnly: true } }).unwrap();
+  world.spawn({ component: Atmosphere, data: { aerialPerspectiveDistanceScale: 0 } }).unwrap();
   world.spawn({ component: Skylight, data: { color: [0.4, 0.5, 0.6], intensity: 0.075 } }).unwrap();
   const light = world
     .spawn({

@@ -44,7 +44,7 @@
   if (clippedByMaterialPlanes(in.world_pos, false)) {
     discard;
   }
-  // UE 5.8.1 BasePassPixelShader.usf (MATERIALBLENDING_MASKED_USING_COVERAGE):
+  // (MATERIALBLENDING_MASKED_USING_COVERAGE):
   // alpha-to-coverage requires an MSAA target; single-sampled masked materials use standard alphaTest discard.
   let is_a2c = (mat_flags & 512u) != 0u && (u_view.view_flags.x & 128u) != 0u;
   if ((mat_flags & 2u) != 0u) {

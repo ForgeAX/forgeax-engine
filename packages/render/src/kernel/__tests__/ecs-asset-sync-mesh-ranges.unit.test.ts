@@ -1663,4 +1663,197 @@ describe('EcsAssetSync incremental mesh range propagation', () => {
       assets.dispose();
     }
   });
+
+  it('splits double-sided thin-translucent into layer-ordered back/front pairs while keeping single-sided 2-pass and preserving rollback', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const sync = new EcsAssetSync(rec.source);
+    const dsMat = assets
+      .createOwned(
+        Materials.surface({
+          shadingModel: 'thin-translucent',
+          baseColor: [0.95, 0.98, 1.0, 1],
+          transmittanceColor: [0.85, 0.96, 0.98],
+          roughness: 0.04,
+          ior: 1.5,
+        }),
+      )
+      .unwrap();
+    const dsKey = Number(dsMat);
+    const ssMat = assets
+      .createOwned(
+        Materials.surface({
+          shadingModel: 'thin-translucent',
+          baseColor: [0.95, 0.98, 1.0, 1],
+          transmittanceColor: [0.85, 0.96, 0.98],
+          renderState: { cullMode: 'back' },
+        }),
+      )
+      .unwrap();
+    const ssKey = Number(ssMat);
+    try {
+      const put = vi.spyOn(rec.source, 'ensureMaterial');
+      expect(sync.ensureMaterial(world, dsMat)).toBe(true);
+      expect(put.mock.calls.map(([m]) => m.key)).toEqual([
+        dsKey,
+        `matpass:${dsKey}:1`,
+        `matpass:${dsKey}:2`,
+        `matpass:${dsKey}:3`,
+      ]);
+      expect(
+        put.mock.calls.map(([m]) => [m.cullMode, m.doubleSided, m.thinTranslucentStage, m.queue]),
+      ).toEqual([
+        ['front', false, 'filter', 3000],
+        ['front', false, 'radiance', 3001],
+        ['back', false, 'filter', 3002],
+        ['back', false, 'radiance', 3003],
+      ]);
+      expect(sync.getExtraPassMaterialKeys(dsKey)).toEqual([
+        `matpass:${dsKey}:1`,
+        `matpass:${dsKey}:2`,
+        `matpass:${dsKey}:3`,
+      ]);
+
+      // Single-sided thin-translucent stays exact 2-pass with zero extra overhead.
+      put.mockClear();
+      expect(sync.ensureMaterial(world, ssMat)).toBe(true);
+      expect(put.mock.calls.map(([m]) => m.key)).toEqual([ssKey, `matpass:${ssKey}:1`]);
+      expect(sync.getExtraPassMaterialKeys(ssKey)).toEqual([`matpass:${ssKey}:1`]);
+
+      // Hot-reload failure keeps existing double-sided passes live and discards only staged passes.
+      const remove = vi.spyOn(rec.source, 'removeMaterial');
+      put.mockClear();
+      remove.mockClear();
+      assets
+        .replace(
+          dsMat,
+          Materials.surface({
+            shadingModel: 'thin-translucent',
+            baseColor: [1, 0.9, 0.8, 1],
+            transmittanceColor: [0.9, 0.8, 0.7],
+          }),
+        )
+        .unwrap();
+      put
+        .mockReturnValueOnce(ok(undefined as never))
+        .mockReturnValueOnce(kernelErr('kernel-handle-invalid', 'ensureMaterial', 'pass', 'busy'));
+      sync.syncTrackedRevisions(world, 1);
+      expect(remove).toHaveBeenCalledWith(`matpass:${dsKey}:1:next`);
+      expect(sync.getExtraPassMaterialKeys(dsKey)).toEqual([
+        `matpass:${dsKey}:1`,
+        `matpass:${dsKey}:2`,
+        `matpass:${dsKey}:3`,
+      ]);
+
+      // Hot-reload switch from double-sided to single-sided retires all old extra passes cleanly.
+      put.mockReset().mockReturnValue(ok(undefined as never));
+      remove.mockClear();
+      assets
+        .replace(
+          dsMat,
+          Materials.surface({
+            shadingModel: 'thin-translucent',
+            baseColor: [1, 0.9, 0.8, 1],
+            transmittanceColor: [0.9, 0.8, 0.7],
+            renderState: { cullMode: 'back' },
+          }),
+        )
+        .unwrap();
+      sync.syncTrackedRevisions(world, 2);
+      expect(sync.getExtraPassMaterialKeys(dsKey)).toEqual([`matpass:${dsKey}:1:next`]);
+      expect(remove).toHaveBeenCalledWith(`matpass:${dsKey}:1`);
+      expect(remove).toHaveBeenCalledWith(`matpass:${dsKey}:2`);
+      expect(remove).toHaveBeenCalledWith(`matpass:${dsKey}:3`);
+
+      // Initial admission failure on pass 2 rolls back primary and staged pass 1 cleanly.
+      const mat2 = assets
+        .createOwned(
+          Materials.surface({
+            shadingModel: 'thin-translucent',
+            baseColor: [0.95, 0.98, 1.0, 1],
+            transmittanceColor: [0.85, 0.96, 0.98],
+          }),
+        )
+        .unwrap();
+      const key2 = Number(mat2);
+      put.mockReset();
+      remove.mockClear();
+      put
+        .mockReturnValueOnce(ok(undefined as never))
+        .mockReturnValueOnce(ok(undefined as never))
+        .mockReturnValueOnce(kernelErr('kernel-handle-invalid', 'ensureMaterial', 'pass', 'busy'));
+      expect(sync.ensureMaterial(world, mat2)).toBe(false);
+      expect(remove).toHaveBeenCalledWith(key2);
+      expect(remove).toHaveBeenCalledWith(`matpass:${key2}:1`);
+    } finally {
+      sync.clear();
+      assets.dispose();
+    }
+  });
+
+  it('auto-splits double-sided native transmission into queue-3001 front-culled back pass plus primary front pass', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const sync = new EcsAssetSync(rec.source);
+    const mat = assets
+      .createOwned(
+        Materials.standard({
+          baseColor: [1, 1, 1, 1],
+          transmission: 0.96,
+          roughness: 0.02,
+          ior: 1.52,
+          thickness: 0.8,
+          renderState: { cullMode: 'none' },
+        }),
+      )
+      .unwrap();
+    const key = Number(mat);
+    try {
+      const put = vi.spyOn(rec.source, 'ensureMaterial');
+      expect(sync.ensureMaterial(world, mat)).toBe(true);
+      expect(sync.hasTransmissionBackMaterials()).toBe(true);
+      expect(sync.getExtraPassMaterialKeys(key)).toEqual([`matpass:${key}:trans-back`]);
+      const backCall = put.mock.calls.find(([m]) => m.key === `matpass:${key}:trans-back`)?.[0];
+      const frontCall = put.mock.calls.find(([m]) => m.key === key)?.[0];
+      expect(backCall).toMatchObject({ cullMode: 'front', doubleSided: false, queue: 3001 });
+      expect(frontCall).toMatchObject({ cullMode: 'back', doubleSided: false });
+      expect(frontCall?.queue).toBeGreaterThanOrEqual(3002);
+
+      const remove = vi.spyOn(rec.source, 'removeMaterial');
+      assets
+        .replace(
+          mat,
+          Materials.standard({
+            baseColor: [1, 1, 1, 1],
+            transmission: 0.96,
+            roughness: 0.02,
+            renderState: { cullMode: 'back' },
+          }),
+        )
+        .unwrap();
+      sync.syncTrackedRevisions(world, 1);
+      expect(sync.hasTransmissionBackMaterials()).toBe(false);
+      expect(sync.getExtraPassMaterialKeys(key)).toBeUndefined();
+      expect(remove).toHaveBeenCalledWith(`matpass:${key}:trans-back`);
+
+      // Non-transmissive double-sided material incurs zero extra pass / zero transBack cost.
+      const opaqueDs = assets
+        .createOwned(
+          Materials.standard({
+            baseColor: [0.8, 0.8, 0.8, 1],
+            transmission: 0,
+            renderState: { cullMode: 'none' },
+          }),
+        )
+        .unwrap();
+      expect(sync.ensureMaterial(world, opaqueDs)).toBe(true);
+      expect(sync.hasTransmissionBackMaterials()).toBe(false);
+      expect(sync.getExtraPassMaterialKeys(Number(opaqueDs))).toBeUndefined();
+    } finally {
+      sync.clear();
+      assets.dispose();
+    }
+  });
 });

@@ -51,7 +51,7 @@ test('transferred shaders bind source, compiler, WASM, lockfile, profile and exa
     write('packages/render/package.json', '{"name":"@fixture/render"}');
     write('packages/render/dist/index.js', 'runtime render implementation');
     write('packages/vfx/dist/render/index.js', 'runtime VFX implementation');
-    const profile = { pointShadows: true, hdrpSsao: true };
+    const profile = { pointShadows: true, screenSsao: true };
     const fingerprint = () => sharedShaderInputFingerprint(root, profile);
     const expected = fingerprint();
     const offlineTest = 'packages/shader/src/material/__tests__/test-only.fixture.mjs';

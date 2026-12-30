@@ -61,7 +61,7 @@ parent transform. World-space matrices pass through unchanged. Motion history
 uses the object ID and member ordinal within the batch, so it assumes stable
 member order across submissions.
 
-The native Lumen Surface Cache gives each eligible rigid member its own
+The native DynamicGI Surface Cache gives each eligible rigid member its own
 MeshCards group. The parent supplies mesh and material metadata. Capture
 uses the member's current GPU object row. When a batch moves in storage, its
 mapping follows the new range. Removed members release their pages, and

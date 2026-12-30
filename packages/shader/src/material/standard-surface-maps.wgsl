@@ -8,7 +8,7 @@
 // and channel selection. The raster entry chooses the projection it supports.
 // Triplanar projection shared by every base slot of one Surface evaluation.
 // Plane coordinates follow Three r184 triplanarTexture (x: yz, y: zx, z: xy);
-// weights follow Unreal's world-aligned blend, pow(|n|, sharpness) normalized.
+// weights follow standard world-aligned blend, pow(|n|, sharpness) normalized.
 struct SurfaceProjection {
   position : vec3<f32>,
   positionDx : vec3<f32>,
@@ -63,7 +63,7 @@ fn surfaceProjection(input : SurfaceInput, materialValue : MaterialParameters) -
   let dx = vec3<f32>(0.0);
   let dy = vec3<f32>(0.0);
 #else
-  // UE multiplies the derivatives by 2^bias for derivative-mode sampling.
+  // multiplies the derivatives by 2^bias for derivative-mode sampling.
   let dx = dpdx(position) * exp2(input.materialTextureMipBias);
   let dy = dpdy(position) * exp2(input.materialTextureMipBias);
 #endif

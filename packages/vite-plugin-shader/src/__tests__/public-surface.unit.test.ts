@@ -195,8 +195,8 @@ describe('vite-plugin-shader public engine input surface', () => {
     expect(entries.ssrTrace.source).toContain('#define_import_path forgeax_ssr::trace');
     expect(entries.ssrCompose.source).toContain('fn fs_ssr_compose(');
     for (const reader of [
-      entries.hdrpSsao,
-      entries.hdrpGtaoCompute,
+      entries.screenSsao,
+      entries.screenGtaoCompute,
       entries.ssrTrace,
       entries.ssrCompose,
       entries.ssrTraceFragment,
@@ -227,8 +227,8 @@ describe('vite-plugin-shader public engine input surface', () => {
 
   it('publishes the production GTAO compute adapter with its shared visibility function', async () => {
     const entries = await loadEngineShaderEntries();
-    expect(entries.hdrpGtaoCompute.source).toContain('fn cs_gtao_calc(');
-    expect(entries.imports['forgeax_hdrp::ssao']).toContain('fn gtaoRawVisibility(');
+    expect(entries.screenGtaoCompute.source).toContain('fn cs_gtao_calc(');
+    expect(entries.imports['forgeax_screen::ssao']).toContain('fn gtaoRawVisibility(');
 
     const { registry } = await readProductionTemplates();
     const computeEntries = [...registry.entries()].filter((entry) => entry.role === 'gtaoCompute');

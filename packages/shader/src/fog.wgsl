@@ -10,7 +10,7 @@ struct FogRay { origin: vec3<f32>, direction: vec3<f32>, distance: f32, }
 // Fog between the camera and one surface: out = in * transmittance + inscatter.
 struct FogSample { inscatter: vec3<f32>, transmittance: f32, }
 
-// HeightFogCommon.ush, CalculateLineIntegralShared. Fog density and falloff
+// Analytical exponential height-fog optical depth integral (Wenzel 2006 / Beer-Lambert). Fog density and falloff
 // arrive in metres with the log(2) factors already folded in. Only the
 // negative side of the exponent is bounded. Tall upward rays still divide
 // by their full height difference.
@@ -34,27 +34,39 @@ fn fogOpticalDepth(params: FogViewParams, ray: FogRay) -> f32 {
   return height_segment_depth(rho, ray.distance, params.heightFalloff * ray.direction.y * ray.distance);
 }
 
-// FogRendering.cpp:180-182 and HeightFogCommon.ush:320-366. The
-// directional term has its own start distance and is independent of the
-// ambient opacity cap. Heights and distances are in metres throughout.
+// Directional inscattering uses an independent start distance and is not capped
+// by maxOpacity. Heights and distances are in metres throughout.
 struct HeightFogLights {
-  primary: vec4f,       // direction, radiance per unit illuminance
-  ground: vec4f,        // post-transmittance illuminance, sky contribution
-  secondary: vec4f,     // direction, exponent
-  secondaryGround: vec4f, // illuminance, start distance
+  primary: vec4f,          // xyz = light0 direction toward sun, w = hasPrimary (1 or 0)
+  ground: vec4f,           // xyz = light0 post-transmittance illuminance, w = heightFogContribution
+  secondary: vec4f,        // xyz = light1 direction toward sun, w = exponent ([1e-6, 1000])
+  secondaryGround: vec4f,  // xyz = light1 post-transmittance illuminance, w = directional start distance
+  directionalColor: vec4f, // xyz = directionalInscatteringLuminance * Y(sunColor), w = unused
 }
 
 fn height_fog_directional(lights:HeightFogLights, ray:vec3f, sharedIntegral:f32, distance:f32) -> vec3f {
-  let remaining = max(distance - lights.secondaryGround.w,0.0);
-  // The authored contribution is additional to the physical atmosphere term.
-  let strength = lights.primary.w + lights.ground.w / (4.0 * 3.141592653589793);
-  if strength <= 0.0 || remaining <= 0.0 || lights.secondary.w <= 0.0 { return vec3f(0.0); }
-  let exponent = lights.secondary.w;
-  var incident = lights.ground.rgb * pow(saturate(dot(ray,lights.primary.xyz)),exponent);
-  if any(lights.secondaryGround.rgb>vec3f(0.0)) {
-    incident += lights.secondaryGround.rgb * pow(saturate(dot(ray,lights.secondary.xyz)),exponent);
+  let remaining = max(distance - lights.secondaryGround.w, 0.0);
+  if remaining <= 0.0 { return vec3f(0.0); }
+  let exponent = clamp(lights.secondary.w, 1e-6, 1000.0);
+  let base = max(lights.directionalColor.rgb, vec3f(0.0));
+  let skyScale = max(lights.ground.w, 0.0) / (4.0 * 3.141592653589793);
+  var incident = vec3f(0.0);
+  if lights.primary.w > 0.0 {
+    let c0 = base + lights.ground.rgb * skyScale;
+    let mu0 = saturate(dot(ray, lights.primary.xyz));
+    if mu0 > 0.0 && any(c0 > vec3f(0.0)) {
+      incident += c0 * pow(mu0, exponent);
+    }
   }
-  return incident * strength * (1.0-exp(-sharedIntegral*remaining));
+  if any(lights.secondaryGround.rgb > vec3f(0.0)) {
+    let c1 = base + lights.secondaryGround.rgb * skyScale;
+    let mu1 = saturate(dot(ray, lights.secondary.xyz));
+    if mu1 > 0.0 && any(c1 > vec3f(0.0)) {
+      incident += c1 * pow(mu1, exponent);
+    }
+  }
+  if all(incident == vec3f(0.0)) { return vec3f(0.0); }
+  return incident * (1.0 - exp(-sharedIntegral * remaining));
 }
 
 fn height_fog_integrate(source:vec3f, maxOpacity:f32, sharedIntegral:f32, distance:f32,
@@ -116,7 +128,13 @@ fn mirror_fog_origin(v: View, worldPos: vec3<f32>) -> vec3<f32> {
 // the View fog lanes at its own world position, so a translucent surface is
 // fogged at its depth rather than inheriting the surface behind it.
 // Zero density or opacity yields the identity sample.
-fn height_fog_lit(v: View, worldPos: vec3f, source:vec3f, lights:HeightFogLights) -> FogSample {
+fn height_fog_with_start(
+  v: View,
+  worldPos: vec3f,
+  source: vec3f,
+  lights: HeightFogLights,
+  startDistance: f32,
+) -> FogSample {
   var origin = v.cameraPos;
   if v.temporalProjection.z > 0.5 {
     // Orthographic rays start on the camera plane along the view axis. Clip z
@@ -126,22 +144,38 @@ fn height_fog_lit(v: View, worldPos: vec3f, source:vec3f, lights:HeightFogLights
   } else if view_fog_starts_at_mirror(v) {
     origin = mirror_fog_origin(v, worldPos);
   }
-  if v.fogSky.z < 0.0 {
-    let plane = -v.fogSky.z;
-    let depth = select((v.worldViewProj * vec4<f32>(worldPos, 1.0)).w, length(worldPos - origin), v.temporalProjection.z > 0.5);
-    if depth <= plane { return FogSample(vec3<f32>(0.0), 1.0); }
-    origin += (worldPos - origin) * (plane / depth);
-  }
   let delta = worldPos - origin;
   let distance = length(delta);
   if distance < 0.00001 { return FogSample(vec3<f32>(0.0), 1.0); }
+  var excludeDist = 0.0;
+  if v.fogSky.z < 0.0 {
+    let plane = -v.fogSky.z;
+    let depth = select((v.worldViewProj * vec4<f32>(worldPos, 1.0)).w, distance, v.temporalProjection.z > 0.5);
+    if depth <= plane { return FogSample(vec3<f32>(0.0), 1.0); }
+    excludeDist = (plane / depth) * distance;
+  }
   if v.fogHeightOpacity.y < 0.0 || v.fogColorDensity.w < 0.0 {
-    let opacity = three_fog_opacity(v, worldPos, distance);
+    let opacity = three_fog_opacity(v, worldPos, max(0.0, distance - excludeDist));
     return FogSample(source * opacity, 1.0 - opacity);
   }
-  let rho = height_fog_density(v.fogColorDensity.w, -v.fogHeightOpacity.x * origin.y);
-  let integral = rho * fogHeightIntegral(v.fogHeightOpacity.x * delta.y);
-  return height_fog_integrate(source,v.fogHeightOpacity.y,integral,distance,delta/distance,lights);
+  excludeDist = max(excludeDist, max(startDistance, 0.0));
+  var segOrigin = origin;
+  var segDelta = delta;
+  var segDist = distance;
+  if excludeDist > 0.0 {
+    if distance <= excludeDist { return FogSample(vec3<f32>(0.0), 1.0); }
+    let t = excludeDist / distance;
+    segOrigin = origin + delta * t;
+    segDelta = delta - delta * t;
+    segDist = (1.0 - t) * distance;
+  }
+  let rho = height_fog_density(v.fogColorDensity.w, -v.fogHeightOpacity.x * segOrigin.y);
+  let integral = rho * fogHeightIntegral(v.fogHeightOpacity.x * segDelta.y);
+  return height_fog_integrate(source, v.fogHeightOpacity.y, integral, segDist, delta / distance, lights);
+}
+
+fn height_fog_lit(v: View, worldPos: vec3f, source: vec3f, lights: HeightFogLights) -> FogSample {
+  return height_fog_with_start(v, worldPos, source, lights, 0.0);
 }
 
 fn height_fog_with_source(v: View, worldPos: vec3f, source:vec3f) -> FogSample {

@@ -131,8 +131,17 @@
       "modeSource": "Source",
       "items": "{{count}} items"
     },
+    "references": {
+      "tab": "References",
+      "whereUsedCount": "Where Used ({{count}})",
+      "loading": "Loading references…",
+      "empty": "No referencing assets found in the catalog.",
+      "unavailable": "Catalog dependency graph is unavailable."
+    },
     "menu": {
       "open": "Open",
+      "findReferences": "Find References",
+      "revealInSource": "Reveal in Source",
       "copyPath": "Copy path",
       "copyAssetPath": "Copy asset path",
       "referenceToConversation": "Reference in conversation",

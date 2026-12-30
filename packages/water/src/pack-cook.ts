@@ -1,10 +1,5 @@
-// SI-metric (m, m/s) Water Pack cooker for water runtime components:
-// - WaterBody (.h:42-67,124-125,585-695; .cpp:103-159,568-569,2054-2057)
-// - WaterBody (lake) & ULakeCollisionComponent (WaterBodyLakeComponent.cpp:50-274; LakeCollisionComponent.cpp:358-443)
-// - WaterBody (river) (.cpp:36-140,293-343,479-581)
-// - WaterBody (ocean) (.h:70-85; .cpp:37-69,110-116,144-452,512-521)
-// - WaterBody (custom) (.h:21-25; .cpp:19-140)
-// - WaterZone & WaterMesh (WaterZoneActor.cpp:94-102; WaterMeshComponent.h:63-157)
+// SI-metric (m, m/s) Water Pack cooker generating validated water zones, wave sets,
+// material closures, surface/WaterInfo/collision meshes, and geometry snapshots.
 
 import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
 import * as ET from '@forgeax/engine-types';
@@ -61,14 +56,13 @@ const ORIGIN_XZ: Vec2 = Object.freeze([0.0, 0.0]);
 const DEFAULT_WATER_ZONE_EXTENT_M = Object.freeze({ spanXM: 512.0, spanZM: 512.0 });
 const DEFAULT_WATER_INFO_RES = Object.freeze({ widthPx: 512, heightPx: 512 });
 const DEFAULT_LOCAL_TESS_EXTENT_M: Vec3 = Object.freeze([512.0, 100.0, 512.0]);
-/**  Water authoring defaults default ChannelDepth (WaterEditorSettings.cpp:21, 89, 103): River 2.56 m, Lake 5.0 m, Ocean 20.0 m. */
+/** Default channel depth in meters by water body kind: river 2.56 m, lake 5.0 m, ocean 20.0 m. */
 const RIVER_DEFAULT_CHANNEL_DEPTH_M = 2.56;
 const LAKE_DEFAULT_CHANNEL_DEPTH_M = 5.0;
 const OCEAN_DEFAULT_CHANNEL_DEPTH_M = 20.0;
 /**
- *  WaterBody (custom) (WaterBodyCustomComponent.cpp:20-29 & WaterBodyComponent.cpp:562-576):
- * Unauthored Custom spline points carry zero Depth & zero WaterVelocityScalar so GetConstantDepth()
- * falls through cleanly to FixedWaterDepth = 512.0 cm (5.12 m) and WaveVelocityMask stays 0.
+ * Default spline metadata for unauthored custom bodies: zero depth and zero velocity
+ * so depth queries fall back cleanly to `fixedWaterDepthM` (5.12 m) and wave masking stays off.
  */
 const CUSTOM_ZERO_SPLINE_DEFAULTS: ET.WaterSplineMetadataDefaults = Object.freeze({
   depthM: 0.0,
@@ -316,7 +310,7 @@ function normalizeBodySpline(raw: WaterBodySourceInput) {
   return ET.ok({ compiled, spline: spline as ET.WaterBodyAsset['spline'] });
 }
 
-//  WaterBodyCustomComponent.h:24-25 (.cpp:21): CanEverAffectWaterMesh/Info() == false.
+// Custom water bodies never participate in tile-tree rendering or WaterInfo texture capture.
 const normalizeBodyFlags = (type: WaterBodyType, raw?: Partial<ET.WaterFlags>): ET.WaterFlags =>
   Object.freeze({
     ...raw,
@@ -356,7 +350,7 @@ function resolveLakeCollisionChannelDepthM(
   raw: WaterBodySourceInput,
   compiledSpline: Spline.CompiledWaterSpline,
 ): number {
-  const eps = Spline.UE_KINDA_SMALL_NUMBER;
+  const eps = Spline.WATER_COARSE_EPSILON;
   const authoredDepth =
     raw.channelDepthM !== undefined && raw.channelDepthM > 0 ? raw.channelDepthM : undefined;
   const hasExplicitLakeSplineDepth =
@@ -377,7 +371,7 @@ function normalizeBodyCollision(
     return normalizeCustomBodyCollision(raw, customCollisionMesh);
   }
   const col = raw.collision;
-  //  WaterBodyComponent.cpp:108 & WaterBodyLakeComponent.cpp:208-274: collision defaults to enabled.
+  // Standard river, lake, and ocean bodies enable collision volumes by default unless explicitly set to 'none'.
   const defaultType =
     raw.type === 'lake' ? 'polygon' : raw.type === 'river' ? 'river-prism' : 'box';
   const enabled = col?.enabled ?? col?.type !== 'none';
@@ -556,8 +550,7 @@ function resolveSimpleQueryRing(
   return Object.freeze([pt(x0, z0), pt(x1, z0), pt(x1, z1), pt(x0, z1)]);
 }
 
-//  WaterBodyOceanComponent.cpp:513-516: RelativeLocationToZone =
-// (bCenterOnWaterZone && !OwningWaterZone.IsNull()) ? ComponentTransform.InverseTransformPosition(SavedZoneLocation) : Zero.
+// Compute the ocean domain center in body-local XZ relative to its owning zone transform.
 function resolveOceanCenterXZ(
   raw: WaterBodySourceInput,
   zoneMatM?: readonly number[],

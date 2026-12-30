@@ -33,7 +33,7 @@ test('input producers retain complete preview and project builds while full mode
     'full',
   );
   const project = appPackages(repoRoot).find(
-    ({ manifest }) => manifest.name === '@forgeax/app-vc-ue5',
+    ({ manifest }) => manifest.name === '@forgeax/app-light-shaft',
   );
   assert.ok(project);
   assert.equal(appBuildOutputMode(project, true), 'full');
@@ -138,8 +138,10 @@ test('build invocation preserves app cwd, explicit environment, and direct Node 
   });
 });
 
-test('launches the cloud project through its installed Engine CLI and preserves its worker policy', () => {
-  const app = appPackages(repoRoot).find(({ manifest }) => manifest.name === '@forgeax/app-vc-ue5');
+test('launches a local-worker project through its installed Engine CLI and preserves its worker policy', () => {
+  const app = appPackages(repoRoot).find(
+    ({ manifest }) => manifest.name === '@forgeax/app-light-shaft',
+  );
   assert.ok(app);
   const invocation = createAppBuildInvocation({
     app,

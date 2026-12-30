@@ -163,26 +163,24 @@ describe('Light shaft raster programs', () => {
       expect((await bindings(source)).find((g) => g.binding === 0)?.span).toBe(1408);
       expect(source.includes('texture_depth_multisampled_2d')).toBe(msaa);
       expect(source).not.toMatch(/max\(v\.fogSky\.y/);
-      expect(source).toContain('pow(max(dot(ray, normalize(-v.lightDir)), 0.0), 8.0)');
+      expect(source).not.toContain('pow(max(dot(ray, normalize(-v.lightDir)), 0.0), 8.0)');
       expect(source).not.toContain('AerialResult');
       expect(source).not.toContain('AnalyticResult');
       expect(source).not.toContain('@location(1)');
       if (source.includes('atmosphere_compose_vs')) {
-        expect(source).toContain('let strength = atmosphere_fog_sun_scatter_strength();');
+        expect(source).toContain('let dirColor = bitcast<vec4<f32>>(v.subsurfaceProfiles[0]);');
+        expect(source).not.toContain('atmosphere_fog_sun_scatter');
+        expect(source).not.toContain('v.fogSky.x');
         expect(source).toMatch(
           /if abs\(projected\.w\) < [^{]+\{[^}]*return AtmosphereSurface\([^}]+\}\s*return AtmosphereSurface\(projected.xyz\/projected.w/,
         );
-        expect(source).toMatch(
-          /if \(v\.fogHeightOpacity\.y < 0\.0 \|\| v\.fogColorDensity\.w < 0\.0\) && atmosphere_fog_sun_scatter_strength\(\)>0\.0 \{[^}]+if view_atmosphere_affects_height_fog\(v\) \{[^}]+solar=atmosphere_solar_transmittance/,
-        );
         expect(source.match(/depth>0\.0 && v\.fogSky\.y>0\.5/g)).toHaveLength(1);
-        expect(source.match(/atmosphere_fog_sun_scatter\([^)]*,solar\)/g)).toHaveLength(1);
         expect(source).toContain('atmosphere_combine(surface.world,surface.depth,air)');
         expect(source).toContain(
           'height_fog_from_eye(v,surface.world,atmosphere_fog_source(),atmosphere_fog_lights())',
         );
       } else {
-        expect(source).toContain('max(v.fogScatterExposure.x, 0.0)');
+        expect(source).toContain('vec4f(v.directionalColor.rgb, 0.0)');
         expect(source).not.toContain('ssrQuality');
         expect(source).not.toContain('v.fogSky.y');
       }
@@ -240,7 +238,7 @@ describe('Light shaft raster programs', () => {
     }
   });
 
-  it('keeps bloom downsample aligned to UE 5.9 pre-temporal scene depth without post-temporal depth hacks', async () => {
+  it('keeps bloom downsample aligned to pre-temporal scene depth without post-temporal depth hacks', async () => {
     expect(
       (await bindings(shaders.LIGHT_SHAFTS_BLOOM_DOWNSAMPLE_WGSL)).find((g) => g.binding === 0)
         ?.span,

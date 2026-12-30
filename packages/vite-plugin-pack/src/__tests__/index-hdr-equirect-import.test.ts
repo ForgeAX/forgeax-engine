@@ -1,7 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { imageImporter } from '@forgeax/engine-image/image-importer';
 import { decodeCatalogWire } from '@forgeax/engine-pack';
 import type { PackIndexEntry } from '@forgeax/engine-types';
@@ -10,16 +9,39 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { metaFixture } from '../../../pack/src/__tests__/support/direct-pack-fixture.js';
 import { pluginPack } from '../index.js';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const worktreeRoot = join(here, '..', '..', '..', '..');
-const fixtureHdr = join(
-  worktreeRoot,
-  'forgeax-engine-assets',
-  'learn-opengl',
-  'textures',
-  'newport_loft.hdr',
-);
 const hdrGuid = '019e4a26-3c29-7420-af5d-20f2724a16b0';
+
+/** Build a self-contained RLE Radiance RGBE (.hdr) equirectangular fixture. */
+function makeSyntheticHdr(width: number, height: number): Uint8Array {
+  const header = Buffer.from(
+    `#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${height} +X ${width}\n`,
+    'ascii',
+  );
+  const hi = (width >> 8) & 0xff;
+  const lo = width & 0xff;
+  const prefix = new Uint8Array([0x02, 0x02, hi, lo]);
+  const scanlineBytes = 4 + 4 * 2;
+  const pixelBytes = new Uint8Array(height * scanlineBytes);
+  for (let y = 0; y < height; y++) {
+    const sky = y < height / 2;
+    const r = sky ? 160 : 96;
+    const g = sky ? 190 : 84;
+    const b = sky ? 240 : 72;
+    const e = 129; // exponent +1 (HDR > 1.0 in sky band)
+    let off = y * scanlineBytes;
+    pixelBytes.set(prefix, off);
+    off += 4;
+    pixelBytes[off++] = 128 + width;
+    pixelBytes[off++] = r;
+    pixelBytes[off++] = 128 + width;
+    pixelBytes[off++] = g;
+    pixelBytes[off++] = 128 + width;
+    pixelBytes[off++] = b;
+    pixelBytes[off++] = 128 + width;
+    pixelBytes[off++] = e;
+  }
+  return Buffer.concat([header, pixelBytes]);
+}
 
 let originalCwd: string;
 let tmpRoot: string;
@@ -35,11 +57,11 @@ beforeAll(async () => {
   process.chdir(tmpRoot);
   await writeFile(join(tmpRoot, 'main.js'), "console.log('hdr-equirect-import-test entry');\n");
   await mkdir(assetsDir, { recursive: true });
-  await writeFile(join(assetsDir, 'newport_loft.hdr'), await readFile(fixtureHdr));
+  await writeFile(join(assetsDir, 'synthetic-env.hdr'), makeSyntheticHdr(8, 4));
   await writeFile(
-    join(assetsDir, 'newport_loft.hdr.meta.json'),
+    join(assetsDir, 'synthetic-env.hdr.meta.json'),
     metaFixture(
-      'newport_loft.hdr',
+      'synthetic-env.hdr',
       'image',
       [{ guid: hdrGuid, sourceIndex: 0, kind: 'equirect' }],
       {
@@ -81,7 +103,7 @@ function importedRow(): PackIndexEntry {
 describe('production imported-output identity', () => {
   it('keeps the authored source name after texture package emission', () => {
     expect(importedRow()).toMatchObject({
-      name: 'newport_loft.hdr',
+      name: 'synthetic-env.hdr',
     });
   });
 
@@ -96,7 +118,7 @@ describe('production imported-output identity', () => {
 
   it('keeps source and package locators on the published row', () => {
     const row = importedRow();
-    expect(row.sourcePath).toMatch(/assets\/newport_loft\.hdr$/);
+    expect(row.sourcePath).toMatch(/assets\/synthetic-env\.hdr$/);
     expect(row.packageUrl).toMatch(/\.runtime-pack\.json$/);
   });
 });

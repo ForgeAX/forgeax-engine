@@ -9,7 +9,6 @@ fn shadow_view_depth(world_pos: vec3<f32>, fallback_dist: f32) -> f32 {
   return max(-view_z, 0.0);
 }
 
-__FX_CASCADE_LAYER__
 fn eval_dir_shadow_unified(
   world_pos: vec3<f32>,
   n: vec3<f32>,
@@ -20,8 +19,8 @@ fn eval_dir_shadow_unified(
   depth_bias: f32,
   normal_bias: f32,
 ) -> f32 {
-  if (__FX_NO_CSM__ || u_view.light_meta.y == 0u) { return 1.0; }
-  let cascaded = is_primary && !__FX_SINGLE_CSM__;
+  if (SHADOW_NO_CSM_EXPR || u_view.light_meta.y == 0u) { return 1.0; }
+  let cascaded = is_primary && !SHADOW_SINGLE_CSM_EXPR;
   var chosen = select(fixed_slot, 0u, is_primary);
   var count = 1u;
   var view_depth = 0.0;

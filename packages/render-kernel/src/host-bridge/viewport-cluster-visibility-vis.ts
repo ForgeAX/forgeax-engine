@@ -4,8 +4,7 @@
 import type {
   ClusterLodBatchDispatchPlan,
   KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
-import { buildClusterVisibilityViewportWgsl } from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { KernelAssetApi } from '../contract.js';
 import {
   TEXTURE_FORMAT_R32_UINT,
@@ -71,9 +70,10 @@ export function createClusterVisibilityVisResources(
   assets: KernelAssetApi,
   hdrFormat: GPUTextureFormat,
   featureName: string,
+  buildViewportWgsl: (clusterTriangles?: boolean) => string,
 ): ClusterVisibilityVisOwned | undefined {
   const sh = assets.registerShaderProgram({
-    code: buildClusterVisibilityViewportWgsl(),
+    code: buildViewportWgsl(),
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
@@ -113,7 +113,7 @@ export function createClusterVisibilityVisResources(
     shader: sh.value,
     createTriangleShader: () => {
       const result = assets.registerShaderProgram({
-        code: buildClusterVisibilityViewportWgsl(true),
+        code: buildViewportWgsl(true),
         vertexEntryPoint: 'vs_main',
         fragmentEntryPoint: 'fs_main',
         layoutFamilyId: 0,

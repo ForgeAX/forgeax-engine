@@ -187,7 +187,7 @@ fn applyViewClipping(positionWS: vec3<f32>, shadow: bool, planes: array<vec4<f32
 }`,
   ))();
 
-/** Single-authority UE 5.8.1 `SphereMaxNoH` / `sunDiscSpecularTerms` directional disc specular from `brdf.wgsl`. */
+/** Single-authority `SphereMaxNoH` / `sunDiscSpecularTerms` directional disc specular from `brdf.wgsl`. */
 export const BRDF_SUN_DISC_WGSL = /*#__PURE__*/ [
   /*#__PURE__*/ shaderSection(brdfSource, 'fn halfVectorTerms(', 'const DIRECT_MIN_ROUGHNESS'),
   /*#__PURE__*/ shaderSection(brdfSource, 'fn sphereMaxNoH(', 'fn standardDielectricF0('),

@@ -111,10 +111,10 @@ export function validateRenderProfile(profile: RenderProfile): string | undefine
 }
 function validateAtmosphereLutModel(profile: RenderProfile): string | undefined {
   if (profile.atmosphereLutModel === undefined) return;
-  if (profile.atmosphereLutModel !== 'ue5-desktop')
-    return 'RenderProfile.atmosphereLutModel requires ue5-desktop';
+  if (profile.atmosphereLutModel !== 'desktop-lut')
+    return 'RenderProfile.atmosphereLutModel requires desktop-lut';
   return profile.renderPath !== 'forward'
-    ? 'The UE5 atmosphere profile requires Standard Forward'
+    ? 'The desktop-lut atmosphere profile requires Standard Forward'
     : undefined;
 }
 function validatePostStageOrder(profile: RenderProfile): string | undefined {
@@ -359,7 +359,7 @@ function validateGbufferBatchOrderDiagnostic(
       ? 'RenderProfile.gbufferBatchOrderDiagnostic requires near/far order and up to 128 audited SHA-256 programDigests'
       : undefined;
 }
-const LUMEN_GI_KEYS = new Set(
+const DYNAMIC_GI_GI_KEYS = new Set(
   'mode,gather,lightingMode,surfaceCacheAtlasSize,surfaceCacheMaxCapturesPerFrame,surfaceCacheMaxLightsPerTile,radiosityEnabled,radiosityUpdateFactor,rcTraceBudget,reflectionsEnabled,secondaryReflectionsAllowed,reflectionsDownsampleFactor,spDownsampleFactor,spTracingOctahedronResolution,spNumAdaptiveProbes,rcProbeResolution,cardTexelDensityScale,cardMinResolution,cardMaxResolution,cardClipSphereRadius,directLightingUpdateFactor,radiosityProbeSpacing,radiosityHemisphereProbeResolution,shortRangeAoDownsampleFactor,shortRangeAoSliceCount,shortRangeAoBentNormal,shortRangeAoHardwareRayTracing,tvGridPixelSize,tvSpatialFilter,tvTraceFromVolume,tvRcGridRes,tvRcProbeResolution,tvRcTraceBudget,tvTracingOctRes,reflMaxRoughnessForFoliage,reflFrontLayerEnable,tlasBuildMode,skeletalMeshCards,rtSkinningEnabled,maxDynamicBlasUpdatesPerFrame,giIntensity,reflectionsIntensity,raysPerProbe,maxDistance,maxReflectionRoughness,maxReflectionBounces,cachedLightingPreExposureEv,temporalAlpha,bounceFill,aoRadius,aoIntensity,skyColor,skyIntensity,farFieldEnabled,farFieldOcclusionOnly,farFieldMaxTraceDistance,farFieldBias,farFieldDitherScale,nearFieldSceneRadius'.split(
     ',',
   ),
@@ -367,7 +367,7 @@ const LUMEN_GI_KEYS = new Set(
 function isFiniteInRange(value: unknown, min: number, max: number): boolean {
   return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
 }
-function validLumenGiScalarRange(key: string, value: unknown): boolean | undefined {
+function validDynamicGiGiScalarRange(key: string, value: unknown): boolean | undefined {
   return key === 'giIntensity' || key === 'reflectionsIntensity' || key === 'skyIntensity'
     ? isFiniteInRange(value, 0, 100)
     : key === 'maxDistance'
@@ -402,7 +402,10 @@ function isValidSurfaceCacheAtlasSize(value: unknown): boolean {
 function isValidSurfaceCacheLightsPerTile(value: unknown): boolean {
   return value === 1 || value === 2 || value === 4 || value === 8 || value === 16 || value === 32;
 }
-function validLumenScreenProbeScalabilityOption(key: string, value: unknown): boolean | undefined {
+function validDynamicGiScreenProbeScalabilityOption(
+  key: string,
+  value: unknown,
+): boolean | undefined {
   switch (key) {
     case 'spDownsampleFactor':
       return value === 8 || value === 16 || value === 32;
@@ -416,7 +419,7 @@ function validLumenScreenProbeScalabilityOption(key: string, value: unknown): bo
       return undefined;
   }
 }
-function validLumenGatherScalabilityOption(key: string, value: unknown): boolean | undefined {
+function validDynamicGiGatherScalabilityOption(key: string, value: unknown): boolean | undefined {
   switch (key) {
     case 'radiosityUpdateFactor':
       return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 512;
@@ -425,10 +428,10 @@ function validLumenGatherScalabilityOption(key: string, value: unknown): boolean
     case 'rcTraceBudget':
       return typeof value === 'number' && Number.isInteger(value) && value >= 8 && value <= 1024;
     default:
-      return validLumenScreenProbeScalabilityOption(key, value);
+      return validDynamicGiScreenProbeScalabilityOption(key, value);
   }
 }
-function validLumenSurfaceScalabilityOption(key: string, value: unknown): boolean | undefined {
+function validDynamicGiSurfaceScalabilityOption(key: string, value: unknown): boolean | undefined {
   switch (key) {
     case 'cardTexelDensityScale':
       return isFiniteInRange(value, 1, 1000);
@@ -448,7 +451,10 @@ function validLumenSurfaceScalabilityOption(key: string, value: unknown): boolea
       return undefined;
   }
 }
-function validLumenTranslucencyScalabilityOption(key: string, value: unknown): boolean | undefined {
+function validDynamicGiTranslucencyScalabilityOption(
+  key: string,
+  value: unknown,
+): boolean | undefined {
   switch (key) {
     case 'tvTraceFromVolume':
       return typeof value === 'boolean';
@@ -464,7 +470,10 @@ function validLumenTranslucencyScalabilityOption(key: string, value: unknown): b
       return undefined;
   }
 }
-function validLumenReflAndRtScalabilityOption(key: string, value: unknown): boolean | undefined {
+function validDynamicGiReflAndRtScalabilityOption(
+  key: string,
+  value: unknown,
+): boolean | undefined {
   switch (key) {
     case 'maxDynamicBlasUpdatesPerFrame':
       return (
@@ -490,15 +499,15 @@ function validLumenReflAndRtScalabilityOption(key: string, value: unknown): bool
       return undefined;
   }
 }
-function validLumenScalabilityOption(key: string, value: unknown): boolean | undefined {
+function validDynamicGiScalabilityOption(key: string, value: unknown): boolean | undefined {
   return (
-    validLumenGatherScalabilityOption(key, value) ??
-    validLumenSurfaceScalabilityOption(key, value) ??
-    validLumenTranslucencyScalabilityOption(key, value) ??
-    validLumenReflAndRtScalabilityOption(key, value)
+    validDynamicGiGatherScalabilityOption(key, value) ??
+    validDynamicGiSurfaceScalabilityOption(key, value) ??
+    validDynamicGiTranslucencyScalabilityOption(key, value) ??
+    validDynamicGiReflAndRtScalabilityOption(key, value)
   );
 }
-function validLumenSurfaceCacheOption(key: string, value: unknown): boolean | undefined {
+function validDynamicGiSurfaceCacheOption(key: string, value: unknown): boolean | undefined {
   switch (key) {
     case 'lightingMode':
       return (
@@ -523,14 +532,15 @@ function validLumenSurfaceCacheOption(key: string, value: unknown): boolean | un
 function isValidMaxReflectionBounces(value: unknown): boolean {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 64;
 }
-function validLumenGiOption(key: string, value: unknown): boolean {
+function validDynamicGiGiOption(key: string, value: unknown): boolean {
   if (value === undefined) return true;
-  const scalarOk = validLumenGiScalarRange(key, value);
+  const scalarOk = validDynamicGiGiScalarRange(key, value);
   if (scalarOk !== undefined) return scalarOk;
-  const scOk = validLumenSurfaceCacheOption(key, value) ?? validLumenScalabilityOption(key, value);
+  const scOk =
+    validDynamicGiSurfaceCacheOption(key, value) ?? validDynamicGiScalabilityOption(key, value);
   if (scOk !== undefined) return scOk;
   return key === 'mode'
-    ? value === 'lumen-hwrt'
+    ? value === 'dynamic-gi'
     : key === 'gather'
       ? value === 'screen-probe' || value === 'irradiance-field'
       : key === 'reflectionsEnabled'
@@ -556,10 +566,10 @@ function validateGiProfile(gi: RenderProfile['gi']): string | undefined {
       ? undefined
       : `RenderProfile.gi mode 'off' does not accept '${extra}'`;
   }
-  if (mode !== 'lumen-hwrt') return "RenderProfile.gi.mode must be 'off' or 'lumen-hwrt'";
+  if (mode !== 'dynamic-gi') return "RenderProfile.gi.mode must be 'off' or 'dynamic-gi'";
   for (const [key, value] of Object.entries(raw)) {
-    if (!LUMEN_GI_KEYS.has(key)) return `RenderProfile.gi contains unsupported field '${key}'`;
-    if (!validLumenGiOption(key, value)) return `RenderProfile.gi.${key} is invalid`;
+    if (!DYNAMIC_GI_GI_KEYS.has(key)) return `RenderProfile.gi contains unsupported field '${key}'`;
+    if (!validDynamicGiGiOption(key, value)) return `RenderProfile.gi.${key} is invalid`;
   }
   return undefined;
 }
@@ -731,7 +741,7 @@ function freezeQualityBudgets(q: NonNullable<RenderProfile['quality']>) {
     ...q,
     ambientOcclusion: Object.freeze({ ...q.ambientOcclusion }),
     ssr: Object.freeze({ ...q.ssr }),
-    ...(q.lumen === undefined ? {} : { lumen: Object.freeze({ ...q.lumen }) }),
+    ...(q.dynamicGi === undefined ? {} : { dynamicGi: Object.freeze({ ...q.dynamicGi }) }),
   });
 }
 

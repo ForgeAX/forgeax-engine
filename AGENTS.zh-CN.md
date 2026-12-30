@@ -23,6 +23,15 @@ ForgeAX 是面向 AI Agent 的 TypeScript 3D 游戏引擎。减少局部改动�
 - 不得切换主检出目录的分支。在隔离的 `.worktrees/<branch>` 工作树中提交；保留无关改动、活动会话和共享资源。交付后删除自己的干净工作树。
 - 保持入口简短。引擎总纲与工作规则随引擎源码一起维护，中英文同步更新。入口需要的说明和链接应能在本仓库内找到。模块契约放在所属包的 README 中。不要在入口追加功能历史、包清单或部署日志。
 
+## 净室开发与知识产权治理
+
+ForgeAX Engine 采用 Apache-2.0 开源许可。所有贡献者与 AI Agent 在编写源码、着色器、资产、测试、技能与文档时必须严格遵守净室来源约束：
+
+- **允许的技术参考：** 公开学术论文（SIGGRAPH、GDC、HPG、EGSR）、公开图形与平台规范（WebGPU、WGSL、Vulkan、glTF、OpenXR）、宽松开源项目（MIT、Apache-2.0、BSD；凡改编算法或数据表均须在 [NOTICE](NOTICE) 中明确署名），以及基于第一性原理的数学与物理推导。
+- **严禁接触或引用闭源/专有引擎及商业工具源码：** 严禁挂载、读取、摘抄或翻译任何专有或 source-available 许可的游戏引擎、渲染器及商业 DCC/资产工具源码（例如 Unity、Unreal Engine、CryEngine、Frostbite、Autodesk/Adobe 等商业工具及其他受 EULA 限制的代码库）。严禁在代码、着色器、注释、测试或文档中引用外部专有源码路径、行号、控制台变量或厂商专有内部符号前缀。
+- **保持厂商中立命名：** 严禁将任何第三方游戏引擎、渲染器或商业 DCC 产品的商标用作 ForgeAX Engine 的特性、模块、API、文件路径或渲染 pass 名称，统一采用行业通用的图形学与工程术语（例如 `DynamicGI`、`TemporalUpscaler`、`VirtualShadowMap`、`ClusterLod`、`SurfaceCache`、`RadianceCache`、`ScreenProbe`）。
+- **真正净室实现与合规资产：** 严禁打包未经核验或受 EULA 限制的二进制与媒体资产；严禁通过对翻译代码做表面删注释或改名来冒充净室重写。保持 [NOTICE](NOTICE) 与 `THIRD_PARTY_LICENSES/` 准确完整，并在交付前通过许可证与知识产权合规检查。
+
 ## 运行时架构与性能
 
 - 面向持续局部变化设计。零变更、稀疏和密集变更的已接纳帧均执行常规阶段。禁止按全场或子系统未变跳过整个阶段。由写入端按行、区间和受影响的消费者处理变化，也可采用成本可控的顺序遍历。发现变化的成本包括兼容层在游戏写入时触发的观察。通过实际同线程或 Worker 入口验证同一个持续变化的场景，并标明各项耗时发生在哪条线程。
@@ -52,7 +61,7 @@ ForgeAX 是面向 AI Agent 的 TypeScript 3D 游戏引擎。减少局部改动�
 - 启动 Chromium 必须设置 `chromiumSandbox: true`；修复无特权运行器，不要传递禁用沙箱的参数。连接运行器时使用用户提供的准确 SSH 端点，不猜测嵌套容器。
 - CI 在自托管 Linux 运行器池上采用精简的单次构建扇出流水线，PR 执行目标控制在 15 分钟内（排队时间单独报告）。推送修复前在本地用相关 `pnpm ci:focus` 检查验证。不得直接推送 main。CI 变化需更新 [CI 操作指南](scripts/ci/README.md) 和受影响的技能路由。
 - 从相关构建、类型、单元和 lint 检查开始；捷径不能替代必需验收。移动或新增测试时使用 `pnpm test:layout`。指标遵循 `schemas/forgeax-metrics.schema.json`；质量基线和完整命令见 [CI 指南](scripts/ci/README.md)和[工作区命令](package.json)。
-- 不提交任何 `reports` 目录，也不将其上传为 CI 产物。可执行模板、测试夹具及必需许可证和来源信息仍是源码资产。原始测量数据放在源码检出目录之外。提交前运行 `pnpm check:no-reports` 和 `node scripts/ci/check-root-docs.mjs`。
+- 不提交任何 `reports` 目录，也不将其上传为 CI 产物。可执行模板、测试夹具及必需许可证和来源信息仍是源码资产。原始测量数据放在源码检出目录之外。提交前运行 `pnpm check:ip-compliance`、`pnpm check:no-reports` 和 `node scripts/ci/check-root-docs.mjs`。
 
 ## 按需阅读细节
 

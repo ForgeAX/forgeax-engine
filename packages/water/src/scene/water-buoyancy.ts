@@ -1,16 +1,5 @@
-import {
-  isEntityAlive,
-  isValidRawEntityNumber,
-  tryReadEntityWorldMatrix as readEntityWorldMatrix,
-} from './ecs-helpers.js';
-// ForgeaX TypeScript implementation of ABuoyancyManager & UBuoyancyComponent scene scheduling
-// (SI metric units, ForgeaX right-handed Y-up basis).
-//
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Public/BuoyancyComponent.h:14-154
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/BuoyancyComponent.cpp:47-331,377-524,673-722,877-953
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/BuoyancyManager.cpp:106-389
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyActor.cpp:112-128
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyTypes.cpp:224-265 (landscape trace)
+// Fixed-step ECS buoyancy force scheduling and post-writeback splash/wake event dispatch
+// in SI units (m, kg, s, N) and ForgeAX right-handed Y-up coordinates.
 
 import {
   type Component,
@@ -71,8 +60,13 @@ import {
 import type { WaterQueryBodySnapshot } from '../query.js';
 import type { WaterSystem } from '../system.js';
 import { WaterPontoonAnchorMode, WaterPontoonSet, WaterTerrainProvider } from './components.js';
+import {
+  isEntityAlive,
+  isValidRawEntityNumber,
+  tryReadEntityWorldMatrix as readEntityWorldMatrix,
+} from './ecs-helpers.js';
 
-/**  WaterBodyTypes.cpp:235 — landscape downward line trace distance 100000.f cm -> 1000.0 m. */
+/** Downward vertical terrain raycast range (m) when probing seabed depth during buoyancy steps. */
 const LANDSCAPE_TRACE_DISTANCE_M = 1000.0;
 const LANDSCAPE_TRACE_ORIGIN_HEADROOM_M = 100.0;
 const DEFAULT_FIXED_DT_SECONDS = 1.0 / 60.0;
@@ -109,7 +103,7 @@ interface EntityPontoonRuntimeSlot {
   readonly splineSegments: Map<string, number>;
 }
 
-interface EntityBuoyancyComponentAux {
+interface EntityBuoyancyRuntimeState {
   configurationVersion: number;
   isOverlappingWaterBody: boolean;
   isInWaterBody: boolean;
@@ -124,20 +118,17 @@ interface StagedStepRecord {
   readonly exitEventsWhenDisengaged: readonly WaterSplashWakeEvent[];
 }
 
-interface BuoyancyManagerWorldRuntime {
-  readonly entityAux: Map<number, EntityBuoyancyComponentAux>;
+interface BuoyancyWorldRuntime {
+  readonly entityAux: Map<number, EntityBuoyancyRuntimeState>;
   readonly subscriptions: Set<WaterBuoyancyEventSubscription>;
   stagedSteps: readonly StagedStepRecord[];
   stagedForceEvents: readonly WaterBuoyancyForceEvent[];
   publishedSplashEvents: readonly WaterSplashWakeEvent[];
 }
 
-const runtimeByWorld = new WeakMap<World, BuoyancyManagerWorldRuntime>();
+const runtimeByWorld = new WeakMap<World, BuoyancyWorldRuntime>();
 
-/**
- * Subscribes to `OnEnteredWaterDelegate` / `OnExitedWaterDelegate` transitions
- * (`BuoyancyComponent.h:95-99`, `BuoyancyComponent.cpp:673-681, 892-908`).
- */
+/** Subscribes to pontoon water entry and exit transition events on `world`. */
 export function subscribeWaterBuoyancyEvents(
   world: World,
   subscription: WaterBuoyancyEventSubscription,
@@ -229,7 +220,7 @@ function collectTerrainProviderEntityMap(world: World): TerrainProviderFilterMap
     return { zoneOverrideByEntity: directProviders };
   }
 
-  // Propagate WaterTerrainProvider down ChildOf hierarchy (1:1 WaterTerrainProvider actor components).
+  // Propagate WaterTerrainProvider down the ChildOf hierarchy to descendant collider entities.
   const expanded = new Map<number, string>(directProviders);
   const childQ = world.query({ read: [ChildOf] });
   if (childQ.ok) {
@@ -385,7 +376,7 @@ function readBuoyancySettingsFromComponent(
 }
 
 function getOrCreatePontoonSlot(
-  aux: EntityBuoyancyComponentAux,
+  aux: EntityBuoyancyRuntimeState,
   index: number,
 ): EntityPontoonRuntimeSlot {
   let slot = aux.pontoonSlots.get(index);
@@ -404,11 +395,9 @@ function getOrCreatePontoonSlot(
 }
 
 /**
- * Resolves per-pontoon `FSphericalPontoon` instances from `WaterPontoonSet`
- * (`BuoyancyComponent.cpp:74-81, 397-412, 446-455`):
- * Each pontoon `i` independently checks `isValidRawEntityNumber(socketEntities[i])` and whether that socket entity
- * is alive with a valid world transform; if valid, `useCenterSocket = true` with ZERO extra
- * world-space offset; otherwise falls back per-pontoon to `anchorsM[3*i .. 3*i+2]`.
+ * Resolves per-pontoon spheres from `WaterPontoonSet`:
+ * Each pontoon independently checks whether its socket entity is valid and alive with a world
+ * transform; otherwise it falls back to its local-space relative anchor in `anchorsM`.
  */
 interface RawPontoonArrayColumns {
   readonly anchorMode: number;
@@ -492,7 +481,7 @@ function buildEntityPontoons(
   world: World,
   rootMatrix: readonly number[] | undefined,
   pontoonData: RawPontoonArrayColumns,
-  aux: EntityBuoyancyComponentAux,
+  aux: EntityBuoyancyRuntimeState,
 ): WaterPontoon[] {
   const radiiLen = pontoonData.radiiM.length;
   const anchorCount = Math.floor(pontoonData.anchorsM.length / 3);
@@ -616,7 +605,7 @@ function buildOverlappingCandidates(
 function emitDisengagedExitEvents(
   entityId: number,
   dynamics: PhysicsBodyDynamics,
-  aux: EntityBuoyancyComponentAux,
+  aux: EntityBuoyancyRuntimeState,
 ): WaterSplashWakeEvent[] {
   const exitEvents: WaterSplashWakeEvent[] = [];
   for (const [idx, slot] of aux.pontoonSlots) {
@@ -656,7 +645,7 @@ function emitDisengagedExitEvents(
 }
 
 function hasPontoonWaterStateShifted(
-  aux: EntityBuoyancyComponentAux,
+  aux: EntityBuoyancyRuntimeState,
   step: WaterBuoyancyStep,
 ): boolean {
   if (step.splashWakeEvents.length > 0) return true;
@@ -672,7 +661,7 @@ function hasPontoonWaterStateShifted(
 function applyStepForcesToPhysics(
   physics: PhysicsWorld,
   dynamics: PhysicsBodyDynamics,
-  aux: EntityBuoyancyComponentAux,
+  aux: EntityBuoyancyRuntimeState,
   step: WaterBuoyancyStep,
   candidates: readonly SolverSafeWaterBodyCandidate[],
 ): Readonly<{ failure?: WaterBuoyancyFailure; skippedWhileSleeping: boolean }> {
@@ -693,9 +682,8 @@ function applyStepForcesToPhysics(
     Math.hypot(step.riverForceN[0], step.riverForceN[1], step.riverForceN[2]) > 0.0 ||
     Math.hypot(step.downstreamTorqueNm[0], step.downstreamTorqueNm[1], step.downstreamTorqueNm[2]) >
       0.0;
-  //  BuoyancyManager.cpp:377 & BuoyancyComponentSimulation.h:554:
-  // Chaos AddForce defaults to bInvalidate=false (wakeUp=false) so calm-water forces never reset
-  // sleep accumulation, and sleeping bodies skip pre-simulation forces unless excited or shifted.
+  // Calm-water forces do not forcibly wake sleeping bodies; sleeping bodies skip force injection
+  // unless dynamic wave/river excitation or a pontoon submersion state change occurs.
   const wakeUp = hasDynamicWaveOrRiverExcitation || hasPontoonWaterStateShifted(aux, step);
   if (step.sleeping && !wakeUp) {
     return { skippedWhileSleeping: true };
@@ -750,7 +738,7 @@ function applyStepForcesToPhysics(
 
 function publishUnsupportedBuoyancyState(
   world: World,
-  runtime: BuoyancyManagerWorldRuntime,
+  runtime: BuoyancyWorldRuntime,
   activeEntities: readonly EntityHandle[],
 ): void {
   const unsupportedHint = 'select a physics backend supporting synchronous buoyancy';
@@ -782,10 +770,10 @@ function publishUnsupportedBuoyancyState(
 }
 
 function getOrSyncEntityAux(
-  runtime: BuoyancyManagerWorldRuntime,
+  runtime: BuoyancyWorldRuntime,
   entityId: number,
   configurationVersion: number,
-): EntityBuoyancyComponentAux {
+): EntityBuoyancyRuntimeState {
   let aux = runtime.entityAux.get(entityId);
   if (!aux) {
     aux = {
@@ -843,7 +831,7 @@ function createDisengagedBuoyancyStep(
 }
 
 function persistPontoonRuntimeSlots(
-  aux: EntityBuoyancyComponentAux,
+  aux: EntityBuoyancyRuntimeState,
   stepValue: WaterBuoyancyStep,
 ): void {
   aux.isInWaterBody = stepValue.inWaterBody;
@@ -862,7 +850,7 @@ interface PreSimBatchContext {
   readonly world: World;
   readonly water: WaterSystem;
   readonly physics: PhysicsWorld;
-  readonly runtime: BuoyancyManagerWorldRuntime;
+  readonly runtime: BuoyancyWorldRuntime;
   readonly terrainMap: TerrainProviderFilterMap;
   readonly waterBodyIndices: ReadonlyMap<string, number>;
   readonly resolveBodyByEntity: (entity: number) => WaterBodySnapshot | undefined;
@@ -1014,7 +1002,7 @@ function stepSingleBuoyancyEntity(
 function runPreSimulationBuoyancy(
   world: World,
   water: WaterSystem,
-  runtime: BuoyancyManagerWorldRuntime,
+  runtime: BuoyancyWorldRuntime,
   resolveBodyByEntity: (entity: number) => WaterBodySnapshot | undefined,
 ): void {
   if (fixedStepIsDeferred(world)) return;
@@ -1091,14 +1079,10 @@ function runPreSimulationBuoyancy(
 }
 
 /**
- * 1:1 `UBuoyancyComponent::GameThread_ProcessIntermediateAsyncOutput`
- * (`BuoyancyComponent.cpp:892-930`): runs after `PhysicsWritebackPhase`, publishing
- * `EnteredWaterBody` / `ExitedWaterBody` events once the corresponding physics step completes.
+ * Runs after `PhysicsWritebackPhase`, publishing water entry and exit splash/wake events
+ * once the corresponding fixed physics step completes.
  */
-function runPostWritebackBuoyancyCompletion(
-  world: World,
-  runtime: BuoyancyManagerWorldRuntime,
-): void {
+function runPostWritebackBuoyancyCompletion(world: World, runtime: BuoyancyWorldRuntime): void {
   if (fixedStepIsDeferred(world)) return;
 
   const physics = world.hasResource(PhysicsWorldResource)
@@ -1146,8 +1130,8 @@ function runPostWritebackBuoyancyCompletion(
 }
 
 /**
- * Installs `ABuoyancyManager` FixedUpdate pre-simulation force solver and post-writeback event
- * completion onto `world`.
+ * Installs fixed-step pre-simulation buoyancy force evaluation and post-writeback splash/wake
+ * event publication systems onto `world`.
  */
 export function installWaterBuoyancy(
   world: World,
@@ -1155,7 +1139,7 @@ export function installWaterBuoyancy(
   resolveBodyByEntity: (entity: number) => WaterBodySnapshot | undefined = (entity) =>
     water.snapshot(`scene-entity:${entity}`),
 ): () => void {
-  const runtime: BuoyancyManagerWorldRuntime = {
+  const runtime: BuoyancyWorldRuntime = {
     entityAux: new Map(),
     subscriptions: new Set(),
     stagedSteps: [],

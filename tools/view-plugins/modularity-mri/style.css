@@ -105,7 +105,17 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 10px 10px;
+}
+
+.fx-mri-checkbox-wrap {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--fx-component-control-height-compact);
+}
+
+.fx-mri-checkbox-wrap .fx-choice {
+  align-items: center;
 }
 
 .fx-mri-control-label {
@@ -122,6 +132,13 @@
   height: var(--fx-component-control-height-compact);
   padding: 0 8px;
   font-size: 12px;
+}
+
+[data-theme="dark"] .fx-mri-control-label .fx-input:disabled {
+  color: var(--fx-color-text-secondary);
+  background: var(--fx-color-surface-inset);
+  border-color: var(--fx-color-border-strong);
+  opacity: 0.9;
 }
 
 .fx-mri-meta {
@@ -411,6 +428,34 @@
   overflow-x: auto;
   border: 1px solid var(--fx-color-border-default);
   border-radius: var(--fx-ref-radius-8);
+  background:
+    linear-gradient(to right, var(--fx-color-surface-raised) 30%, transparent),
+    linear-gradient(to left, var(--fx-color-surface-raised) 30%, transparent),
+    radial-gradient(farthest-side at 0 50%, rgba(0, 0, 0, 0.28), transparent),
+    radial-gradient(farthest-side at 100% 50%, rgba(0, 0, 0, 0.28), transparent);
+  background-repeat: no-repeat;
+  background-color: var(--fx-color-surface-raised);
+  background-size: 36px 100%, 36px 100%, 16px 100%, 16px 100%;
+  background-position: 0 0, 100% 0, 0 0, 100% 0;
+  background-attachment: local, local, scroll, scroll;
+}
+
+[data-theme="dark"] .fx-mri-table-wrap {
+  background:
+    linear-gradient(to right, var(--fx-color-surface-raised) 30%, transparent),
+    linear-gradient(to left, var(--fx-color-surface-raised) 30%, transparent),
+    radial-gradient(farthest-side at 0 50%, rgba(255, 255, 255, 0.2), transparent),
+    radial-gradient(farthest-side at 100% 50%, rgba(255, 255, 255, 0.2), transparent);
+  background-repeat: no-repeat;
+  background-color: var(--fx-color-surface-raised);
+  background-size: 36px 100%, 36px 100%, 16px 100%, 16px 100%;
+  background-position: 0 0, 100% 0, 0 0, 100% 0;
+  background-attachment: local, local, scroll, scroll;
+}
+
+.fx-mri-attr-table-wrap {
+  max-height: min(62vh, 560px);
+  overflow: auto;
 }
 
 .fx-mri-table {
@@ -701,7 +746,7 @@ button.fx-mri-chip:hover {
 
 .fx-mri-plugin-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
   gap: 6px;
 }
 
@@ -766,9 +811,12 @@ button.fx-mri-chip:hover {
 .fx-mri-pnode-name {
   font-size: 12px;
   font-weight: 600;
+  line-height: 1.3;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  word-break: break-word;
 }
 
 .fx-mri-pnode-meta {
@@ -804,6 +852,22 @@ button.fx-mri-chip:hover {
   border-top: 1px solid var(--fx-color-border-subtle);
   padding-top: 10px;
   margin-top: 10px;
+  border-radius: var(--fx-ref-radius-8);
+}
+
+.fx-mri-wasm-block.is-focused {
+  outline: 2px solid var(--fx-color-text-link);
+  outline-offset: 4px;
+  background: var(--fx-color-status-info-bg);
+}
+
+.fx-mri-table-note {
+  margin: 0;
+  padding: 6px 10px;
+  font-size: 11.5px;
+  color: var(--fx-color-text-secondary);
+  border-bottom: 1px solid var(--fx-color-border-subtle);
+  background: var(--fx-color-surface-sidebar);
 }
 
 .fx-mri-wasm-block:first-of-type {
@@ -822,9 +886,24 @@ button.fx-mri-chip:hover {
   font-size: 11px;
   font-weight: 600;
   color: var(--fx-color-text-secondary);
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.02em;
   margin: 0 0 4px;
+}
+
+.fx-mri-pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--fx-color-border-default);
+  border-radius: var(--fx-ref-radius-8);
+  background: var(--fx-color-surface-inset);
+  color: var(--fx-color-text-primary);
+  font-family: var(--fx-ref-font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .fx-mri-muted {
@@ -863,6 +942,11 @@ button.fx-mri-chip:hover {
 @media (max-width: 520px) {
   .fx-mri-header {
     padding: 8px 10px;
+    gap: 10px;
+  }
+  .fx-mri-controls {
+    gap: 10px 12px;
+    width: 100%;
   }
   .fx-mri-body {
     padding: 10px;

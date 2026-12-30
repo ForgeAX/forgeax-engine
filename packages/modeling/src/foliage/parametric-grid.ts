@@ -11,6 +11,7 @@ import {
   geometryError,
   packInterleavedVertexAttributes,
 } from '@forgeax/engine-geometry';
+import { writeQuadGrid } from '@forgeax/engine-geometry/internal/grid-indices';
 import {
   type AssetError,
   err,
@@ -19,7 +20,6 @@ import {
   type Result,
   type VertexAttributeMap,
 } from '@forgeax/engine-types';
-import { writeQuadGrid } from './grid-indices-local';
 import { recomputeNormals } from './mesh-ops-ext';
 import { computeAabb } from './vec-math';
 

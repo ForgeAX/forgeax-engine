@@ -1,13 +1,16 @@
-import type { KernelResourceKey, KernelSceneSource } from '@forgeax/engine-shader/kernel-srp';
-import type { AssetHandle, MeshAsset } from '@forgeax/engine-types';
-import type { BufferId } from '../handles.js';
 import {
+  type KernelResourceKey,
+  type KernelSceneSource,
   MORPH_CHANNEL_NORMAL,
   MORPH_CHANNEL_POSITION,
   MORPH_CHANNEL_TANGENT,
-  type MorphGeometryChannel,
-  type MorphGeometryKernelFeatureHandle,
-  type MorphGeometrySourceDesc,
+} from '@forgeax/engine-shader/kernel-frame';
+import type { AssetHandle, MeshAsset } from '@forgeax/engine-types';
+import type { BufferId } from '../handles.js';
+import type {
+  MorphGeometryChannel,
+  MorphGeometryKernelFeatureHandle,
+  MorphGeometrySourceDesc,
 } from '../pipeline/features/morph-geometry-feature.js';
 import type { PackedMeshVerticesInput } from './asset-bridge-core.js';
 

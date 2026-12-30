@@ -87,6 +87,10 @@ import {
 import { RenderClosedLevelRows } from './render-closed-level-rows';
 import { RenderLevelDeviceWork } from './render-level-device-work';
 import { RenderMeshResidency } from './render-mesh-residency';
+import {
+  mountRenderWorkerAssetPlugins,
+  resolveWorkerRendererDecoderOptions,
+} from './render-worker-asset-plugins';
 import type {
   CompletedMeshConsumption,
   RenderWorkerInput,
@@ -383,6 +387,7 @@ const scope = globalThis as unknown as {
   close(): void;
 };
 let renderer: Renderer | undefined;
+let disposeRenderAssetPlugins: (() => Promise<void>) | undefined;
 let rendererShaderRegistry:
   | Awaited<ReturnType<typeof constructWorkerRendererHost>>['assets']['shaderRegistry']
   | undefined;
@@ -1023,6 +1028,12 @@ async function disposeRenderResources(): Promise<unknown> {
   try {
     traceDisposal('mesh-release');
     await meshResidency?.dispose();
+  } catch (cause) {
+    cleanupFailure ??= cause;
+  }
+  try {
+    await disposeRenderAssetPlugins?.();
+    disposeRenderAssetPlugins = undefined;
   } catch (cause) {
     cleanupFailure ??= cause;
   }
@@ -1738,10 +1749,7 @@ async function receiveInit(message: InitMessage): Promise<void> {
   if (message.profiler === true) initWorkerRenderProfiler(prepared.value.createProfiler);
   const rendererOptions = initRendererOptions(message, prepared.value);
   const bundler = await resolveWorkerBundlerOptions(message);
-  const explicitDecoderSubset =
-    prepared.value.assetDecoderMode === 'explicit'
-      ? (prepared.value.assetDecoders ?? [])
-      : undefined;
+  const decoderOptions = resolveWorkerRendererDecoderOptions(prepared.value);
   const constructed = await constructWorkerRendererHost({
     canvas: message.canvas,
     rendererOptions,
@@ -1749,12 +1757,19 @@ async function receiveInit(message: InitMessage): Promise<void> {
     rhiCapture: message.rhiCapture,
     bundler,
     ...(recorderDeviceObserver === undefined ? {} : { gpuDeviceObserver: recorderDeviceObserver }),
-    ...(explicitDecoderSubset === undefined
-      ? {}
-      : { assetDecoderContributions: explicitDecoderSubset }),
+    ...decoderOptions,
     ...extractPreparedRenderPluginOptions(prepared.value),
     water: prepared.value.water,
   });
+  try {
+    disposeRenderAssetPlugins = await mountRenderWorkerAssetPlugins(
+      constructed.assets,
+      prepared.value.plugins,
+    );
+  } catch (cause) {
+    await constructed.renderer.dispose();
+    throw cause;
+  }
   const { activeRenderer, levelHost } = adaptConstructedWorkerRenderer(
     message,
     prepared.value,

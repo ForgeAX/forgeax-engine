@@ -1,11 +1,10 @@
-
 struct FxaaUniform {
-  inv_size: vec4<f32>,__FX_TPL_0__
+  inv_size: vec4<f32>, // x=1/w, y=1/h
 };
 @group(0) @binding(0) var t_ldr: texture_2d<f32>;
 @group(0) @binding(1) var s_ldr: sampler;
 @group(0) @binding(2) var<uniform> u_fxaa: FxaaUniform;
-__FX_TPL_1__
+
 fn luma(rgb: vec3<f32>) -> f32 {
   return dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
 }
@@ -31,14 +30,25 @@ fn fs_final_fxaa(in: VsOut) -> @location(0) vec4<f32> {
   let dir_reduce = max((l_nw + l_ne + l_sw + l_se) * 0.03125, 0.0078125);
   let rcp_dir_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
   dir = clamp(dir * rcp_dir_min, vec2<f32>(-8.0), vec2<f32>(8.0)) * px;
+#ifdef KERNEL_FXAA_FIXED_MIP
   let rgba_a = 0.5 * (
-    __FX_TPL_2__ +
-    __FX_TPL_3__
+    textureSampleLevel(t_ldr, s_ldr, in.uv + dir * (1.0 / 3.0 - 0.5), 0.0) +
+    textureSampleLevel(t_ldr, s_ldr, in.uv + dir * (2.0 / 3.0 - 0.5), 0.0)
   );
   let rgba_b = rgba_a * 0.5 + 0.25 * (
-    __FX_TPL_4__ +
-    __FX_TPL_5__
+    textureSampleLevel(t_ldr, s_ldr, in.uv + dir * -0.5, 0.0) +
+    textureSampleLevel(t_ldr, s_ldr, in.uv + dir * 0.5, 0.0)
   );
+#else
+  let rgba_a = 0.5 * (
+    textureSample(t_ldr, s_ldr, in.uv + dir * (1.0 / 3.0 - 0.5)) +
+    textureSample(t_ldr, s_ldr, in.uv + dir * (2.0 / 3.0 - 0.5))
+  );
+  let rgba_b = rgba_a * 0.5 + 0.25 * (
+    textureSample(t_ldr, s_ldr, in.uv + dir * -0.5) +
+    textureSample(t_ldr, s_ldr, in.uv + dir * 0.5)
+  );
+#endif
   let l_b = luma(rgba_b.rgb);
   let blended = select(rgba_b.rgb, rgba_a.rgb, l_b < l_min || l_b > l_max);
   return vec4<f32>(blended, center.a);

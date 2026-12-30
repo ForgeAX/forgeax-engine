@@ -1,9 +1,9 @@
+import { createOpaqueFogShaderCache } from '@forgeax/engine-shader/feature-atmosphere-sky';
 import {
   type KernelStandardGraphTopology,
   type KernelStandardPipelineFrame,
   TemporalHistoryPool,
-} from '@forgeax/engine-shader/kernel-srp';
-import { createOpaqueFogShaderCache } from '@forgeax/engine-shader/srp-atmosphere-sky';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { cloudCaps, volumeLayer } from '../../../render/src/cloud/__tests__/volume.fixture.js';
 import { createCloudKernelFeature } from '../../../render/src/cloud/kernel-feature.js';
@@ -56,7 +56,7 @@ function makeBaseTopology(
   };
 }
 
-describe('UE 5.10 Single Layer Water pass ordering', () => {
+describe('Single Layer Water pass ordering', () => {
   it.each([
     [false, false, true, 1],
     [false, true, true, 1],
@@ -135,10 +135,10 @@ describe('UE 5.10 Single Layer Water pass ordering', () => {
 
     const makeFeatures = (): KernelRenderFeature<KernelStandardPipelineFrame>[] => [
       {
-        name: 'kernel.tsr.opaque',
+        name: 'kernel.temporalUpscaler.opaque',
         stage: 'after-opaque',
         install(builder, t) {
-          return builder.addRasterPass('tsr-measure-opaque', {
+          return builder.addRasterPass('temporal-upscaler-measure-opaque', {
             colorAttachments: [{ target: t.sceneColor, loadOp: 'load', storeOp: 'store' }],
             encode() {},
           });
@@ -200,8 +200,8 @@ describe('UE 5.10 Single Layer Water pass ordering', () => {
       if (!compiled.ok) return;
       const names = compiled.value.inspect().passes.map((p) => p.name);
       const idx = (needle: string) => names.findIndex((n) => n.includes(needle));
-      expect(idx('tsr-measure-opaque')).toBeGreaterThanOrEqual(0);
-      expect(idx('water-slw-inner-color')).toBeGreaterThan(idx('tsr-measure-opaque'));
+      expect(idx('temporal-upscaler-measure-opaque')).toBeGreaterThanOrEqual(0);
+      expect(idx('water-slw-inner-color')).toBeGreaterThan(idx('temporal-upscaler-measure-opaque'));
       expect(idx('standard-opaque-depth-snapshot')).toBeLessThan(idx('water-slw-inner-color'));
       expect(idx('light-shaft-occlusion')).toBeGreaterThan(idx('water-slw-inner-color'));
       expect(idx('atmosphere-aerial-mock')).toBeGreaterThan(idx('light-shaft-occlusion'));

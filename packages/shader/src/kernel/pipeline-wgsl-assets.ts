@@ -7,6 +7,11 @@ import { CORE_WGSL_ASSETS } from './wgsl-slices/core.js';
 import { DEBUG_DRAW_WGSL_ASSETS } from './wgsl-slices/debug-draw.js';
 import { DECALS_WGSL_ASSETS } from './wgsl-slices/decals.js';
 import { DEFERRED_LIGHTING_WGSL_ASSETS } from './wgsl-slices/deferred-lighting.js';
+import { DYNAMIC_GI_COMMON_WGSL_ASSETS } from './wgsl-slices/dynamic-gi-common.js';
+import { DYNAMIC_GI_RADIANCE_CACHE_WGSL_ASSETS } from './wgsl-slices/dynamic-gi-radiance-cache.js';
+import { DYNAMIC_GI_SCREEN_PROBE_WGSL_ASSETS } from './wgsl-slices/dynamic-gi-screen-probe.js';
+import { DYNAMIC_GI_SURFACE_CACHE_WGSL_ASSETS } from './wgsl-slices/dynamic-gi-surface-cache.js';
+import { DYNAMIC_GI_TRANSLUCENCY_VOLUME_WGSL_ASSETS } from './wgsl-slices/dynamic-gi-translucency-volume.js';
 import { FORWARD_SCREEN_SHADOW_WGSL_ASSETS } from './wgsl-slices/forward-screen-shadow.js';
 import { FORWARD_SHADOW_PROJECTION_WGSL_ASSETS } from './wgsl-slices/forward-shadow-projection.js';
 import { GTAO_WGSL_ASSETS } from './wgsl-slices/gtao.js';
@@ -14,11 +19,6 @@ import { HWRT_DIR_SHADOW_WGSL_ASSETS } from './wgsl-slices/hwrt-dir-shadow.js';
 import { HZB_WGSL_ASSETS } from './wgsl-slices/hzb.js';
 import { LENS_POST_WGSL_ASSETS } from './wgsl-slices/lens-post.js';
 import { LTC_PLANAR_WGSL_ASSETS } from './wgsl-slices/ltc-planar.js';
-import { LUMEN_COMMON_WGSL_ASSETS } from './wgsl-slices/lumen-common.js';
-import { LUMEN_RADIANCE_CACHE_WGSL_ASSETS } from './wgsl-slices/lumen-radiance-cache.js';
-import { LUMEN_SCREEN_PROBE_WGSL_ASSETS } from './wgsl-slices/lumen-screen-probe.js';
-import { LUMEN_SURFACE_CACHE_WGSL_ASSETS } from './wgsl-slices/lumen-surface-cache.js';
-import { LUMEN_TRANSLUCENCY_VOLUME_WGSL_ASSETS } from './wgsl-slices/lumen-translucency-volume.js';
 import { MOTION_BLUR_WGSL_ASSETS } from './wgsl-slices/motion-blur.js';
 import { OCCLUSION_CULL_WGSL_ASSETS } from './wgsl-slices/occlusion-cull.js';
 import { OIT_WGSL_ASSETS } from './wgsl-slices/oit.js';
@@ -31,7 +31,7 @@ import { SSR_WGSL_ASSETS } from './wgsl-slices/ssr.js';
 import { STANDARD_MATERIAL_WGSL_ASSETS } from './wgsl-slices/standard-material.js';
 import { STANDARD_MATERIAL_LOBES_WGSL_ASSETS } from './wgsl-slices/standard-material-lobes.js';
 import { TAA_WGSL_ASSETS } from './wgsl-slices/taa.js';
-import { TSR_WGSL_ASSETS } from './wgsl-slices/tsr.js';
+import { TEMPORAL_UPSCALER_WGSL_ASSETS } from './wgsl-slices/temporal-upscaler.js';
 import { VFX_WGSL_ASSETS } from './wgsl-slices/vfx.js';
 
 /** Authoritative externalized WGSL assets for `@forgeax/engine-shader` kernel pipelines. */
@@ -53,11 +53,11 @@ export const PIPELINE_WGSL_ASSETS = /*#__PURE__*/ (() =>
     ...HZB_WGSL_ASSETS,
     ...LENS_POST_WGSL_ASSETS,
     ...LTC_PLANAR_WGSL_ASSETS,
-    ...LUMEN_COMMON_WGSL_ASSETS,
-    ...LUMEN_RADIANCE_CACHE_WGSL_ASSETS,
-    ...LUMEN_SCREEN_PROBE_WGSL_ASSETS,
-    ...LUMEN_SURFACE_CACHE_WGSL_ASSETS,
-    ...LUMEN_TRANSLUCENCY_VOLUME_WGSL_ASSETS,
+    ...DYNAMIC_GI_COMMON_WGSL_ASSETS,
+    ...DYNAMIC_GI_RADIANCE_CACHE_WGSL_ASSETS,
+    ...DYNAMIC_GI_SCREEN_PROBE_WGSL_ASSETS,
+    ...DYNAMIC_GI_SURFACE_CACHE_WGSL_ASSETS,
+    ...DYNAMIC_GI_TRANSLUCENCY_VOLUME_WGSL_ASSETS,
     ...MOTION_BLUR_WGSL_ASSETS,
     ...OCCLUSION_CULL_WGSL_ASSETS,
     ...OIT_WGSL_ASSETS,
@@ -70,6 +70,6 @@ export const PIPELINE_WGSL_ASSETS = /*#__PURE__*/ (() =>
     ...STANDARD_MATERIAL_WGSL_ASSETS,
     ...STANDARD_MATERIAL_LOBES_WGSL_ASSETS,
     ...TAA_WGSL_ASSETS,
-    ...TSR_WGSL_ASSETS,
+    ...TEMPORAL_UPSCALER_WGSL_ASSETS,
     ...VFX_WGSL_ASSETS,
   }) as const)();

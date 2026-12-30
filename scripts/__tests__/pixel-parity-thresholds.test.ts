@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { expect, test } from 'vitest';
 import { inferPreEvalStage, readParityThresholds } from '../bench/pixel-parity.mjs';
 
-const fixture = resolve(import.meta.dirname, '../../apps/parity/urp-vs-hdrp');
+const fixture = resolve(import.meta.dirname, '../../apps/parity/forward-vs-deferred');
 
 test('capture-hook startup timeout is a readback failure after Chromium launched', () => {
   expect(inferPreEvalStage('page.waitForFunction: Timeout 30000ms exceeded.')).toBe(

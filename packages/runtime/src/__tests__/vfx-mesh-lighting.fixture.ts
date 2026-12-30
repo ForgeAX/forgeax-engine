@@ -1148,7 +1148,7 @@ async function verifyEnvironmentLighting(
     }
   expect(environmentSamples[2]).not.toEqual(environmentSamples[3]);
   const environmentLit = await rig.sample('standard', true, 0);
-  world.set(sky, Skylight, { rotation: [0, 1, 0, 0] }).unwrap();
+  world.set(sky, Skylight, { sourceCubemapAngle: 180 }).unwrap();
   const environmentRotated = await rig.sample('standard', true, 0);
   expect(
     Math.max(

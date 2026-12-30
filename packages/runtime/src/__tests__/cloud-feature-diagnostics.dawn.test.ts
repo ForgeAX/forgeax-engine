@@ -65,7 +65,7 @@ it('reports the cloud layer as disabled, active with its medium, and failed with
     expect(submitted()?.materialGuid).toBe(materialGuid);
     expect(submitted()?.frame).toBeGreaterThan(0);
 
-    // UE keeps an active stack. Disabling the latest layer reactivates its predecessor.
+    // keeps an active stack. Disabling the latest layer reactivates its predecessor.
     const next = world.spawn({ component: VolumetricCloudLayer, data: layer }).unwrap();
     expect((await cloud()).inspection.feature?.owner).toBe(next);
     world.set(next, VolumetricCloudLayer, { enabled: false }).unwrap();

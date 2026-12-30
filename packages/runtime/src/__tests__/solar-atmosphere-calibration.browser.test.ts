@@ -1,7 +1,6 @@
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import {
   ANTIALIAS_NONE,
-  Atmosphere,
   BLOOM_DISABLED,
   CAMERA_EXPOSURE_MODE_MANUAL,
   Camera,
@@ -90,7 +89,13 @@ it('calibrates physical Mie scattering and anisotropy with fixed exposure and su
     ] as const;
     const evidence: Record<string, unknown> = {};
     for (const [name, direction] of directions) {
-      world.set(recipe.entities.sun, DirectionalLight, { direction, intensity: 100_000 }).unwrap();
+      world
+        .set(recipe.entities.sun, DirectionalLight, {
+          direction,
+          intensity: 100_000,
+          sourceAngle: (DISC_RADIUS * 360) / Math.PI,
+        })
+        .unwrap();
       setAtmosphere(world, atmosphere, 0, 1);
       world.update(1 / 60).unwrap();
       const strengthZero = await captureFrame(world, renderer, lease, canvas, `${name}-strength-0`);
@@ -111,11 +116,12 @@ it('calibrates physical Mie scattering and anisotropy with fixed exposure and su
       const wideStats = roiStats(widthWide.pixels, skyRoi, DISC_RADIUS * 1.25);
       const horizonStats = roiStats(widthWide.pixels, horizonRoi);
       const camera = world.get(recipe.entities.camera, Camera).unwrap();
-      const authored = world.get(atmosphere, Atmosphere).unwrap();
+      const authored = world.get(recipe.entities.sun, DirectionalLight).unwrap();
+      const discRadius = 0.5 * authored.sourceAngle * (Math.PI / 180);
       expect(camera.exposureMode).toBe(CAMERA_EXPOSURE_MODE_MANUAL);
       expect(camera.exposure).toBe(Math.fround(1 / 5000));
       expect(camera.bloom).toBe(BLOOM_DISABLED);
-      expect(authored.sunAngularRadius).toBeCloseTo(DISC_RADIUS, 6);
+      expect(discRadius).toBeCloseTo(DISC_RADIUS, 5);
       for (const stats of [zeroStats, oneStats, narrowStats, wideStats, horizonStats]) {
         expect(stats.finitePixels).toBe(stats.pixelCount);
         expect(stats.nonBlackPixels).toBeGreaterThan(0);
@@ -134,7 +140,7 @@ it('calibrates physical Mie scattering and anisotropy with fixed exposure and su
           exposure: camera.exposure,
           bloom: camera.bloom,
         },
-        sunAngularRadius: authored.sunAngularRadius,
+        sunAngularRadius: discRadius,
         skyRoi,
         horizonRoi,
         strengthDeltaPixels: pixelDelta(strengthZero.pixels, strengthOne.pixels, skyRoi),

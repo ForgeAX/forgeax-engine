@@ -18,6 +18,7 @@ import {
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
 import { AssetGuid, isScriptablePackAssetKind, PackageId } from '@forgeax/engine-pack/source';
 import { engineProducerVersion } from './engine-version.js';
+import { BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS } from './generated/builtin-scene-components.js';
 import { defined } from './pack-value.js';
 import type {
   PackBuildCacheSubject,
@@ -401,6 +402,10 @@ function canonicalPackageIdentityPath(path: string): string | undefined {
  * so equal sources in different worktrees share one entry; the product body
  * is relocated separately by {@link createProductRelocation}.
  */
+const BUILTIN_SCENE_COMPONENTS_DIGEST = sha256Digest(
+  JSON.stringify(BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS),
+);
+
 function identityPath(roots: readonly string[], path: string): string {
   const packageIdentity = canonicalPackageIdentityPath(path);
   if (packageIdentity !== undefined) return packageIdentity;
@@ -734,6 +739,7 @@ export async function createScriptablePackProductCache(options: {
           inheritedValues: subject.inheritedValues ?? null,
           outputVersions: options.outputVersions,
           engine: engineProducerVersion(),
+          sceneComponents: BUILTIN_SCENE_COMPONENTS_DIGEST,
           ...(schema === KINDS_SCHEMA
             ? {}
             : {
@@ -976,7 +982,12 @@ export async function createScriptablePackProductCache(options: {
   return {
     canReuse: cacheable,
     producerIdentity: sha256Digest(
-      JSON.stringify([engineProducerVersion(), options.outputVersions, cookerIdentity]),
+      JSON.stringify([
+        engineProducerVersion(),
+        options.outputVersions,
+        cookerIdentity,
+        BUILTIN_SCENE_COMPONENTS_DIGEST,
+      ]),
     ),
     async dependencies(subject) {
       for (const { kinds } of layers) {

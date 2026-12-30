@@ -10,9 +10,13 @@ export * from './embedded/dof.js';
 export * from './embedded/editor-assistance.js';
 export * from './embedded/gtao.js';
 export {
+  type ComposeWgslOptions,
+  composeWgslModules,
+  preprocessWgsl,
   preprocessWgslDefines,
   type SurfaceV1PreambleSwitches,
   stripShaderDirectives,
+  type WgslDefines,
 } from './embedded/helpers.js';
 export * from './embedded/hzb-occlusion.js';
 export * from './embedded/ibl-pmrem.js';

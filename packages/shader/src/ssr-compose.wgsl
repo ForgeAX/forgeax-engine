@@ -44,7 +44,7 @@ fn sampleRoughSsr(uv : vec2<f32>, roughness : f32) -> vec4<f32> {
   return textureSampleLevel(radiance, radianceSampler, uv, lod);
 }
 
-// Unreal SSRTReflections.usf: OutColor.rgb *= rcp(1 - Luminance(OutColor.rgb)),
+// Inverse Karis 2014 tone weight: OutColor.rgb *= rcp(1 - Luminance(OutColor.rgb)),
 // the inverse of the trace's per-ray ssrLuminanceWeight. Weighted luminance is
 // below one by construction; the floor is only the largest FP16 value below one
 // (1 - 2^-11), so the divide stays representable rather than clamping radiance.

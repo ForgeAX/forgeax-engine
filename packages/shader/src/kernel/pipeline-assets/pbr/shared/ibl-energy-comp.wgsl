@@ -1,9 +1,3 @@
-__FX_TPL_0__
-
-__FX_TPL_1__
-
-__FX_TPL_2__
-
 fn env_approximate_dfg(roughness: f32, ndotv: f32) -> vec2<f32> {
   return approximateDirectDfg(roughness, ndotv);
 }
@@ -50,7 +44,7 @@ fn eval_dielectric_diffuse_kd_dfg(
   return max(vec3<f32>(1.0) - single_d - multi_d, vec3<f32>(0.0)) * (1.0 - metallic);
 }
 
-// UE 5.9 ShadingCommon.ush AOMultiBounce (Jimenez 2016 cubic fit):
+// AOMultiBounce (Jimenez 2016 cubic fit):
 // preserves exact ao=0 -> 0 and ao=1 -> 1 while restoring colored indirect interreflection in crevices.
 fn kernel_ao_multi_bounce(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
   let c = saturate(albedo);
@@ -122,9 +116,10 @@ fn eval_ibl_multiscatter_dfg(
   let specular = env_rad * single;
   let scattered = env_irr * multi;
   // At unit visibility both specular occlusion and diffuse multi-bounce are one.
-  if (__FX_IBL_UNOCCLUDED__) {
-    return KernelIblLighting(diffuse, specular + scattered);
-  }
+#ifdef KERNEL_IBL_UNOCCLUDED
+  return KernelIblLighting(diffuse, specular + scattered);
+#else
   let spec_ao = saturate(pow(max(ndotv + ao, 0.0), r2) - 1.0 + ao);
   return KernelIblLighting(diffuse * kernel_ao_multi_bounce(ao, base_diff), specular * spec_ao + scattered * ao);
+#endif
 }

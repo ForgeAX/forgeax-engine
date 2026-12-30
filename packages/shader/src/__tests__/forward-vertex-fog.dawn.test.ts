@@ -149,7 +149,7 @@ function transmittance(position: readonly number[], orthographic: boolean, law: 
         ? 1 - opticalHeight / 2 + opticalHeight ** 2 / 6
         : -Math.expm1(-opticalHeight) / opticalHeight;
     const density = 0.065 * Math.exp(-0.1 * (orthographic ? y : 2));
-    // FogRendering.cpp:170 and HeightFogCommon.ush:392 limit extinction by
+    // and limit extinction by
     // the minimum transmission. Linear and Exp2 above retain their own laws.
     return Math.max(1 - 0.8, Math.exp(-density * distance * integral));
   }
